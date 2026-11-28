@@ -1166,12 +1166,15 @@ def _service_proxy(name: str) -> None:
         raise Refused("profile proxy start is blocked by an incomplete fixed-code update")
     _ensure_runtime_dirs(instance)
     port_file = instance.proxy_port_file
-    if port_file.exists() or port_file.is_symlink():
-        raise Refused("preserving pre-existing profile proxy port-file evidence")
     proxy_user = pwd.getpwnam(instance.proxy_user)
     proxy_path = _lib_path("proxy.py")
     _check_protected_ancestry(proxy_path)
     _drop_privileges(proxy_user, [])
+    # The private proxy directory is deliberately not searchable by root (the
+    # unit's root helper is restricted to CAP_SETUID/CAP_SETGID). Probe it only
+    # after dropping to the identity that owns it.
+    if port_file.exists() or port_file.is_symlink():
+        raise Refused("preserving pre-existing profile proxy port-file evidence")
     os.environ.clear()
     os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
                        "LANG": "C", "LC_ALL": "C"})

@@ -103,6 +103,62 @@ class RequestTests(unittest.TestCase):
                       unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
+    def test_profile_proxy_checks_private_port_path_after_identity_drop(self):
+        service_user = pwd.getpwuid(os.getuid())
+        events = []
+
+        class ObservedPath:
+            def __init__(self, path):
+                self.path = path
+
+            def exists(self):
+                if not events or events[-1] != "drop":
+                    raise AssertionError("private port path was probed before the proxy identity drop")
+                events.append("exists")
+                return self.path.exists()
+
+            def is_symlink(self):
+                if not events or events[-1] != "exists":
+                    raise AssertionError("port symlink probe did not follow the identity drop")
+                events.append("is_symlink")
+                return self.path.is_symlink()
+
+        with tempfile.TemporaryDirectory(prefix="lm-profile-proxy-runtime-") as temporary:
+            profile_runtime = pathlib.Path(temporary) / "ci-profile"
+            profile_runtime.mkdir(mode=0o711)
+            profile_runtime.chmod(0o711)
+            proxy_runtime = profile_runtime / "proxy"
+            proxy_runtime.mkdir(mode=0o700)
+            proxy_runtime.chmod(0o700)
+            instance = SimpleNamespace(
+                name="ci-profile", proxy_unit="little-mester-vm-profile-test-proxy.service",
+                vm_unit="little-mester-vm-profile-test.service",
+                proxy_user=service_user.pw_name,
+                proxy_runtime=proxy_runtime,
+                proxy_port=22224,
+                proxy_port_file=ObservedPath(proxy_runtime / "port"))
+            marker = SimpleNamespace(exists=lambda: False, is_symlink=lambda: False)
+
+            def drop(user, supplementary):
+                self.assertEqual(user.pw_uid, service_user.pw_uid)
+                self.assertEqual(supplementary, [])
+                events.append("drop")
+
+            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                  mock.patch.object(CONTROL, "_load_profile", return_value=(None, {}, instance)),
+                  mock.patch.object(CONTROL, "_verify_unit_bytes"),
+                  mock.patch.object(CONTROL, "CODE_MARKER", marker),
+                  mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+                  mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service_user),
+                  mock.patch.object(CONTROL, "_lib_path", return_value=pathlib.Path("/usr/lib/proxy.py")),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_drop_privileges", side_effect=drop),
+                  mock.patch.object(CONTROL.os, "execv"),
+                  mock.patch.dict(CONTROL.os.environ, {}, clear=True)):
+                CONTROL._service_proxy("ci-profile")
+
+        self.assertEqual(events, ["drop", "exists", "is_symlink"])
+
     def test_readiness_credentials_are_verified_staged_private_and_removed(self):
         with tempfile.TemporaryDirectory(prefix="lm-profile-readiness-") as temporary:
             root = pathlib.Path(temporary)
