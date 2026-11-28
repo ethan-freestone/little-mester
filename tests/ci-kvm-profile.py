@@ -217,7 +217,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
 
-    if not PROFILE_STARTED:
+    if not PROFILE_STARTED and failure is not None:
         # Installation and enrollment failures happen before any profile unit
         # exists. Avoid unrelated host probes, but always leave a useful,
         # minimal artifact for the hosted uploader.
