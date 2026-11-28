@@ -83,6 +83,7 @@ INSTALL_FILES = {
     "lib/vm/profile-control-core.py": 0o644,
     "lib/vm/profile-control.py": 0o644,
     "lib/vm/system-vm.py": 0o644,
+    "lib/vm/vm-stage-reporting.py": 0o644,
     "lib/vm/vm-instance.py": 0o644,
     "lib/vm/system-vm-workspace.py": 0o644,
     "lib/vm/system-vm-metrics.py": 0o644,

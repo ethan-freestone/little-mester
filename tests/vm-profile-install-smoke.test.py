@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.machinery
 import importlib.util
 import io
@@ -31,15 +32,21 @@ def load_extensionless(name: str, path: pathlib.Path):
     return module
 
 
-OWNER = load_extensionless("profile_smoke_owner_acceptance", ROOT / "tools/vm-owner-acceptance")
-
-
 class InstalledProfilePayloadSmokeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="lm-profile-payload-smoke-")
         self.root = pathlib.Path(self.temp.name)
+        self.source_root = self.root / "committed-source"
         self.candidate_root = self.root / "candidate"
         self.system_root = self.root / "system"
+        self.sha = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        self._materialize_committed_source_snapshot()
+        self.owner = load_extensionless(
+            f"profile_smoke_owner_acceptance_{id(self)}",
+            self.source_root / "tools/vm-owner-acceptance")
         self.archive_payloads = self._build_candidate_archive()
         self.system_installer = load_extensionless(
             f"profile_smoke_system_installer_{id(self)}",
@@ -55,60 +62,171 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             "profile_control_parent_provision", "profile_control_provision_runtime",
             "profile_control_qemu_runtime", "parent_executable_policy",
             f"profile_smoke_runtime_manifest_{id(self)}",
+            f"profile_smoke_owner_acceptance_{id(self)}",
         ):
             sys.modules.pop(name, None)
         self.temp.cleanup()
 
-    def _build_candidate_archive(self) -> set[str]:
-        sha = subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ).stdout.strip()
+    def _materialize_committed_source_snapshot(self) -> None:
+        """Read test policy and candidate source only from the pinned Git tree."""
         result = subprocess.run(
-            OWNER.archive_arguments(ROOT, sha), check=True,
+            ["git", "-C", str(ROOT), "archive", "--format=tar", self.sha],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.source_root.mkdir()
+        observed: set[str] = set()
+        with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
+            for member in archive:
+                relative = pathlib.PurePosixPath(member.name)
+                if (relative.is_absolute() or ".." in relative.parts
+                        or not relative.parts):
+                    raise AssertionError(f"committed source has an unsafe path: {member.name}")
+                destination = self.source_root.joinpath(*relative.parts)
+                if member.isdir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    continue
+                if member.issym():
+                    # The repository contains one unrelated symlink asset; no
+                    # executable policy or candidate payload uses it.
+                    continue
+                if not member.isfile() or member.name in observed:
+                    raise AssertionError(f"committed source has an unsafe member: {member.name}")
+                source = archive.extractfile(member)
+                if source is None:
+                    raise AssertionError(f"committed source member could not be read: {member.name}")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(source.read())
+                destination.chmod(member.mode & 0o777)
+                observed.add(member.name)
+        for relative in (
+            "tools/vm-owner-acceptance", "tools/vm-system-install",
+            "lib/vm/profile-control.py", "tests/vm-profile-install-smoke.test.py",
+        ):
+            self.assertIn(relative, observed)
+
+    def _build_candidate_archive(self) -> set[str]:
+        result = subprocess.run(
+            self.owner.archive_arguments(ROOT, self.sha), check=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         observed = set()
+        observed_directories = set()
+        total_bytes = 0
         self.candidate_root.mkdir(parents=True)
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
             for member in archive:
+                name = member.name.removeprefix("./").rstrip("/")
                 if member.isdir():
+                    if name not in self.owner.INSTALL_DIRS or name in observed_directories:
+                        raise AssertionError(f"production artifact has an unexpected directory: {name}")
+                    observed_directories.add(name)
                     continue
-                relative = pathlib.PurePosixPath(member.name)
+                relative = pathlib.PurePosixPath(name)
                 if (relative.is_absolute() or ".." in relative.parts
-                        or member.name not in OWNER.INSTALL_FILES or not member.isfile()):
-                    raise AssertionError(f"production artifact has an unexpected member: {member.name}")
+                        or name not in self.owner.INSTALL_FILES or not member.isfile()
+                        or member.size > self.owner.MAX_ARCHIVE_FILE):
+                    raise AssertionError(f"production artifact has an unexpected member: {name}")
+                if name in observed:
+                    raise AssertionError(f"production artifact duplicates a member: {name}")
+                total_bytes += member.size
+                if total_bytes > self.owner.MAX_ARCHIVE_TOTAL:
+                    raise AssertionError("production artifact exceeds its total size bound")
                 source = archive.extractfile(member)
                 if source is None:
-                    raise AssertionError(f"production artifact member could not be read: {member.name}")
+                    raise AssertionError(f"production artifact member could not be read: {name}")
                 destination = self.candidate_root.joinpath(*relative.parts)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(source.read())
-                destination.chmod(OWNER.INSTALL_FILES[member.name])
-                observed.add(member.name)
-        if observed != set(OWNER.INSTALL_FILES):
+                destination.chmod(self.owner.INSTALL_FILES[name])
+                observed.add(name)
+        if observed != set(self.owner.INSTALL_FILES):
             raise AssertionError(
                 "production candidate archive does not match its exact inventory: "
-                f"missing={sorted(set(OWNER.INSTALL_FILES) - observed)} "
-                f"unexpected={sorted(observed - set(OWNER.INSTALL_FILES))}")
+                f"missing={sorted(set(self.owner.INSTALL_FILES) - observed)} "
+                f"unexpected={sorted(observed - set(self.owner.INSTALL_FILES))}")
+        if observed_directories != set(self.owner.INSTALL_DIRS):
+            raise AssertionError(
+                "production candidate archive does not match its exact directory inventory: "
+                f"missing={sorted(set(self.owner.INSTALL_DIRS) - observed_directories)} "
+                f"unexpected={sorted(observed_directories - set(self.owner.INSTALL_DIRS))}")
         return observed
+
+    def _lifecycle_source_closure(self, roots: set[str]) -> set[str]:
+        """Find literal sibling assets reached by dynamic lifecycle loaders."""
+        pending = list(roots)
+        closure: set[str] = set()
+        while pending:
+            relative = pending.pop()
+            if relative in closure:
+                continue
+            closure.add(relative)
+            path = self.candidate_root / relative
+            self.assertTrue(path.is_file(), f"lifecycle source is absent from candidate: {relative}")
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
+            except (SyntaxError, UnicodeError):
+                continue
+            dependencies: set[str] = set()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                function = node.func
+                name = function.id if isinstance(function, ast.Name) else None
+                value = None
+                if (isinstance(function, ast.Attribute) and function.attr == "with_name"
+                        and node.args and isinstance(node.args[0], ast.Constant)):
+                    value = node.args[0].value
+                elif (name == "_lib_path" and node.args
+                      and isinstance(node.args[0], ast.Constant)):
+                    value = node.args[0].value
+                elif (name == "load" and len(node.args) > 1
+                      and isinstance(node.args[1], ast.Constant)):
+                    value = node.args[1].value
+                if isinstance(value, str) and value.endswith(".py"):
+                    dependencies.add((pathlib.PurePosixPath(relative).parent / value).as_posix())
+            pending.extend(sorted(dependencies - closure))
+        return closure
 
     def _materialize_production_layout(self) -> None:
         installer = self.system_installer
-        expected_closure = {
-            "lib/vm/profile-control-core.py",
-            "lib/vm/vm-instance.py",
-            "lib/vm/parent-provision.py",
-            "lib/vm/parent-qemu.py",
-            "lib/vm/proxy.py",
-            "lib/vm/executable-policy.py",
-        }
-        self.assertTrue(expected_closure.issubset(installer.FILES))
-        self.assertTrue(expected_closure.issubset(OWNER.INSTALL_FILES))
+        lifecycle_closure = self._lifecycle_source_closure({
+            "lib/vm/profile-control.py", "lib/vm/system-vm.py",
+        })
+        deployed_sources = set(installer.FILES) | set(installer.PROFILE_CONTROL_BUNDLE_FILES)
+        self.assertTrue(lifecycle_closure.issubset(deployed_sources),
+                        f"lifecycle dependencies are not deployed: "
+                        f"{sorted(lifecycle_closure - deployed_sources)}")
+        self.assertTrue(lifecycle_closure.issubset(self.owner.INSTALL_FILES),
+                        f"lifecycle dependencies are not candidate-packaged: "
+                        f"{sorted(lifecycle_closure - set(self.owner.INSTALL_FILES))}")
+
+        # Keep the candidate allowlist, fixed installer destinations/modes,
+        # signed helper bundle, and profile runtime pin separate. Assert their
+        # source inventories agree without collapsing their trust policies.
+        installer_sources = set(installer.FILES)
+        self.assertTrue(installer_sources.issubset(self.owner.INSTALL_FILES))
+        for relative, (_destination, deployed_mode) in installer.FILES.items():
+            candidate_mode = self.owner.INSTALL_FILES[relative]
+            expected_candidate_mode = 0o444 if relative == "sudoers/little-mester-vm" else deployed_mode
+            self.assertEqual(candidate_mode, expected_candidate_mode, relative)
+        for relative, (_destination, deployed_mode) in installer.PROFILE_CONTROL_BUNDLE_FILES.items():
+            self.assertIn(relative, self.owner.INSTALL_FILES)
+            expected_candidate_mode = {
+                "lib/vm/profile-control.py": 0o644,
+                "sudoers/little-mester-vm-profile-control": 0o444,
+            }.get(relative, deployed_mode)
+            self.assertEqual(self.owner.INSTALL_FILES[relative], expected_candidate_mode, relative)
+        profile_runtime = self.candidate_helper.PROFILE_RUNTIME_FILES
+        self.assertTrue(set(profile_runtime).issubset(self.owner.INSTALL_FILES))
+        for relative, expected_mode in profile_runtime.items():
+            self.assertEqual(self.owner.INSTALL_FILES[relative], expected_mode, relative)
+        self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(installer_sources))
+        self.assertTrue(installer.PERMANENT_INTERLOCK_RELATIVES.issubset(installer_sources))
+        self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(self.owner.INSTALL_FILES))
+        self.assertTrue(installer.PERMANENT_INTERLOCK_RELATIVES.issubset(self.owner.INSTALL_FILES))
+
         self.assertTrue(set(self.candidate_helper.PROFILE_RUNTIME_FILES).issubset(
             self.archive_payloads))
-        self.assertIn("lib/vm/executable-policy.py", installer.UPDATE_ADDITIONALS)
-        self.assertIn("lib/vm/executable-policy.py", installer.PERMANENT_INTERLOCK_RELATIVES)
 
         owner = pwd.getpwuid(os.getuid()).pw_name
         for relative, (destination, mode) in installer.FILES.items():
@@ -159,15 +277,18 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             self.assertEqual(approved_base_sha, provision.IMAGE_SHA256)
             provision._validate_host_tool("/usr/bin/true")
             qemu = helper._qemu()
+            system_vm = helper._system_vm()
 
         self.assertEqual(pathlib.Path(helper.__file__).resolve(), self.helper_path.resolve())
         self.assertEqual(helper._lib_path("proxy.py"), self.fixed_lib / "proxy.py")
         self.assertTrue(helper._lib_path("proxy.py").is_file())
         expected_dynamic_files = {
             "profile-control-core.py", "vm-instance.py", "parent-provision.py",
-            "parent-qemu.py", "executable-policy.py",
+            "parent-qemu.py", "executable-policy.py", "system-vm.py",
+            "vm-stage-reporting.py",
         }
         self.assertTrue(callable(qemu.build_system_qemu_argv))
+        self.assertTrue(callable(system_vm.qemu_argv))
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
         self.assertTrue(all(path.is_relative_to(self.fixed_lib.resolve()) for path in loaded_paths))
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
