@@ -51,119 +51,6 @@ system_installer = load("vm_system_install", ROOT / "tools/vm-system-install")
 contract = load("parent_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 bootstrap = load("guest_bootstrap", ROOT / "lib/vm/guest-bootstrap.py")
 acceptance = load("system_acceptance", ROOT / "lib/vm/system-acceptance.py")
-profile_ci = load("ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
-
-
-def exercise_profile_asset_probe(instance, artifacts, provision) -> str:
-    """Run the hosted probe source against fixture assets without root or KVM."""
-    payload = {
-        "instance": {
-            name: str(getattr(instance, name)) if isinstance(getattr(instance, name), pathlib.Path)
-            else getattr(instance, name)
-            for name in ("kind", "name", "vm_user", "vm_uid", "vm_gid", "ssh_port",
-                         "proxy_port", "metrics_port", "cpus", "memory_mib")
-        },
-        "paths": {name: str(getattr(instance, name)) for name in
-                  ("disk", "seed", "base_path", "host_key", "qmp_runtime")},
-        "artifacts": artifacts,
-    }
-    provision_path = ROOT / "lib/vm/parent-provision.py"
-    system_vm_path = ROOT / "lib/vm/system-vm.py"
-    helper_source = r'''
-import importlib.machinery, importlib.util, json, os, pathlib, pwd, sys
-from types import SimpleNamespace
-
-def load_extensionless(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("local fixture could not load extensionless helper")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-payload = json.loads(@PAYLOAD@)
-system_vm = load_extensionless("local_probe_system_vm", pathlib.Path(@SYSTEM_VM@))
-instance_data = payload["instance"]
-paths = {key: pathlib.Path(value) for key, value in payload["paths"].items()}
-instance = SimpleNamespace(**instance_data, **paths)
-instance.qmp_socket = instance.qmp_runtime / "qmp.sock"
-mapping = {"accounts": {"vm": {"uid": instance.vm_uid}},
-           "provisioning": {"artifacts": payload["artifacts"]}}
-
-def _load_profile(name, *, owner_uid=None):
-    return None, mapping, instance
-
-def _system_vm():
-    return system_vm
-
-def _service_qemu(_name):
-    provision = load_extensionless("local_probe_parent_provision", pathlib.Path(@PROVISION@))
-    def verify_base(fd, *, expected_path):
-        info = os.fstat(fd)
-        if (not pathlib.Path(expected_path).is_file() or info.st_size == 0
-                or os.readlink(f"/proc/self/fd/{fd}") != expected_path
-                or pathlib.Path(expected_path).stat().st_mode & 0o777 != 0o444):
-            raise RuntimeError("local fixture base descriptor was not opened read-only")
-        return {"fixture": True}
-    provision.verify_approved_profile_base_fd = verify_base
-    system_vm._load_profile_provision = lambda: provision
-    real_open_asset = system_vm._open_qemu_asset
-    def open_fixture_asset(path, **kwargs):
-        if path == instance.base_path:
-            kwargs["uid"] = os.getuid()
-            kwargs["gid"] = os.getgid()
-        return real_open_asset(path, **kwargs)
-    system_vm._open_qemu_asset = open_fixture_asset
-    system_vm._validate_code_lock_fd = lambda _fd: None
-    system_vm._verify_kvm_access = lambda: None
-    system_vm.read_proxy_port = lambda port=None: instance.proxy_port if port is None else port
-    dropped = False
-    identity_events = []
-    def effective_uid():
-        return instance.vm_uid if dropped else 0
-    def setgroups(groups):
-        identity_events.append(("setgroups", tuple(groups)))
-    def setgid(gid):
-        if gid != instance.vm_gid:
-            raise RuntimeError("production launch selected an unexpected primary group")
-        identity_events.append(("setgid", gid))
-    def setuid(uid):
-        nonlocal dropped
-        if uid != instance.vm_uid:
-            raise RuntimeError("production launch selected an unexpected service identity")
-        identity_events.append(("setuid", uid))
-        dropped = True
-    system_vm.os.geteuid = effective_uid
-    system_vm.os.setgroups = setgroups
-    system_vm.os.setgid = setgid
-    system_vm.os.setuid = setuid
-    system_vm.grp.getgrnam = lambda _name: SimpleNamespace(gr_gid=instance.vm_gid)
-    lock_fd = os.open(os.devnull, os.O_RDONLY)
-    try:
-        system_vm.exec_qemu(instance, lock_fd=lock_fd,
-                            profile_artifacts=payload["artifacts"])
-    finally:
-        if [event[0] for event in identity_events] != ["setgroups", "setgid", "setuid"]:
-            raise RuntimeError("production launch did not perform its ordered identity transition")
-        os.close(lock_fd)
-'''
-    helper_source = (helper_source.replace("@PAYLOAD@", repr(json.dumps(payload)))
-                     .replace("@SYSTEM_VM@", repr(str(system_vm_path)))
-                     .replace("@PROVISION@", repr(str(provision_path))))
-    with tempfile.TemporaryDirectory(prefix="profile-asset-probe-") as raw_temp:
-        helper_path = pathlib.Path(raw_temp) / "profile-control"
-        helper_path.write_text(helper_source, encoding="utf-8")
-        helper_path.chmod(0o600)
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", profile_ci.PROFILE_ASSET_PROBE,
-             str(os.getuid()), instance.name, str(helper_path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, timeout=20, check=False)
-    if result.returncode != 0:
-        raise AssertionError(f"local hosted asset probe failed ({result.returncode}):\n{result.stdout}")
-    return result.stdout
 
 
 def cloud_init_result(status, *, return_code=0, extended_status=None,
@@ -648,29 +535,8 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertEqual(len(set(profile_disk_inodes)), 2,
                              "separate profiles must retain distinct overlay files")
             self.assertEqual(len(proxy_listeners), 3)
-            probe_instance, probe_artifacts = profiles[0]
-            probe_output = exercise_profile_asset_probe(
-                probe_instance, probe_artifacts, provision)
-            self.assertIn("profile_asset_open_probe=PASS assets=3 kvm_opened=false",
-                          probe_output)
-            self.assertIn("profile_asset_open_probe_identity=", probe_output)
             for listener in proxy_listeners:
                 listener.close()
-
-    def test_profile_asset_probe_inherits_rendered_production_confinement(self):
-        instance = profile_ci.CONTROL._instance(
-            "ci-profile", os.getuid(), "0" * 40)
-        rendered = profile_ci.CONTROL._expected_unit_text(instance, role="vm").decode("ascii")
-        probe_properties = profile_ci.profile_asset_probe_properties(instance)
-        for line in rendered.splitlines():
-            if line.startswith((
-                    "Type=", "NoNewPrivileges=", "CapabilityBoundingSet=", "DevicePolicy=",
-                    "DeviceAllow=", "PrivateTmp=", "PrivateDevices=", "ProtectHome=",
-                    "ProtectSystem=", "ProtectKernelTunables=", "ProtectKernelModules=",
-                    "ProtectControlGroups=", "RestrictSUIDSGID=", "LockPersonality=",
-                    "RestrictAddressFamilies=", "ReadOnlyPaths=", "ReadWritePaths=")):
-                self.assertIn(f"--property={line}", probe_properties)
-        self.assertIn("--property=RuntimeMaxSec=45s", probe_properties)
 
     def test_qemu_asset_open_rejects_wrong_inode_and_symlink(self):
         uid, gid = os.geteuid(), os.getegid()

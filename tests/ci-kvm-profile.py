@@ -33,115 +33,8 @@ CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PROFILE_STARTED = False
-PROFILE_ASSET_PROBE_EVIDENCE: str | None = None
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
-
-
-PROFILE_ASSET_PROBE = r'''
-import importlib.machinery, importlib.util, json, os, pathlib, re, sys
-helper = pathlib.Path(sys.argv[3])
-name = sys.argv[2]
-loader = importlib.machinery.SourceFileLoader("profile_asset_probe_control", str(helper))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-if spec is None or spec.loader is None:
-    raise RuntimeError("could not load extensionless installed profile helper")
-control = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = control
-spec.loader.exec_module(control)
-owner_uid = int(sys.argv[1])
-_core, mapping, instance = control._load_profile(name, owner_uid=owner_uid)
-lifecycle = control._system_vm()
-print("profile_asset_open_probe_context=" + json.dumps({
-    "euid": os.geteuid(), "egid": os.getegid(), "groups": sorted(os.getgroups()),
-    "process_context": lifecycle._qemu_process_context(),
-    "asset_ancestry": {asset: lifecycle._qemu_path_walk(path) for asset, path in (
-        ("disk", instance.disk), ("base", instance.base_path), ("seed", instance.seed))},
-    "asset_mounts": {asset: lifecycle._qemu_mount_context(path) for asset, path in (
-        ("disk", instance.disk), ("base", instance.base_path), ("seed", instance.seed))},
-}, sort_keys=True), flush=True)
-
-# The real service launch path performs these checks before opening assets. This
-# probe deliberately avoids opening /dev/kvm or requiring a running profile
-# proxy, then intercepts the exact QEMU exec after production preparation.
-lifecycle._verify_kvm_access = lambda: None
-lifecycle.read_proxy_port = lambda port=None: instance.proxy_port if port is None else port
-
-class ProbeReachedExec(Exception):
-    pass
-
-def inspect_qemu_exec(executable, argv):
-    if executable != "/usr/bin/qemu-system-x86_64" or not argv or argv[0] != executable:
-        raise RuntimeError("production launch did not prepare the fixed QEMU executable")
-    descriptors = []
-    for index, argument in enumerate(argv[:-1]):
-        if argument == "-add-fd":
-            key, value = argv[index + 1].split(",", 1)[0].split("=", 1)
-            if key != "fd":
-                raise RuntimeError("production launch emitted an invalid asset descriptor")
-            descriptors.append(int(value))
-    opened_paths = {os.readlink(f"/proc/self/fd/{fd}") for fd in descriptors}
-    expected_paths = {str(instance.disk), str(instance.base_path), str(instance.seed)}
-    if len(descriptors) != 3 or opened_paths != expected_paths:
-        raise RuntimeError("production launch did not pin the expected three profile assets")
-    status = pathlib.Path("/proc/self/status").read_text(encoding="ascii")
-    no_new_privs = re.search(r"(?m)^NoNewPrivs:\s+(\d+)$", status)
-    service = control.pwd.getpwuid(mapping["accounts"]["vm"]["uid"])
-    if (os.geteuid() != service.pw_uid or os.getegid() != service.pw_gid
-            or no_new_privs is None or no_new_privs.group(1) != "1"):
-        raise RuntimeError("production QEMU identity transition or no_new_privs check failed")
-    print("profile_asset_open_probe_identity=" + json.dumps({
-        "euid": os.geteuid(), "egid": os.getegid(), "no_new_privs": True,
-    }, sort_keys=True), flush=True)
-    print("profile_asset_open_probe=PASS assets=3 kvm_opened=false", flush=True)
-    raise ProbeReachedExec
-
-lifecycle.os.execv = inspect_qemu_exec
-try:
-    control._service_qemu(name)
-except ProbeReachedExec:
-    pass
-else:
-    raise RuntimeError("production QEMU service returned without reaching its exec boundary")
-'''
-
-
-def profile_asset_probe_properties(instance) -> tuple[str, ...]:
-    """Reuse the installed production unit's sandbox directives for the probe."""
-    rendered = CONTROL._expected_unit_text(instance, role="vm").decode("ascii")
-    ignored = {
-        "User", "ExecStart", "ExecStartPost", "ExecStop", "Restart", "KillMode",
-        "KillSignal", "TimeoutStartSec", "TimeoutStopSec", "SendSIGKILL",
-    }
-    # The production ExecStart uses systemd's `!` prefix, so its configured
-    # User=owner is intentionally bypassed and the helper starts as root.
-    service_section = False
-    directives: list[str] = []
-    names: set[str] = set()
-    for line in rendered.splitlines():
-        if line.startswith("["):
-            service_section = line == "[Service]"
-            continue
-        if not service_section or not line:
-            continue
-        key, separator, _value = line.partition("=")
-        if not separator:
-            raise RuntimeError("rendered profile service contains an invalid directive")
-        if key not in ignored:
-            directives.append(line)
-            names.add(key)
-    required = {
-        "Type", "NoNewPrivileges", "CapabilityBoundingSet", "DevicePolicy", "DeviceAllow",
-        "PrivateTmp", "PrivateDevices", "ProtectHome", "ProtectSystem",
-        "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups",
-        "RestrictSUIDSGID", "LockPersonality", "RestrictAddressFamilies",
-        "ReadOnlyPaths", "ReadWritePaths",
-    }
-    if not required.issubset(names):
-        raise RuntimeError("rendered profile service omitted required probe confinement")
-    return tuple(f"--property={directive}" for directive in directives) + (
-        "--property=RuntimeMaxSec=45s",
-    )
 
 
 def load_module(name: str, path: pathlib.Path):
@@ -175,29 +68,6 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
-
-
-def probe_provisioned_profile_assets(owner_uid: int) -> None:
-    """Open the real installed profile assets as its QEMU identity, without KVM."""
-    global PROFILE_ASSET_PROBE_EVIDENCE
-    instance = CONTROL._instance(PROFILE_NAME, owner_uid,
-                                 os.environ["GITHUB_SHA"])
-    unit = f"little-mester-profile-asset-probe-{os.getpid()}"
-    properties = profile_asset_probe_properties(instance)
-    print("profile_asset_open_probe_namespace_source=production-profile-vm-unit",
-          flush=True)
-    try:
-        result = run(["/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--system", "--wait",
-                      "--pipe", "--collect", f"--unit={unit}", *properties, "--",
-                      "/usr/bin/python3", "-I", "-c", PROFILE_ASSET_PROBE,
-                      str(owner_uid), PROFILE_NAME, str(CONTROL_HELPER)], timeout=60)
-    except BaseException as error:
-        PROFILE_ASSET_PROBE_EVIDENCE = SINGLETON_CI.sanitize_diagnostic_output(
-            str(error))[-8192:]
-        raise
-    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
-    PROFILE_ASSET_PROBE_EVIDENCE = SINGLETON_CI.sanitize_diagnostic_output(
-        output or "profile_asset_open_probe=PASS").replace("\r", " ")[:8192]
 
 
 def assert_absent(path: pathlib.Path) -> None:
@@ -346,11 +216,6 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         message = message.replace("\r", " ").replace("\n", " ")[:512]
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
-    if PROFILE_ASSET_PROBE_EVIDENCE is not None:
-        lines.append("profile_asset_open_probe_evidence=BEGIN")
-        lines.append(PROFILE_ASSET_PROBE_EVIDENCE)
-        lines.append("profile_asset_open_probe_evidence=END")
-
     if not PROFILE_STARTED and failure is not None:
         # Installation and enrollment failures happen before any profile unit
         # exists. Avoid unrelated host probes, but always leave a useful,
@@ -512,11 +377,9 @@ def qualification() -> None:
                 "named profile did not publish a ready mapping pinned to the exact candidate")
         print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB")
 
-        # Exercise the actual production-provisioned disk, approved base, seed,
-        # and host keys through the shared asset opener in a matching systemd
-        # filesystem namespace. This deliberately does not open /dev/kvm.
-        probe_provisioned_profile_assets(owner_uid)
-
+        # Let the real profile services exercise shared launch preparation:
+        # profile up starts the proxy and opens the pinned assets as the actual
+        # QEMU identity inside the installed systemd unit before exec.
         global PROFILE_STARTED
         PROFILE_STARTED = True
         run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME], timeout=1050, env=env)
