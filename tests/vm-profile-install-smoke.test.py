@@ -276,7 +276,8 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             provision = helper._provision()
             self.assertEqual(approved_base_sha, provision.IMAGE_SHA256)
             provision._validate_host_tool("/usr/bin/true")
-            qemu = helper._qemu()
+            qemu = helper._load_module(
+                "profile_install_smoke_parent_qemu", helper._lib_path("parent-qemu.py"))
             system_vm = helper._system_vm()
 
         self.assertEqual(pathlib.Path(helper.__file__).resolve(), self.helper_path.resolve())
@@ -288,7 +289,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             "vm-stage-reporting.py",
         }
         self.assertTrue(callable(qemu.build_system_qemu_argv))
-        self.assertTrue(callable(system_vm.qemu_argv))
+        self.assertTrue(callable(system_vm.prepare_qemu_launch))
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
         self.assertTrue(all(path.is_relative_to(self.fixed_lib.resolve()) for path in loaded_paths))
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))

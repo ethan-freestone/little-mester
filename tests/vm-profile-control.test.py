@@ -348,6 +348,34 @@ class RequestTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(seed_info.st_mode), 0o600)
             self.assertEqual(instance.seed.read_bytes(), b"test-iso")
 
+    def test_profile_lock_uses_the_shared_lifecycle_lock_and_translates_refusal(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        class Lifecycle:
+            Refused = LifecycleRefused
+
+            def __init__(self, error=None):
+                self.error = error
+                self.calls = []
+
+            def take_code_lock(self, *, exclusive=False):
+                self.calls.append(exclusive)
+                if self.error is not None:
+                    raise self.error
+                return 64
+
+        lifecycle = Lifecycle()
+        with mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle):
+            self.assertEqual(CONTROL._take_code_lock(exclusive=True), 64)
+        self.assertEqual(lifecycle.calls, [True])
+
+        lifecycle = Lifecycle(LifecycleRefused("code-update lock is busy"))
+        with (mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+              self.assertRaisesRegex(CONTROL.Refused, "code-update lock is busy")):
+            CONTROL._take_code_lock()
+        self.assertEqual(lifecycle.calls, [False])
+
     def test_qemu_service_acquires_exclusive_lock_before_loading_mapping(self):
         order = []
         lock_fd = os.open(os.devnull, os.O_RDONLY)
@@ -366,6 +394,33 @@ class RequestTests(unittest.TestCase):
               self.assertRaises(CONTROL.Refused)):
             CONTROL._service_qemu("dev")
         self.assertEqual(order, [("lock", True), ("mapping", None)])
+        with self.assertRaises(OSError):
+            os.fstat(lock_fd)
+
+    def test_qemu_service_translates_shared_lifecycle_refusal_and_closes_lock(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        class Lifecycle:
+            Refused = LifecycleRefused
+
+            @staticmethod
+            def exec_qemu(instance, *, lock_fd, profile_artifacts):
+                raise LifecycleRefused("profile QEMU assets are inaccessible")
+
+        lock_fd = os.open(os.devnull, os.O_RDONLY)
+        mapping = {"provisioning": {"artifacts": {"disk": {"inode": 7}}}}
+        instance = SimpleNamespace(vm_unit="profile-vm.service", proxy_unit="profile-proxy.service")
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fd) as take_lock,
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+              mock.patch.object(CONTROL, "_system_vm", return_value=Lifecycle),
+              self.assertRaisesRegex(CONTROL.Refused, "profile QEMU assets are inaccessible")):
+            CONTROL._service_qemu("dev")
+        take_lock.assert_called_once_with(exclusive=True)
         with self.assertRaises(OSError):
             os.fstat(lock_fd)
 

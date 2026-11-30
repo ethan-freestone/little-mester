@@ -2,13 +2,12 @@
 """Small signed host control plane for one named persistent VM profile.
 
 The fixed helper owns profile metadata and lifecycle effects. Profile QEMU is
-started only after the protected v2 mapping and each backing descriptor have
-been revalidated; the existing singleton launcher is not modified.
+started through the shared system VM launcher after the protected v2 mapping
+and each backing descriptor have been revalidated.
 """
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -87,10 +86,6 @@ def _core():
 
 def _provision():
     return _load_module("profile_control_provision_runtime", _lib_path("parent-provision.py"))
-
-
-def _qemu():
-    return _load_module("profile_control_qemu_runtime", _lib_path("parent-qemu.py"))
 
 
 def _system_vm():
@@ -259,29 +254,11 @@ def _require_owner(caller_uid: int) -> None:
 
 
 def _take_code_lock(*, exclusive: bool = False) -> int:
+    lifecycle = _system_vm()
     try:
-        control_gid = grp.getgrnam("lm-vm-control").gr_gid
-        fd = os.open(CODE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except (KeyError, OSError) as error:
-        raise Refused("fixed VM code-update lock is unavailable") from error
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0
-                or info.st_gid != control_gid or stat.S_IMODE(info.st_mode) != 0o660):
-            raise Refused("fixed VM code-update lock identity is unsafe")
-        try:
-            lock = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            fcntl.flock(fd, lock | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            detail = ("profile VM admission is blocked by another fixed VM runtime or code update"
-                      if exclusive else "profile operation is blocked by a fixed-code update")
-            raise Refused(detail) from error
-        if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
-            raise Refused("profile operation is blocked by an incomplete fixed-code update")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        return lifecycle.take_code_lock(exclusive=exclusive)
+    except lifecycle.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def _runtime_manifest(runtime_sha: str) -> str:
@@ -800,75 +777,23 @@ def _load_profile(name: str, *, owner_uid: int | None = None):
     return core, mapping, instance
 
 
-def _verify_artifacts(core, mapping: dict, instance) -> tuple[int, int, int]:
-    provision = _provision()
+def _verify_owner_ssh_artifacts(mapping: dict, instance) -> None:
+    """Verify owner-private SSH material outside the capability-limited VM unit."""
     artifacts = mapping["provisioning"]["artifacts"]
-    vm = mapping["accounts"]["vm"]
     owner_uid = mapping["owner_uid"]
     owner = pwd.getpwuid(owner_uid)
-    fds: list[int] = []
-    try:
-        disk_fd = os.open(instance.disk, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-        fds.append(disk_fd)
-        base_fd = os.open(instance.base_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        fds.append(base_fd)
-        seed_fd = os.open(instance.seed, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        fds.append(seed_fd)
-        disk = artifacts["disk"]
-        overlay = provision.inspect_profile_overlay_fd(
-            disk_fd, expected_base=str(instance.base_path),
-            expected_identity=(disk["device"], disk["inode"]), expected_uid=vm["uid"])
-        if (overlay["virtual_size"] != disk["virtual_size"]
-                or not 0 < overlay["allocated_bytes"] < overlay["virtual_size"]):
-            raise Refused("profile overlay geometry or allocation differs from its v2 contract")
-        provision.verify_approved_profile_base_fd(
-            base_fd, expected_path=str(instance.base_path))
-        for fd, artifact, uid, gid, mode in (
-                (disk_fd, disk, vm["uid"], vm["gid"], 0o600),
-                (base_fd, None, 0, 0, 0o444),
-                (seed_fd, artifacts["seed"], vm["uid"], vm["gid"], 0o600)):
-            info = os.fstat(fd)
-            access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-            expected_access = os.O_RDWR if fd == disk_fd else os.O_RDONLY
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
-                    or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
-                    or access != expected_access):
-                raise Refused("profile QEMU artifact descriptor has unsafe identity or access")
-            if artifact is not None and (info.st_dev, info.st_ino) != (artifact["device"], artifact["inode"]):
-                raise Refused("profile QEMU artifact identity differs from protected metadata")
-        if _sha256_fd(seed_fd) != artifacts["seed"]["sha256"]:
-            raise Refused("profile cloud-init seed digest differs from protected metadata")
-        # Revalidate all credential identities without returning their bytes.
-        _require_regular(instance.host_key, uid=vm["uid"], gid=vm["gid"], mode=0o600,
-                         identity=(artifacts["host_private"]["device"],
-                                   artifacts["host_private"]["inode"]))
-        _require_regular(pathlib.Path(str(instance.host_key) + ".pub"), uid=vm["uid"],
-                         gid=vm["gid"], mode=0o644,
-                         identity=(artifacts["host_public"]["device"],
-                                   artifacts["host_public"]["inode"]),
-                         digest=artifacts["host_public"]["sha256"])
-        _require_regular(instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-                         identity=(artifacts["client_private"]["device"],
-                                   artifacts["client_private"]["inode"]))
-        _require_regular(pathlib.Path(str(instance.control_key) + ".pub"), uid=owner_uid,
-                         gid=owner.pw_gid, mode=0o644,
-                         identity=(artifacts["client_public"]["device"],
-                                   artifacts["client_public"]["inode"]),
-                         digest=artifacts["client_public"]["sha256"])
-        _require_regular(instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-                         identity=(artifacts["known_hosts"]["device"],
-                                   artifacts["known_hosts"]["inode"]),
-                         digest=artifacts["known_hosts"]["sha256"])
-        for fd in fds:
-            os.set_inheritable(fd, True)
-        return disk_fd, base_fd, seed_fd  # caller closes only if it does not exec
-    except BaseException:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise
+    _require_regular(instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+                     identity=(artifacts["client_private"]["device"],
+                               artifacts["client_private"]["inode"]))
+    _require_regular(pathlib.Path(str(instance.control_key) + ".pub"), uid=owner_uid,
+                     gid=owner.pw_gid, mode=0o644,
+                     identity=(artifacts["client_public"]["device"],
+                               artifacts["client_public"]["inode"]),
+                     digest=artifacts["client_public"]["sha256"])
+    _require_regular(instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+                     identity=(artifacts["known_hosts"]["device"],
+                               artifacts["known_hosts"]["inode"]),
+                     digest=artifacts["known_hosts"]["sha256"])
 
 
 def _ensure_runtime_dirs(instance) -> None:
@@ -1053,41 +978,19 @@ def _service_qemu(name: str) -> None:
     # mutually exclusive and also pins the fixed helper/runtime while the
     # mapping, runtime manifest, units, and QEMU inputs are revalidated.
     lock_fd = _take_code_lock(exclusive=True)
-    fds: tuple[int, ...] = ()
     try:
-        core, mapping, instance = _load_profile(name)
+        _core, mapping, instance = _load_profile(name)
         _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
         _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
-        fds = _verify_artifacts(core, mapping, instance)
-        disk_fd, base_fd, seed_fd = fds
-        vm_user = pwd.getpwnam(instance.vm_user)
         _ensure_runtime_dirs(instance)
-        if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
-            raise Refused("preserving pre-existing profile QMP socket evidence")
-        # The profile's port marker is private to its proxy account. systemd's
-        # proxy ExecStartPost already validates that marker as that identity;
-        # repeat only the singleton's fixed loopback-listener probe here.
-        _wait_proxy_ready(instance, check_port_file=False)
-        builder = _qemu()
-        argv = builder.build_system_qemu_argv(
-            executable="/usr/bin/qemu-system-x86_64", disk_path=None, seed_iso=None,
-            ssh_port=instance.ssh_port, proxy_port=instance.proxy_port,
-            qmp_socket=str(instance.qmp_socket), vm_name=instance.name,
-            disk_fd=disk_fd, base_fd=base_fd, seed_fd=seed_fd,
-            cpus=instance.cpus, memory_mib=instance.memory_mib,
-            metrics_port=instance.metrics_port)
-        os.set_inheritable(lock_fd, True)
-        _drop_privileges(vm_user, [grp.getgrnam("kvm").gr_gid])
-        os.environ.clear()
-        os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
-                           "LANG": "C", "LC_ALL": "C"})
-        os.execv(argv[0], argv)
+        lifecycle = _system_vm()
+        try:
+            lifecycle.exec_qemu(
+                instance, lock_fd=lock_fd,
+                profile_artifacts=mapping["provisioning"]["artifacts"])
+        except lifecycle.Refused as error:
+            raise Refused(str(error)) from error
     except BaseException:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         try:
             os.close(lock_fd)
         except OSError:
@@ -1357,6 +1260,7 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
         _ensure_runtime_dirs(instance)
         _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
         _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
+        _verify_owner_ssh_artifacts(mapping, instance)
         _prepare_guest_readiness_credentials(instance, mapping)
         try:
             result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
@@ -1384,9 +1288,7 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
     if operation == "ssh":
         if vm_state != "active":
             raise Refused("named profile VM must be active before SSH")
-        fds = _verify_artifacts(core, mapping, instance)
-        for fd in fds:
-            os.close(fd)
+        _verify_owner_ssh_artifacts(mapping, instance)
         staged_dir, staged_key, staged_known, owner = _stage_owner_ssh(instance, caller_uid)
         tty = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
         try:
@@ -1463,7 +1365,8 @@ def main(argv: list[str] | None = None) -> int:
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 if argv[1] == "qemu":
                     _service_qemu(argv[2])
-                elif argv[1] == "proxy":
+                    return 2
+                if argv[1] == "proxy":
                     _service_proxy(argv[2])
                     return 2
                 _service_proxy_ready(argv[2])

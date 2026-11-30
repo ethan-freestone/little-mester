@@ -52,7 +52,7 @@ def _network_args(*, ssh_port: int, restricted: bool,
             "-device", "virtio-net-pci,netdev=net0"]
 
 
-def _profile_fd(fd: int, *, label: str, access: int, mode: int) -> tuple[int, int]:
+def _qemu_fd(fd: int, *, label: str, access: int, mode: int) -> tuple[int, int]:
     if type(fd) is not int or fd < 3:
         raise ValueError(f"{label} descriptor must be an open non-standard file descriptor")
     try:
@@ -128,55 +128,62 @@ def build_qemu_argv(*, executable: str, seed_iso: str, ssh_port: int, proxy_port
     ]
 
 
-def build_system_qemu_argv(*, executable: str, disk_path: str | None, seed_iso: str | None,
-                           ssh_port: int, proxy_port: int, qmp_socket: str,
-                           vm_name: str, virtiofs_socket: str | None = None,
-                           disk_fd: int | None = None, base_fd: int | None = None,
+def build_system_qemu_argv(*, executable: str, disk_fd: int, seed_fd: int,
+                           seed_mode: int, ssh_port: int, proxy_port: int,
+                           qmp_socket: str, vm_name: str,
+                           virtiofs_socket: str | None = None,
+                           base_fd: int | None = None,
                            cpus: int = 2, memory_mib: int = 4096,
-                           metrics_port: int = 32129, seed_fd: int | None = None) -> list[str]:
-    """Build fixed-instance QEMU argv, optionally binding an overlay to exact FDs.
+                           metrics_port: int = 32129) -> list[str]:
+    """Build the shared system/profile QEMU argv from already-open asset FDs.
 
-    With no FDs, the fixed singleton keeps its established direct disk path and
-    block graph. Profile callers pass the already-open overlay and approved base
-    descriptors; QEMU then receives no backing path from the mutable overlay
-    header and can only use the explicitly wired read-only base node.
+    Both fixed and named instances pass their disk and seed descriptors. Named
+    profiles additionally pass the pinned read-only base descriptor, so QEMU
+    never reopens an overlay's mutable backing path.
     """
     if (not isinstance(executable, str) or not executable.startswith("/")
             or os.path.realpath(executable) != executable):
         raise ValueError("QEMU executable must be an absolute canonical path")
-    profile_fds = disk_fd is not None or base_fd is not None or seed_fd is not None
-    if profile_fds and (disk_fd is None or base_fd is None or seed_fd is None):
-        raise ValueError("profile overlay, approved base, and seed descriptors must be supplied together")
-    handoff_fds: tuple[int, ...] = ()
-    if disk_fd is None:
-        disk_paths = (("system disk", disk_path),)
-        seed_args = _virtio_scsi_seed(seed_iso) if seed_fd is None else None
+    if (type(disk_fd) is not int or type(seed_fd) is not int
+            or seed_mode not in (0o600, 0o640)):
+        raise ValueError("QEMU disk and seed descriptors or seed mode are invalid")
+    if base_fd is not None and type(base_fd) is not int:
+        raise ValueError("approved base descriptor is invalid")
+    if base_fd is None:
+        identities = (
+            _qemu_fd(disk_fd, label="system disk", access=os.O_RDWR, mode=0o600),
+            _qemu_fd(seed_fd, label="system seed", access=os.O_RDONLY, mode=seed_mode),
+        )
+        if len(set(identities)) != 2:
+            raise ValueError("system disk and seed must be distinct files")
+        handoff_fds = (disk_fd, seed_fd)
+        seed_set = 2
+        seed_opaque = "system-seed"
+        seed_args = [
+            "-add-fd", f"fd={seed_fd},set={seed_set},opaque={seed_opaque}",
+            "-drive", f"file=/dev/fdset/{seed_set},format=raw,if=none,id=cloud,readonly=on",
+            "-device", "virtio-scsi-pci,id=scsi0", "-device", "scsi-cd,drive=cloud",
+        ]
         block_graph = [
-            "-blockdev", f"driver=file,node-name=system-file,filename={disk_path},locking=on,auto-read-only=off",
+            "-add-fd", f"fd={disk_fd},set=1,opaque=system-disk",
+            "-blockdev", "driver=file,node-name=system-file,filename=/dev/fdset/1,locking=on,auto-read-only=off",
             "-blockdev", "driver=qcow2,node-name=system-qcow2,file=system-file,auto-read-only=off",
             "-device", "virtio-blk-pci,drive=system-qcow2",
         ]
     else:
-        if any(type(fd) is not int or fd < 3 for fd in (disk_fd, base_fd, seed_fd)):
-            raise ValueError("profile QEMU descriptors must be open non-standard file descriptors")
-        if len({disk_fd, base_fd, seed_fd}) != 3:
-            raise ValueError("profile overlay, approved base, and seed descriptors must be distinct")
-        if disk_path is not None:
-            raise ValueError("profile QEMU launch must use its verified overlay descriptor, not a path")
-        if seed_iso is not None:
-            raise ValueError("profile QEMU launch must use its verified seed descriptor, not a path")
         identities = (
-            _profile_fd(disk_fd, label="profile overlay", access=os.O_RDWR, mode=0o600),
-            _profile_fd(base_fd, label="approved base", access=os.O_RDONLY, mode=0o444),
-            _profile_fd(seed_fd, label="profile seed", access=os.O_RDONLY, mode=0o600),
+            _qemu_fd(disk_fd, label="profile overlay", access=os.O_RDWR, mode=0o600),
+            _qemu_fd(base_fd, label="approved base", access=os.O_RDONLY, mode=0o444),
+            _qemu_fd(seed_fd, label="profile seed", access=os.O_RDONLY, mode=seed_mode),
         )
         if len(set(identities)) != 3:
             raise ValueError("profile overlay, approved base, and seed must be distinct files")
         handoff_fds = (disk_fd, base_fd, seed_fd)
-        disk_paths = ()
+        seed_set = 3
+        seed_opaque = "profile-seed"
         seed_args = [
-            "-add-fd", f"fd={seed_fd},set=3,opaque=profile-seed",
-            "-drive", "file=/dev/fdset/3,format=raw,if=none,id=cloud,readonly=on",
+            "-add-fd", f"fd={seed_fd},set={seed_set},opaque={seed_opaque}",
+            "-drive", f"file=/dev/fdset/{seed_set},format=raw,if=none,id=cloud,readonly=on",
             "-device", "virtio-scsi-pci,id=scsi0", "-device", "scsi-cd,drive=cloud",
         ]
         block_graph = [
@@ -188,13 +195,6 @@ def build_system_qemu_argv(*, executable: str, disk_path: str | None, seed_iso: 
             "-blockdev", "driver=qcow2,node-name=profile-overlay-qcow2,file=profile-overlay-file,backing=profile-base-qcow2,auto-read-only=off",
             "-device", "virtio-blk-pci,drive=profile-overlay-qcow2",
         ]
-    path_inputs = list(disk_paths)
-    if seed_fd is None:
-        path_inputs.append(("cloud-init seed", seed_iso))
-    for label, path in path_inputs:
-        if (not isinstance(path, str) or not path.startswith("/")
-                or any(character in path for character in ("\0", "\n", "\r", ","))):
-            raise ValueError(f"{label} path is not safe for QEMU option encoding")
     if (not isinstance(qmp_socket, str) or not qmp_socket.startswith("/")
             or any(character in qmp_socket for character in "\0\n,\r")
             or len(os.fsencode(qmp_socket)) > 100):

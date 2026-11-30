@@ -119,6 +119,42 @@ def _require_fixed_file(path: pathlib.Path, *, uid: int, mode: int,
     return info
 
 
+def _validate_code_lock_fd(fd: int) -> None:
+    try:
+        control_gid = grp.getgrnam(CONTROL_GROUP).gr_gid
+        info = os.fstat(fd)
+        access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    except (KeyError, OSError) as error:
+        raise Refused("fixed code-update lock descriptor is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != 0 or info.st_gid != control_gid
+            or stat.S_IMODE(info.st_mode) != 0o660 or access != os.O_RDWR):
+        raise Refused("fixed code-update lock identity is unsafe")
+
+
+def take_code_lock(*, exclusive: bool = False) -> int:
+    """Open and retain the protected lifecycle lock for a service or profile."""
+    if os.geteuid() != 0 or type(exclusive) is not bool:
+        raise Refused("fixed code-update lock requires a root service request")
+    try:
+        fd = os.open(CODE_UPDATE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("fixed VM code-update lock is unavailable") from error
+    try:
+        _validate_code_lock_fd(fd)
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("fixed VM lifecycle is blocked by another runtime or code update") from error
+        if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
+            raise Refused("fixed VM lifecycle is blocked by an incomplete code update")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _verify_kvm_access() -> None:
     try:
         kvm_gid = grp.getgrnam(KVM_GROUP).gr_gid
@@ -169,21 +205,12 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
         kvm_gid = grp.getgrnam(KVM_GROUP).gr_gid if kind == "qemu" else None
     except KeyError as error:
         raise Refused("fixed locked service identity is unavailable") from error
-    fd = os.open(CODE_UPDATE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = take_code_lock()
     try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0
-                or info.st_gid != control_gid or stat.S_IMODE(info.st_mode) != 0o660):
-            raise Refused("fixed code-update lock identity is unsafe")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise Refused("fixed service start is blocked by code update/rollback") from error
-        if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
-            raise Refused("fixed service start is blocked by incomplete code update/rollback")
-        groups = [control_gid] if kind in ("qemu", "workspace") else []
-        if kvm_gid is not None:
-            groups.append(kvm_gid)
+        if kind == "qemu":
+            exec_qemu(INSTANCE, lock_fd=fd)
+            return
+        groups = [control_gid] if kind == "workspace" else []
         os.setgroups(sorted(set(groups)))
         os.setgid(service.pw_gid)
         os.setuid(service.pw_uid)
@@ -191,9 +218,7 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
             _set_no_new_privs()
         elif kind != "workspace":
             raise Refused("locked service role has no explicit no_new_privs policy")
-        if kind == "qemu":
-            argv = qemu_argv()
-        elif kind == "proxy":
+        if kind == "proxy":
             argv = ["/usr/bin/python3", "-I", str(pathlib.Path(__file__).with_name("proxy.py")),
                     "--port-file", str(PROXY_PORT_FILE), "--port", str(PROXY_PORT)]
         elif kind == "workspace":
@@ -220,30 +245,213 @@ def _validate_runtime_directory(path: pathlib.Path = QMP_RUNTIME, *,
         raise Refused("QMP RuntimeDirectory must be private to the dedicated VM service identity")
 
 
-def qemu_argv() -> list[str]:
-    """Construct the system unit's fixed direct-QEMU argv for validation."""
-    _verify_kvm_access()
-    uid = os.geteuid()
-    _require_fixed_file(DISK, uid=uid, mode=0o600)
-    _require_fixed_file(SEED, uid=0, mode=0o640, group=SERVICE_USER)
-    _validate_runtime_directory()
-    _verify_workspace_share()
-    if QMP_SOCKET_PATH.exists() or QMP_SOCKET_PATH.is_symlink():
-        raise Refused("preserving pre-existing QMP socket evidence")
-    proxy = read_proxy_port()
-    module_path = pathlib.Path(__file__).with_name("parent-qemu.py")
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("system_parent_qemu", module_path)
+def _open_qemu_asset(path: pathlib.Path, *, uid: int, gid: int, mode: int,
+                     access: int, identity: tuple[int, int] | None = None,
+                     require_group_access: bool = False) -> int:
+    try:
+        fd = os.open(path, access | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"QEMU asset is inaccessible to its service identity: {path.name}") from error
+    try:
+        info = os.fstat(fd)
+        access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+        opened_path = os.readlink(f"/proc/self/fd/{fd}")
+        group_access = gid == os.getegid() or gid in os.getgroups()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != uid or info.st_gid != gid
+                or stat.S_IMODE(info.st_mode) != mode or access_mode != access
+                or opened_path != str(path)
+                or (identity is not None and (info.st_dev, info.st_ino) != identity)
+                or (require_group_access and not group_access)):
+            raise Refused(f"QEMU asset identity, access, or pin is unsafe: {path.name}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _load_profile_provision():
+    module_path = pathlib.Path(__file__).with_name("parent-provision.py")
+    spec = importlib.util.spec_from_file_location("system_profile_provision", module_path)
     if spec is None or spec.loader is None:
-        raise Refused("shared QEMU argv builder is unavailable")
+        raise Refused("profile QEMU asset verifier is unavailable")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return module.build_system_qemu_argv(
-        executable="/usr/bin/qemu-system-x86_64", disk_path=str(DISK), seed_iso=str(SEED),
-        ssh_port=SSH_PORT, proxy_port=proxy, qmp_socket=str(QMP_SOCKET_PATH),
-        vm_name=INSTANCE.name, virtiofs_socket=str(WORKSPACE_SOCKET),
-        cpus=INSTANCE.cpus, memory_mib=INSTANCE.memory_mib,
-        metrics_port=INSTANCE.metrics_port)
+    return module
+
+
+def _open_profile_qemu_assets(instance, artifacts: dict,
+                              service: pwd.struct_passwd) -> tuple[int, int, int]:
+    provision = _load_profile_provision()
+    opened: list[int] = []
+    try:
+        disk = artifacts["disk"]
+        seed = artifacts["seed"]
+        disk_fd = _open_qemu_asset(
+            instance.disk, uid=service.pw_uid, gid=service.pw_gid, mode=0o600,
+            access=os.O_RDWR, identity=(disk["device"], disk["inode"]))
+        opened.append(disk_fd)
+        base_fd = _open_qemu_asset(
+            instance.base_path, uid=0, gid=0, mode=0o444, access=os.O_RDONLY)
+        opened.append(base_fd)
+        seed_fd = _open_qemu_asset(
+            instance.seed, uid=service.pw_uid, gid=service.pw_gid, mode=0o600,
+            access=os.O_RDONLY, identity=(seed["device"], seed["inode"]))
+        opened.append(seed_fd)
+
+        overlay = provision.inspect_profile_overlay_fd(
+            disk_fd, expected_base=str(instance.base_path),
+            expected_identity=(disk["device"], disk["inode"]),
+            expected_uid=service.pw_uid)
+        if (overlay["virtual_size"] != disk["virtual_size"]
+                or not 0 < overlay["allocated_bytes"] < overlay["virtual_size"]):
+            raise Refused("profile overlay geometry or allocation differs from its protected pin")
+        provision.verify_approved_profile_base_fd(
+            base_fd, expected_path=str(instance.base_path))
+        if _sha256_open_fd(provision, seed_fd) != seed["sha256"]:
+            raise Refused("profile cloud-init seed digest differs from its protected pin")
+
+        for name, mode in (("host_private", 0o600), ("host_public", 0o644)):
+            record = artifacts[name]
+            fd = _open_qemu_asset(
+                instance.host_key if name == "host_private"
+                else pathlib.Path(str(instance.host_key) + ".pub"),
+                uid=service.pw_uid, gid=service.pw_gid, mode=mode,
+                access=os.O_RDONLY, identity=(record["device"], record["inode"]))
+            try:
+                if "sha256" in record and _sha256_open_fd(provision, fd) != record["sha256"]:
+                    raise Refused("profile host public key differs from its protected pin")
+            finally:
+                os.close(fd)
+        return disk_fd, base_fd, seed_fd
+    except provision.Refused as error:
+        for fd in opened:
+            os.close(fd)
+        raise Refused(f"profile QEMU asset verification failed: {error}") from error
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+
+
+def _sha256_open_fd(provision, fd: int) -> str:
+    return provision._sha256_fd(fd)
+
+
+def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = None
+                        ) -> tuple[list[str], tuple[int, ...]]:
+    """Validate launch policy and open every QEMU asset as its VM identity."""
+    if instance.kind not in ("singleton", "profile"):
+        raise Refused("unsupported QEMU instance kind")
+    if (instance.kind == "singleton") != (profile_artifacts is None):
+        raise Refused("QEMU asset pins do not match the selected instance kind")
+    try:
+        service = pwd.getpwnam(instance.vm_user)
+    except KeyError as error:
+        raise Refused("QEMU service identity is unavailable") from error
+    if (service.pw_uid == 0 or os.geteuid() != service.pw_uid
+            or os.getegid() != service.pw_gid
+            or (instance.vm_uid is not None and instance.vm_uid != service.pw_uid)
+            or (instance.vm_gid is not None and instance.vm_gid != service.pw_gid)):
+        raise Refused("QEMU preparation must run as the mapped VM service identity")
+
+    _verify_kvm_access()
+    _validate_runtime_directory(instance.qmp_runtime, service_uid=service.pw_uid)
+    if instance.kind == "singleton":
+        _verify_workspace_share()
+    try:
+        if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
+            raise Refused("preserving pre-existing QMP socket evidence")
+    except OSError as error:
+        raise Refused("private QMP runtime is inaccessible to its VM identity") from error
+    proxy = read_proxy_port(instance.proxy_port)
+
+    opened: tuple[int, ...] = ()
+    try:
+        if instance.kind == "singleton":
+            disk_fd = _open_qemu_asset(
+                instance.disk, uid=service.pw_uid, gid=service.pw_gid,
+                mode=0o600, access=os.O_RDWR)
+            opened = (disk_fd,)
+            seed_gid = grp.getgrnam(service.pw_name).gr_gid
+            seed_fd = _open_qemu_asset(
+                instance.seed, uid=0, gid=seed_gid, mode=0o640,
+                access=os.O_RDONLY, require_group_access=True)
+            opened = (*opened, seed_fd)
+            base_fd = None
+            seed_mode = 0o640
+        else:
+            if not isinstance(profile_artifacts, dict) or instance.base_path is None:
+                raise Refused("profile QEMU asset pins are incomplete")
+            disk_fd, base_fd, seed_fd = _open_profile_qemu_assets(
+                instance, profile_artifacts, service)
+            opened = (disk_fd, base_fd, seed_fd)
+            seed_mode = 0o600
+
+        module_path = pathlib.Path(__file__).with_name("parent-qemu.py")
+        spec = importlib.util.spec_from_file_location("system_parent_qemu", module_path)
+        if spec is None or spec.loader is None:
+            raise Refused("shared QEMU argv builder is unavailable")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        argv = builder.build_system_qemu_argv(
+            executable="/usr/bin/qemu-system-x86_64", disk_fd=disk_fd,
+            base_fd=base_fd, seed_fd=seed_fd, seed_mode=seed_mode,
+            ssh_port=instance.ssh_port, proxy_port=proxy,
+            qmp_socket=str(instance.qmp_socket), vm_name=instance.name,
+            virtiofs_socket=(str(instance.workspace_socket)
+                             if instance.kind == "singleton" else None),
+            cpus=instance.cpus, memory_mib=instance.memory_mib,
+            metrics_port=instance.metrics_port)
+        return argv, opened
+    except BaseException:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def exec_qemu(instance=INSTANCE, *, lock_fd: int,
+              profile_artifacts: dict | None = None) -> None:
+    """Drop to an instance's fixed VM identity, prepare by descriptor, exec."""
+    if os.geteuid() != 0:
+        raise Refused("QEMU service launch must be invoked by its fixed systemd unit")
+    _validate_code_lock_fd(lock_fd)
+    try:
+        service = pwd.getpwnam(instance.vm_user)
+        kvm_gid = grp.getgrnam(KVM_GROUP).gr_gid
+        supplementary = [kvm_gid]
+        if instance.kind == "singleton":
+            supplementary.append(grp.getgrnam(CONTROL_GROUP).gr_gid)
+    except KeyError as error:
+        raise Refused("QEMU service identity or device group is unavailable") from error
+    if (service.pw_uid == 0
+            or (instance.vm_uid is not None and instance.vm_uid != service.pw_uid)
+            or (instance.vm_gid is not None and instance.vm_gid != service.pw_gid)):
+        raise Refused("QEMU service identity differs from its protected instance")
+    os.setgroups(sorted(set(supplementary)))
+    os.setgid(service.pw_gid)
+    os.setuid(service.pw_uid)
+    _set_no_new_privs()
+    argv: list[str] = []
+    descriptors: tuple[int, ...] = ()
+    try:
+        argv, descriptors = prepare_qemu_launch(
+            instance, profile_artifacts=profile_artifacts)
+        os.set_inheritable(lock_fd, True)
+        os.environ.clear()
+        os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
+                           "LANG": "C", "LC_ALL": "C"})
+        os.execv(argv[0], argv)
+    finally:
+        for fd in descriptors:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _verify_workspace_share() -> None:
@@ -1483,7 +1691,9 @@ def main() -> int:
             _proxy_ready()
             return 0
         if args.action == "check":
-            qemu_argv()
+            _argv, descriptors = prepare_qemu_launch()
+            for descriptor in descriptors:
+                os.close(descriptor)
             return 0
         if args.action == "guest-ready":
             _qemu_guest_ready()

@@ -15,10 +15,13 @@ import io
 import json
 import os
 import pathlib
+import pwd
 import re
 import shlex
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -26,6 +29,7 @@ import textwrap
 import time
 import unittest
 import urllib.request
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -212,94 +216,283 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("SupplementaryGroups=kvm lm-vm-control", unit)
         self.assertIn("ReadWritePaths=/var/lib/little-mester-vm/disk.qcow2 /run/little-mester-vm", unit)
         self.assertNotIn("parent-supervisor", unit)
-        with mock.patch.object(vm, "_verify_kvm_access"), \
-             mock.patch.object(vm, "_require_fixed_file"), \
-             mock.patch.object(vm, "_validate_runtime_directory"), \
-             mock.patch.object(vm, "_verify_workspace_share"), \
-             mock.patch.object(vm, "read_proxy_port", return_value=vm.PROXY_PORT):
-            expected = vm.qemu_argv()
-        self.assertTrue(expected[0].endswith("qemu-system-x86_64"))
-        self.assertIn("-blockdev", expected)
+        helper = (ROOT / "lib/vm/system-vm.py").read_text()
+        self.assertIn("def prepare_qemu_launch", helper)
+        self.assertIn("def exec_qemu", helper)
 
     def test_fixed_service_launcher_holds_shared_lock_across_exec(self):
-        class ExecReached(Exception):
+        class LaunchReached(Exception):
             pass
 
-        def record_exec(*args):
-            events.append("exec")
-            raise ExecReached
-
-        def record_event(event):
-            return lambda *args: events.append(event)
-
         control_gid, kvm_gid = 5150, 5151
-        lock_stat = type("Stat", (), {
-            "st_mode": stat.S_IFREG | 0o660, "st_nlink": 1, "st_uid": 0,
-            "st_gid": control_gid,
-        })()
         group_ids = {"lm-vm-control": control_gid, "kvm": kvm_gid}
         account = type("Account", (), {"pw_uid": 1101, "pw_gid": 1101})()
-        events = []
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = pathlib.Path(tmp) / "update-marker"
-            with mock.patch.object(vm, "CODE_UPDATE_MARKER", marker), \
-                 mock.patch.object(vm.os, "geteuid", return_value=0), \
-                 mock.patch.object(vm.os, "open", return_value=41), \
-                 mock.patch.object(vm.os, "fstat", return_value=lock_stat), \
+        with mock.patch.object(vm.os, "geteuid", return_value=0), \
                  mock.patch.object(vm.grp, "getgrnam",
                                    side_effect=lambda name: type("Group", (), {
                                        "gr_gid": group_ids[name]})()), \
                  mock.patch.object(vm.pwd, "getpwnam", return_value=account), \
-                 mock.patch.object(vm.fcntl, "flock") as flock, \
-                 mock.patch.object(vm.os, "setgroups", side_effect=record_event("setgroups")) as setgroups, \
-                 mock.patch.object(vm.os, "setgid", side_effect=record_event("setgid")) as setgid, \
-                 mock.patch.object(vm.os, "setuid", side_effect=record_event("setuid")) as setuid, \
-                 mock.patch.object(vm, "_set_no_new_privs", side_effect=record_event("nnp")) as set_no_new_privs, \
-                 mock.patch.object(vm.os, "set_inheritable", side_effect=record_event("inheritable")) as inheritable, \
-                 mock.patch.object(vm.os, "execv", side_effect=record_exec), \
+                 mock.patch.object(vm, "take_code_lock", return_value=41) as take_lock, \
+                 mock.patch.object(vm, "exec_qemu", side_effect=LaunchReached) as exec_qemu, \
                  mock.patch.object(vm.os, "close") as close, \
-                 mock.patch.object(vm, "qemu_argv", return_value=["/usr/bin/qemu"]):
-                with self.assertRaises(ExecReached):
-                    vm._locked_service_exec("qemu")
-        flock.assert_called_once_with(41, vm.fcntl.LOCK_SH | vm.fcntl.LOCK_NB)
-        setgroups.assert_called_once_with([control_gid, kvm_gid])
-        setgid.assert_called_once_with(account.pw_gid)
-        setuid.assert_called_once_with(account.pw_uid)
-        set_no_new_privs.assert_called_once_with()
-        inheritable.assert_called_once_with(41, True)
+                 self.assertRaises(LaunchReached):
+            vm._locked_service_exec("qemu")
+        take_lock.assert_called_once_with()
+        exec_qemu.assert_called_once_with(vm.INSTANCE, lock_fd=41)
         close.assert_called_once_with(41)
-        self.assertLess(events.index("setgroups"), events.index("setgid"))
-        self.assertLess(events.index("setgid"), events.index("setuid"))
-        self.assertLess(events.index("setuid"), events.index("nnp"))
-        self.assertLess(events.index("nnp"), events.index("inheritable"))
-        self.assertLess(events.index("inheritable"), events.index("exec"))
+
+    def test_shared_qemu_launcher_drops_identity_before_preparation_for_both_instances(self):
+        class ExecReached(Exception):
+            pass
+
+        current = pwd.getpwuid(os.geteuid())
+        kvm_gid, control_gid = 5151, 5150
+        profile = SimpleNamespace(kind="profile", vm_user=current.pw_name,
+                                  vm_uid=current.pw_uid, vm_gid=current.pw_gid)
+        for instance, groups, profile_artifacts in (
+                (vm.INSTANCE, [control_gid, kvm_gid], None),
+                (profile, [kvm_gid], {"disk": {"inode": 1}})):
+            with self.subTest(kind=instance.kind):
+                events = []
+                descriptor = 52
+
+                def event(name):
+                    return lambda *_args: events.append(name)
+
+                def prepare(observed_instance, *, profile_artifacts=None):
+                    self.assertIs(observed_instance, instance)
+                    self.assertEqual(profile_artifacts, profile_artifacts_expected)
+                    events.append("prepare")
+                    return ["/usr/bin/qemu-system-x86_64"], (descriptor,)
+
+                profile_artifacts_expected = profile_artifacts
+                group_ids = {"kvm": kvm_gid, "lm-vm-control": control_gid}
+                with (mock.patch.object(vm.os, "geteuid", return_value=0),
+                      mock.patch.object(vm, "_validate_code_lock_fd") as validate_lock,
+                      mock.patch.object(vm.pwd, "getpwnam", return_value=current),
+                      mock.patch.object(vm.grp, "getgrnam", side_effect=lambda name:
+                                        SimpleNamespace(gr_gid=group_ids[name])),
+                      mock.patch.object(vm.os, "setgroups", side_effect=event("setgroups")) as setgroups,
+                      mock.patch.object(vm.os, "setgid", side_effect=event("setgid")),
+                      mock.patch.object(vm.os, "setuid", side_effect=event("setuid")),
+                      mock.patch.object(vm, "_set_no_new_privs", side_effect=event("nnp")),
+                      mock.patch.object(vm, "prepare_qemu_launch", side_effect=prepare),
+                      mock.patch.object(vm.os, "set_inheritable", side_effect=event("inherit")),
+                      mock.patch.object(vm.os, "execv", side_effect=ExecReached),
+                      mock.patch.object(vm.os, "close") as close,
+                      mock.patch.dict(vm.os.environ, {}, clear=True),
+                      self.assertRaises(ExecReached)):
+                    vm.exec_qemu(instance, lock_fd=41, profile_artifacts=profile_artifacts)
+
+                validate_lock.assert_called_once_with(41)
+                setgroups.assert_called_once_with(groups)
+                close.assert_called_once_with(descriptor)
+                self.assertLess(events.index("setgroups"), events.index("setgid"))
+                self.assertLess(events.index("setgid"), events.index("setuid"))
+                self.assertLess(events.index("setuid"), events.index("nnp"))
+                self.assertLess(events.index("nnp"), events.index("prepare"))
+                self.assertLess(events.index("prepare"), events.index("inherit"))
+
+    def test_shared_qemu_preparation_opens_multiple_instance_assets_as_service_user(self):
+        service = pwd.getpwuid(os.geteuid())
+        provision = vm._load_profile_provision()
+        opened_policy = []
+
+        with tempfile.TemporaryDirectory(prefix="shared-qemu-launch-") as temporary:
+            root = pathlib.Path(temporary)
+            proxy_listeners = []
+
+            def listener_port():
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                proxy_listeners.append(listener)
+                return listener.getsockname()[1]
+
+            def runtime(root_dir, name):
+                directory = root_dir / name / "qmp"
+                directory.mkdir(parents=True, mode=0o700)
+                directory.chmod(0o700)
+                return directory
+
+            singleton_root = root / "singleton"
+            singleton_root.mkdir()
+            singleton_disk = singleton_root / "disk.qcow2"
+            singleton_seed = singleton_root / "seed.iso"
+            singleton_disk.write_bytes(b"singleton disk")
+            singleton_seed.write_bytes(b"singleton seed")
+            singleton_disk.chmod(0o600)
+            singleton_seed.chmod(0o640)
+            singleton = SimpleNamespace(
+                kind="singleton", name="little-mester-system-vm", vm_user=service.pw_name,
+                vm_uid=None, vm_gid=None, disk=singleton_disk, seed=singleton_seed,
+                qmp_runtime=runtime(singleton_root, "runtime"),
+                ssh_port=22222, proxy_port=listener_port(), metrics_port=32129,
+                cpus=2, memory_mib=4096,
+                workspace_socket=singleton_root / "workspace/virtiofs.sock")
+            singleton.qmp_socket = singleton.qmp_runtime / "qmp.sock"
+
+            base_path = root / "approved-base.qcow2"
+            base_path.write_bytes(b"fixture base bytes")
+            base_path.chmod(0o444)
+            profiles = []
+            profile_disk_inodes = []
+            for name, ssh_port in (("profile-a", 22223), ("profile-b", 22226)):
+                vm_dir = root / name / "vm"
+                vm_dir.mkdir(parents=True, mode=0o700)
+                vm_dir.chmod(0o700)
+                profile_runtime = runtime(root, name)
+                disk_path = vm_dir / "disk.qcow2"
+                seed_path = vm_dir / "seed.iso"
+                host_key = vm_dir / "ssh_host_ed25519_key"
+                host_public = pathlib.Path(str(host_key) + ".pub")
+                seed_path.write_bytes(f"seed-{name}".encode())
+                host_key.write_bytes(b"private host key\n")
+                host_public.write_bytes(b"ssh-ed25519 AAAATEST\n")
+                seed_path.chmod(0o600)
+                host_key.chmod(0o600)
+                host_public.chmod(0o644)
+
+                backing = str(base_path).encode("utf-8")
+                backing_offset = 528
+                header = struct.pack(
+                    ">IIQI I Q I I Q Q I I Q Q Q Q I I",
+                    provision.PROFILE_QCOW_MAGIC, 3, backing_offset, len(backing), 16,
+                    provision.PROFILE_OVERLAY_SIZE, 0, 128, 196608, 65536, 1,
+                    0, 0, 0, 0, 0, 4, provision.PROFILE_QCOW_HEADER_LENGTH)
+                features = provision._profile_feature_table()
+                extensions = (
+                    struct.pack(">II", provision.PROFILE_QCOW_BACKING_FORMAT, 5)
+                    + b"qcow2" + b"\0" * 3
+                    + struct.pack(">II", provision.PROFILE_QCOW_FEATURE_TABLE, len(features))
+                    + features + struct.pack(">II", 0, 0))
+                self.assertEqual(len(extensions), backing_offset - 112)
+                disk_fd = os.open(disk_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                  0o600)
+                try:
+                    os.ftruncate(disk_fd, 262144)
+                    os.pwrite(disk_fd, header + b"\0" * 8, 0)
+                    os.pwrite(disk_fd, extensions, 112)
+                    os.pwrite(disk_fd, backing, backing_offset)
+                    disk_info = os.fstat(disk_fd)
+                finally:
+                    os.close(disk_fd)
+                profile_disk_inodes.append(disk_info.st_ino)
+                seed_info = seed_path.stat()
+                private_info = host_key.stat()
+                public_info = host_public.stat()
+                artifacts = {
+                    "disk": {"device": disk_info.st_dev, "inode": disk_info.st_ino,
+                             "virtual_size": provision.PROFILE_OVERLAY_SIZE,
+                             # Guest writes may grow the overlay after install;
+                             # the stored allocation is not an immutable pin.
+                             "allocated_bytes": max(1, disk_info.st_blocks * 256)},
+                    "seed": {"device": seed_info.st_dev, "inode": seed_info.st_ino,
+                             "sha256": hashlib.sha256(seed_path.read_bytes()).hexdigest()},
+                    "host_private": {"device": private_info.st_dev,
+                                     "inode": private_info.st_ino},
+                    "host_public": {"device": public_info.st_dev,
+                                    "inode": public_info.st_ino,
+                                    "sha256": hashlib.sha256(host_public.read_bytes()).hexdigest()},
+                }
+                instance = SimpleNamespace(
+                    kind="profile", name=f"little-mester-profile-{name}",
+                    vm_user=service.pw_name, vm_uid=service.pw_uid, vm_gid=service.pw_gid,
+                    disk=disk_path, seed=seed_path, base_path=base_path, host_key=host_key,
+                    qmp_runtime=profile_runtime, ssh_port=ssh_port,
+                    proxy_port=listener_port(), metrics_port=ssh_port + 2,
+                    cpus=2, memory_mib=4096)
+                instance.qmp_socket = profile_runtime / "qmp.sock"
+                profiles.append((instance, artifacts))
+
+            real_open_asset = vm._open_qemu_asset
+
+            def open_as_current_uid(path, **kwargs):
+                original_policy = (kwargs["uid"], kwargs["gid"], kwargs["mode"], kwargs["access"])
+                opened_policy.append((path, original_policy))
+                # Fixtures are created by the unprivileged test account. Keep
+                # the production owner/mode checks but bind them to that actual
+                # identity rather than requiring root-owned test files.
+                if path == singleton_seed or path == base_path:
+                    kwargs["uid"] = service.pw_uid
+                    kwargs["gid"] = service.pw_gid
+                return real_open_asset(path, **kwargs)
+
+            def verify_fixture_base(fd, *, expected_path):
+                info = os.fstat(fd)
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o444)
+                self.assertEqual(os.readlink(f"/proc/self/fd/{fd}"), expected_path)
+
+            with (mock.patch.object(vm, "_verify_kvm_access"),
+                  mock.patch.object(vm, "_verify_workspace_share"),
+                  mock.patch.object(vm, "_open_qemu_asset", side_effect=open_as_current_uid),
+                  mock.patch.object(vm, "_load_profile_provision", return_value=provision),
+                  mock.patch.object(provision, "verify_approved_profile_base_fd",
+                                    side_effect=verify_fixture_base)):
+                for instance, pins in ((singleton, None), *profiles):
+                    with self.subTest(instance=instance.name):
+                        argv, descriptors = vm.prepare_qemu_launch(
+                            instance, profile_artifacts=pins)
+                        try:
+                            self.assertEqual(len(descriptors), 2 if pins is None else 3)
+                            self.assertTrue(all(os.get_inheritable(fd) for fd in descriptors))
+                            for fd in descriptors:
+                                self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+                            joined = " ".join(argv)
+                            self.assertIn("filename=/dev/fdset/", joined)
+                            self.assertNotIn(str(instance.disk), joined)
+                            self.assertNotIn(str(instance.seed), joined)
+                            if pins is not None:
+                                self.assertIn("backing=profile-base-qcow2", joined)
+                                self.assertNotIn(str(instance.base_path), joined)
+                            else:
+                                self.assertIn("opaque=system-disk", joined)
+                        finally:
+                            for fd in descriptors:
+                                os.close(fd)
+
+            self.assertTrue(any(path == singleton_seed and policy[:3] == (0, service.pw_gid, 0o640)
+                                for path, policy in opened_policy))
+            self.assertEqual(sum(path == base_path for path, _policy in opened_policy), 2)
+            self.assertEqual(len(set(profile_disk_inodes)), 2,
+                             "separate profiles must retain distinct overlay files")
+            self.assertEqual(len(proxy_listeners), 3)
+            for listener in proxy_listeners:
+                listener.close()
+
+    def test_qemu_asset_open_rejects_wrong_inode_and_symlink(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="qemu-asset-refusal-") as temporary:
+            root = pathlib.Path(temporary)
+            asset = root / "disk.qcow2"
+            asset.write_bytes(b"disk")
+            asset.chmod(0o600)
+            info = asset.stat()
+            with self.assertRaisesRegex(vm.Refused, "pin is unsafe"):
+                vm._open_qemu_asset(
+                    asset, uid=uid, gid=gid, mode=0o600, access=os.O_RDWR,
+                    identity=(info.st_dev, info.st_ino + 1))
+            alias = root / "alias.qcow2"
+            alias.symlink_to(asset)
+            with self.assertRaisesRegex(vm.Refused, "inaccessible"):
+                vm._open_qemu_asset(alias, uid=uid, gid=gid, mode=0o600,
+                                    access=os.O_RDWR)
 
     def test_locked_launcher_enforces_no_new_privs_for_roles_except_workspace(self):
         self.assertEqual(vm.NNP_REQUIRED_ROLES, frozenset({"qemu", "proxy", "metrics"}))
         account = type("Account", (), {"pw_uid": 1101, "pw_gid": 1101})()
-        lock_stat = type("Stat", (), {
-            "st_mode": stat.S_IFREG | 0o660, "st_nlink": 1, "st_uid": 0,
-            "st_gid": 5150,
-        })()
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = pathlib.Path(tmp) / "update-marker"
-            with mock.patch.object(vm, "CODE_UPDATE_MARKER", marker), \
-                 mock.patch.object(vm.os, "geteuid", return_value=0), \
-                 mock.patch.object(vm.os, "open", return_value=41), \
-                 mock.patch.object(vm.os, "fstat", return_value=lock_stat), \
+        with mock.patch.object(vm.os, "geteuid", return_value=0), \
+                 mock.patch.object(vm, "take_code_lock", return_value=41), \
                  mock.patch.object(vm.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 5150})()), \
                  mock.patch.object(vm.pwd, "getpwnam", return_value=account), \
-                 mock.patch.object(vm.fcntl, "flock"), \
                  mock.patch.object(vm.os, "setgroups"), \
                  mock.patch.object(vm.os, "setgid"), \
                  mock.patch.object(vm.os, "setuid"), \
                  mock.patch.object(vm, "_set_no_new_privs", side_effect=vm.Refused("prctl failed")), \
-                 mock.patch.object(vm.os, "set_inheritable"), \
-                 mock.patch.object(vm.os, "execv") as execv, \
                  mock.patch.object(vm.os, "close"):
                 with self.assertRaisesRegex(vm.Refused, "prctl failed"):
                     vm._locked_service_exec("proxy")
-        execv.assert_not_called()
 
     def test_set_no_new_privs_uses_checked_prctl_call(self):
         libc = mock.Mock()

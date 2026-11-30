@@ -373,12 +373,28 @@ class WorkspaceValidationTests(unittest.TestCase):
 
 
 class QemuWorkspaceArgvTests(unittest.TestCase):
+    def open_system_fds(self, root):
+        disk, seed = root / "disk.qcow2", root / "seed.iso"
+        disk.write_bytes(b"disk")
+        seed.write_bytes(b"seed")
+        disk.chmod(0o600)
+        seed.chmod(0o640)
+        return (os.open(disk, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC),
+                os.open(seed, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC))
+
     def test_system_qemu_requires_exact_vhost_user_socket(self):
-        args = qemu.build_system_qemu_argv(
-            executable="/usr/bin/qemu-system-x86_64", disk_path="/var/lib/lm/disk.qcow2",
-            seed_iso="/var/lib/lm/seed.iso", ssh_port=22222, proxy_port=32128,
-            qmp_socket="/run/lm-vm/qmp.sock", vm_name="little-mester-system-vm",
-            virtiofs_socket="/run/lm-vm-workspace/virtiofs.sock")
+        with tempfile.TemporaryDirectory() as temporary:
+            fds = self.open_system_fds(pathlib.Path(temporary))
+            try:
+                args = qemu.build_system_qemu_argv(
+                    executable="/usr/bin/qemu-system-x86_64", disk_fd=fds[0],
+                    seed_fd=fds[1], seed_mode=0o640, ssh_port=22222,
+                    proxy_port=32128, qmp_socket="/run/lm-vm/qmp.sock",
+                    vm_name="little-mester-system-vm",
+                    virtiofs_socket="/run/lm-vm-workspace/virtiofs.sock")
+            finally:
+                for fd in fds:
+                    os.close(fd)
         self.assertIn("-chardev", args)
         self.assertIn("memory-backend-memfd,id=workspace-mem,size=4096M,share=on", args)
         index = args.index("-chardev")
@@ -389,12 +405,18 @@ class QemuWorkspaceArgvTests(unittest.TestCase):
 
     def test_system_qemu_rejects_unsafe_socket_paths(self):
         for path in ("relative.sock", "/tmp/a,b.sock", "/tmp/a\nsock"):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                qemu.build_system_qemu_argv(
-                    executable="/usr/bin/qemu-system-x86_64", disk_path="/var/lib/lm/disk.qcow2",
-                    seed_iso="/var/lib/lm/seed.iso", ssh_port=22222, proxy_port=32128,
-                    qmp_socket="/run/lm-vm/qmp.sock", vm_name="little-mester-system-vm",
-                    virtiofs_socket=path)
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as temporary:
+                fds = self.open_system_fds(pathlib.Path(temporary))
+                try:
+                    with self.assertRaises(ValueError):
+                        qemu.build_system_qemu_argv(
+                            executable="/usr/bin/qemu-system-x86_64", disk_fd=fds[0],
+                            seed_fd=fds[1], seed_mode=0o640, ssh_port=22222,
+                            proxy_port=32128, qmp_socket="/run/lm-vm/qmp.sock",
+                            vm_name="little-mester-system-vm", virtiofs_socket=path)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
 
 
 class ServiceBoundaryTests(unittest.TestCase):

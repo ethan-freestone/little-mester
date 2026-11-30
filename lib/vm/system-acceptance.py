@@ -739,18 +739,6 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
     proxy_properties = properties[PROXY_UNIT]
     workspace_properties = properties[WORKSPACE_UNIT]
     metrics_properties = properties[METRICS_UNIT]
-    qemu_spec = importlib.util.spec_from_file_location(
-        "candidate_parent_qemu", root / "lib/vm/parent-qemu.py")
-    if qemu_spec is None or qemu_spec.loader is None:
-        raise AcceptanceError("candidate QEMU argument builder is unavailable")
-    qemu = importlib.util.module_from_spec(qemu_spec)
-    qemu_spec.loader.exec_module(qemu)
-    expected_qemu = qemu.build_system_qemu_argv(
-        executable="/usr/bin/qemu-system-x86_64", disk_path=DISK,
-        seed_iso="/var/lib/little-mester-vm/seed.iso", ssh_port=22222,
-        proxy_port=32128, qmp_socket="/run/little-mester-vm/qmp.sock",
-        vm_name="little-mester-system-vm",
-        virtiofs_socket="/run/little-mester-vm-workspace/virtiofs.sock")
     helper = ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py",
               "locked-service"]
     expected_qemu_command = [*helper, "qemu"]
