@@ -886,6 +886,19 @@ The fixed `system` route, `profiles`, `installations`, `prune`, `bootstrap`,
 `prepare-dependencies` are separate top-level routes and reject `--profile`;
 only named-profile commands accept that selector.
 
+### Acceptance qualification boundary
+
+The named-profile CLI currently implements `install`, `up`, `down`, `status`,
+`ssh` and `tui`; it does not yet provide the full owner-side `verify`/`accept`
+workflow described by the broader command grammar above. Hosted named-profile
+KVM qualification exercises its real signed install, systemd workspace/VM
+startup, guest network/workspace/metrics, SSH/TUI, persistence and cleanup paths,
+but reuses only shared acceptance checks where their production contracts match.
+It is not equivalent to the singleton's complete owner-acceptance harness.
+Named-profile owner acceptance, including acceptance on a physical host, remains
+an explicit outstanding qualification item; passing hosted KVM must not be
+reported as closing that gap.
+
 - `install` is the only profile operation dependent on checkout `HEAD`: it uses
   only the committed tree at the full `HEAD` SHA (uncommitted working-tree
   changes are not installed), creates or verifies/reuses the immutable install,

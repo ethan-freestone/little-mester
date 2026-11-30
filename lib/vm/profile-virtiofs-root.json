@@ -8,6 +8,10 @@
     "/usr/lib/qemu/virtiofsd",
     "/usr/lib/virtiofsd"
   ],
+  "namespace_helpers": [
+    "/usr/bin/newuidmap",
+    "/usr/bin/newgidmap"
+  ],
   "dependency_resolver": "/usr/bin/ldd",
   "required_directories": [
     "/dev",

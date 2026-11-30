@@ -80,7 +80,7 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "f7b660806259fc0b0c5213d8b2e4b4e55e9878b5f7926285a628ffad331037fb")
+    "b3fe245b503bfee52bcb55abfeb4997cf9562ac35af8e6958bff8ab7ef86790e")
 
 
 class Refused(RuntimeError):
@@ -705,12 +705,14 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"ReadWritePaths={instance.proxy_runtime} {CODE_LOCK}\n"
         ).encode("ascii")
     if role == "workspace":
-        virtiofsd_argv = (
-            "/usr/bin/virtiofsd", "--socket-path", "/run/profile/virtiofs.sock",
-            "--shared-dir", "/workspace", "--sandbox", "namespace",
-            "--no-announce-submounts", f"--uid-map=:1000:{instance.owner_uid}:1:",
-            f"--gid-map=:1000:{instance.vm_gid}:1:",
-        )
+        policy = _workspace_policy(instance)
+        try:
+            virtiofsd_argv = policy.build_virtiofsd_argv(
+                "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=instance.vm_gid,
+                socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
+                shared_dir=pathlib.Path("/workspace"), socket_group=None)
+        except policy.Refused as error:
+            raise Refused(str(error)) from error
         virtiofsd_command = " ".join(shlex.quote(arg) for arg in virtiofsd_argv)
         return (
             "[Unit]\n"
@@ -726,7 +728,10 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"ExecStartPost=+/usr/bin/python3 -I {helper} service workspace-socket-ready {instance.name}\n"
             "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
             "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
-            "PrivatePIDs=yes\nProtectProc=invisible\nProcSubset=pid\nPrivateTmp=yes\n"
+            "ProtectProc=invisible\nProcSubset=all\n"
+            "TemporaryFileSystem=/proc/sys/fs:ro\n"
+            "BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
+            "/dev/nr_open:/proc/sys/fs/nr_open\nPrivateTmp=yes\n"
             "PrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
             "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
             "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
@@ -846,6 +851,9 @@ def _verify_profile_virtiofs_root() -> None:
         expected[row["path"]] = row
     if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
             or expected.get("/dev/null", {}).get("type") != "character-device"
+            or any(expected.get(path, {}).get("type") != "file"
+                   or expected.get(path, {}).get("mode") != 0o555
+                   for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
             or any(expected.get(path, {}).get("type") != "directory"
                    for path in ("/workspace", "/run/profile", "/proc", "/tmp"))):
         raise Refused("minimal virtiofs root manifest omits a required runtime path")
@@ -937,6 +945,9 @@ def _service_workspace_socket_ready(name: str) -> None:
     if mapping["workspace"] is None:
         raise Refused("profile socket readiness has no assigned workspace")
     _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
+    # Resolve the pinned policy while its root-only enrollment record is still
+    # readable. The shared socket normalizer itself must run as the owner.
+    policy = _workspace_policy(instance)
     owner = pwd.getpwuid(instance.owner_uid)
     os.setgroups([])
     os.setgid(instance.vm_gid)
@@ -944,7 +955,6 @@ def _service_workspace_socket_ready(name: str) -> None:
     libc = __import__("ctypes").CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0:
         raise Refused("profile socket readiness could not set no_new_privs")
-    policy = _workspace_policy(instance)
     policy.fix_profile_socket_permissions(
         pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
         uid=owner.pw_uid, gid=instance.vm_gid)
@@ -1776,6 +1786,12 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
         _cleanup_qmp_socket(instance)
         _prepare_guest_readiness_credentials(instance, mapping)
         try:
+            workspace_result = subprocess.run(
+                ["/usr/bin/systemctl", "start", instance.workspace_unit],
+                stdin=subprocess.DEVNULL, timeout=45, check=False)
+            if workspace_result.returncode:
+                raise Refused(
+                    "named profile workspace service failed to start; profile evidence was retained")
             result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
                                     stdin=subprocess.DEVNULL, timeout=1000, check=False)
         finally:

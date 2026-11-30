@@ -39,6 +39,8 @@ def load(name: str, path: pathlib.Path):
 
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
 SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
+SYSTEM_WORKSPACE = load(
+    "test_profile_control_system_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 
 
@@ -167,7 +169,11 @@ class RequestTests(unittest.TestCase):
         instance = CONTROL._instance(
             "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
             proxy_uid=412, proxy_gid=413)
-        unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
+        policy = SimpleNamespace(
+            Refused=RuntimeError,
+            build_virtiofsd_argv=SYSTEM_WORKSPACE.build_virtiofsd_argv)
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
         self.assertIn(f"RootDirectory={CONTROL.PROFILE_VIRTIOFS_ROOT}\n", unit)
         self.assertIn("RootDirectoryStartOnly=yes\n", unit)
         self.assertIn("SupplementaryGroups=\n", unit)
@@ -178,11 +184,97 @@ class RequestTests(unittest.TestCase):
                       "--uid-map=:1000:1000:1: --gid-map=:1000:411:1:\n", unit)
         self.assertIn("ExecStartPost=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
-        self.assertIn("PrivatePIDs=yes\nProtectProc=invisible\nProcSubset=pid\n", unit)
+        self.assertIn("ProtectProc=invisible\nProcSubset=all\n", unit)
+        self.assertIn("TemporaryFileSystem=/proc/sys/fs:ro\n", unit)
+        self.assertIn("BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
+                      "/dev/nr_open:/proc/sys/fs/nr_open\n", unit)
+        self.assertNotIn("PrivatePIDs=", unit)
         self.assertIn("ReadWritePaths=/workspace /run/profile\n", unit)
         self.assertEqual(unit.count("ExecStart="), 1)
         self.assertNotIn("/usr/bin/false", unit)
         self.assertNotIn("virtiofsd\n", unit)
+
+    def test_workspace_socket_readiness_loads_pinned_policy_before_dropping_privileges(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                                   workspace_unit="profile-workspace.service")
+        events = []
+        policy = SimpleNamespace(
+            Refused=RuntimeError,
+            fix_profile_socket_permissions=mock.Mock(
+                side_effect=lambda *_args, **_kwargs: events.append("socket")))
+        libc = SimpleNamespace(prctl=mock.Mock(return_value=0))
+
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, {"workspace": {"path": "/tmp"}}, instance)),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_workspace_policy",
+                                side_effect=lambda _instance: events.append("policy") or policy),
+              mock.patch.object(CONTROL.os, "setgroups",
+                                side_effect=lambda _groups: events.append("setgroups")),
+              mock.patch.object(CONTROL.os, "setgid",
+                                side_effect=lambda _gid: events.append("setgid")),
+              mock.patch.object(CONTROL.os, "setuid",
+                                side_effect=lambda _uid: events.append("setuid")),
+              mock.patch("ctypes.CDLL", return_value=libc)):
+            CONTROL._service_workspace_socket_ready("dev")
+
+        self.assertEqual(events, ["policy", "setgroups", "setgid", "setuid", "socket"])
+        policy.fix_profile_socket_permissions.assert_called_once_with(
+            pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
+            uid=owner.pw_uid, gid=instance.vm_gid)
+
+    def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            name="dev", owner_uid=owner.pw_uid, vm_unit="profile.service",
+            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
+            metrics_unit="profile-metrics.service", disk=pathlib.Path("/profile/disk"),
+            qmp_runtime=pathlib.Path("/run/profile/qmp"),
+            proxy_port_file=pathlib.Path("/run/profile/proxy/port"),
+            workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"))
+        mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"}}
+        order = []
+        lock_fd = os.open(os.devnull, os.O_RDONLY)
+
+        def systemd_run(argv, **_kwargs):
+            order.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0)
+
+        try:
+            with (mock.patch.object(CONTROL, "_require_owner"),
+                  mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fd),
+                  mock.patch.object(CONTROL, "_load_profile",
+                                    return_value=(object(), mapping, instance)),
+                  mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+                  mock.patch.object(CONTROL, "_prepare_profile_workspace",
+                                    return_value=(mapping, instance)),
+                  mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+                  mock.patch.object(CONTROL, "_verify_profile_virtiofs_root"),
+                  mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+                  mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
+                  mock.patch.object(CONTROL, "_verify_unit_bytes"),
+                  mock.patch.object(CONTROL, "_verify_workspace_dropin"),
+                  mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
+                  mock.patch.object(CONTROL, "_cleanup_proxy_port_file"),
+                  mock.patch.object(CONTROL, "_cleanup_workspace_socket"),
+                  mock.patch.object(CONTROL, "_cleanup_qmp_socket"),
+                  mock.patch.object(CONTROL, "_prepare_guest_readiness_credentials"),
+                  mock.patch.object(CONTROL, "_profile_readiness_runtime",
+                                    return_value=pathlib.Path("/run/profile/readiness")),
+                  mock.patch.object(CONTROL, "_remove_readiness_credentials"),
+                  mock.patch.object(CONTROL.subprocess, "run", side_effect=systemd_run)):
+                self.assertEqual(CONTROL._owner_operation("up", "dev", None, owner.pw_uid), 0)
+        finally:
+            try:
+                os.fstat(lock_fd)
+            except OSError:
+                pass
+            else:
+                os.close(lock_fd)
+        self.assertEqual(order, [instance.workspace_unit, instance.vm_unit])
 
     def test_profile_workspace_dropin_contains_only_canonical_bind_sources(self):
         instance = CONTROL._instance(
@@ -766,6 +858,8 @@ class SignedBundleTests(unittest.TestCase):
         parsed = INSTALLER._profile_virtiofs_recipe(recipe)
         self.assertEqual(parsed["root_directory"], str(CONTROL.PROFILE_VIRTIOFS_ROOT))
         self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
+        self.assertEqual(parsed["namespace_helpers"],
+                         ["/usr/bin/newuidmap", "/usr/bin/newgidmap"])
         with self.assertRaises(RuntimeError):
             INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
 

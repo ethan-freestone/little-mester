@@ -355,23 +355,33 @@ def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
                 or info["uid"] != 0 or info["gid"] != 0
                 or stat.S_IMODE(info["mode"]) != 0o644 or info["nlink"] != 1):
             raise RuntimeError(f"preserving changed profile service unit during cleanup: {path}")
+    runtime_evidence = (instance.workspace_socket, instance.qmp_socket,
+                        instance.proxy_port_file)
     if all(info is None for info in unit_files.values()):
+        for path in runtime_evidence:
+            require(SINGLETON_CI.protected_path_lstat(path) is None,
+                    f"profile runtime evidence remains without installed units: {path.name}")
         print("profile_cleanup=PASS no_profile_unit=true")
         return
     if any(info is not None for info in unit_files.values()):
         owner = pwd.getpwuid(owner_uid)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
-        run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+        result = run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
             timeout=90, check=False, env=env, reporter=reporter, stage=stage,
             progress_interval=15 if reporter is not None else 0,
             progress=_profile_shutdown_progress(instance) if reporter is not None else None)
+        require(result.returncode == 0,
+                f"named profile down returned {result.returncode}; cleanup is not qualified")
     for unit in (instance.vm_unit, instance.proxy_unit,
                  instance.workspace_unit, instance.metrics_unit):
         state = SINGLETON_CI.service_state(unit)
         require(state.get("ActiveState") in ("inactive", "failed")
                 and state.get("MainPID") == "0",
                 f"named profile service remains active after hosted cleanup: {unit}")
+    for path in runtime_evidence:
+        require(SINGLETON_CI.protected_path_lstat(path) is None,
+                f"named profile runtime evidence remains after hosted cleanup: {path.name}")
     print("profile_cleanup=PASS stopped=true persistent_profile_state=retained")
 
 
@@ -435,6 +445,175 @@ def _profile_shutdown_progress(instance):
     return collect
 
 
+def profile_workspace_process_evidence(
+        instance, workspace_path: pathlib.Path | str | None = None) -> dict[str, object]:
+    """Read bounded effective-unit and live-process evidence for the workspace service."""
+    properties = (
+        "ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
+        "ProtectProc,ProcSubset,PrivateDevices,ProtectKernelTunables,NoNewPrivileges,"
+        "TemporaryFileSystem,BindReadOnlyPaths,ExecStart"
+    )
+    result = SINGLETON_CI.bounded_diagnostic_command(
+        ["/usr/bin/systemctl", "show", "--no-pager",
+         f"--property={properties}", instance.workspace_unit])
+    return_code, output, truncated = result
+    if return_code or truncated:
+        raise RuntimeError("effective workspace unit properties are unavailable")
+    unit = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    pid_text = unit.get("MainPID", "")
+    if (unit.get("ActiveState") != "active"
+            or re.fullmatch(r"[1-9][0-9]{0,8}", pid_text) is None):
+        raise RuntimeError("profile workspace service has no active main process")
+    if workspace_path is None:
+        try:
+            mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+            mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+            workspace_path = mapping.get("workspace", {}).get("path")
+        except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
+            workspace_path = None
+    script = r'''import json,os,pathlib,sys
+pid=int(sys.argv[1]); group=sys.argv[2]; workspace=sys.argv[3]
+cg=pathlib.PurePosixPath(group)
+if not cg.is_absolute() or ".." in cg.parts: raise SystemExit("unsafe unit cgroup")
+procs=pathlib.Path("/sys/fs/cgroup")/str(cg).lstrip("/")/"cgroup.procs"
+if not procs.is_file(): raise SystemExit("unit cgroup process list unavailable")
+pids=[int(x) for x in procs.read_text().split()]
+if not 1 <= len(pids) <= 128: raise SystemExit("unexpected unit process count")
+def record(number):
+ proc=pathlib.Path("/proc")/str(number)
+ status={line.split(":",1)[0]:line.split(":",1)[1].strip()
+         for line in (proc/"status").read_text().splitlines() if ":" in line}
+ uid=list(map(int,status["Uid"].split())); gid=list(map(int,status["Gid"].split()))
+ argv=[part.decode("utf-8","replace") for part in (proc/"cmdline").read_bytes().split(b"\0") if part]
+ info=os.stat(proc/"root")
+ return {"pid":number,"effective_uid":uid[1],"effective_gid":gid[1],
+         "root":os.readlink(proc/"root"),"root_device":info.st_dev,
+         "root_inode":info.st_ino,"argv":argv}
+members=[]
+for number in pids:
+ try: members.append(record(number))
+ except (OSError,KeyError,ValueError): pass
+main=next((item for item in members if item["pid"]==pid),None)
+daemons=[item for item in members if any(pathlib.Path(arg).name=="virtiofsd" for arg in item["argv"])]
+workspace_id=None
+if workspace:
+ info=os.stat(workspace); workspace_id=[info.st_dev,info.st_ino]
+print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace_id},
+ sort_keys=True,separators=(",",":")))'''
+    process_result = SINGLETON_CI.bounded_diagnostic_command(
+        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
+         pid_text, unit.get("ControlGroup", ""), str(workspace_path or "")])
+    process_rc, process_output, process_truncated = process_result
+    if process_rc or process_truncated:
+        raise RuntimeError("live workspace process evidence is unavailable")
+    try:
+        process = json.loads(process_output)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("live workspace process evidence is malformed") from error
+    if type(process) is not dict:
+        raise RuntimeError("live workspace process evidence is malformed")
+    return {"unit": unit, "process": process}
+
+
+def verify_profile_workspace_service(
+        instance, owner_uid: int, workspace_path: pathlib.Path) -> dict[str, object]:
+    evidence = profile_workspace_process_evidence(instance, workspace_path)
+    unit = evidence["unit"]
+    processes = evidence["process"]
+    require(unit.get("User") == str(owner_uid),
+            "effective workspace service User differs from the enrolled owner")
+    require(unit.get("Group") == instance.vm_user,
+            "effective workspace service Group differs from the fixed VM group")
+    require(unit.get("RootDirectory") == str(CONTROL.PROFILE_VIRTIOFS_ROOT)
+            and unit.get("RootDirectoryStartOnly") == "yes",
+            "effective workspace RootDirectory differs from the signed minimal root")
+    require(unit.get("ProtectProc") == "invisible" and unit.get("ProcSubset") == "all",
+            "effective workspace proc visibility differs from the fixed policy")
+    require(unit.get("PrivateDevices") == "yes"
+            and unit.get("ProtectKernelTunables") == "yes"
+            and unit.get("NoNewPrivileges") == "yes",
+            "effective workspace device/kernel privilege policy differs from the fixed unit")
+    require("/proc/sys/fs" in unit.get("TemporaryFileSystem", "")
+            and "/proc/sys/fs/nr_open:/dev/nr_open" in unit.get("BindReadOnlyPaths", "")
+            and "/dev/nr_open:/proc/sys/fs/nr_open" in unit.get("BindReadOnlyPaths", ""),
+            "effective workspace unit omits the narrow nr_open proc exposure")
+    require("virtiofsd" in unit.get("ExecStart", "")
+            and "--sandbox" in unit.get("ExecStart", "")
+            and "namespace" in unit.get("ExecStart", ""),
+            "effective workspace invocation does not use virtiofsd namespace isolation")
+    workspace_identity = processes.get("workspace_identity")
+    daemons = processes.get("virtiofsd", [])
+    require(isinstance(workspace_identity, list) and len(workspace_identity) == 2,
+            "assigned workspace identity is unavailable to process qualification")
+    daemon = next((process for process in daemons
+                   if [process.get("root_device"), process.get("root_inode")]
+                   == workspace_identity), None)
+    require(daemon is not None,
+            "live virtiofsd process root differs from the assigned workspace identity")
+    require(daemon.get("effective_uid") == owner_uid
+            and daemon.get("effective_gid") == pwd.getpwnam(instance.vm_user).pw_gid,
+            "live virtiofsd process identity differs from its fixed unit identity")
+    argv = daemon.get("argv", [])
+    require(any(pathlib.Path(arg).name == "virtiofsd" for arg in argv)
+            and "--sandbox" in argv
+            and "namespace" in argv,
+            "live virtiofsd process invocation differs from the namespace policy")
+    require(f"--uid-map=:1000:{owner_uid}:1:" in argv
+            and f"--gid-map=:1000:{pwd.getpwnam(instance.vm_user).pw_gid}:1:" in argv,
+            "live virtiofsd process identity mappings differ from the profile")
+    return evidence
+
+
+def verify_profile_proc_exposure() -> None:
+    """Exercise the systemd-255-compatible read-only nr_open mount in a transient unit."""
+    expected = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
+    script = '''import errno,json,os,pathlib,sys
+p=pathlib.Path("/proc/sys/fs")
+n=p/"nr_open"
+actual=n.read_text().strip()
+assert actual==sys.argv[1], "nr_open differs from the host source"
+assert pathlib.Path("/dev/nr_open").read_text().strip()==actual, "nr_open staging bind is missing"
+assert not (p/"file-max").exists(), "fs sysctls other than nr_open are visible"
+def readonly(path):
+    fd=None
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CLOEXEC)
+    except OSError as error:
+        return error.errno==errno.EROFS
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return False
+assert readonly(n) and readonly("/dev/nr_open"), "nr_open bind is writable"
+print(json.dumps({"nr_open":actual,"file_max_hidden":True,"read_only":True},sort_keys=True))'''
+    unit_name = "lm-profile-proc-check-" + uuid.uuid4().hex + ".service"
+    argv = [
+        "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--system", "--wait", "--pipe",
+        "--quiet", "--collect", "--unit", unit_name,
+        "--property=Type=oneshot", "--property=ProtectProc=invisible",
+        "--property=ProcSubset=all", "--property=PrivateDevices=yes",
+        "--property=TemporaryFileSystem=/proc/sys/fs:ro",
+        "--property=BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
+        "/dev/nr_open:/proc/sys/fs/nr_open",
+        "--property=ProtectKernelTunables=yes", "--property=NoNewPrivileges=yes",
+        "/usr/bin/python3", "-I", "-c", script, expected,
+    ]
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, timeout=45, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("systemd proc exposure qualification could not run") from error
+    if result.returncode:
+        detail = SINGLETON_CI.sanitize_diagnostic_output(result.stderr)[-1200:]
+        raise RuntimeError(f"systemd proc exposure qualification failed: {detail}")
+    try:
+        evidence = json.loads(result.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError) as error:
+        raise RuntimeError("systemd proc exposure qualification returned malformed evidence") from error
+    require(evidence == {"file_max_hidden": True, "nr_open": expected, "read_only": True},
+            "systemd proc exposure qualification returned unexpected evidence")
+
+
 def report_profile_startup_diagnostics(failure: BaseException | None = None) -> None:
     """Capture fixed, bounded, redacted profile evidence before cleanup."""
     lines: list[str] = [
@@ -461,6 +640,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
                 "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootDirectoryStartOnly,RootImage,"
+                "ProtectProc,ProcSubset,"
                 "DevicePolicy,DeviceAllow,RestrictAddressFamilies"
             )
             commands = (
@@ -487,6 +667,13 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                     lines.append(output or "[no output]")
                 except (OSError, subprocess.SubprocessError, ValueError) as error:
                     lines.append(f"--- {label} unavailable ({type(error).__name__}) ---")
+
+            try:
+                evidence = profile_workspace_process_evidence(instance)
+                lines.append("--- profile-workspace-process-evidence ---")
+                lines.append(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                lines.append(f"--- profile-workspace-process-evidence unavailable ({type(error).__name__}) ---")
 
             try:
                 rc, raw_pid, truncated = SINGLETON_CI.bounded_diagnostic_command(
@@ -595,6 +782,9 @@ def qualification() -> None:
     timed_run("profile_host_enrollment",
               ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")], timeout=300)
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
+    verify_profile_proc_exposure()
+    print("profile_proc_exposure=PASS nr_open_read_only=true fs_sysctls_other_than_nr_open=hidden",
+          flush=True)
 
     started = False
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
@@ -660,6 +850,13 @@ def qualification() -> None:
         timed_run("profile_status",
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
+        workspace_service_evidence = verify_profile_workspace_service(instance, owner_uid, workspace)
+        print("profile_workspace_process=" + json.dumps(
+            workspace_service_evidence["process"], sort_keys=True,
+            separators=(",", ":")), flush=True)
+        print("profile_workspace_service=PASS effective_unit=true process_identity=true "
+              "unit_minimal_root=true daemon_workspace_root=true namespace=true",
+              flush=True)
         verify_profile_network(instance)
         metrics_before = profile_metrics_identity(instance)
         profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())

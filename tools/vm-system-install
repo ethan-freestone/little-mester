@@ -186,7 +186,7 @@ PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "f7b660806259fc0b0c5213d8b2e4b4e55e9878b5f7926285a628ffad331037fb")
+    "b3fe245b503bfee52bcb55abfeb4997cf9562ac35af8e6958bff8ab7ef86790e")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
@@ -214,6 +214,7 @@ def _profile_virtiofs_recipe(payload: bytes) -> dict:
             "/usr/bin/virtiofsd", "/usr/libexec/virtiofsd",
             "/usr/lib/qemu/virtiofsd", "/usr/lib/virtiofsd",
         ],
+        "namespace_helpers": ["/usr/bin/newuidmap", "/usr/bin/newgidmap"],
         "dependency_resolver": "/usr/bin/ldd",
         "required_directories": [
             "/dev", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
@@ -371,6 +372,9 @@ def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> Non
         expected[row["path"]] = row
     if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
             or expected.get("/usr/bin/virtiofsd", {}).get("mode") != 0o555
+            or any(expected.get(path, {}).get("type") != "file"
+                   or expected.get(path, {}).get("mode") != 0o555
+                   for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
             or expected.get("/dev/null", {}).get("type") != "character-device"
             or expected.get("/dev/null", {}).get("major") != 1
             or expected.get("/dev/null", {}).get("minor") != 3
@@ -462,12 +466,28 @@ def _install_profile_virtiofs_root(recipe_payload: bytes) -> None:
         refuse("no protected host virtiofsd executable is available")
     resolver = pathlib.Path(recipe["dependency_resolver"])
     dependencies = _profile_virtiofs_dependencies(executable, resolver)
+    namespace_helpers = []
+    for helper_text in recipe["namespace_helpers"]:
+        helper = pathlib.Path(helper_text)
+        try:
+            helper_info = os.lstat(helper)
+        except OSError as error:
+            raise RuntimeError("virtiofs namespace ID-mapping helper is unavailable") from error
+        if (not stat.S_ISREG(helper_info.st_mode) or helper_info.st_uid != 0
+                or helper_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or not os.access(helper, os.X_OK)):
+            refuse("virtiofs namespace ID-mapping helper is not protected and executable")
+        _safe_virtiofs_source(helper)
+        namespace_helpers.append((helper, helper, True))
+        dependencies.extend(_profile_virtiofs_dependencies(helper, resolver))
+    dependencies = sorted(set(dependencies), key=str)
     stage = parent / f".virtiofs-root.{secrets.token_hex(12)}.tmp"
     os.mkdir(stage, 0o700)
     os.chown(stage, 0, 0)
     entries: dict[str, dict] = {}
     directory_paths = {pathlib.Path(value) for value in recipe["required_directories"]}
     source_files = [(executable, pathlib.Path(recipe["daemon_destination"]), True)]
+    source_files.extend(namespace_helpers)
     source_files.extend((path, path, False) for path in dependencies)
     try:
         for source, destination_path, is_executable in source_files:
