@@ -24,6 +24,12 @@ import time
 import traceback
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+_STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
+    "ci_vm_stage_reporting", REPO / "lib/vm/vm-stage-reporting.py")
+if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
+    raise RuntimeError("shared VM stage reporter is unavailable")
+STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
+_STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
 _WORKSPACE_MODULE_SPEC = importlib.util.spec_from_file_location(
     "system_vm_workspace", REPO / "lib/vm/system-vm-workspace.py")
 if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
@@ -150,15 +156,22 @@ SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
 def run(argv: list[str], *, timeout: int = 30, check: bool = True,
-        capture: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    result = subprocess.run(
-        argv, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        text=True, timeout=timeout, check=False, env=env,
-    )
+        capture: bool = True, env: dict[str, str] | None = None,
+        stream: bool | None = None, reporter=None, stage: str | None = None,
+        progress_interval: float = 0, progress=None) -> subprocess.CompletedProcess:
+    result = STAGE_REPORTING.run_process(
+        argv, timeout=timeout, capture=capture,
+        stream=(not capture if stream is None else stream), output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
+        reporter=reporter, stage=stage, operation=pathlib.Path(argv[0]).name,
+        progress_interval=progress_interval, progress=progress, env=env)
+    if isinstance(result.stdout, bytes):
+        result.stdout = result.stdout.decode("utf-8", "replace")
+    if isinstance(result.stderr, bytes):
+        result.stderr = result.stderr.decode("utf-8", "replace")
+    if capture and result.output_truncated:
+        raise RuntimeError(f"command output exceeded the fixed {DIAGNOSTIC_CAPTURE_LIMIT}-byte bound")
     if check and result.returncode:
-        detail = (result.stderr or "").strip()[-1200:]
+        detail = STAGE_REPORTING.sanitize_output(result.stderr, limit=1200)
         raise RuntimeError(f"command failed ({result.returncode}): {argv[0]} {detail}")
     return result
 
@@ -435,11 +448,11 @@ def has_valid_start_marker(sha: str) -> bool:
     return True
 
 
-def service_state(unit: str) -> dict[str, str]:
+def service_state(unit: str, *, timeout: int = 30) -> dict[str, str]:
     result = run(["/usr/bin/systemctl", "show", "--no-pager",
                   "--property=LoadState", "--property=ActiveState",
                   "--property=SubState", "--property=MainPID",
-                  "--property=Result", "--property=TimeoutStopUSec", unit])
+                  "--property=Result", "--property=TimeoutStopUSec", unit], timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
@@ -462,66 +475,21 @@ def fixed_disk_identity() -> tuple[int, int]:
 
 
 def bounded_diagnostic_command(argv: list[str]) -> tuple[int, str, bool]:
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-    assert process.stdout is not None
-    fd = process.stdout.fileno()
-    os.set_blocking(fd, False)
-    poller = select.poll()
-    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    deadline = time.monotonic() + 5
-    output = bytearray()
-    truncated = False
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                truncated = True
-                process.kill()
-                break
-            events = poller.poll(max(1, min(100, int(remaining * 1000))))
-            if events:
-                chunk = os.read(fd, min(8192, DIAGNOSTIC_CAPTURE_LIMIT + 1 - len(output)))
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if len(output) > DIAGNOSTIC_CAPTURE_LIMIT:
-                    del output[DIAGNOSTIC_CAPTURE_LIMIT:]
-                    truncated = True
-                    process.kill()
-                    break
-            elif process.poll() is not None:
-                break
-        try:
-            return_code = process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            return_code = process.wait(timeout=1)
-    finally:
-        process.stdout.close()
-    return return_code, output.decode("utf-8", errors="replace"), truncated
+        result = STAGE_REPORTING.run_process(
+            argv, timeout=5, capture=True, output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
+            kill_on_output_limit=True, merge_stderr=True)
+        output = result.stdout or b""
+        return result.returncode, output.decode("utf-8", errors="replace"), result.output_truncated
+    except subprocess.TimeoutExpired as error:
+        output = error.output or b""
+        if isinstance(output, str):
+            output = output.encode("utf-8", "replace")
+        return -9, output.decode("utf-8", errors="replace"), True
 
 
 def sanitize_diagnostic_output(value: str) -> str:
-    redactions = (
-        (re.compile(r"-----BEGIN [^\r\n]*PRIVATE KEY-----.*?-----END [^\r\n]*PRIVATE KEY-----",
-                    re.DOTALL), "[REDACTED PRIVATE KEY BLOCK]"),
-        (re.compile(r"-----BEGIN [^\r\n]*PRIVATE KEY-----.*\Z", re.DOTALL),
-         "[REDACTED INCOMPLETE PRIVATE KEY BLOCK]"),
-        (re.compile(r"(?m)\bssh-(?:ed25519|rsa|ecdsa-[A-Za-z0-9-]+)\s+"
-                    r"[A-Za-z0-9+/]{32,}={0,2}(?:\s+[^\r\n]+)?"),
-         "[REDACTED SSH KEY]"),
-        (re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
-        (re.compile(r"(?im)\b(password|passwd|token|secret|authorization|api[_-]?key)"
-                    r"\b(\s*[=:]\s*)(?:\".*?\"|'.*?'|[^\r\n,;]*)", re.DOTALL),
-         r"\1\2[REDACTED]"),
-        (re.compile(r"(?i)\bBearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
-        (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b"),
-         "[REDACTED TOKEN]"),
-    )
-    for pattern, replacement in redactions:
-        value = pattern.sub(replacement, value)
-    return value.encode("utf-8")[-DIAGNOSTIC_OUTPUT_LIMIT:].decode("utf-8", errors="ignore")
+    return STAGE_REPORTING.sanitize_output(value, limit=DIAGNOSTIC_OUTPUT_LIMIT)
 
 
 def report_startup_diagnostics() -> None:
@@ -580,12 +548,32 @@ def assert_stopped(*, vm_result: str | None = None) -> None:
     print("production_unit_stopped=PASS")
 
 
-def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True):
+def _fixed_unit_progress(_elapsed: float) -> dict[str, object]:
+    fields: dict[str, object] = {"phase": "systemd-lifecycle"}
+    for key, unit_name in (("vm_state", UNIT), ("proxy_state", PROXY_UNIT),
+                           ("workspace_state", WORKSPACE_UNIT),
+                           ("metrics_state", METRICS_UNIT)):
+        try:
+            state = service_state(unit_name, timeout=2)
+            fields[key] = (state.get("ActiveState", "unknown") + "/"
+                           + state.get("SubState", "unknown"))
+            if key == "vm_state":
+                fields["main_pid"] = int(state.get("MainPID", "0"))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            fields[key] = "unavailable"
+    return fields
+
+
+def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True,
+               reporter=None, stage: str | None = None,
+               progress=None) -> subprocess.CompletedProcess:
     # The installer adds the runner to lm-vm-control. sg supplies that group to
     # this fresh process; it does not alter the runner account's persisted groups.
     return run(["/usr/bin/sg", "lm-vm-control", "-c",
                 f"{root}/lab-vm system {operation}"], timeout=timeout,
-               capture=False, check=check)
+               capture=False, check=check, reporter=reporter, stage=stage,
+               progress_interval=15 if reporter is not None else 0,
+               progress=_fixed_unit_progress if progress is None else progress)
 
 
 def invoke_verified_cleanup(sha: str) -> None:
@@ -595,13 +583,17 @@ def invoke_verified_cleanup(sha: str) -> None:
     run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=90, capture=False)
 
 
-def invoke_shared_acceptance(sha: str) -> None:
+def invoke_shared_acceptance(sha: str, *, reporter=None) -> None:
     """Run the exact installed owner-facing acceptance command."""
     installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"
     args = [str(installed), "--system-vm", "accept", "--approve-system-vm-lifecycle",
             "--sha", sha, "--repo", str(REPO), "--prefix", str(CI_INSTALL_PREFIX)]
     command = " ".join(shlex.quote(value) for value in args)
-    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60, capture=False)
+    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60,
+        capture=False, reporter=reporter,
+        stage="acceptance_checks" if reporter is not None else None,
+        progress_interval=15 if reporter is not None else 0,
+        progress=_fixed_unit_progress if reporter is not None else None)
 
 
 def verify_workspace_startup_post() -> None:
@@ -2740,7 +2732,7 @@ def system_qemu_pids() -> list[int]:
     return matches
 
 
-def force_systemd_fallback(root: pathlib.Path) -> None:
+def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
     """Freeze only this unit's verified QEMU MainPID and prove systemd kills it."""
     state = service_state(UNIT)
     require(state.get("ActiveState") == "active", "forced-stop case requires the active fixed unit")
@@ -2769,7 +2761,8 @@ def force_systemd_fallback(root: pathlib.Path) -> None:
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill", "--signal=SIGSTOP",
              "--kill-whom=main", UNIT], timeout=5)
         print(f"production_unit_forced_stop_started=pidfd_bound_mainpid={pid} signal=SIGSTOP")
-        down_result = invoke_lab(root, "down", 60, check=False)
+        down_result = invoke_lab(root, "down", 60, check=False, reporter=reporter,
+                                 stage="forced_stop_recovery" if reporter is not None else None)
         stopped = service_state(UNIT)
         require(stopped.get("ActiveState") == "failed" and stopped.get("MainPID") == "0",
                 f"systemd did not finish forced fallback stop: {stopped}")
@@ -2791,7 +2784,8 @@ def force_systemd_fallback(root: pathlib.Path) -> None:
         # shutdown. Reset only this test's expected failed state, then prove the
         # protected disk is still bootable and retains the canary.
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", UNIT], timeout=5)
-        invoke_lab(root, "up", 16 * 60 + 45)
+        invoke_lab(root, "up", 16 * 60 + 45, reporter=reporter,
+                    stage="forced_stop_recovery" if reporter is not None else None)
         restarted = service_state(UNIT)
         require(restarted.get("ActiveState") == "active"
                 and int(restarted.get("MainPID", "0")) > 1,
@@ -3054,14 +3048,9 @@ def _run_diagnostic_lock_fixture(action: str, *, expected: dict | None = None) -
 
 @contextlib.contextmanager
 def _timed_ci_stage(label: str):
-    spec = importlib.util.spec_from_file_location(
-        "ci_system_acceptance_timing", REPO / "lib/vm/system-acceptance.py")
-    if spec is None or spec.loader is None:
-        raise RuntimeError("shared system acceptance timing helper is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with module.StageTimer().timed_stage(label):
-        yield
+    timer = STAGE_REPORTING.StageTimer()
+    with timer.timed_stage(label):
+        yield timer
 
 
 def namespace_diagnostics_only() -> int:
@@ -3153,11 +3142,16 @@ def main() -> int:
         require(stat.S_ISDIR(runtime_info.st_mode) and runtime_info.st_uid == os.getuid()
                 and stat.S_IMODE(runtime_info.st_mode) == 0o700,
                 "runner private runtime path is unsafe")
-        with _timed_ci_stage("candidate_install"):
-            install_pinned_candidate(sha)
+        with _timed_ci_stage("candidate_install") as stage_timer:
+            install_pinned_candidate(
+                sha, command_runner=lambda argv, **options: run(
+                    argv, reporter=stage_timer, stage="candidate_install",
+                    progress_interval=15, stream=True, capture=False, **options))
         installed_root = CI_INSTALL_PARENT / sha
-        with _timed_ci_stage("fresh_provisioning"):
-            run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")], timeout=300)
+        with _timed_ci_stage("fresh_provisioning") as stage_timer:
+            run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")],
+                timeout=300, capture=False, reporter=stage_timer,
+                stage="fresh_provisioning", progress_interval=15)
         verify_installed_files()
         require_fixed_units_loaded()
         unit_identity_checks()
@@ -3173,11 +3167,12 @@ def main() -> int:
             "target_creator": "systemd RuntimeDirectory before namespace setup",
         }, sort_keys=True, separators=(",", ":")), flush=True)
         escape_evidence = create_escape_sentinel(workspace_path)
-        invoke_shared_acceptance(sha)
+        with _timed_ci_stage("acceptance_checks") as stage_timer:
+            invoke_shared_acceptance(sha, reporter=stage_timer)
         verify_workspace_startup_post()
         verify_guest_cannot_read_escape()
-        with _timed_ci_stage("forced_stop_recovery"):
-            force_systemd_fallback(installed_root)
+        with _timed_ci_stage("forced_stop_recovery") as stage_timer:
+            force_systemd_fallback(installed_root, reporter=stage_timer)
     except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation
         failure = error
         print(f"production_unit_result=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
@@ -3186,8 +3181,9 @@ def main() -> int:
     finally:
         if start_attempted and installed_root is not None:
             try:
-                with _timed_ci_stage("final_cleanup"):
-                    invoke_lab(installed_root, "down", 45)
+                with _timed_ci_stage("final_cleanup") as stage_timer:
+                    invoke_lab(installed_root, "down", 45, reporter=stage_timer,
+                               stage="final_cleanup")
                     assert_stopped()
                     remove_escape_sentinel(escape_evidence)
                     remove_disposable_workspace()

@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import datetime
 import json
+import math
+import os
+import re
+import selectors
+import signal
+import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable, Mapping
 
 
 TIMED_STAGE_LABELS = frozenset({
@@ -17,7 +26,73 @@ TIMED_STAGE_LABELS = frozenset({
     "image_conversion_resize", "cloud_seed_generation", "guest_readiness_ssh",
     "network_boundaries", "persistence_fixture", "host_metrics_transport",
     "direct_egress_blocked", "opencode_tui", "profile_vm_start_readiness",
+    "profile_candidate_install", "profile_host_enrollment", "profile_control_install",
+    "profile_signature", "profile_install", "profile_status", "profile_interactive_ssh",
+    "profile_graceful_shutdown", "profile_final_cleanup", "transient_prepare",
+    "transient_boot", "transient_config_tmux", "transient_restricted_reboot_egress_persistence",
+    "transient_synthetic_oauth", "transient_cleanup",
 })
+
+_SENSITIVE_OUTPUT_LINE = re.compile(
+    r"(?i)(auth|permission denied|publickey|private[_ -]?key|identity|password|token|secret|"
+    r"credential|bearer|authorization|ssh.agent|host key)"
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_URL_CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
+_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_GITHUB_TOKEN = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{10,}\b")
+_GITHUB_FINE_GRAINED_TOKEN = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?im)\b(password|passwd|token|secret|authorization|api[_-]?key|private[_-]?key|"
+    r"ssh[_-]?key|host[_-]?key|identity)"
+    r"\b(\s*[=:]\s*)(?:\".*?\"|'.*?'|[^\r\n,;]*)", re.DOTALL)
+_OTHER_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")
+_SSH_PUBLIC_KEY = re.compile(
+    r"(?m)\bssh-(?:ed25519|rsa|ecdsa-[A-Za-z0-9-]+)\s+"
+    r"[A-Za-z0-9+/]{32,}={0,2}(?:\s+[^\r\n]+)?"
+)
+_REDACT_LIMIT = 24 * 1024
+
+
+def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) -> str:
+    """Return bounded diagnostic text with credential-bearing lines removed/redacted."""
+    if type(limit) is not int or not 0 < limit <= _REDACT_LIMIT:
+        raise ValueError("diagnostic output limit is invalid")
+    if not value:
+        return ""
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = _ANSI_ESCAPE.sub("", text)
+    text = _CONTROL_CHARS.sub("", text)
+    text = _PRIVATE_KEY_BLOCK.sub("[REDACTED PRIVATE KEY BLOCK]", text)
+    text = _SSH_PUBLIC_KEY.sub("[REDACTED SSH KEY]", text)
+    text = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", text)
+    text = _BEARER_CREDENTIAL.sub("Bearer [REDACTED]", text)
+    text = _GITHUB_TOKEN.sub("[REDACTED TOKEN]", text)
+    text = _GITHUB_FINE_GRAINED_TOKEN.sub("[REDACTED TOKEN]", text)
+    text = _OTHER_TOKEN.sub("[REDACTED TOKEN]", text)
+    text = _SECRET_ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
+    lines = []
+    for line in text.splitlines():
+        check_line = line.replace("[REDACTED PRIVATE KEY BLOCK]", "")
+        check_line = check_line.replace("[REDACTED SSH KEY]", "")
+        if line.strip() and not _SENSITIVE_OUTPUT_LINE.search(check_line):
+            lines.append(line.strip())
+    joined = "\n".join(lines)
+    encoded = joined.encode("utf-8", "replace")
+    if len(encoded) <= limit:
+        return joined
+    marker = "…[truncated]"
+    marker_bytes = marker.encode("utf-8")
+    if limit < len(marker_bytes):
+        return marker_bytes[:limit].decode("utf-8", "ignore")
+    prefix = encoded[:limit - len(marker_bytes)].decode("utf-8", "ignore")
+    return prefix + marker
 
 
 class StageTimer:
@@ -31,24 +106,55 @@ class StageTimer:
 
     @contextlib.contextmanager
     def timed_stage(self, label: str):
-        if label not in TIMED_STAGE_LABELS:
-            raise ValueError("stage label is not allowlisted")
-        started = self.monotonic()
-        self._emit("START", label, self.wall_clock())
-        outcome = "PASS"
+        started = self.start_stage(label)
         try:
             yield
         except BaseException:
-            outcome = "FAIL"
-            raise
-        finally:
-            elapsed_ms = max(0, round((self.monotonic() - started) * 1000))
             try:
-                self._emit("END", label, self.wall_clock(),
-                           elapsed_ms=elapsed_ms, outcome=outcome)
+                self.end_stage(label, started, "FAIL")
             except BaseException:
-                if outcome == "PASS":
-                    raise
+                pass
+            raise
+        else:
+            self.end_stage(label, started, "PASS")
+
+    def start_stage(self, label: str) -> float:
+        self._require_label(label)
+        started = self.monotonic()
+        self._emit("START", label, self.wall_clock())
+        return started
+
+    def end_stage(self, label: str, started: float, outcome: str) -> None:
+        self._require_label(label)
+        if outcome not in ("PASS", "FAIL"):
+            raise ValueError("stage outcome is not allowlisted")
+        elapsed_ms = max(0, round((self.monotonic() - started) * 1000))
+        self._emit("END", label, self.wall_clock(), elapsed_ms=elapsed_ms, outcome=outcome)
+
+    def progress(self, label: str, *, elapsed_ms: int, **fields: object) -> None:
+        self._require_label(label)
+        if type(elapsed_ms) is not int or elapsed_ms < 0:
+            raise ValueError("progress elapsed time is invalid")
+        safe_fields: dict[str, object] = {"elapsed_ms": elapsed_ms}
+        for key, value in fields.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key):
+                raise ValueError("progress field name is invalid")
+            if type(value) is str:
+                safe_fields[key] = sanitize_output(value, limit=200) or "[redacted]"
+            elif type(value) is float:
+                if not math.isfinite(value):
+                    raise ValueError("progress values must be finite")
+                safe_fields[key] = value
+            elif type(value) in (bool, int) or value is None:
+                safe_fields[key] = value
+            else:
+                raise ValueError("progress fields must be scalar")
+        self._emit("PROGRESS", label, self.wall_clock(), **safe_fields)
+
+    @staticmethod
+    def _require_label(label: str) -> None:
+        if label not in TIMED_STAGE_LABELS:
+            raise ValueError("stage label is not allowlisted")
 
     def _emit(self, event: str, label: str, timestamp: datetime.datetime, **extra) -> None:
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
@@ -58,3 +164,378 @@ class StageTimer:
                   "timestamp": timestamp.isoformat().replace("+00:00", "Z"), **extra}
         self.stream.write("system_vm_stage=" + json.dumps(record, separators=(",", ":")) + "\n")
         self.stream.flush()
+
+
+class _LineRedactor:
+    """Bound line buffering and suppress multiline private-key material while streaming."""
+
+    def __init__(self, stream, *, max_line_bytes: int = 8192):
+        self.stream = stream
+        self.max_line_bytes = max_line_bytes
+        self.pending = bytearray()
+        self.discard_long_line = False
+        self.private_key = False
+        self.secret_quote: str | None = None
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> None:
+        for byte in chunk:
+            if byte == 10:
+                self._line(bytes(self.pending), newline=True)
+                self.pending.clear()
+                self.discard_long_line = False
+            elif not self.discard_long_line:
+                self.pending.append(byte)
+                if len(self.pending) > self.max_line_bytes:
+                    self.pending.clear()
+                    self.discard_long_line = True
+        if final:
+            if self.pending and not self.discard_long_line:
+                self._line(bytes(self.pending), newline=False)
+            self.pending.clear()
+            if self.discard_long_line:
+                self.stream.write("[overlong output line omitted]\n")
+                self.stream.flush()
+
+    def _line(self, raw: bytes, *, newline: bool) -> None:
+        if self.discard_long_line:
+            self.stream.write("[overlong output line omitted]\n")
+            self.stream.flush()
+            return
+        line = raw.decode("utf-8", "replace")
+        if self.private_key:
+            if "-----END " in line and "PRIVATE KEY-----" in line:
+                self.private_key = False
+            return
+        if "-----BEGIN " in line and "PRIVATE KEY-----" in line:
+            self.private_key = not ("-----END " in line and "PRIVATE KEY-----" in line)
+            self.stream.write("[REDACTED PRIVATE KEY BLOCK]\n")
+            self.stream.flush()
+            return
+        if self.secret_quote is not None:
+            if self.secret_quote in line:
+                self.secret_quote = None
+            return
+        secret_start = re.search(
+            r"(?i)\b(?:password|passwd|token|secret|authorization|api[_-]?key|"
+            r"private[_-]?key|ssh[_-]?key|host[_-]?key|identity)\b\s*[=:]\s*([\"'])",
+            line)
+        if secret_start is not None and line.count(secret_start.group(1)) < 2:
+            self.secret_quote = secret_start.group(1)
+            return
+        rendered = sanitize_output(line, limit=self.max_line_bytes)
+        if rendered:
+            self.stream.write(rendered + ("\n" if newline else ""))
+            self.stream.flush()
+
+    def finish(self) -> None:
+        self.feed(b"", final=True)
+
+
+def run_process(argv: list[str], *, timeout: float, capture: bool = True,
+                stream: bool = False, output_limit: int = 256 * 1024,
+                stream_limit: int = 256 * 1024,
+                kill_on_output_limit: bool = False, merge_stderr: bool = False,
+                stdout_stream=None, stderr_stream=None, env: dict[str, str] | None = None,
+                reporter: StageTimer | None = None, stage: str | None = None,
+                operation: str | None = None, progress_interval: float = 0,
+                kill_after: float = 0, new_session: bool = True,
+                progress: Callable[[float], Mapping[str, object] | None] | None = None
+                ) -> subprocess.CompletedProcess:
+    """Run a child with live, redacted output and bounded capture when requested."""
+    if (not isinstance(argv, list) or not argv or any(type(arg) is not str for arg in argv)
+            or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
+            or type(output_limit) is not int or not 0 < output_limit <= 2 * 1024 * 1024
+            or type(stream_limit) is not int or not 0 < stream_limit <= 2 * 1024 * 1024
+            or type(kill_after) not in (int, float) or not math.isfinite(kill_after)
+            or not 0 <= kill_after <= 5
+            or type(progress_interval) not in (int, float)
+            or not math.isfinite(progress_interval)
+            or progress_interval < 0 or progress_interval > 3600):
+        raise ValueError("subprocess bounds or argv are invalid")
+    if progress_interval and (reporter is None or stage not in TIMED_STAGE_LABELS):
+        raise ValueError("progress requires a shared reporter and allowlisted stage")
+    out_target = sys.stdout if stdout_stream is None else stdout_stream
+    err_target = sys.stderr if stderr_stream is None else stderr_stream
+    if not capture and not stream:
+        # Non-capturing calls are visible by default; never silently discard
+        # child output when the caller has not requested capture.
+        stream = True
+    started = time.monotonic()
+    saved_handlers = {}
+
+    def restore_signal_handlers() -> None:
+        for signum, handler in saved_handlers.items():
+            signal.signal(signum, handler)
+        saved_handlers.clear()
+
+    if threading.current_thread() is threading.main_thread():
+        def interrupt(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            saved_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, interrupt)
+    try:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            env=env, start_new_session=new_session)
+    except OSError:
+        restore_signal_handlers()
+        raise
+    assert process.stdout is not None
+    output_buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    output_truncated = {"stdout": False, "stderr": False}
+    stream_bytes = 0
+    stream_truncated = False
+    stream_finished = False
+    timed_out = False
+    kill_deadline = None
+    selector = selectors.DefaultSelector()
+    redactors = {}
+    streams = [(process.stdout, "stdout", out_target)]
+    if not merge_stderr:
+        assert process.stderr is not None
+        streams.append((process.stderr, "stderr", err_target))
+    deadline = started + timeout
+    next_progress = started + progress_interval if progress_interval else None
+    exceeded_output_limit = False
+
+    def terminate_group(signum: int = signal.SIGKILL) -> None:
+        try:
+            if new_session:
+                os.killpg(process.pid, signum)
+            else:
+                os.kill(process.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    try:
+        for pipe, name, target in streams:
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ, name)
+            redactors[name] = _LineRedactor(target) if stream else None
+    except BaseException:
+        terminate_group()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        selector.close()
+        for pipe, _name, _target in streams:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        restore_signal_handlers()
+        raise
+
+    def remember(name: str, chunk: bytes) -> None:
+        nonlocal exceeded_output_limit
+        if not capture and not kill_on_output_limit:
+            return
+        buffer = output_buffers[name]
+        buffer.extend(chunk)
+        if len(buffer) > output_limit:
+            output_truncated[name] = True
+            del buffer[:-output_limit]
+            if kill_on_output_limit:
+                exceeded_output_limit = True
+                terminate_group()
+
+    try:
+        while selector.get_map() or process.poll() is None:
+            now = time.monotonic()
+            if not timed_out and now >= deadline:
+                timed_out = True
+                if kill_after:
+                    terminate_group(signal.SIGTERM)
+                    kill_deadline = now + kill_after
+                else:
+                    terminate_group()
+            if kill_deadline is not None and now >= kill_deadline:
+                terminate_group()
+                kill_deadline = None
+            if timed_out and kill_deadline is None and process.poll() is None:
+                # The timeout escalation was already sent. Keep draining the
+                # pipes until the bounded post-kill settle completes.
+                terminate_group()
+            wait_for = 0.25
+            if not timed_out:
+                wait_for = min(wait_for, max(0, deadline - now))
+            elif kill_deadline is not None:
+                wait_for = min(wait_for, max(0, kill_deadline - now))
+            if next_progress is not None:
+                wait_for = min(wait_for, max(0, next_progress - now))
+            events = selector.select(wait_for) if selector.get_map() else ()
+            for key, _mask in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    if redactors[key.data] is not None and not stream_finished:
+                        redactors[key.data].finish()
+                    key.fileobj.close()
+                    continue
+                remember(key.data, chunk)
+                if redactors[key.data] is not None:
+                    available = max(0, stream_limit - stream_bytes)
+                    portion = chunk[:available]
+                    if portion:
+                        redactors[key.data].feed(portion)
+                        stream_bytes += len(portion)
+                    if len(portion) < len(chunk) and not stream_truncated:
+                        stream_truncated = True
+                        output_truncated[key.data] = True
+                        for redactor in redactors.values():
+                            if redactor is not None:
+                                redactor.finish()
+                        stream_finished = True
+                        target = out_target if key.data == "stdout" else err_target
+                        target.write("[streamed output truncated at fixed bound]\n")
+                        target.flush()
+            now = time.monotonic()
+            if (next_progress is not None and now >= next_progress
+                    and process.poll() is None):
+                elapsed = max(0, round((now - started) * 1000))
+                fields: dict[str, object] = {"operation": operation or "subprocess"}
+                if progress is not None:
+                    fields.update(progress(now - started) or {})
+                reporter.progress(stage, elapsed_ms=elapsed, **fields)
+                next_progress = now + progress_interval
+        try:
+            returncode = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            terminate_group()
+            returncode = process.wait(timeout=2)
+    except BaseException:
+        terminate_group()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        selector.close()
+        for pipe, _name, _target in streams:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        restore_signal_handlers()
+
+    stdout = bytes(output_buffers["stdout"]) if capture and not merge_stderr else None
+    stderr = bytes(output_buffers["stderr"]) if capture and not merge_stderr else None
+    if merge_stderr and capture:
+        stdout = bytes(output_buffers["stdout"])
+    result = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    result.output_truncated = stream_truncated or any(output_truncated.values())
+    if timed_out or time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+    if exceeded_output_limit:
+        result.output_truncated = True
+    return result
+
+
+def _reporter_cli(argv: list[str]) -> int:
+    if argv and argv[0] == "run":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--timeout", type=float, required=True)
+        parser.add_argument("--output-limit", type=int, default=256 * 1024)
+        parser.add_argument("--stream-limit", type=int, default=256 * 1024)
+        parser.add_argument("--kill-on-output-limit", action="store_true")
+        parser.add_argument("--merge-stderr", action="store_true")
+        parser.add_argument("--stage")
+        parser.add_argument("--stage-token", type=float)
+        parser.add_argument("--progress-interval", type=float, default=0)
+        parser.add_argument("--operation", default="subprocess")
+        parser.add_argument("--kill-after", type=float, default=0)
+        parser.add_argument("--inherit-process-group", action="store_true")
+        try:
+            separator = argv.index("--")
+            options = parser.parse_args(argv[1:separator])
+            command = argv[separator + 1:]
+            if not command:
+                raise ValueError("command is missing")
+            reporter = StageTimer(stream=sys.stderr)
+            if (options.progress_interval > 0
+                    and (options.stage is None or options.stage_token is None)):
+                raise ValueError("progress requires a stage label and timer token")
+            if options.stage_token is not None and not math.isfinite(options.stage_token):
+                raise ValueError("stage timer token is invalid")
+            result = run_process(
+                command, timeout=options.timeout, capture=False, stream=True,
+                output_limit=options.output_limit, stream_limit=options.stream_limit,
+                kill_on_output_limit=options.kill_on_output_limit,
+                merge_stderr=options.merge_stderr, reporter=reporter,
+                stage=options.stage, operation=options.operation,
+                progress_interval=options.progress_interval,
+                kill_after=options.kill_after,
+                new_session=not options.inherit_process_group)
+            if result.output_truncated:
+                print("shared subprocess output exceeded its fixed bound", file=sys.stderr)
+                return 125
+            return result.returncode if result.returncode >= 0 else 128 - result.returncode
+        except subprocess.TimeoutExpired as error:
+            print(f"{parser.prog or 'subprocess'} timed out after {error.timeout}s", file=sys.stderr)
+            return 124
+        except SystemExit as error:
+            if type(error.code) is int:
+                return error.code
+            if error.code is None:
+                return 0
+            return 2
+        except (IndexError, ValueError):
+            return 2
+    if argv and argv[0] == "sanitize":
+        try:
+            limit = int(argv[1]) if len(argv) == 2 else 8192
+            if not 0 < limit <= 24 * 1024:
+                raise ValueError
+            raw = sys.stdin.buffer.read(limit + 1)
+            if len(raw) > limit:
+                raw = raw[:limit]
+            sys.stdout.write(sanitize_output(raw, limit=limit) + "\n")
+            return 0
+        except (ValueError, OSError):
+            return 2
+    if not argv or argv[0] not in ("begin", "progress", "end"):
+        print("usage: vm-stage-reporting.py {begin|progress|end|sanitize} LABEL [TOKEN] [key=value ...]",
+              file=sys.stderr)
+        return 2
+    action, *args = argv
+    if not args:
+        return 2
+    label = args.pop(0)
+    timer = StageTimer(stream=sys.stderr)
+    try:
+        if action == "begin":
+            token = timer.start_stage(label)
+            print(f"{token:.9f}")
+            return 0
+        if not args:
+            return 2
+        started = float(args.pop(0))
+        if action == "end":
+            if len(args) != 1 or args[0] not in ("PASS", "FAIL"):
+                return 2
+            timer.end_stage(label, started, args[0])
+            return 0
+        fields = {}
+        for item in args:
+            key, separator, value = item.partition("=")
+            if not separator:
+                return 2
+            fields[key] = value
+        timer.progress(label, elapsed_ms=max(0, round((time.monotonic() - started) * 1000)),
+                       **fields)
+        return 0
+    except (TypeError, ValueError) as error:
+        print(f"stage report refused: {type(error).__name__}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_reporter_cli(sys.argv[1:]))

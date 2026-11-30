@@ -691,7 +691,7 @@ class SystemdPolicyTests(unittest.TestCase):
         entries = [line for line in sudoers if line.startswith("%")]
         self.assertEqual(entries, [
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl start little-mester-vm.service",
-            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service little-mester-vm-proxy.service little-mester-vm-workspace.service little-mester-vm-metrics.service",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py configure",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/stat --format=%f\\:%d\\:%i -- /var/lib/little-mester-vm/disk.qcow2",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/cat -- /etc/sudoers.d/little-mester-vm",
@@ -737,6 +737,61 @@ class SystemdPolicyTests(unittest.TestCase):
             auth.assert_called_once_with()
             self.assertEqual(vm._fixed_exec_locked("tui"), 0)
             self.assertEqual(ssh.call_args.args[0], "/usr/local/bin/lm-opencode")
+
+    def test_shared_stop_transaction_waits_for_delayed_dependent_units(self):
+        units = vm.SYSTEM_UNITS
+        inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+        states = {unit: inactive for unit in units}
+        states[units[1]] = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+        events = []
+
+        def systemctl(argv, **_kwargs):
+            if argv[:5] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", units[0]]:
+                self.assertEqual(tuple(argv[4:]), units)
+                events.append("stop-transaction-start")
+                # Simulate the VM finishing before its dependent proxy.
+                time.sleep(0.02)
+                states[units[1]] = inactive
+                events.append("stop-transaction-complete")
+                return subprocess.CompletedProcess(argv, 0)
+            unit = argv[-1]
+            self.assertIn("stop-transaction-complete", events)
+            events.append("verify:" + unit)
+            return subprocess.CompletedProcess(argv, 0, states[unit], "")
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(vm.stop_systemd_units(units, privileged=True), 0)
+        self.assertEqual(events[:2], ["stop-transaction-start", "stop-transaction-complete"])
+        self.assertEqual(events[2:], ["verify:" + unit for unit in units])
+
+    def test_shared_stop_transaction_refuses_a_dependent_service_that_did_not_stop(self):
+        units = ("little-mester-vm-profile-0123456789ab.service",
+                 "little-mester-vm-profile-0123456789ab-proxy.service")
+        state = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+
+        def systemctl(argv, **_kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, state, "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl), \
+                self.assertRaisesRegex(vm.Refused, "did not stop all VM services"):
+            vm.stop_systemd_units(units)
+
+    def test_shared_stop_transaction_preserves_forced_stop_failure_status(self):
+        units = vm.SYSTEM_UNITS
+        states = {unit: "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                  for unit in units}
+        states[units[0]] = "LoadState=loaded\nActiveState=failed\nMainPID=0\n"
+
+        def systemctl(argv, **_kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, states[argv[-1]], "")
+            return subprocess.CompletedProcess(argv, 1)
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(vm.stop_systemd_units(units, privileged=True), 1)
 
     def test_install_manifest_contains_all_fixed_assets(self):
         required = {
@@ -1629,7 +1684,8 @@ class SystemdPolicyTests(unittest.TestCase):
                 b"-----END OPENSSH PRIVATE KEY-----\n"
                 b"-----BEGIN OPENSSH PRIVATE KEY-----\nincomplete-private-key-material\n"
                 b"ghp_1234567890abcdefghijklmnop\n" + b"x" * 5000))
-        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+        result.output_truncated = False
+        with mock.patch.object(acceptance._STAGE_REPORTING, "run_process", return_value=result):
             with self.assertRaises(acceptance.AcceptanceError) as raised:
                 acceptance.run(["/fixed/command"], operation="verify_persistence_marker_after_restart")
         message = str(raised.exception)
@@ -2298,12 +2354,11 @@ class SystemdPolicyTests(unittest.TestCase):
 
 
 class StageTimerTests(unittest.TestCase):
-    """Contract tests for the proposed safe, allowlisted stage timer API.
+    """Contract tests for the safe, allowlisted stage timer API.
 
-    Assumed API: StageTimer(stream, wall_clock=..., monotonic=...) exposes a
-    ``timed_stage(label)`` context manager. It emits compact JSON records as
-    ``system_vm_stage=<json>`` lines. The source implementation is intentionally
-    not part of this tests-only change.
+    StageTimer(stream, wall_clock=..., monotonic=...) exposes a
+    ``timed_stage(label)`` context manager and emits compact JSON records as
+    ``system_vm_stage=<json>`` lines.
     """
 
     class FlushRecordingStream(io.StringIO):

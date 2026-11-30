@@ -54,6 +54,8 @@ StageTimer = STAGE_REPORTING.StageTimer
 
 SERVICE_USER = INSTANCE.vm_user
 PROXY_USER = INSTANCE.proxy_user
+SYSTEM_UNITS = ("little-mester-vm.service", "little-mester-vm-proxy.service",
+               "little-mester-vm-workspace.service", "little-mester-vm-metrics.service")
 CONTROL_GROUP = "lm-vm-control"
 KVM_GROUP = "kvm"
 STATE_DIRECTORY_MODE = 0o751
@@ -1193,11 +1195,12 @@ def _check_qemu_readiness_pidfd(pidfd: int | None) -> None:
 def _readiness_progress(started: float, phase: str, attempts: int, last: str,
                         last_report: list[float]) -> None:
     now = time.monotonic()
-    if now - last_report[0] < 30.0:
+    if now - last_report[0] < 15.0:
         return
     elapsed = max(0, int(now - started))
-    print(f"guest_readiness_progress elapsed_seconds={elapsed} phase={phase} "
-          f"attempts={attempts} last={last}", flush=True)
+    STAGE_REPORTING.StageTimer().progress(
+        "guest_readiness_ssh", elapsed_ms=elapsed * 1000,
+        phase=phase, attempts=attempts, last=last)
     last_report[0] = now
 
 
@@ -1541,10 +1544,58 @@ def _system_unit_active() -> bool:
     return result.returncode == 0 and result.stdout.strip() == "active"
 
 
+def stop_systemd_units(units: tuple[str, ...], *, privileged: bool = False,
+                       timeout: float = 60) -> int:
+    """Stop one complete fixed VM dependency set in a single systemd job transaction.
+
+    Stopping only the VM asks systemd to propagate PartOf=/BindsTo= stop jobs,
+    but the caller's synchronous job may complete before those dependent jobs.
+    Naming every service makes their jobs explicit members of the waited-for
+    transaction; the postcondition check fails closed if any service is live or
+    still transitioning when systemctl returns.
+    """
+    if type(units) is not tuple or any(type(unit) is not str for unit in units):
+        raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")
+    if units == SYSTEM_UNITS:
+        pass
+    elif (len(units) == 2
+          and re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}\.service", units[0])
+          and units[1] == units[0].removesuffix(".service") + "-proxy.service"):
+        pass
+    else:
+        raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")
+    if (type(privileged) is not bool or type(timeout) not in (int, float)
+            or not 0 < timeout <= 120):
+        raise Refused("systemd shutdown bounds are invalid")
+    deadline = time.monotonic() + timeout
+    prefix = ["/usr/bin/sudo", "-n"] if privileged else []
+    try:
+        result = subprocess.run(
+            [*prefix, "/usr/bin/systemctl", "stop", *units],
+            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise Refused("systemd did not complete the full VM stop transaction") from error
+    for unit in units:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("systemd shutdown postconditions exceeded the fixed stop deadline")
+        state_result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+             "--property=ActiveState", "--property=MainPID", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=min(5, remaining), check=False)
+        state = dict(line.split("=", 1) for line in state_result.stdout.splitlines()
+                     if "=" in line)
+        if (state_result.returncode or state.get("LoadState") != "loaded"
+                or state.get("ActiveState") not in ("inactive", "failed")
+                or state.get("MainPID") != "0"):
+            raise Refused(f"systemd stop transaction did not stop all VM services: {unit}")
+    return result.returncode
+
+
 def _fixed_exec_locked(action: str) -> int:
     commands = {
         "up": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "little-mester-vm.service"],
-        "down": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "little-mester-vm.service"],
         "status": ["/usr/bin/systemctl", "show", "--property=ActiveState", "--property=MainPID",
                    "--value", "little-mester-vm.service"],
         "ssh": None,
@@ -1552,6 +1603,8 @@ def _fixed_exec_locked(action: str) -> int:
         "tui": None,
     }
     if action not in commands:
+        if action == "down":
+            return stop_systemd_units(SYSTEM_UNITS, privileged=True)
         raise Refused("unsupported fixed VM operation")
     if action == "ssh":
         if not _system_unit_active():

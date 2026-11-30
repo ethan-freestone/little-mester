@@ -1278,14 +1278,14 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
         print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
         return 0
     if operation == "down":
-        result = subprocess.run(["/usr/bin/systemctl", "stop", instance.vm_unit],
-                                stdin=subprocess.DEVNULL, timeout=60, check=False)
-        if result.returncode:
+        lifecycle = _system_vm()
+        try:
+            returncode = lifecycle.stop_systemd_units(
+                (instance.vm_unit, instance.proxy_unit))
+        except lifecycle.Refused as error:
+            raise Refused(str(error)) from error
+        if returncode:
             raise Refused("named profile graceful stop failed; evidence was retained")
-        if _systemd_state(instance.vm_unit) not in ("inactive", "failed"):
-            raise Refused("named profile VM remains active after stop")
-        if _systemd_state(instance.proxy_unit) not in ("inactive", "failed"):
-            raise Refused("named profile proxy remains active after VM stop")
         _cleanup_proxy_port_file(instance)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0

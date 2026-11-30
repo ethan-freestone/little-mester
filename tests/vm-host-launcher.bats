@@ -564,7 +564,8 @@ assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
 assert "steps.host_dependencies.outcome == 'success'" in profile_job
 assert 'tools/vm-owner-acceptance' in singleton_harness_text
-assert 'SINGLETON_CI.install_pinned_candidate(sha, timeout=180, command_runner=run)' in profile_harness_text
+assert 'SINGLETON_CI.install_pinned_candidate(' in profile_harness_text
+assert 'command_runner=lambda argv, **options: run(' in profile_harness_text
 assert 'CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX' in profile_harness_text
 assert '"--prefix", str(CI_INSTALL_PREFIX)' in profile_harness_text
 assert 'str(candidate / "tools/vm-system-install")' in profile_harness_text

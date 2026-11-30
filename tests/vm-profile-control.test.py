@@ -106,6 +106,25 @@ class RequestTests(unittest.TestCase):
                       unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
+    def test_profile_down_uses_the_shared_full_dependency_stop_transaction(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            vm_unit="little-mester-vm-profile-0123456789ab.service",
+            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service")
+        mapping = {"runtime": {"sha": "a" * 40}}
+        lifecycle = SimpleNamespace(
+            Refused=RuntimeError,
+            stop_systemd_units=mock.Mock(return_value=0))
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", side_effect=["inactive", "deactivating"]),
+              mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+              mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup):
+            self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
+        lifecycle.stop_systemd_units.assert_called_once_with(
+            (instance.vm_unit, instance.proxy_unit))
+        cleanup.assert_called_once_with(instance)
+
     def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
         if os.geteuid() == 0:
             self.skipTest("exercise the proxy worker as an unprivileged service identity")

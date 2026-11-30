@@ -49,25 +49,35 @@ def load_module(name: str, path: pathlib.Path):
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
+STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
 CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
 
 
 def run(argv: list[str], *, timeout: int = 60, check: bool = True,
-        env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    result = SINGLETON_CI.run(argv, timeout=timeout, check=False, env=env)
-    output = "\n".join(part for part in (result.stdout, result.stderr) if part)
-    if output.strip():
-        print(output.rstrip())
+        env: dict[str, str] | None = None, reporter=None, stage: str | None = None,
+        progress_interval: float = 0, progress=None) -> subprocess.CompletedProcess:
+    result = SINGLETON_CI.run(
+        argv, timeout=timeout, check=False, capture=False, stream=True, env=env,
+        reporter=reporter, stage=stage, progress_interval=progress_interval,
+        progress=progress)
     if check and result.returncode:
-        raise RuntimeError(f"command failed ({result.returncode}): {' '.join(argv)}\n"
-                           f"{output[-5000:]}")
+        raise RuntimeError(f"command failed ({result.returncode}): {argv[0]}")
     return result
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+def timed_run(label: str, argv: list[str], *, timeout: int,
+              env: dict[str, str] | None = None, progress=None,
+              check: bool = True) -> subprocess.CompletedProcess:
+    timer = STAGE_REPORTING.StageTimer()
+    with timer.timed_stage(label):
+        return run(argv, timeout=timeout, check=check, env=env, reporter=timer,
+                   stage=label, progress_interval=15, progress=progress)
 
 
 def assert_absent(path: pathlib.Path) -> None:
@@ -123,12 +133,14 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     return private_key, public_key, bundle_path, signature_path
 
 
-def pty_ssh(env: dict[str, str], *, timeout: int = 90) -> None:
+def pty_ssh(env: dict[str, str], *, timeout: int = 90, reporter=None) -> None:
     pid, master = pty.fork()
     if pid == 0:
         os.execve(str(REPO / "lab"), [str(REPO / "lab"), "vm", "profile", "ssh", PROFILE_NAME], env)
     output = bytearray()
     deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    next_progress = started + 15
     sent_exit = False
     status = None
     try:
@@ -154,6 +166,14 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90) -> None:
             if not sent_exit and time.monotonic() + 5 >= deadline:
                 os.write(master, b"exit\n")
                 sent_exit = True
+            now = time.monotonic()
+            if reporter is not None and now >= next_progress:
+                reporter.progress(
+                    "profile_interactive_ssh",
+                    elapsed_ms=max(0, round((now - started) * 1000)),
+                    phase="waiting-for-interactive-prompt" if not sent_exit else "closing-session",
+                    bytes_received=len(output))
+                next_progress = now + 15
             waited, raw_status = os.waitpid(pid, os.WNOHANG)
             if waited == pid:
                 status = raw_status
@@ -165,10 +185,10 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90) -> None:
             except ChildProcessError:
                 status = None
             raise RuntimeError(f"public profile SSH session exceeded {timeout}s: "
-                               f"{output.decode(errors='replace')[-2000:]}")
+                               f"{SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors='replace'))[-2000:]}")
         exit_code = os.waitstatus_to_exitcode(status)
         require(exit_code == 0, "public profile SSH command failed: "
-                + output.decode(errors="replace")[-2000:])
+                + SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors="replace"))[-2000:])
         require(sent_exit, "public profile SSH did not reach an interactive shell prompt")
     finally:
         try:
@@ -177,7 +197,8 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90) -> None:
             pass
 
 
-def cleanup_profile(owner_uid: int, sha: str) -> None:
+def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
+                    stage: str = "profile_final_cleanup") -> None:
     instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
     unit_file = pathlib.Path("/etc/systemd/system") / instance.vm_unit
     proxy_file = pathlib.Path("/etc/systemd/system") / instance.proxy_unit
@@ -191,18 +212,76 @@ def cleanup_profile(owner_uid: int, sha: str) -> None:
     if all(info is None for info in unit_files.values()):
         print("profile_cleanup=PASS no_profile_unit=true")
         return
-    if unit_files[unit_file] is not None:
-        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.vm_unit],
-            timeout=60, check=False)
-    if unit_files[proxy_file] is not None:
-        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.proxy_unit],
-            timeout=30, check=False)
+    if unit_files[unit_file] is not None or unit_files[proxy_file] is not None:
+        owner = pwd.getpwuid(owner_uid)
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+               "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
+        run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+            timeout=90, check=False, env=env, reporter=reporter, stage=stage,
+            progress_interval=15 if reporter is not None else 0,
+            progress=_profile_shutdown_progress(instance) if reporter is not None else None)
     for unit in (instance.vm_unit, instance.proxy_unit):
         state = SINGLETON_CI.service_state(unit)
         require(state.get("ActiveState") in ("inactive", "failed")
                 and state.get("MainPID") == "0",
                 f"named profile service remains active after hosted cleanup: {unit}")
     print("profile_cleanup=PASS stopped=true persistent_profile_state=retained")
+
+
+def _profile_startup_progress(instance):
+    last_journal = [-30.0]
+
+    def collect(elapsed: float) -> dict[str, object]:
+        fields: dict[str, object] = {"phase": "systemd-start"}
+        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit)):
+            try:
+                state = SINGLETON_CI.service_state(unit, timeout=2)
+                fields[f"{label}_state"] = (state.get("ActiveState", "unknown") + "/"
+                                             + state.get("SubState", "unknown"))
+                if label == "vm":
+                    fields["main_pid"] = int(state.get("MainPID", "0"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                fields[f"{label}_state"] = "unavailable"
+        if elapsed - last_journal[0] >= 30:
+            last_journal[0] = elapsed
+            try:
+                _rc, output, _truncated = SINGLETON_CI.bounded_diagnostic_command(
+                    ["/usr/bin/journalctl", "--no-pager", "-n", "40", "-o", "cat",
+                     "-u", instance.vm_unit])
+                for line in reversed(output.splitlines()):
+                    if not line.startswith("system_vm_stage="):
+                        continue
+                    try:
+                        record = json.loads(line.partition("=")[2])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if record.get("event") == "PROGRESS" and record.get("label") == "guest_readiness_ssh":
+                        fields["guest_phase"] = record.get("phase", "unknown")
+                        fields["guest_attempts"] = record.get("attempts", 0)
+                        fields["guest_last"] = record.get("last", "unknown")
+                        break
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                fields["guest_phase"] = "journal-unavailable"
+        return fields
+
+    return collect
+
+
+def _profile_shutdown_progress(instance):
+    def collect(_elapsed: float) -> dict[str, object]:
+        fields: dict[str, object] = {"phase": "systemd-stop"}
+        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit)):
+            try:
+                state = SINGLETON_CI.service_state(unit, timeout=2)
+                fields[f"{label}_state"] = (state.get("ActiveState", "unknown") + "/"
+                                             + state.get("SubState", "unknown"))
+                if label == "vm":
+                    fields["main_pid"] = int(state.get("MainPID", "0"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                fields[f"{label}_state"] = "unavailable"
+        return fields
+
+    return collect
 
 
 def report_profile_startup_diagnostics(failure: BaseException | None = None) -> None:
@@ -336,38 +415,50 @@ def qualification() -> None:
         else:
             raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
 
-    SINGLETON_CI.install_pinned_candidate(sha, timeout=180, command_runner=run)
-    candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
-    require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
-            and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
-            and stat.S_IMODE(candidate_info["mode"]) == 0o755,
-            "owner candidate installer did not publish the protected pinned runtime")
-    print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}")
+    candidate_timer = STAGE_REPORTING.StageTimer()
+    with candidate_timer.timed_stage("profile_candidate_install"):
+        SINGLETON_CI.install_pinned_candidate(
+            sha, timeout=180,
+            command_runner=lambda argv, **options: run(
+                argv, reporter=candidate_timer, stage="profile_candidate_install",
+                progress_interval=15, **options))
+        candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
+        require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
+                and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
+                and stat.S_IMODE(candidate_info["mode"]) == 0o755,
+                "owner candidate installer did not publish the protected pinned runtime")
+        print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}", flush=True)
 
     # Enroll the owner and install fixed host prerequisites through the same
     # production installer used by the singleton acceptance path. This job has
     # its own fresh runner, so it cannot rely on the default-instance job.
-    run(["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")], timeout=300)
-    print("profile_host_enrollment=PASS installer=production-vm-system-install")
+    timed_run("profile_host_enrollment",
+              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")], timeout=300)
+    print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
 
     started = False
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
                                      dir=os.environ.get("RUNNER_TEMP")) as raw_temp:
         temp = pathlib.Path(raw_temp)
-        _, public_key, bundle, signature = create_signed_bundle(sha, temp)
-        run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
-             "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15)
-        run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
-             str(candidate / "tools/vm-system-install"), "--install-profile-control",
-             "--bundle", str(bundle), "--signature", str(signature)], timeout=90)
-        SINGLETON_CI.verify_profile_control_assets(sha)
-        print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only")
+        with STAGE_REPORTING.StageTimer().timed_stage("profile_signature"):
+            _, public_key, bundle, signature = create_signed_bundle(sha, temp)
+        control_timer = STAGE_REPORTING.StageTimer()
+        with control_timer.timed_stage("profile_control_install"):
+            run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
+                 "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15,
+                reporter=control_timer, stage="profile_control_install", progress_interval=15)
+            run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+                 str(candidate / "tools/vm-system-install"), "--install-profile-control",
+                 "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
+                reporter=control_timer, stage="profile_control_install", progress_interval=15)
+            SINGLETON_CI.verify_profile_control_assets(sha)
+        print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
 
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
-        run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
-             "--prefix", str(CI_INSTALL_PREFIX)],
-            timeout=600, env=env)
+        timed_run("profile_install",
+                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
+                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env)
         mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("state") == "ready" and mapping.get("transaction") is None
@@ -375,19 +466,29 @@ def qualification() -> None:
                 and mapping.get("provisioning", {}).get("artifacts", {}).get("disk", {}).get("virtual_size")
                 == 64 * 1024**3,
                 "named profile did not publish a ready mapping pinned to the exact candidate")
-        print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB")
+        print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB", flush=True)
 
         # Let the real profile services exercise shared launch preparation:
         # profile up starts the proxy and opens the pinned assets as the actual
         # QEMU identity inside the installed systemd unit before exec.
         global PROFILE_STARTED
         PROFILE_STARTED = True
-        run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME], timeout=1050, env=env)
-        run([str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME], timeout=30, env=env)
-        pty_ssh(env)
-        print("profile_ssh=PASS strict_host_key_pinned_interactive_session=true")
-        run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME], timeout=90, env=env)
-        PROFILE_STARTED = False
+        startup_timer = STAGE_REPORTING.StageTimer()
+        with startup_timer.timed_stage("profile_vm_start_readiness"):
+            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+                timeout=1050, env=env, reporter=startup_timer,
+                stage="profile_vm_start_readiness", progress_interval=15,
+                progress=_profile_startup_progress(instance))
+        timed_run("profile_status",
+                  [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
+                  timeout=30, env=env)
+        ssh_timer = STAGE_REPORTING.StageTimer()
+        with ssh_timer.timed_stage("profile_interactive_ssh"):
+            pty_ssh(env, reporter=ssh_timer)
+        print("profile_ssh=PASS strict_host_key_pinned_interactive_session=true", flush=True)
+        timed_run("profile_graceful_shutdown",
+                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+                  timeout=90, env=env, progress=_profile_shutdown_progress(instance))
 
         states = []
         for unit in (instance.vm_unit, instance.proxy_unit):
@@ -401,7 +502,8 @@ def qualification() -> None:
                     f"profile down removed or changed persistent file: {path.name}")
         require(SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
                 "profile proxy port marker remained after down")
-        print("profile_down=PASS systemd_stopped=true persistent_disk_and_seed=retained")
+        PROFILE_STARTED = False
+        print("profile_down=PASS systemd_stopped=true persistent_disk_and_seed=retained", flush=True)
 
     print("named_profile_kvm_qualification=PASS path=signed-install/install/up/ssh/down kvm=real")
 
@@ -413,10 +515,14 @@ def main() -> int:
         return 2
     if sys.argv[1:] == ["--cleanup"]:
         try:
-            cleanup_profile(os.getuid(), sha)
+            cleanup_timer = STAGE_REPORTING.StageTimer()
+            with cleanup_timer.timed_stage("profile_final_cleanup"):
+                cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
             return 0
         except BaseException as error:  # noqa: BLE001 - cleanup is an explicit hosted gate
-            print(f"profile_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
+            detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+            print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
+                  file=sys.stderr, flush=True)
             return 1
     if sys.argv[1:]:
         print("unsupported hosted profile qualification argument", file=sys.stderr)
@@ -430,15 +536,20 @@ def main() -> int:
         except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
             print(f"profile_diagnostics=FAIL error={type(diagnostic_error).__name__}",
                   file=sys.stderr, flush=True)
-        print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {error}",
-              file=sys.stderr)
+        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+        print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {detail}",
+              file=sys.stderr, flush=True)
         return 1
     finally:
         if PROFILE_STARTED:
             try:
-                cleanup_profile(os.getuid(), sha)
+                cleanup_timer = STAGE_REPORTING.StageTimer()
+                with cleanup_timer.timed_stage("profile_final_cleanup"):
+                    cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
             except BaseException as error:  # noqa: BLE001
-                print(f"profile_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
+                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
+                      file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

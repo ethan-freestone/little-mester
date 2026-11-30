@@ -37,6 +37,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$repo_root/tests/ci-kvm-stage-operations.sh"
 state_helper="$repo_root/tests/ci-kvm-stage-state.py"
 owner_helper="$repo_root/tests/ci-kvm-qemu-owner.py"
+reporting_helper="$repo_root/lib/vm/vm-stage-reporting.py"
 [[ "$state_dir" == /* && "${LM_CI_RUN_ID:-}" =~ ^[0-9]+$ \
    && "${GITHUB_RUN_ATTEMPT:-${LM_CI_RUN_ATTEMPT:-1}}" =~ ^[0-9]+$ \
    && "${LM_CI_SOURCE_HEAD_SHA:-${GITHUB_SHA:-}}" =~ ^[0-9a-f]{40}$ \
@@ -132,7 +133,7 @@ signal_owned_process() {
 
 report_kvm_progress() {
   local phase=$1 deadline=$2 ssh_rc=$3 ssh_class=${4:-not-classified}
-  local now serial_bytes readiness_detail
+  local now serial_bytes readiness_detail guest_stage
   now=$SECONDS
   (( now >= next_progress )) || return 0
   next_progress=$((now + 15))
@@ -142,20 +143,43 @@ report_kvm_progress() {
     "$phase" "$((now - qemu_started))" "$((deadline - now))" \
     "$(process_state "$qemu_pid")" "$ssh_rc" "$ssh_class" "$serial_bytes"
   if [[ -s "$tmp/readiness.log" ]]; then
-    readiness_detail="$(tail -n 3 "$tmp/readiness.log" | tr '\n' ' ' | cut -c1-300)"
+    readiness_detail="$(tail -n 3 "$tmp/readiness.log" | tr '\n' ' ' | cut -c1-300 \
+      | python3 -I "$reporting_helper" sanitize 1024)"
     [[ -n "$readiness_detail" ]] && printf 'KVM_PROGRESS detail=%s\n' "$readiness_detail"
   fi
+  guest_stage='not-started'
+  if [[ -s "$serial_log" ]]; then
+    guest_stage="$(grep -aE 'KVM_GUEST_PROVISION_STAGE event=START name=[a-z0-9-]+' "$serial_log" \
+      | tail -n 1 | sed -E 's/.*name=([a-z0-9-]+).*/\1/' || true)"
+    [[ -n "$guest_stage" ]] || guest_stage='not-started'
+  fi
+  stage_progress "phase=$phase" "elapsed_seconds=$((now - qemu_started))" \
+    "remaining_seconds=$((deadline - now))" "qemu_state=$(process_state "$qemu_pid")" \
+    "last_ssh_rc=$ssh_rc" "ssh_class=$ssh_class" "serial_bytes=$serial_bytes" \
+    "guest_stage=$guest_stage"
   if (( now >= next_serial_tail )); then
     next_serial_tail=$((now + 30))
     if [[ -s "$serial_log" ]]; then
       printf '%s\n' 'KVM_PROGRESS guest-serial-tail:'
-      tail -n 5 "$serial_log" || true
+      tail -n 5 "$serial_log" | python3 -I "$reporting_helper" sanitize 4096 || true
     fi
   fi
 }
 
 owner_call() {
   python3 -I "$owner_helper" "$1" "${state_args[@]}"
+}
+
+owner_shutdown() {
+  local timeout_seconds=${1:-15}
+  local -a command=(python3 -I "$reporting_helper" run --timeout "$timeout_seconds"
+    --kill-after 1 --operation qemu_shutdown)
+  if [[ -n "$stage_report_label" && -n "$stage_report_token" ]]; then
+    command+=(--stage "$stage_report_label" --stage-token "$stage_report_token"
+      --progress-interval 15)
+  fi
+  command+=(-- python3 -I "$owner_helper" shutdown "${state_args[@]}")
+  "${command[@]}"
 }
 
 qemu_identity_matches() {
@@ -286,6 +310,8 @@ oauth_cleanup_status=0
 qemu_deadline=0
 stage_deadline=0
 stage_name=''
+stage_report_label=''
+stage_report_token=''
 
 verify_overlay_identity() {
   local actual_device actual_inode
@@ -299,8 +325,32 @@ stage_start() {
   stage_name=$1
   stage_deadline=$((SECONDS + $2))
   next_progress=$((SECONDS + 15))
+  case "$1" in
+    prepare) stage_report_label=transient_prepare ;;
+    boot) stage_report_label=transient_boot ;;
+    config-tmux) stage_report_label=transient_config_tmux ;;
+    restricted-reboot-egress-persistence) stage_report_label=transient_restricted_reboot_egress_persistence ;;
+    synthetic-oauth) stage_report_label=transient_synthetic_oauth ;;
+    cleanup) stage_report_label=transient_cleanup ;;
+    *) fail 'shared stage reporter rejected an unknown stage' ;;
+  esac
+  stage_report_token="$(python3 -I "$reporting_helper" begin "$stage_report_label")" \
+    || fail 'could not start the shared CI stage reporter'
   printf '::group::KVM_STAGE_START name=%s source_head_sha=%s workflow_sha=%s deadline_seconds=%s\n' \
     "$1" "${LM_CI_SOURCE_HEAD_SHA:-not-provided}" "${GITHUB_SHA:-local}" "$2"
+}
+
+stage_progress() {
+  [[ -n "${stage_report_token:-}" ]] || return 0
+  python3 -I "$reporting_helper" progress "$stage_report_label" "$stage_report_token" "$@" >&2 || true
+}
+
+stage_report_end() {
+  local outcome=$1
+  [[ -n "${stage_report_token:-}" ]] || return 0
+  python3 -I "$reporting_helper" end "$stage_report_label" "$stage_report_token" "$outcome"
+  stage_report_token=''
+  stage_report_label=''
 }
 
 stage_remaining() {
@@ -312,6 +362,7 @@ stage_remaining() {
 stage_end() {
   python3 -I "$state_helper" result "${state_args[@]}" --stage "$1" --status 0 \
     || fail "could not persist successful stage result for $1"
+  stage_report_end PASS || fail "could not complete the shared stage report for $1"
   printf 'KVM_STAGE_PASS name=%s\n::endgroup::\n' "$1"
   stage_name=''
   stage_deadline=0
@@ -336,7 +387,7 @@ cleanup() {
   [[ -f "$state_dir/state.json" && ! -L "$state_dir/state.json" ]] && state_exists=1
   if (( state_exists )) && [[ -S "$owner_socket" ]] \
       && { (( primary_status != 0 )) || [[ "$requested_stage" == cleanup ]]; }; then
-    owner_call shutdown >/dev/null || {
+    owner_shutdown 15 >/dev/null || {
       printf 'KVM_TRIAL_FAIL: lifecycle owner could not prove bounded QEMU stop; preserving %s\n' "$state_dir" >&2
       cleanup_failed=1
     }
@@ -352,7 +403,7 @@ cleanup() {
       python3 -I "$state_helper" result "${state_args[@]}" --stage cleanup --status 0 || cleanup_failed=1
       if (( cleanup_failed == 0 )); then
         if rm -rf -- "$state_dir"; then
-        printf 'KVM_STAGE_PASS name=cleanup qemu_stopped=true private_state_removed=true\n'
+        printf 'KVM_STAGE_PASS name=cleanup qemu_stopped=true private_state_removed=true\n::endgroup::\n'
         else
           printf 'KVM_TRIAL_FAIL: private run state could not be removed; preserving %s\n' "$state_dir" >&2
           cleanup_failed=1
@@ -373,6 +424,11 @@ cleanup() {
   fi
   if (( status != 0 )); then
     printf 'KVM_STAGE_ABORT name=%s status=%s\n' "$requested_stage" "$status" >&2
+  fi
+  if [[ -n "${stage_report_token:-}" ]]; then
+    if (( status == 0 )); then stage_report_end PASS || status=1
+    else stage_report_end FAIL || true
+    fi
   fi
   exit "$status"
 }
@@ -732,7 +788,8 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   # before waiting for cloud-init completion or SSH host-key publication.
   if grep -aEq 'KVM_GUEST_STORAGE_PREFLIGHT_FAIL|KVM_GUEST_PROVISION_FAIL|KVM_GUEST_SSH_SOCKET_FAIL' "$serial_log"; then
     printf '%s\n' 'KVM_GUEST_PROVISIONING_DIAGNOSTIC: explicit cloud-init provisioning/SSH failure marker observed' >&2
-    grep -aE 'KVM_GUEST_(STORAGE|PROVISION|SSH)' "$serial_log" | tail -n 24 >&2 || true
+    grep -aE 'KVM_GUEST_(STORAGE|PROVISION|SSH)' "$serial_log" | tail -n 24 \
+      | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
     fail 'guest cloud-init provisioning or SSH socket failed before SSH readiness'
   fi
   attempt_timeout=8
@@ -740,7 +797,8 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   if grep -aEq 'KVM_GUEST_SSH_SERVICE_FAIL|KVM_GUEST_SSH_SOCKET_FAIL' "$serial_log" \
       || grep -aFq 'sshd: no hostkeys available -- exiting' "$serial_log"; then
     printf '%s\n' 'KVM_GUEST_SSH_DIAGNOSTIC: cloud-init host-key/socket preparation failed' >&2
-    grep -aE 'KVM_GUEST_(SSH|PROVISION)' "$serial_log" | tail -n 24 >&2 || true
+    grep -aE 'KVM_GUEST_(SSH|PROVISION)' "$serial_log" | tail -n 24 \
+      | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
     fail 'guest SSH host-key or socket preparation failed before readiness'
   fi
   # The single-quoted payload is intentionally interpreted only by the guest shell.
@@ -755,15 +813,15 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
     fi
   fi
   if [[ -s "$known_hosts" ]]; then
-    if timeout --signal=TERM --kill-after=1 "$attempt_timeout" ssh "${ssh_args[@]}" \
+    if ssh_guest \
         'systemctl is-active --quiet ssh.service && { state=$(cloud-init status --long 2>&1 || true); printf "%s\n" "$state"; if printf "%s\n" "$state" | grep -Eq "^(status|extended_status): error"; then exit 42; fi; test -f /var/lib/cloud/instance/boot-finished && test "$(cat /var/tmp/lm-kvm-trial-ready)" = ready; }' \
-        >"$tmp/readiness.log" 2>&1; then
+        "$attempt_timeout" "$tmp/readiness.log"; then
       ready=1
       break
     else
       last_ssh_rc=$?
       if grep -Eq '^(status|extended_status): error' "$tmp/readiness.log"; then
-        cat "$tmp/readiness.log" >&2
+        python3 -I "$reporting_helper" sanitize 8192 <"$tmp/readiness.log" >&2
         fail 'cloud-init reported an error before guest readiness'
       fi
     fi
@@ -900,10 +958,8 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   attempt_timeout=8
   (( remaining < attempt_timeout )) && attempt_timeout=$remaining
   # shellcheck disable=SC2016
-  if python3 -I "$repo_root/lib/vm/bounded-log.py" \
-      "$tmp/restart-readiness.raw" 8192 --fail-on-overflow -- \
-      timeout --signal=TERM --kill-after=1 "$attempt_timeout" ssh "${ssh_args[@]}" \
-        "$restart_readiness_command"; then
+  if ssh_guest "$restart_readiness_command" "$attempt_timeout" \
+      "$tmp/restart-readiness.raw"; then
     last_ssh_rc=0
   else
     last_ssh_rc=$?
@@ -968,11 +1024,7 @@ fi
 
 if [[ "$requested_stage" == cleanup ]]; then
   stage_start cleanup 120
-  if [[ -S "$state_dir/owner.sock" ]]; then
-    owner_call shutdown >/dev/null || fail 'lifecycle owner did not stop/reap QEMU'
-  elif [[ -e "$state_dir/owner.sock" || -L "$state_dir/owner.sock" ]]; then
-    fail 'lifecycle owner socket path has an unexpected type'
-  fi
-  stage_end cleanup
+  # EXIT cleanup owns the complete shutdown, stopped-state proof, and private
+  # state removal; its shared END record is emitted only after those gates.
   exit 0
 fi

@@ -445,22 +445,6 @@ def _render_effective_policy_mismatches(mismatches: list[dict[str, str]]) -> str
     return rendered
 
 
-_DIAGNOSTIC_OUTPUT_LIMIT = 1200
-_SENSITIVE_OUTPUT_LINE = re.compile(
-    r"(?i)(auth|permission denied|publickey|private key|identity|password|token|secret|"
-    r"credential|bearer|authorization|ssh.agent|host key)"
-)
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
-_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
-    re.IGNORECASE | re.DOTALL,
-)
-_URL_CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
-_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
-_GITHUB_TOKEN = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{10,}\b")
-_GITHUB_FINE_GRAINED_TOKEN = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
-
 _STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
     "system_acceptance_stage_reporting", pathlib.Path(__file__).with_name("vm-stage-reporting.py"))
 if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
@@ -468,34 +452,23 @@ if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
 _STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
 _STAGE_REPORTING_SPEC.loader.exec_module(_STAGE_REPORTING)
 StageTimer = _STAGE_REPORTING.StageTimer
+_DIAGNOSTIC_OUTPUT_LIMIT = 1200
 
 
 def _safe_output(value: bytes | str | None) -> str:
-    if not value:
-        return ""
-    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
-    text = _ANSI_ESCAPE.sub("", text)
-    text = _CONTROL_CHARS.sub("", text)
-    text = _PRIVATE_KEY_BLOCK.sub("[private-key-redacted]", text)
-    text = _URL_CREDENTIALS.sub(r"\1[credentials-redacted]@", text)
-    text = _BEARER_CREDENTIAL.sub("Bearer [redacted]", text)
-    text = _GITHUB_TOKEN.sub("[github-token-redacted]", text)
-    text = _GITHUB_FINE_GRAINED_TOKEN.sub("[github-token-redacted]", text)
-    lines = [line.strip() for line in text.splitlines()
-             if line.strip() and not _SENSITIVE_OUTPUT_LINE.search(line)]
-    joined = "\n".join(lines)
-    return joined[:_DIAGNOSTIC_OUTPUT_LIMIT] + (
-        "…[truncated]" if len(joined) > _DIAGNOSTIC_OUTPUT_LIMIT else "")
+    return _STAGE_REPORTING.sanitize_output(value, limit=_DIAGNOSTIC_OUTPUT_LIMIT)
 
 
 def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
-        operation: str = "fixed acceptance command") -> subprocess.CompletedProcess:
+        operation: str = "fixed acceptance command", stream: bool = False,
+        reporter=None, stage: str | None = None, progress_interval: float = 0,
+        progress=None) -> subprocess.CompletedProcess:
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE if capture else None,
-                                stderr=subprocess.PIPE if capture else None,
-                                timeout=timeout, check=False,
-                                env={**os.environ, "LC_ALL": "C"})
+        result = _STAGE_REPORTING.run_process(
+            argv, timeout=timeout, capture=capture, stream=stream,
+            output_limit=256 * 1024, reporter=reporter, stage=stage,
+            operation=operation, progress_interval=progress_interval,
+            progress=progress, env={**os.environ, "LC_ALL": "C"})
     except subprocess.TimeoutExpired as error:
         output = _safe_output(error.stderr)
         detail = f"; stderr={output}" if output else ""
@@ -507,14 +480,61 @@ def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
         output = _safe_output(result.stderr)
         detail = f"; stderr={output}" if output else ""
         raise AcceptanceError(f"{operation} failed (exit={result.returncode}){detail}")
+    if capture and result.output_truncated:
+        raise AcceptanceError(f"{operation} exceeded the bounded output capture")
     return result
 
 
 def service_state(unit: str, *, timeout: float = 30) -> dict[str, str]:
     result = run(["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
-                  "--property=ActiveState", "--property=MainPID", "--property=Result", unit],
+                  "--property=ActiveState", "--property=SubState", "--property=MainPID",
+                  "--property=Result", unit],
                  timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+
+
+def _lifecycle_progress(units: tuple[str, ...]):
+    """Return bounded state fields for the shared subprocess progress reporter."""
+    field_names = ("vm_state", "proxy_state", "workspace_state", "metrics_state")
+    last_journal = [-30.0]
+
+    def collect(elapsed: float) -> dict[str, object]:
+        fields: dict[str, object] = {"phase": "systemd-start"}
+        for index, unit in enumerate(units):
+            name = field_names[index] if index < len(field_names) else f"unit_{index}_state"
+            try:
+                state = service_state(unit, timeout=1)
+                fields[name] = (state.get("ActiveState", "unknown") + "/"
+                                + state.get("SubState", "unknown"))
+                if index == 0:
+                    fields["main_pid"] = int(state.get("MainPID", "0"))
+            except (AcceptanceError, OSError, ValueError):
+                fields[name] = "unavailable"
+        if elapsed - last_journal[0] >= 30:
+            last_journal[0] = elapsed
+            try:
+                journal = run(
+                    ["/usr/bin/journalctl", "--no-pager", "-n", "60", "-o", "cat",
+                     *[argument for unit in units for argument in ("-u", unit)]],
+                    timeout=2, operation="read_guest_readiness_progress")
+                for line in reversed(journal.stdout.decode("utf-8", "replace").splitlines()):
+                    if not line.startswith("system_vm_stage="):
+                        continue
+                    try:
+                        record = json.loads(line.partition("=")[2])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if (record.get("event") == "PROGRESS"
+                            and record.get("label") == "guest_readiness_ssh"):
+                        fields["guest_phase"] = record.get("phase", "unknown")
+                        fields["guest_attempts"] = record.get("attempts", 0)
+                        fields["guest_last"] = record.get("last", "unknown")
+                        break
+            except (AcceptanceError, OSError, ValueError, subprocess.SubprocessError):
+                fields["guest_phase"] = "journal-unavailable"
+        return fields
+
+    return collect
 
 
 def _verify_workspace_daemon_privileges() -> None:
@@ -1193,7 +1213,10 @@ def accept(root: pathlib.Path, progress=None) -> int:
     operation = "start_initial_vm"
     try:
         with timer.timed_stage("initial_vm_start_readiness"):
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005, operation=operation)
+            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
+                operation=operation, capture=False, stream=True, reporter=timer,
+                stage="initial_vm_start_readiness", progress_interval=15,
+                progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_initial_guest_readiness"
             first = _wait_active(UNIT, operation=operation)
             _verify_workspace_daemon_privileges()
@@ -1246,7 +1269,10 @@ def accept(root: pathlib.Path, progress=None) -> int:
                 raise AcceptanceError("fixed disk identity changed during shutdown")
         with timer.timed_stage("same_disk_restart_readiness"):
             operation = "restart_vm_on_same_disk"
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005, operation=operation)
+            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
+                operation=operation, capture=False, stream=True, reporter=timer,
+                stage="same_disk_restart_readiness", progress_interval=15,
+                progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_restarted_guest_readiness"
             restarted = _wait_active(UNIT, operation=operation)
             operation = "verify_disk_identity_after_restart"

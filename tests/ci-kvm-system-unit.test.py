@@ -15,8 +15,11 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -334,8 +337,8 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("SINGLETON_CI.protected_path_lstat", profile_harness)
         self.assertIn("SINGLETON_CI.protected_file_bytes", profile_harness)
         self.assertIn("SINGLETON_CI.verify_profile_control_assets(sha)", profile_harness)
-        self.assertIn("SINGLETON_CI.install_pinned_candidate(sha, timeout=180, command_runner=run)",
-                      profile_harness)
+        self.assertIn("SINGLETON_CI.install_pinned_candidate(", profile_harness)
+        self.assertIn('command_runner=lambda argv, **options: run(', profile_harness)
         self.assertIn("SINGLETON_CI.service_state(unit)", profile_harness)
         self.assertIn("result = SINGLETON_CI.run(", profile_harness)
         self.assertNotIn("def root_lstat", profile_harness)
@@ -612,7 +615,9 @@ class HostedSystemUnitTests(unittest.TestCase):
             unit.install_pinned_candidate("not-a-sha", command_runner=runner)
 
     def test_sudoers_bytes_use_only_the_fixed_read_only_sudo_cat(self):
-        payload = b"%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service\n"
+        payload = (b"%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop "
+                   b"little-mester-vm.service little-mester-vm-proxy.service "
+                   b"little-mester-vm-workspace.service little-mester-vm-metrics.service\n")
         with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout=payload)) as run:
             self.assertEqual(unit.installed_asset_bytes("/etc/sudoers.d/little-mester-vm"),
@@ -722,7 +727,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertIn('installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"', source)
         self.assertIn('"--system-vm", "accept", "--approve-system-vm-lifecycle"', source)
-        self.assertIn("invoke_shared_acceptance(sha)", source)
+        self.assertIn("invoke_shared_acceptance(sha, reporter=stage_timer)", source)
         self.assertNotIn('invoke_lab(installed_root, "up", 16 * 60 + 45)', source)
 
     def test_hosted_acceptance_has_no_getunit_diagnostic_only_route(self):
@@ -892,7 +897,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("expected_bind = WORKSPACE_MODULE._systemd_bind_path(workspace)", config_body)
         self.assertNotIn(":/workspace", config_body)
         self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                        main.index("invoke_shared_acceptance(sha)"))
+                        main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
         self.assertIn("/run/little-mester-vm-workspace-share", source)
 
     def test_hosted_acceptance_requires_real_workspace_exec_start_post_success(self):
@@ -904,7 +909,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"socket-permissions"', checker)
         self.assertIn('"code=exited"', checker)
         self.assertIn('"production workspace ExecStartPost did not complete', checker)
-        self.assertLess(main.index("invoke_shared_acceptance(sha)"),
+        self.assertLess(main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"),
                         main.index("verify_workspace_startup_post()"))
         self.assertLess(main.index("verify_workspace_startup_post()"),
                         main.index("verify_guest_cannot_read_escape()"))
@@ -967,7 +972,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("run_workspace_bind_reproductions(workspace)", diagnostics_entry)
         self.assertNotIn("run_workspace_bind_reproductions", main)
         self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                        main.index("invoke_shared_acceptance(sha)"))
+                         main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
         matrix = source[source.index("def run_workspace_bind_reproductions"):
                         source.index("def run_production_dependency_reproduction")]
         self.assertIn("run_production_dependency_reproduction(workspace)", matrix)
@@ -2267,7 +2272,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             'f"{root}/lab-vm system {operation}"',
             '"up", 16 * 60 + 45',
             '"down", 45',
-            'invoke_lab(root, "down", 60, check=False)',
+            'invoke_lab(root, "down", 60, check=False, reporter=reporter,',
             'same_disk=true',
             '"/usr/bin/systemctl", "kill", "--signal=SIGSTOP"',
             '"--kill-whom=main", UNIT',
@@ -2398,6 +2403,76 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("[REDACTED PRIVATE KEY BLOCK]", sanitized)
         multibyte = unit.sanitize_diagnostic_output("界" * 20_000)
         self.assertLessEqual(len(multibyte.encode("utf-8")), unit.DIAGNOSTIC_OUTPUT_LIMIT)
+        self.assertLessEqual(
+            len(unit.STAGE_REPORTING.sanitize_output("too much", limit=3).encode("utf-8")), 3)
+
+    def test_shared_process_runner_streams_redacted_bounded_output(self):
+        script = (
+            "import sys; "
+            "print('safe-before'); "
+            "print('-----BEGIN OPENSSH PRIVATE KEY-----'); "
+            "print('private-key-material'); "
+            "print('-----END OPENSSH PRIVATE KEY-----'); "
+            "print('password=very-secret-value'); "
+            "print('private_key=\"multi-line-secret'); "
+            "print('continuation-secret\"'); "
+            "print('safe-after'); "
+            "print('tail-' + 'x' * 300)"
+        )
+        streamed = io.StringIO()
+        result = unit.STAGE_REPORTING.run_process(
+            [sys.executable, "-c", script], timeout=5, capture=True, stream=True,
+            output_limit=128, stream_limit=4096,
+            stdout_stream=streamed, stderr_stream=streamed)
+        rendered = streamed.getvalue()
+        self.assertIn("safe-before", rendered)
+        self.assertIn("safe-after", rendered)
+        self.assertIn("[REDACTED PRIVATE KEY BLOCK]", rendered)
+        for secret in ("private-key-material", "very-secret-value",
+                       "multi-line-secret", "continuation-secret"):
+            self.assertNotIn(secret, rendered)
+        self.assertLessEqual(len(result.stdout), 128)
+        self.assertTrue(result.output_truncated)
+
+    def test_shared_progress_is_observable_before_subprocess_exits(self):
+        progress_seen = threading.Event()
+
+        class ProgressStream(io.StringIO):
+            def flush(self):
+                if '"event":"PROGRESS"' in self.getvalue():
+                    progress_seen.set()
+                super().flush()
+
+        reporter_output = ProgressStream()
+        child_output = io.StringIO()
+        timer = unit.STAGE_REPORTING.StageTimer(stream=reporter_output)
+        outcome = []
+
+        def execute():
+            outcome.append(unit.STAGE_REPORTING.run_process(
+                [sys.executable, "-c",
+                 "import time; print('child-is-running', flush=True); time.sleep(2)"],
+                timeout=4, capture=False, stream=True, stdout_stream=child_output,
+                stderr_stream=child_output, reporter=timer, stage="guest_readiness_ssh",
+                operation="live_progress_regression", progress_interval=0.05))
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        self.assertTrue(progress_seen.wait(1), "shared progress was not flushed while the child ran")
+        self.assertTrue(worker.is_alive(), "subprocess exited before progress became observable")
+        self.assertIn('"label":"guest_readiness_ssh"', reporter_output.getvalue())
+        worker.join(4)
+        self.assertFalse(worker.is_alive(), "shared subprocess runner did not reap the child")
+        self.assertEqual(len(outcome), 1)
+        self.assertIn("child-is-running", child_output.getvalue())
+
+    def test_shared_runner_timeout_kills_and_reaps_child(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            unit.STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=0.1, capture=True, kill_after=0.1)
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_profile_failure_artifact_is_bounded_redacted_and_uses_fixed_diagnostics(self):
         public_key = "ssh-ed25519 " + "A" * 48 + " profile-host-key"
@@ -2436,6 +2511,15 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertTrue(all("env" not in argv for argv in commands))
             self.assertTrue(any("journalctl" in " ".join(argv) for argv in commands))
             self.assertTrue(any("qmp-status" in argv for argv in commands))
+
+    def test_named_profile_command_adapter_streams_through_shared_runner(self):
+        result = subprocess.CompletedProcess(["/usr/bin/true"], 0, None, None)
+        result.output_truncated = False
+        with mock.patch.object(profile_ci.SINGLETON_CI, "run", return_value=result) as shared_run:
+            self.assertIs(profile_ci.run(["/usr/bin/true"], timeout=7), result)
+        self.assertEqual(shared_run.call_args.kwargs["timeout"], 7)
+        self.assertFalse(shared_run.call_args.kwargs["capture"])
+        self.assertTrue(shared_run.call_args.kwargs["stream"])
 
     def test_startup_diagnostic_command_caps_captured_output(self):
         code, output, truncated = unit.bounded_diagnostic_command([
