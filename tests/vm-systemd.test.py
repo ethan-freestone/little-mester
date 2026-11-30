@@ -340,6 +340,17 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"--port", str(PROXY_PORT)', (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn("def _verify_kvm_access", (ROOT / "lib/vm/system-vm.py").read_text())
 
+    def test_proxy_listener_probe_accepts_a_derived_profile_port(self):
+        with mock.patch.object(vm.socket, "create_connection") as connect:
+            self.assertEqual(vm.read_proxy_port(), vm.PROXY_PORT)
+            connect.assert_called_once_with(("127.0.0.1", vm.PROXY_PORT), timeout=1)
+        with mock.patch.object(vm.socket, "create_connection") as connect:
+            self.assertEqual(vm.read_proxy_port(22224), 22224)
+            connect.assert_called_once_with(("127.0.0.1", 22224), timeout=1)
+        for invalid in (0, 1023, 65536, True):
+            with self.subTest(port=invalid), self.assertRaises(vm.Refused):
+                vm.read_proxy_port(invalid)
+
     def test_kvm_device_group_dac_is_checked_in_addition_to_deviceallow(self):
         device = type("Device", (), {"st_mode": stat.S_IFCHR | 0o660, "st_gid": 4242})()
         with mock.patch.object(vm.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 4242})()), \

@@ -11,11 +11,13 @@ import json
 import os
 import pathlib
 import pwd
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -36,6 +38,7 @@ def load(name: str, path: pathlib.Path):
 
 
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
+SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 
 
@@ -103,13 +106,26 @@ class RequestTests(unittest.TestCase):
                       unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
-    def test_profile_proxy_checks_private_port_path_after_identity_drop(self):
-        service_user = pwd.getpwuid(os.getuid())
+    def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
+        if os.geteuid() == 0:
+            self.skipTest("exercise the proxy worker as an unprivileged service identity")
+        service_user = pwd.getpwuid(os.geteuid())
         events = []
+        workers = []
 
         class ObservedPath:
             def __init__(self, path):
                 self.path = path
+
+            @property
+            def name(self):
+                return self.path.name
+
+            def __fspath__(self):
+                return os.fspath(self.path)
+
+            def __str__(self):
+                return str(self.path)
 
             def exists(self):
                 if not events or events[-1] != "drop":
@@ -130,34 +146,117 @@ class RequestTests(unittest.TestCase):
             proxy_runtime = profile_runtime / "proxy"
             proxy_runtime.mkdir(mode=0o700)
             proxy_runtime.chmod(0o700)
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                proxy_port = reservation.getsockname()[1]
+            proxy_path = ROOT / "lib/vm/proxy.py"
             instance = SimpleNamespace(
                 name="ci-profile", proxy_unit="little-mester-vm-profile-test-proxy.service",
                 vm_unit="little-mester-vm-profile-test.service",
                 proxy_user=service_user.pw_name,
                 proxy_runtime=proxy_runtime,
-                proxy_port=22224,
+                proxy_port=proxy_port,
                 proxy_port_file=ObservedPath(proxy_runtime / "port"))
             marker = SimpleNamespace(exists=lambda: False, is_symlink=lambda: False)
+            unit = CONTROL._expected_unit_text(instance, role="proxy").decode("ascii")
+            self.assertIn(
+                "ExecStartPost=/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control "
+                "service proxy-ready ci-profile\n", unit)
+            self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", unit)
+            self.assertIn("ProtectSystem=strict\n", unit)
+            self.assertIn(f"ReadWritePaths={proxy_runtime} {CONTROL.CODE_LOCK}\n", unit)
+
+            def check_parent(path):
+                self.assertEqual(path, proxy_path.parent)
+                events.append("parent-ancestry")
+
+            def check_script(path, *, uid, gid, mode):
+                self.assertEqual(path, proxy_path)
+                self.assertEqual((uid, gid, mode), (0, 0, 0o644))
+                info = path.lstat()
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o644)
+                events.append("script-file")
 
             def drop(user, supplementary):
                 self.assertEqual(user.pw_uid, service_user.pw_uid)
                 self.assertEqual(supplementary, [])
                 events.append("drop")
 
-            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
-                  mock.patch.object(CONTROL, "_load_profile", return_value=(None, {}, instance)),
-                  mock.patch.object(CONTROL, "_verify_unit_bytes"),
-                  mock.patch.object(CONTROL, "CODE_MARKER", marker),
-                  mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
-                  mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service_user),
-                  mock.patch.object(CONTROL, "_lib_path", return_value=pathlib.Path("/usr/lib/proxy.py")),
-                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                  mock.patch.object(CONTROL, "_drop_privileges", side_effect=drop),
-                  mock.patch.object(CONTROL.os, "execv"),
-                  mock.patch.dict(CONTROL.os.environ, {}, clear=True)):
-                CONTROL._service_proxy("ci-profile")
+            def set_no_new_privs():
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.prctl(38, 1, 0, 0, 0) != 0:
+                    os._exit(127)
 
-        self.assertEqual(events, ["drop", "exists", "is_symlink"])
+            def exec_proxy(_executable, argv):
+                workers.append(subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=dict(CONTROL.os.environ),
+                    preexec_fn=set_no_new_privs))
+                events.append("exec")
+
+            process = None
+            try:
+                with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.object(CONTROL, "_load_profile", return_value=(None, {}, instance)),
+                      mock.patch.object(CONTROL, "_verify_unit_bytes"),
+                      mock.patch.object(CONTROL, "CODE_MARKER", marker),
+                      mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+                      mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service_user),
+                      mock.patch.object(CONTROL, "_lib_path", return_value=proxy_path),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry", side_effect=check_parent),
+                      mock.patch.object(CONTROL, "_require_regular", side_effect=check_script),
+                      mock.patch.object(CONTROL, "_drop_privileges", side_effect=drop),
+                      mock.patch.object(CONTROL, "_system_vm", return_value=SYSTEM_VM),
+                      mock.patch.object(CONTROL.os, "execv", side_effect=exec_proxy),
+                      mock.patch.dict(CONTROL.os.environ, {}, clear=True)):
+                    CONTROL._service_proxy("ci-profile")
+                    process = workers[-1]
+
+                    deadline = time.monotonic() + 5
+                    port_file = proxy_runtime / "port"
+                    while not port_file.exists() and time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            output = process.communicate()
+                            self.fail(f"proxy exited before publishing its port: {output!r}")
+                        time.sleep(0.02)
+                    self.assertTrue(port_file.exists(), "proxy did not publish its port file")
+                    info = port_file.stat()
+                    self.assertEqual(
+                        (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink),
+                        (service_user.pw_uid, service_user.pw_gid, 0o600, 1))
+                    self.assertEqual(port_file.read_bytes(), f"{proxy_port}\n".encode("ascii"))
+
+                    status = pathlib.Path(f"/proc/{process.pid}/status").read_text()
+                    properties = {line.split(":", 1)[0]: line.split()[1:]
+                                  for line in status.splitlines() if ":" in line}
+                    self.assertEqual(int(properties["Uid"][1]), service_user.pw_uid)
+                    self.assertEqual(int(properties["CapEff"][0], 16), 0)
+                    self.assertEqual(properties["NoNewPrivs"], ["1"])
+
+                    self.assertEqual(CONTROL.main(["service", "proxy-ready", "ci-profile"]), 0)
+                    self.assertEqual(events[:4], ["parent-ancestry", "script-file", "drop", "exists"])
+                    self.assertIsNone(process.poll(), "proxy exited after readiness passed")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                if process is not None:
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
+
+    def test_profile_vm_rechecks_listener_without_reading_proxy_private_marker(self):
+        instance = SimpleNamespace(proxy_port_file=pathlib.Path("/private/proxy/port"))
+        with (mock.patch.object(CONTROL, "_proxy_port_ready", side_effect=AssertionError),
+              mock.patch.object(CONTROL, "_proxy_listener_ready") as listener):
+            CONTROL._wait_proxy_ready(instance, check_port_file=False)
+        listener.assert_called_once_with(instance)
 
     def test_readiness_credentials_are_verified_staged_private_and_removed(self):
         with tempfile.TemporaryDirectory(prefix="lm-profile-readiness-") as temporary:

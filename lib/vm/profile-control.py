@@ -548,6 +548,7 @@ def _write_units(instance) -> None:
         f"Before={vm_unit}\nPartOf={vm_unit}\n\n"
         "[Service]\nType=exec\n"
         f"ExecStart=/usr/bin/python3 -I {helper} service proxy {instance.name}\n"
+        f"ExecStartPost=/usr/bin/python3 -I {helper} service proxy-ready {instance.name}\n"
         "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
         "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
         "PrivateTmp=yes\nPrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
@@ -628,6 +629,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
             "[Service]\nType=exec\n"
             f"ExecStart=/usr/bin/python3 -I {helper} service proxy {instance.name}\n"
+            f"ExecStartPost=/usr/bin/python3 -I {helper} service proxy-ready {instance.name}\n"
             "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
             "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
             "PrivateTmp=yes\nPrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
@@ -1008,18 +1010,26 @@ def _proxy_port_ready(instance) -> None:
         raise Refused("profile restricted egress proxy has not published its listener") from error
     if value != f"{instance.proxy_port}\n":
         raise Refused("profile restricted egress proxy listener differs from its derived port")
+    _proxy_listener_ready(instance)
+
+
+def _proxy_listener_ready(instance) -> None:
     try:
-        with socket.create_connection(("127.0.0.1", instance.proxy_port), timeout=1):
-            pass
-    except OSError as error:
+        lifecycle = _system_vm()
+    except (OSError, Refused) as error:
+        raise Refused("profile restricted egress proxy readiness helper is unavailable") from error
+    try:
+        lifecycle.read_proxy_port(instance.proxy_port)
+    except (OSError, lifecycle.Refused) as error:
         raise Refused("profile restricted egress proxy is not accepting connections") from error
 
 
-def _wait_proxy_ready(instance) -> None:
+def _wait_proxy_ready(instance, *, check_port_file: bool = True) -> None:
     deadline = time.monotonic() + 10.0
+    probe = _proxy_port_ready if check_port_file else _proxy_listener_ready
     while time.monotonic() < deadline:
         try:
-            _proxy_port_ready(instance)
+            probe(instance)
             return
         except Refused:
             time.sleep(0.1)
@@ -1054,7 +1064,10 @@ def _service_qemu(name: str) -> None:
         _ensure_runtime_dirs(instance)
         if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
             raise Refused("preserving pre-existing profile QMP socket evidence")
-        _wait_proxy_ready(instance)
+        # The profile's port marker is private to its proxy account. systemd's
+        # proxy ExecStartPost already validates that marker as that identity;
+        # repeat only the singleton's fixed loopback-listener probe here.
+        _wait_proxy_ready(instance, check_port_file=False)
         builder = _qemu()
         argv = builder.build_system_qemu_argv(
             executable="/usr/bin/qemu-system-x86_64", disk_path=None, seed_iso=None,
@@ -1168,7 +1181,8 @@ def _service_proxy(name: str) -> None:
     port_file = instance.proxy_port_file
     proxy_user = pwd.getpwnam(instance.proxy_user)
     proxy_path = _lib_path("proxy.py")
-    _check_protected_ancestry(proxy_path)
+    _check_protected_ancestry(proxy_path.parent)
+    _require_regular(proxy_path, uid=0, gid=0, mode=0o644)
     _drop_privileges(proxy_user, [])
     # The private proxy directory is deliberately not searchable by root (the
     # unit's root helper is restricted to CAP_SETUID/CAP_SETGID). Probe it only
@@ -1181,6 +1195,21 @@ def _service_proxy(name: str) -> None:
     os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(proxy_path),
                                    "--port-file", str(port_file),
                                    "--port", str(instance.proxy_port)])
+
+
+def _service_proxy_ready(name: str) -> None:
+    """Gate the profile proxy unit on its private marker and live listener."""
+    if os.geteuid() != 0:
+        raise Refused("profile proxy readiness entrypoint must be invoked by its fixed systemd unit")
+    _core_mapping, _mapping, instance = _load_profile(name)
+    _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
+    if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
+        raise Refused("profile proxy readiness is blocked by an incomplete fixed-code update")
+    proxy_user = pwd.getpwnam(instance.proxy_user)
+    _safe_root_dir(instance.proxy_runtime, uid=proxy_user.pw_uid,
+                   gid=proxy_user.pw_gid, mode=0o700)
+    _drop_privileges(proxy_user, [])
+    _wait_proxy_ready(instance)
 
 
 def _systemd_state(unit: str) -> str:
@@ -1429,12 +1458,16 @@ def main(argv: list[str] | None = None) -> int:
         if os.geteuid() != 0:
             raise Refused("profile control requires its fixed root-owned sudo entrypoint")
         if argv:
-            if (len(argv) == 3 and argv[0] == "service" and argv[1] in ("qemu", "proxy")
+            if (len(argv) == 3 and argv[0] == "service"
+                    and argv[1] in ("qemu", "proxy", "proxy-ready")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 if argv[1] == "qemu":
                     _service_qemu(argv[2])
-                _service_proxy(argv[2])
-                return 2
+                elif argv[1] == "proxy":
+                    _service_proxy(argv[2])
+                    return 2
+                _service_proxy_ready(argv[2])
+                return 0
             if (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-stop"
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 _service_qmp_stop(argv[2], argv[3])

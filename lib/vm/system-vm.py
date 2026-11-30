@@ -260,9 +260,11 @@ def _verify_workspace_share() -> None:
         raise Refused("fixed host workspace share is not ready") from error
 
 
-def read_proxy_port() -> int:
-    """Use only the fixed loopback listener; proxy identity stays separate."""
-    port = PROXY_PORT
+def read_proxy_port(port: int | None = None) -> int:
+    """Probe a fixed loopback listener; profiles may supply their derived port."""
+    port = PROXY_PORT if port is None else port
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise Refused("restricted egress proxy port is outside its fixed unprivileged range")
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=1):
             pass
