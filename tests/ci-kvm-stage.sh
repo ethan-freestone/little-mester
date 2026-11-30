@@ -59,7 +59,8 @@ fail() {
   [[ -z "${stage_name:-}" ]] || printf 'KVM_TRIAL_FAILURE_DETAIL stage=%s\n' "$stage_name" >&2
   if [[ -n "${tmp:-}" && -s "$tmp/readiness.log" ]]; then
     printf '%s\n' '--- last bounded guest SSH/readiness probe ---' >&2
-    tail -n 12 "$tmp/readiness.log" >&2 || true
+    tail -n 12 "$tmp/readiness.log" \
+      | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
     if grep -Eqi 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed' "$tmp/readiness.log"; then
       printf '%s\n' 'KVM_SSH_FAILURE_CLASS=host-key-verification' >&2
     elif grep -Eqi 'Permission denied|no mutual signature|no matching .* found' "$tmp/readiness.log"; then
@@ -74,9 +75,10 @@ fail() {
   fi
   if [[ -n "${serial_log:-}" && -f "$serial_log" ]]; then
     printf '%s\n' '--- bounded SSH/provisioning serial markers ---' >&2
-    grep -aE 'KVM_GUEST_(SSH|PROVISION)' "$serial_log" | tail -n 24 >&2 || true
+    grep -aE 'KVM_GUEST_(SSH|PROVISION)' "$serial_log" | tail -n 24 \
+      | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
     printf '%s\n' '--- bounded guest serial tail ---' >&2
-    tail -n 80 "$serial_log" >&2 || true
+    tail -n 80 "$serial_log" | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
   fi
   exit 1
 }
@@ -86,7 +88,7 @@ report_unhandled_failure() {
   printf 'KVM_TRIAL_FAIL: command failed at line %s (status %s)\n' "$line" "$status" >&2
   if [[ -n "${serial_log:-}" && -f "$serial_log" ]]; then
     printf '%s\n' '--- bounded guest serial tail ---' >&2
-    tail -n 80 "$serial_log" >&2 || true
+    tail -n 80 "$serial_log" | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
   fi
   return "$status"
 }

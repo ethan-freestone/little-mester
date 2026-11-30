@@ -30,7 +30,8 @@ TIMED_STAGE_LABELS = frozenset({
     "profile_signature", "profile_install", "profile_status", "profile_interactive_ssh",
     "profile_graceful_shutdown", "profile_final_cleanup", "transient_prepare",
     "transient_boot", "transient_config_tmux", "transient_restricted_reboot_egress_persistence",
-    "transient_synthetic_oauth", "transient_cleanup",
+    "transient_synthetic_oauth", "transient_cleanup", "validation_bats",
+    "validation_python_tests", "validation_node_tickets", "validation_hygiene",
 })
 
 _SENSITIVE_OUTPUT_LINE = re.compile(
@@ -239,6 +240,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 reporter: StageTimer | None = None, stage: str | None = None,
                 operation: str | None = None, progress_interval: float = 0,
                 kill_after: float = 0, new_session: bool = True,
+                preserve_stdout: bool = False,
                 progress: Callable[[float], Mapping[str, object] | None] | None = None
                 ) -> subprocess.CompletedProcess:
     """Run a child with live, redacted output and bounded capture when requested."""
@@ -250,11 +252,14 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or not 0 <= kill_after <= 5
             or type(progress_interval) not in (int, float)
             or not math.isfinite(progress_interval)
-            or progress_interval < 0 or progress_interval > 3600):
+            or progress_interval < 0 or progress_interval > 3600
+            or type(preserve_stdout) is not bool
+            or (preserve_stdout and (merge_stderr or not stream))):
         raise ValueError("subprocess bounds or argv are invalid")
     if progress_interval and (reporter is None or stage not in TIMED_STAGE_LABELS):
         raise ValueError("progress requires a shared reporter and allowlisted stage")
-    out_target = sys.stdout if stdout_stream is None else stdout_stream
+    out_target = (sys.stdout.buffer if preserve_stdout and stdout_stream is None
+                  else sys.stdout if stdout_stream is None else stdout_stream)
     err_target = sys.stderr if stderr_stream is None else stderr_stream
     if not capture and not stream:
         # Non-capturing calls are visible by default; never silently discard
@@ -314,7 +319,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
         for pipe, name, target in streams:
             os.set_blocking(pipe.fileno(), False)
             selector.register(pipe, selectors.EVENT_READ, name)
-            redactors[name] = _LineRedactor(target) if stream else None
+            redactors[name] = (
+                _LineRedactor(target) if stream and not (preserve_stdout and name == "stdout")
+                else None)
     except BaseException:
         terminate_group()
         try:
@@ -380,11 +387,16 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                     key.fileobj.close()
                     continue
                 remember(key.data, chunk)
-                if redactors[key.data] is not None:
+                if stream:
+                    target = out_target if key.data == "stdout" else err_target
                     available = max(0, stream_limit - stream_bytes)
                     portion = chunk[:available]
                     if portion:
-                        redactors[key.data].feed(portion)
+                        if preserve_stdout and key.data == "stdout":
+                            target.write(portion)
+                            target.flush()
+                        else:
+                            redactors[key.data].feed(portion)
                         stream_bytes += len(portion)
                     if len(portion) < len(chunk) and not stream_truncated:
                         stream_truncated = True
@@ -393,8 +405,10 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                             if redactor is not None:
                                 redactor.finish()
                         stream_finished = True
-                        target = out_target if key.data == "stdout" else err_target
-                        target.write("[streamed output truncated at fixed bound]\n")
+                        if preserve_stdout:
+                            out_target.write(b"\n[bounded-log: output truncated]\n")
+                        else:
+                            target.write("[streamed output truncated at fixed bound]\n")
                         target.flush()
             now = time.monotonic()
             if (next_progress is not None and now >= next_progress
@@ -453,6 +467,7 @@ def _reporter_cli(argv: list[str]) -> int:
         parser.add_argument("--operation", default="subprocess")
         parser.add_argument("--kill-after", type=float, default=0)
         parser.add_argument("--inherit-process-group", action="store_true")
+        parser.add_argument("--preserve-stdout", action="store_true")
         try:
             separator = argv.index("--")
             options = parser.parse_args(argv[1:separator])
@@ -473,7 +488,9 @@ def _reporter_cli(argv: list[str]) -> int:
                 stage=options.stage, operation=options.operation,
                 progress_interval=options.progress_interval,
                 kill_after=options.kill_after,
-                new_session=not options.inherit_process_group)
+                new_session=not options.inherit_process_group,
+                preserve_stdout=options.preserve_stdout,
+                stdout_stream=sys.stdout.buffer if options.preserve_stdout else None)
             if result.output_truncated:
                 print("shared subprocess output exceeded its fixed bound", file=sys.stderr)
                 return 125

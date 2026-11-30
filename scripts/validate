@@ -6,6 +6,8 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly ROOT
 PYTHON="${PYTHON:-python3}"
 readonly PYTHON
+REPORTING_HELPER="$ROOT/lib/vm/vm-stage-reporting.py"
+readonly REPORTING_HELPER
 cd "$ROOT"
 npm_ready=0
 
@@ -113,14 +115,258 @@ run_payload_smoke() {
   "$PYTHON" "$ROOT/tests/vm-profile-install-smoke.test.py"
 }
 
-mode="${1:-all}"
+run_validation_worker() {
+  local action=$1 rc
+  if [[ "$action" == node-tickets ]]; then
+    if run_node; then
+      if run_tickets; then rc=0; else rc=$?; fi
+    else
+      rc=$?
+    fi
+  elif [[ "$action" == hygiene ]]; then
+    if run_hygiene; then rc=0; else rc=$?; fi
+  elif "$ROOT/scripts/validate" "$action"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  return "$rc"
+}
+
+parallel_signal=0
+active_validation_pids=()
+cancel_validation_workers() {
+  local pid
+  for pid in "${active_validation_pids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
+handle_validation_signal() {
+  parallel_signal=$1
+  cancel_validation_workers
+}
+
+format_validation_duration() {
+  local milliseconds=$1
+  printf '%d.%03ds' "$((milliseconds / 1000))" "$((milliseconds % 1000))"
+}
+
+validation_source_state() {
+  {
+    git diff --binary "$validation_head" --
+    git ls-files --others --exclude-standard -z | sort -z
+  } | sha256sum | awk '{print $1}'
+}
+
+run_all_parallel() {
+  local jobs=$1 started_ms now_ms elapsed_ms next=0 running=0
+  local failure_status=0 finished_pid='' worker_status=0 worker_name worker_stage token
+  local worker_action
+  local -a names=(bats python-tests node-tickets hygiene)
+  local -a stages=(validation_bats validation_python_tests
+    validation_node_tickets validation_hygiene)
+  local -a actions=(bats python-tests node-tickets hygiene)
+  local -A job_for_pid=() stage_for_pid=() token_for_pid=() started_for_pid=()
+
+  local -a report_command=("$PYTHON" -I "$REPORTING_HELPER")
+  local pid
+  local validation_head start_tree_state final_tree_state
+  validation_head="$(git rev-parse --verify HEAD)" || return 2
+  start_tree_state="$(validation_source_state)" || return 2
+  printf 'validate: source_head=%s workers=%s\n' "$validation_head" "$jobs"
+
+  trap 'handle_validation_signal 2' INT
+  trap 'handle_validation_signal 15' TERM
+  started_ms="$(date +%s%3N)"
+
+  while ((next < ${#names[@]} || running > 0)); do
+    while ((parallel_signal == 0 && failure_status == 0 && next < ${#names[@]}
+        && running < jobs)); do
+      worker_name=${names[$next]}
+      worker_stage=${stages[$next]}
+      worker_action=${actions[$next]}
+      if ! token="$("${report_command[@]}" begin "$worker_stage")"; then
+        failure_status=2
+        cancel_validation_workers
+        break
+      fi
+      printf 'validate: START group=%s\n' "$worker_name"
+      "${report_command[@]}" run --timeout 604800 --kill-after 1 \
+        --stream-limit 2097152 --stage "$worker_stage" --stage-token "$token" \
+        --progress-interval 30 --operation "$worker_name" -- \
+        "$ROOT/scripts/validate" __worker "$worker_action" &
+      pid=$!
+      active_validation_pids+=("$pid")
+      job_for_pid[$pid]=$worker_name
+      stage_for_pid[$pid]=$worker_stage
+      token_for_pid[$pid]=$token
+      started_for_pid[$pid]="$(date +%s%3N)"
+      ((next += 1))
+      ((running += 1))
+    done
+
+    ((running > 0)) || break
+    finished_pid=''
+    if wait -n -p finished_pid "${active_validation_pids[@]}"; then
+      worker_status=0
+    else
+      worker_status=$?
+    fi
+    if [[ -z "${finished_pid:-}" ]]; then
+      if ((parallel_signal != 0)); then
+        for pid in "${active_validation_pids[@]}"; do
+          if wait "$pid"; then worker_status=0; else worker_status=$?; fi
+          worker_name=${job_for_pid[$pid]}
+          worker_stage=${stage_for_pid[$pid]}
+          token=${token_for_pid[$pid]}
+          now_ms="$(date +%s%3N)"
+          elapsed_ms=$((now_ms - started_for_pid[$pid]))
+          if ((worker_status == 0)); then
+            "$PYTHON" -I "$REPORTING_HELPER" end "$worker_stage" "$token" PASS || true
+            printf 'validate: group=%s result=PASS elapsed=%s\n' \
+              "$worker_name" "$(format_validation_duration "$elapsed_ms")"
+          else
+            "$PYTHON" -I "$REPORTING_HELPER" end "$worker_stage" "$token" FAIL || true
+            printf 'validate: group=%s result=FAIL status=%s elapsed=%s\n' \
+              "$worker_name" "$worker_status" "$(format_validation_duration "$elapsed_ms")"
+          fi
+        done
+        active_validation_pids=()
+        running=0
+        break
+      fi
+      continue
+    fi
+
+    worker_name=${job_for_pid[$finished_pid]}
+    worker_stage=${stage_for_pid[$finished_pid]}
+    token=${token_for_pid[$finished_pid]}
+    now_ms="$(date +%s%3N)"
+    elapsed_ms=$((now_ms - started_for_pid[$finished_pid]))
+    if ((worker_status == 0)); then
+      "$PYTHON" -I "$REPORTING_HELPER" end "$worker_stage" "$token" PASS || {
+        worker_status=2
+      }
+      if ((worker_status == 0)); then
+        printf 'validate: group=%s result=PASS elapsed=%s\n' \
+          "$worker_name" "$(format_validation_duration "$elapsed_ms")"
+      fi
+    else
+      "$PYTHON" -I "$REPORTING_HELPER" end "$worker_stage" "$token" FAIL || true
+      printf 'validate: group=%s result=FAIL status=%s elapsed=%s\n' \
+        "$worker_name" "$worker_status" "$(format_validation_duration "$elapsed_ms")"
+    fi
+    unset 'job_for_pid[$finished_pid]' 'stage_for_pid[$finished_pid]' \
+      'token_for_pid[$finished_pid]' 'started_for_pid[$finished_pid]'
+    local -a remaining_pids=()
+    for pid in "${active_validation_pids[@]}"; do
+      [[ "$pid" == "$finished_pid" ]] || remaining_pids+=("$pid")
+    done
+    active_validation_pids=("${remaining_pids[@]}")
+    running=$((running - 1))
+
+    if ((worker_status != 0)); then
+      ((failure_status != 0)) || failure_status=$worker_status
+      cancel_validation_workers
+    fi
+    if ((parallel_signal != 0)); then
+      cancel_validation_workers
+    fi
+  done
+
+  trap - INT TERM
+  now_ms="$(date +%s%3N)"
+  elapsed_ms=$((now_ms - started_ms))
+  if ((parallel_signal != 0)); then
+    printf 'validate: all checks cancelled signal=%s elapsed=%s\n' \
+      "$parallel_signal" "$(format_validation_duration "$elapsed_ms")" >&2
+    return $((128 + parallel_signal))
+  fi
+  if ((failure_status != 0)); then
+    printf 'validate: all checks FAIL status=%s elapsed=%s\n' \
+      "$failure_status" "$(format_validation_duration "$elapsed_ms")" >&2
+    return "$failure_status"
+  fi
+
+  final_tree_state="$(validation_source_state)" || return 2
+  [[ "$(git rev-parse --verify HEAD)" == "$validation_head" ]] || {
+    printf 'validate: committed HEAD changed during validation\n' >&2
+    return 2
+  }
+  [[ "$final_tree_state" == "$start_tree_state" ]] || {
+    printf 'validate: tracked or untracked source state changed during validation\n' >&2
+    return 2
+  }
+  printf 'validate: all checks PASS workers=%s source_head=%s elapsed=%s\n' \
+    "$jobs" "$validation_head" "$(format_validation_duration "$elapsed_ms")"
+}
+
+if [[ "${1:-}" == __worker ]]; then
+  shift
+  (($# == 1)) || exit 2
+  run_validation_worker "$1"
+  exit $?
+fi
+
+usage() {
+  printf 'Usage: %s [all [--jobs 1-8|--serial]|bats|python-tests|python-validation|node|shellcheck|workflows|hygiene|tickets|payload]\n' \
+    "${BASH_SOURCE[0]}"
+  printf 'Default worker limit: VALIDATE_JOBS or 2. --serial forces one worker.\n'
+}
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  usage
+  exit 0
+fi
+
+mode=all
+if (($#)) && [[ "$1" != --* ]]; then
+  mode=$1
+  shift
+fi
+jobs="${VALIDATE_JOBS:-2}"
+serial=0
+explicit_jobs=0
+while (($#)); do
+  case "$1" in
+    --jobs)
+      [[ "$mode" == all && $# -ge 2 ]] || {
+        printf 'validate: --jobs is only supported by all and requires a value\n' >&2
+        exit 2
+      }
+      jobs=$2
+      explicit_jobs=1
+      shift 2
+      ;;
+    --serial)
+      [[ "$mode" == all ]] || {
+        printf 'validate: --serial is only supported by all\n' >&2
+        exit 2
+      }
+      serial=1
+      shift
+      ;;
+    *)
+      printf 'validate: unknown option %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+if ((serial)); then
+  ((explicit_jobs == 0)) || {
+    printf 'validate: --serial cannot be combined with --jobs\n' >&2
+    exit 2
+  }
+  jobs=1
+elif [[ ! "$jobs" =~ ^[1-8]$ ]]; then
+  printf 'validate: worker count must be an integer from 1 to 8\n' >&2
+  exit 2
+fi
+
 case "$mode" in
   all)
-    run_bats
-    run_python_tests
-    run_node
-    run_hygiene
-    run_tickets
+    run_all_parallel "$jobs"
     ;;
   bats) run_bats ;;
   python-tests) run_python_tests ;;
@@ -132,8 +378,7 @@ case "$mode" in
   tickets) run_tickets ;;
   payload) run_payload_smoke ;;
   *)
-    printf 'Usage: %s [all|bats|python-tests|python-validation|node|shellcheck|workflows|hygiene|tickets|payload]\n' \
-      "${BASH_SOURCE[0]}" >&2
+    usage >&2
     exit 2
     ;;
 esac

@@ -21,11 +21,15 @@ ssh_guest() {
   fi
   if [[ -n "$output_file" ]]; then
     shared_run+=(--inherit-process-group)
+    shared_run+=(--preserve-stdout)
   fi
   shared_run+=(--)
   if [[ -n "$output_file" ]]; then
+    # Keep the private protocol log byte-exact, but sanitize the wrapper's
+    # forwarded human-facing stream before it reaches CI output.
     python3 -I "$repo_root/lib/vm/bounded-log.py" "$output_file" 8192 --fail-on-overflow -- \
-      "${shared_run[@]}" ssh "${ssh_args[@]}" "$1"
+      "${shared_run[@]}" ssh "${ssh_args[@]}" "$1" \
+      | python3 -I "$runner" sanitize 8192
   else
     "${shared_run[@]}" ssh "${ssh_args[@]}" "$1"
   fi
