@@ -35,6 +35,11 @@ CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PROFILE_STARTED = False
+PROFILE_QUALIFICATION_PHASE = "preflight"
+PROFILE_LAST_COMMAND: list[str] | None = None
+PROFILE_LAST_COMMAND_STAGE: str | None = None
+PROFILE_LAST_COMMAND_RESULT: dict[str, object] | None = None
+PROFILE_JOURNAL_CURSOR: str | None = None
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
 
@@ -59,13 +64,53 @@ CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
 
 def run(argv: list[str], *, timeout: int = 60, check: bool = True,
         env: dict[str, str] | None = None, reporter=None, stage: str | None = None,
-        progress_interval: float = 0, progress=None) -> subprocess.CompletedProcess:
-    result = SINGLETON_CI.run(
-        argv, timeout=timeout, check=False, capture=False, stream=True, env=env,
-        reporter=reporter, stage=stage, progress_interval=progress_interval,
-        progress=progress)
+        progress_interval: float = 0, progress=None,
+        capture_diagnostics: bool = False) -> subprocess.CompletedProcess:
+    global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
+    global PROFILE_QUALIFICATION_PHASE
+    PROFILE_LAST_COMMAND = list(argv)
+    PROFILE_LAST_COMMAND_STAGE = stage
+    PROFILE_LAST_COMMAND_RESULT = None
+    if stage is not None:
+        PROFILE_QUALIFICATION_PHASE = stage
+    try:
+        if capture_diagnostics:
+            result = STAGE_REPORTING.run_process(
+                argv, timeout=timeout, capture=True, stream=True,
+                output_limit=SINGLETON_CI.DIAGNOSTIC_CAPTURE_LIMIT,
+                reporter=reporter, stage=stage, operation=pathlib.Path(argv[0]).name,
+                progress_interval=progress_interval, progress=progress, env=env)
+            for name in ("stdout", "stderr"):
+                value = getattr(result, name)
+                if isinstance(value, bytes):
+                    setattr(result, name, value.decode("utf-8", "replace"))
+            PROFILE_LAST_COMMAND_RESULT = {
+                "returncode": result.returncode,
+                "stdout": result.stdout or "",
+                "stderr": result.stderr or "",
+                "truncated": bool(getattr(result, "output_truncated", False)),
+            }
+        else:
+            result = SINGLETON_CI.run(
+                argv, timeout=timeout, check=False, capture=False, stream=True, env=env,
+                reporter=reporter, stage=stage, progress_interval=progress_interval,
+                progress=progress)
+            PROFILE_LAST_COMMAND_RESULT = {
+                "returncode": result.returncode, "stdout": None, "stderr": None,
+                "truncated": False,
+            }
+    except subprocess.TimeoutExpired as error:
+        PROFILE_LAST_COMMAND_RESULT = {
+            "returncode": None,
+            "stdout": error.stdout.decode("utf-8", "replace")
+            if isinstance(error.stdout, bytes) else error.stdout,
+            "stderr": error.stderr.decode("utf-8", "replace")
+            if isinstance(error.stderr, bytes) else error.stderr,
+            "timeout": timeout,
+        }
+        raise
     if check and result.returncode:
-        raise RuntimeError(f"command failed ({result.returncode}): {argv[0]}")
+        raise RuntimeError(f"command failed ({result.returncode}): {shlex.join(argv)}")
     return result
 
 
@@ -76,11 +121,25 @@ def require(condition: bool, message: str) -> None:
 
 def timed_run(label: str, argv: list[str], *, timeout: int,
               env: dict[str, str] | None = None, progress=None,
-              check: bool = True) -> subprocess.CompletedProcess:
+              check: bool = True, capture_diagnostics: bool = False
+              ) -> subprocess.CompletedProcess:
     timer = STAGE_REPORTING.StageTimer()
     with timer.timed_stage(label):
         return run(argv, timeout=timeout, check=check, env=env, reporter=timer,
-                   stage=label, progress_interval=15, progress=progress)
+                   stage=label, progress_interval=15, progress=progress,
+                   capture_diagnostics=capture_diagnostics)
+
+
+def capture_profile_journal_cursor() -> None:
+    """Best-effort global journal boundary for failures before profile units exist."""
+    global PROFILE_JOURNAL_CURSOR
+    try:
+        result = SINGLETON_CI.run(
+            SINGLETON_CI.journal_cursor_command(), timeout=10, check=False, capture=True)
+        PROFILE_JOURNAL_CURSOR = SINGLETON_CI.parse_journal_cursor(
+            result.stdout or "", result.returncode)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        PROFILE_JOURNAL_CURSOR = None
 
 
 def assert_absent(path: pathlib.Path) -> None:
@@ -103,12 +162,10 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     public_key = directory / "ephemeral-profile-signing-key.pub.pem"
     bundle_path = directory / "profile-control.tar"
     signature_path = directory / "profile-control.tar.sig"
-    subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
-                    "-out", str(private_key)], check=True, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    subprocess.run(["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
-                    "-out", str(public_key)], check=True, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+         "-out", str(private_key)], timeout=15, capture_diagnostics=True)
+    run(["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
+         "-out", str(public_key)], timeout=15, capture_diagnostics=True)
 
     entries = (
         ("lib/vm/profile-control.py", 0o755),
@@ -128,10 +185,9 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     os.chmod(private_key, 0o600)
     os.chmod(public_key, 0o600)
     os.chmod(bundle_path, 0o600)
-    subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey",
-                    str(private_key), "-in", str(bundle_path), "-out", str(signature_path)],
-                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=20)
+    run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey",
+         str(private_key), "-in", str(bundle_path), "-out", str(signature_path)],
+        timeout=20, capture_diagnostics=True)
     require(signature_path.stat().st_size == 64, "ephemeral Ed25519 signature was not 64 bytes")
     os.chmod(signature_path, 0o600)
     return private_key, public_key, bundle_path, signature_path
@@ -458,7 +514,9 @@ def profile_workspace_process_evidence(
          f"--property={properties}", instance.workspace_unit])
     return_code, output, truncated = result
     if return_code or truncated:
-        raise RuntimeError("effective workspace unit properties are unavailable")
+        detail = SINGLETON_CI.sanitize_diagnostic_output(output)[-1000:]
+        raise RuntimeError("effective workspace unit properties are unavailable "
+                           f"(exit={return_code}, truncated={truncated}): {detail}")
     unit = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     pid_text = unit.get("MainPID", "")
     if (unit.get("ActiveState") != "active"
@@ -471,7 +529,7 @@ def profile_workspace_process_evidence(
             workspace_path = mapping.get("workspace", {}).get("path")
         except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
             workspace_path = None
-    script = r'''import json,os,pathlib,sys
+    script = r'''import errno,json,os,pathlib,sys
 pid=int(sys.argv[1]); group=sys.argv[2]; workspace=sys.argv[3]
 cg=pathlib.PurePosixPath(group)
 if not cg.is_absolute() or ".." in cg.parts: raise SystemExit("unsafe unit cgroup")
@@ -479,6 +537,37 @@ procs=pathlib.Path("/sys/fs/cgroup")/str(cg).lstrip("/")/"cgroup.procs"
 if not procs.is_file(): raise SystemExit("unit cgroup process list unavailable")
 pids=[int(x) for x in procs.read_text().split()]
 if not 1 <= len(pids) <= 128: raise SystemExit("unexpected unit process count")
+def is_read_only(path):
+ try:
+  fd=os.open(path,os.O_WRONLY|os.O_CLOEXEC)
+ except OSError as error:
+  return error.errno==errno.EROFS
+ else:
+  os.close(fd)
+  return False
+def mount_flags(pid):
+ wanted={"/proc/sys/fs","/proc/sys/fs/nr_open","/dev/nr_open"}
+ found={path:[] for path in wanted}
+ for line in (pathlib.Path("/proc")/str(pid)/"mountinfo").read_text().splitlines():
+  fields=line.split()
+  if len(fields)>=6 and fields[4] in wanted:
+   found[fields[4]].append(fields[5].split(","))
+ return {path:(len(options)==1 and "ro" in options[0])
+         for path,options in found.items()}
+def proc_exposure(pid):
+ root=pathlib.Path("/proc")/str(pid)/"root"
+ fs=root/"proc/sys/fs"
+ nr_open=fs/"nr_open"
+ dev_nr_open=root/"dev/nr_open"
+ fs_visible=fs.is_dir()
+ dev_visible=dev_nr_open.is_file()
+ return {"fs_visible":fs_visible,"dev_nr_open_visible":dev_visible,
+         "fs_entries":sorted(item.name for item in os.scandir(fs)) if fs_visible else None,
+         "nr_open":nr_open.read_text().strip() if nr_open.is_file() else None,
+         "dev_nr_open":dev_nr_open.read_text().strip() if dev_visible else None,
+         "nr_open_read_only":is_read_only(nr_open) if nr_open.is_file() else None,
+         "dev_nr_open_read_only":is_read_only(dev_nr_open) if dev_visible else None,
+         "mount_read_only":mount_flags(pid)}
 def record(number):
  proc=pathlib.Path("/proc")/str(number)
  status={line.split(":",1)[0]:line.split(":",1)[1].strip()
@@ -495,6 +584,8 @@ for number in pids:
  except (OSError,KeyError,ValueError): pass
 main=next((item for item in members if item["pid"]==pid),None)
 daemons=[item for item in members if any(pathlib.Path(arg).name=="virtiofsd" for arg in item["argv"])]
+for daemon in daemons:
+ daemon["proc_exposure"]=proc_exposure(daemon["pid"])
 workspace_id=None
 if workspace:
  info=os.stat(workspace); workspace_id=[info.st_dev,info.st_ino]
@@ -505,7 +596,9 @@ print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace
          pid_text, unit.get("ControlGroup", ""), str(workspace_path or "")])
     process_rc, process_output, process_truncated = process_result
     if process_rc or process_truncated:
-        raise RuntimeError("live workspace process evidence is unavailable")
+        detail = SINGLETON_CI.sanitize_diagnostic_output(process_output)[-1000:]
+        raise RuntimeError("live workspace process evidence is unavailable "
+                           f"(exit={process_rc}, truncated={process_truncated}): {detail}")
     try:
         process = json.loads(process_output)
     except (TypeError, json.JSONDecodeError) as error:
@@ -561,57 +654,111 @@ def verify_profile_workspace_service(
     require(f"--uid-map=:1000:{owner_uid}:1:" in argv
             and f"--gid-map=:1000:{pwd.getpwnam(instance.vm_user).pw_gid}:1:" in argv,
             "live virtiofsd process identity mappings differ from the profile")
-    return evidence
+    proc_exposure = verify_profile_workspace_proc_exposure(daemon.get("proc_exposure"))
+    return {**evidence, "proc_exposure": proc_exposure}
 
 
-def verify_profile_proc_exposure() -> None:
-    """Exercise the systemd-255-compatible read-only nr_open mount in a transient unit."""
-    expected = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
-    script = '''import errno,json,os,pathlib,sys
-p=pathlib.Path("/proc/sys/fs")
-n=p/"nr_open"
-actual=n.read_text().strip()
-assert actual==sys.argv[1], "nr_open differs from the host source"
-assert pathlib.Path("/dev/nr_open").read_text().strip()==actual, "nr_open staging bind is missing"
-assert not (p/"file-max").exists(), "fs sysctls other than nr_open are visible"
-def readonly(path):
-    fd=None
+def verify_profile_workspace_proc_exposure(proc: object) -> dict:
+    """Require the production virtiofsd mount namespace to expose only read-only nr_open."""
+    host_nr_open = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
+    require(type(proc) is dict,
+            f"live workspace proc exposure evidence is malformed: {proc}")
+    require(type(proc.get("fs_visible")) is bool
+            and type(proc.get("dev_nr_open_visible")) is bool,
+            f"live workspace proc visibility evidence is incomplete: {proc}")
+    require(proc.get("mount_read_only") == {
+                "/proc/sys/fs": True,
+                "/proc/sys/fs/nr_open": True,
+                "/dev/nr_open": True,
+            },
+            f"live workspace nr_open mount topology is not read-only: {proc}")
+    if proc.get("fs_visible"):
+        require(proc.get("fs_entries") == ["nr_open"]
+                and proc.get("nr_open") == host_nr_open
+                and proc.get("nr_open_read_only") is True,
+                f"live workspace proc view does not expose only read-only nr_open: {proc}")
+    else:
+        require(proc.get("fs_entries") is None and proc.get("nr_open") is None
+                and proc.get("nr_open_read_only") is None,
+                f"live workspace proc view evidence contradicts an absent proc path: {proc}")
+    if proc.get("dev_nr_open_visible"):
+        require(proc.get("dev_nr_open") == host_nr_open
+                and proc.get("dev_nr_open_read_only") is True,
+                f"live workspace /dev nr_open alias is not the read-only host value: {proc}")
+    else:
+        require(proc.get("dev_nr_open") is None
+                and proc.get("dev_nr_open_read_only") is None,
+                f"live workspace /dev nr_open evidence contradicts an absent alias: {proc}")
+    return proc
+
+
+def append_last_command_diagnostics(lines: list[str]) -> None:
+    """Preserve bounded argv, exit status, and separate streams for the last command."""
+    if PROFILE_LAST_COMMAND is None:
+        lines.append("last_command=not-recorded")
+    else:
+        lines.append("last_command_argv=" + SINGLETON_CI.sanitize_diagnostic_output(
+            json.dumps(PROFILE_LAST_COMMAND, separators=(",", ":"))))
+        lines.append(f"last_command_stage={PROFILE_LAST_COMMAND_STAGE or '[none]'}")
+        result = PROFILE_LAST_COMMAND_RESULT
+        if result is None:
+            lines.append("last_command_result=unavailable")
+        else:
+            lines.append("last_command_result=" + json.dumps(
+                {key: value for key, value in result.items()
+                 if key not in ("stdout", "stderr")}, sort_keys=True, separators=(",", ":")))
+            for stream in ("stdout", "stderr"):
+                value = result.get(stream)
+                if isinstance(value, str):
+                    safe = SINGLETON_CI.sanitize_diagnostic_output(value)
+                    lines.append(f"last_command_{stream}_begin")
+                    lines.append(safe[-8000:] if safe else "[empty]")
+                    lines.append(f"last_command_{stream}_end")
+                else:
+                    lines.append(f"last_command_{stream}=[streamed to Actions log; not captured]")
+
+
+def append_pre_profile_diagnostics(lines: list[str]) -> None:
+    """Add read-only host systemd and journal evidence before profile units exist."""
+    commands = (
+        ("systemd-version", ["/usr/bin/systemctl", "--version"]),
+        ("systemd-manager-state", ["/usr/bin/systemctl", "is-system-running"]),
+        ("systemd-failed-units", ["/usr/bin/systemctl", "list-units", "--failed",
+                                  "--no-pager", "--plain", "--no-legend"]),
+    )
+    for label, argv in commands:
+        _append_captured_command_diagnostic(lines, label, argv)
+
+    if PROFILE_JOURNAL_CURSOR:
+        journal_argv = SINGLETON_CI.journal_after_cursor_command(
+            PROFILE_JOURNAL_CURSOR, None)
+    else:
+        journal_argv = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+                        "-b", "-n", "40", "-o", "short-iso"]
+    _append_captured_command_diagnostic(lines, "system-journal-since-profile-qualification",
+                                        journal_argv)
+
+
+def _append_captured_command_diagnostic(lines: list[str], label: str,
+                                        argv: list[str]) -> None:
+    command = SINGLETON_CI.sanitize_diagnostic_output(
+        json.dumps(argv, separators=(",", ":")))
     try:
-        fd=os.open(path,os.O_WRONLY|os.O_CLOEXEC)
-    except OSError as error:
-        return error.errno==errno.EROFS
-    finally:
-        if fd is not None:
-            os.close(fd)
-    return False
-assert readonly(n) and readonly("/dev/nr_open"), "nr_open bind is writable"
-print(json.dumps({"nr_open":actual,"file_max_hidden":True,"read_only":True},sort_keys=True))'''
-    unit_name = "lm-profile-proc-check-" + uuid.uuid4().hex + ".service"
-    argv = [
-        "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--system", "--wait", "--pipe",
-        "--quiet", "--collect", "--unit", unit_name,
-        "--property=Type=oneshot", "--property=ProtectProc=invisible",
-        "--property=ProcSubset=all", "--property=PrivateDevices=yes",
-        "--property=TemporaryFileSystem=/proc/sys/fs:ro",
-        "--property=BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
-        "/dev/nr_open:/proc/sys/fs/nr_open",
-        "--property=ProtectKernelTunables=yes", "--property=NoNewPrivileges=yes",
-        "/usr/bin/python3", "-I", "-c", script, expected,
-    ]
-    try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, timeout=45, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("systemd proc exposure qualification could not run") from error
-    if result.returncode:
-        detail = SINGLETON_CI.sanitize_diagnostic_output(result.stderr)[-1200:]
-        raise RuntimeError(f"systemd proc exposure qualification failed: {detail}")
-    try:
-        evidence = json.loads(result.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError) as error:
-        raise RuntimeError("systemd proc exposure qualification returned malformed evidence") from error
-    require(evidence == {"file_max_hidden": True, "nr_open": expected, "read_only": True},
-            "systemd proc exposure qualification returned unexpected evidence")
+        result = STAGE_REPORTING.run_process(
+            argv, timeout=10, capture=True, stream=False, output_limit=16 * 1024)
+        truncated = bool(getattr(result, "output_truncated", False))
+        suffix = " truncated=true" if truncated else ""
+        lines.append(f"--- {label} argv={command} exit={result.returncode}{suffix} ---")
+        for stream in ("stdout", "stderr"):
+            value = getattr(result, stream, None)
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", "replace")
+            safe = SINGLETON_CI.sanitize_diagnostic_output(value or "")
+            lines.append(f"{stream}_begin")
+            lines.append(safe[-8000:] if safe else "[empty]")
+            lines.append(f"{stream}_end")
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        lines.append(f"--- {label} argv={command} unavailable={type(error).__name__} ---")
 
 
 def report_profile_startup_diagnostics(failure: BaseException | None = None) -> None:
@@ -619,17 +766,17 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
     lines: list[str] = [
         "named_profile_failure_diagnostics=BEGIN",
         f"profile_started={'true' if PROFILE_STARTED else 'false'}",
+        f"qualification_phase={PROFILE_QUALIFICATION_PHASE}",
     ]
     if failure is not None:
         message = SINGLETON_CI.sanitize_diagnostic_output(str(failure))
         message = message.replace("\r", " ").replace("\n", " ")[:512]
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
+    append_last_command_diagnostics(lines)
     if not PROFILE_STARTED and failure is not None:
-        # Installation and enrollment failures happen before any profile unit
-        # exists. Avoid unrelated host probes, but always leave a useful,
-        # minimal artifact for the hosted uploader.
-        lines.append("profile_startup_evidence=not-applicable-profile-not-started")
+        lines.append("profile_startup_evidence=profile-not-started")
+        append_pre_profile_diagnostics(lines)
     else:
         try:
             instance = CONTROL._instance(PROFILE_NAME, os.getuid(), os.environ["GITHUB_SHA"])
@@ -724,6 +871,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
 
 
 def qualification() -> None:
+    global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
     require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA must be a complete lowercase commit SHA")
@@ -762,13 +910,15 @@ def qualification() -> None:
         else:
             raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
 
+    capture_profile_journal_cursor()
+    PROFILE_QUALIFICATION_PHASE = "profile_candidate_install"
     candidate_timer = STAGE_REPORTING.StageTimer()
     with candidate_timer.timed_stage("profile_candidate_install"):
         SINGLETON_CI.install_pinned_candidate(
             sha, timeout=180,
             command_runner=lambda argv, **options: run(
                 argv, reporter=candidate_timer, stage="profile_candidate_install",
-                progress_interval=15, **options))
+                progress_interval=15, capture_diagnostics=True, **options))
         candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
         require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
                 and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
@@ -779,28 +929,31 @@ def qualification() -> None:
     # Enroll the owner and install fixed host prerequisites through the same
     # production installer used by the singleton acceptance path. This job has
     # its own fresh runner, so it cannot rely on the default-instance job.
+    PROFILE_QUALIFICATION_PHASE = "profile_host_enrollment"
     timed_run("profile_host_enrollment",
-              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")], timeout=300)
+              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")],
+              timeout=300, capture_diagnostics=True)
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
-    verify_profile_proc_exposure()
-    print("profile_proc_exposure=PASS nr_open_read_only=true fs_sysctls_other_than_nr_open=hidden",
-          flush=True)
 
     started = False
+    PROFILE_QUALIFICATION_PHASE = "profile_signature"
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
                                      dir=os.environ.get("RUNNER_TEMP")) as raw_temp:
         temp = pathlib.Path(raw_temp)
         with STAGE_REPORTING.StageTimer().timed_stage("profile_signature"):
             _, public_key, bundle, signature = create_signed_bundle(sha, temp)
+        PROFILE_QUALIFICATION_PHASE = "profile_control_install"
         control_timer = STAGE_REPORTING.StageTimer()
         with control_timer.timed_stage("profile_control_install"):
             run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
                  "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15,
-                reporter=control_timer, stage="profile_control_install", progress_interval=15)
+                reporter=control_timer, stage="profile_control_install", progress_interval=15,
+                capture_diagnostics=True)
             run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
                  str(candidate / "tools/vm-system-install"), "--install-profile-control",
-                 "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
-                reporter=control_timer, stage="profile_control_install", progress_interval=15)
+                  "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
+                 reporter=control_timer, stage="profile_control_install", progress_interval=15,
+                 capture_diagnostics=True)
             SINGLETON_CI.verify_profile_control_assets(sha)
         print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
         root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
@@ -820,9 +973,11 @@ def qualification() -> None:
         workspace_info = os.lstat(workspace)
         require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
                 "hosted workspace fixture has unsafe ownership or mode")
+        PROFILE_QUALIFICATION_PHASE = "profile_install"
         timed_run("profile_install",
                   [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
-                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env)
+                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+                  capture_diagnostics=True)
         mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("state") == "ready" and mapping.get("transaction") is None
@@ -835,15 +990,16 @@ def qualification() -> None:
         # Let the real profile services exercise shared launch preparation:
         # exact workspace binds, virtiofsd's minimal root, proxy, metrics and
         # pinned assets all start through the production systemd dependencies.
-        global PROFILE_STARTED
         PROFILE_STARTED = True
+        PROFILE_QUALIFICATION_PHASE = "profile_vm_start_readiness"
         startup_timer = STAGE_REPORTING.StageTimer()
         with startup_timer.timed_stage("profile_vm_start_readiness"):
             run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
                  "--dir", str(workspace)],
-                timeout=1050, env=env, reporter=startup_timer,
-                stage="profile_vm_start_readiness", progress_interval=15,
-                progress=_profile_startup_progress(instance))
+                 timeout=1050, env=env, reporter=startup_timer,
+                 stage="profile_vm_start_readiness", progress_interval=15,
+                 capture_diagnostics=True,
+                 progress=_profile_startup_progress(instance))
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("workspace", {}).get("path") == str(workspace),
                 "profile did not commit its exact requested workspace assignment")
@@ -854,6 +1010,15 @@ def qualification() -> None:
         print("profile_workspace_process=" + json.dumps(
             workspace_service_evidence["process"], sort_keys=True,
             separators=(",", ":")), flush=True)
+        proc_view = workspace_service_evidence["proc_exposure"]
+        visible_aliases = []
+        if proc_view["fs_visible"]:
+            visible_aliases.append("proc_sys_fs")
+        if proc_view["dev_nr_open_visible"]:
+            visible_aliases.append("dev_nr_open")
+        visibility = "+".join(visible_aliases) if visible_aliases else "not_visible_after_daemon_chroot"
+        print(f"profile_workspace_proc_exposure=PASS visibility={visibility} "
+              "host_nr_open=true all_mounts_read_only=true", flush=True)
         print("profile_workspace_service=PASS effective_unit=true process_identity=true "
               "unit_minimal_root=true daemon_workspace_root=true namespace=true",
               flush=True)

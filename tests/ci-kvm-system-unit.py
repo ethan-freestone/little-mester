@@ -1158,9 +1158,12 @@ def journal_cursor_command() -> list[str]:
             "--show-cursor", "-n", "0"]
 
 
-def journal_after_cursor_command(cursor: str, unit: str) -> list[str]:
-    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-            f"--after-cursor={cursor}", "-n", "40", "-u", unit]
+def journal_after_cursor_command(cursor: str, unit: str | None = None) -> list[str]:
+    argv = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "-n", "40"]
+    if unit is not None:
+        argv.extend(("-u", unit))
+    return argv
 
 
 def classify_namespace_diagnostic(classification: str, diagnostics: str) -> str:

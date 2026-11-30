@@ -898,6 +898,10 @@ It is not equivalent to the singleton's complete owner-acceptance harness.
 Named-profile owner acceptance, including acceptance on a physical host, remains
 an explicit outstanding qualification item; passing hosted KVM must not be
 reported as closing that gap.
+Before named profiles receive final owner acceptance, extend the existing owner
+acceptance workflow to exercise the equivalent production-installed profile
+paths and shared acceptance contracts; a separate profile-only probe is not a
+substitute for that workflow.
 
 - `install` is the only profile operation dependent on checkout `HEAD`: it uses
   only the committed tree at the full `HEAD` SHA (uncommitted working-tree

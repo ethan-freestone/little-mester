@@ -2194,6 +2194,10 @@ class HostedSystemUnitTests(unittest.TestCase):
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
             f"--after-cursor={cursor}", "-n", "40", "-u", "fresh.service",
         ])
+        self.assertEqual(unit.journal_after_cursor_command(cursor), [
+            "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "-n", "40",
+        ])
         self.assertNotIn("-u", unit.journal_cursor_command())
 
     def test_generated_privileged_runtime_cleanup_preflights_before_deleting(self):

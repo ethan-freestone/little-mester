@@ -27,13 +27,44 @@ SPEC.loader.exec_module(PROFILE)
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
-    def test_prestart_failure_writes_minimal_private_bounded_artifact(self):
+    def test_run_retains_command_exit_and_separate_captured_streams(self):
+        completed = subprocess.CompletedProcess(
+            ["/usr/bin/example"], 19, b"stdout evidence\n", b"stderr evidence\n")
+        completed.output_truncated = False
+        with mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                               return_value=completed) as run_process:
+            result = PROFILE.run(["/usr/bin/example", "argument"], check=False,
+                                 capture_diagnostics=True)
+        self.assertEqual(result.stdout, "stdout evidence\n")
+        self.assertEqual(result.stderr, "stderr evidence\n")
+        self.assertEqual(PROFILE.PROFILE_LAST_COMMAND, ["/usr/bin/example", "argument"])
+        self.assertEqual(PROFILE.PROFILE_LAST_COMMAND_RESULT, {
+            "returncode": 19, "stdout": "stdout evidence\n",
+            "stderr": "stderr evidence\n", "truncated": False,
+        })
+        self.assertTrue(run_process.call_args.kwargs["capture"])
+        self.assertTrue(run_process.call_args.kwargs["stream"])
+
+    def test_prestart_failure_writes_private_bounded_actionable_artifact(self):
         with tempfile.TemporaryDirectory(prefix="lm-profile-diagnostics-") as temp:
             failure = RuntimeError("candidate is missing lib/vm/vm-stage-reporting.py")
+            def captured(argv, **_kwargs):
+                return subprocess.CompletedProcess(argv, 0, "host-diagnostic\n", "")
+
             with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temp}),
                   mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                  mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "profile_host_enrollment"),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND",
+                                    ["/usr/bin/sudo", "-n", "/usr/bin/system-vm-install"]),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", "profile_host_enrollment"),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", {
+                      "returncode": 7, "stdout": "installer stdout\n",
+                      "stderr": "installer stderr\n", "truncated": False}),
+                  mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
+                  mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                    side_effect=captured) as run,
                   mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
-                                    side_effect=AssertionError("prestart probes must be skipped"))):
+                                    side_effect=AssertionError("prestart uses captured diagnostics"))):
                 PROFILE.report_profile_startup_diagnostics(failure)
 
             artifact = pathlib.Path(temp) / PROFILE.PROFILE_DIAGNOSTIC_NAME
@@ -44,8 +75,13 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertIn("profile_started=false", text)
             self.assertIn("failure_type=RuntimeError", text)
             self.assertIn("vm-stage-reporting.py", text)
-            self.assertIn("profile_startup_evidence=not-applicable-profile-not-started", text)
+            self.assertIn("profile_startup_evidence=profile-not-started", text)
+            self.assertIn("qualification_phase=profile_host_enrollment", text)
+            self.assertIn("installer stdout", text)
+            self.assertIn("installer stderr", text)
+            self.assertIn("system-journal-since-profile-qualification", text)
             self.assertNotIn("profile-unit-status", text)
+            self.assertEqual(run.call_count, 4)
 
 
 class ProfileCleanupTests(unittest.TestCase):
@@ -88,21 +124,38 @@ class ProfileCleanupTests(unittest.TestCase):
                 PROFILE.cleanup_profile(os.getuid(), "a" * 40)
         run.assert_called_once()
 
-    def test_proc_exposure_qualification_is_a_transient_systemd_probe(self):
+    def test_profile_proc_exposure_is_qualified_by_actual_workspace_process(self):
+        source = pathlib.Path(PROFILE.__file__).read_text()
+        self.assertNotIn("verify_profile_proc_exposure", source)
+        self.assertIn("proc_exposure", source)
+        self.assertIn("profile_workspace_process_evidence", source)
+
+    def test_workspace_proc_assertion_requires_only_read_only_nr_open(self):
         expected = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
-        output = json.dumps({
-            "file_max_hidden": True, "nr_open": expected, "read_only": True}) + "\n"
-        with mock.patch.object(
-                PROFILE.subprocess, "run",
-                return_value=subprocess.CompletedProcess([], 0, output, "")) as run:
-            PROFILE.verify_profile_proc_exposure()
-        argv = run.call_args.args[0]
-        self.assertIn("/usr/bin/systemd-run", argv)
-        self.assertIn("--property=TemporaryFileSystem=/proc/sys/fs:ro", argv)
-        self.assertIn("--property=BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
-                      "/dev/nr_open:/proc/sys/fs/nr_open", argv)
-        script = argv[argv.index("-c") + 1]
-        compile(script, "profile-proc-exposure-probe", "exec")
+        evidence = {
+            "fs_visible": True, "dev_nr_open_visible": True,
+            "fs_entries": ["nr_open"], "nr_open": expected, "dev_nr_open": expected,
+            "nr_open_read_only": True, "dev_nr_open_read_only": True,
+            "mount_read_only": {
+                "/proc/sys/fs": True,
+                "/proc/sys/fs/nr_open": True,
+                "/dev/nr_open": True,
+            },
+        }
+        PROFILE.verify_profile_workspace_proc_exposure(evidence)
+        writable = dict(evidence, dev_nr_open_read_only=False)
+        with self.assertRaisesRegex(RuntimeError, "/dev nr_open alias"):
+            PROFILE.verify_profile_workspace_proc_exposure(writable)
+        overexposed = dict(evidence, fs_entries=["file-max", "nr_open"])
+        with self.assertRaisesRegex(RuntimeError, "only read-only nr_open"):
+            PROFILE.verify_profile_workspace_proc_exposure(overexposed)
+        inaccessible = {
+            "fs_visible": False, "dev_nr_open_visible": False,
+            "fs_entries": None, "nr_open": None, "dev_nr_open": None,
+            "nr_open_read_only": None, "dev_nr_open_read_only": None,
+            "mount_read_only": evidence["mount_read_only"],
+        }
+        PROFILE.verify_profile_workspace_proc_exposure(inaccessible)
 
     def test_workspace_process_observation_script_compiles(self):
         unit = ("ActiveState=active\nMainPID=123\n"
