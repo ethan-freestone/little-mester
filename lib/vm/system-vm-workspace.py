@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import secrets
 import stat
 import subprocess
@@ -299,6 +300,60 @@ def _mount_context(path: pathlib.Path) -> dict:
     return best[1] if best is not None else {"mountinfo": "no-covering-entry"}
 
 
+def mount_id_for(path: pathlib.Path) -> int:
+    """Return the most-specific host mount ID covering a validated workspace."""
+    context = _mount_context(path)
+    mount_id = context.get("mount_id")
+    if type(mount_id) is not int or mount_id <= 0:
+        raise Refused("workspace mount identity is unavailable")
+    return mount_id
+
+
+def open_directory_nofollow(path: pathlib.Path) -> tuple[int, os.stat_result]:
+    """Open every component of one absolute directory without following links."""
+    path = pathlib.Path(path)
+    if (not path.is_absolute() or path == pathlib.Path("/")
+            or ".." in path.parts or str(path) != os.path.normpath(str(path))):
+        raise Refused("workspace path is not canonical and absolute")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:]:
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused("workspace path is not a directory")
+        return fd, info
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def directory_identity_chain(path: pathlib.Path) -> tuple[tuple[int, int], ...]:
+    """Return each opened directory identity from / to path, rejecting links."""
+    path = pathlib.Path(path)
+    if (not path.is_absolute() or path == pathlib.Path("/")
+            or ".." in path.parts or str(path) != os.path.normpath(str(path))):
+        raise Refused("workspace path is not canonical and absolute")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path.anchor, flags)
+    identities = []
+    try:
+        info = os.fstat(fd)
+        identities.append((info.st_dev, info.st_ino))
+        for component in path.parts[1:]:
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            identities.append((info.st_dev, info.st_ino))
+        return tuple(identities)
+    finally:
+        os.close(fd)
+
+
 def _path_identity(path: pathlib.Path) -> dict:
     try:
         info = os.stat(path, follow_symlinks=False)
@@ -410,9 +465,10 @@ def _verify_bind_identity(workspace: Workspace, target: pathlib.Path,
             or not target_mount.get("is_exact_mountpoint") or not dropin_matches):
         _log_workspace_bind_diagnostic(workspace, target, dropin_matches)
         raise Refused("host workspace bind target differs from the approved source identity")
-def _systemd_bind_path(path: pathlib.Path) -> str:
+def _systemd_bind_path(path: pathlib.Path, destination: pathlib.Path = SHARE_DIR) -> str:
     raw = str(path)
-    if not raw.startswith("/"):
+    target = str(destination)
+    if not raw.startswith("/") or not target.startswith("/"):
         raise Refused("workspace path must be absolute before generating systemd BindPaths")
     # BindPaths has its own colon/list parser after unit-file parsing. In the
     # supported systemd versions, backslash and quote escaping is not preserved
@@ -424,7 +480,9 @@ def _systemd_bind_path(path: pathlib.Path) -> str:
         raise Refused(
             "workspace path contains characters unsupported by systemd BindPaths; "
             "use only ASCII letters, digits, '/', '.', '_' or '-'")
-    return f"[Service]\nBindPaths={raw}:{SHARE_DIR}\n"
+    if any(character not in safe for character in target):
+        raise Refused("workspace bind target contains unsupported systemd path characters")
+    return f"[Service]\nBindPaths={raw}:{target}\n"
 
 
 def effective_bind_paths_match(value: str, source: pathlib.Path | str,
@@ -730,6 +788,22 @@ def verify_service_socket() -> None:
         raise Refused("workspace virtiofs socket has unsafe access metadata")
 
 
+def verify_profile_service_socket(socket_dir: pathlib.Path, socket_path: pathlib.Path,
+                                  *, owner_uid: int, vm_gid: int) -> None:
+    """Verify the profile workspace socket without reading another profile's state."""
+    try:
+        directory = os.lstat(socket_dir)
+        info = os.lstat(socket_path)
+    except OSError as error:
+        raise Refused("profile workspace virtiofs socket is unavailable") from error
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != owner_uid
+            or directory.st_gid != vm_gid or stat.S_IMODE(directory.st_mode) != 0o2710
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid
+            or info.st_gid != vm_gid or stat.S_IMODE(info.st_mode) != 0o660
+            or info.st_nlink != 1):
+        raise Refused("profile workspace virtiofs socket has unsafe access metadata")
+
+
 def verify_service_workspace() -> None:
     assignment_uid = assignment_owner_uid()
     workspace = read_assignment(ASSIGNMENT, uid=assignment_uid, verify_path=False)
@@ -741,14 +815,96 @@ def verify_service_workspace() -> None:
     _verify_bind_identity(workspace, SHARE_DIR, dropin_matches)
 
 
-def build_virtiofsd_argv(executable: str, *, uid: int, gid: int) -> list[str]:
+def build_virtiofsd_argv(executable: str, *, uid: int, gid: int,
+                         socket_path: pathlib.Path = SOCKET,
+                         shared_dir: pathlib.Path = SHARE_DIR,
+                         socket_group: str | None = "lm-vm-control") -> list[str]:
     if (executable not in VIRTIOFSD_CANDIDATES or type(uid) is not int or uid <= 0
-            or type(gid) is not int or gid < 0):
+            or type(gid) is not int or gid < 0
+            or (socket_group is not None and (not isinstance(socket_group, str)
+                or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", socket_group)))):
         raise Refused("virtiofsd executable or fixed identity mapping is invalid")
-    return [executable, "--socket-path", str(SOCKET), "--socket-group", "lm-vm-control",
-            "--shared-dir", str(SHARE_DIR),
-            "--sandbox", "namespace", "--no-announce-submounts",
-            f"--uid-map=:1000:{uid}:1:", f"--gid-map=:1000:{gid}:1:"]
+    for path in (socket_path, shared_dir):
+        if (not isinstance(path, pathlib.Path) or not path.is_absolute()
+                or any(character in str(path) for character in ("\0", "\n", "\r", ","))):
+            raise Refused("virtiofsd socket/share path is outside its fixed absolute-path policy")
+    argv = [executable, "--socket-path", str(socket_path)]
+    if socket_group is not None:
+        argv.extend(("--socket-group", socket_group))
+    argv.extend(("--shared-dir", str(shared_dir), "--sandbox", "namespace",
+                 "--no-announce-submounts", f"--uid-map=:1000:{uid}:1:",
+                 f"--gid-map=:1000:{gid}:1:"))
+    return argv
+
+
+def verify_profile_share(shared_dir: pathlib.Path, *, device: int, inode: int) -> None:
+    """Require the exact assigned directory to be mounted at the virtiofs export."""
+    if type(device) is not int or device <= 0 or type(inode) is not int or inode <= 0:
+        raise Refused("profile workspace identity is malformed")
+    try:
+        info = os.lstat(shared_dir)
+    except OSError as error:
+        raise Refused("profile workspace bind is unavailable") from error
+    mount = _mount_context(shared_dir)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or (info.st_dev, info.st_ino) != (device, inode)
+            or not mount.get("is_exact_mountpoint")):
+        raise Refused("profile workspace bind differs from its protected assignment")
+    reject_nested_mounts(_mountpoints(), share_root=shared_dir)
+
+
+def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathlib.Path,
+                                    *, uid: int, gid: int, timeout: float = 8.0) -> None:
+    """Normalize only the profile-owned socket created by its workspace worker."""
+    if os.geteuid() != uid or os.getegid() != gid:
+        raise Refused("profile socket readiness must run as its workspace identity")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            directory = os.lstat(socket_dir)
+            info = os.lstat(socket_path)
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise Refused("profile virtiofs socket is unavailable")
+            time.sleep(0.05)
+        except OSError as error:
+            raise Refused("profile virtiofs socket is unavailable") from error
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
+            or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid
+            or info.st_gid != gid or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)):
+        raise Refused("profile virtiofs socket has unsafe type or ownership")
+    os.chmod(socket_path, 0o660)
+    info = os.lstat(socket_path)
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
+        raise Refused("profile virtiofs socket permissions did not normalize safely")
+
+
+def serve_profile(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
+                  socket_group: str | None, uid: int, gid: int,
+                  device: int, inode: int) -> None:
+    if os.geteuid() != uid or os.getegid() != gid or os.getgroups():
+        raise Refused("profile workspace service identity is not isolated")
+    verify_profile_share(shared_dir, device=device, inode=inode)
+    executable = None
+    for candidate in VIRTIOFSD_CANDIDATES:
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
+                and os.access(candidate, os.X_OK)):
+            executable = candidate
+            break
+    if executable is None:
+        raise Refused("no protected virtiofsd executable exists at a supported fixed path")
+    os.execv(executable, build_virtiofsd_argv(
+        executable, uid=uid, gid=gid, socket_path=socket_dir / "virtiofs.sock",
+        shared_dir=shared_dir, socket_group=socket_group))
 
 
 def _serve() -> None:
@@ -792,6 +948,18 @@ def main() -> int:
     commands.add_parser("serve-check")
     commands.add_parser("socket-permissions")
     commands.add_parser("verify")
+    profile_serve = commands.add_parser("serve-profile")
+    profile_serve.add_argument("--shared-dir", required=True)
+    profile_serve.add_argument("--socket-dir", required=True)
+    profile_serve.add_argument("--socket-group")
+    profile_serve.add_argument("--uid", type=int, required=True)
+    profile_serve.add_argument("--gid", type=int, required=True)
+    profile_serve.add_argument("--device", type=int, required=True)
+    profile_serve.add_argument("--inode", type=int, required=True)
+    socket_fix = commands.add_parser("profile-socket-permissions")
+    socket_fix.add_argument("--socket-dir", required=True)
+    socket_fix.add_argument("--uid", type=int, required=True)
+    socket_fix.add_argument("--gid", type=int, required=True)
     args = parser.parse_args()
     try:
         if args.action == "check":
@@ -829,6 +997,17 @@ def main() -> int:
             return 0
         if args.action == "verify":
             verify_service_socket()
+            return 0
+        if args.action == "serve-profile":
+            serve_profile(
+                shared_dir=pathlib.Path(args.shared_dir),
+                socket_dir=pathlib.Path(args.socket_dir),
+                socket_group=args.socket_group, uid=args.uid, gid=args.gid,
+                device=args.device, inode=args.inode)
+        if args.action == "profile-socket-permissions":
+            socket_dir = pathlib.Path(args.socket_dir)
+            fix_profile_socket_permissions(
+                socket_dir, socket_dir / "virtiofs.sock", uid=args.uid, gid=args.gid)
             return 0
     except (OSError, Refused, ValueError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)

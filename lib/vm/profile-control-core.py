@@ -381,7 +381,10 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
             base_manifest_sha256=record["base"]["manifest_sha256"],
             ssh_port=record["resources"]["ssh_port"],
             cpus=record["resources"]["cpus"], memory_mib=record["resources"]["memory_mib"],
-            workspace_path=None if workspace is None else workspace["path"])
+            workspace_path=None if workspace is None else workspace["path"],
+            workspace_device=None if workspace is None else workspace["device"],
+            workspace_inode=None if workspace is None else workspace["inode"],
+            workspace_mount_id=None if workspace is None else workspace["mount_id"])
     except policy.InvalidInstance as error:
         raise Refused("profile mapping cannot derive a safe instance identity") from error
     expected = {
@@ -390,8 +393,8 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
         "workspace_unit": units["workspace"], "metrics_unit": units["metrics"],
     }
     for field, value in expected.items():
-        if getattr(instance, field) != value:
-            raise Refused(f"profile mapping {field.replace('_', ' ')} is not its derived identity")
+            if getattr(instance, field) != value:
+                raise Refused(f"profile mapping {field.replace('_', ' ')} is not its derived identity")
     return instance
 
 

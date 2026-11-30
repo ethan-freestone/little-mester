@@ -2292,7 +2292,9 @@ class HostedSystemUnitTests(unittest.TestCase):
             'invoke_verified_cleanup(sha)',
         ):
             self.assertIn(required, source)
-        for required in ('b"restrict=on"', 'b"hostfwd=tcp:127.0.0.1:22222-:22"',
+        for required in ('b"restrict=on"', 'f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22"',
+                         'guestfwd=tcp:10.0.2.100:3128-cmd:socat',
+                         'guestfwd=tcp:10.0.2.100:19532-cmd:socat',
                          '1.1.1.1', 'child.expect(b"Ask anything"',
                          'child.sendcontrol("c")', 'same_disk_persistence:PASS',
                          '_proxy_policy_checks()', '_is_allowed_public_destination'):

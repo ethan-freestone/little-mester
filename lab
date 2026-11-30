@@ -221,19 +221,35 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         profile_operation="${1:-}"
         profile_name="${2:-}"
         profile_prefix=()
+        profile_dir=""
+        profile_unsafe_recurse=0
+        profile_reassign=0
         if [[ "$profile_operation" == install && $# -eq 4 && "${3:-}" == --prefix ]]; then
           profile_prefix=(--prefix "$4")
+          set -- "$1" "$2"
+        elif [[ "$profile_operation" == up ]]; then
+          [[ $# -ge 2 ]] || { echo "Usage: ./lab vm profile up NAME [--dir PATH] [--unsafe-recurse] [--reassign]" >&2; exit 2; }
+          shift 2
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --dir) [[ $# -ge 2 && -n "$2" ]] || { echo "--dir needs a path" >&2; exit 2; }
+                profile_dir="$2"; shift 2 ;;
+              --unsafe-recurse) profile_unsafe_recurse=1; shift ;;
+              --reassign) profile_reassign=1; shift ;;
+              *) echo "Unknown profile up option: $1" >&2; exit 2 ;;
+            esac
+          done
         elif [[ $# -ne 2 ]]; then
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui} NAME" >&2
           exit 2
         fi
-        [[ "$profile_operation" =~ ^(install|up|down|status|ssh)$ && \
+        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui)$ && \
            "$profile_name" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui} NAME" >&2
           exit 2
         }
         if [[ "$profile_operation" == install || "$profile_operation" == up || \
-              "$profile_operation" == ssh ]]; then
+              "$profile_operation" == ssh || "$profile_operation" == tui ]]; then
           "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
         fi
         profile_args=(--profile-operation "$profile_operation" --profile-name "$profile_name")
@@ -244,6 +260,19 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         elif [[ ${#profile_prefix[@]} -ne 0 ]]; then
           echo "--prefix is supported only for profile install" >&2
           exit 2
+        fi
+        if [[ "$profile_operation" == up ]]; then
+          if [[ -z "$profile_dir" && "$profile_unsafe_recurse" == 1 ]]; then
+            profile_dir="."
+          fi
+          if [[ -n "$profile_dir" ]]; then
+            profile_args+=(--profile-dir "$profile_dir" --repo "$LAB_DIR")
+            [[ "$profile_unsafe_recurse" == 0 ]] || profile_args+=(--profile-unsafe-recurse)
+            [[ "$profile_reassign" == 0 ]] || profile_args+=(--profile-reassign)
+          elif [[ "$profile_reassign" == 1 ]]; then
+            echo "--reassign requires a new --dir" >&2
+            exit 2
+          fi
         fi
         exec "$LAB_DIR/tools/vm-owner-acceptance" "${profile_args[@]}"
       fi

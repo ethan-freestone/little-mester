@@ -84,6 +84,8 @@ PINNED_INSTALL_ASSETS = {
 PROFILE_CONTROL_INSTALL_ASSETS = {
     "/usr/libexec/little-mester-vm/profile-control":
         ("lib/vm/profile-control.py", 0o755),
+    "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
+        ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/etc/sudoers.d/little-mester-vm-profile-control":
         ("sudoers/little-mester-vm-profile-control", 0o440),
 }

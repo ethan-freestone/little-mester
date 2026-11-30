@@ -182,14 +182,374 @@ PROFILE_CONTROL_SUDOERS_BYTES = (
     b"%lm-vm-control ALL=(root) NOPASSWD: "
     b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
 )
+PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
+PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
+    "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
+PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
+    "f7b660806259fc0b0c5213d8b2e4b4e55e9878b5f7926285a628ffad331037fb")
+PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
+    "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
 }
 
 
 def refuse(message: str) -> None:
     raise RuntimeError(message)
+
+
+def _profile_virtiofs_recipe(payload: bytes) -> dict:
+    if hashlib.sha256(payload).hexdigest() != PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256:
+        refuse("signed virtiofs root recipe differs from the fixed minimal-root contract")
+    try:
+        recipe = json.loads(payload)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("signed virtiofs root recipe is malformed") from error
+    expected = {
+        "schema_version": 1,
+        "root_directory": str(PROFILE_VIRTIOFS_ROOT),
+        "daemon_destination": "/usr/bin/virtiofsd",
+        "daemon_candidates": [
+            "/usr/bin/virtiofsd", "/usr/libexec/virtiofsd",
+            "/usr/lib/qemu/virtiofsd", "/usr/lib/virtiofsd",
+        ],
+        "dependency_resolver": "/usr/bin/ldd",
+        "required_directories": [
+            "/dev", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
+            "/workspace", "/run/profile",
+        ],
+        "null_device": {"path": "/dev/null", "mode": 0o666, "major": 1, "minor": 3},
+    }
+    if type(recipe) is not dict or recipe != expected:
+        refuse("signed virtiofs root recipe has an unexpected schema or path policy")
+    return recipe
+
+
+def _safe_virtiofs_source(path: pathlib.Path, *, allow_symlink: bool = False) -> pathlib.Path:
+    try:
+        raw_info = os.lstat(path)
+        if stat.S_ISLNK(raw_info.st_mode) and not allow_symlink:
+            refuse("fixed virtiofs source must not be a symlink")
+        resolved = pathlib.Path(os.path.realpath(path, strict=True))
+        resolved_info = os.lstat(resolved)
+    except OSError as error:
+        raise RuntimeError("fixed virtiofs source is unavailable") from error
+    allowed = (pathlib.Path("/lib"), pathlib.Path("/lib64"),
+               pathlib.Path("/usr/lib"), pathlib.Path("/usr/lib64"),
+               pathlib.Path("/usr/libexec"), pathlib.Path("/usr/bin"))
+    if not any(resolved == base or base in resolved.parents for base in allowed):
+        refuse("virtiofs source resolves outside the fixed system library paths")
+    current = pathlib.Path(resolved.anchor)
+    for component in resolved.parts[1:-1]:
+        current /= component
+        info = os.lstat(current)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("virtiofs source ancestry is not protected")
+    if (not stat.S_ISREG(resolved_info.st_mode) or resolved_info.st_uid != 0
+            or resolved_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or resolved_info.st_size <= 0 or resolved_info.st_size > 128 * 1024 * 1024):
+        refuse("virtiofs source file has unsafe type, ownership, mode, or size")
+    return resolved
+
+
+def _profile_virtiofs_dependencies(executable: pathlib.Path, resolver: pathlib.Path) -> list[pathlib.Path]:
+    try:
+        resolver = _safe_virtiofs_source(resolver)
+        resolver_info = os.lstat(resolver)
+    except OSError as error:
+        raise RuntimeError("fixed dynamic dependency resolver is unavailable") from error
+    if not os.access(resolver, os.X_OK):
+        refuse("fixed dynamic dependency resolver is not protected and executable")
+    try:
+        result = subprocess.run(
+            [str(resolver), str(executable)], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"},
+            timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("virtiofs dependency inspection could not run") from error
+    if result.returncode or len(result.stdout) > 65536 or len(result.stderr) > 4096:
+        refuse("virtiofs dependency inspection failed")
+    dependencies = set()
+    path_pattern = re.compile(rb"(?:[^=]*=>\s*)?(/[^\s()]+)\s+\(0x[0-9a-fA-F]+\)\s*$")
+    for line in result.stdout.splitlines():
+        if b"linux-vdso" in line or b"statically linked" in line:
+            continue
+        if b"not found" in line:
+            refuse("virtiofs has an unavailable dynamic dependency")
+        match = path_pattern.fullmatch(line.strip())
+        if match is None:
+            refuse("virtiofs dependency inspection returned an unknown line")
+        path = pathlib.Path(os.fsdecode(match.group(1)))
+        if not path.is_absolute() or str(path) != os.path.normpath(str(path)):
+            refuse("virtiofs dependency path is not canonical")
+        dependencies.add(path)
+    return sorted(dependencies, key=str)
+
+
+def _copy_profile_root_file(source: pathlib.Path, destination: pathlib.Path,
+                            *, executable: bool = False) -> dict:
+    real_source = _safe_virtiofs_source(source, allow_symlink=True)
+    fd = os.open(real_source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or info.st_size <= 0 or info.st_size > 128 * 1024 * 1024):
+            refuse("virtiofs dependency changed while it was opened")
+        payload = bytearray()
+        while block := os.read(fd, min(1024 * 1024, info.st_size + 1 - len(payload))):
+            payload.extend(block)
+            if len(payload) > info.st_size:
+                refuse("virtiofs dependency grew while it was copied")
+        if len(payload) != info.st_size:
+            refuse("virtiofs dependency was truncated while it was copied")
+    finally:
+        os.close(fd)
+    mode = 0o555 if executable or info.st_mode & 0o111 else 0o444
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(out, view)
+            if count <= 0:
+                refuse("minimal virtiofs root file write made no progress")
+            view = view[count:]
+        os.fchown(out, 0, 0)
+        os.fchmod(out, mode)
+        os.fsync(out)
+    finally:
+        os.close(out)
+    return {"type": "file", "mode": mode, "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def _profile_root_entry(path: pathlib.Path, root: pathlib.Path) -> str:
+    return "/" + path.relative_to(root).as_posix()
+
+
+def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> None:
+    try:
+        root_info = os.lstat(root)
+        manifest_path = root / PROFILE_VIRTIOFS_ROOT_MANIFEST
+        manifest_info = os.lstat(manifest_path)
+        manifest_payload = manifest_path.read_bytes()
+        manifest = json.loads(manifest_payload)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("minimal virtiofs root or its manifest is unavailable") from error
+    if (not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)
+            or root_info.st_uid != 0 or root_info.st_gid != 0
+            or stat.S_IMODE(root_info.st_mode) != 0o555
+            or not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_uid != 0
+            or manifest_info.st_gid != 0 or stat.S_IMODE(manifest_info.st_mode) != 0o444
+            or manifest_info.st_nlink != 1 or manifest_info.st_size > 256 * 1024
+            or type(manifest) is not dict
+            or set(manifest) != {"schema_version", "recipe_sha256", "entries"}
+            or type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] != 1 or manifest["recipe_sha256"] != recipe_sha256
+            or type(manifest["entries"]) is not list):
+        refuse("minimal virtiofs root metadata or manifest is unsafe")
+    expected: dict[str, dict] = {}
+    for row in manifest["entries"]:
+        if (type(row) is not dict or not isinstance(row.get("path"), str)
+                or not row["path"].startswith("/")
+                or pathlib.PurePosixPath(row["path"]).as_posix() != row["path"]
+                or ".." in pathlib.PurePosixPath(row["path"]).parts
+                or row["path"] in ("/", "/manifest.json")
+                or row["path"] in expected):
+            refuse("minimal virtiofs root manifest entry is malformed")
+        fields = {
+            "directory": {"path", "type", "mode"},
+            "file": {"path", "type", "mode", "size", "sha256"},
+            "character-device": {"path", "type", "mode", "major", "minor"},
+        }.get(row.get("type"))
+        if fields is None or set(row) != fields:
+            refuse("minimal virtiofs root manifest entry has unknown fields")
+        expected[row["path"]] = row
+    if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
+            or expected.get("/usr/bin/virtiofsd", {}).get("mode") != 0o555
+            or expected.get("/dev/null", {}).get("type") != "character-device"
+            or expected.get("/dev/null", {}).get("major") != 1
+            or expected.get("/dev/null", {}).get("minor") != 3
+            or any(expected.get(path, {}).get("type") != "directory"
+                   for path in ("/workspace", "/run/profile", "/proc", "/tmp"))):
+        refuse("minimal virtiofs root manifest omits a required runtime path")
+    actual_paths = set()
+    for current, directories, files in os.walk(root, followlinks=False):
+        parent = pathlib.Path(current)
+        for name in directories:
+            path = parent / name
+            info = os.lstat(path)
+            logical = _profile_root_entry(path, root)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o555):
+                refuse("minimal virtiofs root directory is unsafe")
+            actual_paths.add(logical)
+        for name in files:
+            path = parent / name
+            logical = _profile_root_entry(path, root)
+            info = os.lstat(path)
+            if logical == "/manifest.json":
+                if ((info.st_dev, info.st_ino) != (manifest_info.st_dev, manifest_info.st_ino)
+                        or not stat.S_ISREG(info.st_mode)):
+                    refuse("minimal virtiofs root manifest changed during verification")
+                actual_paths.add(logical)
+                continue
+            row = expected.get(logical)
+            if row is None:
+                refuse("minimal virtiofs root contains an unmanifested file")
+            if row.get("type") == "file":
+                if (type(row.get("mode")) is not int or row["mode"] not in (0o444, 0o555)
+                        or type(row.get("size")) is not int
+                        or not 1 <= row["size"] <= 128 * 1024 * 1024
+                        or not isinstance(row.get("sha256"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
+                    refuse("minimal virtiofs root file manifest metadata is malformed")
+                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != row.get("mode")
+                        or info.st_nlink != 1 or info.st_size != row.get("size")):
+                    refuse("minimal virtiofs root file metadata differs from its manifest")
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                if digest != row.get("sha256"):
+                    refuse("minimal virtiofs root file digest differs from its manifest")
+            elif row.get("type") == "character-device":
+                if (type(row.get("mode")) is not int or type(row.get("major")) is not int
+                        or type(row.get("minor")) is not int
+                        or not stat.S_ISCHR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != row.get("mode")
+                        or os.major(info.st_rdev) != row.get("major")
+                        or os.minor(info.st_rdev) != row.get("minor")):
+                    refuse("minimal virtiofs root device differs from its manifest")
+            elif (row.get("type") != "directory" or type(row.get("mode")) is not int
+                  or row["mode"] != 0o555):
+                refuse("minimal virtiofs root manifest has an unsupported entry type")
+            actual_paths.add(logical)
+    actual_paths.discard("/manifest.json")
+    if actual_paths != set(expected):
+        refuse("minimal virtiofs root entries differ from its manifest")
+
+
+def _install_profile_virtiofs_root(recipe_payload: bytes) -> None:
+    recipe = _profile_virtiofs_recipe(recipe_payload)
+    root = pathlib.Path(recipe["root_directory"])
+    if root != PROFILE_VIRTIOFS_ROOT:
+        refuse("minimal virtiofs root path differs from the fixed destination")
+    parent = root.parent
+    ensure_dir(parent, group="root", mode=0o755)
+    if root.exists() or root.is_symlink():
+        _verify_profile_virtiofs_root(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        return
+
+    executable = None
+    for candidate_text in recipe["daemon_candidates"]:
+        candidate = pathlib.Path(candidate_text)
+        try:
+            candidate_info = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISREG(candidate_info.st_mode) and candidate_info.st_uid == 0
+                and candidate_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
+                and os.access(candidate, os.X_OK)):
+            _safe_virtiofs_source(candidate)
+            executable = candidate
+            break
+    if executable is None:
+        refuse("no protected host virtiofsd executable is available")
+    resolver = pathlib.Path(recipe["dependency_resolver"])
+    dependencies = _profile_virtiofs_dependencies(executable, resolver)
+    stage = parent / f".virtiofs-root.{secrets.token_hex(12)}.tmp"
+    os.mkdir(stage, 0o700)
+    os.chown(stage, 0, 0)
+    entries: dict[str, dict] = {}
+    directory_paths = {pathlib.Path(value) for value in recipe["required_directories"]}
+    source_files = [(executable, pathlib.Path(recipe["daemon_destination"]), True)]
+    source_files.extend((path, path, False) for path in dependencies)
+    try:
+        for source, destination_path, is_executable in source_files:
+            destination = stage / destination_path.relative_to("/")
+            row = _copy_profile_root_file(source, destination, executable=is_executable)
+            row["path"] = "/" + destination_path.relative_to("/").as_posix()
+            previous = entries.get(row["path"])
+            if previous is not None and previous != row:
+                refuse("virtiofs dependency paths collide in the minimal root")
+            entries[row["path"]] = row
+
+        for required in recipe["required_directories"]:
+            directory_paths.add(pathlib.Path(required))
+        # Include every parent needed by a manifest path, without following any
+        # host path into the staged root.
+        for file_path in entries:
+            parent_path = pathlib.PurePosixPath(file_path).parent
+            while parent_path != pathlib.PurePosixPath("/"):
+                directory_paths.add(pathlib.Path(parent_path.as_posix()))
+                parent_path = parent_path.parent
+        null_device = recipe["null_device"]
+        null_path = stage / pathlib.Path(null_device["path"]).relative_to("/")
+        null_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.mknod(null_path, stat.S_IFCHR | null_device["mode"],
+                  os.makedev(null_device["major"], null_device["minor"]))
+        os.chown(null_path, 0, 0)
+        os.chmod(null_path, null_device["mode"])
+        entries[null_device["path"]] = {
+            "path": null_device["path"], "type": "character-device",
+            "mode": null_device["mode"], "major": null_device["major"],
+            "minor": null_device["minor"],
+        }
+        for directory in sorted(directory_paths, key=lambda item: (len(item.parts), str(item))):
+            target = stage / directory.relative_to("/")
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chown(target, 0, 0)
+            os.chmod(target, 0o555)
+            entries[str(directory)] = {
+                "path": str(directory), "type": "directory", "mode": 0o555,
+            }
+        manifest = {
+            "schema_version": 1,
+            "recipe_sha256": PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256,
+            "entries": [entries[key] for key in sorted(entries)],
+        }
+        manifest_payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                            + "\n").encode("ascii")
+        manifest_path = stage / PROFILE_VIRTIOFS_ROOT_MANIFEST
+        fd = os.open(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+        try:
+            view = memoryview(manifest_payload)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    refuse("minimal virtiofs root manifest write made no progress")
+                view = view[count:]
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o444)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(stage, 0o555)
+        stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(stage_fd)
+        finally:
+            os.close(stage_fd)
+        os.rename(stage, root)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        _verify_profile_virtiofs_root(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    except BaseException:
+        try:
+            if os.path.lexists(stage):
+                os.chmod(stage, 0o700)
+                shutil.rmtree(stage)
+        except OSError:
+            pass
+        raise
 
 
 def source_payload(root: pathlib.Path, relative: str, owner: str) -> bytes:
@@ -376,9 +736,18 @@ def _install_profile_control_locked(root: pathlib.Path, owner: str,
     payloads = _verify_profile_control_bundle(bundle, signature)
     if payloads["lib/vm/profile-control.py"] != (root / "lib/vm/profile-control.py").read_bytes():
         refuse("signed profile-control helper does not match the exact pinned candidate")
+    recipe_source = root / "lib/vm/profile-virtiofs-root.json"
+    recipe_payload = payloads["lib/vm/profile-virtiofs-root.json"]
+    if recipe_payload != recipe_source.read_bytes():
+        refuse("signed virtiofs root recipe does not match the exact pinned candidate")
+    _profile_virtiofs_recipe(recipe_payload)
     ensure_dir(pathlib.Path("/usr/libexec/little-mester-vm"), group="root", mode=0o755)
+    ensure_dir(PROFILE_VIRTIOFS_ROOT.parent, group="root", mode=0o755)
     install_file(root / "lib/vm/profile-control.py", PROFILE_CONTROL_HELPER, 0o755,
                  payload=payloads["lib/vm/profile-control.py"])
+    install_file(recipe_source, PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644,
+                 payload=recipe_payload)
+    _install_profile_virtiofs_root(recipe_payload)
     install_file(root / "sudoers/little-mester-vm-profile-control",
                  PROFILE_CONTROL_SUDOERS, 0o440,
                  payload=payloads["sudoers/little-mester-vm-profile-control"])

@@ -478,7 +478,10 @@ class SystemdPolicyTests(unittest.TestCase):
                     disk=disk_path, seed=seed_path, base_path=base_path, host_key=host_key,
                     qmp_runtime=profile_runtime, ssh_port=ssh_port,
                     proxy_port=listener_port(), metrics_port=ssh_port + 2,
-                    cpus=2, memory_mib=4096)
+                    cpus=2, memory_mib=4096,
+                    workspace_path=pathlib.Path("/workspace"),
+                    workspace_device=8, workspace_inode=19, workspace_mount_id=27,
+                    workspace_socket=profile_runtime / "virtiofs.sock")
                 instance.qmp_socket = profile_runtime / "qmp.sock"
                 profiles.append((instance, artifacts))
 
@@ -765,8 +768,10 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertEqual(events[2:], ["verify:" + unit for unit in units])
 
     def test_shared_stop_transaction_refuses_a_dependent_service_that_did_not_stop(self):
-        units = ("little-mester-vm-profile-0123456789ab.service",
-                 "little-mester-vm-profile-0123456789ab-proxy.service")
+        vm_unit = "little-mester-vm-profile-0123456789ab.service"
+        units = (vm_unit, vm_unit.removesuffix(".service") + "-proxy.service",
+                 vm_unit.removesuffix(".service") + "-workspace.service",
+                 vm_unit.removesuffix(".service") + "-metrics.service")
         state = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
 
         def systemctl(argv, **_kwargs):
@@ -2496,7 +2501,9 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         self.script = argv[3]
         self.last_events = []
 
-    def execute_captured_script(self, payload, *, body=None, headers=None, post_status=405):
+    def execute_captured_script(self, payload, *, body=None, headers=None,
+                                history=None, history_body=None, history_headers=None,
+                                post_status=405):
         if body is None:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if headers is None:
@@ -2504,26 +2511,44 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
                 "Cache-Control": "no-store",
                 "Content-Length": str(len(body)),
             }
+        if history is None:
+            availability = payload.get("availability", {}) if isinstance(payload, dict) else {}
+            history = [{
+                "run_id": payload.get("run_id"), "sequence": payload.get("sequence"),
+                "timestamp": payload.get("timestamp"), "gpu_util": None,
+                "vram_pct": None, "gpu_temp": None, "availability": availability,
+            }]
+        if history_body is None:
+            history_body = json.dumps(history, separators=(",", ":")).encode("utf-8")
+        if history_headers is None:
+            history_headers = {"Cache-Control": "no-store"}
         events = self.last_events = []
 
         class GetResponse:
-            def __init__(self):
-                self.headers = headers
+            def __init__(self, response_headers, response_body, label):
+                self.headers = response_headers
+                self.body = response_body
+                self.label = label
 
             def read(self, limit=-1):
-                events.append(("get-read", limit))
-                return body if limit < 0 else body[:limit]
+                events.append((self.label + "-read", limit))
+                return self.body if limit < 0 else self.body[:limit]
 
             def close(self):
-                events.append("get-close")
+                events.append(self.label + "-close")
 
-        get_response = GetResponse()
+        metrics_response = GetResponse(headers, body, "metrics")
+        history_response = GetResponse(history_headers, history_body, "history")
 
         def urlopen(url, *, timeout):
-            self.assertEqual(url, "http://10.0.2.100:19532/metrics")
             self.assertEqual(timeout, 3)
-            events.append("get-request")
-            return get_response
+            if url == "http://10.0.2.100:19532/metrics":
+                events.append("metrics-request")
+                return metrics_response
+            if url == "http://10.0.2.100:19532/history?n=60":
+                events.append("history-request")
+                return history_response
+            raise AssertionError("unexpected host metrics GET endpoint")
 
         class PostResponse:
             status = post_status
@@ -2551,12 +2576,13 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             exec(compile(self.script, "<captured-host-metrics-command>", "exec"), {})
         return events
 
-    def assert_rejected(self, payload, *, body=None, headers=None, post_status=405,
-                        post_expected=False):
+    def assert_rejected(self, payload, *, body=None, headers=None, history=None,
+                        post_status=405, post_expected=False):
         with self.assertRaises((AssertionError, TypeError, ValueError)):
             self.execute_captured_script(payload, body=body, headers=headers,
+                                         history=history,
                                          post_status=post_status)
-        self.assertIn("get-close", self.last_events)
+        self.assertIn("metrics-close", self.last_events)
         self.assertEqual("post-request" in self.last_events, post_expected)
         if post_expected:
             self.assertIn("post-close", self.last_events)
@@ -2565,7 +2591,8 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.operation, "verify_host_metrics_transport")
         events = self.execute_captured_script(self.valid_payload())
         self.assertEqual(events, [
-            "get-request", ("get-read", 16385), "get-close",
+            "metrics-request", ("metrics-read", 16385), "metrics-close",
+            "history-request", ("history-read", 32769), "history-close",
             "post-connection", "post-request", "post-response", "post-close",
         ])
         for sequence in (1, 2**63 - 1):
@@ -2657,6 +2684,71 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         for label, headers in invalid_headers:
             with self.subTest(case=label):
                 self.assert_rejected(self.valid_payload(), headers=headers)
+
+    def test_history_schema_and_identity_are_checked(self):
+        history = [{
+            "run_id": "a" * 32, "sequence": 9,
+            "timestamp": "2026-11-20T00:00:00.000Z", "gpu_util": None,
+            "vram_pct": None, "gpu_temp": None,
+            "availability": self.valid_payload()["availability"],
+        }]
+        self.execute_captured_script(self.valid_payload(), history=history)
+        invalid_cases = []
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["unexpected"] = True
+        invalid_cases.append(("extra field", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["run_id"] = "b" * 32
+        invalid_cases.append(("foreign run", invalid))
+        invalid = json.loads(json.dumps(history)) * 2
+        invalid_cases.append(("duplicate sequence", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["availability"]["gpus"] = "no_device"
+        invalid[0]["gpu_util"] = 4
+        invalid_cases.append(("unavailable GPU value", invalid))
+        for label, invalid_history in invalid_cases:
+            with self.subTest(case=label):
+                self.assert_rejected(self.valid_payload(), history=invalid_history)
+
+
+class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
+    def test_profile_network_check_uses_per_instance_loopback_endpoints(self):
+        ports = {"ssh": 24321, "proxy": 34321, "metrics": 44321}
+        command_line = (
+            b"qemu\0-netdev\0user,id=net0,restrict=on,"
+            b"hostfwd=tcp:127.0.0.1:24321-:22,"
+            b"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:34321,"
+            b"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:44321\0")
+        listener_listing = (b"LISTEN 0 10 127.0.0.1:24321 0.0.0.0:*\n"
+                           b"LISTEN 0 10 127.0.0.1:34321 0.0.0.0:*\n"
+                           b"LISTEN 0 10 127.0.0.1:44321 0.0.0.0:*\n")
+        reader = mock.Mock(return_value={"ActiveState": "active", "MainPID": "4243"})
+        connection = mock.MagicMock()
+        with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                side_effect=lambda _path: command_line),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                  stdout=listener_listing)) as run,
+              mock.patch.object(acceptance.socket, "create_connection",
+                                return_value=connection) as connect):
+            acceptance._network_checks(
+                {"MainPID": "4242"}, ssh_port=ports["ssh"],
+                proxy_port=ports["proxy"], metrics_port=ports["metrics"],
+                proxy_unit="little-mester-vm-profile-a-proxy.service",
+                state_reader=reader)
+        reader.assert_called_once_with("little-mester-vm-profile-a-proxy.service")
+        connect.assert_called_once_with(("127.0.0.1", ports["proxy"]), timeout=2)
+        self.assertEqual(run.call_args_list,
+                         [mock.call(["/usr/bin/ss", "-H", "-ltn"]),
+                          mock.call(["/usr/bin/ss", "-H", "-ltn"])])
+
+        missing_metrics = command_line.replace(
+            b"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:44321", b"")
+        with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                side_effect=lambda _path: missing_metrics),
+              self.assertRaisesRegex(acceptance.AcceptanceError, "QEMU network restrictions")):
+            acceptance._network_checks(
+                {"MainPID": "4242"}, ssh_port=ports["ssh"], proxy_port=ports["proxy"],
+                metrics_port=ports["metrics"], state_reader=reader)
 
 
 if __name__ == "__main__":

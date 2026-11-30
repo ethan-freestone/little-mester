@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "root_directory": "/usr/lib/little-mester-vm/virtiofs-root",
+  "daemon_destination": "/usr/bin/virtiofsd",
+  "daemon_candidates": [
+    "/usr/bin/virtiofsd",
+    "/usr/libexec/virtiofsd",
+    "/usr/lib/qemu/virtiofsd",
+    "/usr/lib/virtiofsd"
+  ],
+  "dependency_resolver": "/usr/bin/ldd",
+  "required_directories": [
+    "/dev",
+    "/proc",
+    "/run",
+    "/tmp",
+    "/usr",
+    "/usr/bin",
+    "/workspace",
+    "/run/profile"
+  ],
+  "null_device": {
+    "path": "/dev/null",
+    "mode": 438,
+    "major": 1,
+    "minor": 3
+  }
+}

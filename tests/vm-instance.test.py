@@ -50,7 +50,9 @@ class InstanceDescriptorTests(unittest.TestCase):
         self.assertEqual(instance.base_path, None)
 
     def test_profile_paths_service_names_and_port_block_are_derived(self):
-        instance = self.profile(workspace_path="/home/owner/project")
+        instance = self.profile(workspace_path="/home/owner/project",
+                                workspace_device=8, workspace_inode=123,
+                                workspace_mount_id=456)
         self.assertEqual(instance.kind, "profile")
         self.assertEqual(instance.state_root, pathlib.Path("/var/lib/little-mester-vm/profiles/dev"))
         self.assertEqual(instance.config_root, pathlib.Path("/etc/little-mester-vm/profiles/dev"))

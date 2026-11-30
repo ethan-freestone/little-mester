@@ -50,7 +50,64 @@ class RequestTests(unittest.TestCase):
 
     def test_lifecycle_protocol_has_only_name_and_operation(self):
         request = self.read_request(b'{"schema_version":1,"operation":"status","name":"dev"}\n')
-        self.assertEqual(request, {"operation": "status", "name": "dev", "runtime_sha": None})
+        self.assertEqual(request, {
+            "operation": "status", "name": "dev", "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False})
+
+    def test_profile_up_workspace_request_is_typed_and_closed(self):
+        request = self.read_request((json.dumps({
+            "schema_version": 1, "operation": "up", "name": "dev",
+            "workspace_path": "/tmp/work", "repository": "/tmp/repo",
+            "unsafe_recurse": False, "reassign": True,
+        }) + "\n").encode())
+        self.assertEqual(request["workspace_path"], "/tmp/work")
+        self.assertTrue(request["reassign"])
+        for update in (
+                {"repository": "/tmp/repo"},
+                {"workspace_path": "/tmp/work"},
+                {"workspace_path": "/tmp/work", "repository": "/tmp/repo",
+                 "unsafe_recurse": "false", "reassign": False},
+                {"workspace_path": "/tmp/work", "repository": "/tmp/repo",
+                 "unsafe_recurse": False, "reassign": False, "extra": 1}):
+            payload = {"schema_version": 1, "operation": "up", "name": "dev", **update}
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request((json.dumps(payload) + "\n").encode())
+
+    def test_profile_tui_uses_the_canonical_key_and_fixed_remote_entrypoint(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            ssh_port=22223, control_key=pathlib.Path("/profile/client/control_ed25519"),
+            known_hosts=pathlib.Path("/profile/client/known_hosts"),
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        mapping = {"runtime": {"sha": "a" * 40}}
+        ssh_argv = ["/usr/bin/ssh", "-tt", "-p", "22223", "mester@127.0.0.1"]
+        lifecycle = SimpleNamespace(guest_ssh_argv=mock.Mock(return_value=ssh_argv))
+        result = SimpleNamespace(returncode=37)
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
+              mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
+              mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+              mock.patch.object(CONTROL.os, "open", return_value=20),
+              mock.patch.object(CONTROL.os, "dup2") as dup2,
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL, "_drop_privileges") as drop,
+              mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run,
+               mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
+            self.assertEqual(CONTROL._owner_operation("tui", "dev", None, owner.pw_uid), 37)
+            self.assertEqual(set(CONTROL.os.environ),
+                             {"PATH", "HOME", "LANG", "LC_ALL", "TERM"})
+        lifecycle.guest_ssh_argv.assert_called_once_with(
+            ssh_port=22223, identity_file=instance.control_key,
+            known_hosts=instance.known_hosts, tty=True)
+        run.assert_called_once_with([*ssh_argv, "/usr/local/bin/lm-opencode"],
+                                    stdin=None, check=False)
+        self.assertEqual(dup2.call_count, 3)
+        close.assert_called_once_with(20)
+        drop.assert_called_once_with(owner, [])
 
     def test_install_protocol_requires_complete_sha(self):
         request = self.read_request((json.dumps({
@@ -106,23 +163,118 @@ class RequestTests(unittest.TestCase):
                       unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
+    def test_profile_workspace_unit_uses_only_the_signed_minimal_root_and_exact_binds(self):
+        instance = CONTROL._instance(
+            "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
+            proxy_uid=412, proxy_gid=413)
+        unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
+        self.assertIn(f"RootDirectory={CONTROL.PROFILE_VIRTIOFS_ROOT}\n", unit)
+        self.assertIn("RootDirectoryStartOnly=yes\n", unit)
+        self.assertIn("SupplementaryGroups=\n", unit)
+        self.assertIn("ExecStartPre=+/usr/bin/python3 -I "
+                      f"{CONTROL.FIXED_HELPER} service workspace-check dev\n", unit)
+        self.assertIn("ExecStart=/usr/bin/virtiofsd --socket-path /run/profile/virtiofs.sock "
+                      "--shared-dir /workspace --sandbox namespace --no-announce-submounts "
+                      "--uid-map=:1000:1000:1: --gid-map=:1000:411:1:\n", unit)
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -I "
+                      f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
+        self.assertIn("PrivatePIDs=yes\nProtectProc=invisible\nProcSubset=pid\n", unit)
+        self.assertIn("ReadWritePaths=/workspace /run/profile\n", unit)
+        self.assertEqual(unit.count("ExecStart="), 1)
+        self.assertNotIn("/usr/bin/false", unit)
+        self.assertNotIn("virtiofsd\n", unit)
+
+    def test_profile_workspace_dropin_contains_only_canonical_bind_sources(self):
+        instance = CONTROL._instance(
+            "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
+            proxy_uid=412, proxy_gid=413, workspace_path="/home/mester/project",
+            workspace_device=8, workspace_inode=19, workspace_mount_id=27)
+        policy = SimpleNamespace(_systemd_bind_path=mock.Mock(
+            return_value="[Service]\nBindPaths=/home/mester/project:/workspace\n"))
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            payload = CONTROL._expected_workspace_dropin(instance).decode("ascii")
+        self.assertEqual(payload,
+                         "[Service]\nBindPaths=/home/mester/project:/workspace\n"
+                         f"BindPaths={instance.workspace_runtime}:/run/profile\n")
+        self.assertNotIn("ExecStart", payload)
+        self.assertNotIn("ExecStartPost", payload)
+
+    def test_forced_stop_qmp_recovery_removes_only_an_owned_dead_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-qmp-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "qmp"
+            runtime.mkdir(mode=0o700)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o700)
+            path = runtime / "qmp.sock"
+            instance = SimpleNamespace(
+                vm_user=owner.pw_name, qmp_runtime=runtime, qmp_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chmod(path, 0o700)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile QMP socket"):
+                CONTROL._cleanup_qmp_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_qmp_socket(instance)
+            self.assertFalse(path.exists())
+
+    def test_forced_stop_workspace_recovery_preserves_live_socket_evidence(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "workspace"
+            runtime.mkdir(mode=0o2710)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o2710)
+            path = runtime / "virtiofs.sock"
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                workspace_path=pathlib.Path("/tmp"),
+                workspace_runtime=runtime, workspace_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o007)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chown(path, owner.pw_uid, owner.pw_gid)
+            os.chmod(path, 0o660)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace socket"):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(path.exists())
+
     def test_profile_down_uses_the_shared_full_dependency_stop_transaction(self):
         owner = pwd.getpwuid(os.getuid())
         instance = SimpleNamespace(
             vm_unit="little-mester-vm-profile-0123456789ab.service",
-            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service")
-        mapping = {"runtime": {"sha": "a" * 40}}
+            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
+            workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+            metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
+            workspace_path=None)
+        mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
         lifecycle = SimpleNamespace(
             Refused=RuntimeError,
             stop_systemd_units=mock.Mock(return_value=0))
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
-              mock.patch.object(CONTROL, "_systemd_state", side_effect=["inactive", "deactivating"]),
+              mock.patch.object(CONTROL, "_systemd_state",
+                                side_effect=["inactive", "deactivating", "inactive", "inactive"]),
               mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
-              mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup):
+              mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
+              mock.patch.object(CONTROL, "_cleanup_qmp_socket")):
             self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
         lifecycle.stop_systemd_units.assert_called_once_with(
-            (instance.vm_unit, instance.proxy_unit))
+            (instance.vm_unit, instance.proxy_unit, instance.workspace_unit,
+             instance.metrics_unit))
         cleanup.assert_called_once_with(instance)
 
     def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
@@ -344,7 +496,11 @@ class RequestTests(unittest.TestCase):
                 output.write_bytes(b"test-iso")
                 return SimpleNamespace(returncode=0)
 
+            instance.runtime_sha = "a" * 40
             with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=vm_user),
+                  mock.patch.object(CONTROL, "_lib_path",
+                                    side_effect=lambda name, _instance=None:
+                                    ROOT / "lib/vm" / name),
                   mock.patch.object(CONTROL.subprocess, "run", side_effect=fake_genisoimage)):
                 CONTROL._seed_profile(instance, owner_uid=os.getuid())
 
@@ -354,12 +510,12 @@ class RequestTests(unittest.TestCase):
                 "profile_seed_test_contract", CONTROL._lib_path("parent-session-contract.py"))
             expected = bootstrap.build_foundation(
                 name="little-mester-profile-dev", uid=1000,
-                ssh_key=client_public.strip(), workspace="disk",
+                ssh_key=client_public.strip(), workspace="virtiofs",
                 helper="/usr/local/libexec/lm-guest-user-dirs.py")
             contract.add_protected_session(
                 expected, host_private=host_private, host_public=host_public.strip(),
                 control_public=client_public.strip(),
-                workspace_path=contract.DEFAULT_WORKSPACE)
+                workspace_path=contract.SYSTEM_WORKSPACE)
             self.assertEqual(captured["userdata"], b"#cloud-config\n" + json.dumps(
                 expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
             self.assertIn(b"local-hostname: little-mester-profile-dev\n", captured["metadata"])
@@ -428,13 +584,20 @@ class RequestTests(unittest.TestCase):
                 raise LifecycleRefused("profile QEMU assets are inaccessible")
 
         lock_fd = os.open(os.devnull, os.O_RDONLY)
-        mapping = {"provisioning": {"artifacts": {"disk": {"inode": 7}}}}
-        instance = SimpleNamespace(vm_unit="profile-vm.service", proxy_unit="profile-proxy.service")
+        mapping = {"workspace": {"path": "/tmp/workspace"},
+                   "provisioning": {"artifacts": {"disk": {"inode": 7}}}}
+        instance = SimpleNamespace(
+            name="dev", runtime_sha="a" * 40, vm_unit="profile-vm.service",
+            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
+            metrics_unit="profile-metrics.service", workspace_path="/tmp/workspace",
+            workspace_device=1, workspace_inode=2)
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
               mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fd) as take_lock,
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
               mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
+              mock.patch.object(CONTROL, "_verify_workspace_dropin"),
               mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
               mock.patch.object(CONTROL, "_system_vm", return_value=Lifecycle),
               self.assertRaisesRegex(CONTROL.Refused, "profile QEMU assets are inaccessible")):
@@ -546,6 +709,8 @@ class SignedBundleTests(unittest.TestCase):
 
         self.payloads = {
             "lib/vm/profile-control.py": (ROOT / "lib/vm/profile-control.py").read_bytes(),
+            "lib/vm/profile-virtiofs-root.json": (
+                ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes(),
             "sudoers/little-mester-vm-profile-control": (
                 ROOT / "sudoers/little-mester-vm-profile-control").read_bytes(),
         }
@@ -561,7 +726,9 @@ class SignedBundleTests(unittest.TestCase):
                 members["unexpected.txt"] = b"not authorized"
             for name, payload in members.items():
                 info = tarfile.TarInfo(name)
-                info.mode = (0o755 if name == "lib/vm/profile-control.py" else 0o440)
+                info.mode = {"lib/vm/profile-control.py": 0o755,
+                             "lib/vm/profile-virtiofs-root.json": 0o644,
+                             "sudoers/little-mester-vm-profile-control": 0o440}.get(name, 0o644)
                 info.size = len(payload)
                 info.uid = info.gid = 0
                 info.uname = info.gname = "root"
@@ -591,11 +758,46 @@ class SignedBundleTests(unittest.TestCase):
               mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat)):
             return INSTALLER._verify_profile_control_bundle(bundle, signature)
 
+    def test_signed_virtiofs_recipe_is_exact_and_bound_into_the_fixed_helper(self):
+        recipe = (ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes()
+        expected = __import__("hashlib").sha256(recipe).hexdigest()
+        self.assertEqual(expected, CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        self.assertEqual(expected, INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        parsed = INSTALLER._profile_virtiofs_recipe(recipe)
+        self.assertEqual(parsed["root_directory"], str(CONTROL.PROFILE_VIRTIOFS_ROOT))
+        self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
+        with self.assertRaises(RuntimeError):
+            INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
+
+    def test_profile_dependency_output_parser_accepts_only_fixed_absolute_files(self):
+        resolver = pathlib.Path("/usr/bin/ldd")
+        if not resolver.is_file():
+            self.skipTest("fixed host dynamic-linker inspector is unavailable")
+        output = (
+            b"\tlinux-vdso.so.1 (0x00007ffd00000000)\n"
+            b"\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007ffd00000000)\n"
+            b"\t/lib64/ld-linux-x86-64.so.2 (0x00007ffd00000000)\n")
+        with mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [str(resolver)], 0, output, b"")):
+            dependencies = INSTALLER._profile_virtiofs_dependencies(
+                pathlib.Path("/usr/libexec/virtiofsd"), resolver)
+        self.assertEqual(dependencies, [
+            pathlib.Path("/lib/x86_64-linux-gnu/libc.so.6"),
+            pathlib.Path("/lib64/ld-linux-x86-64.so.2"),
+        ])
+        with mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [str(resolver)], 0, b"libbad.so => not found\n", b"")):
+            with self.assertRaises(RuntimeError):
+                INSTALLER._profile_virtiofs_dependencies(
+                    pathlib.Path("/usr/libexec/virtiofsd"), resolver)
+
     def test_exact_ed25519_bundle_verifies(self):
         bundle = self.bundle()
         signature = self.sign(bundle)
         payloads = self.verify(bundle, signature)
         self.assertEqual(payloads, self.payloads)
+        self.assertEqual(payloads["lib/vm/profile-virtiofs-root.json"],
+                         (ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes())
         self.assertEqual(payloads["sudoers/little-mester-vm-profile-control"],
                          INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
 
@@ -622,6 +824,8 @@ class SignedBundleTests(unittest.TestCase):
         helper_source = candidate / "lib/vm/profile-control.py"
         helper_source.parent.mkdir(parents=True)
         helper_source.write_bytes(self.payloads["lib/vm/profile-control.py"])
+        recipe_source = candidate / "lib/vm/profile-virtiofs-root.json"
+        recipe_source.write_bytes(self.payloads["lib/vm/profile-virtiofs-root.json"])
         owner_record = self.directory / "profile-control-owner.json"
         marker = self.directory / "missing-code-update-marker"
         owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
@@ -649,6 +853,7 @@ class SignedBundleTests(unittest.TestCase):
               mock.patch.object(INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key),
               mock.patch.object(INSTALLER, "OWNER_RECORD", owner_record),
               mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(INSTALLER, "_install_profile_virtiofs_root") as install_root,
               mock.patch.object(INSTALLER, "ensure_dir"),
               mock.patch.object(INSTALLER, "install_file") as install_file,
               mock.patch.object(INSTALLER.subprocess, "run", side_effect=run_with_test_visudo)):
@@ -664,6 +869,7 @@ class SignedBundleTests(unittest.TestCase):
             "uid": owner.pw_uid,
             "runtime_root": str(runtime_root),
         })
+        install_root.assert_called_once_with(self.payloads["lib/vm/profile-virtiofs-root.json"])
 
 
 if __name__ == "__main__":

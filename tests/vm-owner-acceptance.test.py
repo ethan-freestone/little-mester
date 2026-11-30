@@ -1241,7 +1241,27 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 "--sha", sha, "--repo", str(ROOT), "--prefix", str(prefix)])
         self.assertEqual(result, 0)
         profile.assert_called_once_with(
-            "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix)
+            "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix,
+            workspace_dir=None, unsafe_recurse=False, reassign=False)
+
+    def test_profile_up_cli_forwards_workspace_boundary_and_explicit_reassignment(self):
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-") as temporary:
+            workspace = pathlib.Path(temporary)
+            with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+                result = acceptance.main([
+                    "--profile-operation", "up", "--profile-name", "ci-profile",
+                    "--profile-dir", str(workspace), "--profile-unsafe-recurse",
+                    "--profile-reassign", "--repo", str(ROOT)])
+            self.assertEqual(result, 0)
+            profile.assert_called_once_with(
+                "up", "ci-profile", repository=ROOT, sha=None, prefix=None,
+                workspace_dir=str(workspace), unsafe_recurse=True, reassign=True)
+
+    def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            acceptance.main([
+                "--profile-operation", "up", "--profile-name", "ci-profile",
+                "--profile-reassign"])
 
     def test_runtime_validator_accepts_protected_prefix_and_private_descendants(self):
         with tempfile.TemporaryDirectory() as temporary:

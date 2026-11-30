@@ -213,6 +213,9 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
         if kind == "qemu":
             exec_qemu(INSTANCE, lock_fd=fd)
             return
+        if kind == "metrics":
+            exec_metrics(INSTANCE, lock_fd=fd)
+            return
         groups = [control_gid] if kind == "workspace" else []
         os.setgroups(sorted(set(groups)))
         os.setgid(service.pw_gid)
@@ -228,7 +231,7 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
             argv = ["/usr/bin/python3", "-I", str(pathlib.Path(__file__).with_name("system-vm-workspace.py")),
                     "serve"]
         else:
-            argv = ["/usr/bin/python3", "-I", str(pathlib.Path(__file__).with_name("system-vm-metrics.py"))]
+            raise Refused("unsupported fixed locked service role")
         os.set_inheritable(fd, True)
         os.execv(argv[0], argv)
     finally:
@@ -488,7 +491,11 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
     _verify_kvm_access()
     _validate_runtime_directory(instance.qmp_runtime, service_uid=service.pw_uid)
     if instance.kind == "singleton":
-        _verify_workspace_share()
+        _verify_workspace_share(instance)
+    else:
+        if instance.workspace_path is None:
+            raise Refused("named profile has no protected host workspace assignment")
+        _verify_workspace_share(instance)
     try:
         if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
             raise Refused("preserving pre-existing QMP socket evidence")
@@ -530,7 +537,8 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
             ssh_port=instance.ssh_port, proxy_port=proxy,
             qmp_socket=str(instance.qmp_socket), vm_name=instance.name,
             virtiofs_socket=(str(instance.workspace_socket)
-                             if instance.kind == "singleton" else None),
+                             if instance.kind == "singleton" or instance.workspace_path is not None
+                             else None),
             cpus=instance.cpus, memory_mib=instance.memory_mib,
             metrics_port=instance.metrics_port)
         return argv, opened
@@ -583,7 +591,7 @@ def exec_qemu(instance=INSTANCE, *, lock_fd: int,
                 pass
 
 
-def _verify_workspace_share() -> None:
+def _verify_workspace_share(instance=INSTANCE) -> None:
     workspace_helper = pathlib.Path(__file__).with_name("system-vm-workspace.py")
     spec = importlib.util.spec_from_file_location("system_vm_workspace_policy", workspace_helper)
     if spec is None or spec.loader is None:
@@ -592,9 +600,44 @@ def _verify_workspace_share() -> None:
     sys.modules[spec.name] = workspace
     spec.loader.exec_module(workspace)
     try:
-        workspace.verify_service_socket()
+        if instance.kind == "singleton":
+            workspace.verify_service_socket()
+        else:
+            workspace.verify_profile_service_socket(
+                instance.workspace_runtime, instance.workspace_socket,
+                owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
     except (OSError, workspace.Refused) as error:
-        raise Refused("fixed host workspace share is not ready") from error
+        raise Refused("host workspace share is not ready") from error
+
+
+def exec_metrics(instance=INSTANCE, *, lock_fd: int | None = None) -> None:
+    """Run the shared host metrics server for one fixed instance identity."""
+    if os.geteuid() != 0 or instance.kind not in ("singleton", "profile"):
+        raise Refused("host metrics service launch requires a fixed instance unit")
+    if lock_fd is not None:
+        _validate_code_lock_fd(lock_fd)
+    try:
+        service = pwd.getpwnam(instance.vm_user)
+    except KeyError as error:
+        raise Refused("metrics service identity is unavailable") from error
+    if (service.pw_uid == 0 or (instance.vm_uid is not None
+                                and instance.vm_uid != service.pw_uid)
+            or (instance.vm_gid is not None and instance.vm_gid != service.pw_gid)):
+        raise Refused("metrics service identity differs from its protected instance")
+    os.setgroups([])
+    os.setgid(service.pw_gid)
+    os.setuid(service.pw_uid)
+    _set_no_new_privs()
+    metrics_path = pathlib.Path(__file__).with_name("system-vm-metrics.py")
+    if not metrics_path.is_file() or metrics_path.is_symlink():
+        raise Refused("fixed host metrics runtime is unavailable")
+    os.environ.clear()
+    os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
+                       "LANG": "C", "LC_ALL": "C",
+                       "LM_VM_METRICS_PORT": str(instance.metrics_port)})
+    if lock_fd is not None:
+        os.set_inheritable(lock_fd, True)
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(metrics_path)])
 
 
 def read_proxy_port(port: int | None = None) -> int:
@@ -803,8 +846,9 @@ def guest_ssh_argv(*, ssh_port: int, identity_file: pathlib.Path,
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ProxyCommand=none",
-            "-o", "ProxyJump=none", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
-            "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "PubkeyAcceptedAlgorithms=ssh-ed25519",
+             "-o", "ProxyJump=none", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
+             "-o", "EscapeChar=none",
+             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "PubkeyAcceptedAlgorithms=ssh-ed25519",
             "-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no", "mester@127.0.0.1"]
 
 
@@ -1558,9 +1602,12 @@ def stop_systemd_units(units: tuple[str, ...], *, privileged: bool = False,
         raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")
     if units == SYSTEM_UNITS:
         pass
-    elif (len(units) == 2
+    elif (len(units) == 4
           and re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}\.service", units[0])
-          and units[1] == units[0].removesuffix(".service") + "-proxy.service"):
+          and units[1:] == (
+              units[0].removesuffix(".service") + "-proxy.service",
+              units[0].removesuffix(".service") + "-workspace.service",
+              units[0].removesuffix(".service") + "-metrics.service")):
         pass
     else:
         raise Refused("systemd shutdown unit set is not a fixed VM dependency graph")

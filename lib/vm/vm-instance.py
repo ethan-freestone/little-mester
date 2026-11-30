@@ -61,6 +61,9 @@ class Instance:
     workspace_unit: str
     metrics_unit: str
     workspace_path: pathlib.Path | None
+    workspace_device: int | None
+    workspace_inode: int | None
+    workspace_mount_id: int | None
 
     @property
     def qmp_socket(self) -> pathlib.Path:
@@ -73,6 +76,18 @@ class Instance:
     @property
     def workspace_socket(self) -> pathlib.Path:
         return self.workspace_runtime / "virtiofs.sock"
+
+    @property
+    def workspace_share(self) -> pathlib.Path:
+        return self.workspace_runtime / "share"
+
+    @property
+    def workspace_assignment_runtime(self) -> pathlib.Path:
+        return self.workspace_runtime / "assignment.json"
+
+    @property
+    def workspace_dropin(self) -> pathlib.Path:
+        return pathlib.Path("/etc/systemd/system") / f"{self.workspace_unit}.d" / "20-workspace.conf"
 
     @classmethod
     def singleton(cls) -> "Instance":
@@ -95,14 +110,17 @@ class Instance:
             vm_unit="little-mester-vm.service",
             proxy_unit="little-mester-vm-proxy.service",
             workspace_unit="little-mester-vm-workspace.service",
-            metrics_unit="little-mester-vm-metrics.service", workspace_path=None)
+            metrics_unit="little-mester-vm-metrics.service", workspace_path=None,
+            workspace_device=None, workspace_inode=None, workspace_mount_id=None)
 
     @classmethod
     def profile(cls, *, name: str, owner_uid: int, runtime_sha: str,
                 vm_uid: int, vm_gid: int, proxy_uid: int, proxy_gid: int,
                 base_source_sha256: str, base_manifest_sha256: str, ssh_port: int,
                 cpus: int = 2, memory_mib: int = 4096,
-                workspace_path: str | None = None) -> "Instance":
+                workspace_path: str | None = None, workspace_device: int | None = None,
+                workspace_inode: int | None = None,
+                workspace_mount_id: int | None = None) -> "Instance":
         """Validate mapping values and derive every privileged path/name locally.
 
         The caller must first read and validate the protected mapping. Neither a
@@ -142,6 +160,12 @@ class Instance:
                 not isinstance(workspace_path, str) or not workspace_path.startswith("/")
                 or any(character in workspace_path for character in "\0\n\r")):
             raise InvalidInstance("profile workspace observation must be an absolute safe path")
+        workspace_identity = (workspace_device, workspace_inode, workspace_mount_id)
+        if workspace_path is None:
+            if any(value is not None for value in workspace_identity):
+                raise InvalidInstance("profile workspace identity has no assigned path")
+        elif any(type(value) is not int or value <= 0 for value in workspace_identity):
+            raise InvalidInstance("profile workspace identity is incomplete")
 
         identity = hashlib.sha256(f"{owner_uid}:{name}".encode("ascii")).hexdigest()[:12]
         state = pathlib.Path("/var/lib/little-mester-vm/profiles") / name
@@ -169,4 +193,6 @@ class Instance:
             proxy_unit=vm_unit.removesuffix(".service") + "-proxy.service",
             workspace_unit=vm_unit.removesuffix(".service") + "-workspace.service",
             metrics_unit=vm_unit.removesuffix(".service") + "-metrics.service",
-            workspace_path=None if workspace_path is None else pathlib.Path(workspace_path))
+            workspace_path=None if workspace_path is None else pathlib.Path(workspace_path),
+            workspace_device=workspace_device, workspace_inode=workspace_inode,
+            workspace_mount_id=workspace_mount_id)

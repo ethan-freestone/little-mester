@@ -16,6 +16,7 @@ import pty
 import pwd
 import re
 import select
+import shlex
 import signal
 import stat
 import subprocess
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -49,6 +51,7 @@ def load_module(name: str, path: pathlib.Path):
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
+SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
 CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
@@ -109,6 +112,7 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
 
     entries = (
         ("lib/vm/profile-control.py", 0o755),
+        ("lib/vm/profile-virtiofs-root.json", 0o644),
         ("sudoers/little-mester-vm-profile-control", 0o440),
     )
     with bundle_path.open("wb") as output:
@@ -197,13 +201,155 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90, reporter=None) -> None:
             pass
 
 
+def profile_guest_ssh(instance, command: str, *, timeout: int = 45) -> bytes:
+    """Run one fixed qualification command using the profile's canonical key paths."""
+    lifecycle = CONTROL._system_vm(instance)
+    argv = lifecycle.guest_ssh_argv(
+        ssh_port=instance.ssh_port, identity_file=instance.control_key,
+        known_hosts=instance.known_hosts, tty=False)
+    argv.append(command)
+    result = subprocess.run(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=timeout, check=False,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": pwd.getpwuid(
+            instance.owner_uid).pw_dir, "LANG": "C", "LC_ALL": "C"})
+    if result.returncode:
+        diagnostic = SINGLETON_CI.sanitize_diagnostic_output(
+            result.stderr.decode("utf-8", errors="replace"))[-1200:]
+        raise RuntimeError(f"strict profile guest SSH command failed ({result.returncode}): "
+                           f"{diagnostic}")
+    return result.stdout
+
+
+def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
+    """Exercise the public TUI route without submitting a prompt or making a model call."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execve(str(REPO / "lab"),
+                  [str(REPO / "lab"), "vm", "profile", "tui", PROFILE_NAME], env)
+    output = bytearray()
+    started = time.monotonic()
+    deadline = started + timeout
+    interrupt_at = started + 8
+    next_progress = started + 10
+    interrupted = False
+    status = None
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], min(1.0, deadline-time.monotonic()))
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    output.extend(chunk)
+                    if len(output) > 32768:
+                        del output[:-16384]
+            if not interrupted and (time.monotonic() >= interrupt_at or len(output) >= 256):
+                os.write(master, b"\x03")
+                interrupted = True
+            waited, raw_status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                status = raw_status
+                break
+            now = time.monotonic()
+            if reporter is not None and now >= next_progress:
+                reporter.progress("profile_tui", elapsed_ms=round((time.monotonic()-started)*1000),
+                                  bytes_received=len(output), interrupted=interrupted)
+                next_progress = now + 10
+        if status is None:
+            os.killpg(pid, signal.SIGTERM)
+            try:
+                _, status = os.waitpid(pid, 0)
+            except ChildProcessError:
+                status = None
+            raise RuntimeError("public profile TUI route did not exit after Ctrl+C")
+        exit_code = os.waitstatus_to_exitcode(status)
+        require(exit_code in (0, 130), f"profile TUI returned unexpected SSH status {exit_code}")
+        require(interrupted and len(output) >= 32,
+                "profile TUI did not produce an interactive terminal session")
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+
+def verify_profile_network(instance) -> None:
+    state = SINGLETON_CI.service_state(instance.vm_unit)
+    SYSTEM_ACCEPTANCE._network_checks(
+        state, ssh_port=instance.ssh_port, proxy_port=instance.proxy_port,
+        metrics_port=instance.metrics_port, proxy_unit=instance.proxy_unit,
+        state_reader=SINGLETON_CI.service_state)
+
+
+def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
+    host_input = workspace / ".profile-host-fixture"
+    host_input.write_text(expected, encoding="ascii")
+    host_input.chmod(0o600)
+    guest_output = ".profile-guest-fixture"
+    script = (
+        "import os,stat\n"
+        f"source='/workspace/{host_input.name}'\n"
+        "fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
+        f" assert os.read(fd,4096)=={expected!r}.encode('ascii')\n"
+        "finally: os.close(fd)\n"
+        f"target='/workspace/{guest_output}'\n"
+        "fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+        "try:\n"
+        f" data={('guest-workspace-' + expected)!r}.encode('ascii')\n"
+        " assert os.write(fd,data)==len(data)\n"
+        " os.fsync(fd)\n"
+        "finally: os.close(fd)\n"
+    )
+    profile_guest_ssh(instance, f"python3 -I -c {shlex.quote(script)}")
+    written = workspace / guest_output
+    info = os.lstat(written)
+    require(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+            and info.st_uid == instance.owner_uid and stat.S_IMODE(info.st_mode) == 0o600
+            and written.read_text(encoding="ascii") == "guest-workspace-" + expected,
+            "guest workspace writes did not reach the exact assigned host directory")
+    return written
+
+
+def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: str) -> None:
+    script = (
+        "import os,stat\n"
+        f"p='/workspace/{path.name}'\n"
+        "fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
+        f" assert os.read(fd,4096)=={('guest-workspace-' + expected)!r}.encode('ascii')\n"
+        "finally: os.close(fd)\n"
+    )
+    profile_guest_ssh(instance, f"python3 -I -c {shlex.quote(script)}")
+
+
+def profile_metrics_identity(instance) -> tuple[str, int]:
+    command = (
+        "python3 -I -c 'import json,urllib.request; "
+        "r=urllib.request.urlopen(\"http://10.0.2.100:19532/metrics\",timeout=3); "
+        "print(json.dumps(json.load(r),separators=(\",\",\":\")))'")
+    payload = json.loads(profile_guest_ssh(instance, command))
+    require(isinstance(payload.get("run_id"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", payload["run_id"]) is not None
+            and type(payload.get("sequence")) is int,
+            "profile metrics endpoint omitted its isolated process identity")
+    return payload["run_id"], payload["sequence"]
+
+
 def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
                     stage: str = "profile_final_cleanup") -> None:
     instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
-    unit_file = pathlib.Path("/etc/systemd/system") / instance.vm_unit
-    proxy_file = pathlib.Path("/etc/systemd/system") / instance.proxy_unit
-    unit_files = {path: SINGLETON_CI.protected_path_lstat(path)
-                  for path in (unit_file, proxy_file)}
+    unit_root = pathlib.Path("/etc/systemd/system")
+    unit_files = {unit_root / unit: SINGLETON_CI.protected_path_lstat(unit_root / unit)
+                  for unit in (instance.vm_unit, instance.proxy_unit,
+                               instance.workspace_unit, instance.metrics_unit)}
     for path, info in unit_files.items():
         if info is not None and (not stat.S_ISREG(info["mode"])
                 or info["uid"] != 0 or info["gid"] != 0
@@ -212,7 +358,7 @@ def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
     if all(info is None for info in unit_files.values()):
         print("profile_cleanup=PASS no_profile_unit=true")
         return
-    if unit_files[unit_file] is not None or unit_files[proxy_file] is not None:
+    if any(info is not None for info in unit_files.values()):
         owner = pwd.getpwuid(owner_uid)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
@@ -220,7 +366,8 @@ def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
             timeout=90, check=False, env=env, reporter=reporter, stage=stage,
             progress_interval=15 if reporter is not None else 0,
             progress=_profile_shutdown_progress(instance) if reporter is not None else None)
-    for unit in (instance.vm_unit, instance.proxy_unit):
+    for unit in (instance.vm_unit, instance.proxy_unit,
+                 instance.workspace_unit, instance.metrics_unit):
         state = SINGLETON_CI.service_state(unit)
         require(state.get("ActiveState") in ("inactive", "failed")
                 and state.get("MainPID") == "0",
@@ -233,7 +380,9 @@ def _profile_startup_progress(instance):
 
     def collect(elapsed: float) -> dict[str, object]:
         fields: dict[str, object] = {"phase": "systemd-start"}
-        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit)):
+        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
+                            ("workspace", instance.workspace_unit),
+                            ("metrics", instance.metrics_unit)):
             try:
                 state = SINGLETON_CI.service_state(unit, timeout=2)
                 fields[f"{label}_state"] = (state.get("ActiveState", "unknown") + "/"
@@ -270,7 +419,9 @@ def _profile_startup_progress(instance):
 def _profile_shutdown_progress(instance):
     def collect(_elapsed: float) -> dict[str, object]:
         fields: dict[str, object] = {"phase": "systemd-stop"}
-        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit)):
+        for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
+                            ("workspace", instance.workspace_unit),
+                            ("metrics", instance.metrics_unit)):
             try:
                 state = SINGLETON_CI.service_state(unit, timeout=2)
                 fields[f"{label}_state"] = (state.get("ActiveState", "unknown") + "/"
@@ -309,18 +460,23 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
                 "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
-                "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootImage,"
+                "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootDirectoryStartOnly,RootImage,"
                 "DevicePolicy,DeviceAllow,RestrictAddressFamilies"
             )
             commands = (
                 ("profile-unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
-                 f"--property={properties}", instance.vm_unit, instance.proxy_unit]),
+                 f"--property={properties}", instance.vm_unit, instance.proxy_unit,
+                 instance.workspace_unit, instance.metrics_unit]),
                 ("profile-unit-status", ["/usr/bin/systemctl", "status", "--no-pager", "--full",
-                 instance.vm_unit, instance.proxy_unit]),
+                 instance.vm_unit, instance.proxy_unit,
+                 instance.workspace_unit, instance.metrics_unit]),
                 ("profile-journal-and-serial", ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager", "-b",
-                 "-u", instance.vm_unit, "-u", instance.proxy_unit, "-n", "120", "-o", "short-iso"]),
+                 "-u", instance.vm_unit, "-u", instance.proxy_unit,
+                 "-u", instance.workspace_unit, "-u", instance.metrics_unit,
+                 "-n", "120", "-o", "short-iso"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
                 ("proxy-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.proxy_port}"]),
+                ("metrics-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.metrics_port}"]),
             )
             for label, argv in commands:
                 try:
@@ -391,11 +547,15 @@ def qualification() -> None:
 
     paths = (
         TRUST_KEY, OWNER_RECORD, CONTROL_HELPER, CONTROL_SUDOERS,
+        CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE, CONTROL.PROFILE_VIRTIOFS_ROOT,
         pathlib.Path("/etc/little-mester-vm/profiles"),
         pathlib.Path("/var/lib/little-mester-vm/profiles"),
         pathlib.Path("/run/little-mester-vm-profiles"),
         pathlib.Path("/etc/systemd/system") / instance.vm_unit,
         pathlib.Path("/etc/systemd/system") / instance.proxy_unit,
+        pathlib.Path("/etc/systemd/system") / instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / instance.metrics_unit,
+        instance.workspace_dropin,
         pathlib.Path("/var/lib/little-mester-vm/bases") / "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
     )
     for path in paths:
@@ -453,9 +613,23 @@ def qualification() -> None:
                 reporter=control_timer, stage="profile_control_install", progress_interval=15)
             SINGLETON_CI.verify_profile_control_assets(sha)
         print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
+        root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
+        root_info = SINGLETON_CI.protected_path_lstat(CONTROL.PROFILE_VIRTIOFS_ROOT)
+        require(root_info is not None and stat.S_ISDIR(root_info["mode"])
+                and root_info["uid"] == 0 and root_info["gid"] == 0
+                and stat.S_IMODE(root_info["mode"]) == 0o555
+                and SINGLETON_CI.protected_path_lstat(root_manifest) is not None,
+                "signed common install did not publish the protected minimal virtiofs root")
+        CONTROL._verify_profile_virtiofs_root()
+        print("profile_workspace_root=PASS signed_recipe=true root_read_only=true", flush=True)
 
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
+        workspace = pathlib.Path(tempfile.mkdtemp(prefix="lm-profile-workspace-", dir="/tmp"))
+        os.chmod(workspace, 0o700)
+        workspace_info = os.lstat(workspace)
+        require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
+                "hosted workspace fixture has unsafe ownership or mode")
         timed_run("profile_install",
                   [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
                    "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env)
@@ -469,29 +643,91 @@ def qualification() -> None:
         print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB", flush=True)
 
         # Let the real profile services exercise shared launch preparation:
-        # profile up starts the proxy and opens the pinned assets as the actual
-        # QEMU identity inside the installed systemd unit before exec.
+        # exact workspace binds, virtiofsd's minimal root, proxy, metrics and
+        # pinned assets all start through the production systemd dependencies.
         global PROFILE_STARTED
         PROFILE_STARTED = True
         startup_timer = STAGE_REPORTING.StageTimer()
         with startup_timer.timed_stage("profile_vm_start_readiness"):
-            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
+                 "--dir", str(workspace)],
                 timeout=1050, env=env, reporter=startup_timer,
                 stage="profile_vm_start_readiness", progress_interval=15,
                 progress=_profile_startup_progress(instance))
+        mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+        require(mapping.get("workspace", {}).get("path") == str(workspace),
+                "profile did not commit its exact requested workspace assignment")
         timed_run("profile_status",
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
+        verify_profile_network(instance)
+        metrics_before = profile_metrics_identity(instance)
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.direct_egress_blocked_command())
+        workspace_token = uuid.uuid4().hex
+        workspace_marker = verify_profile_workspace(instance, workspace, workspace_token)
+        persistence_marker = f".lm-system-accept-{uuid.uuid4().hex}"
+        persistence_value = "profile-disk-" + uuid.uuid4().hex
+        persistence_command = SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+            "create", persistence_marker, persistence_value)
+        profile_guest_ssh(instance, persistence_command)
+        print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
+              flush=True)
         ssh_timer = STAGE_REPORTING.StageTimer()
         with ssh_timer.timed_stage("profile_interactive_ssh"):
             pty_ssh(env, reporter=ssh_timer)
         print("profile_ssh=PASS strict_host_key_pinned_interactive_session=true", flush=True)
+        tui_timer = STAGE_REPORTING.StageTimer()
+        with tui_timer.timed_stage("profile_tui"):
+            pty_tui(env, reporter=tui_timer)
+        print("profile_tui=PASS public_tty_route=true model_calls=0", flush=True)
+
+        timed_run("profile_forced_process_stop",
+                  ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
+                   "--signal=KILL", "--kill-who=main", instance.vm_unit],
+                  timeout=30, env=env)
+        forced_deadline = time.monotonic() + 30
+        while time.monotonic() < forced_deadline:
+            forced_state = SINGLETON_CI.service_state(instance.vm_unit)
+            if (forced_state.get("ActiveState") in ("inactive", "failed")
+                    and forced_state.get("MainPID") == "0"):
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("forced profile QEMU stop did not reach a dead systemd state")
+        timed_run("profile_forced_stop_recovery_cleanup",
+                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+                  timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+        require(SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
+                and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+                and SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
+                "forced-stop cleanup left stale QMP, workspace, or proxy socket evidence")
+        timed_run("profile_forced_stop_recovery_restart",
+                  [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+                  timeout=1050, env=env, reporter=startup_timer,
+                  stage="profile_forced_stop_recovery_restart", progress_interval=15,
+                  progress=_profile_startup_progress(instance))
+        verify_profile_network(instance)
+        metrics_after = profile_metrics_identity(instance)
+        require(metrics_after[0] != metrics_before[0],
+                "profile metrics process identity did not rotate after forced-stop recovery")
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+            "verify", persistence_marker, persistence_value))
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+            "remove", persistence_marker, persistence_value))
+        verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
+        require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
+                "workspace fixture changed across forced-stop recovery")
+        print("profile_forced_stop_recovery=PASS disk_marker=true workspace=true metrics_run_id_rotated=true",
+              flush=True)
         timed_run("profile_graceful_shutdown",
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, progress=_profile_shutdown_progress(instance))
 
         states = []
-        for unit in (instance.vm_unit, instance.proxy_unit):
+        for unit in (instance.vm_unit, instance.proxy_unit,
+                     instance.workspace_unit, instance.metrics_unit):
             states.append(SINGLETON_CI.service_state(unit).get("ActiveState"))
         require(all(state in ("inactive", "failed") for state in states),
                 f"profile services did not stop cleanly: {states}")
@@ -502,10 +738,16 @@ def qualification() -> None:
                     f"profile down removed or changed persistent file: {path.name}")
         require(SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
                 "profile proxy port marker remained after down")
+        require(SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+                and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None,
+                "profile workspace/QMP socket remained after down")
+        require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
+                "profile down changed the assigned host workspace")
         PROFILE_STARTED = False
-        print("profile_down=PASS systemd_stopped=true persistent_disk_and_seed=retained", flush=True)
+        print("profile_down=PASS all_units_stopped=true persistent_disk_seed_workspace=retained", flush=True)
 
-    print("named_profile_kvm_qualification=PASS path=signed-install/install/up/ssh/down kvm=real")
+    print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
+          "ssh/tui/forced-stop-restart/down kvm=real")
 
 
 def main() -> int:

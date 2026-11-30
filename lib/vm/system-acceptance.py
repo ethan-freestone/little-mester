@@ -958,33 +958,50 @@ def _wait_active(unit: str, timeout: int = 900, *,
     raise AcceptanceError(f"{operation}: production unit readiness timed out after {timeout}s")
 
 
-def _network_checks(vm: dict[str, str]) -> None:
+def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
+                    proxy_port: int = 32128, metrics_port: int = 32129,
+                    proxy_unit: str = PROXY_UNIT,
+                    state_reader=service_state) -> None:
     pid = int(vm["MainPID"])
     argv = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-    if b"restrict=on" not in argv or b"hostfwd=tcp:127.0.0.1:22222-:22" not in argv:
+    required = (
+        b"restrict=on",
+        f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22".encode("ascii"),
+        f"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:{proxy_port}".encode("ascii"),
+        f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:{metrics_port}".encode("ascii"),
+    )
+    if any(value not in argv for value in required):
         raise AcceptanceError("QEMU network restrictions or loopback SSH forwarding differ")
-    proxy = service_state(PROXY_UNIT)
+    proxy = state_reader(proxy_unit)
     if proxy.get("ActiveState") != "active" or int(proxy.get("MainPID", "0")) <= 1:
         raise AcceptanceError("restricted egress proxy is not active")
-    with socket.create_connection(("127.0.0.1", 32128), timeout=2):
+    with socket.create_connection(("127.0.0.1", proxy_port), timeout=2):
         pass
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
-    if (b"127.0.0.1:32128" not in listeners or b"0.0.0.0:32128" in listeners
-            or b"[::]:32128" in listeners):
+    if (f"127.0.0.1:{ssh_port}".encode("ascii") not in listeners
+            or f"0.0.0.0:{ssh_port}".encode("ascii") in listeners
+            or f"[::]:{ssh_port}".encode("ascii") in listeners
+            or f"*:{ssh_port}".encode("ascii") in listeners):
+        raise AcceptanceError("guest SSH forwarding is not bound exclusively to IPv4 loopback")
+    if (f"127.0.0.1:{proxy_port}".encode("ascii") not in listeners
+            or f"0.0.0.0:{proxy_port}".encode("ascii") in listeners
+            or f"[::]:{proxy_port}".encode("ascii") in listeners
+            or f"*:{proxy_port}".encode("ascii") in listeners):
         raise AcceptanceError("proxy listener is not loopback-only")
-    _metrics_loopback_check()
+    _metrics_loopback_check(metrics_port)
 
 
-def _metrics_loopback_check() -> None:
+def _metrics_loopback_check(port: int = 32129) -> None:
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
-    if (b"127.0.0.1:32129" not in listeners
-            or b"0.0.0.0:32129" in listeners
-            or b"[::]:32129" in listeners
-            or b"*:32129" in listeners):
+    if (f"127.0.0.1:{port}".encode("ascii") not in listeners
+            or f"0.0.0.0:{port}".encode("ascii") in listeners
+            or f"[::]:{port}".encode("ascii") in listeners
+            or f"*:{port}".encode("ascii") in listeners):
         raise AcceptanceError("host metrics listener is not bound exclusively to IPv4 loopback")
 
 
-def _host_metrics_check() -> None:
+def host_metrics_contract_command() -> str:
+    """Build the fixed guest-side /metrics and /history transport assertions."""
     script = (
         "import http.client,json,re,urllib.request\n"
         "u=\"http://10.0.2.100:19532/metrics\"\n"
@@ -1003,8 +1020,31 @@ def _host_metrics_check() -> None:
         " assert set(d[\"availability\"])=={\"cpu\",\"memory\",\"gpus\",\"temperatures\"}\n"
         " allowed={\"available\",\"unsupported\",\"no_device\",\"no_sensors\",\"timeout\",\"permission_denied\",\"collector_failed\",\"malformed\"}\n"
         " assert all(v in allowed for v in d[\"availability\"].values())\n"
+        " assert d[\"availability\"][\"cpu\"]==\"available\" or d[\"cpu\"] is None\n"
+        " assert d[\"availability\"][\"memory\"]==\"available\" or d[\"memory\"] is None\n"
+        " assert d[\"availability\"][\"temperatures\"]==\"available\" or d[\"temperatures\"] is None\n"
+        " assert d[\"availability\"][\"gpus\"]==\"available\" or d[\"gpu\"]==[]\n"
         "finally:\n"
         " r.close()\n"
+        "h=urllib.request.urlopen(\"http://10.0.2.100:19532/history?n=60\",timeout=3)\n"
+        "try:\n"
+        " b=h.read(32769)\n"
+        " assert len(b)<=32768 and h.headers.get(\"Cache-Control\")==\"no-store\"\n"
+        " rows=json.loads(b)\n"
+        " assert isinstance(rows,list) and len(rows)<=60\n"
+        " seen=set()\n"
+        " for row in rows:\n"
+        "  assert set(row)=={\"run_id\",\"sequence\",\"timestamp\",\"gpu_util\",\"vram_pct\",\"gpu_temp\",\"availability\"}\n"
+        "  assert re.fullmatch(r\"[0-9a-f]{32}\",row[\"run_id\"]) and row[\"run_id\"]==d[\"run_id\"]\n"
+        "  assert type(row[\"sequence\"]) is int and 0<row[\"sequence\"]<=d[\"sequence\"]\n"
+        "  assert isinstance(row[\"availability\"],dict) and set(row[\"availability\"])=={\"cpu\",\"memory\",\"gpus\",\"temperatures\"}\n"
+        "  assert all(value in allowed for value in row[\"availability\"].values())\n"
+        "  key=(row[\"run_id\"],row[\"sequence\"])\n"
+        "  assert key not in seen\n"
+        "  seen.add(key)\n"
+        "  if row[\"availability\"][\"gpus\"]!=\"available\": assert row[\"gpu_util\"] is None and row[\"vram_pct\"] is None and row[\"gpu_temp\"] is None\n"
+        "finally:\n"
+        " h.close()\n"
         "c=http.client.HTTPConnection(\"10.0.2.100\",19532,timeout=3)\n"
         "try:\n"
         " c.request(\"POST\",\"/metrics\")\n"
@@ -1013,8 +1053,17 @@ def _host_metrics_check() -> None:
         "finally:\n"
         " c.close()\n"
     )
-    command = f"python3 -I -c {shlex.quote(script)}"
-    _guest_ssh(command, operation="verify_host_metrics_transport")
+    return f"python3 -I -c {shlex.quote(script)}"
+
+
+def direct_egress_blocked_command() -> str:
+    """Return a bounded fixed guest probe for direct Internet bypass."""
+    return ("python3 -c 'import socket; s=socket.socket(); s.settimeout(2); "
+            "r=s.connect_ex((\"1.1.1.1\",443)); s.close(); assert r != 0'")
+
+
+def _host_metrics_check() -> None:
+    _guest_ssh(host_metrics_contract_command(), operation="verify_host_metrics_transport")
 
 
 def _guest_ssh(command: str, *, timeout: int = 30,
@@ -1247,8 +1296,7 @@ def accept(root: pathlib.Path, progress=None) -> int:
         stage = "direct_egress_blocked"
         operation = "verify_direct_egress_is_blocked"
         with timer.timed_stage("direct_egress_blocked"):
-            _guest_ssh("python3 -c 'import socket; s=socket.socket(); s.settimeout(2); "
-                       "r=s.connect_ex((\"1.1.1.1\",443)); s.close(); assert r != 0'",
+            _guest_ssh(direct_egress_blocked_command(),
                        operation=operation)
         _mark(progress, "direct_egress_blocked")
         print("system_vm_gate=direct_egress_blocked:PASS")
