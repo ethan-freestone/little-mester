@@ -84,6 +84,9 @@ DIRS = ("/usr/lib/little-mester-vm", "/usr/lib/little-mester-vm/plugins",
          "/etc/systemd/system/little-mester-vm-proxy.service.d",
          "/etc/systemd/system/little-mester-vm-metrics.service.d",
          "/var/lib/little-mester-vm")
+VM_STATE_DIRECTORY = pathlib.Path("/var/lib/little-mester-vm")
+VM_STATE_DIRECTORY_OLD_MODE = 0o750
+VM_STATE_DIRECTORY_MODE = 0o751
 PROVISION_FINALS = (
     "/var/lib/little-mester-vm/disk.qcow2",
     "/var/lib/little-mester-vm/seed.iso",
@@ -500,7 +503,7 @@ def preflight(root: pathlib.Path, owner: str) -> None:
         ("/etc/systemd/system/little-mester-vm.service.d", "root", 0o755),
         ("/etc/systemd/system/little-mester-vm-proxy.service.d", "root", 0o755),
         ("/etc/systemd/system/little-mester-vm-metrics.service.d", "root", 0o755),
-        ("/var/lib/little-mester-vm", "lm-vm", 0o750),
+        (str(VM_STATE_DIRECTORY), "lm-vm", VM_STATE_DIRECTORY_MODE),
     ):
         path = pathlib.Path(raw)
         if path.exists() or path.is_symlink():
@@ -509,8 +512,15 @@ def preflight(root: pathlib.Path, owner: str) -> None:
             except KeyError as error:
                 raise RuntimeError(f"existing fixed directory has no expected group: {path}") from error
             info = os.lstat(path)
+            actual_mode = stat.S_IMODE(info.st_mode)
+            allowed_modes = {mode}
+            if (path == VM_STATE_DIRECTORY and mode == VM_STATE_DIRECTORY_MODE):
+                # Existing fixed installs used 0750. Accept only this exact
+                # root-owned directory for the later, explicit search-bit migration.
+                allowed_modes.add(VM_STATE_DIRECTORY_OLD_MODE)
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != 0 or info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode):
+                    or info.st_uid != 0 or info.st_gid != gid
+                    or actual_mode not in allowed_modes):
                 refuse(f"fixed system VM directory is unsafe: {path}")
 
     for relative, (raw, mode) in FILES.items():
@@ -568,13 +578,40 @@ def ensure_dir(path: pathlib.Path, *, group: str, mode: int) -> None:
     if path.exists() or path.is_symlink():
         info = os.lstat(path)
         gid = grp.getgrnam(group).gr_gid
+        actual_mode = stat.S_IMODE(info.st_mode)
+        migrating_state_directory = (
+            path == VM_STATE_DIRECTORY and group == "lm-vm"
+            and mode == VM_STATE_DIRECTORY_MODE
+            and actual_mode == VM_STATE_DIRECTORY_OLD_MODE)
         if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or info.st_uid != 0 or info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode):
+                or info.st_uid != 0 or info.st_gid != gid
+                or (actual_mode != mode and not migrating_state_directory)):
             refuse(f"fixed system VM directory is unsafe: {path}")
+        if migrating_state_directory:
+            os.chmod(path, mode, follow_symlinks=False)
+            migrated = os.lstat(path)
+            if (not stat.S_ISDIR(migrated.st_mode) or stat.S_ISLNK(migrated.st_mode)
+                    or migrated.st_uid != 0 or migrated.st_gid != gid
+                    or stat.S_IMODE(migrated.st_mode) != mode):
+                refuse(f"fixed VM state directory migration did not verify: {path}")
         return
     path.mkdir(mode=mode)
     os.chown(path, 0, grp.getgrnam(group).gr_gid)
     os.chmod(path, mode)
+
+
+def _validate_existing_vm_state_directory() -> None:
+    """Validate the exact current or legacy state-parent policy before updates."""
+    expected_gid = grp.getgrnam("lm-vm").gr_gid
+    try:
+        info = os.lstat(VM_STATE_DIRECTORY)
+    except OSError as error:
+        raise RuntimeError("fixed VM state directory is unavailable") from error
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != expected_gid
+            or stat.S_IMODE(info.st_mode) not in {
+                VM_STATE_DIRECTORY_OLD_MODE, VM_STATE_DIRECTORY_MODE}):
+        refuse("fixed VM state directory is unsafe; preserving it")
 
 
 def install_file(source: pathlib.Path, destination: pathlib.Path, mode: int,
@@ -657,7 +694,7 @@ def _update_maps(root: pathlib.Path, owner: str, control_gid: int):
         ("/etc/systemd/system/little-mester-vm.service.d", "root", 0o755),
         ("/etc/systemd/system/little-mester-vm-proxy.service.d", "root", 0o755),
         ("/etc/systemd/system/little-mester-vm-metrics.service.d", "root", 0o755),
-        ("/var/lib/little-mester-vm", "lm-vm", 0o750),
+        (str(VM_STATE_DIRECTORY), "lm-vm", VM_STATE_DIRECTORY_MODE),
     )
     managed = {
         raw: (pathlib.Path(raw), mode, 0, group_ids[group])
@@ -836,7 +873,8 @@ def _install_transaction_guards(root: pathlib.Path, owner: str, managed_dirs, *,
         candidate_match = current == expected_candidate[logical]
         if not old_match and not candidate_match:
             refuse("start guard drifted from both snapshot and candidate; preserving evidence")
-    _install_directories(managed_dirs)
+    _install_directories({logical: entry for logical, entry in managed_dirs.items()
+                          if entry[0] != VM_STATE_DIRECTORY})
     if not _guard_targets_match(root, owner):
         _write_candidate_files(guard_entries, txn=txn, snapshot_path=snapshot_path,
                                target_map=target_map, expected_candidate=expected_candidate,
@@ -1064,6 +1102,7 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
         _require_system_units_stopped()
         if _validate_marker_if_present():
             refuse("a protected code update/rollback is already incomplete; use its pinned rollback")
+        _validate_existing_vm_state_directory()
         for unit in SYSTEM_UNITS:
             runtime_mask = pathlib.Path("/run/systemd/system") / unit
             if runtime_mask.exists() or runtime_mask.is_symlink():
@@ -1099,6 +1138,9 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
                                     candidate_sha=root.name)
         _require_system_units_stopped()
         _write_marker()
+        # The state-parent permission migration is a transaction mutation:
+        # keep it behind the durable marker so interruption remains recoverable.
+        _install_directories(managed)
         pending = []
         for relative, (raw_target, mode) in FILES.items():
             if relative.endswith("90-code-update-guard.conf"):
@@ -1227,7 +1269,7 @@ def main() -> int:
                    group="root", mode=0o755)
         ensure_dir(pathlib.Path("/etc/systemd/system/little-mester-vm-metrics.service.d"),
                    group="root", mode=0o755)
-        ensure_dir(pathlib.Path("/var/lib/little-mester-vm"), group="lm-vm", mode=0o750)
+        ensure_dir(VM_STATE_DIRECTORY, group="lm-vm", mode=VM_STATE_DIRECTORY_MODE)
         lock_fd = _ensure_code_update_lock(grp.getgrnam("lm-vm-control").gr_gid)
         _release_code_update_lock(lock_fd)
         for relative, (target, mode) in FILES.items():

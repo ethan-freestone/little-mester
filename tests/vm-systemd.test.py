@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import errno
 import hashlib
 import http.client
 import importlib.machinery
@@ -62,6 +63,81 @@ def cloud_init_result(status, *, return_code=0, extended_status=None,
 
 
 class SystemdPolicyTests(unittest.TestCase):
+    def test_system_installer_migrates_only_the_exact_legacy_state_directory(self):
+        state = system_installer.VM_STATE_DIRECTORY
+        self.assertEqual(vm.STATE_DIRECTORY_MODE, system_installer.VM_STATE_DIRECTORY_MODE)
+        metadata = {str(state): [stat.S_IFDIR | 0o750, 0, 4242]}
+        chmod_calls = []
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            path = pathlib.Path(path)
+            if path == state:
+                mode, uid, gid = metadata[str(state)]
+                return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid)
+            if path in (pathlib.Path("/"), pathlib.Path("/var"), pathlib.Path("/var/lib")):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            return real_lstat(path, *args, **kwargs)
+
+        def fake_chmod(path, mode, *, follow_symlinks=True):
+            chmod_calls.append((pathlib.Path(path), mode, follow_symlinks))
+            metadata[str(state)][0] = stat.S_IFDIR | mode
+
+        with (mock.patch.object(system_installer.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(system_installer.os, "chmod", side_effect=fake_chmod),
+              mock.patch.object(system_installer.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=4242)),
+              mock.patch.object(pathlib.Path, "exists", autospec=True,
+                                side_effect=lambda path: path == state),
+              mock.patch.object(pathlib.Path, "is_symlink", autospec=True,
+                                return_value=False)):
+            system_installer.ensure_dir(
+                state, group="lm-vm", mode=system_installer.VM_STATE_DIRECTORY_MODE)
+
+        self.assertEqual(chmod_calls, [(state, 0o751, False)])
+        self.assertEqual(stat.S_IMODE(metadata[str(state)][0]), 0o751)
+
+    def test_system_installer_does_not_migrate_other_directories_or_state_modes(self):
+        state = system_installer.VM_STATE_DIRECTORY
+        for path, group, expected_mode, actual_mode, actual_gid in (
+                (pathlib.Path("/var/lib/little-mester-vm"), "lm-vm", 0o751, 0o740, 4242),
+                (pathlib.Path("/var/lib/other-state"), "lm-vm", 0o751, 0o750, 4242),
+                (state, "lm-vm", 0o751, 0o750, 4243)):
+            with self.subTest(path=path, mode=actual_mode, gid=actual_gid):
+                info = SimpleNamespace(st_mode=stat.S_IFDIR | actual_mode,
+                                       st_uid=0, st_gid=actual_gid)
+                with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                      mock.patch.object(system_installer.grp, "getgrnam",
+                                        return_value=SimpleNamespace(gr_gid=4242)),
+                      mock.patch.object(pathlib.Path, "exists", autospec=True,
+                                        side_effect=lambda candidate: candidate == path),
+                      mock.patch.object(pathlib.Path, "is_symlink", autospec=True,
+                                        return_value=False),
+                      mock.patch.object(system_installer.os, "chmod") as chmod,
+                      self.assertRaises(RuntimeError)):
+                    system_installer.ensure_dir(path, group=group, mode=expected_mode)
+                chmod.assert_not_called()
+
+    def test_system_update_accepts_only_the_exact_old_or_new_state_directory(self):
+        for mode in (0o750, 0o751):
+            with self.subTest(mode=mode):
+                info = SimpleNamespace(st_mode=stat.S_IFDIR | mode,
+                                       st_uid=0, st_gid=4242)
+                with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                      mock.patch.object(system_installer.grp, "getgrnam",
+                                        return_value=SimpleNamespace(gr_gid=4242))):
+                    system_installer._validate_existing_vm_state_directory()
+
+        for info in (
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=4242),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=1, st_gid=4242),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4243)):
+            with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                  mock.patch.object(system_installer.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=4242)),
+                  self.assertRaises(RuntimeError)):
+                system_installer._validate_existing_vm_state_directory()
+
     def test_workspace_daemon_acceptance_checks_kernel_nnp_not_unit_property(self):
         active = {"ActiveState": "active", "MainPID": "123"}
         with mock.patch.object(acceptance, "service_state", return_value=active), \
@@ -475,9 +551,42 @@ class SystemdPolicyTests(unittest.TestCase):
                     identity=(info.st_dev, info.st_ino + 1))
             alias = root / "alias.qcow2"
             alias.symlink_to(asset)
-            with self.assertRaisesRegex(vm.Refused, "inaccessible"):
+            with self.assertRaisesRegex(vm.Refused, "syscall=os.open.*errno=40:ELOOP"):
                 vm._open_qemu_asset(alias, uid=uid, gid=gid, mode=0o600,
                                     access=os.O_RDWR)
+
+    def test_qemu_asset_open_diagnostic_names_first_denied_path_component(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="qemu-asset-diagnostic-") as temporary:
+            root = pathlib.Path(temporary)
+            state = root / "little-mester-vm"
+            profiles = state / "profiles"
+            profile_vm = profiles / "ci-profile" / "vm"
+            profile_vm.mkdir(parents=True)
+            asset = profile_vm / "disk.qcow2"
+            asset.write_bytes(b"disk")
+            real_open = os.open
+
+            def denied_open(path, flags, *args, **kwargs):
+                candidate = pathlib.Path(path)
+                if candidate == asset and not flags & getattr(os, "O_PATH", 0):
+                    raise OSError(errno.EACCES, "permission denied", str(candidate))
+                if candidate == profiles and flags & getattr(os, "O_PATH", 0):
+                    raise OSError(errno.EACCES, "permission denied", str(candidate))
+                return real_open(path, flags, *args, **kwargs)
+
+            with (mock.patch.object(vm.os, "open", side_effect=denied_open),
+                  self.assertRaises(vm.Refused) as caught):
+                vm._open_qemu_asset(
+                    asset, uid=uid, gid=gid, mode=0o600, access=os.O_RDWR)
+
+            message = str(caught.exception)
+            self.assertIn("syscall=os.open flags=O_RDWR|O_NOFOLLOW|O_CLOEXEC", message)
+            self.assertIn("errno=13:EACCES", message)
+            self.assertIn(f"first_failed_component={profiles} blocked_by={state}", message)
+            self.assertIn(f"euid={uid} egid={gid}", message)
+            self.assertIn("cap_eff=", message)
+            self.assertIn("mount_ns=", message)
 
     def test_locked_launcher_enforces_no_new_privs_for_roles_except_workspace(self):
         self.assertEqual(vm.NNP_REQUIRED_ROLES, frozenset({"qemu", "proxy", "metrics"}))
@@ -693,6 +802,11 @@ class SystemdPolicyTests(unittest.TestCase):
             "preserve_candidate_paths=frozenset(",
         ):
             self.assertIn(required, installer)
+        self.assertIn("if entry[0] != VM_STATE_DIRECTORY", installer)
+        update = installer[installer.index("def update_code_only("):
+                           installer.index("def rollback_code_only(")]
+        self.assertLess(update.index("_write_marker()"),
+                        update.index("_install_directories(managed)"))
         self.assertIn("--update-code-only", installer)
         self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py"', installer)
         self.assertEqual(system_installer.FILES["lib/vm/executable-policy.py"],

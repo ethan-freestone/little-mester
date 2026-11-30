@@ -424,6 +424,67 @@ class RequestTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(lock_fd)
 
+    def test_guest_ready_translates_early_pidfd_refusal_and_removes_staged_credentials(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22223)
+        lifecycle = SimpleNamespace(
+            Refused=LifecycleRefused,
+            _open_qemu_readiness_pidfd=mock.Mock(
+                side_effect=LifecycleRefused("QEMU_PROCESS_EXITED_BEFORE_READINESS")))
+        mapping = {"owner_uid": owner.pw_uid}
+        readiness = pathlib.Path("/run/little-mester-vm-profiles/dev/readiness")
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+              mock.patch.object(CONTROL, "_profile_readiness_runtime", return_value=readiness),
+              mock.patch.object(CONTROL, "_remove_readiness_credentials") as remove,
+              self.assertRaisesRegex(CONTROL.Refused,
+                                     "QEMU_PROCESS_EXITED_BEFORE_READINESS")):
+            CONTROL._service_guest_ready("dev", "123")
+
+        lifecycle._open_qemu_readiness_pidfd.assert_called_once_with(123, expected_uid=None)
+        remove.assert_called_once_with(
+            readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
+
+    def test_guest_ready_translates_lifecycle_refusal_and_closes_open_pidfd(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22223)
+        lifecycle = SimpleNamespace(
+            Refused=LifecycleRefused,
+            _open_qemu_readiness_pidfd=mock.Mock(return_value=73),
+            _ensure_guest_ready=mock.Mock(
+                side_effect=LifecycleRefused("guest readiness deadline expired")),
+            SSH_READY_TIMEOUT=30)
+        mapping = {"owner_uid": owner.pw_uid}
+        readiness = pathlib.Path("/run/little-mester-vm-profiles/dev/readiness")
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+              mock.patch.object(CONTROL, "_profile_readiness_runtime", return_value=readiness),
+              mock.patch.object(CONTROL, "_drop_privileges"),
+              mock.patch.object(CONTROL, "_safe_root_dir"),
+              mock.patch.object(CONTROL, "_require_regular"),
+              mock.patch.object(CONTROL, "_remove_readiness_credentials") as remove,
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.dict(CONTROL.os.environ, {}, clear=True),
+              self.assertRaisesRegex(CONTROL.Refused, "guest readiness deadline expired")):
+            CONTROL._service_guest_ready("dev", "123")
+
+        lifecycle._ensure_guest_ready.assert_called_once()
+        remove.assert_called_once_with(
+            readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
+        close.assert_called_once_with(73)
+
 
 class RuntimeEnrollmentTests(unittest.TestCase):
     def test_owner_record_binds_runtime_root_to_normalized_v3_parent(self):

@@ -117,6 +117,31 @@ class CodeUpdateTransactionTests(unittest.TestCase):
         self.assertEqual(_identity(self.present_dir), old_dir_identity)
         self.assertTrue(self.snapshot.exists(), "rollback must retain its snapshot")
 
+    def test_rollback_restores_approved_managed_directory_mode_migration(self):
+        uid, gid = os.getuid(), os.getgid()
+        os.chmod(self.present_dir, 0o750)
+        self.managed[DIR_PRESENT] = (self.present_dir, 0o751, uid, gid)
+        old_identity = _identity(self.present_dir)
+        self.publish()
+        self.update_to_candidate()
+        os.chmod(self.present_dir, 0o751)
+
+        self.restore()
+
+        self.assertEqual(_identity(self.present_dir), old_identity)
+
+    def test_rollback_refuses_unexpected_managed_directory_mode_drift(self):
+        uid, gid = os.getuid(), os.getgid()
+        os.chmod(self.present_dir, 0o750)
+        self.managed[DIR_PRESENT] = (self.present_dir, 0o751, uid, gid)
+        self.publish()
+        os.chmod(self.present_dir, 0o711)
+
+        with self.assertRaisesRegex(transaction.Refused, "managed directory identity changed"):
+            self.restore()
+
+        self.assertEqual(stat.S_IMODE(self.present_dir.stat().st_mode), 0o711)
+
     def test_candidate_only_file_and_absent_managed_directory_are_removed(self):
         self.publish()
         self.update_to_candidate()

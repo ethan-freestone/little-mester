@@ -1016,15 +1016,16 @@ def _service_guest_ready(name: str, pid_text: str) -> None:
         "runtime_directory": readiness_runtime,
         "expected_runtime_uid": owner_uid,
     }
-    pidfd = lifecycle._open_qemu_readiness_pidfd(
-        int(pid_text), expected_uid=None)
-    # $MAINPID is supplied by this fixed unit, whose ExecStart validated and
-    # launched the QEMU binary. Bind liveness to that pidfd, then drop to the
-    # enrolled owner before opening the already-staged SSH identity.
-    os.environ.clear()
-    os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
-                       "HOME": owner.pw_dir, "LANG": "C", "LC_ALL": "C"})
+    pidfd: int | None = None
     try:
+        pidfd = lifecycle._open_qemu_readiness_pidfd(
+            int(pid_text), expected_uid=None)
+        # $MAINPID is supplied by this fixed unit, whose ExecStart validated
+        # and launched the QEMU binary. Bind liveness to that pidfd, then drop
+        # to the enrolled owner before opening the staged SSH identity.
+        os.environ.clear()
+        os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                           "HOME": owner.pw_dir, "LANG": "C", "LC_ALL": "C"})
         _drop_privileges(owner, [])
         _safe_root_dir(readiness_runtime, uid=owner_uid, gid=owner.pw_gid, mode=0o700)
         _require_regular(ssh_options["identity_file"], uid=owner_uid,
@@ -1036,12 +1037,15 @@ def _service_guest_ready(name: str, pid_text: str) -> None:
             guest_ssh_options=ssh_options, workspace_path="/home/mester/workspace",
             verify_workspace_mount=False,
             timeout_seconds=lifecycle.SSH_READY_TIMEOUT)
+    except lifecycle.Refused as error:
+        raise Refused(str(error)) from error
     finally:
         try:
             _remove_readiness_credentials(
                 readiness_runtime, expected_uid=owner_uid, expected_gid=owner.pw_gid)
         finally:
-            os.close(pidfd)
+            if pidfd is not None:
+                os.close(pidfd)
 
 
 def _service_qmp_stop(name: str, pid_text: str) -> None:

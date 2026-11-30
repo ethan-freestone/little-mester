@@ -579,9 +579,35 @@ def _validate_dir_entry(entry: dict, path: pathlib.Path) -> tuple[bool, os.stat_
     if (not exists or info is None or not stat.S_ISDIR(info.st_mode)
             or info.st_dev != entry["dev"] or info.st_ino != entry["ino"]
             or info.st_uid != entry["uid"] or info.st_gid != entry["gid"]
-            or stat.S_IMODE(info.st_mode) != entry["mode"]):
+            or stat.S_IMODE(info.st_mode) not in {entry["mode"], entry["candidate_mode"]}):
         raise Refused("pre-existing managed directory identity changed")
     return exists, info
+
+
+def _restore_directory_mode(path: pathlib.Path, entry: dict) -> None:
+    """Restore a managed directory's snapshot mode after a candidate mode change."""
+    if entry["state"] != "directory" or entry["mode"] == entry["candidate_mode"]:
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != entry["dev"]
+                or info.st_ino != entry["ino"] or info.st_uid != entry["uid"]
+                or info.st_gid != entry["gid"]):
+            raise Refused("pre-existing managed directory identity changed during rollback")
+        actual_mode = stat.S_IMODE(info.st_mode)
+        if actual_mode == entry["mode"]:
+            return
+        if actual_mode != entry["candidate_mode"]:
+            raise Refused("managed directory mode drifted from snapshot and candidate")
+        os.fchmod(fd, entry["mode"])
+        restored = os.fstat(fd)
+        if (restored.st_dev != entry["dev"] or restored.st_ino != entry["ino"]
+                or restored.st_uid != entry["uid"] or restored.st_gid != entry["gid"]
+                or stat.S_IMODE(restored.st_mode) != entry["mode"]):
+            raise Refused("managed directory mode rollback did not verify")
+    finally:
+        os.close(fd)
 
 
 def restore_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.Path],
@@ -690,6 +716,9 @@ def restore_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.
                 os.fsync(parent_fd)
             finally:
                 os.close(parent_fd)
+
+        for logical, spec in managed_dirs.items():
+            _restore_directory_mode(spec[0], dir_by_path[logical])
 
         # Verify the complete restored file inventory and directory identity.
         for logical, path in target_map.items():

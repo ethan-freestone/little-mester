@@ -33,6 +33,7 @@ CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PROFILE_STARTED = False
+PROFILE_ASSET_PROBE_EVIDENCE: str | None = None
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
 
@@ -68,6 +69,87 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+def probe_provisioned_profile_assets(owner_uid: int) -> None:
+    """Open the real installed profile assets as its QEMU identity, without KVM."""
+    global PROFILE_ASSET_PROBE_EVIDENCE
+    probe = '''\
+import importlib.util, json, os, pathlib, pwd, grp, sys
+helper = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+spec = importlib.util.spec_from_file_location("profile_asset_probe_control", helper)
+control = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = control
+spec.loader.exec_module(control)
+owner_uid = int(sys.argv[1])
+_core, mapping, instance = control._load_profile("ci-profile", owner_uid=owner_uid)
+lifecycle = control._system_vm()
+service = pwd.getpwuid(mapping["accounts"]["vm"]["uid"])
+os.setgroups([grp.getgrnam("kvm").gr_gid])
+os.setgid(service.pw_gid)
+os.setuid(service.pw_uid)
+lifecycle._set_no_new_privs()
+print("profile_asset_open_probe_context=" + json.dumps({
+    "euid": os.geteuid(), "egid": os.getegid(), "groups": sorted(os.getgroups()),
+    "process_context": lifecycle._qemu_process_context(),
+    "asset_ancestry": {name: lifecycle._qemu_path_walk(path) for name, path in (
+        ("disk", instance.disk), ("base", instance.base_path), ("seed", instance.seed))},
+    "asset_mounts": {name: lifecycle._qemu_mount_context(path) for name, path in (
+        ("disk", instance.disk), ("base", instance.base_path), ("seed", instance.seed))},
+}, sort_keys=True), flush=True)
+try:
+    descriptors = lifecycle._open_profile_qemu_assets(
+        instance, mapping["provisioning"]["artifacts"], service)
+except BaseException as error:
+    print(f"profile_asset_open_probe=FAIL {type(error).__name__}: {error}",
+          file=sys.stderr, flush=True)
+    raise SystemExit(1)
+try:
+    print("profile_asset_open_probe=PASS assets=3 kvm_opened=false", flush=True)
+finally:
+    for descriptor in descriptors:
+        os.close(descriptor)
+'''
+    instance = CONTROL._instance(PROFILE_NAME, owner_uid,
+                                 os.environ["GITHUB_SHA"])
+    unit = f"little-mester-profile-asset-probe-{os.getpid()}"
+    properties = (
+        "--property=Type=exec",
+        "--property=NoNewPrivileges=yes",
+        "--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID",
+        "--property=DevicePolicy=closed",
+        "--property=DeviceAllow=/dev/kvm rw",
+        "--property=PrivateTmp=yes",
+        "--property=PrivateDevices=no",
+        "--property=ProtectHome=yes",
+        "--property=ProtectSystem=strict",
+        "--property=ProtectKernelTunables=yes",
+        "--property=ProtectKernelModules=yes",
+        "--property=ProtectControlGroups=yes",
+        "--property=RestrictSUIDSGID=yes",
+        "--property=LockPersonality=yes",
+        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        f"--property=ReadOnlyPaths={instance.base_path} {instance.seed}",
+        f"--property=ReadWritePaths={instance.disk} {instance.qmp_runtime} "
+        f"{CONTROL._profile_readiness_runtime(instance)} {CONTROL.CODE_LOCK}",
+        "--property=RuntimeMaxSec=45s",
+    )
+    print("profile_asset_open_probe_namespace=ProtectSystem=strict;ProtectHome=yes;"
+          "PrivateTmp=yes;ReadOnlyPaths=approved-base,seed;"
+          "ReadWritePaths=disk,qmp-runtime,readiness-runtime,code-update-lock;"
+          "NoNewPrivileges=yes;CapabilityBoundingSet=CAP_SETUID,CAP_SETGID",
+          flush=True)
+    try:
+        result = run(["/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--system", "--wait",
+                      "--pipe", "--collect", f"--unit={unit}", *properties, "--",
+                      "/usr/bin/python3", "-I", "-c", probe, str(owner_uid)], timeout=60)
+    except BaseException as error:
+        PROFILE_ASSET_PROBE_EVIDENCE = SINGLETON_CI.sanitize_diagnostic_output(
+            str(error))[-8192:]
+        raise
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+    PROFILE_ASSET_PROBE_EVIDENCE = SINGLETON_CI.sanitize_diagnostic_output(
+        output or "profile_asset_open_probe=PASS").replace("\r", " ")[:8192]
 
 
 def assert_absent(path: pathlib.Path) -> None:
@@ -216,6 +298,10 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         message = message.replace("\r", " ").replace("\n", " ")[:512]
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
+    if PROFILE_ASSET_PROBE_EVIDENCE is not None:
+        lines.append("profile_asset_open_probe_evidence=BEGIN")
+        lines.append(PROFILE_ASSET_PROBE_EVIDENCE)
+        lines.append("profile_asset_open_probe_evidence=END")
 
     if not PROFILE_STARTED and failure is not None:
         # Installation and enrollment failures happen before any profile unit
@@ -228,7 +314,11 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             properties = (
                 "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
-                "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop"
+                "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
+                "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
+                "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
+                "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootImage,"
+                "DevicePolicy,DeviceAllow,RestrictAddressFamilies"
             )
             commands = (
                 ("profile-unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
@@ -373,6 +463,11 @@ def qualification() -> None:
                 == 64 * 1024**3,
                 "named profile did not publish a ready mapping pinned to the exact candidate")
         print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB")
+
+        # Exercise the actual production-provisioned disk, approved base, seed,
+        # and host keys through the shared asset opener in a matching systemd
+        # filesystem namespace. This deliberately does not open /dev/kvm.
+        probe_provisioned_profile_assets(owner_uid)
 
         global PROFILE_STARTED
         PROFILE_STARTED = True

@@ -56,6 +56,7 @@ SERVICE_USER = INSTANCE.vm_user
 PROXY_USER = INSTANCE.proxy_user
 CONTROL_GROUP = "lm-vm-control"
 KVM_GROUP = "kvm"
+STATE_DIRECTORY_MODE = 0o751
 PR_SET_NO_NEW_PRIVS = 38
 NNP_REQUIRED_ROLES = frozenset({"qemu", "proxy", "metrics"})
 STATE = INSTANCE.state_root
@@ -245,13 +246,139 @@ def _validate_runtime_directory(path: pathlib.Path = QMP_RUNTIME, *,
         raise Refused("QMP RuntimeDirectory must be private to the dedicated VM service identity")
 
 
+def _qemu_process_context() -> str:
+    """Return a short identity/capability snapshot for asset-open refusals."""
+    fields: dict[str, str] = {}
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                key, separator, value = line.partition(":")
+                if separator and key in {
+                        "CapEff", "CapPrm", "CapBnd", "CapAmb", "NoNewPrivs"}:
+                    fields[key] = value.strip().split()[0]
+    except (OSError, UnicodeError):
+        pass
+    try:
+        groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
+    except OSError:
+        groups = "unavailable"
+    try:
+        mount_namespace = os.readlink("/proc/self/ns/mnt")
+    except OSError:
+        mount_namespace = "unavailable"
+    return (
+        f"euid={os.geteuid()} egid={os.getegid()} groups=[{groups}] "
+        f"cap_eff={fields.get('CapEff', 'unavailable')} "
+        f"cap_prm={fields.get('CapPrm', 'unavailable')} "
+        f"cap_bnd={fields.get('CapBnd', 'unavailable')} "
+        f"cap_amb={fields.get('CapAmb', 'unavailable')} "
+        f"no_new_privs={fields.get('NoNewPrivs', 'unavailable')} "
+        f"mount_ns={mount_namespace}")
+
+
+def _qemu_path_walk(path: pathlib.Path) -> str:
+    """Describe each parent directory and the first failed path lookup."""
+    if not path.is_absolute():
+        return "path_walk=non-absolute"
+    path_only = getattr(os, "O_PATH", 0)
+    if not path_only:
+        return "path_walk=O_PATH-unavailable"
+    directory_flags = path_only | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    current = pathlib.Path(path.anchor)
+    entries: list[str] = []
+    parent_fd = -1
+    try:
+        parent_fd = os.open(current, directory_flags)
+        info = os.fstat(parent_fd)
+        entries.append(f"{current}[uid={info.st_uid},gid={info.st_gid},mode="
+                       f"{stat.S_IMODE(info.st_mode):04o}]")
+        for component in path.parts[1:-1]:
+            current /= component
+            try:
+                child_fd = os.open(current, directory_flags)
+            except OSError as error:
+                entries.append(
+                    f"first_failed_component={current} blocked_by={current.parent} "
+                    f"errno={error.errno}:{errno.errorcode.get(error.errno, 'UNKNOWN')}")
+                return "path_walk=" + ";".join(entries)
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            parent_fd = child_fd
+            info = os.fstat(parent_fd)
+            entries.append(f"{current}[uid={info.st_uid},gid={info.st_gid},mode="
+                           f"{stat.S_IMODE(info.st_mode):04o}]")
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            entries.append(
+                f"first_failed_component={path} blocked_by={current} "
+                f"errno={error.errno}:{errno.errorcode.get(error.errno, 'UNKNOWN')}")
+        else:
+            entries.append(f"open_failed_component={path} visible_uid={info.st_uid} "
+                           f"visible_gid={info.st_gid} visible_mode="
+                           f"{stat.S_IMODE(info.st_mode):04o}")
+        return "path_walk=" + ";".join(entries)
+    except OSError as error:
+        return ("path_walk=unavailable:"
+                f"{error.errno}:{errno.errorcode.get(error.errno, 'UNKNOWN')}")
+    finally:
+        if parent_fd >= 0:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+
+
+def _qemu_mount_context(path: pathlib.Path) -> str:
+    """Report only the mount namespace entry covering this fixed asset path."""
+    try:
+        namespace = os.readlink("/proc/self/ns/mnt")
+        with open("/proc/self/mountinfo", encoding="ascii", errors="replace") as mountinfo:
+            rows = mountinfo.read(1024 * 1024).splitlines()
+    except OSError:
+        return "mount_context=unavailable"
+    candidates = []
+    for row in rows[:4096]:
+        before, separator, after = row.partition(" - ")
+        fields = before.split()
+        if not separator or len(fields) < 6:
+            continue
+        mountpoint = fields[4].replace("\\040", " ").replace("\\011", "\t")
+        if path == pathlib.Path(mountpoint) or str(path).startswith(
+                mountpoint.rstrip("/") + "/"):
+            candidates.append((len(mountpoint), fields[0], mountpoint,
+                               fields[5], after.split()[:2]))
+    if not candidates:
+        return f"mount_ns={namespace} mount_context=not-found"
+    _length, mount_id, mountpoint, options, filesystem = max(candidates)
+    fs = ",".join(filesystem)
+    return (f"mount_ns={namespace} mount_id={mount_id} mountpoint={mountpoint} "
+            f"mount_options={options} filesystem={fs}")
+
+
+def _qemu_open_failure(path: pathlib.Path, access: int, error: OSError) -> str:
+    access_name = {os.O_RDONLY: "O_RDONLY", os.O_WRONLY: "O_WRONLY",
+                   os.O_RDWR: "O_RDWR"}.get(access, str(access))
+    flags = f"{access_name}|O_NOFOLLOW|O_CLOEXEC"
+    context = _qemu_process_context()
+    ancestry = _qemu_path_walk(path)
+    mount = _qemu_mount_context(path)
+    message = (
+        f"QEMU asset open failed: syscall=os.open flags={flags} path={path} "
+        f"errno={error.errno}:{errno.errorcode.get(error.errno, 'UNKNOWN')} "
+        f"identity=({context}) {ancestry} {mount}")
+    return message[:2048]
+
+
 def _open_qemu_asset(path: pathlib.Path, *, uid: int, gid: int, mode: int,
                      access: int, identity: tuple[int, int] | None = None,
                      require_group_access: bool = False) -> int:
     try:
         fd = os.open(path, access | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
-        raise Refused(f"QEMU asset is inaccessible to its service identity: {path.name}") from error
+        raise Refused(_qemu_open_failure(path, access, error)) from error
     try:
         info = os.fstat(fd)
         access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
@@ -1516,7 +1643,7 @@ def _provision() -> None:
             or stat.S_IMODE(config_info.st_mode) != 0o750
             or not stat.S_ISDIR(state_info.st_mode) or stat.S_ISLNK(state_info.st_mode)
             or state_info.st_uid != 0 or state_info.st_gid != service_gid
-            or stat.S_IMODE(state_info.st_mode) != 0o750):
+            or stat.S_IMODE(state_info.st_mode) != STATE_DIRECTORY_MODE):
         raise Refused("fixed system VM config/state ancestry is not root-controlled")
     artifacts = (STATE / IMAGE_NAME, STATE / "base-image.qcow2", STATE / DISK_PART,
                  STATE / "seed.iso.part", STATE / "user-data", STATE / "meta-data",

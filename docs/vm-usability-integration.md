@@ -512,8 +512,10 @@ under `/run`. The fixed mutable layout is
 `/var/lib/little-mester-vm/profiles/<name>/client/{control_ed25519,control_ed25519.pub,known_hosts}`,
 the authoritative mapping `/etc/little-mester-vm/profiles/<name>/profile.json`,
 and runtime sockets/port files under `/run`; no other path is implicitly part
-of a profile. The per-profile state parent is root-owned mode `0711`; `vm/` is
-VM-service-owned mode `0700`, while `client/` is enrolled-owner-owned mode
+of a profile. The shared `/var/lib/little-mester-vm` parent is root-owned,
+grouped to `lm-vm`, mode `0751`; the added other-execute bit permits path search
+only, not directory listing. The per-profile state parent is root-owned mode
+`0711`; `vm/` is VM-service-owned mode `0700`, while `client/` is enrolled-owner-owned mode
 `0700`. The `/etc` profile directory and mapping are root-owned mode `0700` and
 `0600` respectively. Per-profile systemd units use distinct
 deterministic names and write allowlists; their `ExecStart` references that

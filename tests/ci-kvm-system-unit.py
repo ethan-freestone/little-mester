@@ -2712,7 +2712,7 @@ def unit_identity_checks() -> None:
             "control group is not a system group")
     data = pathlib.Path("/var/lib/little-mester-vm")
     config = pathlib.Path("/etc/little-mester-vm")
-    require(stat.S_IMODE(os.lstat(data).st_mode) == 0o750
+    require(stat.S_IMODE(os.lstat(data).st_mode) == 0o751
             and os.lstat(data).st_uid == 0
             and os.lstat(data).st_gid == grp.getgrnam("lm-vm").gr_gid,
             "fixed VM state directory ownership/mode mismatch")
