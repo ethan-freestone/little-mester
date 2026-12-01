@@ -11,7 +11,6 @@ import sys
 import unittest
 import uuid
 
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE_SPEC = importlib.util.spec_from_file_location(
     "profile_control_core", ROOT / "lib/vm/profile-control-core.py")
@@ -170,6 +169,20 @@ class ProfileMappingTests(unittest.TestCase):
         self.assertEqual(core.validate_mapping(mapping)["state"], "unprovisioned")
         with self.assertRaisesRegex(core.Refused, "not ready"):
             core.instance_from_mapping(mapping, require_ready=True)
+
+    def test_reset_journal_keeps_the_provisioning_generation_until_commit(self):
+        mapping = ready_mapping()
+        mapping["state"] = "resetting"
+        mapping["transaction"] = {
+            "schema_version": 2, "operation": "reset",
+            "transaction_id": str(uuid.uuid4()), "phase": "moving-seed",
+            "generation": mapping["provisioning"]["generation"],
+        }
+        self.assertEqual(core.validate_mapping(mapping)["state"], "resetting")
+        invalid = copy.deepcopy(mapping)
+        invalid["transaction"]["generation"] = str(uuid.uuid4())
+        with self.assertRaisesRegex(core.Refused, "generation"):
+            core.validate_mapping(invalid)
 
     def test_workspace_must_be_a_canonical_absolute_path(self):
         for path in ("//tmp/work", "/tmp/../etc", "/tmp/./work", "/tmp/work/"):

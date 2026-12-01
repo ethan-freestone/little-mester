@@ -59,6 +59,18 @@ class RequestTests(unittest.TestCase):
             "workspace_path": None, "repository": None,
             "unsafe_recurse": False, "reassign": False})
 
+    def test_reset_protocol_is_exact_and_typed(self):
+        request = self.read_request(
+            b'{"schema_version":1,"operation":"reset","name":"dev"}\n')
+        self.assertEqual((request["operation"], request["name"]), ("reset", "dev"))
+        for payload in (
+                b'{"schema_version":1,"operation":"reset"}',
+                b'{"schema_version":1,"operation":"reset","name":"dev",'
+                b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
+                b'{"schema_version":1,"operation":"reset","name":"system"}'):
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
     def test_profile_catalog_protocol_is_closed_and_owner_scoped(self):
         listing = self.read_request(b'{"schema_version":1,"operation":"profiles-list"}\n')
         self.assertEqual(listing, {
@@ -145,6 +157,8 @@ class RequestTests(unittest.TestCase):
         core = SimpleNamespace()
         output = io.StringIO()
         with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
               mock.patch.object(CONTROL, "_load_profile",
                                 return_value=(core, mapping, instance)) as load_profile,
               mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
@@ -157,6 +171,8 @@ class RequestTests(unittest.TestCase):
         self.assertIn("Runtime: " + "a" * 40, output.getvalue())
 
         with mock.patch.object(CONTROL, "_require_owner"), \
+             mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                               side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)), \
              mock.patch.object(CONTROL, "_load_profile",
                                side_effect=CONTROL.Refused("profile is not ready")) as load_profile:
             with self.assertRaisesRegex(CONTROL.Refused, "not ready"):
@@ -194,6 +210,8 @@ class RequestTests(unittest.TestCase):
         lifecycle = SimpleNamespace(guest_ssh_argv=mock.Mock(return_value=ssh_argv))
         result = SimpleNamespace(returncode=37)
         with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                return_value=99),
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
               mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
@@ -214,7 +232,7 @@ class RequestTests(unittest.TestCase):
         run.assert_called_once_with([*ssh_argv, "/usr/local/bin/lm-opencode"],
                                     stdin=None, check=False)
         self.assertEqual(dup2.call_count, 3)
-        close.assert_called_once_with(20)
+        self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
         drop.assert_called_once_with(owner, [])
 
     def test_install_protocol_requires_complete_sha(self):
@@ -526,6 +544,8 @@ class RequestTests(unittest.TestCase):
             with contextlib.ExitStack() as patches:
                 for target, replacement in (
                     ("_require_owner", {}),
+                    ("_take_profile_operation_lock",
+                     {"side_effect": lambda _name: os.open(os.devnull, os.O_RDONLY)}),
                     ("_take_code_lock", {"return_value": lock_fd}),
                     ("_load_profile", {"return_value": (object(), mapping, instance)}),
                     ("_systemd_state", {"return_value": "inactive"}),
@@ -680,6 +700,8 @@ class RequestTests(unittest.TestCase):
             Refused=RuntimeError,
             stop_systemd_units=mock.Mock(return_value=0))
         with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_systemd_state",
                                 side_effect=["inactive", "deactivating", "inactive", "inactive"]),
@@ -1081,6 +1103,169 @@ class RequestTests(unittest.TestCase):
         remove.assert_called_once_with(
             readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
         close.assert_called_once_with(73)
+
+
+class ProfileResetTests(unittest.TestCase):
+    def test_profile_directory_lock_serializes_same_profile_operations(self):
+        with tempfile.TemporaryDirectory(prefix="profile-operation-lock-") as temporary:
+            root = pathlib.Path(temporary)
+            (root / "dev").mkdir()
+            metadata = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700,
+                                       st_uid=0, st_gid=0)
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL.os, "fstat", return_value=metadata)):
+                first = CONTROL._take_profile_operation_lock("dev")
+                try:
+                    with self.assertRaisesRegex(CONTROL.Refused, "busy"):
+                        CONTROL._take_profile_operation_lock("dev")
+                finally:
+                    os.close(first)
+                second = CONTROL._take_profile_operation_lock("dev")
+                os.close(second)
+
+    def test_profile_operation_lock_rejects_path_traversal_before_filesystem_access(self):
+        with mock.patch.object(CONTROL, "_safe_root_dir") as safe_dir:
+            with self.assertRaisesRegex(CONTROL.Refused, "selector"):
+                CONTROL._take_profile_operation_lock("../outside")
+        safe_dir.assert_not_called()
+
+    def test_reset_requires_exact_confirmation_from_the_controlling_tty(self):
+        with (mock.patch.object(CONTROL.os, "open", return_value=81),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write") as write,
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"r", b"e", b"s", b"e",
+                                                                  b"t", b" ", b"d", b"e", b"v",
+                                                                  b"\n"]),
+              mock.patch.object(CONTROL.os, "close") as close):
+            CONTROL._confirm_profile_reset("dev")
+        self.assertIn(b"Type reset dev to confirm", write.call_args.args[1])
+        close.assert_called_once_with(81)
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=82),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write"),
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"y", b"e", b"s", b"\n"]),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "not confirmed"):
+                CONTROL._confirm_profile_reset("dev")
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=83),
+              mock.patch.object(CONTROL.os, "isatty", return_value=False),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "controlling terminal"):
+                CONTROL._confirm_profile_reset("dev")
+
+    def test_reset_noreplace_move_preserves_preexisting_target(self):
+        with tempfile.TemporaryDirectory(prefix="profile-reset-rename-") as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "source"
+            target = root / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "artifact").write_bytes(b"source")
+            (target / "artifact").write_bytes(b"target")
+            source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+            target_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._rename_noreplace(source_fd, "artifact", target_fd, "artifact")
+                self.assertEqual((source / "artifact").read_bytes(), b"source")
+                self.assertEqual((target / "artifact").read_bytes(), b"target")
+                (target / "artifact").unlink()
+                CONTROL._rename_noreplace(source_fd, "artifact", target_fd, "artifact")
+            finally:
+                os.close(source_fd)
+                os.close(target_fd)
+            self.assertFalse((source / "artifact").exists())
+            self.assertEqual((target / "artifact").read_bytes(), b"source")
+
+    def test_reset_resume_recovers_move_before_journal_phase_advance(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reset-resume-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".reset-transaction"
+            vm_dir.mkdir()
+            client_dir.mkdir()
+            stage.mkdir()
+            specs = []
+            for key, path in (("seed", vm_dir / "seed.iso"),
+                              ("client-private", client_dir / "control_ed25519")):
+                content = f"secret-{key}".encode()
+                path.write_bytes(content)
+                path.chmod(0o600)
+                info = path.stat()
+                specs.append({
+                    "key": key, "path": path, "uid": uid, "gid": gid, "mode": 0o600,
+                    "record": {"device": info.st_dev, "inode": info.st_ino,
+                               "sha256": hashlib.sha256(content).hexdigest()},
+                })
+            # Simulate power loss after the first rename but before its `moved-*` journal write.
+            (vm_dir / "seed.iso").rename(stage / "seed")
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            mapping = {
+                "name": "dev", "state": "resetting",
+                "transaction": {"transaction_id": transaction_id, "phase": "moving-seed"},
+                "provisioning": {"generation": "22222222-2222-4222-8222-222222222222"},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            published = []
+
+            def publish(_core, value):
+                published.append(value)
+                return value
+
+            with mock.patch.object(CONTROL, "_reset_profile_mapping_update",
+                                  side_effect=publish):
+                CONTROL._resume_profile_reset(object(), mapping, instance, specs, stage)
+            self.assertEqual(published[-1]["state"], "unprovisioned")
+            self.assertIsNone(published[-1]["provisioning"])
+            self.assertIsNone(published[-1]["transaction"])
+            self.assertFalse((stage / "seed").exists())
+            self.assertFalse((stage / "client-private").exists())
+            self.assertFalse((vm_dir / "seed.iso").exists())
+            self.assertFalse((client_dir / "control_ed25519").exists())
+            self.assertFalse(stage.exists())
+
+    def test_reset_retains_a_concurrently_replaced_artifact(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reset-race-") as temporary:
+            root = pathlib.Path(temporary)
+            source_dir, stage = root / "vm", root / ".reset-transaction"
+            source_dir.mkdir()
+            stage.mkdir()
+            source = source_dir / "seed.iso"
+            source.write_bytes(b"approved")
+            source.chmod(0o600)
+            info = source.stat()
+            spec = {
+                "key": "seed", "path": source, "uid": uid, "gid": gid, "mode": 0o600,
+                "record": {"device": info.st_dev, "inode": info.st_ino,
+                           "sha256": hashlib.sha256(b"approved").hexdigest()},
+            }
+            mapping = {
+                "name": "dev", "state": "resetting",
+                "transaction": {"transaction_id": "11111111-1111-4111-8111-111111111111",
+                                "phase": "prepared"},
+                "provisioning": {"generation": "22222222-2222-4222-8222-222222222222"},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            actual_rename = CONTROL._rename_noreplace
+
+            def replace_then_move(source_fd, source_name, target_fd, target_name):
+                source.unlink()
+                source.write_bytes(b"unapproved replacement")
+                source.chmod(0o600)
+                actual_rename(source_fd, source_name, target_fd, target_name)
+
+            with (mock.patch.object(CONTROL, "_reset_profile_mapping_update",
+                                    side_effect=lambda _core, value: value),
+                  mock.patch.object(CONTROL, "_rename_noreplace",
+                                    side_effect=replace_then_move)):
+                with self.assertRaisesRegex(CONTROL.Refused, "artifact (identity|digest) changed"):
+                    CONTROL._resume_profile_reset(object(), mapping, instance, [spec], stage)
+            self.assertEqual((stage / "seed").read_bytes(), b"unapproved replacement")
 
 
 class RuntimeEnrollmentTests(unittest.TestCase):

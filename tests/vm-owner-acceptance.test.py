@@ -1,6 +1,6 @@
 import argparse
-import hashlib
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -1256,6 +1256,15 @@ class OwnerAcceptanceTests(unittest.TestCase):
             profile.assert_called_once_with(
                 "up", "ci-profile", repository=ROOT, sha=None, prefix=None,
                 workspace_dir=str(workspace), unsafe_recurse=True, reassign=True)
+
+    def test_profile_reset_cli_dispatches_without_checkout_or_runtime_options(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "reset", "--profile-name", "ci-profile"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "reset", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False)
 
     def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

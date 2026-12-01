@@ -24,16 +24,15 @@ import secrets
 import select
 import shlex
 import signal
-import struct
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
-import termios
 import tempfile
+import termios
 import time
 import uuid
-
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENTRY = pathlib.Path(__file__).resolve()
@@ -265,7 +264,7 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
             install_candidate(repository, sha, prefix)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
-    elif operation in ("up", "down", "status", "ssh", "tui"):
+    elif operation in ("up", "down", "status", "ssh", "tui", "reset"):
         if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
             raise GateError("BLOCKED", "workspace options are supported only with profile up")
         request = {"schema_version": 1, "operation": operation, "name": name}
@@ -2436,7 +2435,7 @@ def parser() -> argparse.ArgumentParser:
         modes.add_argument(f"--{name}", action="store_true", dest=name.replace("-", "_"))
     modes.add_argument("--system-vm", choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, explicitly accept the fixed VM lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui"),
+    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profile-dir", help="explicit workspace directory for a named profile up")

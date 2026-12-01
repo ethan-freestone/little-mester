@@ -8,6 +8,7 @@ and each backing descriptor have been revalidated.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import fcntl
 import grp
@@ -482,6 +483,33 @@ def _open_profile_install_lock(directory: pathlib.Path, *, create: bool) -> int:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused("profile installation is already in progress") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _take_profile_operation_lock(name: str) -> int:
+    """Serialize owner lifecycle mutations on the protected profile directory inode."""
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    path = MAPPING_ROOT / name
+    _safe_root_dir(path, mode=0o700)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile operation lock directory is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise Refused("profile operation lock directory has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("named profile is busy with another lifecycle operation") from error
         return fd
     except BaseException:
         os.close(fd)
@@ -2185,6 +2213,395 @@ def _systemd_state(unit: str) -> str:
     return state
 
 
+PROFILE_UNIT_ROLES = ("vm", "proxy", "workspace", "metrics")
+
+
+def _rename_noreplace(source_fd: int, source_name: str,
+                       target_fd: int, target_name: str) -> None:
+    """Atomically move one journal-owned leaf without replacing existing evidence."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise Refused("safe no-replace rename is unavailable on this host") from error
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    result = renameat2(source_fd, os.fsencode(source_name),
+                       target_fd, os.fsencode(target_name), 1)
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise Refused(f"profile reset could not safely move an artifact (errno={error_number})")
+
+
+def _profile_unit_names(instance) -> tuple[str, ...]:
+    return tuple(getattr(instance, f"{role}_unit") for role in PROFILE_UNIT_ROLES)
+
+
+def _require_profile_units_stopped(instance) -> None:
+    units = _profile_unit_names(instance)
+    for unit in units:
+        if _systemd_state(unit) not in ("inactive", "failed"):
+            raise Refused(f"profile reset requires stopped, job-free units ({unit})")
+        main_pid = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False)
+        if (main_pid.returncode or not re.fullmatch(r"[0-9]+\n?", main_pid.stdout)
+                or main_pid.stdout.strip() != "0"):
+            raise Refused(f"profile reset found a remaining unit process ({unit})")
+        control_group = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=ControlGroup", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False)
+        if control_group.returncode:
+            raise Refused(f"profile reset cannot verify the unit cgroup ({unit})")
+        cgroup = control_group.stdout.strip()
+        if cgroup:
+            if not cgroup.startswith("/") or ".." in pathlib.PurePosixPath(cgroup).parts:
+                raise Refused(f"profile reset found an invalid unit cgroup ({unit})")
+            processes = pathlib.Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.procs"
+            try:
+                pids = processes.read_text(encoding="ascii")
+            except FileNotFoundError:
+                pids = ""
+            except OSError as error:
+                raise Refused(f"profile reset cannot inspect the unit cgroup ({unit})") from error
+            if pids.strip():
+                raise Refused(f"profile reset found a process in the unit cgroup ({unit})")
+    jobs = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if jobs.returncode or any(unit in line.split() for line in jobs.stdout.splitlines()
+                              for unit in units):
+        raise Refused("profile reset requires all profile units to be job-free")
+
+
+def _reset_artifact_specs(mapping: dict, instance) -> list[dict]:
+    artifacts = mapping["provisioning"]["artifacts"]
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    vm_uid, vm_gid = instance.vm_uid, instance.vm_gid
+    return [
+        {"key": "disk", "path": instance.disk, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["disk"], "disk": True,
+         "base_path": str(instance.base_path)},
+        {"key": "seed", "path": instance.seed, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["seed"]},
+        {"key": "host-private", "path": instance.host_key, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["host_private"]},
+        {"key": "host-public", "path": pathlib.Path(str(instance.host_key) + ".pub"),
+         "uid": vm_uid, "gid": vm_gid, "mode": 0o644, "record": artifacts["host_public"]},
+        {"key": "client-private", "path": instance.control_key,
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
+         "record": artifacts["client_private"]},
+        {"key": "client-public", "path": pathlib.Path(str(instance.control_key) + ".pub"),
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o644,
+         "record": artifacts["client_public"]},
+        {"key": "known-hosts", "path": instance.known_hosts,
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
+         "record": artifacts["known_hosts"]},
+    ]
+
+
+def _verify_reset_artifact(path: pathlib.Path, spec: dict) -> os.stat_result:
+    flags = os.O_RDWR if spec.get("disk") else os.O_RDONLY
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"profile reset artifact is unavailable: {spec['key']}") from error
+    try:
+        info = os.fstat(fd)
+        record = spec["record"]
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != spec["uid"]
+                or info.st_gid != spec["gid"] or stat.S_IMODE(info.st_mode) != spec["mode"]
+                or info.st_nlink != 1 or (info.st_dev, info.st_ino)
+                != (record["device"], record["inode"])):
+            raise Refused(f"profile reset artifact identity changed: {spec['key']}")
+        if spec.get("disk"):
+            provision = _provision()
+            observed = provision.inspect_profile_overlay_fd(
+                fd, expected_base=spec["base_path"],
+                expected_identity=(record["device"], record["inode"]),
+                expected_uid=spec["uid"])
+            if (observed["virtual_size"] != record["virtual_size"]
+                    or observed["allocated_bytes"] != record["allocated_bytes"]):
+                raise Refused("profile reset disk geometry/allocation differs from its protected mapping")
+        elif "sha256" in record and _sha256_fd(fd) != record["sha256"]:
+            raise Refused(f"profile reset artifact digest changed: {spec['key']}")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _reset_profile_mapping_update(core, mapping: dict) -> dict:
+    path = MAPPING_ROOT / mapping["name"] / "profile.json"
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise Refused("profile mapping disappeared during reset") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1):
+        raise Refused("profile mapping identity is unsafe during reset")
+    core.atomic_write_mapping(path, mapping, expected_existing=(info.st_dev, info.st_ino))
+    return mapping
+
+
+def _reset_phase(mapping: dict, phase: str) -> dict:
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = phase
+    return updated
+
+
+def _confirm_profile_reset(name: str) -> None:
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError as error:
+        raise Refused("profile reset requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            raise Refused("profile reset requires an interactive controlling terminal")
+        prompt = ("This resets the named profile's disk, seed, and SSH identities; "
+                  "workspace, runtime, base, allocation, and service identity are retained.\n"
+                  f"Type reset {name} to confirm: ").encode("ascii")
+        os.write(tty_fd, prompt)
+        answer = bytearray()
+        while len(answer) <= 64:
+            chunk = os.read(tty_fd, 1)
+            if not chunk or chunk == b"\n":
+                break
+            answer.extend(chunk)
+        if bytes(answer) != f"reset {name}".encode("ascii"):
+            raise Refused("profile reset was not confirmed")
+    finally:
+        os.close(tty_fd)
+
+
+def _reset_profile(name: str, caller_uid: int) -> None:
+    core = _core()
+    try:
+        mapping, instance = core.load_mapping(
+            name, expected_owner_uid=caller_uid, require_ready=False)
+    except (core.Refused, OSError) as error:
+        raise Refused("profile metadata is unavailable or invalid") from error
+    if mapping["state"] == "unprovisioned":
+        print(f"Named profile {name} is already unprovisioned; persistent configuration was retained.")
+        return
+    if mapping["state"] not in ("ready", "resetting"):
+        raise Refused("profile reset cannot start during another lifecycle transaction")
+    if mapping["state"] == "resetting" and mapping["transaction"]["operation"] != "reset":
+        raise Refused("profile reset found a foreign lifecycle transaction")
+    _require_profile_units_stopped(instance)
+    _verify_profile_accounts(mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+    expected_dropin = (None if mapping["workspace"] is None
+                       else _expected_workspace_dropin(instance))
+    _verify_workspace_dropin(instance, expected_dropin)
+    _verify_reset_layout(mapping, instance)
+    _confirm_profile_reset(name)
+    specs = _reset_artifact_specs(mapping, instance)
+    if mapping["state"] == "ready":
+        for spec in specs:
+            _verify_reset_artifact(spec["path"], {**spec, "base_path": instance.base_path})
+        updated = json.loads(json.dumps(mapping))
+        transaction_id = str(uuid.uuid4())
+        updated["state"] = "resetting"
+        updated["transaction"] = {
+            "schema_version": 2, "operation": "reset", "transaction_id": transaction_id,
+            "phase": "prepared", "generation": mapping["provisioning"]["generation"],
+        }
+        mapping = _reset_profile_mapping_update(core, updated)
+    transaction_id = mapping["transaction"]["transaction_id"]
+    stage = instance.state_root / f".reset-{transaction_id}"
+    if not stage.exists() and not stage.is_symlink():
+        _mkdir(stage, mode=0o700)
+        _fsync_directory(instance.state_root)
+    else:
+        _safe_root_dir(stage, mode=0o700)
+    _resume_profile_reset(core, mapping, instance, specs, stage)
+
+
+def _fsync_directory(path: pathlib.Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_profile_accounts(mapping: dict) -> None:
+    for role in ("vm", "proxy"):
+        record = mapping["accounts"][role]
+        try:
+            user = pwd.getpwnam(record["name"])
+            group = grp.getgrnam(record["name"])
+        except KeyError as error:
+            raise Refused(f"profile {role} account/group is unavailable") from error
+        expected_home = (str(STATE_ROOT / mapping["name"] / "vm")
+                         if role == "vm" else "/var/empty")
+        if (user.pw_uid != record["uid"] or user.pw_gid != record["gid"]
+                or group.gr_gid != record["gid"] or user.pw_shell != "/usr/sbin/nologin"
+                or user.pw_dir != expected_home or user.pw_uid == 0):
+            raise Refused(f"profile {role} account/group identity differs from its mapping")
+
+
+def _verify_reset_layout(mapping: dict, instance) -> None:
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.state_root, mode=0o711)
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    expected_vm = {instance.disk.name, instance.seed.name, instance.host_key.name,
+                   pathlib.Path(str(instance.host_key) + ".pub").name}
+    expected_client = {instance.control_key.name,
+                       pathlib.Path(str(instance.control_key) + ".pub").name,
+                       instance.known_hosts.name}
+    try:
+        actual_vm = set(os.listdir(instance.vm_state))
+        actual_client = set(os.listdir(instance.client_state))
+    except OSError as error:
+        raise Refused("profile persistent artifact directories cannot be inspected") from error
+    if mapping["state"] == "ready":
+        valid = actual_vm == expected_vm and actual_client == expected_client
+    else:
+        valid = actual_vm <= expected_vm and actual_client <= expected_client
+    if not valid:
+        raise Refused("profile persistent state contains unknown reset artifacts")
+    expected_root = {"vm", "client"}
+    if mapping["state"] == "resetting":
+        stage_name = f".reset-{mapping['transaction']['transaction_id']}"
+        expected_with_stage = expected_root | {stage_name}
+    else:
+        expected_with_stage = expected_root
+    try:
+        root_entries = set(os.listdir(instance.state_root))
+    except OSError as error:
+        raise Refused("profile state root cannot be safely enumerated") from error
+    if root_entries not in (expected_root, expected_with_stage):
+        raise Refused("profile state root contains unknown persistent objects")
+
+
+def _resume_profile_reset(core, mapping: dict, instance, specs: list[dict],
+                          stage: pathlib.Path) -> None:
+    keys = tuple(spec["key"] for spec in specs)
+    phase = mapping["transaction"]["phase"]
+    if phase not in ({"prepared", "retiring", "finished"}
+                     | {f"{prefix}-{key}" for prefix in ("moving", "moved", "retire", "retired")
+                        for key in keys}):
+        raise Refused("profile reset journal phase is unsupported")
+    try:
+        stage_entries = set(os.listdir(stage))
+    except FileNotFoundError:
+        if phase != "finished":
+            raise Refused("profile reset journal stage disappeared before completion")
+        stage_entries = set()
+    except OSError as error:
+        raise Refused("profile reset journal stage cannot be inspected") from error
+    if not stage_entries <= set(keys):
+        raise Refused("profile reset journal stage contains unknown files")
+
+    retiring = phase in ("retiring", "finished") or phase.startswith(("retire-", "retired-"))
+    if not retiring:
+        for spec in specs:
+            source = spec["path"]
+            staged = stage / spec["key"]
+            source_exists = source.exists() or source.is_symlink()
+            staged_exists = staged.exists() or staged.is_symlink()
+            if source_exists and staged_exists:
+                raise Refused("profile reset found duplicate source and staged artifacts")
+            candidate = source if source_exists else staged
+            if not source_exists and not staged_exists:
+                raise Refused(f"profile reset lost an authorized artifact: {spec['key']}")
+            _verify_reset_artifact(candidate, {**spec, "base_path": instance.base_path})
+            if source_exists:
+                mapping = _reset_profile_mapping_update(
+                    core, _reset_phase(mapping, f"moving-{spec['key']}"))
+                source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC)
+                stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    _rename_noreplace(source_fd, source.name, stage_fd, spec["key"])
+                    os.fsync(source_fd)
+                    os.fsync(stage_fd)
+                    # The source directories are owned by the profile users.
+                    # Revalidate the object after the atomic move before any
+                    # later retirement so a concurrent replacement is retained.
+                    _verify_reset_artifact(stage / spec["key"],
+                                           {**spec, "base_path": instance.base_path})
+                finally:
+                    os.close(source_fd)
+                    os.close(stage_fd)
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"moved-{spec['key']}"))
+        mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "retiring"))
+        phase = "retiring"
+    else:
+        for spec in specs:
+            source = spec["path"]
+            if source.exists() or source.is_symlink():
+                raise Refused("profile reset found a live artifact after retirement began")
+
+    phase = mapping["transaction"]["phase"]
+    if phase == "finished":
+        completed = len(specs)
+        current = None
+    elif phase == "retiring":
+        completed = 0
+        current = None
+    else:
+        prefix, key = phase.split("-", 1)
+        if prefix == "retire":
+            completed, current = keys.index(key), key
+        else:
+            completed, current = keys.index(key) + 1, None
+    for index, spec in enumerate(specs):
+        staged = stage / spec["key"]
+        exists = staged.exists() or staged.is_symlink()
+        if index < completed:
+            if exists:
+                raise Refused("profile reset journal retained an already retired artifact")
+            continue
+        if index > completed and not exists:
+            raise Refused("profile reset journal lost a not-yet-retired artifact")
+        if index == completed and current is None and not exists:
+            raise Refused("profile reset journal lost its next artifact")
+        if exists:
+            _verify_reset_artifact(staged, {**spec, "base_path": instance.base_path})
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"retire-{spec['key']}"))
+            parent_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                current_info = os.stat(spec["key"], dir_fd=parent_fd, follow_symlinks=False)
+                expected_info = os.lstat(staged)
+                if ((current_info.st_dev, current_info.st_ino)
+                        != (expected_info.st_dev, expected_info.st_ino)):
+                    raise Refused("profile reset artifact changed before retirement")
+                os.unlink(spec["key"], dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        mapping = _reset_profile_mapping_update(
+            core, _reset_phase(mapping, f"retired-{spec['key']}"))
+    mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "finished"))
+    try:
+        os.rmdir(stage)
+        _fsync_directory(instance.state_root)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise Refused("profile reset could not retire its empty journal stage") from error
+    updated = json.loads(json.dumps(mapping))
+    updated["state"] = "unprovisioned"
+    updated["transaction"] = None
+    updated["provisioning"] = None
+    _reset_profile_mapping_update(core, updated)
+    print(f"Named profile {mapping['name']} is unprovisioned; workspace and runtime were retained.")
+
+
 def _cleanup_proxy_port_file(instance) -> None:
     path = instance.proxy_port_file
     try:
@@ -2227,9 +2644,10 @@ def _profile_public_record(core, mapping: dict, caller_uid: int) -> dict:
     return record
 
 
-def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, caller_uid: int,
-                     workspace_path: str | None = None, repository: str | None = None,
-                     unsafe_recurse: bool = False, reassign: bool = False) -> int:
+def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str | None,
+                             caller_uid: int, workspace_path: str | None = None,
+                             repository: str | None = None, unsafe_recurse: bool = False,
+                             reassign: bool = False) -> int:
     _require_owner(caller_uid)
     if operation == "install":
         if name is None:
@@ -2258,6 +2676,9 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, 
         return 0
     if name is None:
         raise Refused("named profile operation requires a profile name")
+    if operation == "reset":
+        _reset_profile(name, caller_uid)
+        return 0
     admission_fd = None
     if operation == "up":
         # Check admission before reading the mutable mapping/runtime. The
@@ -2369,6 +2790,36 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, 
     raise Refused("unsupported named profile owner operation")
 
 
+def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
+                     caller_uid: int, workspace_path: str | None = None,
+                     repository: str | None = None, unsafe_recurse: bool = False,
+                     reassign: bool = False) -> int:
+    if operation in ("profiles-list", "profiles-show") or name is None:
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign)
+    _require_owner(caller_uid)
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    # First install is serialized by its catalog reservation and install.lock.
+    # Existing-profile install/reprovision must share the same lifecycle lock as
+    # reset, reassignment, start, and stop.
+    profile_dir = MAPPING_ROOT / name
+    if operation == "install" and not (profile_dir.exists() or profile_dir.is_symlink()):
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign)
+    lock_fd = _take_profile_operation_lock(name)
+    try:
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign)
+    finally:
+        os.close(lock_fd)
+
+
 def _read_request() -> dict:
     data = bytearray()
     while block := sys.stdin.buffer.read(min(1024, MAX_REQUEST + 1 - len(data))):
@@ -2386,7 +2837,7 @@ def _read_request() -> dict:
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
-            "install", "up", "down", "status", "ssh", "tui",
+            "install", "up", "down", "status", "ssh", "tui", "reset",
             "profiles-list", "profiles-show"):
         raise Refused("profile control operation is not allowlisted")
     if request["operation"] == "profiles-list":
