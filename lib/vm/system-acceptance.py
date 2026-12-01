@@ -234,8 +234,12 @@ def _safe_effective_observation(property_name: str, value: str) -> str:
                 f"entries={len(value.split())}")
     if property_name in ("Requires", "BindsTo"):
         return f"dependency-list mismatch;entries={len(value.split())}"
-    if property_name in ("ExecPaths", "ReadWritePaths"):
+    if property_name in ("ExecPaths", "ReadWritePaths", "ReadOnlyPaths"):
         return f"path-list mismatch;entries={len(value.split())}"
+    if property_name == "RuntimeDirectory":
+        return "private-metrics-runtime" if value == "little-mester-vm-metrics" else "unexpected"
+    if property_name == "RuntimeDirectoryMode":
+        return value if value == "0700" else "unexpected"
     if property_name == "BindPaths":
         return f"bind-list mismatch;fields={len(value.split(':'))}"
     return "<unrecognized>"
@@ -863,6 +867,8 @@ def verify(root: pathlib.Path, progress=None, *,
                        "--property=ExecStartPre", "--property=ExecStartPost", "--property=ExecStop",
                        "--property=ExecStopPost", "--property=ProtectHome",
                        "--property=RestrictAddressFamilies", "--property=ReadWritePaths",
+                        "--property=ReadOnlyPaths", "--property=RuntimeDirectory",
+                        "--property=RuntimeDirectoryMode",
                        "--property=BindPaths",
                        "--property=Requires", "--property=BindsTo", "--property=After",
                        "--property=SupplementaryGroups",
@@ -912,8 +918,12 @@ def verify(root: pathlib.Path, progress=None, *,
         "ExecStartPost": ["/usr/bin/python3", "-I",
                           "/usr/lib/little-mester-vm/system-vm-workspace.py", "socket-permissions"],
     }
-    expected_metrics_commands = {"ExecStart": expected_metrics,
-                                 "ExecStartPre": expected_component_pre}
+    expected_metrics_commands = {
+        "ExecStart": expected_metrics,
+        "ExecStartPre": expected_component_pre,
+        "ExecStartPost": ["/usr/bin/python3", "-I",
+                          "/usr/lib/little-mester-vm/system-vm.py", "metrics-ready"],
+    }
 
     expected_dropins = {
         UNIT: "/etc/systemd/system/little-mester-vm.service.d/90-code-update-guard.conf",
@@ -996,6 +1006,10 @@ def verify(root: pathlib.Path, progress=None, *,
             compare(UNIT, property_name, "includes proxy/workspace/metrics", observed, matches)
         observed = vm_properties.get("ExecStopPost", "")
         compare(UNIT, "ExecStopPost", "empty or -", observed, observed in ("", "-"))
+        read_only = set(vm_properties.get("ReadOnlyPaths", "").split())
+        compare(UNIT, "ReadOnlyPaths", "includes private metrics socket directory",
+                vm_properties.get("ReadOnlyPaths", ""),
+                "/run/little-mester-vm-metrics" in read_only)
 
     if PROXY_UNIT in unit_properties:
         for name, expected in (("User", "lm-vm-proxy"), ("Group", "lm-vm-proxy"),
@@ -1044,9 +1058,18 @@ def verify(root: pathlib.Path, progress=None, *,
         for name, expected in (("User", "lm-vm"), ("Group", "lm-vm"),
                                ("ProtectSystem", "strict"), ("NoNewPrivileges", "yes"),
                                ("DevicePolicy", "closed"),
-                               ("RestrictAddressFamilies", "AF_INET")):
+                               ("RuntimeDirectory", "little-mester-vm-metrics"),
+                               ("RuntimeDirectoryMode", "0700")):
             observed = metrics_properties.get(name, "")
             compare(METRICS_UNIT, name, expected, observed, observed == expected)
+        families = set(metrics_properties.get("RestrictAddressFamilies", "").split())
+        compare(METRICS_UNIT, "RestrictAddressFamilies", "AF_UNIX",
+                metrics_properties.get("RestrictAddressFamilies", ""),
+                families == {"AF_UNIX"})
+        read_write = set(metrics_properties.get("ReadWritePaths", "").split())
+        compare(METRICS_UNIT, "ReadWritePaths", "includes its private metrics runtime",
+                metrics_properties.get("ReadWritePaths", ""),
+                "/run/little-mester-vm-metrics" in read_write)
 
     dropin = pathlib.Path(workspace_dropin)
     if assignment is None:
@@ -1081,7 +1104,7 @@ def verify(root: pathlib.Path, progress=None, *,
             + _render_effective_policy_mismatches(mismatches))
     metrics_service = service_state(METRICS_UNIT)
     if metrics_service.get("ActiveState") == "active":
-        _metrics_loopback_check()
+        _metrics_socket_check()
     identity = disk_identity()
     _mark(progress, "deployed_candidate_verification",
           initial_vm_state=states[0], initial_proxy_state=states[1],
@@ -1106,6 +1129,8 @@ def _wait_active(unit: str, timeout: int = 900, *,
 
 def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
                     proxy_port: int = 32128, metrics_port: int = 32129,
+                    metrics_socket: str = "/run/little-mester-vm-metrics/metrics.sock",
+                    metrics_user: str = "lm-vm",
                     proxy_unit: str = PROXY_UNIT,
                     state_reader=service_state) -> None:
     pid = int(vm["MainPID"])
@@ -1114,7 +1139,7 @@ def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
         b"restrict=on",
         f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22".encode("ascii"),
         f"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:{proxy_port}".encode("ascii"),
-        f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:{metrics_port}".encode("ascii"),
+        f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode("ascii"),
     )
     if any(value not in argv for value in required):
         raise AcceptanceError("QEMU network restrictions or loopback SSH forwarding differ")
@@ -1134,16 +1159,27 @@ def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
             or f"[::]:{proxy_port}".encode("ascii") in listeners
             or f"*:{proxy_port}".encode("ascii") in listeners):
         raise AcceptanceError("proxy listener is not loopback-only")
-    _metrics_loopback_check(metrics_port)
+    _metrics_socket_check(metrics_socket, reserved_port=metrics_port,
+                          service_user=metrics_user)
 
 
-def _metrics_loopback_check(port: int = 32129) -> None:
+def _metrics_socket_check(path: str = "/run/little-mester-vm-metrics/metrics.sock", *,
+                          reserved_port: int = 32129,
+                          service_user: str = "lm-vm") -> None:
+    try:
+        info = os.lstat(path)
+        service = pwd.getpwnam(service_user)
+    except (OSError, KeyError) as error:
+        raise AcceptanceError("private host metrics socket is unavailable") from error
+    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != service.pw_uid or info.st_gid != service.pw_gid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise AcceptanceError("private host metrics socket identity or permissions are unsafe")
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
-    if (f"127.0.0.1:{port}".encode("ascii") not in listeners
-            or f"0.0.0.0:{port}".encode("ascii") in listeners
-            or f"[::]:{port}".encode("ascii") in listeners
-            or f"*:{port}".encode("ascii") in listeners):
-        raise AcceptanceError("host metrics listener is not bound exclusively to IPv4 loopback")
+    if any(len(fields := line.split()) >= 4
+           and fields[3].rsplit(":", 1)[-1] == str(reserved_port)
+           for line in listeners.decode("ascii", "replace").splitlines()):
+        raise AcceptanceError("host metrics history unexpectedly has a cross-profile TCP listener")
 
 
 def host_metrics_contract_command() -> str:

@@ -1913,9 +1913,11 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
             "PrivateTmp=yes\nPrivateDevices=no\nProtectHome=yes\nProtectSystem=strict\n"
             "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
-            "RestrictSUIDSGID=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_INET\n"
+            "RestrictSUIDSGID=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX\n"
             "DevicePolicy=closed\nDeviceAllow=/dev/nvidiactl rw\n"
             + "".join(f"DeviceAllow=/dev/nvidia{index} rw\n" for index in range(8))
+            + f"ReadWritePaths={instance.qmp_runtime}\n"
+            + f"ExecStartPost=+/usr/bin/python3 -B -I {helper} service metrics-ready {instance.name}\n"
         ).encode("ascii")
     raise Refused("unsupported profile unit renderer role")
 
@@ -2683,31 +2685,40 @@ def _verify_owner_ssh_artifacts(mapping: dict, instance) -> None:
 
 
 def _ensure_runtime_dirs(instance) -> None:
-    _safe_root_dir(RUNTIME_ROOT, mode=0o755) if RUNTIME_ROOT.exists() else _mkdir(
-        RUNTIME_ROOT, mode=0o755)
+    def ensure(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int) -> None:
+        if path.exists() or path.is_symlink():
+            _safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+            return
+        try:
+            _mkdir(path, uid=uid, gid=gid, mode=mode)
+        except Refused:
+            # Multiple fixed dependencies may initialize this exact runtime
+            # tree concurrently after /run was recreated. Adopt only a path
+            # whose full metadata revalidates under the production checker;
+            # allow the winning creator to finish chown/chmod first.
+            if not (path.exists() or path.is_symlink()):
+                raise
+            for attempt in range(50):
+                try:
+                    _safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+                    return
+                except Refused:
+                    if not (path.exists() or path.is_symlink()) or attempt == 49:
+                        raise
+                    time.sleep(0.01)
+
+    ensure(RUNTIME_ROOT, mode=0o755)
     profile_runtime = RUNTIME_ROOT / instance.name
-    if profile_runtime.exists():
-        _safe_root_dir(profile_runtime, mode=0o711)
-    else:
-        _mkdir(profile_runtime, mode=0o711)
+    ensure(profile_runtime, mode=0o711)
     for path, username in ((instance.qmp_runtime, instance.vm_user),
                            (instance.proxy_runtime, instance.proxy_user)):
         user = pwd.getpwnam(username)
-        if path.exists() or path.is_symlink():
-            _safe_root_dir(path, uid=user.pw_uid, gid=user.pw_gid, mode=0o700)
-        else:
-            _mkdir(path, uid=user.pw_uid, gid=user.pw_gid, mode=0o700)
+        ensure(path, uid=user.pw_uid, gid=user.pw_gid, mode=0o700)
     owner = pwd.getpwuid(instance.owner_uid)
     workspace_path = instance.workspace_runtime
-    if workspace_path.exists() or workspace_path.is_symlink():
-        _safe_root_dir(workspace_path, uid=owner.pw_uid, gid=instance.vm_gid, mode=0o2710)
-    else:
-        _mkdir(workspace_path, uid=owner.pw_uid, gid=instance.vm_gid, mode=0o2710)
+    ensure(workspace_path, uid=owner.pw_uid, gid=instance.vm_gid, mode=0o2710)
     readiness_runtime = _profile_readiness_runtime(instance)
-    if readiness_runtime.exists() or readiness_runtime.is_symlink():
-        _safe_root_dir(readiness_runtime, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
-    else:
-        _mkdir(readiness_runtime, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    ensure(readiness_runtime, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
 
 
 def _profile_readiness_runtime(instance) -> pathlib.Path:
@@ -2996,6 +3007,8 @@ def _service_metrics(name: str) -> None:
         _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
         if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
             raise Refused("profile metrics start is blocked by an incomplete fixed-code update")
+        _ensure_runtime_dirs(instance)
+        _cleanup_metrics_socket(instance)
         lifecycle = _system_vm(instance)
         os.set_inheritable(maintenance_fd, True)
         os.set_inheritable(sha_lock_fd, True)
@@ -3010,6 +3023,36 @@ def _service_metrics(name: str) -> None:
             os.close(sha_lock_fd)
         os.close(maintenance_fd)
         raise
+
+
+def _service_metrics_ready(name: str) -> None:
+    """Wait for and validate the exact metrics endpoint before VM startup."""
+    if os.geteuid() != 0:
+        raise Refused("profile metrics readiness helper must be root-invoked")
+    _core, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
+    vm_user = pwd.getpwnam(instance.vm_user)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            info = os.lstat(instance.metrics_socket)
+            if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != vm_user.pw_uid
+                    or info.st_gid != vm_user.pw_gid
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise Refused("profile metrics socket metadata is unsafe")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(1.0)
+                probe.connect(str(instance.metrics_socket))
+            finally:
+                probe.close()
+            return
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ECONNREFUSED,
+                                   errno.EAGAIN, errno.EINTR):
+                raise Refused("profile metrics socket failed readiness validation") from error
+            time.sleep(0.05)
+    raise Refused("profile metrics socket did not become ready")
 
 
 def _cleanup_workspace_socket(instance) -> None:
@@ -3156,6 +3199,43 @@ def _cleanup_qmp_socket(instance) -> None:
             or current.st_gid != vm_user.pw_gid
             or stat.S_IMODE(current.st_mode) not in (0o600, 0o700)):
         raise Refused("profile QMP socket changed during stale cleanup")
+    os.unlink(path)
+
+
+def _cleanup_metrics_socket(instance) -> None:
+    """Remove only a proven stale per-profile host-metrics Unix socket."""
+    vm_user = pwd.getpwnam(instance.vm_user)
+    _safe_root_dir(instance.qmp_runtime, uid=vm_user.pw_uid,
+                   gid=vm_user.pw_gid, mode=0o700)
+    path = instance.metrics_socket
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != vm_user.pw_uid or info.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise Refused("preserving unexpected profile metrics socket evidence")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(path))
+    except OSError as error:
+        if error.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+            raise Refused("profile metrics socket is not provably stale") from error
+    else:
+        raise Refused("preserving live profile metrics socket evidence")
+    finally:
+        probe.close()
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+            or not stat.S_ISSOCK(current.st_mode) or current.st_uid != vm_user.pw_uid
+            or current.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
+        raise Refused("profile metrics socket changed during stale cleanup")
     os.unlink(path)
 
 
@@ -4281,7 +4361,7 @@ def _remove_runtime_tree(mapping: dict, instance) -> None:
         uid, gid, mode = expected[name]
         _safe_root_dir(root / name, uid=uid, gid=gid, mode=mode)
         _require_same_mount(root / name, root, label=f"runtime/{name}")
-    for path in (instance.qmp_socket, instance.proxy_port_file,
+    for path in (instance.qmp_socket, instance.metrics_socket, instance.proxy_port_file,
                  instance.workspace_socket, pathlib.Path(str(instance.workspace_socket) + ".pid"),
                  readiness / "identity", readiness / "known_hosts"):
         if path.exists() or path.is_symlink():
@@ -4290,6 +4370,7 @@ def _remove_runtime_tree(mapping: dict, instance) -> None:
     if instance.proxy_runtime.exists():
         _cleanup_proxy_port_file(instance)
     if instance.qmp_runtime.exists():
+        _cleanup_metrics_socket(instance)
         _cleanup_qmp_socket(instance)
     if instance.workspace_runtime.exists():
         _cleanup_workspace_socket(instance)
@@ -4732,7 +4813,7 @@ def _verify_removal_mount_boundaries(mapping: dict, instance) -> None:
             if directory.exists() or directory.is_symlink():
                 _require_same_mount(directory, runtime,
                                     label=f"runtime/{instance.name}/{directory.name}")
-        for path in (instance.qmp_socket, instance.proxy_port_file,
+        for path in (instance.qmp_socket, instance.metrics_socket, instance.proxy_port_file,
                      instance.workspace_socket,
                      pathlib.Path(str(instance.workspace_socket) + ".pid"),
                      _profile_readiness_runtime(instance) / "identity",
@@ -5567,7 +5648,7 @@ def main(argv: list[str] | None = None) -> int:
                 _singleton_start_guard()
                 return 0
             if (len(argv) == 3 and argv[0] == "service"
-                    and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics",
+                    and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics", "metrics-ready",
                                    "workspace-check", "workspace-socket-ready")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 if argv[1] == "qemu":
@@ -5579,6 +5660,9 @@ def main(argv: list[str] | None = None) -> int:
                 if argv[1] == "metrics":
                     _service_metrics(argv[2])
                     return 2
+                if argv[1] == "metrics-ready":
+                    _service_metrics_ready(argv[2])
+                    return 0
                 if argv[1] == "workspace-check":
                     _service_workspace_check(argv[2])
                     return 0

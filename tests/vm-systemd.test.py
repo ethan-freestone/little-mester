@@ -64,6 +64,43 @@ def cloud_init_result(status, *, return_code=0, extended_status=None,
 
 
 class SystemdPolicyTests(unittest.TestCase):
+    def test_metrics_ready_requires_a_live_private_unix_endpoint(self):
+        with tempfile.TemporaryDirectory(prefix="metrics-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            instance = SimpleNamespace(
+                vm_user="metrics-test", metrics_socket=path)
+            service = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+            try:
+                with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+                      mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid),
+                      mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+                      mock.patch.object(vm, "_validate_metrics_socket") as validate):
+                    vm.metrics_ready(instance, timeout_seconds=1)
+                validate.assert_called_once_with(
+                    path, service_uid=service.pw_uid, service_gid=service.pw_gid)
+            finally:
+                listener.close()
+
+    def test_metrics_ready_refuses_wrong_service_identity_or_socket_metadata(self):
+        instance = SimpleNamespace(vm_user="metrics-test",
+                                   metrics_socket=pathlib.Path("/missing/metrics.sock"))
+        service = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+        with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+              mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid + 1),
+              mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+              self.assertRaisesRegex(vm.Refused, "must run as its service identity")):
+            vm.metrics_ready(instance)
+        with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+              mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid),
+              mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+              mock.patch.object(vm, "_validate_metrics_socket",
+                                side_effect=vm.Refused("metrics socket identity is unsafe")),
+              self.assertRaisesRegex(vm.Refused, "identity is unsafe")):
+            vm.metrics_ready(instance)
+
     def test_static_fixed_layout_accepts_only_a_truly_absent_workspace_assignment(self):
         policy = SimpleNamespace(ASSIGNMENT=pathlib.Path("/absent/workspace.json"),
                                  read_assignment=mock.Mock())
@@ -443,6 +480,7 @@ class SystemdPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="shared-qemu-launch-") as temporary:
             root = pathlib.Path(temporary)
             proxy_listeners = []
+            metrics_sockets = []
 
             def listener_port():
                 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -457,6 +495,13 @@ class SystemdPolicyTests(unittest.TestCase):
                 directory.chmod(0o700)
                 return directory
 
+            def metrics_socket(path):
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                listener.bind(str(path))
+                os.chmod(path, 0o600)
+                metrics_sockets.append(listener)
+                return path
+
             singleton_root = root / "singleton"
             singleton_root.mkdir()
             singleton_disk = singleton_root / "disk.qcow2"
@@ -465,10 +510,12 @@ class SystemdPolicyTests(unittest.TestCase):
             singleton_seed.write_bytes(b"singleton seed")
             singleton_disk.chmod(0o600)
             singleton_seed.chmod(0o640)
+            singleton_qmp_runtime = runtime(singleton_root, "runtime")
             singleton = SimpleNamespace(
                 kind="singleton", name="little-mester-system-vm", vm_user=service.pw_name,
                 vm_uid=None, vm_gid=None, disk=singleton_disk, seed=singleton_seed,
-                qmp_runtime=runtime(singleton_root, "runtime"),
+                qmp_runtime=singleton_qmp_runtime,
+                metrics_socket=metrics_socket(singleton_qmp_runtime / "metrics.sock"),
                 ssh_port=22222, proxy_port=listener_port(), metrics_port=32129,
                 cpus=2, memory_mib=4096,
                 workspace_socket=singleton_root / "workspace/virtiofs.sock")
@@ -543,6 +590,7 @@ class SystemdPolicyTests(unittest.TestCase):
                     disk=disk_path, seed=seed_path, base_path=base_path, host_key=host_key,
                     qmp_runtime=profile_runtime, ssh_port=ssh_port,
                     proxy_port=listener_port(), metrics_port=ssh_port + 2,
+                    metrics_socket=metrics_socket(profile_runtime / "metrics.sock"),
                     cpus=2, memory_mib=4096,
                     workspace_path=pathlib.Path("/workspace"),
                     workspace_device=8, workspace_inode=19, workspace_mount_id=27,
@@ -604,6 +652,8 @@ class SystemdPolicyTests(unittest.TestCase):
                              "separate profiles must retain distinct overlay files")
             self.assertEqual(len(proxy_listeners), 3)
             for listener in proxy_listeners:
+                listener.close()
+            for listener in metrics_sockets:
                 listener.close()
 
     def test_qemu_asset_open_rejects_wrong_inode_and_symlink(self):
@@ -2806,27 +2856,34 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
 
 
 class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
-    def test_profile_network_check_uses_per_instance_loopback_endpoints(self):
+    def test_profile_network_check_uses_private_metrics_socket_and_loopback_ports(self):
         ports = {"ssh": 24321, "proxy": 34321, "metrics": 44321}
+        metrics_socket = "/run/little-mester-vm-profiles/dev/vm/metrics.sock"
         command_line = (
             b"qemu\0-netdev\0user,id=net0,restrict=on,"
             b"hostfwd=tcp:127.0.0.1:24321-:22,"
             b"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:34321,"
-            b"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:44321\0")
+            + f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode()
+            + b"\0")
         listener_listing = (b"LISTEN 0 10 127.0.0.1:24321 0.0.0.0:*\n"
-                           b"LISTEN 0 10 127.0.0.1:34321 0.0.0.0:*\n"
-                           b"LISTEN 0 10 127.0.0.1:44321 0.0.0.0:*\n")
+                            b"LISTEN 0 10 127.0.0.1:34321 0.0.0.0:*\n")
         reader = mock.Mock(return_value={"ActiveState": "active", "MainPID": "4243"})
         connection = mock.MagicMock()
+        metrics_info = os.stat_result((stat.S_IFSOCK | 0o600, 1, 1, 1, 991, 991, 0,
+                                       0, 0, 0))
         with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
                                 side_effect=lambda _path: command_line),
+              mock.patch.object(acceptance.os, "lstat", return_value=metrics_info),
+              mock.patch.object(acceptance.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
               mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
-                  stdout=listener_listing)) as run,
+                   stdout=listener_listing)) as run,
               mock.patch.object(acceptance.socket, "create_connection",
                                 return_value=connection) as connect):
             acceptance._network_checks(
                 {"MainPID": "4242"}, ssh_port=ports["ssh"],
                 proxy_port=ports["proxy"], metrics_port=ports["metrics"],
+                metrics_socket=metrics_socket, metrics_user="lmv-test",
                 proxy_unit="little-mester-vm-profile-a-proxy.service",
                 state_reader=reader)
         reader.assert_called_once_with("little-mester-vm-profile-a-proxy.service")
@@ -2836,13 +2893,22 @@ class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
                           mock.call(["/usr/bin/ss", "-H", "-ltn"])])
 
         missing_metrics = command_line.replace(
-            b"guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:44321", b"")
+            f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode(),
+            b"")
         with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
                                 side_effect=lambda _path: missing_metrics),
+              mock.patch.object(acceptance.os, "lstat", return_value=metrics_info),
+              mock.patch.object(acceptance.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                  stdout=listener_listing)),
+              mock.patch.object(acceptance.socket, "create_connection",
+                                return_value=connection),
               self.assertRaisesRegex(acceptance.AcceptanceError, "QEMU network restrictions")):
             acceptance._network_checks(
                 {"MainPID": "4242"}, ssh_port=ports["ssh"], proxy_port=ports["proxy"],
-                metrics_port=ports["metrics"], state_reader=reader)
+                metrics_port=ports["metrics"], metrics_socket=metrics_socket,
+                metrics_user="lmv-test", state_reader=reader)
 
 
 if __name__ == "__main__":

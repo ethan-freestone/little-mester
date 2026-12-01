@@ -63,7 +63,7 @@ class ParentQemuArgvTests(unittest.TestCase):
                 for fd in fds:
                     os.close(fd)
         netdev = argv[argv.index("-netdev") + 1]
-        self.assertIn("guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:32129", netdev)
+        self.assertIn("guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:/run/little-mester-vm-metrics/metrics.sock", netdev)
         self.assertIn("restrict=on", netdev)
         self.assertNotIn("hostfwd=tcp:0.0.0.0", netdev)
 
@@ -90,6 +90,14 @@ class ParentQemuArgvTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 parent_qemu.build_user_netdev(**kwargs)
 
+    def test_guestfwd_metrics_socket_path_is_canonical_and_qemu_safe(self):
+        for path in ("relative.sock", "/", "/run/../tmp/metrics.sock",
+                     "/run/metrics,socket", "/run/metrics socket", "/" + "x" * 101):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                parent_qemu.build_user_netdev(
+                    ssh_port=22223, restricted=True, proxy_port=22224,
+                    metrics=True, metrics_socket=path)
+
     def test_fixed_system_argv_uses_verified_disk_and_seed_fdsets(self):
         with tempfile.TemporaryDirectory(prefix="system-qemu-fd-") as temporary:
             fds = self.open_singleton_fds(pathlib.Path(temporary))
@@ -115,7 +123,7 @@ class ParentQemuArgvTests(unittest.TestCase):
         self.assertIn("vhost-user-fs-pci,chardev=workspace,tag=workspace", " ".join(argv))
         self.assertEqual(argv[argv.index("-m") + 1], "4096")
         self.assertIn("size=4096M", " ".join(argv))
-        self.assertIn("guestfwd=tcp:10.0.2.100:19532-cmd:socat - TCP:127.0.0.1:32129", " ".join(argv))
+        self.assertIn("guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:/run/little-mester-vm-metrics/metrics.sock", " ".join(argv))
         with self.assertRaises(TypeError):
             parent_qemu.build_system_qemu_argv(
                 executable="/usr/bin/qemu-system-x86_64", disk_path="/safe/disk.qcow2",
@@ -134,7 +142,8 @@ class ParentQemuArgvTests(unittest.TestCase):
                     vm_name="little-mester-profile-dev",
                     virtiofs_socket="/run/little-mester-vm-profiles/dev/workspace/virtiofs.sock",
                     disk_fd=fds[0], base_fd=fds[1], seed_fd=fds[2], cpus=2,
-                    seed_mode=0o600, memory_mib=4096, metrics_port=22225)
+                    seed_mode=0o600, memory_mib=4096, metrics_port=22225,
+                    metrics_socket="/run/little-mester-vm-profiles/dev/vm/metrics.sock")
                 self.assertTrue(all(os.get_inheritable(fd) for fd in fds))
             finally:
                 for fd in fds:
@@ -153,7 +162,7 @@ class ParentQemuArgvTests(unittest.TestCase):
         self.assertIn("backing=profile-base-qcow2", joined)
         self.assertIn("drive=profile-overlay-qcow2", joined)
         self.assertIn("file=/dev/fdset/3,format=raw,if=none,id=cloud,readonly=on", joined)
-        self.assertIn("TCP:127.0.0.1:22225", joined)
+        self.assertIn("UNIX-CONNECT:/run/little-mester-vm-profiles/dev/vm/metrics.sock", joined)
         self.assertNotIn("/var/lib/little-mester-vm/profiles/dev/vm/disk.qcow2", joined)
         self.assertEqual(argv[argv.index("-m") + 1], "4096")
 

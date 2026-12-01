@@ -116,6 +116,17 @@ INSTALL_FILES = {
 # this authenticated inventory file after verifying and extracting those bytes.
 GENERATED_INSTALL_FILES = {"manifest.json": 0o444}
 INSTALL_RUNTIME_FILES = {**INSTALL_FILES, **GENERATED_INSTALL_FILES}
+INSTALL_STAGING_DIRECTORY = ".staging"
+INSTALL_COORDINATION_DIRECTORY = pathlib.Path("/run/little-mester-vm-control")
+INSTALL_MAINTENANCE_LOCK = INSTALL_COORDINATION_DIRECTORY / "maintenance.lock"
+
+
+def install_sha_lock(sha: str) -> pathlib.Path:
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError("runtime coordination lock requires a full commit SHA")
+    return INSTALL_COORDINATION_DIRECTORY / f"sha-{sha}.lock"
+
+
 INSTALL_DIRS = {
     "agent", "agent/opencode", "agent/opencode/plugins",
     "agent/opencode/plugins/little-mester-exit-confirm", "lib", "lib/vm", "scripts", "tools",

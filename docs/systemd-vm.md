@@ -17,12 +17,14 @@ smoke also obtain their QEMU machine, block, and network arguments from the
 same protected `parent-qemu.py` builder; CI retains its separate disposable
 lifecycle owner.
 
-The v3 guest's protected metrics display uses a fixed read-only host service:
-the systemd-owned sidecar listens only on `127.0.0.1:32129`, and the fixed
-QEMU user network forwards only guest `10.0.2.100:19532` to that loopback
-listener. The endpoint accepts only `GET /metrics` and bounded
-`GET /history?n=1..60`; it has no write routes and is not part of the egress
-proxy. The legacy parent does not load this v3-only plugin or mapping.
+The v3 guest's protected metrics display uses a read-only host service over a
+mode-0600 Unix socket owned by the VM service identity. QEMU's restricted
+`guestfwd` maps guest `10.0.2.100:19532` to that socket; no host TCP metrics
+listener is created. Named profiles use separate sockets and histories, and
+their QEMU unit waits for its own metrics socket to become ready. The endpoint
+accepts only `GET /metrics` and bounded `GET /history?n=1..60`; it has no write
+routes and is not part of the egress proxy. The legacy parent does not load this
+v3-only plugin or mapping.
 
 After the exact candidate is installed under `/opt/little-mester/v3/<commit>`,
 an owner may explicitly install the fixed account, units, sudoers file, config,

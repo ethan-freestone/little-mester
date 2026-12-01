@@ -1024,8 +1024,9 @@ substitute for that workflow.
   `22223–23222`, with the existing singleton port `22222` reserved. Allocation
   is serialized, recorded in the profile mapping and checked against existing
   listeners; a bind conflict refuses startup without silently reassigning.
-  Proxy and metrics endpoints use per-profile services and runtime port files;
-  QMP and virtiofs sockets use per-profile runtime directories. Profile unit
+  Proxy endpoints use per-profile services and runtime port files; metrics use
+  per-profile services, private Unix sockets, and separate histories. QMP and
+  virtiofs sockets use per-profile runtime directories. Profile unit
   names and system-account suffixes are manager-generated from the owner/profile
   identity, never accepted from CLI paths.
 - Profile account ownership is stable. VM/metrics and proxy processes use distinct

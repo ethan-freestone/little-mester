@@ -46,6 +46,7 @@ SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
 SYSTEM_WORKSPACE = load(
     "test_profile_control_system_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
+CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
 
 
 class RequestTests(unittest.TestCase):
@@ -581,6 +582,112 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertIn(f"MemoryMax={CONTROL._profile_cgroup_cap_bytes(instance)}\n", unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
+    def test_profile_metrics_unit_uses_only_its_private_unix_socket(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40,
+                                     vm_uid=410, vm_gid=411)
+        unit = CONTROL._expected_unit_text(instance, role="metrics").decode("ascii")
+        self.assertIn("RestrictAddressFamilies=AF_UNIX\n", unit)
+        self.assertIn(f"ReadWritePaths={instance.qmp_runtime}\n", unit)
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -B -I "
+                      f"{CONTROL.FIXED_HELPER} service metrics-ready dev\n", unit)
+        self.assertNotIn("AF_INET", unit)
+
+    def test_profile_metrics_ready_gate_connects_only_after_socket_identity_check(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-metrics-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            instance = SimpleNamespace(
+                name="dev", vm_user=owner.pw_name, qmp_runtime=path.parent,
+                metrics_socket=path, metrics_unit="profile-metrics.service",
+                vm_unit="profile-vm.service")
+            try:
+                with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.object(CONTROL, "_load_profile",
+                                        return_value=(None, {}, instance)),
+                      mock.patch.object(CONTROL, "_verify_unit_bytes") as verify_unit):
+                    CONTROL._service_metrics_ready("dev")
+                verify_unit.assert_called_once()
+            finally:
+                listener.close()
+
+    def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
+        compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
+                "profile-namespace-probe", "exec")
+        compile(CI_PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE,
+                "profile-workspace-process-probe", "exec")
+        compile(CI_PROFILE._PROFILE_WORKSPACE_NSENTER,
+                "profile-workspace-nsenter", "exec")
+        for required in (
+                "/proc/{pid}/root", "os.setgroups(groups)",
+                "client.connect(f\"/proc/self/fd/{root_fd}/{path}\")",
+                "shared immutable runtime manifest",
+                "workspace service cannot read only its assigned marker"):
+            self.assertIn(required, CI_PROFILE._PROFILE_NAMESPACE_PROBE)
+        for required in (
+                "os.readlink(\"/proc/self/ns/pid\")",
+                "os.open(f\"/proc/{peer_pid}/status\"",
+                "os.kill(peer_pid,0)", "--user\",\"--mount\",\"--pid"):
+            self.assertIn(required, CI_PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE
+                          + CI_PROFILE._PROFILE_WORKSPACE_NSENTER)
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        self.assertEqual(len(CI_PROFILE.profile_private_artifacts(instance)), 15)
+
+    def test_failed_workspace_marker_creation_removes_only_its_partial_fixture(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-marker-failure-") as temporary:
+            identifiers = iter((SimpleNamespace(hex="a" * 32),
+                                SimpleNamespace(hex="b" * 32)))
+            with (mock.patch.object(CI_PROFILE.uuid, "uuid4", side_effect=lambda: next(identifiers)),
+                  mock.patch.object(CI_PROFILE.os, "write",
+                                    side_effect=OSError("fixture write failure")),
+                  self.assertRaisesRegex(OSError, "fixture write failure")):
+                CI_PROFILE.create_workspace_marker(
+                    pathlib.Path(temporary), name="ci-profile", owner_uid=owner.pw_uid)
+            self.assertEqual(list(pathlib.Path(temporary).iterdir()), [])
+
+    def test_runtime_directory_initializer_waits_for_concurrent_metadata_publication(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-race-") as temporary:
+            root = pathlib.Path(temporary) / "profiles"
+            profile = root / "dev"
+            qmp = profile / "vm"
+            instance = SimpleNamespace(
+                name="dev", owner_uid=owner.pw_uid, vm_gid=900,
+                vm_user="lm-vm-dev", proxy_user="lm-vm-dev-proxy",
+                qmp_runtime=qmp, proxy_runtime=profile / "proxy",
+                workspace_runtime=profile / "workspace")
+            service = SimpleNamespace(pw_uid=901, pw_gid=900)
+            validation_calls = []
+
+            def create_runtime_path(path, *, mode, **_kwargs):
+                path.mkdir(mode=mode)
+                if path == qmp:
+                    raise CONTROL.Refused("concurrent creator published this path")
+
+            def validate_runtime_path(path, *, uid=0, gid=0, mode=None):
+                if path == qmp:
+                    validation_calls.append((uid, gid, mode))
+                    if len(validation_calls) == 1:
+                        raise CONTROL.Refused("creator is still applying exact metadata")
+                return os.lstat(path)
+
+            with (mock.patch.object(CONTROL, "RUNTIME_ROOT", root),
+                  mock.patch.object(CONTROL, "_profile_readiness_runtime",
+                                    return_value=pathlib.Path(temporary) / "readiness"),
+                  mock.patch.object(CONTROL, "_mkdir", side_effect=create_runtime_path),
+                  mock.patch.object(CONTROL, "_safe_root_dir", side_effect=validate_runtime_path),
+                  mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service),
+                  mock.patch.object(CONTROL, "time") as clock):
+                clock.sleep = mock.Mock()
+                CONTROL._ensure_runtime_dirs(instance)
+            self.assertEqual(len(validation_calls), 2)
+            clock.sleep.assert_called_once_with(0.01)
+            self.assertTrue(qmp.is_dir())
+
     def test_profile_workspace_unit_uses_minimal_root_and_narrow_nr_open_bind(self):
         instance = CONTROL._instance(
             "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
@@ -814,6 +921,31 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             self.assertTrue(path.exists())
             listener.close()
             CONTROL._cleanup_qmp_socket(instance)
+            self.assertFalse(path.exists())
+
+    def test_forced_stop_metrics_recovery_preserves_live_then_removes_only_owned_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-metrics-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "vm"
+            runtime.mkdir(mode=0o700)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o700)
+            path = runtime / "metrics.sock"
+            instance = SimpleNamespace(
+                vm_user=owner.pw_name, qmp_runtime=runtime, metrics_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile metrics socket"):
+                CONTROL._cleanup_metrics_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_metrics_socket(instance)
             self.assertFalse(path.exists())
 
     def test_forced_stop_workspace_recovery_preserves_live_socket_evidence(self):
@@ -2228,16 +2360,18 @@ class SignedBundleTests(unittest.TestCase):
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         return signature_path.read_bytes()
 
-    def verify(self, bundle: bytes, signature: bytes):
+    def verify(self, bundle: bytes, signature: bytes,
+               trust_key: pathlib.Path | None = None):
+        trust_key = self.public_key if trust_key is None else trust_key
         real_lstat = os.lstat
 
         def fake_lstat(path, *args, **kwargs):
-            if pathlib.Path(path) == self.public_key:
+            if pathlib.Path(path) == trust_key:
                 return os.stat_result((0o100644, 1, 1, 1, 0, 0, 0,
                                        0, 0, 0))
             return real_lstat(path, *args, **kwargs)
 
-        with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key),
+        with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_TRUST_KEY", trust_key),
               mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat)):
             return INSTALLER._verify_profile_control_bundle(bundle, signature)
 
@@ -2287,6 +2421,23 @@ class SignedBundleTests(unittest.TestCase):
                          INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
         self.assertEqual(payloads["systemd/little-mester-vm.service.d/95-profile-exclusion.conf"],
                          INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+
+    def test_committed_candidate_ci_bundle_passes_production_verifier(self):
+        result = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True)
+        candidate_sha = result.stdout.decode("ascii").strip()
+        _private_key, public_key, bundle_path, signature_path = CI_PROFILE.create_signed_bundle(
+            candidate_sha, self.directory)
+        bundle = bundle_path.read_bytes()
+        signature = signature_path.read_bytes()
+
+        payloads = self.verify(bundle, signature, trust_key=public_key)
+        self.assertEqual(set(payloads), set(INSTALLER.PROFILE_CONTROL_BUNDLE_FILES))
+        for relative, payload in payloads.items():
+            self.assertEqual(payload, CI_PROFILE.SINGLETON_CI.git_object_bytes(
+                candidate_sha, relative), relative)
 
     def test_tampered_signature_and_extra_tar_member_are_rejected(self):
         bundle = self.bundle()

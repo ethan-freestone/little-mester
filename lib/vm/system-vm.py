@@ -252,6 +252,54 @@ def _validate_runtime_directory(path: pathlib.Path = QMP_RUNTIME, *,
         raise Refused("QMP RuntimeDirectory must be private to the dedicated VM service identity")
 
 
+def _validate_metrics_socket(path: pathlib.Path, *, service_uid: int,
+                             service_gid: int) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise Refused("profile-private metrics socket is unavailable") from error
+    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != service_uid or info.st_gid != service_gid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise Refused("profile-private metrics socket identity or permissions are unsafe")
+
+
+def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0) -> None:
+    """Gate dependent QEMU startup on a live, private metrics socket."""
+    if (type(timeout_seconds) not in (int, float)
+            or not 0 < timeout_seconds <= 30):
+        raise Refused("metrics readiness deadline is outside its fixed bound")
+    try:
+        service = pwd.getpwnam(instance.vm_user)
+    except KeyError as error:
+        raise Refused("metrics service identity is unavailable") from error
+    if os.geteuid() != service.pw_uid or os.getegid() != service.pw_gid:
+        raise Refused("metrics readiness check must run as its service identity")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            _validate_metrics_socket(instance.metrics_socket,
+                                     service_uid=service.pw_uid,
+                                     service_gid=service.pw_gid)
+            peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                peer.settimeout(min(1.0, max(0.1, deadline-time.monotonic())))
+                peer.connect(str(instance.metrics_socket))
+            finally:
+                peer.close()
+            return
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ECONNREFUSED,
+                                   errno.EAGAIN, errno.EINTR):
+                raise Refused("private host metrics socket failed readiness validation") from error
+            time.sleep(0.05)
+        except Refused as error:
+            if "unavailable" not in str(error):
+                raise
+            time.sleep(0.05)
+    raise Refused("private host metrics socket did not become ready")
+
+
 def _qemu_process_context() -> str:
     """Return a short identity/capability snapshot for asset-open refusals."""
     fields: dict[str, str] = {}
@@ -500,6 +548,8 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
     try:
         if instance.qmp_socket.exists() or instance.qmp_socket.is_symlink():
             raise Refused("preserving pre-existing QMP socket evidence")
+        _validate_metrics_socket(instance.metrics_socket, service_uid=service.pw_uid,
+                                 service_gid=service.pw_gid)
     except OSError as error:
         raise Refused("private QMP runtime is inaccessible to its VM identity") from error
     proxy = read_proxy_port(instance.proxy_port)
@@ -541,7 +591,8 @@ def prepare_qemu_launch(instance=INSTANCE, *, profile_artifacts: dict | None = N
                              if instance.kind == "singleton" or instance.workspace_path is not None
                              else None),
             cpus=instance.cpus, memory_mib=instance.memory_mib,
-            metrics_port=instance.metrics_port)
+            metrics_port=instance.metrics_port,
+            metrics_socket=str(instance.metrics_socket))
         return argv, opened
     except BaseException:
         for fd in opened:
@@ -635,7 +686,7 @@ def exec_metrics(instance=INSTANCE, *, lock_fd: int | None = None) -> None:
     os.environ.clear()
     os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
                        "LANG": "C", "LC_ALL": "C",
-                       "LM_VM_METRICS_PORT": str(instance.metrics_port)})
+                       "LM_VM_METRICS_SOCKET": str(instance.metrics_socket)})
     if lock_fd is not None:
         os.set_inheritable(lock_fd, True)
     os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(metrics_path)])
@@ -1902,6 +1953,7 @@ def main() -> int:
     qmp = sub.add_parser("qmp-stop")
     qmp.add_argument("pid", type=int)
     sub.add_parser("proxy-ready")
+    sub.add_parser("metrics-ready")
     sub.add_parser("check")
     sub.add_parser("guest-ready")
     sub.add_parser("provision")
@@ -1917,6 +1969,9 @@ def main() -> int:
             return 0
         if args.action == "proxy-ready":
             _proxy_ready()
+            return 0
+        if args.action == "metrics-ready":
+            metrics_ready()
             return 0
         if args.action == "check":
             _argv, descriptors = prepare_qemu_launch()

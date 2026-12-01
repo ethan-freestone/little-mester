@@ -597,10 +597,11 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertNotIn("/workspace", unit)
         self.assertIn("RuntimeDirectoryMode=0750", unit)
 
-    def test_metrics_endpoint_is_loopback_only_and_get_only(self):
+    def test_metrics_endpoint_uses_a_private_unix_socket_and_get_only(self):
         source = (ROOT / "lib/vm/system-vm-metrics.py").read_text()
-        self.assertIn('HOST = "127.0.0.1"', source)
-        self.assertIn("PORT = 32129", source)
+        self.assertIn('DEFAULT_SOCKET = pathlib.Path("/run/little-mester-vm-metrics/metrics.sock")', source)
+        self.assertIn("address_family = socket.AF_UNIX", source)
+        self.assertIn("stat.S_IMODE(info.st_mode) != 0o600", source)
         self.assertIn('parsed.path == "/metrics"', source)
         self.assertIn('parsed.path == "/history"', source)
         self.assertIn("def do_POST", source)
@@ -617,7 +618,9 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn('"system-vm-metrics.py"',
                       (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn("code-update.lock", metrics)
-        self.assertIn("RestrictAddressFamilies=AF_INET", metrics)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX", metrics)
+        self.assertIn("RuntimeDirectoryMode=0700", metrics)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py metrics-ready", metrics)
         self.assertIn("ProtectSystem=strict", metrics)
         self.assertIn("DevicePolicy=closed", metrics)
         self.assertIn("DeviceAllow=/dev/nvidia0 rw", metrics)

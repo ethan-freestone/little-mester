@@ -7,6 +7,8 @@ after the fixed production installer has enrolled its unprivileged owner.
 
 from __future__ import annotations
 
+import hashlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -28,6 +30,8 @@ import uuid
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
+PROFILE_PEER_NAME = "ci-profile-peer"
+PROFILE_QUALIFICATION_NAMES = (PROFILE_NAME, PROFILE_PEER_NAME)
 TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -44,7 +48,8 @@ PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
 
 
 def load_module(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load fixed test policy: {path}")
     module = importlib.util.module_from_spec(spec)
@@ -54,6 +59,7 @@ def load_module(name: str, path: pathlib.Path):
 
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
+PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-install")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
@@ -170,14 +176,10 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     run(["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
          "-out", str(public_key)], timeout=15, capture_diagnostics=True)
 
-    entries = (
-        ("lib/vm/profile-control.py", 0o755),
-        ("lib/vm/profile-virtiofs-root.json", 0o644),
-        ("sudoers/little-mester-vm-profile-control", 0o440),
-    )
+    entries = PROFILE_INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
     with bundle_path.open("wb") as output:
         with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-            for relative, mode in entries:
+            for relative, (_destination, mode) in sorted(entries.items()):
                 payload = SINGLETON_CI.git_object_bytes(sha, relative)
                 info = tarfile.TarInfo(relative)
                 info.mode = mode
@@ -340,7 +342,8 @@ def verify_profile_network(instance) -> None:
     state = SINGLETON_CI.service_state(instance.vm_unit)
     SYSTEM_ACCEPTANCE._network_checks(
         state, ssh_port=instance.ssh_port, proxy_port=instance.proxy_port,
-        metrics_port=instance.metrics_port, proxy_unit=instance.proxy_unit,
+        metrics_port=instance.metrics_port, metrics_socket=str(instance.metrics_socket),
+        metrics_user=instance.vm_user, proxy_unit=instance.proxy_unit,
         state_reader=SINGLETON_CI.service_state)
 
 
@@ -403,9 +406,415 @@ def profile_metrics_identity(instance) -> tuple[str, int]:
     return payload["run_id"], payload["sequence"]
 
 
-def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
+def profile_metrics_history(instance) -> list[dict[str, object]]:
+    command = (
+        "python3 -I -c 'import json,urllib.request; "
+        "r=urllib.request.urlopen(\"http://10.0.2.100:19532/history?n=60\",timeout=3); "
+        "print(json.dumps(json.load(r),separators=(\",\",\":\")))'")
+    history = json.loads(profile_guest_ssh(instance, command))
+    require(isinstance(history, list) and history
+            and all(type(item) is dict for item in history),
+            "profile metrics history is empty or malformed")
+    return history
+
+
+def load_qualification_instance(name: str, owner_uid: int, sha: str):
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / name / "profile.json"
+    raw = SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024)
+    core = CONTROL._core()
+    try:
+        mapping = json.loads(raw)
+        instance = core.instance_from_mapping(
+            mapping, expected_name=name, expected_owner_uid=owner_uid, require_ready=True)
+    except (TypeError, ValueError, core.Refused) as error:
+        raise RuntimeError("installed profile mapping cannot derive its qualification instance") from error
+    require(mapping.get("runtime", {}).get("sha") == sha,
+            "qualification profile mapping differs from the candidate runtime SHA")
+    return mapping, instance
+
+
+def create_workspace_marker(workspace: pathlib.Path, *, name: str,
+                            owner_uid: int) -> tuple[str, str]:
+    owner = pwd.getpwuid(owner_uid)
+    filename = ".lm-a8-profile-isolation-" + uuid.uuid4().hex
+    value = f"{name}:{uuid.uuid4().hex}"
+    path = workspace / filename
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path, flags, 0o600)
+    identity = None
+    written = 0
+    payload = value.encode("ascii")
+    try:
+        created = os.fstat(fd)
+        identity = (created.st_dev, created.st_ino)
+        os.fchown(fd, owner_uid, owner.pw_gid)
+        os.fchmod(fd, 0o600)
+        while written < len(payload):
+            count = os.write(fd, payload[written:])
+            if count <= 0:
+                raise OSError("workspace isolation marker write made no progress")
+            written += count
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+            fd = -1
+        # If fixture creation itself fails, remove only the inode just
+        # created, with its expected owner/mode and exact written prefix.
+        if identity is not None:
+            try:
+                info = os.lstat(path)
+                if (stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                        and (info.st_dev, info.st_ino) == identity
+                        and info.st_uid == owner_uid and info.st_gid == owner.pw_gid
+                        and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                        and info.st_size == written):
+                    check_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        current = os.fstat(check_fd)
+                        content = os.read(check_fd, len(payload) + 1)
+                    finally:
+                        os.close(check_fd)
+                    current_path = os.lstat(path)
+                    if ((current.st_dev, current.st_ino) == identity
+                            and (current_path.st_dev, current_path.st_ino) == identity
+                            and content == payload[:written]
+                            and stat.S_ISREG(current_path.st_mode)
+                            and current_path.st_uid == owner_uid
+                            and current_path.st_gid == owner.pw_gid
+                            and stat.S_IMODE(current_path.st_mode) == 0o600
+                            and current_path.st_nlink == 1):
+                        os.unlink(path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return filename, value
+
+
+def remove_workspace_marker(workspace: pathlib.Path, marker: tuple[str, str],
+                            owner_uid: int) -> None:
+    owner = pwd.getpwuid(owner_uid)
+    path = workspace / marker[0]
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != owner_uid or info.st_gid != owner.pw_gid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or info.st_size != len(marker[1])):
+        raise RuntimeError("preserving changed workspace isolation marker")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = os.fstat(fd)
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or os.read(fd, len(marker[1]) + 1) != marker[1].encode("ascii")):
+            raise RuntimeError("preserving changed workspace isolation marker")
+    finally:
+        os.close(fd)
+    current = os.lstat(path)
+    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+            or not stat.S_ISREG(current.st_mode) or current.st_uid != owner_uid
+            or current.st_gid != owner.pw_gid or stat.S_IMODE(current.st_mode) != 0o600
+            or current.st_nlink != 1):
+        raise RuntimeError("workspace isolation marker changed during cleanup")
+    os.unlink(path)
+
+
+def profile_private_artifacts(instance) -> list[tuple[str, pathlib.Path, str]]:
+    """Enumerate only this fixture profile's private files, directories, and sockets."""
+    return [
+        ("mapping", instance.config_root / "profile.json", "file"),
+        ("config_directory", instance.config_root, "directory"),
+        ("disk", instance.disk, "file"),
+        ("seed", instance.seed, "file"),
+        ("host_private_key", instance.host_key, "file"),
+        ("host_public_key", pathlib.Path(str(instance.host_key) + ".pub"), "file"),
+        ("client_private_key", instance.control_key, "file"),
+        ("client_public_key", pathlib.Path(str(instance.control_key) + ".pub"), "file"),
+        ("known_hosts", instance.known_hosts, "file"),
+        ("qmp_socket", instance.qmp_socket, "socket"),
+        ("metrics_history_socket", instance.metrics_socket, "socket"),
+        ("proxy_port_file", instance.proxy_port_file, "file"),
+        ("workspace_socket", instance.workspace_socket, "socket"),
+        ("workspace_pid_file", pathlib.Path(str(instance.workspace_socket) + ".pid"), "file"),
+        ("workspace_directory", instance.workspace_path, "directory"),
+    ]
+
+
+def verify_private_artifacts_exist(instance) -> list[dict[str, str]]:
+    evidence = []
+    for label, path, expected_kind in profile_private_artifacts(instance):
+        if path is None:
+            raise RuntimeError(f"profile isolation fixture has no assigned {label}")
+        info = SINGLETON_CI.protected_path_lstat(path)
+        require(info is not None, f"profile isolation fixture is missing {label}")
+        observed_kind = ("socket" if stat.S_ISSOCK(info["mode"]) else
+                         "directory" if stat.S_ISDIR(info["mode"]) else
+                         "file" if stat.S_ISREG(info["mode"]) else "other")
+        require(observed_kind == expected_kind,
+                f"profile isolation artifact type differs for {label}")
+        evidence.append({"label": label, "kind": expected_kind})
+    return evidence
+
+
+_PROFILE_NAMESPACE_PROBE = r'''import errno,hashlib,json,os,socket,stat,sys
+pid=int(sys.argv[1]); uid=int(sys.argv[2]); gid=int(sys.argv[3])
+request=json.loads(sys.argv[4])
+if (not 1 < pid < 2**31 or not 1 <= uid < 2**32 or not 1 <= gid < 2**32
+        or type(request) is not dict
+        or set(request) != {"targets", "workspace_marker", "shared_runtime"}
+        or type(request["targets"]) is not list):
+ raise SystemExit("invalid fixed profile namespace probe input")
+status={}
+for line in open(f"/proc/{pid}/status", encoding="ascii"):
+ if ":" in line:
+  key,value=line.split(":",1); status[key]=value.split()
+if ("Uid" not in status or len(status["Uid"]) < 2 or int(status["Uid"][1]) != uid
+        or "Gid" not in status or len(status["Gid"]) < 2 or int(status["Gid"][1]) != gid):
+ raise SystemExit("target service process identity changed")
+groups=[int(value) for value in status.get("Groups", [])]
+if len(groups)>128 or any(not 0 <= group < 2**32 for group in groups):
+ raise SystemExit("target service supplementary groups are invalid")
+root_fd=os.open(f"/proc/{pid}/root", os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
+root_info=os.fstat(root_fd)
+if not stat.S_ISDIR(root_info.st_mode):
+ raise SystemExit("target process root is not a directory")
+os.setgroups(groups); os.setgid(gid); os.setuid(uid)
+def relative(value):
+ if (not isinstance(value,str) or not value.startswith("/") or "\0" in value
+        or ".." in value.split("/") or len(os.fsencode(value))>400):
+  raise SystemExit("unsafe fixed profile artifact path")
+ return value.lstrip("/")
+denied=[]
+for row in request["targets"]:
+ if type(row) is not dict or set(row)!={"label","path","kind"}:
+  raise SystemExit("malformed fixed profile artifact probe")
+ label=row["label"]; path=relative(row["path"]); kind=row["kind"]
+ try:
+  if kind=="socket":
+   client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+   try: client.settimeout(1); client.connect(f"/proc/self/fd/{root_fd}/{path}")
+   finally: client.close()
+  elif kind=="directory":
+   fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+   try: os.listdir(fd)
+   finally: os.close(fd)
+  elif kind=="file":
+   fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+   try: os.read(fd,1)
+   finally: os.close(fd)
+  else: raise SystemExit("unknown fixed profile artifact kind")
+ except OSError as error:
+  if error.errno not in (errno.EACCES,errno.EPERM,errno.ENOENT,errno.ENOTDIR):
+   raise SystemExit("artifact probe did not fail with an access denial")
+ else:
+  raise SystemExit("cross-profile private artifact was accessible")
+ denied.append(label)
+shared=request["shared_runtime"]
+shared_runtime=None
+if shared is not None:
+ if type(shared) is not dict or set(shared)!={"path","sha256"}:
+  raise SystemExit("malformed immutable shared-runtime probe")
+ shared_path=relative(shared["path"])
+ expected_digest=shared["sha256"]
+ if (not isinstance(expected_digest,str) or len(expected_digest)!=64
+        or any(character not in "0123456789abcdef" for character in expected_digest)):
+  raise SystemExit("invalid immutable shared-runtime digest")
+ fd=os.open(shared_path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+ try:
+  info=os.fstat(fd)
+  digest=hashlib.sha256()
+  content=bytearray()
+  while len(content)<=1048576:
+   chunk=os.read(fd,min(65536,1048577-len(content)))
+   if not chunk: break
+   content.extend(chunk); digest.update(chunk)
+ finally: os.close(fd)
+ if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_gid!=0
+        or stat.S_IMODE(info.st_mode)!=0o444 or info.st_nlink!=1
+        or len(content)>1048576 or digest.hexdigest()!=expected_digest):
+  raise SystemExit("shared immutable runtime manifest identity or bytes differ")
+ try:
+  fd=os.open(shared_path,os.O_WRONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+ except OSError as error:
+  if error.errno not in (errno.EACCES,errno.EPERM,errno.EROFS):
+   raise SystemExit("shared runtime write probe did not fail read-only")
+ else:
+  os.close(fd)
+  raise SystemExit("shared immutable runtime manifest is writable")
+ shared_runtime="read-only"
+marker=request["workspace_marker"]
+if marker is not None:
+ if type(marker) is not dict or set(marker)!={"path","value"}:
+  raise SystemExit("malformed workspace marker probe")
+ marker_path=relative(marker["path"])
+ fd=os.open(marker_path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+ try: observed=os.read(fd,256).decode("ascii")
+ finally: os.close(fd)
+ if observed != marker["value"]:
+  raise SystemExit("workspace service cannot read only its assigned marker")
+print(json.dumps({"denied":denied,"workspace_marker":"own-only" if marker else None,
+                  "shared_runtime":shared_runtime},
+                 sort_keys=True,separators=(",",":")))
+'''
+
+
+_PROFILE_WORKSPACE_PROCESS_PROBE = r'''import errno,json,os,sys
+peer_pid=int(sys.argv[1]); peer_namespace=sys.argv[2]
+if (os.getuid()!=1000 or os.getgid()!=1000
+        or os.readlink("/proc/self/ns/pid")==peer_namespace):
+ raise SystemExit("workspace process identity or PID namespace is not isolated")
+try:
+ fd=os.open(f"/proc/{peer_pid}/status",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+ os.close(fd)
+except OSError as error:
+ if error.errno not in (errno.EACCES,errno.EPERM,errno.ENOENT,errno.ESRCH):
+  raise SystemExit("peer process visibility probe did not fail with access denial")
+else:
+ raise SystemExit("workspace service can inspect another same-owner profile process")
+try:
+ os.kill(peer_pid,0)
+except OSError as error:
+ if error.errno not in (errno.EACCES,errno.EPERM,errno.ESRCH):
+  raise SystemExit("peer process signal probe did not fail with permission denial")
+else:
+ raise SystemExit("workspace service can signal another same-owner profile process")
+print(json.dumps({"peer_process_hidden":True,"peer_signal_blocked":True},
+                 sort_keys=True,separators=(",",":")))
+'''
+
+
+_PROFILE_WORKSPACE_NSENTER = r'''import os,stat,sys
+target=int(sys.argv[1]); peer_pid=int(sys.argv[2]); probe=sys.argv[3]
+if (not 1<target<2**31 or not 1<peer_pid<2**31
+        or not isinstance(probe,str) or len(probe)>8192):
+ raise SystemExit("invalid workspace process namespace probe input")
+executable="/usr/bin/nsenter"
+info=os.stat(executable,follow_symlinks=False)
+if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_gid!=0
+        or info.st_mode & (stat.S_IWGRP|stat.S_IWOTH)
+        or not os.access(executable,os.X_OK)):
+ raise SystemExit("fixed namespace entry helper is not root-controlled")
+peer_namespace=os.readlink(f"/proc/{peer_pid}/ns/pid")
+argv=[executable,"--target",str(target),"--user","--mount","--pid",
+      "--setgid","1000","--setuid","1000","--root","--wd","--",
+      "/usr/bin/python3","-I","-c",probe,str(peer_pid),peer_namespace]
+os.execv(executable,argv)
+'''
+
+
+def probe_service_namespace(instance, role: str, target_instance,
+                            *, workspace_marker: tuple[str, str] | None = None,
+                            peer_pid: int | None = None,
+                            shared_runtime: tuple[pathlib.Path, str] | None = None) -> None:
+    role_units = {"vm": instance.vm_unit, "metrics": instance.metrics_unit,
+                  "proxy": instance.proxy_unit, "workspace": instance.workspace_unit}
+    require(role in role_units, "unknown profile namespace probe role")
+    state = SINGLETON_CI.service_state(role_units[role])
+    pid = int(state.get("MainPID", "0"))
+    require(state.get("ActiveState") == "active" and pid > 1,
+            f"profile {role} unit is not active for cross-profile isolation probe")
+    if role == "proxy":
+        service = pwd.getpwnam(instance.proxy_user)
+    elif role == "workspace":
+        service = pwd.getpwuid(instance.owner_uid)
+    else:
+        service = pwd.getpwnam(instance.vm_user)
+    targets = [{"label": label, "path": str(path), "kind": kind}
+               for label, path, kind in profile_private_artifacts(target_instance)]
+    marker = (None if workspace_marker is None else
+              {"path": "/" + workspace_marker[0],
+               "value": workspace_marker[1]})
+    runtime = (None if shared_runtime is None else
+               {"path": str(shared_runtime[0]), "sha256": shared_runtime[1]})
+    payload = json.dumps({"targets": targets, "workspace_marker": marker,
+                          "shared_runtime": runtime},
+                         sort_keys=True, separators=(",", ":"))
+    result = run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                  _PROFILE_NAMESPACE_PROBE, str(pid), str(service.pw_uid),
+                  str(service.pw_gid), payload], timeout=20, capture_diagnostics=True)
+    try:
+        evidence = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"profile {role} namespace probe evidence is malformed") from error
+    require(type(evidence) is dict
+            and evidence.get("denied") == [row["label"] for row in targets]
+            and evidence.get("workspace_marker") == ("own-only" if marker else None)
+            and evidence.get("shared_runtime") == ("read-only" if runtime else None),
+            f"profile {role} namespace did not deny all peer-private artifacts")
+    if workspace_marker is not None:
+        require(role == "workspace" and peer_pid is not None and peer_pid > 1,
+                "same-owner process probe requires the live workspace service")
+        process_result = run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+             _PROFILE_WORKSPACE_NSENTER, str(pid), str(peer_pid),
+             _PROFILE_WORKSPACE_PROCESS_PROBE],
+            timeout=20, capture_diagnostics=True)
+        try:
+            process_evidence = json.loads(process_result.stdout)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError("same-owner workspace process evidence is malformed") from error
+        require(type(process_evidence) is dict
+                and process_evidence.get("peer_process_hidden") is True
+                and process_evidence.get("peer_signal_blocked") is True,
+                "workspace PID namespace did not deny same-owner peer process access")
+
+
+def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path,
+                                    second_workspace: pathlib.Path,
+                                    first_marker: tuple[str, str],
+                                    second_marker: tuple[str, str]) -> None:
+    require(first.name != second.name and first.vm_uid != second.vm_uid
+            and first.proxy_uid != second.proxy_uid
+            and first.runtime_sha == second.runtime_sha,
+            "cross-profile fixtures do not have distinct service identities and shared pinned code")
+    for instance in (first, second):
+        evidence = verify_private_artifacts_exist(instance)
+        require(len(evidence) == 15, "cross-profile fixture omitted a private artifact class")
+    runtime_manifest = CI_INSTALL_PARENT / first.runtime_sha / "manifest.json"
+    runtime_manifest_bytes = SINGLETON_CI.protected_file_bytes(
+        runtime_manifest, limit=1024 * 1024)
+    runtime_manifest_digest = hashlib.sha256(runtime_manifest_bytes).hexdigest()
+    for source, target, own_workspace, own_marker in (
+            (first, second, first_workspace, first_marker),
+            (second, first, second_workspace, second_marker)):
+        require(source.workspace_path == own_workspace,
+                "cross-profile workspace mapping differs from its exact fixture")
+        for role in ("vm", "metrics", "proxy"):
+            probe_service_namespace(
+                source, role, target,
+                shared_runtime=(runtime_manifest, runtime_manifest_digest))
+        peer_workspace_state = SINGLETON_CI.service_state(target.workspace_unit)
+        peer_workspace_pid = int(peer_workspace_state.get("MainPID", "0"))
+        probe_service_namespace(
+            source, "workspace", target,
+            workspace_marker=(own_marker[0], own_marker[1]),
+            peer_pid=peer_workspace_pid)
+    first_identity = profile_metrics_identity(first)
+    second_identity = profile_metrics_identity(second)
+    require(first_identity[0] != second_identity[0],
+            "simultaneously active profile metrics services share a run identity")
+    first_history = profile_metrics_history(first)
+    second_history = profile_metrics_history(second)
+    require(all(row.get("run_id") == first_identity[0] for row in first_history)
+            and all(row.get("run_id") == second_identity[0] for row in second_history)
+            and first_identity[0] not in {row.get("run_id") for row in second_history}
+            and second_identity[0] not in {row.get("run_id") for row in first_history},
+            "profile metrics history crossed its private service boundary")
+    print("profile_cross_isolation=PASS directions=both roles=vm,metrics,proxy,workspace "
+          "private_artifacts=15 metrics_history=isolated peer_process=hidden-and-unsignalable "
+          "same_sha_runtime=read-only", flush=True)
+
+
+def cleanup_profile(owner_uid: int, sha: str, *, name: str = PROFILE_NAME, reporter=None,
                     stage: Stage = Stage.PROFILE_FINAL_CLEANUP) -> None:
-    instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
+    instance = CONTROL._instance(name, owner_uid, sha)
     unit_root = pathlib.Path("/etc/systemd/system")
     unit_files = {unit_root / unit: SINGLETON_CI.protected_path_lstat(unit_root / unit)
                   for unit in (instance.vm_unit, instance.proxy_unit,
@@ -417,6 +826,7 @@ def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
             raise RuntimeError(f"preserving changed profile service unit during cleanup: {path}")
     workspace_pid_file = pathlib.Path(str(instance.workspace_socket) + ".pid")
     runtime_evidence = (instance.workspace_socket, workspace_pid_file,
+                        instance.metrics_socket,
                         instance.qmp_socket, instance.proxy_port_file)
     if all(info is None for info in unit_files.values()):
         for path in runtime_evidence:
@@ -428,7 +838,7 @@ def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
         owner = pwd.getpwuid(owner_uid)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
-        result = run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+        result = run([str(REPO / "lab"), "vm", "profile", "down", name],
             timeout=90, check=False, env=env, reporter=reporter, stage=stage,
             progress_interval=15 if reporter is not None else 0,
             progress=_profile_shutdown_progress(instance) if reporter is not None else None)
@@ -928,7 +1338,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                  "-n", "120", "-o", "short-iso"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
                 ("proxy-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.proxy_port}"]),
-                ("metrics-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.metrics_port}"]),
+                ("metrics-socket", ["/usr/bin/stat", "-c",
+                                     "%F %a %u:%g %h", "--", str(instance.metrics_socket)]),
             )
             for label, argv in commands:
                 try:
@@ -1010,6 +1421,7 @@ def qualification() -> None:
     owner = pwd.getpwuid(owner_uid)
     candidate = CI_INSTALL_PARENT / sha
     instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
+    peer_instance = CONTROL._instance(PROFILE_PEER_NAME, owner_uid, sha)
 
     paths = (
         TRUST_KEY, OWNER_RECORD, CONTROL_HELPER, CONTROL_SUDOERS,
@@ -1022,12 +1434,20 @@ def qualification() -> None:
         pathlib.Path("/etc/systemd/system") / instance.workspace_unit,
         pathlib.Path("/etc/systemd/system") / instance.metrics_unit,
         instance.workspace_dropin,
+        pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_PEER_NAME,
+        pathlib.Path("/var/lib/little-mester-vm/profiles") / PROFILE_PEER_NAME,
+        pathlib.Path("/etc/systemd/system") / peer_instance.vm_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.proxy_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.metrics_unit,
+        peer_instance.workspace_dropin,
         pathlib.Path("/var/lib/little-mester-vm/bases") / "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
     )
     for path in paths:
         assert_absent(path)
     assert_absent(candidate)
-    for username in (instance.vm_user, instance.proxy_user):
+    for username in (instance.vm_user, instance.proxy_user,
+                     peer_instance.vm_user, peer_instance.proxy_user):
         try:
             pwd.getpwnam(username)
         except KeyError:
@@ -1116,6 +1536,7 @@ def qualification() -> None:
                 == 64 * 1024**3,
                 "named profile did not publish a ready mapping pinned to the exact candidate")
         print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB", flush=True)
+        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
 
         # Independently start the installed workspace unit first. The protected
         # installer has created the real unit; only its fixed assignment helper
@@ -1167,6 +1588,7 @@ def qualification() -> None:
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("workspace", {}).get("path") == str(workspace),
                 "profile did not commit its exact requested workspace assignment")
+        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
         timed_run(Stage.PROFILE_STATUS,
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
@@ -1223,6 +1645,7 @@ def qualification() -> None:
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, progress=_profile_shutdown_progress(instance))
         require(SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
+                and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None
                 and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
                 and SINGLETON_CI.protected_path_lstat(
                     pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
@@ -1233,6 +1656,7 @@ def qualification() -> None:
                   timeout=1050, env=env, reporter=startup_timer,
                   stage=Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART, progress_interval=15,
                   progress=_profile_startup_progress(instance))
+        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
         verify_profile_network(instance)
         metrics_after = profile_metrics_identity(instance)
         require(metrics_after[0] != metrics_before[0],
@@ -1247,6 +1671,86 @@ def qualification() -> None:
                 "workspace fixture changed across forced-stop recovery")
         print("profile_forced_stop_recovery=PASS disk_marker=true workspace=true metrics_run_id_rotated=true",
               flush=True)
+
+        # Keep the first real VM up while a second profile with the same
+        # immutable runtime starts. Every role probes the other profile's
+        # installed private artifacts through the live process root, after
+        # dropping to that unit's actual UID, GID, and supplementary groups.
+        peer_workspace = pathlib.Path(tempfile.mkdtemp(
+            prefix="lm-profile-peer-workspace-", dir="/tmp"))
+        os.chmod(peer_workspace, 0o700)
+        peer_workspace_info = os.lstat(peer_workspace)
+        require(peer_workspace_info.st_uid == owner_uid
+                and stat.S_IMODE(peer_workspace_info.st_mode) == 0o700,
+                "peer workspace fixture has unsafe ownership or mode")
+        PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_install"
+        timed_run(Stage.PROFILE_INSTALL,
+                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
+                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+                  capture_diagnostics=True)
+        _peer_mapping, peer_instance = load_qualification_instance(
+            PROFILE_PEER_NAME, owner_uid, sha)
+        require(_peer_mapping.get("state") == "ready"
+                and _peer_mapping.get("transaction") is None,
+                "peer profile install did not publish a ready pinned mapping")
+        PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_start"
+        peer_startup_timer = STAGE_REPORTING.StageTimer()
+        with peer_startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
+            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_PEER_NAME,
+                 "--dir", str(peer_workspace)], timeout=1050, env=env,
+                 reporter=peer_startup_timer, stage=Stage.PROFILE_VM_START_READINESS,
+                 progress_interval=15, capture_diagnostics=True,
+                 progress=_profile_startup_progress(peer_instance))
+        peer_mapping, peer_instance = load_qualification_instance(
+            PROFILE_PEER_NAME, owner_uid, sha)
+        require(peer_mapping.get("workspace", {}).get("path") == str(peer_workspace),
+                "peer profile did not commit its exact workspace assignment")
+        verify_profile_network(peer_instance)
+        peer_workspace_evidence = verify_profile_workspace_service(
+            peer_instance, owner_uid, peer_workspace)
+        require(peer_workspace_evidence["unit"].get("ActiveState") == "active",
+                "peer profile workspace process did not reach its active installed unit")
+
+        first_marker = create_workspace_marker(
+            workspace, name=PROFILE_NAME, owner_uid=owner_uid)
+        peer_marker = None
+        try:
+            peer_marker = create_workspace_marker(
+                peer_workspace, name=PROFILE_PEER_NAME, owner_uid=owner_uid)
+            PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_probes"
+            qualify_cross_profile_isolation(
+                instance, peer_instance, workspace, peer_workspace,
+                first_marker, peer_marker)
+        finally:
+            marker_cleanup_errors = []
+            for marker_workspace, marker in (
+                    (workspace, first_marker), (peer_workspace, peer_marker)):
+                if marker is None:
+                    continue
+                try:
+                    remove_workspace_marker(marker_workspace, marker, owner_uid)
+                except BaseException as error:  # noqa: BLE001 - attempt both exact fixture cleanups
+                    marker_cleanup_errors.append(error)
+            if marker_cleanup_errors:
+                raise RuntimeError(
+                    f"workspace isolation marker cleanup failed for "
+                    f"{len(marker_cleanup_errors)} exact fixture(s)") from marker_cleanup_errors[0]
+
+        timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
+                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_PEER_NAME],
+                  timeout=90, env=env,
+                  progress=_profile_shutdown_progress(peer_instance))
+        peer_states = [SINGLETON_CI.service_state(unit).get("ActiveState")
+                       for unit in (peer_instance.vm_unit, peer_instance.proxy_unit,
+                                    peer_instance.workspace_unit, peer_instance.metrics_unit)]
+        require(all(state in ("inactive", "failed") for state in peer_states),
+                f"peer profile did not stop independently: {peer_states}")
+        require(SINGLETON_CI.service_state(instance.vm_unit).get("ActiveState") == "active",
+                "stopping the peer profile affected the first profile VM")
+        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
+        print("profile_peer_down=PASS primary_vm_remained_active=true persistent_state=retained",
+              flush=True)
+
         timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, progress=_profile_shutdown_progress(instance))
@@ -1267,7 +1771,8 @@ def qualification() -> None:
         require(SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
                 and SINGLETON_CI.protected_path_lstat(
                     pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
-                and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None,
+                and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
+                and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None,
                 "profile workspace socket/pid or QMP socket remained after down")
         require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
                 "profile down changed the assigned host workspace")
@@ -1284,10 +1789,18 @@ def main() -> int:
         print("profile qualification requires GITHUB_SHA", file=sys.stderr)
         return 2
     if sys.argv[1:] == ["--cleanup"]:
+        failures = []
         try:
             cleanup_timer = STAGE_REPORTING.StageTimer()
-            with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
+            for name in PROFILE_QUALIFICATION_NAMES:
+                try:
+                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                        cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
+                except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    failures.append(f"{name}:{type(error).__name__}:{detail}")
+            if failures:
+                raise RuntimeError("; ".join(failures))
             return 0
         except BaseException as error:  # noqa: BLE001 - cleanup is an explicit hosted gate
             detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
@@ -1312,14 +1825,15 @@ def main() -> int:
         return 1
     finally:
         if PROFILE_STARTED:
-            try:
-                cleanup_timer = STAGE_REPORTING.StageTimer()
-                with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                    cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
-            except BaseException as error:  # noqa: BLE001
-                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
-                      file=sys.stderr, flush=True)
+            cleanup_timer = STAGE_REPORTING.StageTimer()
+            for name in PROFILE_QUALIFICATION_NAMES:
+                try:
+                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                        cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
+                except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    print(f"profile_cleanup=FAIL name={name} error={type(error).__name__}: {detail}",
+                          file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

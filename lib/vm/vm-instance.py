@@ -74,6 +74,12 @@ class Instance:
         return self.proxy_runtime / "port"
 
     @property
+    def metrics_socket(self) -> pathlib.Path:
+        if self.kind == "singleton":
+            return pathlib.Path("/run/little-mester-vm-metrics/metrics.sock")
+        return self.qmp_runtime / "metrics.sock"
+
+    @property
     def workspace_socket(self) -> pathlib.Path:
         return self.workspace_runtime / "virtiofs.sock"
 
