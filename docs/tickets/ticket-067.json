@@ -8,17 +8,17 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-11-28T00:12:48.249Z",
+  "updated_at": "2026-12-01T19:18:00.000Z",
   "acceptance_criteria": [
     {
       "id": "A1",
       "text": "A profile has a validated identity and protected atomic metadata associating it with one complete immutable SHA-addressed runtime; missing/unsafe metadata fails closed.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A2",
       "text": "Each profile has isolated persistent state, workspace assignment, network endpoints, lifecycle units, metrics state and configuration. Every profile owns an independent sparse 64-GiB qcow2 overlay, seed and SSH identities; profiles share only verified immutable approved base-image bytes and same-SHA immutable runtime bytes. Reset/reprovision preserves other profiles and never shares writable disk state or credentials.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A3",
@@ -28,17 +28,17 @@
     {
       "id": "A4",
       "text": "Default profile behavior is stable; list/show/status expose profile identity, lifecycle and pinned revision without exposing internal paths or secrets.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A5",
       "text": "Start, stop, reassignment and explicit confirmed reset/removal of one profile do not affect others; concurrent operations are serialized per profile and concurrent runtime use is supported within resource limits.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A6",
       "text": "No general-purpose profile runtime update/migration is implemented; the metadata contract makes a future explicit profile-to-SHA update natural.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A7",
@@ -48,27 +48,27 @@
     {
       "id": "A8",
       "text": "Each profile has stable profile-scoped service identities and exact filesystem/socket permissions (the baseline prefers static non-login VM/metrics and proxy accounts; an alternative is allowed only if it preserves the same persistence, isolation, cleanup and test contract and is reviewed). Shared immutable runtime files are root-owned/read-only. The workspace-sharing service runs in the common control artifact’s root-owned minimal RootDirectory with only its assigned workspace and own socket bind, private PID view, no other host filesystem or same-owner process access, and no fallback. Actual cross-profile service tests prove VM/metrics, proxy and workspace service namespaces cannot access another profile’s private disk, seed, keys, config, sockets or metrics history.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A9",
       "text": "down stops all profile units/processes without deleting state. Reset/remove require exact TTY confirmation and a fully stopped, job-free profile; reset deletes only the v2 allowlist of disk/seed/SSH identity leaves, then commits state unprovisioned while preserving mapping/profile identity, runtime pin, approved base reference, allocations, service accounts/units and workspace assignment. up and guest-dependent operations refuse unprovisioned without mutation; the existing explicit install command reprovisions the same profile using retained identity, runtime/base pins, allocations, units and workspace (no remove/recreate), with a fresh provisioning generation. Remove uses durable phases for exact unit removal/reload, fixed profile state/config removal, verified generated account/group removal, then mapping unlink last. Interrupted removal accepts absent units only with durable intent/phase proof. Reset/remove preserve every workspace, installed runtime, other profile and permanently retained shared base. Idempotent journals, account markers, inode checks and interruption tests prevent partial recovery from deleting or reusing unowned state.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A10",
       "text": "Inventory reads SHA runtime children without following links, snapshots profile references including stopped/transitional mappings, and reports verified allocated size plus reference/liveness/unknown status without credentials. Prune is a separate read-only dry-run or exact-TTY-confirmed operation; it rescans under nonblocking locks, aborts on candidate/size changes, then atomically quarantines only valid manifest trees with zero references and no active/transitional units/shared locks before deleting outside the catalog lock. Partial deletion becomes unknown/incomplete and is never auto-retried. Unknown/legacy, staging, malformed, incomplete, referenced, busy or unscannable installs are retained; no persistent refcount DB or profile-state GC.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A11",
       "text": "Named profile VMs can run concurrently within a race-safe host-memory admission budget using real MemTotal/MemAvailable, each active profile cgroup’s unused memory.max-minus-memory.current headroom, and configured profile caps. Admission covers the requested full cgroup cap plus existing profile headroom and a host reserve, and verifies total profile caps against MemTotal. The fixed #20 singleton is mutually exclusive with named profile units through four minimal manifest-owned additive guards installed by the common signed artifact and the common nonblocking shared/exclusive admission lock; refusals name blockers. Base units/runtime/disk/credentials are not replaced or capped, and no singleton workspace check or new singleton resource cap is added. The distinct feat/vm-approach development VM remains usable concurrently with profiles; no code, unit, state, cgroup cap or lifecycle route for it is changed.",
-      "status": "pending"
+      "status": "in-progress"
     },
     {
       "id": "A12",
       "text": "The reviewed v2 contract is implemented as a closed mapping/resource schema and production parser: v1/unknown mappings reject before effects without migration; a v2 ready mapping proves verified base, sparse 64-GiB overlay, seed and coherent independent SSH artifacts; reset truthfully yields unprovisioned; explicit install reprovisions the same profile without resolving checkout HEAD or changing identity/pins/allocations/workspace; the fixed singleton and legacy development VM remain unaffected; runtime inventory/prune remains required and separate from permanent base retention.",
-      "status": "pending"
+      "status": "in-progress"
     }
   ],
   "tests": {
@@ -124,7 +124,17 @@
       "RuntimeManifestTests.test_rejects_unsorted_duplicate_missing_and_unsafe_inventory",
       "PinnedRuntimeTests.test_profiles_select_independent_sha_roots_without_checkout_resolution",
       "PinnedRuntimeTests.test_rejects_missing_files_symlinks_and_wrong_modes",
-      "PinnedRuntimeTests.test_rejects_modified_runtime_digest_and_extra_inventory_path"
+      "PinnedRuntimeTests.test_rejects_modified_runtime_digest_and_extra_inventory_path",
+      "ControlTransactionTests.test_control_journal_is_sealed_before_any_target_publication",
+      "ControlTransactionTests.test_recovery_accepts_exact_prior_or_candidate_and_rejects_drift",
+      "ControlTransactionTests.test_signed_transaction_marker_binds_operation_sha_and_journal_identity",
+      "ControlTransactionTests.test_directory_chain_rejects_symlinks_and_group_writable_components",
+      "ControlTransactionTests.test_recovery_accepts_journaled_publishing_phase",
+      "ControlTransactionTests.test_all_absent_recovery_accepts_only_transaction_owned_guard_stages",
+      "CodeUpdateTransactionTests.test_new_schema_durably_binds_fixed_system_transaction_identity",
+      "Focused local suites: vm-profile-control 73 PASS; vm-code-update-transaction 25 PASS, 1 SKIP; vm-owner-acceptance 76 PASS; profile-control-core 12 PASS; vm-systemd 110 PASS, 1 SKIP; ci-kvm-system-unit 116 PASS; vm-profile-install-smoke 2 PASS (2026-12-01).",
+      "Hosted KVM/virtiofsd retest remains blocked: virtiofsd is unavailable locally; hosted run 46659420834 failed and logs/artifacts were inaccessible.",
+      "Release-signed bootstrap artifact and enrolled public key are absent from this checkout; public bootstrap/control-update route remains unverified and no trust path was invented."
     ]
   },
   "models_used": []

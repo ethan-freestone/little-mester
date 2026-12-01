@@ -64,6 +64,30 @@ def cloud_init_result(status, *, return_code=0, extended_status=None,
 
 
 class SystemdPolicyTests(unittest.TestCase):
+    def test_static_fixed_layout_accepts_only_a_truly_absent_workspace_assignment(self):
+        policy = SimpleNamespace(ASSIGNMENT=pathlib.Path("/absent/workspace.json"),
+                                 read_assignment=mock.Mock())
+        with mock.patch.object(acceptance.os, "lstat", side_effect=FileNotFoundError):
+            self.assertIsNone(acceptance._optional_workspace_assignment(
+                policy, uid=1000, required=False))
+            with self.assertRaisesRegex(acceptance.AcceptanceError,
+                                        "requires an explicit fixed-system workspace assignment"):
+                acceptance._optional_workspace_assignment(policy, uid=1000, required=True)
+        policy.read_assignment.assert_not_called()
+
+    def test_static_fixed_layout_rejects_malformed_or_uninspectable_workspace_assignment(self):
+        policy = SimpleNamespace(
+            ASSIGNMENT=pathlib.Path("/tmp/workspace.json"), Refused=RuntimeError,
+            read_assignment=mock.Mock(side_effect=RuntimeError("unsafe")))
+        with (mock.patch.object(acceptance.os, "lstat", return_value=object()),
+              self.assertRaisesRegex(acceptance.AcceptanceError,
+                                     "assignment is unavailable or invalid")):
+            acceptance._optional_workspace_assignment(policy, uid=1000, required=False)
+        with (mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError),
+              self.assertRaisesRegex(acceptance.AcceptanceError,
+                                     "cannot be inspected safely")):
+            acceptance._optional_workspace_assignment(policy, uid=1000, required=False)
+
     def test_system_installer_migrates_only_the_exact_legacy_state_directory(self):
         state = system_installer.VM_STATE_DIRECTORY
         self.assertEqual(vm.STATE_DIRECTORY_MODE, system_installer.VM_STATE_DIRECTORY_MODE)
@@ -866,8 +890,10 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("if entry[0] != VM_STATE_DIRECTORY", installer)
         update = installer[installer.index("def update_code_only("):
                            installer.index("def rollback_code_only(")]
-        self.assertLess(update.index("_write_marker()"),
-                        update.index("_install_directories(managed)"))
+        self.assertLess(update.index("_write_transaction_marker(marker)"),
+                        update.index("_install_transaction_guards(root"))
+        self.assertLess(update.index('_take_profile_control_lock(\n        "maintenance.lock"'),
+                        update.index("_ensure_code_update_lock(control_gid)"))
         self.assertIn("--update-code-only", installer)
         self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py"', installer)
         self.assertEqual(system_installer.FILES["lib/vm/executable-policy.py"],

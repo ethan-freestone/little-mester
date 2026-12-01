@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-import os
-import pathlib
 import grp
+import hashlib
 import importlib.util
 import ipaddress
 import json
+import os
+import pathlib
 import pwd
 import re
 import shlex
@@ -19,7 +20,6 @@ import sys
 import tempfile
 import time
 import uuid
-
 
 UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
@@ -49,6 +49,16 @@ _FIXED_GUARD_PATHS = {
     for unit in SYSTEM_UNITS
 }
 _WORKSPACE_DROPIN_PATH = "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"
+_CONTROL_MANIFEST_PATH = "/usr/libexec/little-mester-vm/control-manifest.json"
+_PROFILE_CONTROL_HELPER = "/usr/libexec/little-mester-vm/profile-control"
+_PROFILE_CONTROL_API = 3
+_PROFILE_GUARD_PATHS = {
+    unit: f"/etc/systemd/system/{unit}.d/95-profile-exclusion.conf"
+    for unit in SYSTEM_UNITS
+}
+_PROFILE_GUARD_BYTES = (
+    b"[Service]\nExecStartPre=+/usr/bin/python3 -I "
+    b"/usr/libexec/little-mester-vm/profile-control singleton-start-guard\n")
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 DISK = "/var/lib/little-mester-vm/disk.qcow2"
 GUEST_PERSISTENCE_STATE = "/home/mester/.local/state"
@@ -643,7 +653,111 @@ def render_workspace_unit_template(payload: bytes, *, owner: str, owner_group: s
     return payload
 
 
-def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str, str]]:
+def _control_manifest_guard_state() -> bool:
+    manifest_path = pathlib.Path(_CONTROL_MANIFEST_PATH)
+    try:
+        manifest_fd = os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        if any(pathlib.Path(path).exists() or pathlib.Path(path).is_symlink()
+               for path in _PROFILE_GUARD_PATHS.values()):
+            raise AcceptanceError("profile exclusion guard exists without its signed manifest")
+        return False
+    except OSError as error:
+        raise AcceptanceError("profile exclusion manifest is unsafe or unavailable") from error
+    try:
+        info = os.fstat(manifest_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                or info.st_size > 16384):
+            raise AcceptanceError("profile exclusion manifest has unsafe metadata")
+        raw = bytearray()
+        while block := os.read(manifest_fd, 4096):
+            raw.extend(block)
+            if len(raw) > 16384:
+                raise AcceptanceError("profile exclusion manifest exceeds its fixed bound")
+        current = os.stat(manifest_path, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise AcceptanceError("profile exclusion manifest changed during verification")
+    finally:
+        os.close(manifest_fd)
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise AcceptanceError("profile exclusion manifest has duplicate keys")
+            result[key] = value
+        return result
+
+    try:
+        manifest = json.loads(bytes(raw), object_pairs_hook=unique_pairs)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise AcceptanceError("profile exclusion manifest is malformed") from error
+
+    def read_asset(path: pathlib.Path, *, mode: int, limit: int) -> bytes:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            raise AcceptanceError(f"protected profile guard asset is unavailable: {path.name}") from error
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                    or info.st_size > limit):
+                raise AcceptanceError(f"protected profile guard asset is unsafe: {path.name}")
+            data = bytearray()
+            while block := os.read(fd, min(4096, limit + 1 - len(data))):
+                data.extend(block)
+                if len(data) > limit:
+                    raise AcceptanceError(f"protected profile guard asset is oversized: {path.name}")
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise AcceptanceError(f"protected profile guard asset changed: {path.name}")
+            return bytes(data)
+        finally:
+            os.close(fd)
+
+    helper_bytes = read_asset(pathlib.Path(_PROFILE_CONTROL_HELPER), mode=0o755, limit=2 * 1024 * 1024)
+    helper_digest = hashlib.sha256(helper_bytes).hexdigest()
+    guard_digest = hashlib.sha256(_PROFILE_GUARD_BYTES).hexdigest()
+    expected = {
+        "schema_version": 1,
+        "helper_api": _PROFILE_CONTROL_API,
+        "helper": {"path": _PROFILE_CONTROL_HELPER, "sha256": helper_digest},
+        "guards": {
+            unit: {"path": path, "sha256": guard_digest}
+            for unit, path in sorted(_PROFILE_GUARD_PATHS.items())
+        },
+    }
+    if manifest != expected:
+        raise AcceptanceError("profile exclusion manifest does not bind the installed helper and four guards")
+    for path in _PROFILE_GUARD_PATHS.values():
+        actual = read_asset(pathlib.Path(path), mode=0o644, limit=4096)
+        if actual != _PROFILE_GUARD_BYTES or hashlib.sha256(actual).hexdigest() != guard_digest:
+            raise AcceptanceError("profile exclusion guard differs from its signed manifest")
+    return True
+
+
+def _optional_workspace_assignment(workspace_policy, *, uid: int,
+                                   required: bool):
+    """Allow only a truly absent assignment for static, stopped layout checks."""
+    try:
+        os.lstat(workspace_policy.ASSIGNMENT)
+    except FileNotFoundError:
+        if required:
+            raise AcceptanceError(
+                "owner acceptance requires an explicit fixed-system workspace assignment")
+        return None
+    except OSError as error:
+        raise AcceptanceError("workspace assignment cannot be inspected safely") from error
+    try:
+        return workspace_policy.read_assignment(workspace_policy.ASSIGNMENT, uid=uid)
+    except (workspace_policy.Refused, OSError) as error:
+        raise AcceptanceError("workspace assignment is unavailable or invalid") from error
+
+
+def verify(root: pathlib.Path, progress=None, *,
+           require_workspace: bool = False) -> tuple[dict[str, str], dict[str, str]]:
     """Read-only verification: never starts, stops, installs, or repairs anything."""
     manager = run(["/usr/bin/systemctl", "show", "--property=Version", "--value"], timeout=5)
     if not manager.stdout.strip():
@@ -734,7 +848,9 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
     workspace_policy = importlib.util.module_from_spec(workspace_spec)
     sys.modules[workspace_spec.name] = workspace_policy
     workspace_spec.loader.exec_module(workspace_policy)
-    assignment = workspace_policy.read_assignment(workspace_policy.ASSIGNMENT, uid=os.getuid())
+    assignment = _optional_workspace_assignment(
+        workspace_policy, uid=os.getuid(), required=require_workspace)
+    profile_guard_installed = _control_manifest_guard_state()
     properties = {}
     property_errors = {}
     for unit in SYSTEM_UNITS:
@@ -764,31 +880,39 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
               "locked-service"]
     expected_qemu_command = [*helper, "qemu"]
     expected_proxy = [*helper, "proxy"]
-    owner_account = pwd.getpwuid(assignment.uid)
+    owner_account = pwd.getpwuid(os.getuid() if assignment is None else assignment.uid)
     owner_name = owner_account.pw_name
     expected_workspace = [*helper, "workspace", f"--owner={owner_name}"]
     expected_metrics = [*helper, "metrics"]
     guard_command = ["/usr/bin/flock", "--shared", "--nonblock",
                      "/etc/little-mester-vm/code-update.lock", "/usr/bin/true"]
+    profile_guard_command = ["/usr/bin/python3", "-I", _PROFILE_CONTROL_HELPER,
+                             "singleton-start-guard"]
+    expected_pre = (["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "check"],
+                    guard_command)
+    expected_component_pre = (guard_command,)
+    if profile_guard_installed:
+        expected_pre = (*expected_pre, profile_guard_command)
+        expected_component_pre = (*expected_component_pre, profile_guard_command)
     expected_unit_commands = {
         "ExecStart": expected_qemu_command,
-        "ExecStartPre": (["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "check"],
-                          guard_command),
+        "ExecStartPre": expected_pre,
         "ExecStartPost": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "guest-ready"],
         "ExecStop": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "qmp-stop", "$MAINPID"],
     }
     expected_proxy_commands = {
         "ExecStart": expected_proxy,
-        "ExecStartPre": (guard_command,),
+        "ExecStartPre": expected_component_pre,
         "ExecStartPost": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "proxy-ready"],
     }
     expected_workspace_commands = {
         "ExecStart": expected_workspace,
-        "ExecStartPre": (guard_command,),
+        "ExecStartPre": expected_component_pre,
         "ExecStartPost": ["/usr/bin/python3", "-I",
                           "/usr/lib/little-mester-vm/system-vm-workspace.py", "socket-permissions"],
     }
-    expected_metrics_commands = {"ExecStart": expected_metrics, "ExecStartPre": (guard_command,)}
+    expected_metrics_commands = {"ExecStart": expected_metrics,
+                                 "ExecStartPre": expected_component_pre}
 
     expected_dropins = {
         UNIT: "/etc/systemd/system/little-mester-vm.service.d/90-code-update-guard.conf",
@@ -823,15 +947,14 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
         compare(unit, "FragmentPath", "fixed fragment path",
                 unit_values.get("FragmentPath", ""),
                 unit_values.get("FragmentPath") == _FIXED_FRAGMENT_PATHS[unit])
-        if unit == WORKSPACE_UNIT:
-            expected_workspace_dropins = {workspace_dropin, expected_dropins[unit]}
-            compare(unit, "DropInPaths", "exact assignment and guard drop-ins",
-                    unit_values.get("DropInPaths", ""),
-                    set(unit_values.get("DropInPaths", "").split()) == expected_workspace_dropins)
-        else:
-            compare(unit, "DropInPaths", "contains fixed guard drop-in",
-                    unit_values.get("DropInPaths", ""),
-                    expected_dropins[unit] in unit_values.get("DropInPaths", "").split())
+        expected_unit_dropins = {expected_dropins[unit]}
+        if profile_guard_installed:
+            expected_unit_dropins.add(_PROFILE_GUARD_PATHS[unit])
+        if unit == WORKSPACE_UNIT and assignment is not None:
+            expected_unit_dropins.add(workspace_dropin)
+        compare(unit, "DropInPaths", "exact manifest-bound drop-in set",
+                unit_values.get("DropInPaths", ""),
+                set(unit_values.get("DropInPaths", "").split()) == expected_unit_dropins)
         compare(unit, "Conditions", "effective negated maintenance-marker condition",
                 condition_states[unit], condition_states[unit] == "present")
         compare(unit, "NeedDaemonReload", "no", unit_values.get("NeedDaemonReload", ""),
@@ -903,10 +1026,18 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
             compare(WORKSPACE_UNIT, property_name, expected,
                     workspace_properties.get(property_name, ""), matches)
         bind_value = workspace_properties.get("BindPaths", "")
-        bind_matches = workspace_policy.effective_bind_paths_match(
-            bind_value, assignment.path, workspace_policy.SHARE_DIR)
-        compare(WORKSPACE_UNIT, "BindPaths", "assigned source to fixed share (rbind)",
-                bind_value, bind_matches)
+        if assignment is None:
+            bind_matches = bind_value in ("", "-")
+            compare(WORKSPACE_UNIT, "BindPaths", "no workspace bind without an assignment",
+                    bind_value, bind_matches)
+            if states[2].get("ActiveState") != "inactive":
+                compare(WORKSPACE_UNIT, "ActiveState", "inactive without an assignment",
+                        states[2].get("ActiveState", ""), False)
+        else:
+            bind_matches = workspace_policy.effective_bind_paths_match(
+                bind_value, assignment.path, workspace_policy.SHARE_DIR)
+            compare(WORKSPACE_UNIT, "BindPaths", "assigned source to fixed share (rbind)",
+                    bind_value, bind_matches)
 
     if METRICS_UNIT in unit_properties:
         for name, expected in (("User", "lm-vm"), ("Group", "lm-vm"),
@@ -917,18 +1048,31 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
             compare(METRICS_UNIT, name, expected, observed, observed == expected)
 
     dropin = pathlib.Path(workspace_dropin)
-    try:
-        dropin_info = os.lstat(dropin)
-        dropin_matches = (stat.S_ISREG(dropin_info.st_mode) and not stat.S_ISLNK(dropin_info.st_mode)
-                          and dropin_info.st_uid == 0 and stat.S_IMODE(dropin_info.st_mode) == 0o644
-                          and dropin_info.st_nlink == 1
-                          and dropin.read_bytes()
-                          == workspace_policy._systemd_bind_path(assignment.path).encode("utf-8"))
-    except OSError:
-        dropin_matches = False
+    if assignment is None:
+        try:
+            os.lstat(dropin)
+        except FileNotFoundError:
+            dropin_matches = True
+        except OSError:
+            dropin_matches = False
+        else:
+            dropin_matches = False
+    else:
+        try:
+            dropin_info = os.lstat(dropin)
+            dropin_matches = (stat.S_ISREG(dropin_info.st_mode)
+                              and not stat.S_ISLNK(dropin_info.st_mode)
+                              and dropin_info.st_uid == 0
+                              and stat.S_IMODE(dropin_info.st_mode) == 0o644
+                              and dropin_info.st_nlink == 1
+                              and dropin.read_bytes()
+                              == workspace_policy._systemd_bind_path(assignment.path).encode("utf-8"))
+        except OSError:
+            dropin_matches = False
     if not dropin_matches:
         compare(WORKSPACE_UNIT, "BindPaths", "exact protected assignment drop-in",
-                "unavailable or differs from assigned bind", False)
+                "unexpected, unavailable, or differs from assignment",
+                False)
 
     if mismatches:
         raise AcceptanceError(
@@ -1244,7 +1388,7 @@ def _require_normal_stop(timeout: int = 30) -> None:
 
 def accept(root: pathlib.Path, progress=None) -> int:
     timer = StageTimer()
-    initial_vm, initial_proxy = verify(root, progress=progress)
+    initial_vm, initial_proxy = verify(root, progress=progress, require_workspace=True)
     vm_running = _initial_running_state(initial_vm, initial_proxy)
     sys.dont_write_bytecode = True
     _lifecycle_preflight(root)

@@ -1924,9 +1924,18 @@ class OwnerAcceptanceTests(unittest.TestCase):
         worker = acceptance.INSTALL_WORKER
         substitutions = (
             ('or os.geteuid() != 0', 'or False'),
+            ('os.open("/run",', 'os.open(os.path.join(sys.argv[4], "run"),'),
+            ('if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
+             'if False:'),
+            ('if (control_info.st_uid != 0 or control_info.st_gid != 0\n'
+             '        or stat.S_IMODE(control_info.st_mode) != 0o755):', 'if False:'),
             ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
-            ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):', 'if False:'),
-            ('os.fchown(child, 0, 0)', 'pass'),
+             ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):', 'if False:'),
+             ('os.fchown(child, 0, 0)', 'pass'),
+             ('os.fchown(lock_fd, 0, 0)', 'pass'),
+             ('if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0\n'
+              '            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode\n'
+              '            or lock_info.st_nlink != 1 or lock_info.st_size != 0):', 'if False:'),
             (
                 'if info.st_uid != 0:\n            failures.append("uid-not-root")',
                 'if False:\n            failures.append("uid-not-root")',
@@ -1938,6 +1947,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="lm-install-worker-") as temporary:
             root = pathlib.Path(temporary)
+            (root / "run").mkdir()
             protected = root / "opt/little-mester/v3"
             protected.mkdir(parents=True)
             (root / "opt").chmod(0o755)
@@ -1958,6 +1968,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="lm-install-worker-link-") as temporary:
             root = pathlib.Path(temporary)
+            (root / "run").mkdir()
             (root / "opt").mkdir()
             (root / "opt").chmod(0o755)
             (root / "opt/little-mester").symlink_to(root / "elsewhere")
@@ -2014,6 +2025,11 @@ class OwnerAcceptanceTests(unittest.TestCase):
         worker = acceptance.INSTALL_WORKER
         substitutions = (
             ('or os.geteuid() != 0', 'or False'),
+            ('os.open("/run",', 'os.open(os.path.join(sys.argv[4], "run"),'),
+            ('if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
+             'if False:'),
+            ('if (control_info.st_uid != 0 or control_info.st_gid != 0\n'
+             '        or stat.S_IMODE(control_info.st_mode) != 0o755):', 'if False:'),
             ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
             ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):', 'if False:'),
             (
@@ -2022,6 +2038,14 @@ class OwnerAcceptanceTests(unittest.TestCase):
             ),
             ('os.fchown(child, 0, 0)', 'pass'),
             ('os.fchown(target, 0, 0)', 'pass'),
+            ('os.fchown(lock_fd, 0, 0)', 'pass'),
+            ('os.fchown(manifest_fd, 0, 0)', 'pass'),
+            ('if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0\n'
+             '            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode\n'
+             '            or lock_info.st_nlink != 1 or lock_info.st_size != 0):', 'if False:'),
+            ('if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)\n'
+             '            or stage_info.st_uid != 0 or stage_info.st_gid != 0\n'
+             '            or stat.S_IMODE(stage_info.st_mode) != 0o700):', 'if False:'),
             ('os.fchown(next_fd, 0, 0)', 'pass'),
             ('os.fchown(stream.fileno(), 0, 0)', 'pass'),
         )
@@ -2029,6 +2053,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
             self.assertIn(original, worker)
             worker = worker.replace(original, replacement, 1)
         with tempfile.TemporaryDirectory() as temporary:
+            pathlib.Path(temporary, "run").mkdir()
             for prefix in ("/prefix-one", "/prefix-two"):
                 with self.subTest(prefix=prefix):
                     installed = subprocess.run(
@@ -2042,7 +2067,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                     self.assertEqual(installed.stdout, b"PINNED_INSTALL_CREATED\n")
                     target = pathlib.Path(temporary) / prefix.lstrip("/") / "v3" / head
                     observed = {path.relative_to(target).as_posix() for path in target.rglob("*")}
-                    self.assertEqual(observed, expected)
+                    self.assertEqual(observed, expected | {"manifest.json"})
                     for name, mode in manifest["files"].items():
                         self.assertEqual(stat.S_IMODE(os.lstat(target / name).st_mode), mode)
                     if prefix == "/prefix-one":

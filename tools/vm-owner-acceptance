@@ -336,6 +336,78 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
     return result.returncode
 
 
+def owner_profiles(operation: str, name: str | None = None) -> int:
+    if operation not in ("list", "show") or (operation == "show") != (name is not None):
+        raise GateError("BLOCKED", "invalid named-profile catalog operation")
+    request = {"schema_version": 1,
+               "operation": "profiles-list" if operation == "list" else "profiles-show"}
+    if name is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+            raise GateError("BLOCKED", "profile name is outside the fixed grammar")
+        request["name"] = name
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=clean_env(), check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "could not read the protected profile catalog")
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected profile catalog response is malformed") from error
+    print(json.dumps(response, sort_keys=True, indent=2))
+    return 0
+
+
+def owner_runtime_operation(operation: str, *, dry_run: bool = False) -> int:
+    if operation not in ("installations", "prune") or (dry_run and operation != "prune"):
+        raise GateError("BLOCKED", "invalid runtime inventory/prune operation")
+    if operation == "prune" and not dry_run:
+        request_operation = "runtime-prune"
+    elif operation == "prune":
+        request_operation = "runtime-prune-dry-run"
+    else:
+        request_operation = "runtime-inventory"
+    payload = (json.dumps({"schema_version": 1, "operation": request_operation},
+                          sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    command = [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)]
+    if request_operation == "runtime-prune":
+        result = subprocess.run(command, input=payload, env=clean_env(), check=False)
+        if result.returncode:
+            raise GateError("BLOCKED", "protected runtime pruning was refused")
+        return 0
+    result = subprocess.run(command, input=payload, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=clean_env(), check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "protected runtime inventory was refused")
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected runtime inventory response is malformed") from error
+    if operation == "installations":
+        print("SHA                                      REFERENCE          INTEGRITY          LIVENESS  ALLOCATED BYTES  PROFILES")
+        for row in response.get("runtimes", []):
+            name = row.get("sha", row.get("name", "unknown"))
+            profiles = ",".join(row.get("profiles", [])) or "-"
+            size = row.get("allocated_bytes")
+            print(f"{name:<40} {row.get('reference_state', 'unknown'):<18} "
+                  f"{row.get('integrity', 'unknown'):<18} {row.get('liveness', 'unknown'):<9} "
+                  f"{size if size is not None else '-':>15}  {profiles}")
+            if row.get("reason"):
+                print(f"  reason: {row['reason']}")
+        if response.get("catalog_state") != "verified":
+            print(f"catalog: {response.get('catalog_state')} ({response.get('catalog_reason') or response.get('reason')})")
+    else:
+        candidates = response.get("candidates", [])
+        print("Eligible immutable runtimes:")
+        if not candidates:
+            print("  (none)")
+        for row in candidates:
+            print(f"  {row['sha']}  {row['allocated_bytes']} bytes")
+        print(f"Total reclaimable: {response.get('reclaimable_bytes', 0)} bytes")
+    return 0
+
+
 def protected_executable(repo: pathlib.Path, path: str) -> str:
     candidate = pathlib.Path(path)
     if not candidate.is_absolute():
@@ -624,6 +696,7 @@ def verify_install(repo: pathlib.Path, sha: str,
     check_directory_chain(root, 0, 0o755)
     expected = set(INSTALL_FILES) | INSTALL_DIRS
     observed: set[str] = set()
+    manifest_rows = []
     for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
         parent = pathlib.Path(directory)
         for name in list(dirs):
@@ -632,23 +705,61 @@ def verify_install(repo: pathlib.Path, sha: str,
             relative = path.relative_to(root).as_posix()
             if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 raise GateError("BLOCKED", "installation contains a symlink or non-directory")
-            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
+            if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
                 raise GateError("BLOCKED", "installation directory ownership or mode differs")
             observed.add(relative)
         for name in files:
             path = parent / name
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
+            if relative == "manifest.json":
+                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink != 1):
+                    raise GateError("BLOCKED", "manager runtime manifest metadata differs")
+                continue
             if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 raise GateError("BLOCKED", "installation contains a symlink or non-regular file")
-            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != INSTALL_FILES.get(relative):
+            if (info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != INSTALL_FILES.get(relative)):
                 raise GateError("BLOCKED", "installation file ownership or mode differs")
             source = git(repo, "show", f"{sha}:{relative}")
-            if source.returncode or _read_install_bytes(repo, path, relative) != source.stdout:
+            installed = _read_install_bytes(repo, path, relative)
+            if source.returncode or installed != source.stdout:
                 raise GateError("BLOCKED", "installed bytes do not match the pinned commit")
+            manifest_rows.append({"path": relative,
+                                  "git_mode": "100755" if INSTALL_FILES[relative] == 0o755
+                                  else "100644",
+                                  "sha256": hashlib.sha256(installed).hexdigest()})
             observed.add(relative)
     if observed != expected:
         raise GateError("BLOCKED", "installation file set differs from the pinned runtime inventory")
+    manifest_path = root / "manifest.json"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise GateError("BLOCKED", "manager runtime manifest is missing or malformed") from error
+    expected_manifest = {
+        "schema_version": 1,
+        "commit_sha": sha,
+        "profile_runtime_api": 2,
+        "control_helper_api_min": 3,
+        "control_helper_api_max": 3,
+        "files": sorted(manifest_rows, key=lambda row: row["path"]),
+    }
+    try:
+        manifest_info = os.lstat(manifest_path)
+    except OSError as error:
+        raise GateError("BLOCKED", "manager runtime manifest is unavailable") from error
+    if (not stat.S_ISREG(manifest_info.st_mode) or stat.S_ISLNK(manifest_info.st_mode)
+            or manifest_info.st_uid != 0 or manifest_info.st_gid != 0
+            or stat.S_IMODE(manifest_info.st_mode) != 0o444 or manifest_info.st_nlink != 1
+            or manifest != expected_manifest
+            or manifest_bytes != (json.dumps(expected_manifest, sort_keys=True,
+                                              separators=(",", ":"), ensure_ascii=True)
+                                  + "\n").encode("ascii")):
+        raise GateError("BLOCKED", "manager runtime manifest differs from verified Git inventory")
     return root
 
 
@@ -674,7 +785,7 @@ def _read_install_bytes(repo: pathlib.Path, path: pathlib.Path, relative: str) -
         return result.stdout
 
 
-INSTALL_WORKER = r'''import json, os, pathlib, re, stat, sys, tarfile
+INSTALL_WORKER = r'''import ctypes, fcntl, hashlib, json, os, pathlib, re, stat, sys, tarfile
 
 sha = sys.argv[1]
 prefix_text = sys.argv[3]
@@ -683,9 +794,57 @@ if (not re.fullmatch(r"[0-9a-f]{40}", sha) or os.geteuid() != 0
         or not prefix.is_absolute() or str(prefix) != prefix_text
         or prefix == pathlib.PurePosixPath("/") or ".." in prefix.parts):
     raise SystemExit("REFUSED: invalid pinned install request")
+run_fd = os.open("/run", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+run_info = os.fstat(run_fd)
+if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    raise SystemExit("REFUSED: profile control runtime root is unsafe")
+try:
+    os.mkdir("little-mester-vm-control", 0o755, dir_fd=run_fd)
+    os.fsync(run_fd)
+except FileExistsError:
+    pass
+control_fd = os.open("little-mester-vm-control",
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=run_fd)
+control_info = os.fstat(control_fd)
+if (control_info.st_uid != 0 or control_info.st_gid != 0
+        or stat.S_IMODE(control_info.st_mode) != 0o755):
+    raise SystemExit("REFUSED: profile control lock directory is unsafe")
+
+def take_lock(name, mode, exclusive):
+    created = False
+    try:
+        lock_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_CLOEXEC, mode, dir_fd=control_fd)
+        created = True
+    except FileExistsError:
+        lock_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=control_fd)
+    lock_info = os.fstat(lock_fd)
+    if created:
+        os.fchown(lock_fd, 0, 0)
+        os.fchmod(lock_fd, mode)
+        os.fsync(lock_fd)
+        os.fsync(control_fd)
+        lock_info = os.fstat(lock_fd)
+    if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0
+            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode
+            or lock_info.st_nlink != 1 or lock_info.st_size != 0):
+        raise SystemExit("REFUSED: profile runtime coordination lock is unsafe")
+    try:
+        fcntl.flock(lock_fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                    | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("REFUSED: profile runtime coordination lock is busy")
+    return lock_fd
+
+maintenance_fd = take_lock("maintenance.lock", 0o600, False)
+sha_lock_fd = take_lock("sha-" + sha + ".lock", 0o644, True)
 parts = prefix.parts[1:] + ("v3",)
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 fd = os.open("/", flags)
+staging_fd = None
+target = None
 try:
     root = os.fstat(fd)
     if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -739,10 +898,21 @@ try:
         os.close(fd)
         fd = child
     try:
-        os.mkdir(sha, 0o755, dir_fd=fd)
-    except FileExistsError:
-        raise SystemExit("REFUSED: candidate installation already exists; refusing overwrite")
-    target = os.open(sha, flags, dir_fd=fd)
+        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.mkdir(".staging", 0o700, dir_fd=fd)
+        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
+    if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
+            or stage_info.st_uid != 0 or stage_info.st_gid != 0
+            or stat.S_IMODE(stage_info.st_mode) != 0o700):
+        raise SystemExit("REFUSED: runtime staging directory is unsafe")
+    staging_fd = os.open(".staging", flags, dir_fd=fd)
+    if (os.fstat(staging_fd).st_dev, os.fstat(staging_fd).st_ino) != (
+            stage_info.st_dev, stage_info.st_ino):
+        raise SystemExit("REFUSED: runtime staging directory changed while opening")
+    stage_name = sha + "-" + os.urandom(16).hex()
+    os.mkdir(stage_name, 0o755, dir_fd=staging_fd)
+    target = os.open(stage_name, flags, dir_fd=staging_fd)
     os.fchmod(target, 0o755)
     os.fchown(target, 0, 0)
     manifest = json.loads(sys.argv[2])
@@ -755,6 +925,7 @@ try:
     if directories != required_directories:
         raise SystemExit("REFUSED: installer directory manifest does not match runtime files")
     observed = set()
+    file_rows = []
     total = 0
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     for item in archive:
@@ -787,6 +958,7 @@ try:
         source = archive.extractfile(item)
         if source is None:
             raise SystemExit("REFUSED: archive member could not be read")
+        digest = hashlib.sha256()
         with source, os.fdopen(output, "wb") as stream:
             remaining = item.size
             while remaining:
@@ -794,20 +966,70 @@ try:
                 if not chunk:
                     raise SystemExit("REFUSED: archive member was truncated")
                 stream.write(chunk)
+                digest.update(chunk)
                 remaining -= len(chunk)
             stream.flush()
             os.fsync(stream.fileno())
             os.fchown(stream.fileno(), 0, 0)
             os.fchmod(stream.fileno(), expected[name])
+        file_rows.append({"path": name, "mode": expected[name], "size": item.size,
+                          "sha256": digest.hexdigest()})
         os.close(parent_fd)
         observed.add(name)
     if observed != set(expected) | directories:
         raise SystemExit("REFUSED: archive does not contain the exact runtime inventory")
+    manifest = {
+        "schema_version": 1,
+        "commit_sha": sha,
+        "profile_runtime_api": 2,
+        "control_helper_api_min": 3,
+        "control_helper_api_max": 3,
+        "files": sorted(({"path": row["path"],
+                           "git_mode": "100755" if row["mode"] == 0o755 else "100644",
+                           "sha256": row["sha256"]} for row in file_rows),
+                         key=lambda row: row["path"]),
+    }
+    manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=True) + "\n").encode("ascii")
+    manifest_fd = os.open("manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                          | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444, dir_fd=target)
+    try:
+        os.fchown(manifest_fd, 0, 0)
+        os.fchmod(manifest_fd, 0o444)
+        view = memoryview(manifest_bytes)
+        while view:
+            count = os.write(manifest_fd, view)
+            if count <= 0:
+                raise SystemExit("REFUSED: runtime manifest write made no progress")
+            view = view[count:]
+        os.fsync(manifest_fd)
+    finally:
+        os.close(manifest_fd)
     os.fsync(target)
     os.close(target)
+    target = None
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise SystemExit("REFUSED: atomic no-replace runtime publication is unavailable")
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    if renameat2(staging_fd, os.fsencode(stage_name), fd, os.fsencode(sha), 1) != 0:
+        raise SystemExit("REFUSED: runtime publication refused or raced")
+    os.fsync(staging_fd)
+    os.fsync(fd)
     print("PINNED_INSTALL_CREATED")
 finally:
+    if target is not None:
+        os.close(target)
+    if staging_fd is not None:
+        os.close(staging_fd)
     os.close(fd)
+    os.close(sha_lock_fd)
+    os.close(maintenance_fd)
+    os.close(control_fd)
+    os.close(run_fd)
 '''
 
 
@@ -2474,6 +2696,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
+    p.add_argument("--profiles-operation", choices=("list", "show"),
+                   help="read the protected named-profile catalog")
+    p.add_argument("--runtime-operation", choices=("installations", "prune"),
+                   help="inspect or explicitly prune immutable runtime installations")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show runtime prune candidates without changing runtime files")
     p.add_argument("--profile-dir", help="explicit workspace directory for a named profile up")
     p.add_argument("--profile-unsafe-recurse", action="store_true",
                    help="explicitly allow a named profile to share the repository")
@@ -2520,6 +2748,36 @@ def load_host_dependencies():
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept")
+    if args.profiles_operation or args.runtime_operation or args.dry_run:
+        if (args.profile_operation or args.profile_dir
+                or args.profile_unsafe_recurse or args.profile_reassign
+                or args.system_vm or args.approve_system_vm_lifecycle
+                or args.workspace_dir or args.unsafe_recurse or args.reassign
+                or args.milestone or args.workspace or args.model or args.run_id or args.debug
+                or args.sha or args.repo or args.prefix is not None
+                or args.prepare_dependencies or any(getattr(args, name) for name in workflow_modes)):
+            parser().error("profile catalog/runtime operation cannot be combined with another mode")
+        if args.profiles_operation:
+            if args.runtime_operation or args.dry_run:
+                parser().error("profiles operation does not accept runtime options")
+            if (args.profiles_operation == "list") != (args.profile_name is None):
+                parser().error("profiles list takes no name; profiles show requires --profile-name")
+            try:
+                return owner_profiles(args.profiles_operation, args.profile_name)
+            except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                print(f"BLOCKED: profile catalog request was refused ({error})", file=sys.stderr)
+                return 3
+        if args.runtime_operation is None:
+            parser().error("--dry-run requires --runtime-operation prune")
+        if args.profile_name:
+            parser().error("runtime operation does not accept --profile-name")
+        if args.dry_run and args.runtime_operation != "prune":
+            parser().error("--dry-run is supported only for runtime prune")
+        try:
+            return owner_runtime_operation(args.runtime_operation, dry_run=args.dry_run)
+        except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            print(f"BLOCKED: runtime operation was refused ({error})", file=sys.stderr)
+            return 3
     if (args.profile_operation or args.profile_name or args.profile_dir
             or args.profile_unsafe_recurse or args.profile_reassign):
         if (not args.profile_operation or not args.profile_name or args.system_vm

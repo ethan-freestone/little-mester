@@ -15,7 +15,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELPER_PATH = ROOT / "lib/vm/code-update-transaction.py"
 SPEC = importlib.util.spec_from_file_location("vm_code_update_transaction", HELPER_PATH)
@@ -68,14 +67,29 @@ class CodeUpdateTransactionTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def publish(self, *, candidate_sha=CANDIDATE_SHA, previous_sha=PREVIOUS_SHA):
+    def publish(self, *, candidate_sha=CANDIDATE_SHA, previous_sha=PREVIOUS_SHA,
+                transaction_id=None):
         transaction.publish_snapshot(
             self.snapshot,
             self.targets,
             candidate_sha=candidate_sha,
             previous_sha=previous_sha,
             managed_dirs=self.managed,
+            transaction_id=transaction_id,
         )
+
+    def test_new_schema_durably_binds_fixed_system_transaction_identity(self):
+        transaction_id = "c" * 32
+        self.publish(transaction_id=transaction_id)
+        snapshot = transaction._load_snapshot(self.snapshot)
+        self.assertEqual(snapshot["schema"], 2)
+        self.assertEqual(snapshot["transaction_id"], transaction_id)
+        transaction.set_snapshot_phase(
+            self.snapshot, candidate_sha=CANDIDATE_SHA, phase="verified-update")
+        snapshot = transaction._load_snapshot(self.snapshot)
+        self.assertEqual(snapshot["transaction_id"], transaction_id)
+        with self.assertRaisesRegex(transaction.Refused, "transaction identity"):
+            self.publish(transaction_id="not-a-transaction-id")
 
     def update_to_candidate(self):
         self.a.write_bytes(self.expected[TARGET_A][0])

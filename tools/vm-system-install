@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import base64
+import fcntl
 import grp
 import hashlib
-import fcntl
 import importlib.util
 import io
 import json
@@ -19,7 +20,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-
 
 FILES = {
     "systemd/little-mester-vm.service.d/90-code-update-guard.conf":
@@ -173,10 +173,35 @@ SYSTEM_UNITS = (
 CODE_UPDATE_LOCK = pathlib.Path("/etc/little-mester-vm/code-update.lock")
 CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress")
 CODE_ROLLBACK_ROOT = pathlib.Path("/var/lib/little-mester-vm-code-rollback")
+PROFILE_CONTROL_JOURNAL_ROOT = pathlib.Path(
+    "/var/lib/little-mester-vm-control-transactions")
 PROFILE_CONTROL_TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+PROFILE_CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
 PROFILE_CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
+PROFILE_CONTROL_API = 3
+PROFILE_CONTROL_GUARD_TARGETS = {
+    "little-mester-vm.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-proxy.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-proxy.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-workspace.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-workspace.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-metrics.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"),
+}
+PROFILE_CONTROL_GUARD_PAYLOAD = (
+    b"[Service]\n"
+    b"ExecStartPre=+/usr/bin/python3 -I "
+    b"/usr/libexec/little-mester-vm/profile-control singleton-start-guard\n"
+)
+PROFILE_CONTROL_TMPFILES = pathlib.Path(
+    "/usr/lib/tmpfiles.d/little-mester-vm-control.conf")
+PROFILE_CONTROL_TMPFILES_PAYLOAD = (
+    b"d /run/little-mester-vm-control 0755 root root - -\n")
+PROFILE_CONTROL_LOCK_ROOT = pathlib.Path("/run/little-mester-vm-control")
+PROFILE_MAPPING_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 PROFILE_CONTROL_SUDOERS_BYTES = (
     b"# Signed, fixed owner protocol for the minimum named-profile lifecycle.\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
@@ -192,6 +217,15 @@ PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
     "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
+    "systemd/little-mester-vm.service.d/95-profile-exclusion.conf":
+        (PROFILE_CONTROL_GUARD_TARGETS["little-mester-vm.service"], 0o644),
+    "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf":
+        (PROFILE_CONTROL_GUARD_TARGETS["little-mester-vm-proxy.service"], 0o644),
+    "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf":
+        (PROFILE_CONTROL_GUARD_TARGETS["little-mester-vm-workspace.service"], 0o644),
+    "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf":
+        (PROFILE_CONTROL_GUARD_TARGETS["little-mester-vm-metrics.service"], 0o644),
+    "systemd-tmpfiles/little-mester-vm-control.conf": (PROFILE_CONTROL_TMPFILES, 0o644),
 }
 
 
@@ -261,8 +295,10 @@ def _profile_virtiofs_dependencies(executable: pathlib.Path, resolver: pathlib.P
         resolver_info = os.lstat(resolver)
     except OSError as error:
         raise RuntimeError("fixed dynamic dependency resolver is unavailable") from error
-    if not os.access(resolver, os.X_OK):
-        refuse("fixed dynamic dependency resolver is not protected and executable")
+    if (not stat.S_ISREG(resolver_info.st_mode) or resolver_info.st_uid != 0
+            or resolver_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not os.access(resolver, os.X_OK)):
+        refuse("fixed dynamic dependency resolver is not a protected executable")
     try:
         result = subprocess.run(
             [str(resolver), str(executable)], stdin=subprocess.DEVNULL,
@@ -438,11 +474,13 @@ def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> Non
         refuse("minimal virtiofs root entries differ from its manifest")
 
 
-def _install_profile_virtiofs_root(recipe_payload: bytes) -> None:
+def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str) -> None:
     recipe = _profile_virtiofs_recipe(recipe_payload)
     root = pathlib.Path(recipe["root_directory"])
     if root != PROFILE_VIRTIOFS_ROOT:
         refuse("minimal virtiofs root path differs from the fixed destination")
+    if re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        refuse("minimal virtiofs root transaction identity is malformed")
     parent = root.parent
     ensure_dir(parent, group="root", mode=0o755)
     if root.exists() or root.is_symlink():
@@ -481,7 +519,21 @@ def _install_profile_virtiofs_root(recipe_payload: bytes) -> None:
         namespace_helpers.append((helper, helper, True))
         dependencies.extend(_profile_virtiofs_dependencies(helper, resolver))
     dependencies = sorted(set(dependencies), key=str)
-    stage = parent / f".virtiofs-root.{secrets.token_hex(12)}.tmp"
+    stage = parent / f".virtiofs-root.{transaction_id}.tmp"
+    if stage.exists() or stage.is_symlink():
+        stage_info = os.lstat(stage)
+        if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
+                or stage_info.st_uid != 0 or stage_info.st_gid != 0
+                or stat.S_IMODE(stage_info.st_mode) not in (0o555, 0o700)
+                or stage_info.st_dev != os.stat(parent, follow_symlinks=False).st_dev):
+            refuse("interrupted minimal virtiofs transaction stage has unsafe identity")
+        os.chmod(stage, 0o700)
+        shutil.rmtree(stage)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
     os.mkdir(stage, 0o700)
     os.chown(stage, 0, 0)
     entries: dict[str, dict] = {}
@@ -716,81 +768,1103 @@ def _verify_profile_control_bundle(bundle: bytes, signature: bytes) -> dict[str,
             refuse("signed profile-control bundle does not contain the exact fixed inventory")
         if payloads["sudoers/little-mester-vm-profile-control"] != PROFILE_CONTROL_SUDOERS_BYTES:
             refuse("signed profile-control sudoers bytes differ from the exact owner protocol")
+        helper_api = re.findall(
+            rb"(?m)^PROFILE_CONTROL_API\s*=\s*([0-9]+)\s*$",
+            payloads["lib/vm/profile-control.py"])
+        if helper_api != [str(PROFILE_CONTROL_API).encode("ascii")]:
+            refuse("signed profile-control helper API is unsupported")
+        for relative in PROFILE_CONTROL_BUNDLE_FILES:
+            if relative.endswith("95-profile-exclusion.conf"):
+                if payloads[relative] != PROFILE_CONTROL_GUARD_PAYLOAD:
+                    refuse("signed singleton exclusion guard bytes differ from the fixed contract")
+        if (payloads["systemd-tmpfiles/little-mester-vm-control.conf"]
+                != PROFILE_CONTROL_TMPFILES_PAYLOAD):
+            refuse("signed profile-control tmpfiles rule differs from the fixed lock-root contract")
         return payloads
     except (tarfile.TarError, OSError) as error:
         raise RuntimeError("signed profile-control bundle is not a readable tar archive") from error
 
 
+def _control_canonical(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("ascii")
+
+
+def _control_validate_directory_chain(path: pathlib.Path) -> None:
+    if not path.is_absolute():
+        refuse("profile-control transaction path is not absolute")
+    current = pathlib.Path(path.anchor)
+    for component in path.parts[1:]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise RuntimeError("profile-control transaction directory is unavailable") from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("profile-control transaction ancestry is not root-controlled")
+
+
+def _ensure_control_journal_root() -> None:
+    root = PROFILE_CONTROL_JOURNAL_ROOT
+    parent = root.parent
+    parent_info = os.lstat(parent)
+    if (not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode)
+            or parent_info.st_uid != 0 or parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse("profile-control transaction journal parent is unsafe")
+    try:
+        os.mkdir(root, 0o700)
+        os.chown(root, 0, 0)
+        os.chmod(root, 0o700)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    except FileExistsError:
+        pass
+    info = os.lstat(root)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+        refuse("profile-control transaction journal directory is unsafe")
+
+
+def _control_journal_path(transaction_id: str) -> pathlib.Path:
+    if re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        refuse("profile-control transaction identity is malformed")
+    return PROFILE_CONTROL_JOURNAL_ROOT / f"{transaction_id}.json"
+
+
+def _control_write_json(path: pathlib.Path, payload: dict, *, replace: bool) -> None:
+    encoded = _control_canonical(payload)
+    if len(encoded) > 8 * 1024 * 1024:
+        refuse("profile-control transaction record exceeds its fixed size bound")
+    _control_validate_directory_chain(path.parent)
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    transaction_id = payload.get("transaction_id")
+    if not isinstance(transaction_id, str) or re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        transaction_id = hashlib.sha256(encoded).hexdigest()[:32]
+    temporary = f".{path.name}.lm-control-{transaction_id}.tmp"
+    fd = -1
+    try:
+        try:
+            stage_info = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            stage_info = None
+        if stage_info is not None:
+            if (not stat.S_ISREG(stage_info.st_mode) or stage_info.st_uid != 0
+                    or stage_info.st_gid != 0 or stat.S_IMODE(stage_info.st_mode) != 0o600
+                    or stage_info.st_nlink != 1 or stage_info.st_size > len(encoded)):
+                refuse("profile-control transaction staging record is unsafe")
+            stage_fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                               dir_fd=parent_fd)
+            try:
+                staged = os.read(stage_fd, len(encoded) + 1)
+            finally:
+                os.close(stage_fd)
+            if staged == encoded:
+                pass
+            elif encoded.startswith(staged):
+                os.unlink(temporary, dir_fd=parent_fd)
+                stage_info = None
+            else:
+                try:
+                    staged_record = json.loads(
+                        staged.decode("ascii"), object_pairs_hook=_unique_json_pairs)
+                except (UnicodeError, json.JSONDecodeError, RuntimeError) as error:
+                    raise RuntimeError(
+                        "profile-control transaction staging record is malformed") from error
+                if "sha256" in payload:
+                    staged_body = _control_verify_seal(staged_record)
+                    wanted_body = _control_verify_seal(payload)
+                    staged_phase = None
+                    if (staged_body.get("transaction_id") == transaction_id
+                            and {key: value for key, value in staged_body.items()
+                                 if key != "phase"}
+                            == {key: value for key, value in wanted_body.items()
+                                if key != "phase"}):
+                        staged_phase = staged_body.get("phase")
+                    phases = {"prepared": 0, "publishing": 1, "verified": 2, "committed": 3}
+                    wanted_phase = payload.get("phase")
+                    if (staged_phase not in phases or wanted_phase not in phases):
+                        refuse("profile-control transaction staging record differs from this operation")
+                    if phases[staged_phase] >= phases[wanted_phase]:
+                        encoded = staged
+                    else:
+                        os.unlink(temporary, dir_fd=parent_fd)
+                        stage_info = None
+                else:
+                    marker_keys = {"schema_version", "owner", "operation", "transaction_id",
+                                   "candidate_sha", "artifact_sha256", "journal"}
+                    if (set(staged_record) != marker_keys
+                            or staged_record.get("transaction_id") != transaction_id
+                            or staged_record.get("owner") != payload.get("owner")
+                            or staged_record.get("candidate_sha") != payload.get("candidate_sha")
+                            or staged_record.get("artifact_sha256") != payload.get("artifact_sha256")
+                            or staged_record.get("journal") != payload.get("journal")
+                            or staged_record.get("schema_version") != 1
+                            or staged_record.get("operation") not in
+                            ("install", "update", "rollback", "bootstrap")):
+                        refuse("profile-control transaction staging record differs from this operation")
+                    if staged_record == payload:
+                        encoded = staged
+                    else:
+                        # An explicit rollback may advance the operation field
+                        # for this exact fixed-system transaction identity.
+                        os.unlink(temporary, dir_fd=parent_fd)
+                        stage_info = None
+        if stage_info is None:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=parent_fd)
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    refuse("profile-control transaction record write made no progress")
+                view = view[written:]
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+        if replace:
+            os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        else:
+            os.link(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                    follow_symlinks=False)
+            os.unlink(temporary, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        os.close(parent_fd)
+
+
+def _control_read_json(path: pathlib.Path, *, limit: int = 8 * 1024 * 1024) -> dict:
+    _control_validate_directory_chain(path.parent)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise RuntimeError("profile-control transaction record is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or not 0 < info.st_size <= limit):
+            refuse("profile-control transaction record has unsafe metadata")
+        raw = bytearray()
+        while len(raw) <= limit:
+            block = os.read(fd, min(65536, limit + 1 - len(raw)))
+            if not block:
+                break
+            raw.extend(block)
+        if len(raw) > limit:
+            refuse("profile-control transaction record exceeds its fixed size bound")
+    finally:
+        os.close(fd)
+    try:
+        result = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_json_pairs)
+    except (UnicodeError, json.JSONDecodeError, RuntimeError) as error:
+        raise RuntimeError("profile-control transaction record is malformed") from error
+    if not isinstance(result, dict) or _control_canonical(result) != bytes(raw):
+        refuse("profile-control transaction record is not canonically encoded")
+    return result
+
+
+def _control_seal(record: dict) -> dict:
+    body = {key: value for key, value in record.items() if key != "sha256"}
+    return {**body, "sha256": hashlib.sha256(_control_canonical(body)).hexdigest()}
+
+
+def _control_verify_seal(record: dict) -> dict:
+    if not isinstance(record, dict) or not isinstance(record.get("sha256"), str):
+        refuse("profile-control transaction journal has no integrity seal")
+    checksum = record["sha256"]
+    body = {key: value for key, value in record.items() if key != "sha256"}
+    if not secrets.compare_digest(checksum, hashlib.sha256(_control_canonical(body)).hexdigest()):
+        refuse("profile-control transaction journal integrity check failed")
+    return body
+
+
+def _control_target_state(path: pathlib.Path, *, max_bytes: int = 1024 * 1024) -> dict | None:
+    current = pathlib.Path(path.anchor)
+    for component in path.parts[1:-1]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("profile-control target ancestry is unsafe")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
+            or info.st_size > max_bytes):
+        refuse(f"profile-control target has unsafe identity; preserving it: {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            refuse("profile-control target changed while being inspected")
+        content = bytearray()
+        while len(content) <= max_bytes:
+            block = os.read(fd, min(65536, max_bytes + 1 - len(content)))
+            if not block:
+                break
+            content.extend(block)
+        if len(content) > max_bytes:
+            refuse("profile-control target exceeds its fixed size bound")
+    finally:
+        os.close(fd)
+    return {"dev": info.st_dev, "ino": info.st_ino, "uid": info.st_uid,
+            "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
+            "nlink": info.st_nlink, "size": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "content": base64.b64encode(content).decode("ascii")}
+
+
+def _control_candidate_record(record: dict | None, payload: bytes, mode: int) -> dict:
+    return {"state": record, "candidate": {"mode": mode,
+            "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}}
+
+
+def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[str, bytes],
+                     runtime_root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
+    recipe = payloads["lib/vm/profile-virtiofs-root.json"]
+    _profile_virtiofs_recipe(recipe)
+    helper = payloads["lib/vm/profile-control.py"]
+    helper_digest = hashlib.sha256(helper).hexdigest()
+    guard_digest = hashlib.sha256(PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
+    manifest = {
+        "schema_version": 1,
+        "helper_api": PROFILE_CONTROL_API,
+        "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
+        "guards": {unit: {"path": str(target), "sha256": guard_digest}
+                   for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())},
+    }
+    manifest_payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                        + "\n").encode("ascii")
+    owner_payload = (json.dumps({"schema_version": 2, "uid": owner_info.pw_uid,
+                                 "runtime_root": str(runtime_root)},
+                                sort_keys=True, separators=(",", ":"))
+                     + "\n").encode("ascii")
+    if runtime_root.name != "v3" or not runtime_root.is_absolute():
+        refuse("pinned profile runtime parent is not the fixed v3 installation root")
+    targets = {
+        PROFILE_CONTROL_HELPER: (helper, 0o755),
+        PROFILE_VIRTIOFS_ROOT_RECIPE: (recipe, 0o644),
+        PROFILE_CONTROL_SUDOERS: (payloads["sudoers/little-mester-vm-profile-control"], 0o440),
+        PROFILE_CONTROL_MANIFEST: (manifest_payload, 0o644),
+        OWNER_RECORD: (owner_payload, 0o600),
+        PROFILE_CONTROL_TMPFILES: (
+            payloads["systemd-tmpfiles/little-mester-vm-control.conf"], 0o644),
+    }
+    existing_owner = _control_target_state(OWNER_RECORD)
+    if (existing_owner is not None
+            and base64.b64decode(existing_owner["content"]) != owner_payload):
+        refuse("preserving pre-existing profile-control owner enrollment")
+    for relative, (target, mode) in PROFILE_CONTROL_BUNDLE_FILES.items():
+        if relative.endswith("95-profile-exclusion.conf"):
+            if payloads[relative] != PROFILE_CONTROL_GUARD_PAYLOAD:
+                refuse("signed singleton exclusion guard bytes differ from the fixed contract")
+            targets[target] = (payloads[relative], mode)
+    if targets[PROFILE_CONTROL_SUDOERS][0] != PROFILE_CONTROL_SUDOERS_BYTES:
+        refuse("signed profile-control sudoers bytes differ from the exact owner protocol")
+    return targets
+
+
+def _control_new_journal(targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                         transaction_id: str, operation: str, candidate_sha: str,
+                         artifact_sha256: str, bootstrap_state: str) -> tuple[pathlib.Path, dict]:
+    _ensure_control_journal_root()
+    rows = []
+    for path, (payload, mode) in sorted(targets.items(), key=lambda item: str(item[0])):
+        state = _control_target_state(path)
+        if state is not None and state["mode"] != mode:
+            refuse(f"profile-control target mode differs from the signed contract: {path}")
+        rows.append({"path": str(path), "prior": state,
+                     "candidate": {"mode": mode, "size": len(payload),
+                                   "sha256": hashlib.sha256(payload).hexdigest(),
+                                   "payload": base64.b64encode(payload).decode("ascii")}})
+    record = _control_seal({
+        "schema_version": 1, "owner": "profile-control", "operation": operation,
+        "transaction_id": transaction_id, "candidate_sha": candidate_sha,
+        "artifact_sha256": artifact_sha256, "bootstrap_state": bootstrap_state,
+        "phase": "prepared", "targets": rows,
+    })
+    path = _control_journal_path(transaction_id)
+    _control_write_json(path, record, replace=False)
+    return path, record
+
+
+def _control_validate_journal(path: pathlib.Path, record: dict, *, root: pathlib.Path,
+                              artifact_sha256: str, targets: dict[pathlib.Path, tuple[bytes, int]]) -> dict:
+    body = _control_verify_seal(record)
+    required = {"schema_version", "owner", "operation", "transaction_id", "candidate_sha",
+                "artifact_sha256", "bootstrap_state", "phase", "targets"}
+    if (set(body) != required or body.get("schema_version") != 1
+            or body.get("owner") != "profile-control"
+            or body.get("operation") not in ("bootstrap", "update")
+            or body.get("candidate_sha") != root.name
+            or body.get("artifact_sha256") != artifact_sha256
+            or body.get("bootstrap_state") not in ("all-absent", "installed")
+            or body.get("phase") not in ("prepared", "publishing", "verified", "committed")
+            or path != _control_journal_path(body.get("transaction_id", ""))):
+        refuse("profile-control transaction journal identity does not match this signed candidate")
+    if not isinstance(body["targets"], list) or len(body["targets"]) != len(targets):
+        refuse("profile-control transaction target journal is incomplete")
+    expected_paths = sorted(str(path) for path in targets)
+    if [row.get("path") if isinstance(row, dict) else None for row in body["targets"]] != expected_paths:
+        refuse("profile-control transaction target journal differs from the fixed inventory")
+    for row in body["targets"]:
+        target = pathlib.Path(row["path"])
+        candidate = targets[target][0]
+        candidate_record = row.get("candidate")
+        if (not isinstance(candidate_record, dict)
+                or candidate_record.get("mode") != targets[target][1]
+                or candidate_record.get("size") != len(candidate)
+                or candidate_record.get("sha256") != hashlib.sha256(candidate).hexdigest()
+                or candidate_record.get("payload") != base64.b64encode(candidate).decode("ascii")):
+            refuse("profile-control transaction candidate bytes differ from the signed artifact")
+        current = _control_target_state(target)
+        prior = row.get("prior")
+        current_is_prior = current == prior
+        current_is_candidate = (current is not None
+                                and current["uid"] == 0 and current["gid"] == 0
+                                and current["mode"] == candidate_record["mode"]
+                                and current["size"] == candidate_record["size"]
+                                and current["sha256"] == candidate_record["sha256"])
+        if not current_is_prior and not current_is_candidate:
+            refuse("profile-control target differs from both journaled prior and signed candidate")
+    return body
+
+
+def _publish_control_asset(path: pathlib.Path, payload: bytes, mode: int,
+                           transaction_id: str) -> None:
+    _control_target_state(path)
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    temporary = f".{path.name}.lm-control-{transaction_id}.tmp"
+    fd = -1
+    try:
+        try:
+            stage_info = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            stage_info = None
+        if stage_info is not None:
+            if (not stat.S_ISREG(stage_info.st_mode) or stage_info.st_uid != 0
+                    or stage_info.st_gid != 0 or stat.S_IMODE(stage_info.st_mode) != mode
+                    or stage_info.st_nlink != 1 or stage_info.st_size > len(payload)):
+                refuse("profile-control staged asset has unsafe identity")
+            stage_fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                               dir_fd=parent_fd)
+            try:
+                staged = os.read(stage_fd, len(payload) + 1)
+            finally:
+                os.close(stage_fd)
+            if staged == payload:
+                pass
+            elif payload.startswith(staged):
+                os.unlink(temporary, dir_fd=parent_fd)
+                stage_info = None
+            else:
+                refuse("profile-control staged asset differs from the signed candidate")
+        if stage_info is None:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, mode, dir_fd=parent_fd)
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, mode)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    refuse("profile-control asset write made no progress")
+                view = view[written:]
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+        os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        os.close(parent_fd)
+
+
+def _control_publish_marker(marker: dict) -> None:
+    if _validate_marker_if_present():
+        refuse("maintenance marker already exists; preserving the foreign transaction")
+    _control_write_json(CODE_UPDATE_MARKER, marker, replace=False)
+
+
+def _control_read_marker() -> dict:
+    marker = _control_read_json(CODE_UPDATE_MARKER, limit=4096)
+    required = {"schema_version", "owner", "operation", "transaction_id",
+                "candidate_sha", "artifact_sha256", "journal"}
+    owner = marker.get("owner")
+    operation = marker.get("operation")
+    expected_journal = None
+    if owner == "profile-control" and isinstance(marker.get("transaction_id"), str):
+        expected_journal = str(_control_journal_path(marker["transaction_id"]))
+    elif (owner == "protected-fixed-system"
+          and isinstance(marker.get("candidate_sha"), str)
+          and re.fullmatch(r"[0-9a-f]{40}", marker["candidate_sha"])):
+        expected_journal = str(_rollback_snapshot_path(marker["candidate_sha"]))
+    if (set(marker) != required or marker.get("schema_version") != 1
+            or owner not in ("profile-control", "protected-fixed-system")
+            or (owner == "profile-control" and operation not in ("bootstrap", "update"))
+            or (owner == "protected-fixed-system" and operation not in ("install", "update", "rollback"))
+            or not isinstance(marker.get("transaction_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", marker["transaction_id"]) is None
+            or not isinstance(marker.get("candidate_sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", marker["candidate_sha"]) is None
+            or not isinstance(marker.get("artifact_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", marker["artifact_sha256"]) is None
+            or marker.get("journal") != expected_journal):
+        refuse("typed maintenance marker schema or identity is invalid")
+    return marker
+
+
+def _control_remove_marker(expected: dict) -> None:
+    actual = _control_read_marker()
+    if actual != expected:
+        refuse("maintenance marker no longer belongs to this profile-control transaction")
+    os.unlink(CODE_UPDATE_MARKER)
+    parent_fd = os.open(CODE_UPDATE_MARKER.parent,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def install_profile_control(root: pathlib.Path, owner: str,
-                            bundle_path: str, signature_path: str) -> None:
-    """Install the minimum signed owner helper without altering singleton units."""
+                            bundle_path: str, signature_path: str, *,
+                            recover: bool = False) -> None:
+    """Install the signed owner helper under durable maintenance interlocks."""
     if os.geteuid() != 0:
         refuse("signed profile-control installation requires root")
     try:
         control_group = grp.getgrnam("lm-vm-control")
     except KeyError as error:
         raise RuntimeError("fixed VM control group is unavailable") from error
-    lock_fd = _ensure_code_update_lock(control_group.gr_gid)
+    maintenance_fd = _take_profile_control_lock(
+        "maintenance.lock", mode=0o600, exclusive=True)
+    code_fd = catalog_fd = admission_fd = None
     try:
-        _install_profile_control_locked(root, owner, bundle_path, signature_path,
-                                        control_group=control_group)
-    finally:
-        _release_code_update_lock(lock_fd)
-
-
-def _install_profile_control_locked(root: pathlib.Path, owner: str,
-                                    bundle_path: str, signature_path: str,
-                                    *, control_group) -> None:
-    if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
-        refuse("signed profile-control installation is blocked by an incomplete code update")
-    try:
+        marker_preexists = CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink()
+        if marker_preexists:
+            if not recover:
+                refuse("a maintenance transaction is incomplete; use explicit signed recovery")
+            marker_preflight = _control_read_marker()
+            if marker_preflight["owner"] != "profile-control":
+                refuse("common signed recovery cannot adopt a foreign maintenance marker")
+            journal_preflight = _control_read_json(pathlib.Path(marker_preflight["journal"]))
+            preflight_body = _control_verify_seal(journal_preflight)
+            if (preflight_body.get("transaction_id") != marker_preflight["transaction_id"]
+                    or preflight_body.get("candidate_sha") != marker_preflight["candidate_sha"]
+                    or preflight_body.get("artifact_sha256") != marker_preflight["artifact_sha256"]
+                    or preflight_body.get("bootstrap_state") not in ("all-absent", "installed")):
+                refuse("profile-control marker does not match its durable journal")
+            bootstrap_state = preflight_body["bootstrap_state"]
+            _control_assert_bootstrap_recovery_state(
+                bootstrap_state, preflight_body["transaction_id"])
+        else:
+            if recover:
+                # A journal-only prepared transaction is located and proven after
+                # the exact signed artifact has been read below.
+                bootstrap_state = _profile_control_bootstrap_state()
+            else:
+                bootstrap_state = _profile_control_bootstrap_state()
         owner_info = pwd.getpwnam(owner)
-    except KeyError as error:
-        raise RuntimeError("fixed VM owner is unavailable") from error
-    if owner_info.pw_uid == 0:
-        refuse("root cannot be enrolled as the profile-control owner")
-    if owner not in control_group.gr_mem and owner_info.pw_gid != control_group.gr_gid:
-        refuse("profile-control owner must already be enrolled in lm-vm-control")
-    bundle = _read_bundle_input(bundle_path, limit=2 * 1024 * 1024)
-    signature = _read_bundle_input(signature_path, limit=64)
-    payloads = _verify_profile_control_bundle(bundle, signature)
-    if payloads["lib/vm/profile-control.py"] != (root / "lib/vm/profile-control.py").read_bytes():
-        refuse("signed profile-control helper does not match the exact pinned candidate")
-    recipe_source = root / "lib/vm/profile-virtiofs-root.json"
-    recipe_payload = payloads["lib/vm/profile-virtiofs-root.json"]
-    if recipe_payload != recipe_source.read_bytes():
-        refuse("signed virtiofs root recipe does not match the exact pinned candidate")
-    _profile_virtiofs_recipe(recipe_payload)
+        if owner_info.pw_uid == 0:
+            refuse("root cannot be enrolled as the profile-control owner")
+        if owner not in control_group.gr_mem and owner_info.pw_gid != control_group.gr_gid:
+            refuse("profile-control owner must already be enrolled in lm-vm-control")
+        bundle = _read_bundle_input(bundle_path, limit=2 * 1024 * 1024)
+        signature = _read_bundle_input(signature_path, limit=64)
+        payloads = _verify_profile_control_bundle(bundle, signature)
+        if payloads["lib/vm/profile-control.py"] != (root / "lib/vm/profile-control.py").read_bytes():
+            refuse("signed profile-control helper does not match the exact pinned candidate")
+        if payloads["lib/vm/profile-virtiofs-root.json"] != (
+                root / "lib/vm/profile-virtiofs-root.json").read_bytes():
+            refuse("signed virtiofs root recipe does not match the exact pinned candidate")
+        artifact_sha256 = hashlib.sha256(bundle).hexdigest()
+        runtime_root = root.parent
+        if (runtime_root.name != "v3" or not runtime_root.is_absolute()
+                or os.path.realpath(runtime_root) != str(runtime_root)):
+            refuse("pinned profile runtime parent is not the protected v3 installation root")
+        targets = _control_targets(root, owner, owner_info, payloads, runtime_root)
+        _validate_profile_control_candidate(payloads["lib/vm/profile-control.py"])
+
+        if not marker_preexists:
+            _validate_existing_profile_control_assets(targets)
+
+        # Verify the signed bytes before creating the one-time all-absent
+        # substrate. The exclusive maintenance lease is already held.
+        if bootstrap_state == "all-absent" and not marker_preexists:
+            _ensure_profile_control_substrate(control_group.gr_gid)
+        code_fd = _ensure_code_update_lock(control_group.gr_gid)
+        catalog_fd = _take_profile_catalog_control_lock()
+        admission_fd = _take_profile_control_lock(
+            "host-admission.lock", mode=0o600, exclusive=True)
+        _require_system_units_stopped()
+        if not marker_preexists and _profile_control_bootstrap_state() != bootstrap_state:
+            refuse("fixed singleton installation state changed during signed bootstrap")
+        _validate_profile_control_catalog_and_runtime(
+            root, payloads["lib/vm/profile-control.py"])
+
+        marker_exists = CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink()
+        marker = None
+        journal_path = None
+        journal = None
+        if marker_exists:
+            if not recover:
+                refuse("a maintenance transaction is incomplete; use explicit signed recovery")
+            marker = _control_read_marker()
+            if (marker["owner"] != "profile-control"
+                    or marker["candidate_sha"] != root.name
+                    or marker["artifact_sha256"] != artifact_sha256):
+                refuse("maintenance marker belongs to a different or foreign transaction")
+            journal_path = pathlib.Path(marker["journal"])
+            journal = _control_read_json(journal_path)
+            body = _control_validate_journal(
+                journal_path, journal, root=root, artifact_sha256=artifact_sha256,
+                targets=targets)
+            if (marker["transaction_id"] != body["transaction_id"]
+                    or marker != _control_marker_from_journal(journal_path, body)):
+                refuse("maintenance marker and journal transaction identities differ")
+            bootstrap_state = body["bootstrap_state"]
+            _control_assert_bootstrap_recovery_state(
+                bootstrap_state, body["transaction_id"])
+        elif recover:
+            journal_path, journal = _find_control_recovery_journal(root.name, artifact_sha256)
+            body = _control_validate_journal(
+                journal_path, journal, root=root, artifact_sha256=artifact_sha256,
+                targets=targets)
+            for row in body["targets"]:
+                if _control_target_state(pathlib.Path(row["path"])) != row.get("prior"):
+                    refuse("journal-only recovery requires every protected target to remain unchanged")
+            bootstrap_state = body["bootstrap_state"]
+            _control_assert_bootstrap_recovery_state(
+                bootstrap_state, body["transaction_id"])
+            marker = _control_marker_from_journal(journal_path, body)
+            _control_publish_marker(marker)
+        else:
+            if _validate_marker_if_present():
+                refuse("legacy or foreign maintenance marker is present")
+            if _profile_control_bootstrap_state() != bootstrap_state:
+                refuse("fixed singleton installation state changed during signed bootstrap")
+            _require_no_control_recovery_journal()
+            transaction_id = secrets.token_hex(16)
+            operation = "bootstrap" if not PROFILE_CONTROL_MANIFEST.exists() else "update"
+            journal_path, journal = _control_new_journal(
+                targets, transaction_id=transaction_id, operation=operation,
+                candidate_sha=root.name, artifact_sha256=artifact_sha256,
+                bootstrap_state=bootstrap_state)
+            body = _control_verify_seal(journal)
+            marker = _control_marker_from_journal(journal_path, body)
+            _control_publish_marker(marker)
+
+        assert journal_path is not None and journal is not None and marker is not None
+        body = _control_verify_seal(journal)
+        if body["phase"] == "committed":
+            _verify_profile_control_transaction(root, owner, payloads, targets,
+                                                 bootstrap_state=body["bootstrap_state"])
+            _control_remove_marker(marker)
+            return
+        _resume_profile_control_transaction(
+            root, owner, payloads, targets, journal_path=journal_path,
+            journal=journal, marker=marker, bootstrap_state=body["bootstrap_state"])
+    finally:
+        for fd in (admission_fd, catalog_fd, code_fd, maintenance_fd):
+            if fd is not None:
+                if fd == catalog_fd:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+                else:
+                    _release_profile_control_lock(fd)
+
+
+def _ensure_profile_control_lock_root() -> None:
+    run_fd = os.open("/run", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(run_fd)
+        if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            refuse("profile-control lock parent /run is unsafe")
+        try:
+            os.mkdir(PROFILE_CONTROL_LOCK_ROOT.name, 0o755, dir_fd=run_fd)
+            os.fsync(run_fd)
+        except FileExistsError:
+            pass
+        lock_dir_fd = os.open(PROFILE_CONTROL_LOCK_ROOT.name,
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=run_fd)
+        try:
+            lock_dir = os.fstat(lock_dir_fd)
+            if (lock_dir.st_uid != 0 or lock_dir.st_gid != 0
+                    or stat.S_IMODE(lock_dir.st_mode) != 0o755):
+                refuse("profile-control runtime lock directory is unsafe")
+        finally:
+            os.close(lock_dir_fd)
+    finally:
+        os.close(run_fd)
+
+
+def _take_profile_control_lock(name: str, *, mode: int, exclusive: bool) -> int:
+    if name not in ("maintenance.lock", "host-admission.lock"):
+        refuse("profile-control lock name is outside its fixed allowlist")
+    _ensure_profile_control_lock_root()
+    dir_fd = os.open(PROFILE_CONTROL_LOCK_ROOT,
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        created = False
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+            created = True
+        except FileExistsError:
+            fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        info = os.fstat(fd)
+        if created:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            os.fsync(dir_fd)
+            info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1 or info.st_size != 0):
+            os.close(fd)
+            refuse("profile-control runtime lock has unsafe metadata")
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            os.close(fd)
+            raise RuntimeError("profile-control maintenance/admission lock is busy") from error
+        return fd
+    finally:
+        os.close(dir_fd)
+
+
+def _release_profile_control_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _take_profile_catalog_control_lock() -> int | None:
+    path = PROFILE_MAPPING_ROOT
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+        refuse("named profile catalog has unsafe identity or permissions")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            refuse("named profile catalog changed while acquiring its control lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("named profile catalog is busy during signed control update") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _profile_control_units_and_jobs() -> tuple[list[str], list[str]]:
+    pattern = re.compile(
+        r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
+    units_result = subprocess.run(
+        ["/usr/bin/systemctl", "list-units", "--all", "--type=service",
+         "--no-legend", "--no-pager"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        timeout=15, check=False)
+    jobs_result = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=15, check=False)
+    if units_result.returncode or jobs_result.returncode:
+        refuse("could not verify generated profile service/job state")
+    active = []
+    for line in (units_result.stdout or "").splitlines():
+        columns = line.split()
+        if len(columns) >= 4 and pattern.fullmatch(columns[0]):
+            if columns[2] not in ("inactive", "failed"):
+                active.append(columns[0])
+    jobs = []
+    for line in (jobs_result.stdout or "").splitlines():
+        columns = line.split()
+        if len(columns) >= 2 and pattern.fullmatch(columns[1]):
+            jobs.append(columns[1])
+    return sorted(set(active)), sorted(set(jobs))
+
+
+def _validate_profile_control_candidate(helper: bytes) -> tuple[int, int, int, int]:
+    values = {}
+    for name in ("PROFILE_CONTROL_API", "PROFILE_CONTROL_API_MIN",
+                 "PROFILE_CONTROL_API_MAX", "PROFILE_RUNTIME_API"):
+        found = re.findall(rb"(?m)^" + name.encode("ascii") + rb"\s*=\s*([0-9]+)\s*$", helper)
+        if len(found) != 1:
+            refuse(f"signed helper does not declare exactly one {name}")
+        values[name] = int(found[0])
+    api = values["PROFILE_CONTROL_API"]
+    minimum = values["PROFILE_CONTROL_API_MIN"]
+    maximum = values["PROFILE_CONTROL_API_MAX"]
+    runtime_api = values["PROFILE_RUNTIME_API"]
+    if (api != PROFILE_CONTROL_API or minimum > api or maximum < api
+            or runtime_api != 2):
+        refuse("signed helper API/runtime contract is incompatible with this host")
+    return api, minimum, maximum, runtime_api
+
+
+def _validate_profile_control_catalog_and_runtime(root: pathlib.Path,
+                                                  helper_bytes: bytes) -> None:
+    candidate_api, candidate_minimum, candidate_maximum, runtime_api = (
+        _validate_profile_control_candidate(helper_bytes))
+    active, jobs = _profile_control_units_and_jobs()
+    if active or jobs:
+        blockers = sorted(set(active + jobs))
+        refuse("signed control update requires every named profile unit and job stopped: "
+               + ", ".join(blockers))
+    try:
+        catalog_info = os.lstat(PROFILE_MAPPING_ROOT)
+    except FileNotFoundError:
+        mappings_present = False
+        catalog_names = []
+    else:
+        if (not stat.S_ISDIR(catalog_info.st_mode) or stat.S_ISLNK(catalog_info.st_mode)
+                or catalog_info.st_uid != 0 or catalog_info.st_gid != 0
+                or stat.S_IMODE(catalog_info.st_mode) != 0o700):
+            refuse("named profile catalog is unsafe")
+        catalog_names = os.listdir(PROFILE_MAPPING_ROOT)
+        mappings_present = bool(catalog_names)
+    installed_helper = PROFILE_CONTROL_HELPER.exists() or PROFILE_CONTROL_HELPER.is_symlink()
+    if not installed_helper:
+        if mappings_present:
+            refuse("initial signed bootstrap requires an empty named profile catalog")
+        return
+    helper_spec = importlib.util.spec_from_file_location(
+        f"profile_control_candidate_{root.name}", root / "lib/vm/profile-control.py")
+    if helper_spec is None or helper_spec.loader is None:
+        refuse("signed candidate helper cannot be loaded for schema compatibility checks")
+    candidate = importlib.util.module_from_spec(helper_spec)
+    sys.modules[helper_spec.name] = candidate
+    try:
+        helper_spec.loader.exec_module(candidate)
+        mappings = candidate._profile_catalog_mappings()
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        raise RuntimeError("existing profile catalog or mappings failed signed update validation") from error
+    if candidate.MAPPING_ROOT != PROFILE_MAPPING_ROOT:
+        refuse("signed helper catalog root differs from the fixed owner protocol")
+    if not mappings and mappings_present and catalog_names:
+        refuse("profile catalog contains transitional entries; signed update refuses")
+    for name, mapping in mappings.items():
+        runtime_sha = mapping["runtime"]["sha"]
+        try:
+            candidate._runtime_manifest(runtime_sha)
+            manifest_path = candidate._runtime_root() / runtime_sha / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=_unique_json_pairs)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            raise RuntimeError(f"profile {name} runtime is invalid; signed update refuses") from error
+        if (manifest.get("profile_runtime_api") != runtime_api
+                or type(manifest.get("control_helper_api_min")) is not int
+                or type(manifest.get("control_helper_api_max")) is not int
+                or not manifest["control_helper_api_min"] <= candidate_api
+                <= manifest["control_helper_api_max"]
+                or type(mapping.get("runtime", {}).get("helper_api")) is not int
+                or not candidate_minimum <= mapping["runtime"]["helper_api"] <= candidate_maximum):
+            refuse(f"signed helper would strand profile {name}'s pinned runtime")
+
+
+def _validate_existing_profile_control_assets(
+        targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
+    manifest_present = PROFILE_CONTROL_MANIFEST.exists() or PROFILE_CONTROL_MANIFEST.is_symlink()
+    if not manifest_present:
+        for path in targets:
+            if path.exists() or path.is_symlink():
+                refuse(f"unmanifested profile-control asset exists; preserving it: {path}")
+        if PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink():
+            refuse("unmanifested minimal virtiofs root exists; preserving it")
+        return
+    _profile_control_guard_installed()
+    for path, (payload, mode) in targets.items():
+        if path == PROFILE_CONTROL_HELPER or path == PROFILE_CONTROL_MANIFEST:
+            continue
+        current = _control_target_state(path)
+        if (current is None or current["uid"] != 0 or current["gid"] != 0
+                or current["mode"] != mode or current["size"] != len(payload)
+                or current["sha256"] != hashlib.sha256(payload).hexdigest()):
+            refuse(f"installed signed control asset drifted; preserving it: {path}")
+    _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                  PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+
+
+def _control_assert_bootstrap_recovery_state(expected: str, transaction_id: str) -> None:
+    fragments = [pathlib.Path("/etc/systemd/system") / unit for unit in SYSTEM_UNITS]
+    present = []
+    for path in fragments:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            present.append(False)
+            continue
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+            refuse("fixed singleton fragment changed during signed control recovery")
+        present.append(True)
+    observed = "installed" if all(present) else "all-absent" if not any(present) else "partial"
+    if observed != expected:
+        refuse("fixed singleton component inventory differs from the durable control journal")
+    if observed == "all-absent":
+        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
+            refuse("all-absent recovery found unexpected fixed singleton state")
+        allowed = {path.name for path in PROFILE_CONTROL_GUARD_TARGETS.values()}
+        allowed.update(
+            f".{path.name}.lm-control-{transaction_id}.tmp"
+            for path in PROFILE_CONTROL_GUARD_TARGETS.values())
+        for unit in SYSTEM_UNITS:
+            dropin_dir = pathlib.Path("/etc/systemd/system") / f"{unit}.d"
+            if not dropin_dir.exists() and not dropin_dir.is_symlink():
+                continue
+            info = os.lstat(dropin_dir)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o755):
+                refuse("all-absent recovery found an unsafe singleton drop-in directory")
+            unexpected = set(os.listdir(dropin_dir)) - allowed
+            if unexpected:
+                refuse("all-absent recovery found an unjournaled singleton drop-in")
+
+
+def _control_marker_from_journal(path: pathlib.Path, body: dict) -> dict:
+    return {"schema_version": 1, "owner": "profile-control",
+            "operation": body["operation"], "transaction_id": body["transaction_id"],
+            "candidate_sha": body["candidate_sha"],
+            "artifact_sha256": body["artifact_sha256"], "journal": str(path)}
+
+
+def _find_control_recovery_journal(candidate_sha: str,
+                                   artifact_sha256: str) -> tuple[pathlib.Path, dict]:
+    _ensure_control_journal_root()
+    matches = []
+    for entry in sorted(PROFILE_CONTROL_JOURNAL_ROOT.iterdir(), key=lambda item: item.name):
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+            refuse("profile-control journal directory contains an unexpected entry")
+        record = _control_read_json(entry)
+        body = _control_verify_seal(record)
+        if (body.get("phase") != "committed" and body.get("candidate_sha") == candidate_sha
+                and body.get("artifact_sha256") == artifact_sha256):
+            matches.append((entry, record))
+        elif body.get("phase") not in ("prepared", "publishing", "verified", "committed"):
+            refuse("profile-control journal has an unsupported phase")
+    if len(matches) != 1:
+        refuse("signed recovery requires exactly one matching durable control journal")
+    return matches[0]
+
+
+def _require_no_control_recovery_journal() -> None:
+    if not PROFILE_CONTROL_JOURNAL_ROOT.exists():
+        return
+    _ensure_control_journal_root()
+    for entry in PROFILE_CONTROL_JOURNAL_ROOT.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+            refuse("profile-control journal directory contains an unexpected entry")
+        body = _control_verify_seal(_control_read_json(entry))
+        if body.get("phase") != "committed":
+            refuse("an incomplete signed control journal requires explicit recovery")
+
+
+def _control_write_journal_phase(path: pathlib.Path, record: dict, phase: str) -> dict:
+    body = _control_verify_seal(record)
+    if phase not in ("publishing", "verified", "committed"):
+        refuse("unsupported profile-control transaction phase")
+    body["phase"] = phase
+    updated = _control_seal(body)
+    _control_write_json(path, updated, replace=True)
+    return updated
+
+
+def _ensure_profile_control_directories() -> None:
     ensure_dir(pathlib.Path("/usr/libexec/little-mester-vm"), group="root", mode=0o755)
     ensure_dir(PROFILE_VIRTIOFS_ROOT.parent, group="root", mode=0o755)
-    install_file(root / "lib/vm/profile-control.py", PROFILE_CONTROL_HELPER, 0o755,
-                 payload=payloads["lib/vm/profile-control.py"])
-    install_file(recipe_source, PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644,
-                 payload=recipe_payload)
-    _install_profile_virtiofs_root(recipe_payload)
-    install_file(root / "sudoers/little-mester-vm-profile-control",
-                 PROFILE_CONTROL_SUDOERS, 0o440,
-                 payload=payloads["sudoers/little-mester-vm-profile-control"])
-    runtime_root = root.parent
-    if (runtime_root.name != "v3" or not runtime_root.is_absolute()
-            or os.path.realpath(runtime_root) != str(runtime_root)):
-        refuse("pinned profile runtime parent is not the protected v3 installation root")
-    owner_payload = (json.dumps({"schema_version": 2, "uid": owner_info.pw_uid,
-                                 "runtime_root": str(runtime_root)},
-                                sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
-    if OWNER_RECORD.exists() or OWNER_RECORD.is_symlink():
-        info = os.lstat(OWNER_RECORD)
-        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_nlink != 1 or OWNER_RECORD.read_bytes() != owner_payload):
-            refuse("preserving pre-existing profile-control owner enrollment")
-    else:
-        install_file(root / "lib/vm/profile-control.py", OWNER_RECORD, 0o600,
-                     payload=owner_payload)
+    for target in PROFILE_CONTROL_GUARD_TARGETS.values():
+        ensure_dir(target.parent, group="root", mode=0o755)
+    ensure_dir(PROFILE_CONTROL_TMPFILES.parent, group="root", mode=0o755)
+
+
+def _verify_profile_control_transaction(root: pathlib.Path, owner: str,
+                                         payloads: dict[str, bytes],
+                                         targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                                         bootstrap_state: str) -> None:
+    for target, (payload, mode) in targets.items():
+        current = _control_target_state(target)
+        if (current is None or current["uid"] != 0 or current["gid"] != 0
+                or current["mode"] != mode or current["size"] != len(payload)
+                or current["sha256"] != hashlib.sha256(payload).hexdigest()):
+            refuse(f"signed profile-control target did not verify after publication: {target}")
+    _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                  PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
     subprocess.run(["/usr/sbin/visudo", "-cf", str(PROFILE_CONTROL_SUDOERS)],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=15, check=True)
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=30, check=True)
+    _require_system_units_stopped()
+    _profile_control_guard_installed()
+    if bootstrap_state == "installed":
+        for unit in SYSTEM_UNITS:
+            _verify_effective_unit_guard(unit, owner)
+
+
+def _resume_profile_control_transaction(root: pathlib.Path, owner: str,
+                                        payloads: dict[str, bytes],
+                                        targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                                        journal_path: pathlib.Path, journal: dict,
+                                        marker: dict, bootstrap_state: str) -> None:
+    body = _control_verify_seal(journal)
+    if body["phase"] == "prepared":
+        journal = _control_write_journal_phase(journal_path, journal, "publishing")
+        body = _control_verify_seal(journal)
+    def publication_order(row: dict) -> tuple[int, str]:
+        target = pathlib.Path(row["path"])
+        if target in PROFILE_CONTROL_GUARD_TARGETS.values():
+            priority = 0
+        elif target == PROFILE_CONTROL_SUDOERS:
+            priority = 1
+        elif target == PROFILE_CONTROL_HELPER:
+            priority = 2
+        elif target == PROFILE_CONTROL_MANIFEST:
+            priority = 4
+        else:
+            priority = 3
+        return priority, row["path"]
+
+    for row in sorted(body["targets"], key=publication_order):
+        target = pathlib.Path(row["path"])
+        current = _control_target_state(target)
+        candidate = targets[target][0]
+        if current is not None and current["sha256"] == hashlib.sha256(candidate).hexdigest():
+            continue
+        # The preflight journal verifier has already proved exact prior state.
+        # Parent creation is restricted to this signed artifact's fixed paths.
+        _ensure_profile_control_directories()
+        _publish_control_asset(target, candidate, targets[target][1], body["transaction_id"])
+    _ensure_profile_control_directories()
+    recipe = payloads["lib/vm/profile-virtiofs-root.json"]
+    _install_profile_virtiofs_root(recipe, transaction_id=body["transaction_id"])
+    _verify_profile_control_transaction(root, owner, payloads, targets,
+                                        bootstrap_state=bootstrap_state)
+    journal = _control_write_journal_phase(journal_path, journal, "verified")
+    journal = _control_write_journal_phase(journal_path, journal, "committed")
+    _control_remove_marker(marker)
     print("Installed the signed minimum named-profile control helper; no profile was started.")
+
+
+def _profile_control_bootstrap_state() -> str:
+    fragments = [pathlib.Path("/etc/systemd/system") / unit for unit in SYSTEM_UNITS]
+    present = []
+    for path in fragments:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            present.append(False)
+            continue
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+            refuse("fixed singleton fragment is masked or unsafe during profile bootstrap")
+        present.append(True)
+    if any(present) and not all(present):
+        refuse("fixed singleton bootstrap refuses a partial component set")
+    if not any(present):
+        manifest_present = (PROFILE_CONTROL_MANIFEST.exists()
+                            or PROFILE_CONTROL_MANIFEST.is_symlink())
+        for unit in SYSTEM_UNITS:
+            dropin_dir = pathlib.Path("/etc/systemd/system") / f"{unit}.d"
+            if not (dropin_dir.exists() or dropin_dir.is_symlink()):
+                continue
+            if not manifest_present:
+                info = os.lstat(dropin_dir)
+                if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != 0o755
+                        or os.listdir(dropin_dir)):
+                    refuse("all-absent singleton bootstrap refuses pre-existing unit drop-ins")
+                continue
+            info = os.lstat(dropin_dir)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o755):
+                refuse("all-absent singleton control drop-in directory is unsafe")
+            if set(os.listdir(dropin_dir)) != {"95-profile-exclusion.conf"}:
+                refuse("all-absent singleton contains unowned drop-in files")
+        if manifest_present:
+            _profile_control_guard_installed()
+        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
+            refuse("all-absent singleton bootstrap refuses pre-existing singleton state")
+        return "all-absent"
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    for unit in SYSTEM_UNITS:
+        _verify_effective_unit_guard(unit, owner)
+    return "installed"
+
+
+def _ensure_profile_control_substrate(control_gid: int) -> None:
+    config = pathlib.Path("/etc/little-mester-vm")
+    try:
+        info = os.lstat(config)
+    except FileNotFoundError:
+        os.mkdir(config, 0o750)
+        os.chown(config, 0, control_gid, follow_symlinks=False)
+        os.chmod(config, 0o750, follow_symlinks=False)
+        info = os.lstat(config)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != control_gid
+            or stat.S_IMODE(info.st_mode) != 0o750):
+        refuse("all-absent bootstrap config substrate is unsafe")
+    entries = set(os.listdir(config))
+    if entries - {"code-update.lock"}:
+        refuse("all-absent bootstrap refuses unexpected config substrate entries")
+    lock = config / "code-update.lock"
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o660)
+    except FileExistsError:
+        fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        lock_info = os.fstat(fd)
+        if lock_info.st_size != 0 or not stat.S_ISREG(lock_info.st_mode) or lock_info.st_nlink != 1:
+            refuse("all-absent bootstrap code-update lock is unsafe or nonempty")
+        if lock_info.st_uid != 0 or lock_info.st_gid != control_gid \
+                or stat.S_IMODE(lock_info.st_mode) != 0o660:
+            if lock_info.st_uid != 0:
+                refuse("all-absent bootstrap preserves a foreign code-update lock owner")
+            os.fchown(fd, 0, control_gid)
+            os.fchmod(fd, 0o660)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def ensure_group(name: str, *, allowed_members: set[str] = frozenset()) -> None:
@@ -1157,8 +2231,7 @@ def _unit_state(unit: str) -> str:
                             text=True, check=False)
     if result.returncode:
         path = pathlib.Path("/etc/systemd/system") / unit
-        if unit in ("little-mester-vm-workspace.service", "little-mester-vm-metrics.service") \
-                and not path.exists() and not path.is_symlink():
+        if not path.exists() and not path.is_symlink():
             return "not-installed"
         refuse(f"could not verify fixed systemd unit state: {unit}")
     state = result.stdout.strip()
@@ -1181,9 +2254,70 @@ def _require_system_units_stopped() -> None:
         refuse("a fixed systemd service has a pending start/stop job")
 
 
+def _unique_json_pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            refuse("control manifest contains a duplicate JSON key")
+        value[key] = item
+    return value
+
+
+def _profile_control_guard_installed() -> bool:
+    try:
+        info = os.lstat(PROFILE_CONTROL_MANIFEST)
+    except FileNotFoundError:
+        if any(path.exists() or path.is_symlink()
+               for path in PROFILE_CONTROL_GUARD_TARGETS.values()):
+            refuse("profile exclusion guard exists without its control manifest")
+        return False
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+            or info.st_size > 16384):
+        refuse("profile exclusion control manifest has unsafe metadata")
+    try:
+        manifest = json.loads(PROFILE_CONTROL_MANIFEST.read_bytes(),
+                              object_pairs_hook=_unique_json_pairs)
+        helper_info = os.lstat(PROFILE_CONTROL_HELPER)
+        helper_bytes = PROFILE_CONTROL_HELPER.read_bytes()
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("profile exclusion control manifest or helper is malformed") from error
+    helper_digest = hashlib.sha256(helper_bytes).hexdigest()
+    guard_digest = hashlib.sha256(PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
+    expected = {
+        "schema_version": 1,
+        "helper_api": PROFILE_CONTROL_API,
+        "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
+        "guards": {
+            unit: {"path": str(target), "sha256": guard_digest}
+            for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())
+        },
+    }
+    if (manifest != expected or not stat.S_ISREG(helper_info.st_mode)
+            or stat.S_ISLNK(helper_info.st_mode) or helper_info.st_uid != 0
+            or helper_info.st_gid != 0 or stat.S_IMODE(helper_info.st_mode) != 0o755
+            or helper_info.st_nlink != 1):
+        refuse("profile exclusion control manifest differs from the signed helper contract")
+    for path in PROFILE_CONTROL_GUARD_TARGETS.values():
+        try:
+            guard_info = os.lstat(path)
+            guard_bytes = path.read_bytes()
+        except OSError as error:
+            raise RuntimeError("profile exclusion guard is unavailable") from error
+        if (not stat.S_ISREG(guard_info.st_mode) or stat.S_ISLNK(guard_info.st_mode)
+                or guard_info.st_uid != 0 or guard_info.st_gid != 0
+                or stat.S_IMODE(guard_info.st_mode) != 0o644 or guard_info.st_nlink != 1
+                or hashlib.sha256(guard_bytes).hexdigest() != guard_digest
+                or guard_bytes != PROFILE_CONTROL_GUARD_PAYLOAD):
+            refuse("profile exclusion guard differs from the signed control manifest")
+    return True
+
+
 def _verify_effective_unit_guard(unit: str, owner: str, *,
-                                require_locked_launcher: bool = False) -> None:
+                                 require_locked_launcher: bool = False) -> None:
     expected_dropin = f"/etc/systemd/system/{unit}.d/90-code-update-guard.conf"
+    profile_guard = _profile_control_guard_installed()
     properties = {}
     for name in ("DropInPaths", "ExecStart", "ExecStartPre", "ConditionPathExists"):
         result = subprocess.run(["/usr/bin/systemctl", "show", f"--property={name}",
@@ -1193,7 +2327,24 @@ def _verify_effective_unit_guard(unit: str, owner: str, *,
         if result.returncode:
             refuse(f"could not verify effective start guard for {unit}")
         properties[name] = result.stdout.strip()
-    if expected_dropin not in properties["DropInPaths"].split():
+    expected_dropins = {expected_dropin}
+    if profile_guard:
+        expected_dropins.add(str(PROFILE_CONTROL_GUARD_TARGETS[unit]))
+    if unit == "little-mester-vm-workspace.service":
+        assignment_dropin = "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"
+        try:
+            assignment_info = os.lstat(assignment_dropin)
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISREG(assignment_info.st_mode)
+                    or stat.S_ISLNK(assignment_info.st_mode)
+                    or assignment_info.st_uid != 0 or assignment_info.st_gid != 0
+                    or stat.S_IMODE(assignment_info.st_mode) != 0o644
+                    or assignment_info.st_nlink != 1):
+                refuse("fixed workspace assignment drop-in has unsafe metadata")
+            expected_dropins.add(assignment_dropin)
+    if set(properties["DropInPaths"].split()) != expected_dropins:
         refuse(f"fixed systemd unit did not load its protected start guard: {unit}")
     command_pattern = re.compile(
         r"\{\s*path=([^ ;]+)\s*;\s*argv\[\]=(.*?)\s*;\s*ignore_errors=.*?\}")
@@ -1218,6 +2369,10 @@ def _verify_effective_unit_guard(unit: str, owner: str, *,
         expected.append(("/usr/bin/python3",
                          "/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py check"))
     expected.append((guard[0], " ".join(guard)))
+    if profile_guard:
+        profile_guard_command = ["/usr/bin/python3", "-I", str(PROFILE_CONTROL_HELPER),
+                                 "singleton-start-guard"]
+        expected.append((profile_guard_command[0], " ".join(profile_guard_command)))
     if tuple(observed) != tuple(expected):
         refuse(f"effective start-lock guard is missing or overridden: {unit}")
     if require_locked_launcher:
@@ -1329,41 +2484,38 @@ def _ensure_rollback_root() -> None:
         os.close(parent_fd)
 
 
-def _write_marker() -> None:
-    parent = CODE_UPDATE_MARKER.parent
-    temp = parent / f".{CODE_UPDATE_MARKER.name}.{os.getpid()}.{secrets.token_hex(8)}"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o600)
-        os.write(fd, b"protected-code-update-in-progress\n")
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.link(temp, CODE_UPDATE_MARKER, follow_symlinks=False)
-        os.unlink(temp)
-        directory_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except BaseException:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-        raise
+def _write_transaction_marker(marker: dict, *, replace: bool = False) -> None:
+    if replace:
+        current = _read_maintenance_marker()
+        if current is None:
+            refuse("cannot replace an absent maintenance marker")
+        if current != {"legacy_v0": True}:
+            _control_read_marker()
+    elif _read_maintenance_marker() is not None:
+        refuse("maintenance marker already exists; preserving its transaction")
+    _control_write_json(CODE_UPDATE_MARKER, marker, replace=replace)
+    if _control_read_marker() != marker:
+        refuse("typed maintenance marker did not verify after publication")
 
 
-def _remove_marker() -> None:
+def _remove_marker(expected: dict | None = None) -> None:
+    if expected is not None:
+        _control_remove_marker(expected)
+        return
     try:
         info = os.lstat(CODE_UPDATE_MARKER)
     except FileNotFoundError:
         return
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or info.st_size > 128):
         refuse("maintenance marker identity is unsafe; preserving it")
+    fd = os.open(CODE_UPDATE_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.read(fd, 129) != b"protected-code-update-in-progress\n":
+            refuse("refusing to clear a typed or foreign maintenance marker")
+    finally:
+        os.close(fd)
     os.unlink(CODE_UPDATE_MARKER)
     directory_fd = os.open(CODE_UPDATE_MARKER.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1372,22 +2524,27 @@ def _remove_marker() -> None:
         os.close(directory_fd)
 
 
-def _validate_marker_if_present() -> bool:
+def _read_maintenance_marker() -> dict | None:
     try:
         info = os.lstat(CODE_UPDATE_MARKER)
     except FileNotFoundError:
-        return False
+        return None
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-            or info.st_size > 128):
+            or info.st_size > 4096):
         refuse("maintenance marker identity is unsafe; preserving it")
     fd = os.open(CODE_UPDATE_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        if os.read(fd, 129) != b"protected-code-update-in-progress\n":
-            refuse("maintenance marker content is unexpected; preserving it")
+        raw = os.read(fd, 4097)
     finally:
         os.close(fd)
-    return True
+    if raw == b"protected-code-update-in-progress\n":
+        return {"legacy_v0": True}
+    return _control_read_marker()
+
+
+def _validate_marker_if_present() -> bool:
+    return _read_maintenance_marker() is not None
 
 
 def _guard_targets_match(root: pathlib.Path, owner: str) -> bool:
@@ -1444,7 +2601,8 @@ def _write_candidate_files(pending: list[tuple[pathlib.Path, pathlib.Path, bytes
 
 def _finish_code_operation(root: pathlib.Path, owner: str, before_state: dict,
                            state_paths: tuple[pathlib.Path, ...], *, txn,
-                           snapshot_path: pathlib.Path, phase: str) -> None:
+                           snapshot_path: pathlib.Path, phase: str,
+                           marker: dict) -> None:
     subprocess.run(["/usr/sbin/visudo", "-cf", "/etc/sudoers.d/little-mester-vm"],
                    stdin=subprocess.DEVNULL, check=True)
     subprocess.run(["/usr/bin/systemctl", "daemon-reload"],
@@ -1462,7 +2620,7 @@ def _finish_code_operation(root: pathlib.Path, owner: str, before_state: dict,
     # This is the final mutation. Its unlink is atomic and durable; all protected
     # runtime files, systemd state, unit guards, and guest-state fingerprints
     # have been verified while the exclusive lock is still held.
-    _remove_marker()
+    _remove_marker(marker)
 
 
 def _state_paths() -> tuple[pathlib.Path, ...]:
@@ -1473,6 +2631,24 @@ def _state_paths() -> tuple[pathlib.Path, ...]:
         "/etc/little-mester-vm/ssh_host_ed25519_key.pub",
         "/etc/little-mester-vm/known_hosts", "/etc/little-mester-vm/workspace.json",
         "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"))
+
+
+def _fixed_candidate_digest(candidate: dict) -> str:
+    rows = []
+    for path, (payload, mode, uid, gid) in sorted(candidate.items()):
+        rows.append({"path": path, "mode": mode, "uid": uid, "gid": gid,
+                     "sha256": hashlib.sha256(payload).hexdigest()})
+    return hashlib.sha256(_control_canonical(
+        {"schema_version": 1, "targets": rows})).hexdigest()
+
+
+def _fixed_transaction_marker(operation: str, transaction_id: str,
+                              candidate_sha: str, artifact_sha256: str,
+                              snapshot_path: pathlib.Path) -> dict:
+    return {"schema_version": 1, "owner": "protected-fixed-system",
+            "operation": operation, "transaction_id": transaction_id,
+            "candidate_sha": candidate_sha, "artifact_sha256": artifact_sha256,
+            "journal": str(snapshot_path)}
 
 
 def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
@@ -1486,8 +2662,11 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
         refuse("previous immutable installation is unavailable")
     pwd.getpwnam(owner)
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
-    lock_fd = _ensure_code_update_lock(control_gid)
+    maintenance_fd = _take_profile_control_lock(
+        "maintenance.lock", mode=0o600, exclusive=True)
+    lock_fd = None
     try:
+        lock_fd = _ensure_code_update_lock(control_gid)
         _require_system_units_stopped()
         if _validate_marker_if_present():
             refuse("a protected code update/rollback is already incomplete; use its pinned rollback")
@@ -1515,8 +2694,14 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
         txn = _code_update_transaction(root)
         _ensure_rollback_root()
         snapshot_path = _rollback_snapshot_path(root.name)
+        transaction_id = secrets.token_hex(16)
         txn.publish_snapshot(snapshot_path, target_map, candidate_sha=root.name,
-                             previous_sha=previous_sha, managed_dirs=managed)
+                             previous_sha=previous_sha, managed_dirs=managed,
+                             transaction_id=transaction_id)
+        marker = _fixed_transaction_marker(
+            "update", transaction_id, root.name, _fixed_candidate_digest(candidate),
+            snapshot_path)
+        _write_transaction_marker(marker)
         # Install higher-priority /etc drop-ins first. Their short shared-lock
         # pre-start guard rejects starts after this exclusive lock is acquired;
         # the post-reload unit-state/job check catches a legacy start already in
@@ -1526,7 +2711,6 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
                                     expected_candidate=candidate,
                                     candidate_sha=root.name)
         _require_system_units_stopped()
-        _write_marker()
         # The state-parent permission migration is a transaction mutation:
         # keep it behind the durable marker so interruption remains recoverable.
         _install_directories(managed)
@@ -1540,13 +2724,16 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
                                target_map=target_map, expected_candidate=candidate,
                                candidate_sha=root.name)
         _finish_code_operation(root, owner, before_state, state_paths, txn=txn,
-                                snapshot_path=snapshot_path, phase="verified-update")
+                                snapshot_path=snapshot_path, phase="verified-update",
+                                marker=marker)
     except BaseException:
         # On any incomplete operation, leave marker and the permanent guards in
         # place. The snapshot is the recovery record; no automatic rollback.
         raise
     finally:
-        _release_code_update_lock(lock_fd)
+        if lock_fd is not None:
+            _release_code_update_lock(lock_fd)
+        _release_profile_control_lock(maintenance_fd)
 
 
 def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> None:
@@ -1556,10 +2743,16 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
     if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha) or candidate_sha != root.name:
         refuse("rollback candidate SHA must match this protected installer")
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
-    lock_fd = _ensure_code_update_lock(control_gid)
+    maintenance_fd = _take_profile_control_lock(
+        "maintenance.lock", mode=0o600, exclusive=True)
+    lock_fd = None
     try:
+        lock_fd = _ensure_code_update_lock(control_gid)
         _require_system_units_stopped()
-        _validate_marker_if_present()
+        prior_marker = _read_maintenance_marker()
+        if (prior_marker is not None and prior_marker != {"legacy_v0": True}
+                and prior_marker.get("owner") != "protected-fixed-system"):
+            refuse("fixed-system rollback cannot adopt a common control transaction")
         _ensure_rollback_root()
         target_map, candidate, managed = _update_maps(root, owner, control_gid)
         txn = _code_update_transaction(root)
@@ -1567,12 +2760,28 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
         snapshot = txn._load_snapshot(snapshot_path)
         if snapshot["candidate_sha"] != candidate_sha:
             refuse("rollback snapshot candidate identity differs")
+        artifact_sha256 = _fixed_candidate_digest(candidate)
+        if prior_marker not in (None, {"legacy_v0": True}):
+            if (prior_marker.get("candidate_sha") != candidate_sha
+                    or prior_marker.get("journal") != str(snapshot_path)
+                    or prior_marker.get("artifact_sha256") != artifact_sha256
+                    or prior_marker.get("operation") not in ("update", "rollback")
+                    or (snapshot.get("schema") == 2
+                        and snapshot.get("transaction_id") != prior_marker.get("transaction_id"))):
+                refuse("fixed-system marker does not match the explicit candidate rollback journal")
+        elif prior_marker == {"legacy_v0": True}:
+            if snapshot.get("phase") not in ("prepared", "verified-update", "verified-rollback"):
+                refuse("legacy v0 marker has no matching durable rollback phase")
+        transaction_id = (
+            prior_marker["transaction_id"] if prior_marker not in (None, {"legacy_v0": True})
+            else snapshot.get("transaction_id", secrets.token_hex(16)))
+        marker = _fixed_transaction_marker(
+            "rollback", transaction_id, candidate_sha, artifact_sha256, snapshot_path)
+        _write_transaction_marker(marker, replace=prior_marker is not None)
         _install_transaction_guards(root, owner, managed, txn=txn,
                                     snapshot_path=snapshot_path, target_map=target_map,
                                     expected_candidate=candidate,
                                     candidate_sha=candidate_sha)
-        if not CODE_UPDATE_MARKER.exists():
-            _write_marker()
         _require_system_units_stopped()
         state_paths = _state_paths()
         before_state = _state_fingerprint(state_paths)
@@ -1584,9 +2793,12 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
                                  FILES[relative][0] for relative in PERMANENT_INTERLOCK_RELATIVES))
         _require_system_units_stopped()
         _finish_code_operation(root, owner, before_state, state_paths, txn=txn,
-                                snapshot_path=snapshot_path, phase="verified-rollback")
+                                snapshot_path=snapshot_path, phase="verified-rollback",
+                                marker=marker)
     finally:
-        _release_code_update_lock(lock_fd)
+        if lock_fd is not None:
+            _release_code_update_lock(lock_fd)
+        _release_profile_control_lock(maintenance_fd)
 
 
 def main() -> int:
@@ -1596,10 +2808,12 @@ def main() -> int:
         args = sys.argv[1:]
         update_mode = len(args) == 3 and args[0] == "--update-code-only" and args[1] == "--previous-sha"
         rollback_mode = len(args) == 3 and args[0] == "--rollback-code-only" and args[1] == "--candidate-sha"
-        profile_control_mode = (len(args) == 5 and args[0] == "--install-profile-control"
-                                and args[1] == "--bundle" and args[3] == "--signature")
+        profile_control_mode = (
+            len(args) in (5, 6) and args[0] == "--install-profile-control"
+            and args[1] == "--bundle" and args[3] == "--signature"
+            and (len(args) == 5 or args[5] == "--recover"))
         if args and not (update_mode or rollback_mode or profile_control_mode):
-            refuse("supported operations are fresh install, code-only update/rollback, or signed --install-profile-control --bundle PATH --signature PATH")
+            refuse("supported operations are fresh install, code-only update/rollback, or signed --install-profile-control --bundle PATH --signature PATH [--recover]")
         root = source_root()
         verify_source(root)
         owner = os.environ.get("SUDO_USER", "")
@@ -1616,7 +2830,8 @@ def main() -> int:
             print("Code-only rollback complete. VM state was preserved; services remain stopped.")
             return 0
         if profile_control_mode:
-            install_profile_control(root, owner, args[2], args[4])
+            install_profile_control(root, owner, args[2], args[4],
+                                    recover=(len(args) == 6))
             return 0
         try:
             kvm_gid = grp.getgrnam("kvm").gr_gid

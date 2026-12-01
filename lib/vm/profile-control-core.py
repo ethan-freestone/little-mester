@@ -15,8 +15,8 @@ import uuid
 from types import ModuleType
 
 MAPPING_SCHEMA_VERSION = 2
-RUNTIME_API_VERSION = 1
-HELPER_API_VERSION = 1
+RUNTIME_API_VERSION = 2
+HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 MAX_MAPPING_BYTES = 64 * 1024
 SHA40 = r"^[0-9a-f]{40}$"

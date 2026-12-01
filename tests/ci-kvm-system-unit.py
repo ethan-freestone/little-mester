@@ -89,6 +89,16 @@ PROFILE_CONTROL_INSTALL_ASSETS = {
         ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/etc/sudoers.d/little-mester-vm-profile-control":
         ("sudoers/little-mester-vm-profile-control", 0o440),
+    "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-proxy.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-workspace.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf", 0o644),
+    "/usr/lib/tmpfiles.d/little-mester-vm-control.conf":
+        ("systemd-tmpfiles/little-mester-vm-control.conf", 0o644),
 }
 CI_SUDOERS_PATHS = frozenset({
     "/etc/sudoers.d/little-mester-vm",

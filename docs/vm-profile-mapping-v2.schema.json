@@ -311,14 +311,14 @@
       "additionalProperties": false,
       "properties": {
         "helper_api": {
-          "const": 1
+          "const": 3
         },
         "manifest_sha256": {
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "runtime_api": {
-          "const": 1
+          "const": 2
         },
         "sha": {
           "pattern": "^[0-9a-f]{40}$",

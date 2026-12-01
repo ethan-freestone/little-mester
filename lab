@@ -206,18 +206,57 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
     vm)
       shift
+      vm_profile="default"
+      vm_profile_explicit=0
+      if [[ "${1:-}" == "--profile" ]]; then
+        [[ $# -ge 2 && "$2" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
+          echo "--profile requires a valid profile name" >&2
+          exit 2
+        }
+        vm_profile="$2"
+        vm_profile_explicit=1
+        shift 2
+      fi
       vm_operation="${1:-}"
       [[ -n "$vm_operation" ]] || {
-        echo "Usage: ./lab vm {up [--dir PATH] [--unsafe-recurse] [--reassign]|down|status|ssh|auth|tui|verify|accept|profile install NAME [--prefix PATH]|profile {up|down|status|ssh} NAME|prepare-dependencies} [OPTIONS]" >&2
+        echo "Usage: ./lab vm [--profile NAME] {install|up|down|status|ssh|tui|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
         exit 2
       }
       shift
       if [[ "$vm_operation" == "prepare-dependencies" ]]; then
+        [[ "$vm_profile_explicit" == 0 ]] || { echo "--profile is not valid with prepare-dependencies" >&2; exit 2; }
         scope="${1:-production}"
         [[ $# -eq 1 ]] || { echo "Usage: ./lab vm prepare-dependencies [production|acceptance|system-install]" >&2; exit 2; }
         exec "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$scope"
       fi
+      if [[ "$vm_operation" == "installations" ]]; then
+        [[ "$vm_profile_explicit" == 0 && $# -eq 0 ]] || { echo "Usage: ./lab vm installations" >&2; exit 2; }
+        exec "$LAB_DIR/tools/vm-owner-acceptance" --runtime-operation installations
+      fi
+      if [[ "$vm_operation" == "prune" ]]; then
+        [[ "$vm_profile_explicit" == 0 ]] || { echo "--profile is not valid with prune" >&2; exit 2; }
+        prune_args=()
+        if [[ $# -eq 1 && "$1" == "--dry-run" ]]; then
+          prune_args+=(--dry-run)
+        elif [[ $# -ne 0 ]]; then
+          echo "Usage: ./lab vm prune [--dry-run]" >&2
+          exit 2
+        fi
+        exec "$LAB_DIR/tools/vm-owner-acceptance" --runtime-operation prune "${prune_args[@]}"
+      fi
+      if [[ "$vm_operation" == "profiles" ]]; then
+        [[ "$vm_profile_explicit" == 0 && $# -ge 1 ]] || { echo "Usage: ./lab vm profiles {list|show NAME}" >&2; exit 2; }
+        profiles_operation="$1"
+        if [[ "$profiles_operation" == list && $# -eq 1 ]]; then
+          exec "$LAB_DIR/tools/vm-owner-acceptance" --profiles-operation list
+        elif [[ "$profiles_operation" == show && $# -eq 2 && "$2" =~ ^[a-z][a-z0-9-]{0,31}$ ]]; then
+          exec "$LAB_DIR/tools/vm-owner-acceptance" --profiles-operation show --profile-name "$2"
+        fi
+        echo "Usage: ./lab vm profiles {list|show NAME}" >&2
+        exit 2
+      fi
       if [[ "$vm_operation" == "profile" ]]; then
+        [[ "$vm_profile_explicit" == 0 ]] || { echo "--profile cannot be combined with the profile compatibility route" >&2; exit 2; }
         profile_operation="${1:-}"
         profile_name="${2:-}"
         profile_prefix=()
@@ -276,20 +315,64 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         fi
         exec "$LAB_DIR/tools/vm-owner-acceptance" "${profile_args[@]}"
       fi
-      case "$vm_operation" in
-        up|down|status|ssh|auth|tui|verify|accept) ;;
-        *) echo "Unknown VM operation: $vm_operation" >&2; exit 2 ;;
-      esac
-      case "$vm_operation" in
-        up|ssh|auth|tui|accept)
-          dependency_scope=production
-          [[ "$vm_operation" != "accept" ]] || dependency_scope=acceptance
-          "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$dependency_scope"
-          ;;
-      esac
-      vm_sha="$(/usr/bin/git -C "$LAB_DIR" rev-parse --verify HEAD)" || die "cannot resolve the pinned VM candidate commit"
-      exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm "$vm_operation" \
-        --sha "$vm_sha" --repo "$LAB_DIR" "$@"
+      if [[ "$vm_operation" == "system" ]]; then
+        [[ "$vm_profile_explicit" == 0 && $# -ge 1 ]] || { echo "Usage: ./lab vm system {up|down|status|ssh|auth|tui|verify|accept} [OPTIONS]" >&2; exit 2; }
+        vm_operation="$1"
+        shift
+        case "$vm_operation" in
+          up|down|status|ssh|auth|tui|verify|accept) ;;
+          *) echo "Unknown fixed system VM operation: $vm_operation" >&2; exit 2 ;;
+        esac
+        case "$vm_operation" in
+          up|ssh|auth|tui|accept)
+            dependency_scope=production
+            [[ "$vm_operation" != "accept" ]] || dependency_scope=acceptance
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$dependency_scope"
+            ;;
+        esac
+        vm_sha="$(/usr/bin/git -C "$LAB_DIR" rev-parse --verify HEAD)" || die "cannot resolve the pinned VM candidate commit"
+        exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm "$vm_operation" \
+          --sha "$vm_sha" --repo "$LAB_DIR" "$@"
+      fi
+      if [[ "$vm_operation" =~ ^(install|up|down|status|ssh|tui|reset|remove)$ ]]; then
+        profile_dir=""
+        profile_unsafe_recurse=0
+        profile_reassign=0
+        if [[ "$vm_operation" == up ]]; then
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --dir) [[ $# -ge 2 && -n "$2" ]] || { echo "--dir needs a path" >&2; exit 2; }
+                profile_dir="$2"; shift 2 ;;
+              --unsafe-recurse) profile_unsafe_recurse=1; shift ;;
+              --reassign) profile_reassign=1; shift ;;
+              *) echo "Unknown named profile up option: $1" >&2; exit 2 ;;
+            esac
+          done
+        elif [[ $# -ne 0 ]]; then
+          echo "Named profile operation $vm_operation does not accept positional options" >&2
+          exit 2
+        fi
+        if [[ "$vm_operation" == install || "$vm_operation" == up || \
+              "$vm_operation" == ssh || "$vm_operation" == tui ]]; then
+          "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+        fi
+        profile_args=(--profile-operation "$vm_operation" --profile-name "$vm_profile")
+        if [[ "$vm_operation" == install ]]; then
+          profile_sha="$(/usr/bin/git -C "$LAB_DIR" rev-parse --verify HEAD)" \
+            || die "cannot resolve the pinned profile runtime commit"
+          profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")
+        elif [[ -n "$profile_dir" ]]; then
+          profile_args+=(--profile-dir "$profile_dir" --repo "$LAB_DIR")
+          [[ "$profile_unsafe_recurse" == 0 ]] || profile_args+=(--profile-unsafe-recurse)
+          [[ "$profile_reassign" == 0 ]] || profile_args+=(--profile-reassign)
+        elif [[ "$profile_unsafe_recurse" == 1 || "$profile_reassign" == 1 ]]; then
+          echo "--unsafe-recurse and --reassign require --dir" >&2
+          exit 2
+        fi
+        exec "$LAB_DIR/tools/vm-owner-acceptance" "${profile_args[@]}"
+      fi
+      echo "Unknown VM operation: $vm_operation" >&2
+      exit 2
       ;;
     setup)
       command -v pacman >/dev/null || die "automated setup is Arch/CachyOS only; see docs/01-host-setup.md"
