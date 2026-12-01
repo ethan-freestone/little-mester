@@ -535,12 +535,19 @@ Workspace sharing is the deliberate host-owner identity exception: it reads the
 owner's assigned workspace without recursively changing its ACLs, but it must
 not see any other host path or same-owner process. The unit runs `virtiofsd`
 inside an artifact-provided, root-owned, non-writable minimal `RootDirectory` that
-contains only the fixed daemon, its required libraries, `/dev/null`, and the
-minimal runtime files. Systemd bind-mounts exactly the canonical assigned
+contains only the fixed daemon, its required libraries, `/dev/null`, `/etc/group`,
+and the minimal runtime files. Unlike the singleton's established systemd sandbox,
+`ProtectSystem=strict` alone leaves other owner-readable host files visible; the
+minimal root is retained to restrict virtiofsd's filesystem view before its
+namespace sandbox has entered. Systemd bind-mounts exactly the canonical assigned
 workspace at `/workspace` and that profile's socket directory at `/run/profile`;
-no other host directory is visible. The workspace and private socket-directory
-binds are the only writable host binds; the minimal root image and every other
-path remain read-only or inaccessible. The socket directory is owned by the
+no other host directory is visible. Read-only file binds of `/etc/group`,
+`/etc/passwd`, `/etc/nsswitch.conf`, `/etc/login.defs`, `/etc/subuid`, and
+`/etc/subgid` let virtiofsd resolve its profile-private `--socket-group` and
+allow `newuidmap`/`newgidmap` to validate the service's identity mappings; the
+only other read-only host bind is `/proc/sys/fs/nr_open`. The workspace and private
+socket-directory binds are the only writable host binds; the minimal root image
+and every other path remain read-only or inaccessible. The socket directory is owned by the
 enrolled owner UID, grouped to the profile's private VM socket group, and
 setgid so the socket is created with the expected group. The service can create
 the socket there; the VM account can traverse/connect but cannot replace it. The
@@ -548,19 +555,43 @@ workspace service inherits no host-owner supplementary groups; it needs none
 because it owns its socket directory.
 The unit uses the enrolled owner UID with the profile's private socket group as
 its primary GID (not the owner's login group or supplementary groups), only
-inside that minimal root;
-it uses `PrivatePIDs=yes`, `ProtectProc=invisible`,
-`ProcSubset=pid`, `PrivateTmp=yes`, `ProtectHome=yes`, `ProtectSystem=strict`,
+inside that minimal root. It passes that group explicitly with virtiofsd's
+`--socket-group`; virtiofsd otherwise creates a socket inaccessible to the VM
+group. It uses `ProtectProc=invisible`, `ProcSubset=all`, `PrivateTmp=yes`,
+`ProtectHome=yes`, `ProtectSystem=strict`,
 `NoNewPrivileges=yes`, an empty capability set, and `RestrictAddressFamilies=AF_UNIX`.
 The fixed `virtiofsd` invocation
 uses `--sandbox=namespace --no-announce-submounts`; guest symlinks/submounts
 cannot expose paths outside the assigned workspace. There is no supplementary
 owner group containing access to other host locations and no fallback to the
 host-root filesystem. Missing namespace/root-image prerequisites refuse start.
+virtiofsd 1.10.0 creates its listener (and pid file) before reading
+`/proc/sys/fs/nr_open` and entering its user/mount/PID/network namespaces; its
+namespace setup invokes both `newuidmap` and `newgidmap`. The service therefore
+binds the host `nr_open` file directly, read-only, onto
+`/proc/sys/fs/nr_open`, while a read-only temporary `/proc/sys/fs` hides other
+sysctls. A `/dev/nr_open` staging alias is intentionally not used: systemd
+resolves a later bind source in the host namespace, not from an earlier staged
+target, and the old chain exposed an empty file. virtiofsd attempts a descriptor
+limit of `min(1,000,000, nr_open)` and falls back to its inherited hard limit if
+it cannot raise the limit. A successful live daemon is checked for its maps,
+namespace identities, and actual `RLIMIT_NOFILE` before QEMU is started. If
+startup fails after listener creation, diagnostics retain the
+socket, parent-directory, and virtiofsd pid-file metadata so stale-socket
+ownership and provenance can be distinguished. After the unit is stopped, cleanup
+removes only an owned regular `.pid` file with the expected bounded PID record
+and a successfully acquired nonblocking `flock` (virtiofsd holds that lock for
+its lifetime); malformed, changed, or still-locked evidence is preserved.
 Tests run attempts from inside the actual service and guest against another
 workspace, private disk/keys/config/socket/history, `/home`, `/etc`, `/var/lib`,
 and same-owner host processes; every attempt outside the assigned share must
 fail.
+
+Hosted qualification first starts the actual installed workspace unit by itself,
+proves the VM unit remains inactive, and inspects the live daemon's effective
+unit, root, identity maps, namespaces, proc exposure, descriptor limits, and
+socket/pid-file metadata. It then stops and verifies cleanup before exercising
+the normal named-profile KVM path.
 
 The fixed system VM remains available as the explicit transitional singleton
 route (`./lab vm system ...`); installing or selecting a profile never adopts,

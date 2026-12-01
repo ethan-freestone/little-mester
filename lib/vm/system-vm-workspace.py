@@ -785,7 +785,8 @@ def verify_service_socket() -> None:
             or directory.st_gid != expected_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid or info.st_gid != expected_gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
-        raise Refused("workspace virtiofs socket has unsafe access metadata")
+        raise Refused("workspace virtiofs socket has unsafe access metadata; "
+                      + _socket_metadata(SOCKET_DIR, SOCKET))
 
 
 def verify_profile_service_socket(socket_dir: pathlib.Path, socket_path: pathlib.Path,
@@ -801,7 +802,8 @@ def verify_profile_service_socket(socket_dir: pathlib.Path, socket_path: pathlib
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid
             or info.st_gid != vm_gid or stat.S_IMODE(info.st_mode) != 0o660
             or info.st_nlink != 1):
-        raise Refused("profile workspace virtiofs socket has unsafe access metadata")
+        raise Refused("profile workspace virtiofs socket has unsafe access metadata; "
+                      + _socket_metadata(socket_dir, socket_path))
 
 
 def verify_service_workspace() -> None:
@@ -813,6 +815,39 @@ def verify_service_workspace() -> None:
         raise Refused("validated host workspace bind mount is unavailable") from error
     dropin_matches = actual == _systemd_bind_path(workspace.path).encode("utf-8")
     _verify_bind_identity(workspace, SHARE_DIR, dropin_matches)
+
+
+def _path_metadata(path: pathlib.Path) -> str:
+    """Return bounded lstat evidence useful when a service-owned socket is refused."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return f"{path.name}=absent"
+    except OSError as error:
+        return f"{path.name}=unavailable(errno={error.errno})"
+    if stat.S_ISSOCK(info.st_mode):
+        kind = "socket"
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    elif stat.S_ISREG(info.st_mode):
+        kind = "regular"
+    elif stat.S_ISLNK(info.st_mode):
+        kind = "symlink"
+    elif stat.S_ISCHR(info.st_mode):
+        kind = "character-device"
+    elif stat.S_ISBLK(info.st_mode):
+        kind = "block-device"
+    elif stat.S_ISFIFO(info.st_mode):
+        kind = "fifo"
+    else:
+        kind = "unknown"
+    return (f"{path.name}[type={kind},mode={stat.S_IMODE(info.st_mode):04o},"
+            f"uid={info.st_uid},gid={info.st_gid},nlink={info.st_nlink},"
+            f"device={info.st_dev},inode={info.st_ino}]")
+
+
+def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str:
+    return f"observed {_path_metadata(socket_dir)} {_path_metadata(socket_path)}"
 
 
 def build_virtiofsd_argv(executable: str, *, uid: int, gid: int,
@@ -866,21 +901,26 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
             break
         except FileNotFoundError:
             if time.monotonic() >= deadline:
-                raise Refused("profile virtiofs socket is unavailable")
+                raise Refused(
+                    "profile virtiofs socket is unavailable; "
+                    + _socket_metadata(socket_dir, socket_path))
             time.sleep(0.05)
         except OSError as error:
-            raise Refused("profile virtiofs socket is unavailable") from error
+            raise Refused("profile virtiofs socket is unavailable; "
+                          + _socket_metadata(socket_dir, socket_path)) from error
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
             or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid
             or info.st_gid != gid or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)):
-        raise Refused("profile virtiofs socket has unsafe type or ownership")
+        raise Refused("profile virtiofs socket has unsafe type or ownership; "
+                      + _socket_metadata(socket_dir, socket_path))
     os.chmod(socket_path, 0o660)
     info = os.lstat(socket_path)
     if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
-        raise Refused("profile virtiofs socket permissions did not normalize safely")
+        raise Refused("profile virtiofs socket permissions did not normalize safely; "
+                      + _socket_metadata(socket_dir, socket_path))
 
 
 def serve_profile(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,

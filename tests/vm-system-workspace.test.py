@@ -508,6 +508,25 @@ class ServiceBoundaryTests(unittest.TestCase):
             self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                              (owner_uid, control_gid, 0o660))
 
+    def test_profile_socket_refusal_reports_socket_and_directory_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runtime = pathlib.Path(temp)
+            socket_path = runtime / "virtiofs.sock"
+            runtime.chmod(0o2710)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(socket_path))
+            socket_path.chmod(0o600)
+
+            with self.assertRaises(workspace.Refused) as caught:
+                workspace.fix_profile_socket_permissions(
+                    runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
+
+        message = str(caught.exception)
+        self.assertIn("observed", message)
+        self.assertIn("type=directory,mode=2710", message)
+        self.assertIn("type=socket,mode=0600", message)
+        self.assertIn(f"uid={os.geteuid()},gid={os.getegid()}", message)
+
     def test_virtiofsd_fixed_host_identity_mapping(self):
         argv = workspace.build_virtiofsd_argv("/usr/libexec/virtiofsd", uid=1001, gid=1002)
         self.assertIn("--uid-map=:1000:1001:1:", argv)

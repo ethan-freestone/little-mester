@@ -186,7 +186,7 @@ PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "b3fe245b503bfee52bcb55abfeb4997cf9562ac35af8e6958bff8ab7ef86790e")
+    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
@@ -217,7 +217,7 @@ def _profile_virtiofs_recipe(payload: bytes) -> dict:
         "namespace_helpers": ["/usr/bin/newuidmap", "/usr/bin/newgidmap"],
         "dependency_resolver": "/usr/bin/ldd",
         "required_directories": [
-            "/dev", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
+            "/dev", "/etc", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
             "/workspace", "/run/profile",
         ],
         "null_device": {"path": "/dev/null", "mode": 0o666, "major": 1, "minor": 3},
@@ -379,7 +379,7 @@ def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> Non
             or expected.get("/dev/null", {}).get("major") != 1
             or expected.get("/dev/null", {}).get("minor") != 3
             or any(expected.get(path, {}).get("type") != "directory"
-                   for path in ("/workspace", "/run/profile", "/proc", "/tmp"))):
+                    for path in ("/etc", "/workspace", "/run/profile", "/proc", "/tmp"))):
         refuse("minimal virtiofs root manifest omits a required runtime path")
     actual_paths = set()
     for current, directories, files in os.walk(root, followlinks=False):

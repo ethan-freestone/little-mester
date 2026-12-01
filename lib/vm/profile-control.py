@@ -24,6 +24,7 @@ import sys
 import time
 import uuid
 import errno
+import fcntl
 from typing import TypedDict
 
 
@@ -80,7 +81,7 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "b3fe245b503bfee52bcb55abfeb4997cf9562ac35af8e6958bff8ab7ef86790e")
+    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
 
 
 class Refused(RuntimeError):
@@ -710,7 +711,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             virtiofsd_argv = policy.build_virtiofsd_argv(
                 "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=instance.vm_gid,
                 socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
-                shared_dir=pathlib.Path("/workspace"), socket_group=None)
+                shared_dir=pathlib.Path("/workspace"), socket_group=instance.vm_user)
         except policy.Refused as error:
             raise Refused(str(error)) from error
         virtiofsd_command = " ".join(shlex.quote(arg) for arg in virtiofsd_argv)
@@ -730,8 +731,11 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
             "ProtectProc=invisible\nProcSubset=all\n"
             "TemporaryFileSystem=/proc/sys/fs:ro\n"
-            "BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
-            "/dev/nr_open:/proc/sys/fs/nr_open\nPrivateTmp=yes\n"
+            "BindReadOnlyPaths=/etc/group:/etc/group "
+            "/etc/login.defs:/etc/login.defs /etc/nsswitch.conf:/etc/nsswitch.conf "
+            "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid /etc/subuid:/etc/subuid "
+            "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n"
+            "PrivateTmp=yes\n"
             "PrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
             "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
             "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
@@ -850,12 +854,12 @@ def _verify_profile_virtiofs_root() -> None:
             raise Refused("minimal virtiofs root manifest entry has unknown fields")
         expected[row["path"]] = row
     if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
-            or expected.get("/dev/null", {}).get("type") != "character-device"
-            or any(expected.get(path, {}).get("type") != "file"
-                   or expected.get(path, {}).get("mode") != 0o555
-                   for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
-            or any(expected.get(path, {}).get("type") != "directory"
-                   for path in ("/workspace", "/run/profile", "/proc", "/tmp"))):
+             or expected.get("/dev/null", {}).get("type") != "character-device"
+             or any(expected.get(path, {}).get("type") != "file"
+                    or expected.get(path, {}).get("mode") != 0o555
+                    for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
+             or any(expected.get(path, {}).get("type") != "directory"
+                    for path in ("/etc", "/workspace", "/run/profile", "/proc", "/tmp"))):
         raise Refused("minimal virtiofs root manifest omits a required runtime path")
 
     actual_paths = set()
@@ -887,7 +891,9 @@ def _verify_profile_virtiofs_root() -> None:
             if row is None:
                 raise Refused("minimal virtiofs root contains an unmanifested file")
             if row["type"] == "file":
-                if (type(row["mode"]) is not int or type(row["size"]) is not int
+                if (type(row["mode"]) is not int
+                        or row["mode"] not in (0o444, 0o555)
+                        or type(row["size"]) is not int
                         or row["size"] < 1 or not isinstance(row["sha256"], str)
                         or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
                     raise Refused("minimal virtiofs root file manifest metadata is malformed")
@@ -958,6 +964,128 @@ def _service_workspace_socket_ready(name: str) -> None:
     policy.fix_profile_socket_permissions(
         pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
         uid=owner.pw_uid, gid=instance.vm_gid)
+
+
+def _verify_profile_workspace_started(instance, mapping: dict) -> None:
+    """Prove the installed workspace unit reached the assigned export before QEMU starts."""
+    if os.geteuid() != 0:
+        raise Refused("profile workspace startup verification requires its fixed owner operation")
+    workspace = mapping.get("workspace")
+    if not isinstance(workspace, dict):
+        raise Refused("profile workspace startup verification has no assigned workspace")
+    policy = _workspace_policy(instance)
+    properties = ("ActiveState", "SubState", "MainPID", "ControlGroup", "User", "Group")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager",
+             *(f"--property={name}" for name in properties), instance.workspace_unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("profile workspace systemd state could not be inspected before QEMU") from error
+    if result.returncode:
+        raise Refused("profile workspace systemd state could not be inspected before QEMU")
+    state = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            state[key] = value
+    if (state.get("ActiveState") != "active" or state.get("SubState") != "running"
+            or state.get("User") != str(instance.owner_uid)
+            or state.get("Group") != instance.vm_user
+            or re.fullmatch(r"[1-9][0-9]{0,8}", state.get("MainPID", "")) is None):
+        raise Refused("profile workspace unit is not running with its fixed owner identity before QEMU")
+
+    cgroup_text = state.get("ControlGroup", "")
+    cgroup = pathlib.PurePosixPath(cgroup_text)
+    if (not cgroup.is_absolute() or ".." in cgroup.parts
+            or cgroup == pathlib.PurePosixPath("/")):
+        raise Refused("profile workspace cgroup is unsafe before QEMU")
+    process_list = pathlib.Path("/sys/fs/cgroup") / str(cgroup).lstrip("/") / "cgroup.procs"
+    expected_root = (workspace.get("device"), workspace.get("inode"))
+    expected_argv = policy.build_virtiofsd_argv(
+        "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=instance.vm_gid,
+        socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
+        shared_dir=pathlib.Path("/workspace"), socket_group=instance.vm_user)
+    daemon: tuple[pathlib.Path, dict, os.stat_result] | None = None
+    deadline = time.monotonic() + 5.0
+    last_error: OSError | ValueError | None = None
+    while time.monotonic() < deadline:
+        try:
+            pids = [int(value) for value in process_list.read_text().split()]
+            if not 1 <= len(pids) <= 128:
+                raise Refused("profile workspace cgroup process count is outside its fixed bound")
+            for pid in pids:
+                proc = pathlib.Path("/proc") / str(pid)
+                argv = [os.fsdecode(item) for item in (proc / "cmdline").read_bytes().split(b"\0")
+                        if item]
+                if argv != expected_argv:
+                    continue
+                root_info = os.stat(proc / "root")
+                if (root_info.st_dev, root_info.st_ino) != expected_root:
+                    continue
+                status = {
+                    key: value.strip()
+                    for line in (proc / "status").read_text().splitlines()
+                    if ":" in line
+                    for key, value in (line.split(":", 1),)
+                }
+                daemon = (proc, status, root_info)
+                break
+            if daemon is not None:
+                break
+        except (OSError, ValueError) as error:
+            last_error = error
+        else:
+            last_error = None
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if daemon is None:
+        detail = f": {type(last_error).__name__}" if last_error is not None else ""
+        raise Refused("live virtiofsd did not reach its assigned workspace namespace before QEMU"
+                      + detail)
+
+    proc, status, root_info = daemon
+    try:
+        namespaces = {
+            name: (os.stat(proc / "ns" / name).st_dev, os.stat(proc / "ns" / name).st_ino)
+            != (os.stat(pathlib.Path("/proc/self/ns") / name).st_dev,
+                os.stat(pathlib.Path("/proc/self/ns") / name).st_ino)
+            for name in ("user", "mnt", "pid", "net")
+        }
+        uid_map = (proc / "uid_map").read_text().split()
+        gid_map = (proc / "gid_map").read_text().split()
+        supplementary_groups = status.get("Groups", "").split()
+        limits = next(line.split()[3:5] for line in (proc / "limits").read_text().splitlines()
+                      if line.startswith("Max open files"))
+        nr_open = int(pathlib.Path("/proc/sys/fs/nr_open").read_text().strip())
+        soft_limit, hard_limit = map(int, limits)
+        expected_uid_map = ["1000", str(instance.owner_uid), "1"]
+        expected_gid_map = ["1000", str(instance.vm_gid), "1"]
+        effective_uid = int(status["Uid"].split()[1])
+        effective_gid = int(status["Gid"].split()[1])
+        no_new_privs = status.get("NoNewPrivs") == "1"
+        descriptor_target = min(1_000_000, nr_open)
+    except (OSError, KeyError, IndexError, ValueError, StopIteration) as error:
+        raise Refused("profile virtiofsd process evidence is unavailable before QEMU") from error
+
+    if (effective_uid != instance.owner_uid
+            or effective_gid != instance.vm_gid
+            or not all(namespaces.values()) or uid_map != expected_uid_map
+            or gid_map != expected_gid_map or supplementary_groups or not no_new_privs
+            or nr_open <= 0 or soft_limit <= 0 or soft_limit > hard_limit
+            or hard_limit <= 0
+            or (soft_limit < descriptor_target
+                and (soft_limit != hard_limit or hard_limit >= descriptor_target))):
+        raise Refused("profile virtiofsd did not reach its fixed namespace, identity, root, or limit before QEMU")
+
+    try:
+        policy.verify_profile_service_socket(
+            instance.workspace_runtime, instance.workspace_socket,
+            owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
+    except policy.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def _profile_workspace_record(instance, raw_path: str, repository: str,
@@ -1589,40 +1717,108 @@ def _cleanup_workspace_socket(instance) -> None:
     if instance.workspace_path is None:
         return
     owner = pwd.getpwuid(instance.owner_uid)
-    _safe_root_dir(instance.workspace_runtime, uid=owner.pw_uid,
-                   gid=instance.vm_gid, mode=0o2710)
     path = instance.workspace_socket
+    if path.parent != instance.workspace_runtime:
+        raise Refused("profile workspace socket path differs from its fixed runtime directory")
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != owner.pw_uid or info.st_gid != instance.vm_gid
-            or stat.S_IMODE(info.st_mode) not in (0o660, 0o770) or info.st_nlink != 1):
-        raise Refused("preserving unexpected profile workspace socket evidence")
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        probe.settimeout(1.0)
-        probe.connect(str(path))
+        directory_fd = os.open(
+            instance.workspace_runtime,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
-        if error.errno == errno.ENOENT:
-            return
-        if error.errno != errno.ECONNREFUSED:
-            raise Refused("profile workspace socket is not provably stale") from error
-    else:
-        raise Refused("preserving live profile workspace socket evidence")
-    finally:
-        probe.close()
+        raise Refused("profile workspace runtime directory is unavailable") from error
+    pid_name = path.name + ".pid"
+    pid_fd = None
+    pid_info = None
     try:
-        current = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-            or not stat.S_ISSOCK(current.st_mode) or current.st_uid != owner.pw_uid
-            or current.st_gid != instance.vm_gid
-            or stat.S_IMODE(current.st_mode) not in (0o660, 0o770)):
-        raise Refused("profile workspace socket changed during stale cleanup")
-    os.unlink(path)
+        directory_info = os.fstat(directory_fd)
+        if (not stat.S_ISDIR(directory_info.st_mode)
+                or directory_info.st_uid != owner.pw_uid
+                or directory_info.st_gid != instance.vm_gid
+                or stat.S_IMODE(directory_info.st_mode) != 0o2710):
+            raise Refused("profile workspace runtime directory has unsafe metadata")
+
+        try:
+            pid_path_info = os.stat(pid_name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pid_path_info = None
+        if pid_path_info is not None:
+            try:
+                pid_fd = os.open(
+                    pid_name,
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=directory_fd)
+                pid_info = os.fstat(pid_fd)
+            except OSError as error:
+                raise Refused("preserving unexpected profile workspace pid-file evidence") from error
+            if (not stat.S_ISREG(pid_info.st_mode) or pid_info.st_uid != owner.pw_uid
+                    or pid_info.st_gid != instance.vm_gid
+                    or stat.S_IMODE(pid_info.st_mode) != 0o600
+                    or pid_info.st_nlink != 1 or not 0 < pid_info.st_size <= 64
+                    or (pid_path_info.st_dev, pid_path_info.st_ino)
+                    != (pid_info.st_dev, pid_info.st_ino)):
+                raise Refused("preserving unexpected profile workspace pid-file evidence")
+            try:
+                fcntl.flock(pid_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise Refused("preserving live profile workspace pid-file evidence") from error
+            except OSError as error:
+                raise Refused("profile workspace pid-file staleness could not be proven") from error
+            pid_payload = os.read(pid_fd, 65)
+            if (not re.fullmatch(rb"[1-9][0-9]{0,8}\n", pid_payload)
+                    or len(pid_payload) != pid_info.st_size):
+                raise Refused("preserving malformed profile workspace pid-file evidence")
+
+        try:
+            info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner.pw_uid
+                    or info.st_gid != instance.vm_gid
+                    or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)
+                    or info.st_nlink != 1):
+                raise Refused("preserving unexpected profile workspace socket evidence")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(1.0)
+                probe.connect(str(path))
+            except OSError as error:
+                if error.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                    raise Refused("profile workspace socket is not provably stale") from error
+            else:
+                raise Refused("preserving live profile workspace socket evidence")
+            finally:
+                probe.close()
+            try:
+                current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                        or not stat.S_ISSOCK(current.st_mode)
+                        or current.st_uid != owner.pw_uid or current.st_gid != instance.vm_gid
+                        or stat.S_IMODE(current.st_mode) not in (0o660, 0o770)):
+                    raise Refused("profile workspace socket changed during stale cleanup")
+                os.unlink(path.name, dir_fd=directory_fd)
+
+        if pid_fd is not None and pid_info is not None:
+            try:
+                current = os.stat(pid_name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                if ((current.st_dev, current.st_ino) != (pid_info.st_dev, pid_info.st_ino)
+                        or not stat.S_ISREG(current.st_mode)
+                        or current.st_uid != owner.pw_uid or current.st_gid != instance.vm_gid
+                        or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
+                    raise Refused("profile workspace pid file changed during stale cleanup")
+                if os.pread(pid_fd, 65, 0) != pid_payload:
+                    raise Refused("profile workspace pid-file content changed during stale cleanup")
+                os.unlink(pid_name, dir_fd=directory_fd)
+    finally:
+        if pid_fd is not None:
+            os.close(pid_fd)
+        os.close(directory_fd)
 
 
 def _cleanup_qmp_socket(instance) -> None:
@@ -1792,6 +1988,7 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
             if workspace_result.returncode:
                 raise Refused(
                     "named profile workspace service failed to start; profile evidence was retained")
+            _verify_profile_workspace_started(instance, mapping)
             result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
                                     stdin=subprocess.DEVNULL, timeout=1000, check=False)
         finally:

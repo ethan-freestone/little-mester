@@ -129,30 +129,36 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertNotIn("verify_profile_proc_exposure", source)
         self.assertIn("proc_exposure", source)
         self.assertIn("profile_workspace_process_evidence", source)
+        self.assertIn("profile_workspace_unit_only_start", source)
+        self.assertIn("profile_workspace_socket_evidence", source)
 
     def test_workspace_proc_assertion_requires_only_read_only_nr_open(self):
         expected = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
         evidence = {
-            "fs_visible": True, "dev_nr_open_visible": True,
-            "fs_entries": ["nr_open"], "nr_open": expected, "dev_nr_open": expected,
-            "nr_open_read_only": True, "dev_nr_open_read_only": True,
+            "fs_visible": True,
+            "fs_entries": ["nr_open"], "nr_open": expected,
+            "nr_open_read_only": True,
             "mount_read_only": {
                 "/proc/sys/fs": True,
                 "/proc/sys/fs/nr_open": True,
-                "/dev/nr_open": True,
             },
         }
         PROFILE.verify_profile_workspace_proc_exposure(evidence)
-        writable = dict(evidence, dev_nr_open_read_only=False)
-        with self.assertRaisesRegex(RuntimeError, "/dev nr_open alias"):
-            PROFILE.verify_profile_workspace_proc_exposure(writable)
+        writable_mount = dict(evidence, mount_read_only={
+            "/proc/sys/fs": True, "/proc/sys/fs/nr_open": False,
+        })
+        with self.assertRaisesRegex(RuntimeError, "mount topology is not read-only"):
+            PROFILE.verify_profile_workspace_proc_exposure(writable_mount)
+        writable_file = dict(evidence, nr_open_read_only=False)
+        with self.assertRaisesRegex(RuntimeError, "only read-only nr_open"):
+            PROFILE.verify_profile_workspace_proc_exposure(writable_file)
         overexposed = dict(evidence, fs_entries=["file-max", "nr_open"])
         with self.assertRaisesRegex(RuntimeError, "only read-only nr_open"):
             PROFILE.verify_profile_workspace_proc_exposure(overexposed)
         inaccessible = {
-            "fs_visible": False, "dev_nr_open_visible": False,
-            "fs_entries": None, "nr_open": None, "dev_nr_open": None,
-            "nr_open_read_only": None, "dev_nr_open_read_only": None,
+            "fs_visible": False,
+            "fs_entries": None, "nr_open": None,
+            "nr_open_read_only": None,
             "mount_read_only": evidence["mount_read_only"],
         }
         PROFILE.verify_profile_workspace_proc_exposure(inaccessible)

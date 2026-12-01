@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import importlib.machinery
 import hashlib
+import contextlib
+import fcntl
 import io
 import json
 import os
@@ -165,7 +167,7 @@ class RequestTests(unittest.TestCase):
                       unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
-    def test_profile_workspace_unit_uses_only_the_signed_minimal_root_and_exact_binds(self):
+    def test_profile_workspace_unit_uses_minimal_root_and_narrow_nr_open_bind(self):
         instance = CONTROL._instance(
             "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
             proxy_uid=412, proxy_gid=413)
@@ -180,14 +182,20 @@ class RequestTests(unittest.TestCase):
         self.assertIn("ExecStartPre=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-check dev\n", unit)
         self.assertIn("ExecStart=/usr/bin/virtiofsd --socket-path /run/profile/virtiofs.sock "
-                      "--shared-dir /workspace --sandbox namespace --no-announce-submounts "
+                      f"--socket-group {instance.vm_user} --shared-dir /workspace "
+                      "--sandbox namespace --no-announce-submounts "
                       "--uid-map=:1000:1000:1: --gid-map=:1000:411:1:\n", unit)
         self.assertIn("ExecStartPost=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
         self.assertIn("ProtectProc=invisible\nProcSubset=all\n", unit)
         self.assertIn("TemporaryFileSystem=/proc/sys/fs:ro\n", unit)
-        self.assertIn("BindReadOnlyPaths=/proc/sys/fs/nr_open:/dev/nr_open "
-                      "/dev/nr_open:/proc/sys/fs/nr_open\n", unit)
+        self.assertIn("BindReadOnlyPaths=/etc/group:/etc/group "
+                      "/etc/login.defs:/etc/login.defs "
+                      "/etc/nsswitch.conf:/etc/nsswitch.conf "
+                      "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid "
+                      "/etc/subuid:/etc/subuid /proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n",
+                      unit)
+        self.assertNotIn("/dev/nr_open", unit)
         self.assertNotIn("PrivatePIDs=", unit)
         self.assertIn("ReadWritePaths=/workspace /run/profile\n", unit)
         self.assertEqual(unit.count("ExecStart="), 1)
@@ -243,29 +251,38 @@ class RequestTests(unittest.TestCase):
             order.append(argv[-1])
             return subprocess.CompletedProcess(argv, 0)
 
+        def verify_workspace(_instance, _mapping):
+            order.append("workspace-verified-before-qemu")
+
         try:
-            with (mock.patch.object(CONTROL, "_require_owner"),
-                  mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fd),
-                  mock.patch.object(CONTROL, "_load_profile",
-                                    return_value=(object(), mapping, instance)),
-                  mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
-                  mock.patch.object(CONTROL, "_prepare_profile_workspace",
-                                    return_value=(mapping, instance)),
-                  mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
-                  mock.patch.object(CONTROL, "_verify_profile_virtiofs_root"),
-                  mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
-                  mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
-                  mock.patch.object(CONTROL, "_verify_unit_bytes"),
-                  mock.patch.object(CONTROL, "_verify_workspace_dropin"),
-                  mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
-                  mock.patch.object(CONTROL, "_cleanup_proxy_port_file"),
-                  mock.patch.object(CONTROL, "_cleanup_workspace_socket"),
-                  mock.patch.object(CONTROL, "_cleanup_qmp_socket"),
-                  mock.patch.object(CONTROL, "_prepare_guest_readiness_credentials"),
-                  mock.patch.object(CONTROL, "_profile_readiness_runtime",
-                                    return_value=pathlib.Path("/run/profile/readiness")),
-                  mock.patch.object(CONTROL, "_remove_readiness_credentials"),
-                  mock.patch.object(CONTROL.subprocess, "run", side_effect=systemd_run)):
+            with contextlib.ExitStack() as patches:
+                for target, replacement in (
+                    ("_require_owner", {}),
+                    ("_take_code_lock", {"return_value": lock_fd}),
+                    ("_load_profile", {"return_value": (object(), mapping, instance)}),
+                    ("_systemd_state", {"return_value": "inactive"}),
+                    ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
+                    ("_ensure_runtime_dirs", {}),
+                    ("_verify_profile_virtiofs_root", {}),
+                    ("_expected_unit_text", {"return_value": b"unit"}),
+                    ("_expected_workspace_dropin", {"return_value": b"dropin"}),
+                    ("_verify_unit_bytes", {}),
+                    ("_verify_workspace_dropin", {}),
+                    ("_verify_owner_ssh_artifacts", {}),
+                    ("_cleanup_proxy_port_file", {}),
+                    ("_cleanup_workspace_socket", {}),
+                    ("_cleanup_qmp_socket", {}),
+                    ("_prepare_guest_readiness_credentials", {}),
+                    ("_verify_profile_workspace_started", {"side_effect": verify_workspace}),
+                    ("_profile_readiness_runtime",
+                     {"return_value": pathlib.Path("/run/profile/readiness")}),
+                    ("_remove_readiness_credentials", {}),
+                ):
+                    patcher = mock.patch.object(CONTROL, target, **replacement)
+                    patches.enter_context(patcher)
+                patches.enter_context(mock.patch.object(
+                    CONTROL.subprocess, "run", side_effect=systemd_run))
+                verify_started = CONTROL._verify_profile_workspace_started
                 self.assertEqual(CONTROL._owner_operation("up", "dev", None, owner.pw_uid), 0)
         finally:
             try:
@@ -274,7 +291,9 @@ class RequestTests(unittest.TestCase):
                 pass
             else:
                 os.close(lock_fd)
-        self.assertEqual(order, [instance.workspace_unit, instance.vm_unit])
+        self.assertEqual(order, [instance.workspace_unit,
+                                 "workspace-verified-before-qemu", instance.vm_unit])
+        verify_started.assert_called_once_with(instance, mapping)
 
     def test_profile_workspace_dropin_contains_only_canonical_bind_sources(self):
         instance = CONTROL._instance(
@@ -343,6 +362,42 @@ class RequestTests(unittest.TestCase):
             listener.close()
             CONTROL._cleanup_workspace_socket(instance)
             self.assertFalse(path.exists())
+
+    def test_workspace_cleanup_removes_only_an_unlocked_owned_pid_file(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-pid-cleanup-") as temporary:
+            runtime = pathlib.Path(temporary) / "workspace"
+            runtime.mkdir(mode=0o2710)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o2710)
+            socket_path = runtime / "virtiofs.sock"
+            pid_path = pathlib.Path(str(socket_path) + ".pid")
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                workspace_path=pathlib.Path("/tmp"),
+                workspace_runtime=runtime, workspace_socket=socket_path)
+
+            pid_path.write_text("999999999\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(pid_path.exists())
+
+            pid_path.write_text("999999999\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            fd = os.open(pid_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace pid-file"):
+                    CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(pid_path.exists())
+            finally:
+                os.close(fd)
+
+            pid_path.write_text("ambiguous\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            with self.assertRaisesRegex(CONTROL.Refused, "malformed profile workspace pid-file"):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(pid_path.exists())
 
     def test_profile_down_uses_the_shared_full_dependency_stop_transaction(self):
         owner = pwd.getpwuid(os.getuid())
