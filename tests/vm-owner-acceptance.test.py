@@ -1301,6 +1301,22 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "reset", "ci-profile", repository=None, sha=None, prefix=None,
             workspace_dir=None, unsafe_recurse=False, reassign=False)
 
+    def test_profile_remove_cli_and_owner_dispatch_do_not_resolve_checkout_sha(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "remove", "--profile-name", "ci-profile"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "remove", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False)
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 0, b"", b""))) as run:
+            self.assertEqual(acceptance.owner_profile("remove", "ci-profile"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request, {
+            "schema_version": 1, "operation": "remove", "name": "ci-profile"})
+
     def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             acceptance.main([

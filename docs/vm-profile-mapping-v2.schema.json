@@ -447,9 +447,179 @@
                 "schema_version": {
                   "const": 2
                 },
+                "source_state": {
+                  "enum": [
+                    "ready",
+                    "unprovisioned",
+                    "empty-install"
+                  ]
+                },
                 "transaction_id": {
                   "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
                   "type": "string"
+                },
+                "unit_files": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "metrics": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "device": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "inode": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "sha256": {
+                              "pattern": "^[0-9a-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "device",
+                            "inode",
+                            "sha256"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "proxy": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "device": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "inode": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "sha256": {
+                              "pattern": "^[0-9a-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "device",
+                            "inode",
+                            "sha256"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "vm": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "device": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "inode": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "sha256": {
+                              "pattern": "^[0-9a-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "device",
+                            "inode",
+                            "sha256"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "workspace": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "device": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "inode": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "sha256": {
+                              "pattern": "^[0-9a-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "device",
+                            "inode",
+                            "sha256"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "workspace_dropin": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "device": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "inode": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "sha256": {
+                              "pattern": "^[0-9a-f]{64}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "device",
+                            "inode",
+                            "sha256"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "vm",
+                    "proxy",
+                    "workspace",
+                    "metrics",
+                    "workspace_dropin"
+                  ],
+                  "type": "object"
                 }
               },
               "required": [
@@ -457,7 +627,9 @@
                 "operation",
                 "transaction_id",
                 "phase",
-                "generation"
+                "generation",
+                "source_state",
+                "unit_files"
               ],
               "type": "object"
             }

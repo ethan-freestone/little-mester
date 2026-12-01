@@ -1315,6 +1315,464 @@ class ProfileResetTests(unittest.TestCase):
             self.assertEqual((stage / "seed").read_bytes(), b"unapproved replacement")
 
 
+class ProfileRemovalTests(unittest.TestCase):
+    def test_remove_unit_file_identity_is_bound_to_inode_digest_and_expected_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="profile-unit-identity-") as temporary:
+            unit = pathlib.Path(temporary) / "dev.service"
+            expected = b"[Service]\nExecStart=/usr/bin/true\n"
+            unit.write_bytes(expected)
+            unit.chmod(0o644)
+            actual_fstat = os.fstat
+
+            def fixed_root_file(fd):
+                info = actual_fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    return SimpleNamespace(
+                        st_dev=info.st_dev, st_ino=info.st_ino,
+                        st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_nlink=1)
+                return info
+
+            with (mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_require_same_mount"),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
+                identity = CONTROL._capture_remove_file_identity(unit, expected=expected)
+                self.assertEqual(identity["inode"], unit.stat().st_ino)
+                self.assertEqual(identity["sha256"], hashlib.sha256(expected).hexdigest())
+                CONTROL._remove_unlink_exact(
+                    unit, expected=expected, identity=identity, allow_absent=False)
+            self.assertFalse(unit.exists())
+
+            unit.write_bytes(expected)
+            unit.chmod(0o644)
+            wrong_identity = {**identity, "inode": identity["inode"] + 1}
+            with (mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_require_same_mount"),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
+                with self.assertRaisesRegex(CONTROL.Refused, "foreign or changed"):
+                    CONTROL._remove_unlink_exact(
+                        unit, expected=expected, identity=wrong_identity, allow_absent=False)
+            self.assertEqual(unit.read_bytes(), expected)
+
+    def test_remove_unlinked_unit_requires_its_durable_per_file_intent(self):
+        mapping = {
+            "name": "dev", "state": "removing", "provisioning": None,
+            "workspace": None,
+            "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111",
+                "phase": "prepared", "source_state": "unprovisioned",
+                "unit_files": {
+                    **{role: {"device": 1, "inode": index + 1, "sha256": "a" * 64}
+                       for index, role in enumerate(
+                           ("vm", "proxy", "workspace", "metrics"))},
+                    "workspace_dropin": None,
+                },
+            },
+        }
+        instance = SimpleNamespace(
+            name="dev", vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
+            workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service",
+            ssh_port=23000, proxy_port=23001, metrics_port=23002)
+        order = CONTROL._remove_phase_order(mapping, instance, [])
+        states = []
+        with (mock.patch.object(CONTROL, "_systemd_removal_state",
+                                side_effect=lambda unit, *, missing_authorized:
+                                states.append((unit, missing_authorized))),
+              mock.patch.object(CONTROL, "_check_profile_jobs"),
+              mock.patch.object(CONTROL, "_assert_profile_ports_unbound")):
+            CONTROL._require_removal_units_stopped(mapping, instance, order)
+        self.assertEqual(states, [(unit, False) for unit in CONTROL._profile_unit_names(instance)])
+
+        mapping["transaction"]["phase"] = "unit-removing-vm"
+        states.clear()
+        with (mock.patch.object(CONTROL, "_systemd_removal_state",
+                                side_effect=lambda unit, *, missing_authorized:
+                                states.append((unit, missing_authorized))),
+              mock.patch.object(CONTROL, "_check_profile_jobs"),
+              mock.patch.object(CONTROL, "_assert_profile_ports_unbound")):
+            CONTROL._require_removal_units_stopped(mapping, instance, order)
+        self.assertEqual(states[0], ("dev-vm.service", True))
+        self.assertTrue(all(not authorized for _unit, authorized in states[1:]))
+
+    def test_unit_stopped_predicate_rejects_failed_masked_and_activating_units(self):
+        for output in (
+                "LoadState=loaded\nActiveState=failed\nMainPID=0\nControlGroup=\n",
+                "LoadState=masked\nActiveState=inactive\nMainPID=0\nControlGroup=\n",
+                "LoadState=loaded\nActiveState=activating\nMainPID=123\nControlGroup=/system.slice/test.service\n"):
+            with (self.subTest(output=output),
+                  mock.patch.object(CONTROL.subprocess, "run",
+                                    return_value=subprocess.CompletedProcess(
+                                        [], 0, output, "")),
+                  mock.patch.object(CONTROL, "_require_empty_cgroup_tree")):
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._systemd_removal_state("test.service", missing_authorized=False)
+
+    def test_unit_is_not_considered_removed_while_systemd_still_loads_it(self):
+        loaded = {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
+                  "ControlGroup": ""}
+        missing = {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0",
+                   "ControlGroup": ""}
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=loaded),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree")):
+            with self.assertRaisesRegex(CONTROL.Refused, "remains installed"):
+                CONTROL._systemd_unit_absent("dev-vm.service")
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=missing),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as cgroup):
+            CONTROL._systemd_unit_absent("dev-vm.service")
+        cgroup.assert_called_once_with("/system.slice/dev-vm.service", unit="dev-vm.service")
+
+    def test_created_service_account_has_an_exact_profile_role_marker(self):
+        marker = "little-mester-profile:dev:vm"
+        group = SimpleNamespace(gr_gid=501)
+        user = SimpleNamespace(pw_uid=501, pw_gid=501, pw_shell="/usr/sbin/nologin",
+                               pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
+                               pw_gecos=marker)
+        with (mock.patch.object(CONTROL, "_system_account_absent"),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            self.assertEqual(CONTROL._create_account(
+                "lmv-profile", pathlib.Path(user.pw_dir), marker=marker), (501, 501))
+        account_command = run.call_args_list[1].args[0]
+        self.assertEqual(account_command[account_command.index("--comment") + 1], marker)
+        self.assertNotIn("--create-home", account_command)
+
+    def test_remove_confirmation_requires_the_exact_typed_name(self):
+        answer = b"remove dev\n"
+        with (mock.patch.object(CONTROL.os, "open", return_value=91),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write") as write,
+              mock.patch.object(CONTROL.os, "read", side_effect=[bytes([byte]) for byte in answer]),
+              mock.patch.object(CONTROL.os, "close") as close):
+            CONTROL._confirm_profile_remove("dev")
+        self.assertIn(b"Type remove dev to confirm", write.call_args.args[1])
+        close.assert_called_once_with(91)
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=92),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write"),
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"y", b"\n"]),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "not confirmed"):
+                CONTROL._confirm_profile_remove("dev")
+
+    def test_remove_journal_persists_intent_before_action_and_skips_committed_step(self):
+        mapping = {"name": "dev", "state": "removing",
+                   "transaction": {"phase": "prepared"}}
+        published = []
+        effects = []
+
+        def publish(_core, value):
+            published.append(value)
+            return value
+
+        def action():
+            effects.append(published[-1]["transaction"]["phase"])
+
+        with mock.patch.object(CONTROL, "_profile_mapping_update", side_effect=publish):
+            mapping = CONTROL._remove_run_step(
+                object(), mapping, ["prepared", "unit-removing-vm", "unit-removed-vm"],
+                "unit-removing-vm", "unit-removed-vm", action)
+            mapping = CONTROL._remove_run_step(
+                object(), mapping, ["prepared", "unit-removing-vm", "unit-removed-vm"],
+                "unit-removing-vm", "unit-removed-vm", action)
+        self.assertEqual(effects, ["unit-removing-vm"])
+        self.assertEqual(mapping["transaction"]["phase"], "unit-removed-vm")
+
+    def test_remove_components_orders_units_state_and_accounts_before_final_commit(self):
+        with tempfile.TemporaryDirectory(prefix="profile-remove-sequence-") as temporary:
+            parent = pathlib.Path(temporary)
+            state_root = parent / "profiles" / "dev"
+            vm_state, client_state = state_root / "vm", state_root / "client"
+            vm_state.mkdir(parents=True, mode=0o700)
+            client_state.mkdir(mode=0o700)
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            mapping = {
+                "name": "dev", "owner_uid": os.getuid(), "state": "removing",
+                "transaction": {"schema_version": 2, "operation": "remove",
+                                "transaction_id": transaction_id, "phase": "prepared",
+                                "generation": None, "source_state": "unprovisioned",
+                                "unit_files": {
+                                    **{role: {"device": 1, "inode": index + 1,
+                                              "sha256": "a" * 64}
+                                       for index, role in enumerate(
+                                           ("vm", "proxy", "workspace", "metrics"))},
+                                    "workspace_dropin": None,
+                                }},
+                "workspace": None, "provisioning": None,
+                "accounts": {"vm": {}, "proxy": {}},
+            }
+            instance = SimpleNamespace(
+                name="dev", state_root=state_root, vm_state=vm_state,
+                client_state=client_state, vm_uid=os.getuid(), vm_gid=os.getgid(),
+                vm_user=pwd.getpwuid(os.getuid()).pw_name, base_path=None,
+                vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
+                workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service",
+                workspace_dropin=pathlib.Path(temporary) / "dev-workspace.service.d"
+                / "20-workspace.conf",
+                ssh_port=23000, proxy_port=23001, metrics_port=23002)
+            phases = []
+            events = []
+
+            def publish(_core, value):
+                phases.append(value["transaction"]["phase"])
+                return value
+
+            def remove_unit(_instance, role, *, identity, allow_absent):
+                events.append(("unit", role, identity, allow_absent))
+
+            result = subprocess.CompletedProcess([], 0)
+            with (
+                mock.patch.object(CONTROL, "_require_removal_units_stopped"),
+                mock.patch.object(CONTROL, "_remove_unit_file", side_effect=remove_unit),
+                mock.patch.object(CONTROL, "_systemd_removal_state"),
+                mock.patch.object(CONTROL, "_systemd_unit_absent"),
+                mock.patch.object(CONTROL, "_check_profile_jobs"),
+                mock.patch.object(CONTROL, "_assert_profile_ports_unbound"),
+                mock.patch.object(CONTROL, "_remove_runtime_tree",
+                                  side_effect=lambda _mapping, _instance: events.append(("runtime",))),
+                mock.patch.object(CONTROL, "_safe_root_dir"),
+                mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                mock.patch.object(CONTROL, "_mkdir", side_effect=lambda path, **kwargs: path.mkdir(
+                    mode=kwargs.get("mode", 0o700))),
+                mock.patch.object(CONTROL, "STATE_ROOT", state_root.parent),
+                mock.patch.object(CONTROL, "_fsync_directory"),
+                mock.patch.object(CONTROL, "_profile_mapping_update", side_effect=publish),
+                mock.patch.object(CONTROL, "_mark_removal_account",
+                                  side_effect=lambda _mapping, _instance, role: events.append(("mark", role))),
+                mock.patch.object(CONTROL, "_remove_service_user",
+                                  side_effect=lambda _mapping, _instance, role: events.append(("user", role))),
+                mock.patch.object(CONTROL, "_remove_service_group",
+                                  side_effect=lambda _mapping, role: events.append(("group", role))),
+                mock.patch.object(CONTROL, "_remove_account_absent"),
+                mock.patch.object(CONTROL.subprocess, "run", return_value=result),
+            ):
+                result_mapping = CONTROL._remove_profile_components(object(), mapping, instance)
+
+            self.assertEqual(result_mapping["transaction"]["phase"], "accounts-removed")
+            self.assertEqual([event[1] for event in events if event[0] == "unit"],
+                             ["vm", "proxy", "workspace", "metrics"])
+            self.assertLess(events.index(("runtime",)), events.index(("mark", "vm")))
+            self.assertLess(events.index(("user", "proxy")), events.index(("group", "proxy")))
+            self.assertIn("state-directories-removing", phases)
+            self.assertEqual(phases[-1], "accounts-removed")
+            self.assertFalse(state_root.exists())
+
+    def test_remove_state_artifact_move_is_no_replace_and_restartable(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-remove-state-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".remove-11111111-1111-4111-8111-111111111111"
+            vm_dir.mkdir(mode=0o700)
+            client_dir.mkdir(mode=0o700)
+            stage.mkdir(mode=0o700)
+            source = vm_dir / "seed.iso"
+            source.write_bytes(b"seed")
+            source.chmod(0o600)
+            info = source.stat()
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+                    "mode": 0o600, "record": {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "sha256": hashlib.sha256(b"seed").hexdigest()}}
+            mapping = {"name": "dev", "owner_uid": uid, "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111"}}
+            instance = SimpleNamespace(
+                name="dev", state_root=root, vm_state=vm_dir, client_state=client_dir,
+                vm_uid=uid, vm_gid=gid, vm_user=pwd.getpwuid(uid).pw_name, base_path=None)
+            specs = [spec]
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_move(mapping, instance, spec, specs, stage)
+            self.assertFalse(source.exists())
+            self.assertEqual((stage / "seed").read_bytes(), b"seed")
+            # Recovery after the rename but before the next mapping write is idempotent.
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_move(mapping, instance, spec, specs, stage)
+                CONTROL._remove_state_artifact_retire(mapping, instance, spec, stage)
+            self.assertFalse((stage / "seed").exists())
+            # Recovery after unlink is accepted only by the separate retiring step.
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_retire(mapping, instance, spec, stage)
+
+    def test_remove_state_artifact_refuses_preexisting_quarantine_collision(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-remove-collision-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".remove-11111111-1111-4111-8111-111111111111"
+            vm_dir.mkdir(mode=0o700)
+            client_dir.mkdir(mode=0o700)
+            stage.mkdir(mode=0o700)
+            source = vm_dir / "seed.iso"
+            source.write_bytes(b"approved")
+            source.chmod(0o600)
+            staged = stage / "seed"
+            staged.write_bytes(b"foreign")
+            staged.chmod(0o600)
+            info = source.stat()
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+                    "mode": 0o600, "record": {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "sha256": hashlib.sha256(b"approved").hexdigest()}}
+            mapping = {"name": "dev", "owner_uid": uid, "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111"}}
+            instance = SimpleNamespace(
+                name="dev", state_root=root, vm_state=vm_dir, client_state=client_dir,
+                vm_uid=uid, vm_gid=gid, vm_user=pwd.getpwuid(uid).pw_name, base_path=None)
+            with (mock.patch.object(CONTROL, "_safe_root_dir"),
+                  self.assertRaisesRegex(CONTROL.Refused, "duplicate")):
+                CONTROL._remove_state_artifact_move(mapping, instance, spec, [spec], stage)
+            self.assertEqual(source.read_bytes(), b"approved")
+            self.assertEqual(staged.read_bytes(), b"foreign")
+
+    def test_remove_refuses_foreign_account_marker_before_account_mutation(self):
+        record = {"name": "lmv-test", "uid": 500, "gid": 500}
+        user = SimpleNamespace(pw_name="lmv-test", pw_uid=500, pw_gid=500,
+                               pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
+                               pw_shell="/usr/sbin/nologin", pw_gecos="foreign marker")
+        group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
+        mapping = {"name": "dev", "accounts": {"vm": record}}
+        instance = SimpleNamespace(vm_state=CONTROL.STATE_ROOT / "dev" / "vm")
+        with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            with self.assertRaisesRegex(CONTROL.Refused, "marker is foreign"):
+                CONTROL._mark_removal_account(mapping, instance, "vm")
+        run.assert_not_called()
+
+    def test_remove_user_never_requests_home_deletion_and_recovers_absence(self):
+        marker = "little-mester-profile:dev:vm"
+        record = {"name": "lmv-test", "uid": 500, "gid": 500}
+        user = SimpleNamespace(pw_name="lmv-test", pw_uid=500, pw_gid=500,
+                               pw_dir=str(CONTROL.STATE_ROOT / "dev" / "vm"),
+                               pw_shell="/usr/sbin/nologin", pw_gecos=marker)
+        group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
+        mapping = {"name": "dev", "accounts": {"vm": record}}
+        instance = SimpleNamespace(vm_state=pathlib.Path(user.pw_dir))
+        lookup_user = mock.Mock(side_effect=[user, user, KeyError("already removed")])
+        with (mock.patch.object(CONTROL.pwd, "getpwnam", lookup_user),
+              mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+              mock.patch.object(CONTROL.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0)) as run):
+            CONTROL._remove_service_user(mapping, instance, "vm")
+        self.assertEqual(run.call_args.args[0], ["/usr/sbin/userdel", "lmv-test"])
+        self.assertNotIn("-r", run.call_args.args[0])
+
+    def test_remove_group_refuses_foreign_primary_users(self):
+        record = {"name": "lmp-test", "uid": 501, "gid": 501}
+        mapping = {"accounts": {"proxy": record}}
+        group = SimpleNamespace(gr_gid=501, gr_mem=[])
+        user = SimpleNamespace(pw_name="other", pw_gid=501)
+        with (mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            with self.assertRaisesRegex(CONTROL.Refused, "still a primary group"):
+                CONTROL._remove_service_group(mapping, "proxy")
+        run.assert_not_called()
+
+    def test_final_mapping_unlink_is_last_and_preserves_workspace_other_profile_and_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="profile-remove-final-") as temporary:
+            root = pathlib.Path(temporary)
+            catalog = root / "catalog"
+            catalog.mkdir(mode=0o700)
+            profile_dir = catalog / "dev"
+            profile_dir.mkdir(mode=0o700)
+            other_dir = catalog / "other"
+            other_dir.mkdir(mode=0o700)
+            other_mapping = other_dir / "profile.json"
+            other_mapping.write_text("other profile", encoding="ascii")
+            workspace = root / "workspace"
+            workspace.mkdir()
+            workspace_file = workspace / "keep"
+            workspace_file.write_text("workspace", encoding="ascii")
+            runtimes = root / "runtimes"
+            runtimes.mkdir()
+            runtime = runtimes / ("a" * 40)
+            runtime.mkdir()
+            runtime_file = runtime / "keep"
+            runtime_file.write_text("runtime", encoding="ascii")
+            state = root / "profiles" / "dev"
+            transaction = {"schema_version": 2, "operation": "remove",
+                           "transaction_id": "11111111-1111-4111-8111-111111111111",
+                           "phase": "accounts-removed", "generation": None,
+                           "source_state": "unprovisioned",
+                           "unit_files": {
+                               **{role: {"device": 1, "inode": index + 1,
+                                         "sha256": "a" * 64}
+                                  for index, role in enumerate(
+                                      ("vm", "proxy", "workspace", "metrics"))},
+                               "workspace_dropin": None,
+                           }}
+            mapping = {"schema_version": 2, "name": "dev", "owner_uid": os.getuid(),
+                       "state": "removing", "transaction": transaction,
+                       "runtime": {}, "base": {}, "resources": {}, "accounts": {},
+                       "units": {}, "workspace": None, "provisioning": None}
+            mapping_path = profile_dir / "profile.json"
+            mapping_path.write_text(json.dumps(mapping, sort_keys=True), encoding="ascii")
+            mapping_path.chmod(0o600)
+            instance = SimpleNamespace(name="dev", state_root=state)
+            core = SimpleNamespace(
+                MAX_MAPPING_BYTES=64 * 1024,
+                load_mapping=mock.Mock(return_value=(mapping, instance)))
+            real_stat = os.stat
+            real_fstat = os.fstat
+
+            def stat_with_protected_mapping(file, *args, **kwargs):
+                if file == "dev" and "dir_fd" in kwargs:
+                    actual = real_stat(file, *args, **kwargs)
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0,
+                                           st_gid=0, st_nlink=2, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                if file == "profile.json" and "dir_fd" in kwargs:
+                    actual = real_stat(file, *args, **kwargs)
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0,
+                                           st_gid=0, st_nlink=1, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                return real_stat(file, *args, **kwargs)
+
+            def fstat_with_protected_mapping(fd):
+                actual = real_fstat(fd)
+                if stat.S_ISREG(actual.st_mode) and actual.st_ino == mapping_path.stat().st_ino:
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0,
+                                           st_gid=0, st_nlink=1, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                return actual
+
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", catalog),
+                  mock.patch.object(CONTROL, "RUNTIME_ROOT", root / "run-profiles"),
+                  mock.patch.object(CONTROL, "_take_profile_catalog_lock",
+                                    side_effect=lambda **_kwargs: os.open(
+                                        catalog, os.O_RDONLY | os.O_DIRECTORY)),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                    side_effect=lambda _name: os.open(
+                                        profile_dir, os.O_RDONLY | os.O_DIRECTORY)),
+                  mock.patch.object(CONTROL, "_remove_account_absent"),
+                  mock.patch.object(CONTROL, "_remove_profile_final_units_absent"),
+                  mock.patch.object(CONTROL.os, "stat", side_effect=stat_with_protected_mapping),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fstat_with_protected_mapping)):
+                CONTROL._commit_profile_removal(core, mapping, instance, os.getuid())
+            self.assertFalse(profile_dir.exists())
+            self.assertFalse(mapping_path.exists())
+            self.assertEqual(other_mapping.read_text(encoding="ascii"), "other profile")
+            self.assertEqual(workspace_file.read_text(encoding="ascii"), "workspace")
+            self.assertEqual(runtime_file.read_text(encoding="ascii"), "runtime")
+
+    def test_remove_protocol_accepts_exact_profile_name_only(self):
+        def read(payload):
+            stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+            with mock.patch.object(CONTROL.sys, "stdin", stdin):
+                return CONTROL._read_request()
+
+        parsed = read(b'{"schema_version":1,"operation":"remove","name":"dev"}\n')
+        self.assertEqual(parsed["operation"], "remove")
+        self.assertEqual(parsed["name"], "dev")
+        with self.assertRaisesRegex(CONTROL.Refused, "incomplete"):
+            read(b'{"schema_version":1,"operation":"remove","name":"dev",'
+                 b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+
+
 class RuntimeEnrollmentTests(unittest.TestCase):
     def test_owner_record_binds_runtime_root_to_normalized_v3_parent(self):
         record = {"schema_version": 2, "uid": 1000,

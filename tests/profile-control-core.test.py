@@ -207,6 +207,35 @@ class ProfileMappingTests(unittest.TestCase):
         with self.assertRaisesRegex(core.Refused, "fresh installing"):
             core.validate_mapping(fresh)
 
+    def test_remove_journal_retains_or_clears_only_the_matching_generation(self):
+        mapping = ready_mapping()
+        mapping["state"] = "removing"
+        mapping["transaction"] = {
+            "schema_version": 2, "operation": "remove",
+            "transaction_id": str(uuid.uuid4()), "phase": "unit-removing-vm",
+            "generation": mapping["provisioning"]["generation"],
+            "source_state": "ready",
+            "unit_files": {
+                **{role: {"device": 1, "inode": 300 + index, "sha256": "e" * 64}
+                   for index, role in enumerate(("vm", "proxy", "workspace", "metrics"))},
+                "workspace_dropin": None,
+            },
+        }
+        self.assertEqual(core.validate_mapping(mapping)["state"], "removing")
+        invalid = copy.deepcopy(mapping)
+        invalid["transaction"]["generation"] = None
+        with self.assertRaisesRegex(core.Refused, "remove transaction"):
+            core.validate_mapping(invalid)
+        invalid = copy.deepcopy(mapping)
+        invalid["transaction"]["unit_files"]["vm"]["inode"] = 0
+        with self.assertRaisesRegex(core.Refused, "remove vm file evidence"):
+            core.validate_mapping(invalid)
+        unprovisioned = copy.deepcopy(mapping)
+        unprovisioned["provisioning"] = None
+        unprovisioned["transaction"]["generation"] = None
+        unprovisioned["transaction"]["source_state"] = "unprovisioned"
+        self.assertEqual(core.validate_mapping(unprovisioned)["state"], "removing")
+
     def test_workspace_must_be_a_canonical_absolute_path(self):
         for path in ("//tmp/work", "/tmp/../etc", "/tmp/./work", "/tmp/work/"):
             mapping = ready_mapping()

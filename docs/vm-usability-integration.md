@@ -872,30 +872,39 @@ partially generated stage without published artifact evidence is preserved and
 refused for manual recovery.
 
 Remove similarly journals `removing`, retains the SHA reference and profile
-name reservation, and confirms the stopped predicate before mutation. It may
-remove a ready profile or recover an `installing` profile only when every
-present artifact exactly matches its journaled manager-owned identity and each
-absent artifact is expected absent at the durable install phase; unknown
-artifacts refuse and remain for inspection. Its
-durable phases are: (1) verify and unlink only the manager-generated unit files,
-then daemon-reload and verify the exact units are absent; (2) remove the fixed
-profile state/config/runtime directory entries with descriptor-relative
-no-follow traversal that rejects unknown entries and mount boundaries; (3)
-verify recorded system UID/GID, system-range IDs, primary/supplementary groups,
-nologin shell, empty home and account marker, then remove the generated user
-accounts and groups without deleting a home; (4) reacquire catalog then
-profile lock, revalidate the `removing` journal and absence of units/state/
-accounts, and unlink the mapping as the final commit. A crash after any phase
-restarts at that phase: already-absent manager-owned units/files/accounts are
-accepted only when the durable intent and recorded identity prove their removal
-or expected absence, while name reuse is
-blocked until the final mapping unlink. Any replacement/unmarked OS object stops
-recovery; it is never deleted or adopted. Retries require TTY reconfirmation and
-revalidate the journal-aware stopped predicate, including journal-proven absent
-units. Fault injection interrupts before/after every
-journal fsync, rename/unlink, daemon-reload, account/group removal and final
-commit; assertions prove no path under a workspace, another profile, or `/opt`
-can be reached by reset/remove.
+name reservation, and requires the exact TTY phrase `remove NAME` plus a
+fully-stopped, job-free profile before mutation. Ready and unprovisioned profiles
+are removable. An interrupted fresh install is removable only at its initial
+`preparing` phase when both state directories are empty and all generated unit,
+runtime, and workspace-configuration paths are absent. Other partial install
+states without per-artifact journal evidence refuse and remain for inspection;
+the remover never guesses ownership from a filename.
+
+Removal's durable phases are: (1) persist each exact generated unit/drop-in's
+device, inode, and digest in the protected removal journal; unlink only that
+recorded renderer-matching file after its per-file intent record, then
+daemon-reload and verify all four units are absent, job-free, and process-free;
+(2) remove only known profile runtime leaves and directories, rejecting unknown
+objects and mount boundaries; (3) move each exact provisioning artifact from
+the service-owned leaf into a private root-owned quarantine using descriptor-
+relative no-follow/no-replace rename, revalidate it, journal retirement, and
+unlink it; then remove only the empty `vm`, `client`, quarantine, and profile
+state directories; (4) validate each recorded system UID/GID, primary and
+supplementary group use, nologin shell, fixed home path, and exact GECOS manager
+marker, then remove the verified generated user accounts and groups without
+deleting a home; (5) reacquire catalog then profile lock, revalidate the
+`removing` journal and absence of units/state/accounts, and unlink the mapping
+as the final commit. An earlier blank GECOS is upgraded to the exact
+`little-mester-profile:NAME:ROLE` marker only after the protected mapping and
+complete OS identity match. A crash after any phase resumes only when the
+journal intent and recorded identity prove an already-absent unit/file/account
+was removed or was expected absent; name reuse is blocked until mapping unlink.
+Any replacement, unmarked nonempty account comment, foreign group membership,
+unknown object, or mount boundary stops recovery; it is never deleted or
+adopted. Retries require TTY reconfirmation and revalidate the journal-aware
+stopped predicate, including journal-proven absent units. Workspaces, installed
+SHA runtimes, shared base images, other profiles and the singleton remain outside
+the removal allowlist.
 
 ## Public command grammar
 

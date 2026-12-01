@@ -181,6 +181,75 @@ def _check_protected_ancestry(path: pathlib.Path) -> None:
             raise Refused("protected profile path ancestry is not root-controlled")
 
 
+def _mount_id_for_path(path: pathlib.Path) -> int:
+    """Resolve a fixed absolute path against mountinfo without following links."""
+    path = pathlib.Path(path)
+    if not path.is_absolute() or ".." in path.parts or str(path) != os.path.normpath(str(path)):
+        raise Refused("profile removal mount path is not canonical")
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="ascii") as stream:
+            payload = stream.read(1024 * 1024 + 1)
+    except OSError as error:
+        raise Refused("host mount table is unavailable for profile removal") from error
+    if len(payload) > 1024 * 1024:
+        raise Refused("host mount table exceeds its fixed profile-removal bound")
+    best: tuple[int, int] | None = None
+    for line in payload.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or "-" not in fields:
+            raise Refused("host mount table is malformed during profile removal")
+        try:
+            mount_id = int(fields[0])
+        except ValueError as error:
+            raise Refused("host mount table has an invalid mount ID") from error
+        encoded = fields[4]
+        for sequence, character in (("\\040", " "), ("\\011", "\t"),
+                                    ("\\012", "\n"), ("\\134", "\\")):
+            encoded = encoded.replace(sequence, character)
+        mountpoint = pathlib.Path(encoded)
+        if path == mountpoint or mountpoint in path.parents:
+            if best is None or len(mountpoint.parts) > best[0]:
+                best = (len(mountpoint.parts), mount_id)
+    if best is None or best[1] <= 0:
+        raise Refused("profile removal mount identity is unavailable")
+    return best[1]
+
+
+def _require_same_mount(path: pathlib.Path, parent: pathlib.Path, *, label: str) -> None:
+    if _mount_id_for_path(path) != _mount_id_for_path(parent):
+        raise Refused(f"profile removal refuses a mount boundary at {label}")
+
+
+def _open_directory_nofollow(path: pathlib.Path) -> int:
+    """Open an absolute directory one component at a time without following links."""
+    if (not path.is_absolute() or ".." in path.parts
+            or str(path) != os.path.normpath(str(path))):
+        raise Refused("protected profile directory path is not canonical")
+    try:
+        current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("filesystem root is unavailable for protected path traversal") from error
+    try:
+        for component in path.parts[1:]:
+            try:
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                  | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except OSError as error:
+                raise Refused("protected profile directory path changed during traversal") from error
+            info = os.fstat(next_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(next_fd)
+                raise Refused("protected profile path component is not a directory")
+            os.close(current_fd)
+            current_fd = next_fd
+        result = current_fd
+        current_fd = -1
+        return result
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
 def _mkdir(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int = 0o700) -> None:
     _check_protected_ancestry(path.parent)
     try:
@@ -371,19 +440,25 @@ def _system_account_absent(name: str) -> None:
     raise Refused(f"preserving pre-existing profile group: {name}")
 
 
-def _create_account(name: str, home: pathlib.Path) -> tuple[int, int]:
+def _profile_account_marker(profile: str, role: str) -> str:
+    return f"little-mester-profile:{profile}:{role}"
+
+
+def _create_account(name: str, home: pathlib.Path, *, marker: str) -> tuple[int, int]:
     _system_account_absent(name)
     subprocess.run(["/usr/sbin/groupadd", "--system", name], stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    timeout=20, check=True)
     group = grp.getgrnam(name)
     subprocess.run(["/usr/sbin/useradd", "--system", "--no-create-home", "--home-dir",
-                    str(home), "--shell", "/usr/sbin/nologin", "--gid", name, name],
+                    str(home), "--shell", "/usr/sbin/nologin", "--comment", marker,
+                    "--gid", name, name],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=20, check=True)
     user = pwd.getpwnam(name)
     if (user.pw_uid == 0 or user.pw_uid >= 1000 or user.pw_gid != group.gr_gid
-            or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != str(home)):
+            or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != str(home)
+            or user.pw_gecos != marker):
         raise Refused("generated profile service identity differs from the fixed account policy")
     return user.pw_uid, group.gr_gid
 
@@ -511,6 +586,26 @@ def _take_profile_operation_lock(name: str) -> int:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused("named profile is busy with another lifecycle operation") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _take_profile_catalog_lock(*, exclusive: bool, operation: str) -> int:
+    _ensure_profile_catalog()
+    try:
+        fd = os.open(MAPPING_ROOT, os.O_RDONLY | os.O_DIRECTORY
+                     | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile catalog lock directory is unavailable") from error
+    try:
+        _safe_root_dir(MAPPING_ROOT, mode=0o700)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused(f"profile catalog is busy during {operation}") from error
         return fd
     except BaseException:
         os.close(fd)
@@ -1585,8 +1680,12 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
     if not (22223 <= provisional.ssh_port <= 23220):
         raise Refused("fixed named-profile SSH port is outside its approved range")
 
-    vm_uid, vm_gid = _create_account(provisional.vm_user, provisional.vm_state)
-    proxy_uid, proxy_gid = _create_account(provisional.proxy_user, pathlib.Path("/var/empty"))
+    vm_uid, vm_gid = _create_account(
+        provisional.vm_user, provisional.vm_state,
+        marker=_profile_account_marker(name, "vm"))
+    proxy_uid, proxy_gid = _create_account(
+        provisional.proxy_user, pathlib.Path("/var/empty"),
+        marker=_profile_account_marker(name, "proxy"))
     instance = _instance(name, caller_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
                          ssh_port=ssh_port,
                          proxy_uid=proxy_uid, proxy_gid=proxy_gid)
@@ -2261,41 +2360,12 @@ def _profile_unit_names(instance) -> tuple[str, ...]:
 def _require_profile_units_stopped(instance) -> None:
     units = _profile_unit_names(instance)
     for unit in units:
-        if _systemd_state(unit) not in ("inactive", "failed"):
-            raise Refused(f"profile reset requires stopped, job-free units ({unit})")
-        main_pid = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10, check=False)
-        if (main_pid.returncode or not re.fullmatch(r"[0-9]+\n?", main_pid.stdout)
-                or main_pid.stdout.strip() != "0"):
-            raise Refused(f"profile reset found a remaining unit process ({unit})")
-        control_group = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--property=ControlGroup", "--value", unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10, check=False)
-        if control_group.returncode:
-            raise Refused(f"profile reset cannot verify the unit cgroup ({unit})")
-        cgroup = control_group.stdout.strip()
-        if cgroup:
-            if not cgroup.startswith("/") or ".." in pathlib.PurePosixPath(cgroup).parts:
-                raise Refused(f"profile reset found an invalid unit cgroup ({unit})")
-            processes = pathlib.Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.procs"
-            try:
-                pids = processes.read_text(encoding="ascii")
-            except FileNotFoundError:
-                pids = ""
-            except OSError as error:
-                raise Refused(f"profile reset cannot inspect the unit cgroup ({unit})") from error
-            if pids.strip():
-                raise Refused(f"profile reset found a process in the unit cgroup ({unit})")
-    jobs = subprocess.run(
-        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=10, check=False)
-    if jobs.returncode or any(unit in line.split() for line in jobs.stdout.splitlines()
-                              for unit in units):
-        raise Refused("profile reset requires all profile units to be job-free")
+        try:
+            _systemd_removal_state(unit, missing_authorized=False)
+        except Refused as error:
+            raise Refused(f"profile reset requires known inactive, unmasked units ({unit})") from error
+    _check_profile_jobs(units)
+    _assert_profile_ports_unbound(instance)
 
 
 def _reset_artifact_specs(mapping: dict, instance) -> list[dict]:
@@ -2354,18 +2424,23 @@ def _verify_reset_artifact(path: pathlib.Path, spec: dict) -> os.stat_result:
         os.close(fd)
 
 
-def _reset_profile_mapping_update(core, mapping: dict) -> dict:
+def _profile_mapping_update(core, mapping: dict) -> dict:
     path = MAPPING_ROOT / mapping["name"] / "profile.json"
     try:
         info = os.lstat(path)
     except OSError as error:
-        raise Refused("profile mapping disappeared during reset") from error
+        raise Refused("profile mapping disappeared during a lifecycle transaction") from error
     if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_nlink != 1):
-        raise Refused("profile mapping identity is unsafe during reset")
+        raise Refused("profile mapping identity is unsafe during a lifecycle transaction")
     core.atomic_write_mapping(path, mapping, expected_existing=(info.st_dev, info.st_ino))
     return mapping
+
+
+def _reset_profile_mapping_update(core, mapping: dict) -> dict:
+    # Kept as a narrow compatibility name for reset/reprovision callers/tests.
+    return _profile_mapping_update(core, mapping)
 
 
 def _reset_phase(mapping: dict, phase: str) -> dict:
@@ -2394,6 +2469,30 @@ def _confirm_profile_reset(name: str) -> None:
             answer.extend(chunk)
         if bytes(answer) != f"reset {name}".encode("ascii"):
             raise Refused("profile reset was not confirmed")
+    finally:
+        os.close(tty_fd)
+
+
+def _confirm_profile_remove(name: str) -> None:
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError as error:
+        raise Refused("profile removal requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            raise Refused("profile removal requires an interactive controlling terminal")
+        prompt = ("This permanently removes this profile's units, private state, and service accounts; "
+                  "workspace, installed runtimes, and the shared base are retained.\n"
+                  f"Type remove {name} to confirm: ").encode("ascii")
+        os.write(tty_fd, prompt)
+        answer = bytearray()
+        while len(answer) <= 64:
+            chunk = os.read(tty_fd, 1)
+            if not chunk or chunk == b"\n":
+                break
+            answer.extend(chunk)
+        if bytes(answer) != f"remove {name}".encode("ascii"):
+            raise Refused("profile removal was not confirmed")
     finally:
         os.close(tty_fd)
 
@@ -2627,6 +2726,987 @@ def _profile_provisioning_specs(mapping: dict, instance) -> list[dict]:
     if mapping["provisioning"] is None:
         raise Refused("profile reprovision journal has no artifact identity record")
     return _reset_artifact_specs(mapping, instance)
+
+
+def _remove_phase(mapping: dict, phase: str) -> dict:
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = phase
+    return updated
+
+
+def _remove_phase_order(mapping: dict, instance, specs: list[dict]) -> list[str]:
+    phases = ["prepared"]
+    for role in PROFILE_UNIT_ROLES:
+        phases.extend((f"unit-removing-{role}", f"unit-removed-{role}"))
+    if mapping["workspace"] is not None:
+        phases.extend(("dropin-removing", "dropin-removed"))
+    phases.extend(("units-reloading", "units-removed", "runtime-removing", "runtime-removed",
+                   "state-stage-creating", "state-stage-ready"))
+    for spec in specs:
+        key = spec["key"]
+        phases.extend((f"state-moving-{key}", f"state-moved-{key}",
+                       f"state-retiring-{key}", f"state-retired-{key}"))
+    phases.extend(("state-directories-removing", "state-removed"))
+    for role in ("vm", "proxy"):
+        phases.extend((f"account-marking-{role}", f"account-marked-{role}",
+                       f"account-removing-{role}-user", f"account-removed-{role}-user",
+                       f"account-removing-{role}-group", f"account-removed-{role}-group"))
+    phases.append("accounts-removed")
+    return phases
+
+
+def _remove_run_step(core, mapping: dict, order: list[str], before: str, after: str,
+                     action) -> dict:
+    phase = mapping["transaction"]["phase"]
+    try:
+        current_index = order.index(phase)
+        before_index, after_index = order.index(before), order.index(after)
+    except ValueError as error:
+        raise Refused("profile removal journal contains an unsupported phase") from error
+    if after_index != before_index + 1:
+        raise AssertionError("profile removal step phases must be adjacent")
+    if current_index >= after_index:
+        return mapping
+    if current_index < before_index:
+        if current_index != before_index - 1:
+            raise Refused("profile removal journal skipped a durable phase")
+        mapping = _profile_mapping_update(core, _remove_phase(mapping, before))
+    elif current_index != before_index:
+        raise Refused("profile removal journal phase is out of order")
+    action()
+    return _profile_mapping_update(core, _remove_phase(mapping, after))
+
+
+def _capture_remove_file_identity(path: pathlib.Path, *, expected: bytes,
+                                  allow_absent: bool = False) -> dict | None:
+    parent = path.parent
+    _check_protected_ancestry(parent)
+    _require_same_mount(path, parent, label=path.name)
+    try:
+        parent_fd = _open_directory_nofollow(parent)
+    except FileNotFoundError:
+        if allow_absent:
+            return None
+        raise Refused(f"profile-owned file directory is absent: {path.parent.name}")
+    except OSError as error:
+        raise Refused("profile-owned configuration directory is unsafe") from error
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=parent_fd)
+        except FileNotFoundError:
+            if allow_absent:
+                return None
+            raise Refused(f"profile-owned file is unexpectedly absent: {path.name}")
+        except OSError as error:
+            raise Refused(f"profile-owned file has an unsafe type: {path.name}") from error
+        try:
+            info = os.fstat(fd)
+            digest = hashlib.sha256()
+            actual = bytearray()
+            while block := os.read(fd, 65536):
+                actual.extend(block)
+                digest.update(block)
+                if len(actual) > 1024 * 1024:
+                    raise Refused("profile-owned unit file exceeds its fixed bound")
+            current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                    or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or bytes(actual) != expected):
+                raise Refused(f"preserving foreign or changed profile-owned file: {path.name}")
+            return {"device": info.st_dev, "inode": info.st_ino, "sha256": digest.hexdigest()}
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _capture_profile_unit_files(mapping: dict, instance, *, empty_install: bool) -> dict:
+    identities = {}
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for role in PROFILE_UNIT_ROLES:
+        identities[role] = _capture_remove_file_identity(
+            unit_root / getattr(instance, f"{role}_unit"),
+            expected=_expected_unit_text(instance, role=role), allow_absent=empty_install)
+        if empty_install and identities[role] is not None:
+            raise Refused("fresh profile install has an unjournaled generated unit file")
+    dropin = instance.workspace_dropin
+    if mapping["workspace"] is None:
+        if dropin.exists() or dropin.is_symlink() or dropin.parent.exists() or dropin.parent.is_symlink():
+            raise Refused("unassigned profile has unexpected workspace unit configuration")
+        identities["workspace_dropin"] = None
+    else:
+        identities["workspace_dropin"] = _capture_remove_file_identity(
+            dropin, expected=_expected_workspace_dropin(instance), allow_absent=empty_install)
+        if identities["workspace_dropin"] is None:
+            raise Refused("assigned profile workspace drop-in is unexpectedly absent")
+    return identities
+
+
+def _remove_unlink_exact(path: pathlib.Path, *, expected: bytes, identity: dict | None,
+                         allow_absent: bool) -> None:
+    parent = path.parent
+    _check_protected_ancestry(parent)
+    _require_same_mount(path, parent, label=path.name)
+    try:
+        parent_fd = _open_directory_nofollow(parent)
+    except OSError as error:
+        if allow_absent and isinstance(error, FileNotFoundError):
+            return
+        raise Refused("profile-owned configuration directory is unavailable") from error
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=parent_fd)
+        except FileNotFoundError:
+            if allow_absent:
+                return
+            raise Refused(f"profile-owned file is unexpectedly absent: {path.name}")
+        except OSError as error:
+            raise Refused(f"profile-owned file has an unsafe type: {path.name}") from error
+        try:
+            info = os.fstat(fd)
+            if identity is None:
+                raise Refused(f"preserving unexpected profile-owned file: {path.name}")
+            actual = bytearray()
+            while block := os.read(fd, 65536):
+                actual.extend(block)
+                if len(actual) > 1024 * 1024:
+                    raise Refused("profile-owned unit file exceeds its fixed bound")
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"])
+                    or hashlib.sha256(actual).hexdigest() != identity["sha256"]
+                    or bytes(actual) != expected):
+                raise Refused(f"preserving foreign or changed profile-owned file: {path.name}")
+            current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused(f"profile-owned file changed before removal: {path.name}")
+            os.unlink(path.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _remove_unit_file(instance, role: str, *, identity: dict | None,
+                      allow_absent: bool) -> None:
+    unit = getattr(instance, f"{role}_unit")
+    _remove_unlink_exact(pathlib.Path("/etc/systemd/system") / unit,
+                         expected=_expected_unit_text(instance, role=role),
+                         identity=identity,
+                         allow_absent=allow_absent)
+
+
+def _remove_workspace_dropin(instance, mapping: dict, *, identity: dict | None,
+                             allow_absent: bool) -> None:
+    path = instance.workspace_dropin
+    expected = _expected_workspace_dropin(instance)
+    if mapping["workspace"] is None:
+        if path.exists() or path.is_symlink() or path.parent.exists() or path.parent.is_symlink():
+            raise Refused("unassigned profile has unexpected workspace unit configuration")
+        return
+    if path.exists() or path.is_symlink():
+        _remove_unlink_exact(path, expected=expected, identity=identity,
+                             allow_absent=allow_absent)
+    elif not allow_absent:
+        raise Refused("profile workspace drop-in disappeared before removal intent")
+    if path.parent.exists() or path.parent.is_symlink():
+        _require_same_mount(path.parent, path.parent.parent, label=path.parent.name)
+        _safe_root_dir(path.parent, mode=0o755)
+        try:
+            entries = os.listdir(path.parent)
+        except OSError as error:
+            raise Refused("profile workspace unit directory cannot be enumerated") from error
+        if entries:
+            raise Refused("preserving unexpected workspace unit drop-in files")
+        os.rmdir(path.parent)
+        _fsync_directory(path.parent.parent)
+
+
+def _check_profile_jobs(units: tuple[str, ...]) -> None:
+    jobs = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if jobs.returncode or any(unit in line.split() for line in jobs.stdout.splitlines()
+                              for unit in units):
+        raise Refused("profile removal requires every generated unit to be job-free")
+
+
+def _systemd_removal_state(unit: str, *, missing_authorized: bool) -> None:
+    values = _query_systemd_unit(unit)
+    load_state = values.get("LoadState")
+    if load_state == "not-found":
+        if not missing_authorized:
+            raise Refused(f"profile unit was absent before its durable removal intent ({unit})")
+        _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+        return
+    if (load_state != "loaded" or values.get("ActiveState") != "inactive"
+            or values.get("MainPID") != "0"):
+        raise Refused(f"profile unit remains active, transitioning, or ambiguous ({unit})")
+    cgroup = values.get("ControlGroup", "")
+    if cgroup:
+        _require_empty_cgroup_tree(cgroup, unit=unit)
+
+
+def _query_systemd_unit(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        raise Refused(f"could not verify profile unit state ({unit})")
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in values:
+            raise Refused(f"profile unit state response is malformed ({unit})")
+        values[key] = value
+    if set(values) != {"LoadState", "ActiveState", "MainPID", "ControlGroup"}:
+        raise Refused(f"profile unit state response is incomplete ({unit})")
+    return values
+
+
+def _systemd_unit_absent(unit: str) -> None:
+    values = _query_systemd_unit(unit)
+    if values["LoadState"] != "not-found":
+        raise Refused(f"profile unit remains installed or is masked after removal ({unit})")
+    _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+
+
+def _require_empty_cgroup_tree(cgroup: str, *, unit: str) -> None:
+    parsed = pathlib.PurePosixPath(cgroup)
+    if (not parsed.is_absolute() or ".." in parsed.parts
+            or any(part in ("", ".") for part in parsed.parts[1:])):
+        raise Refused(f"profile unit has an invalid cgroup ({unit})")
+    try:
+        root_fd = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY
+                          | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"cannot inspect profile unit cgroup ({unit})") from error
+    current_fd = root_fd
+    opened: list[int] = []
+    try:
+        for component in parsed.parts[1:]:
+            try:
+                current_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                     | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                raise Refused(f"profile unit cgroup has an unsafe path ({unit})") from error
+            opened.append(current_fd)
+        pending = [current_fd]
+        visited = 0
+        while pending:
+            directory_fd = pending.pop()
+            visited += 1
+            if visited > 4096:
+                raise Refused(f"profile unit cgroup tree exceeds its fixed bound ({unit})")
+            try:
+                procs_fd = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW
+                                   | os.O_CLOEXEC, dir_fd=directory_fd)
+            except FileNotFoundError:
+                raise Refused(f"profile unit cgroup process list is unavailable ({unit})")
+            except OSError as error:
+                raise Refused(f"profile unit cgroup process list is unsafe ({unit})") from error
+            try:
+                pids = os.read(procs_fd, 1024 * 1024 + 1)
+            finally:
+                os.close(procs_fd)
+            if len(pids) > 1024 * 1024 or pids.strip():
+                raise Refused(f"profile unit cgroup still has processes ({unit})")
+            try:
+                names = os.listdir(directory_fd)
+            except OSError as error:
+                raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+            for name in names:
+                try:
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as error:
+                    raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+                if stat.S_ISLNK(info.st_mode):
+                    raise Refused(f"profile unit cgroup contains a symbolic link ({unit})")
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                           | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+                    except OSError as error:
+                        raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+                    opened.append(child_fd)
+                    pending.append(child_fd)
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+        os.close(root_fd)
+
+
+def _require_removal_units_stopped(mapping: dict, instance, order: list[str]) -> None:
+    current = order.index(mapping["transaction"]["phase"])
+    for role in PROFILE_UNIT_ROLES:
+        intent = order.index(f"unit-removing-{role}")
+        unit = getattr(instance, f"{role}_unit")
+        identity = mapping["transaction"]["unit_files"][role]
+        missing_authorized = (
+            mapping["transaction"]["source_state"] == "empty-install"
+            or identity is not None and current >= intent)
+        _systemd_removal_state(unit, missing_authorized=missing_authorized)
+    _check_profile_jobs(_profile_unit_names(instance))
+    _assert_profile_ports_unbound(instance)
+
+
+def _assert_profile_ports_unbound(instance) -> None:
+    expected_ports = {instance.ssh_port, instance.proxy_port, instance.metrics_port}
+    observed: set[int] = set()
+    for table in (pathlib.Path("/proc/net/tcp"), pathlib.Path("/proc/net/tcp6")):
+        try:
+            lines = table.read_text(encoding="ascii").splitlines()
+        except OSError as error:
+            raise Refused("cannot verify profile TCP endpoint listeners") from error
+        if not lines or not lines[0].lstrip().startswith("sl"):
+            raise Refused("profile TCP endpoint table is malformed")
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 4 or ":" not in fields[1]:
+                raise Refused("profile TCP endpoint table contains a malformed row")
+            try:
+                port = int(fields[1].rsplit(":", 1)[1], 16)
+            except ValueError as error:
+                raise Refused("profile TCP endpoint table contains an invalid port") from error
+            if port in expected_ports and fields[3] == "0A":
+                observed.add(port)
+    if observed:
+        port = min(observed)
+        raise Refused(f"profile endpoint {port} still has a listening TCP socket")
+
+
+def _remove_runtime_tree(mapping: dict, instance) -> None:
+    root = RUNTIME_ROOT / instance.name
+    if not (root.exists() or root.is_symlink()):
+        return
+    _safe_root_dir(RUNTIME_ROOT, mode=0o755)
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, RUNTIME_ROOT, label=instance.name)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    vm = pwd.getpwnam(instance.vm_user)
+    proxy = pwd.getpwnam(instance.proxy_user)
+    expected = {
+        "vm": (vm.pw_uid, vm.pw_gid, 0o700),
+        "proxy": (proxy.pw_uid, proxy.pw_gid, 0o700),
+        "workspace": (owner.pw_uid, instance.vm_gid, 0o2710),
+        "readiness": (owner.pw_uid, owner.pw_gid, 0o700),
+    }
+    try:
+        children = set(os.listdir(root))
+    except OSError as error:
+        raise Refused("profile runtime directory cannot be inspected") from error
+    if not children <= set(expected):
+        raise Refused("profile runtime contains unknown directories")
+    readiness = _profile_readiness_runtime(instance)
+    for name in children:
+        uid, gid, mode = expected[name]
+        _safe_root_dir(root / name, uid=uid, gid=gid, mode=mode)
+        _require_same_mount(root / name, root, label=f"runtime/{name}")
+    for path in (instance.qmp_socket, instance.proxy_port_file,
+                 instance.workspace_socket, pathlib.Path(str(instance.workspace_socket) + ".pid"),
+                 readiness / "identity", readiness / "known_hosts"):
+        if path.exists() or path.is_symlink():
+            _require_same_mount(path, path.parent, label=f"runtime/{path.name}")
+
+    if instance.proxy_runtime.exists():
+        _cleanup_proxy_port_file(instance)
+    if instance.qmp_runtime.exists():
+        _cleanup_qmp_socket(instance)
+    if instance.workspace_runtime.exists():
+        _cleanup_workspace_socket(instance)
+    if readiness.exists():
+        _remove_readiness_credentials(readiness, expected_uid=owner.pw_uid,
+                                      expected_gid=owner.pw_gid)
+    for name in sorted(children):
+        directory = root / name
+        try:
+            if os.listdir(directory):
+                raise Refused(f"profile runtime directory contains unrecognized state: {name}")
+            os.rmdir(directory)
+        except OSError as error:
+            raise Refused(f"profile runtime directory could not be safely removed: {name}") from error
+    try:
+        os.rmdir(root)
+        _fsync_directory(RUNTIME_ROOT)
+    except OSError as error:
+        raise Refused("profile runtime root could not be safely removed") from error
+
+
+def _remove_state_stage(mapping: dict, instance, specs: list[dict], stage: pathlib.Path) -> None:
+    expected_stage = f".remove-{mapping['transaction']['transaction_id']}"
+    if stage.name != expected_stage:
+        raise Refused("profile removal stage name differs from its journal")
+    root = instance.state_root
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, STATE_ROOT, label=instance.name)
+    vm_user = pwd.getpwnam(instance.vm_user)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _require_same_mount(instance.vm_state, root, label=f"{instance.name}/vm")
+    _require_same_mount(instance.client_state, root, label=f"{instance.name}/client")
+    if stage.exists() or stage.is_symlink():
+        _safe_root_dir(stage, mode=0o700)
+        _require_same_mount(stage, root, label=f"{instance.name}/remove-stage")
+    else:
+        raise Refused("profile removal state stage is missing")
+    if set(os.listdir(root)) - {"vm", "client", expected_stage}:
+        raise Refused("profile state root contains unknown removal objects")
+    expected_vm = {spec["path"].name for spec in specs if spec["path"].parent == instance.vm_state}
+    expected_client = {spec["path"].name for spec in specs
+                       if spec["path"].parent == instance.client_state}
+    vm_entries = set(os.listdir(instance.vm_state))
+    client_entries = set(os.listdir(instance.client_state))
+    stage_entries = set(os.listdir(stage))
+    if (not vm_entries <= expected_vm or not client_entries <= expected_client
+            or not stage_entries <= {spec["key"] for spec in specs}):
+        raise Refused("profile state contains unknown removal artifacts")
+
+
+def _remove_state_artifact_move(mapping: dict, instance, spec: dict,
+                                specs: list[dict], stage: pathlib.Path) -> None:
+    _remove_state_stage(mapping, instance, specs, stage)
+    source = spec["path"]
+    staged = stage / spec["key"]
+    _require_same_mount(source, source.parent, label=spec["key"])
+    source_exists = source.exists() or source.is_symlink()
+    staged_exists = staged.exists() or staged.is_symlink()
+    if source_exists and staged_exists:
+        raise Refused("profile removal found duplicate source and staged artifacts")
+    if not source_exists and not staged_exists:
+        raise Refused(f"profile removal lost an authorized artifact: {spec['key']}")
+    candidate = source if source_exists else staged
+    _verify_reset_artifact(candidate, {**spec, "base_path": instance.base_path})
+    if source_exists:
+        _require_same_mount(source.parent, stage, label=spec["key"])
+        source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                           | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            _rename_noreplace(source_fd, source.name, stage_fd, spec["key"])
+            os.fsync(source_fd)
+            os.fsync(stage_fd)
+        finally:
+            os.close(source_fd)
+            os.close(stage_fd)
+    _verify_reset_artifact(staged, {**spec, "base_path": instance.base_path})
+
+
+def _remove_state_artifact_retire(mapping: dict, instance, spec: dict,
+                                  stage: pathlib.Path) -> None:
+    staged = stage / spec["key"]
+    _require_same_mount(staged, stage, label=spec["key"])
+    if not (staged.exists() or staged.is_symlink()):
+        return  # The durable state-retiring-* intent permits post-unlink recovery.
+    _verify_reset_artifact(staged, {**spec, "base_path": instance.base_path})
+    parent_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = os.stat(spec["key"], dir_fd=parent_fd, follow_symlinks=False)
+        expected = os.lstat(staged)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise Refused("profile removal artifact changed before retirement")
+        os.unlink(spec["key"], dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _remove_state_directories(mapping: dict, instance, stage: pathlib.Path) -> None:
+    root = instance.state_root
+    if not (root.exists() or root.is_symlink()):
+        return  # The durable state-directories-removing intent permits recovery.
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, STATE_ROOT, label=instance.name)
+    for directory in (instance.client_state, instance.vm_state, stage):
+        if not (directory.exists() or directory.is_symlink()):
+            continue
+        _require_same_mount(directory, root, label=directory.name)
+        if directory == stage:
+            _safe_root_dir(directory, mode=0o700)
+        else:
+            if directory == instance.client_state:
+                uid = mapping["owner_uid"]
+                gid = pwd.getpwuid(mapping["owner_uid"]).pw_gid
+            else:
+                uid, gid = instance.vm_uid, instance.vm_gid
+            _safe_root_dir(directory, uid=uid, gid=gid, mode=0o700)
+        if os.listdir(directory):
+            raise Refused("profile state directory contains files after journaled artifact removal")
+        os.rmdir(directory)
+        _fsync_directory(root)
+    try:
+        if os.listdir(root):
+            raise Refused("profile state root contains unexpected entries during removal")
+        os.rmdir(root)
+        _fsync_directory(STATE_ROOT)
+    except FileNotFoundError:
+        pass
+
+
+def _verify_removal_account(mapping: dict, instance, role: str, *, marker_only: bool) -> None:
+    record = mapping["accounts"][role]
+    marker = _profile_account_marker(mapping["name"], role)
+    expected_home = str(instance.vm_state) if role == "vm" else "/var/empty"
+    try:
+        user = pwd.getpwnam(record["name"])
+    except KeyError:
+        if marker_only:
+            raise Refused(f"profile {role} account disappeared before its removal intent")
+        return
+    try:
+        group = grp.getgrnam(record["name"])
+    except KeyError as error:
+        raise Refused(f"profile {role} group disappeared before account cleanup") from error
+    if (user.pw_uid != record["uid"] or user.pw_gid != record["gid"]
+            or user.pw_dir != expected_home or user.pw_shell != "/usr/sbin/nologin"
+            or group.gr_gid != record["gid"] or user.pw_uid < 1 or user.pw_uid >= 1000
+            or user.pw_gid < 1 or user.pw_gid >= 1000):
+        raise Refused(f"profile {role} account/group differs from its protected identity")
+    if user.pw_gecos not in ("", marker):
+        raise Refused(f"profile {role} account marker is foreign")
+    try:
+        uid_user = pwd.getpwuid(record["uid"])
+    except KeyError:
+        uid_user = None
+    if uid_user is not None and uid_user.pw_name != record["name"]:
+        raise Refused(f"profile {role} service UID has been reassigned")
+    users_of_gid = [item.pw_name for item in pwd.getpwall() if item.pw_gid == record["gid"]]
+    if users_of_gid != [record["name"]]:
+        raise Refused(f"profile {role} service GID is used by another account")
+    if set(group.gr_mem) - {record["name"]}:
+        raise Refused(f"profile {role} service group has foreign members")
+    for other in grp.getgrall():
+        if record["name"] in other.gr_mem and other.gr_name != record["name"]:
+            raise Refused(f"profile {role} service account belongs to a foreign group")
+
+
+def _mark_removal_account(mapping: dict, instance, role: str) -> None:
+    _verify_removal_account(mapping, instance, role, marker_only=True)
+    record = mapping["accounts"][role]
+    marker = _profile_account_marker(mapping["name"], role)
+    user = pwd.getpwnam(record["name"])
+    if user.pw_gecos == marker:
+        return
+    if user.pw_gecos != "":
+        raise Refused(f"profile {role} account marker is foreign")
+    result = subprocess.run(
+        ["/usr/sbin/usermod", "--comment", marker, record["name"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not mark the verified generated {role} service account")
+    _verify_removal_account(mapping, instance, role, marker_only=True)
+
+
+def _remove_service_user(mapping: dict, instance, role: str) -> None:
+    record = mapping["accounts"][role]
+    try:
+        user = pwd.getpwnam(record["name"])
+    except KeyError:
+        return
+    _verify_removal_account(mapping, instance, role, marker_only=False)
+    if user.pw_gecos != _profile_account_marker(mapping["name"], role):
+        raise Refused(f"profile {role} account lacks its durable removal marker")
+    result = subprocess.run(["/usr/sbin/userdel", record["name"]],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not remove the verified generated {role} account")
+    try:
+        pwd.getpwnam(record["name"])
+    except KeyError:
+        return
+    raise Refused(f"generated {role} account remains after userdel")
+
+
+def _remove_service_group(mapping: dict, role: str) -> None:
+    record = mapping["accounts"][role]
+    try:
+        group = grp.getgrnam(record["name"])
+    except KeyError:
+        return
+    if group.gr_gid != record["gid"] or group.gr_gid < 1 or group.gr_gid >= 1000:
+        raise Refused(f"profile {role} service group was reassigned")
+    if any(item.pw_gid == record["gid"] for item in pwd.getpwall()):
+        raise Refused(f"profile {role} service group is still a primary group")
+    if set(group.gr_mem) - {record["name"]}:
+        raise Refused(f"profile {role} service group has foreign members")
+    result = subprocess.run(["/usr/sbin/groupdel", record["name"]],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not remove the verified generated {role} group")
+    try:
+        grp.getgrnam(record["name"])
+    except KeyError:
+        return
+    raise Refused(f"generated {role} group remains after groupdel")
+
+
+def _remove_account_absent(mapping: dict) -> None:
+    for role in ("vm", "proxy"):
+        record = mapping["accounts"][role]
+        try:
+            pwd.getpwnam(record["name"])
+        except KeyError:
+            pass
+        else:
+            raise Refused(f"generated {role} service account remains after removal")
+        try:
+            grp.getgrnam(record["name"])
+        except KeyError:
+            pass
+        else:
+            raise Refused(f"generated {role} service group remains after removal")
+        for lookup, label in ((pwd.getpwuid, "UID"), (grp.getgrgid, "GID")):
+            try:
+                existing = lookup(record["uid"] if label == "UID" else record["gid"])
+            except KeyError:
+                continue
+            raise Refused(f"removed profile {role} service {label} was reassigned to {existing[0]}")
+
+
+def _remove_profile_components(core, mapping: dict, instance) -> dict:
+    specs = _profile_provisioning_specs(mapping, instance) if mapping["provisioning"] else []
+    order = _remove_phase_order(mapping, instance, specs)
+    if mapping["transaction"]["phase"] not in order:
+        raise Refused("profile removal journal contains an unsupported phase")
+    _require_removal_units_stopped(mapping, instance, order)
+
+    for role in PROFILE_UNIT_ROLES:
+        before, after = f"unit-removing-{role}", f"unit-removed-{role}"
+        mapping = _remove_run_step(
+            core, mapping, order, before, after,
+            lambda role=role, before=before: _remove_unit_file(
+                instance, role, identity=mapping["transaction"]["unit_files"][role],
+                allow_absent=mapping["transaction"]["phase"] == before))
+    if mapping["workspace"] is not None:
+        mapping = _remove_run_step(
+            core, mapping, order, "dropin-removing", "dropin-removed",
+            lambda: _remove_workspace_dropin(
+                instance, mapping,
+                identity=mapping["transaction"]["unit_files"]["workspace_dropin"],
+                allow_absent=(
+                    mapping["transaction"]["phase"] == "dropin-removing")))
+    def reload_units() -> None:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "daemon-reload"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False)
+        if result.returncode:
+            raise Refused("systemd daemon-reload failed during profile removal")
+
+    mapping = _remove_run_step(
+        core, mapping, order, "units-reloading", "units-removed",
+        reload_units)
+    if mapping["transaction"]["phase"] in ("units-removed",) or order.index(
+            mapping["transaction"]["phase"]) >= order.index("units-removed"):
+        _assert_profile_unit_files_absent(instance, mapping)
+        for role in PROFILE_UNIT_ROLES:
+            _systemd_unit_absent(getattr(instance, f"{role}_unit"))
+        _check_profile_jobs(_profile_unit_names(instance))
+
+    mapping = _remove_run_step(
+        core, mapping, order, "runtime-removing", "runtime-removed",
+        lambda: _remove_runtime_tree(mapping, instance))
+
+    transaction_id = mapping["transaction"]["transaction_id"]
+    stage = instance.state_root / f".remove-{transaction_id}"
+
+    def create_state_stage() -> None:
+        if stage.exists() or stage.is_symlink():
+            _safe_root_dir(stage, mode=0o700)
+        else:
+            _mkdir(stage, mode=0o700)
+            _fsync_directory(instance.state_root)
+
+    mapping = _remove_run_step(
+        core, mapping, order, "state-stage-creating", "state-stage-ready",
+        create_state_stage)
+    for spec in specs:
+        key = spec["key"]
+        mapping = _remove_run_step(
+            core, mapping, order, f"state-moving-{key}", f"state-moved-{key}",
+            lambda spec=spec: _remove_state_artifact_move(mapping, instance, spec, specs, stage))
+        mapping = _remove_run_step(
+            core, mapping, order, f"state-retiring-{key}", f"state-retired-{key}",
+            lambda spec=spec: _remove_state_artifact_retire(mapping, instance, spec, stage))
+    mapping = _remove_run_step(
+        core, mapping, order, "state-directories-removing", "state-removed",
+        lambda: _remove_state_directories(mapping, instance, stage))
+
+    for role in ("vm", "proxy"):
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-marking-{role}", f"account-marked-{role}",
+            lambda role=role: _mark_removal_account(mapping, instance, role))
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-removing-{role}-user",
+            f"account-removed-{role}-user",
+            lambda role=role: _remove_service_user(mapping, instance, role))
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-removing-{role}-group",
+            f"account-removed-{role}-group",
+            lambda role=role: _remove_service_group(mapping, role))
+    _remove_account_absent(mapping)
+    mapping = _remove_run_step(
+        core, mapping, order, "account-removed-proxy-group", "accounts-removed", lambda: None)
+    return mapping
+
+
+def _remove_profile(name: str, caller_uid: int) -> None:
+    core = _core()
+    lock_fd = _take_profile_operation_lock(name)
+    try:
+        try:
+            mapping, instance = core.load_mapping(
+                name, expected_owner_uid=caller_uid, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile metadata is unavailable or invalid") from error
+        _verify_removal_mount_boundaries(mapping, instance)
+        empty_install = _is_empty_fresh_install(mapping)
+        if mapping["state"] in ("ready", "unprovisioned") or empty_install:
+            if not empty_install:
+                _require_profile_units_stopped(instance)
+            _verify_profile_accounts(mapping)
+            if empty_install:
+                _verify_empty_fresh_install_layout(mapping, instance)
+                unit_files = _capture_profile_unit_files(
+                    mapping, instance, empty_install=True)
+                for role in PROFILE_UNIT_ROLES:
+                    _systemd_unit_absent(getattr(instance, f"{role}_unit"))
+                _check_profile_jobs(_profile_unit_names(instance))
+                _assert_profile_ports_unbound(instance)
+            else:
+                unit_files = _capture_profile_unit_files(
+                    mapping, instance, empty_install=False)
+            if mapping["state"] == "ready":
+                for spec in _profile_provisioning_specs(mapping, instance):
+                    _verify_reset_artifact(spec["path"], {**spec, "base_path": instance.base_path})
+                _verify_reset_layout(mapping, instance)
+            elif mapping["state"] == "unprovisioned":
+                _verify_reprovision_layout(mapping, instance, None)
+            _confirm_profile_remove(name)
+            current_generation = (None if mapping["provisioning"] is None
+                                  else mapping["provisioning"]["generation"])
+            updated = json.loads(json.dumps(mapping))
+            updated["state"] = "removing"
+            updated["transaction"] = {
+                "schema_version": 2, "operation": "remove",
+                "transaction_id": str(uuid.uuid4()),
+                "phase": "units-reloading" if empty_install else "prepared",
+                "generation": current_generation,
+                "source_state": "empty-install" if empty_install else mapping["state"],
+                "unit_files": unit_files,
+            }
+            mapping = _profile_mapping_update(core, updated)
+        elif mapping["state"] == "removing":
+            _confirm_profile_remove(name)
+        else:
+            raise Refused("profile removal cannot start during another lifecycle transaction; "
+                          "partial install evidence is retained")
+        if mapping["transaction"]["operation"] != "remove":
+            raise Refused("profile removal found a foreign lifecycle journal")
+        mapping = _remove_profile_components(core, mapping, instance)
+    finally:
+        os.close(lock_fd)
+
+    _commit_profile_removal(core, mapping, instance, caller_uid)
+    print(f"Removed named VM profile {name}; workspace, installed runtimes, and shared base were retained.")
+
+
+def _is_empty_fresh_install(mapping: dict) -> bool:
+    transaction = mapping.get("transaction")
+    return (
+        mapping.get("state") == "installing"
+        and mapping.get("provisioning") is None
+        and isinstance(transaction, dict)
+        and transaction.get("operation") == "install"
+        and transaction.get("mode") == "fresh"
+        and transaction.get("phase") == "preparing"
+    )
+
+
+def _verify_removal_mount_boundaries(mapping: dict, instance) -> None:
+    _require_same_mount(MAPPING_ROOT / instance.name, MAPPING_ROOT,
+                        label=f"catalog/{instance.name}")
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for role in PROFILE_UNIT_ROLES:
+        _require_same_mount(unit_root / getattr(instance, f"{role}_unit"), unit_root,
+                            label=f"unit/{role}")
+    dropin = instance.workspace_dropin
+    _require_same_mount(dropin.parent, unit_root, label="workspace-unit-directory")
+    _require_same_mount(dropin, dropin.parent, label="workspace-drop-in")
+
+    if instance.state_root.exists() or instance.state_root.is_symlink():
+        _require_same_mount(instance.state_root, STATE_ROOT, label=f"state/{instance.name}")
+        for directory in (instance.vm_state, instance.client_state):
+            if directory.exists() or directory.is_symlink():
+                _require_same_mount(directory, instance.state_root,
+                                    label=f"state/{instance.name}/{directory.name}")
+    runtime = RUNTIME_ROOT / instance.name
+    if runtime.exists() or runtime.is_symlink():
+        _require_same_mount(runtime, RUNTIME_ROOT, label=f"runtime/{instance.name}")
+        for directory in (instance.qmp_runtime, instance.proxy_runtime,
+                          instance.workspace_runtime, _profile_readiness_runtime(instance)):
+            if directory.exists() or directory.is_symlink():
+                _require_same_mount(directory, runtime,
+                                    label=f"runtime/{instance.name}/{directory.name}")
+        for path in (instance.qmp_socket, instance.proxy_port_file,
+                     instance.workspace_socket,
+                     pathlib.Path(str(instance.workspace_socket) + ".pid"),
+                     _profile_readiness_runtime(instance) / "identity",
+                     _profile_readiness_runtime(instance) / "known_hosts"):
+            if path.exists() or path.is_symlink():
+                _require_same_mount(path, path.parent, label=f"runtime/{path.name}")
+
+
+def _verify_empty_fresh_install_layout(mapping: dict, instance) -> None:
+    if not _is_empty_fresh_install(mapping):
+        raise Refused("incomplete profile install has no safely removable empty-state journal")
+    _safe_root_dir(instance.state_root, mode=0o711)
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _require_same_mount(instance.state_root, STATE_ROOT, label=instance.name)
+    _require_same_mount(instance.vm_state, instance.state_root, label=f"{instance.name}/vm")
+    _require_same_mount(instance.client_state, instance.state_root,
+                        label=f"{instance.name}/client")
+    if (set(os.listdir(instance.state_root)) != {"vm", "client"}
+            or os.listdir(instance.vm_state) or os.listdir(instance.client_state)):
+        raise Refused("partial profile installation contains unjournaled state; preserving evidence")
+    runtime = RUNTIME_ROOT / instance.name
+    if runtime.exists() or runtime.is_symlink():
+        raise Refused("partial profile installation contains unjournaled runtime state")
+    for role in PROFILE_UNIT_ROLES:
+        unit_path = pathlib.Path("/etc/systemd/system") / getattr(instance, f"{role}_unit")
+        if unit_path.exists() or unit_path.is_symlink():
+            raise Refused("partial profile installation contains an unjournaled unit file")
+    dropin = instance.workspace_dropin
+    if dropin.exists() or dropin.is_symlink() or dropin.parent.exists() or dropin.parent.is_symlink():
+        raise Refused("partial profile installation contains unjournaled workspace configuration")
+
+
+def _commit_profile_removal(core, mapping: dict, instance, caller_uid: int) -> None:
+    name = mapping["name"]
+    catalog_fd = _take_profile_catalog_lock(exclusive=True, operation="profile removal commit")
+    try:
+        lock_fd = _take_profile_operation_lock(name)
+        try:
+            try:
+                current, _instance = core.load_mapping(
+                    name, expected_owner_uid=caller_uid, require_ready=False)
+            except (core.Refused, OSError) as error:
+                raise Refused("profile mapping is unavailable at removal commit") from error
+            if (current["state"] != "removing"
+                    or current["transaction"]["operation"] != "remove"
+                    or current["transaction"]["phase"] != "accounts-removed"
+                    or current["transaction"]["transaction_id"]
+                    != mapping["transaction"]["transaction_id"]):
+                raise Refused("profile removal journal changed before final mapping unlink")
+            _remove_account_absent(current)
+            _remove_profile_final_units_absent(instance, current)
+            for path in (instance.state_root, RUNTIME_ROOT / instance.name):
+                if path.exists() or path.is_symlink():
+                    raise Refused("profile private state remains before final mapping unlink")
+            _require_same_mount(MAPPING_ROOT / name, MAPPING_ROOT, label=f"catalog/{name}")
+            locked_directory = os.fstat(lock_fd)
+            catalog_entry = os.stat(name, dir_fd=catalog_fd, follow_symlinks=False)
+            if ((locked_directory.st_dev, locked_directory.st_ino)
+                    != (catalog_entry.st_dev, catalog_entry.st_ino)
+                    or not stat.S_ISDIR(catalog_entry.st_mode)
+                    or catalog_entry.st_uid != 0 or catalog_entry.st_gid != 0
+                    or stat.S_IMODE(catalog_entry.st_mode) != 0o700):
+                raise Refused("profile catalog directory changed before final removal")
+            directory_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=catalog_fd)
+            try:
+                opened_directory = os.fstat(directory_fd)
+                if ((opened_directory.st_dev, opened_directory.st_ino)
+                        != (locked_directory.st_dev, locked_directory.st_ino)):
+                    raise Refused("profile catalog directory changed while opening final removal")
+                entries = set(os.listdir(directory_fd))
+                if entries != {"profile.json"}:
+                    raise Refused("profile catalog directory contains unknown removal state")
+                info = os.stat("profile.json", dir_fd=directory_fd, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise Refused("profile mapping identity is unsafe at final removal")
+                payload = os.open("profile.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(payload)
+                    if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                            or opened.st_uid != 0 or opened.st_gid != 0
+                            or stat.S_IMODE(opened.st_mode) != 0o600):
+                        raise Refused("profile mapping changed while opening final removal commit")
+                    mapping_bytes = b""
+                    while block := os.read(payload, 65536):
+                        mapping_bytes += block
+                        if len(mapping_bytes) > core.MAX_MAPPING_BYTES:
+                            raise Refused("profile mapping exceeds its fixed bound at removal")
+                finally:
+                    os.close(payload)
+                try:
+                    decoded = json.loads(mapping_bytes, object_pairs_hook=_reject_duplicate_pairs)
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise Refused("profile mapping is malformed at final removal commit") from error
+                if decoded != current:
+                    raise Refused("profile mapping changed before final removal commit")
+                os.unlink("profile.json", dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            try:
+                os.rmdir(name, dir_fd=catalog_fd)
+                os.fsync(catalog_fd)
+            except OSError as error:
+                raise Refused("profile mapping directory could not be retired") from error
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(catalog_fd)
+
+
+def _assert_profile_unit_files_absent(instance, mapping: dict) -> None:
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        path = pathlib.Path("/etc/systemd/system") / unit
+        if path.exists() or path.is_symlink():
+            raise Refused(f"profile unit file remains before final mapping unlink: {unit}")
+    dropin = instance.workspace_dropin
+    if dropin.exists() or dropin.is_symlink():
+        raise Refused("profile workspace drop-in remains before final mapping unlink")
+    if dropin.parent.exists() or dropin.parent.is_symlink():
+        if mapping["workspace"] is None:
+            raise Refused("unassigned profile has an unexpected workspace unit directory")
+        _require_same_mount(dropin.parent, dropin.parent.parent,
+                            label=dropin.parent.name)
+        _safe_root_dir(dropin.parent, mode=0o755)
+        if os.listdir(dropin.parent):
+            raise Refused("profile workspace unit directory has remaining files")
+        os.rmdir(dropin.parent)
+        _fsync_directory(dropin.parent.parent)
+
+
+def _remove_profile_final_units_absent(instance, mapping: dict) -> None:
+    _assert_profile_unit_files_absent(instance, mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _systemd_unit_absent(unit)
+    _check_profile_jobs(_profile_unit_names(instance))
 
 
 def _reprovision_stage_path(stage: pathlib.Path, spec: dict) -> pathlib.Path:
@@ -2977,6 +4057,9 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     if operation == "reset":
         _reset_profile(name, caller_uid)
         return 0
+    if operation == "remove":
+        _remove_profile(name, caller_uid)
+        return 0
     admission_fd = None
     if operation == "up":
         # Check admission before reading the mutable mapping/runtime. The
@@ -3101,6 +4184,14 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
     if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
             or name in policy.RESERVED_NAMES):
         raise Refused("profile selector is outside its allowed grammar")
+    if operation == "remove":
+        code_lock_fd = _take_code_lock()
+        try:
+            return _owner_operation_unlocked(
+                operation, name, runtime_sha, caller_uid, workspace_path,
+                repository, unsafe_recurse, reassign)
+        finally:
+            os.close(code_lock_fd)
     if operation == "install":
         # Install owns its catalog reservation and takes the profile lock only
         # after the catalog snapshot, preserving the global lock order.
@@ -3136,7 +4227,7 @@ def _read_request() -> dict:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
             "install", "up", "down", "status", "ssh", "tui", "reset",
-            "profiles-list", "profiles-show"):
+            "profiles-list", "profiles-show", "remove"):
         raise Refused("profile control operation is not allowlisted")
     if request["operation"] == "profiles-list":
         if set(request) != {"schema_version", "operation"}:

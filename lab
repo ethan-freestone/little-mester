@@ -240,12 +240,12 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             esac
           done
         elif [[ $# -ne 2 ]]; then
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME" >&2
           exit 2
         fi
-        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui|reset)$ && \
+        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui|reset|remove)$ && \
            "$profile_name" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME" >&2
           exit 2
         }
         if [[ "$profile_operation" == install || "$profile_operation" == up || \

@@ -84,8 +84,15 @@ def mapping_schema() -> dict:
                 ("schema_version", "operation", "transaction_id", "phase", "generation")),
         _object({**transaction_common,
                  "operation": {"const": "remove"},
-                 "generation": {"type": ["string", "null"], "pattern": UUID}},
-                ("schema_version", "operation", "transaction_id", "phase", "generation")),
+                 "generation": {"type": ["string", "null"], "pattern": UUID},
+                 "source_state": {"enum": ["ready", "unprovisioned", "empty-install"]},
+                 "unit_files": _object({
+                     **{role: {"oneOf": [hashed_artifact, {"type": "null"}]}
+                        for role in ("vm", "proxy", "workspace", "metrics")},
+                     "workspace_dropin": {"oneOf": [hashed_artifact, {"type": "null"}]},
+                 }, ("vm", "proxy", "workspace", "metrics", "workspace_dropin"))},
+                ("schema_version", "operation", "transaction_id", "phase", "generation",
+                 "source_state", "unit_files")),
     ]}
     identity = _object({
         "name": {"type": "string", "pattern": r"^[a-z][a-z0-9-]{0,31}$"},
@@ -287,7 +294,8 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         transaction_keys = {
             "install": {"schema_version", "operation", "transaction_id", "phase", "mode", "generation"},
             "reset": {"schema_version", "operation", "transaction_id", "phase", "generation"},
-            "remove": {"schema_version", "operation", "transaction_id", "phase", "generation"},
+            "remove": {"schema_version", "operation", "transaction_id", "phase",
+                       "generation", "source_state", "unit_files"},
         }.get(operation)
         if transaction_keys is None:
             raise Refused("profile transaction operation is unsupported")
@@ -302,6 +310,14 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
             raise Refused("profile transaction install mode is unsupported")
         if transaction["generation"] is not None:
             _uuid(transaction["generation"], "transaction generation")
+        if operation == "remove":
+            unit_files = _exact_object(transaction["unit_files"], {
+                "vm", "proxy", "workspace", "metrics", "workspace_dropin",
+            }, "remove unit-file evidence")
+            for role, identity in unit_files.items():
+                if identity is not None:
+                    _validate_artifact_identity(
+                        identity, f"remove {role} file evidence", digest=True)
 
     state = record["state"]
     provisioning = record["provisioning"]
@@ -349,6 +365,23 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         current_generation = None if provisioning is None else provisioning["generation"]
         if transaction["generation"] != current_generation:
             raise Refused("remove transaction does not identify the retained provisioning generation")
+        source_state = transaction["source_state"]
+        unit_files = transaction["unit_files"]
+        unit_identities = [unit_files[role] for role in ("vm", "proxy", "workspace", "metrics")]
+        if source_state == "empty-install":
+            if (provisioning is not None or record["workspace"] is not None
+                    or any(identity is not None for identity in unit_files.values())):
+                raise Refused("empty-install removal journal contains unexpected owned artifacts")
+        else:
+            if source_state not in ("ready", "unprovisioned"):
+                raise Refused("remove transaction source state is unsupported")
+            if any(identity is None for identity in unit_identities):
+                raise Refused("remove transaction is missing generated unit-file identity evidence")
+            if (source_state == "ready" and provisioning is None
+                    or source_state == "unprovisioned" and provisioning is not None):
+                raise Refused("remove transaction source state disagrees with provisioning evidence")
+            if ((record["workspace"] is None) != (unit_files["workspace_dropin"] is None)):
+                raise Refused("remove transaction workspace drop-in identity disagrees with assignment")
     if require_ready and (state != "ready" or transaction is not None or provisioning is None):
         raise Refused("profile is not ready for VM execution")
     return record

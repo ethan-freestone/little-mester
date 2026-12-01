@@ -300,7 +300,7 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                 install_candidate(repository, sha, prefix)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
-    elif operation in ("up", "down", "status", "ssh", "tui", "reset"):
+    elif operation in ("up", "down", "status", "ssh", "tui", "reset", "remove"):
         if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
             raise GateError("BLOCKED", "workspace options are supported only with profile up")
         request = {"schema_version": 1, "operation": operation, "name": name}
@@ -2471,7 +2471,7 @@ def parser() -> argparse.ArgumentParser:
         modes.add_argument(f"--{name}", action="store_true", dest=name.replace("-", "_"))
     modes.add_argument("--system-vm", choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, explicitly accept the fixed VM lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset"),
+    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profile-dir", help="explicit workspace directory for a named profile up")
