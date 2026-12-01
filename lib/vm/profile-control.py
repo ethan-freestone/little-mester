@@ -81,7 +81,10 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
+    "2737dc7a2f4ccd31be3d2492a479fa27ca3ddcd6ac718f54777a2341c6fa44a8")
+PROFILE_VIRTIOFS_LOGIN_DEFS = b"GRANT_AUX_GROUP_SUBIDS yes\n"
+PROFILE_VIRTIOFS_LOGIN_DEFS_SHA256 = hashlib.sha256(
+    PROFILE_VIRTIOFS_LOGIN_DEFS).hexdigest()
 
 
 class Refused(RuntimeError):
@@ -725,14 +728,17 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"RootDirectory={PROFILE_VIRTIOFS_ROOT}\n"
             "RootDirectoryStartOnly=yes\n"
             f"ExecStartPre=+/usr/bin/python3 -I {helper} service workspace-check {instance.name}\n"
+            f"ExecStartPre=/usr/bin/python3 -I {helper} service workspace-capability-check {instance.name}\n"
             f"ExecStart={virtiofsd_command}\n"
             f"ExecStartPost=+/usr/bin/python3 -I {helper} service workspace-socket-ready {instance.name}\n"
             "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
-            "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
+            "NoNewPrivileges=yes\n"
+            "CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
+            "AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n"
             "ProtectProc=invisible\nProcSubset=all\n"
             "TemporaryFileSystem=/proc/sys/fs:ro\n"
             "BindReadOnlyPaths=/etc/group:/etc/group "
-            "/etc/login.defs:/etc/login.defs /etc/nsswitch.conf:/etc/nsswitch.conf "
+            "/etc/nsswitch.conf:/etc/nsswitch.conf "
             "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid /etc/subuid:/etc/subuid "
             "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n"
             "PrivateTmp=yes\n"
@@ -858,6 +864,12 @@ def _verify_profile_virtiofs_root() -> None:
              or any(expected.get(path, {}).get("type") != "file"
                     or expected.get(path, {}).get("mode") != 0o555
                     for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
+             or expected.get("/etc/login.defs", {}).get("type") != "file"
+             or expected.get("/etc/login.defs", {}).get("mode") != 0o444
+             or expected.get("/etc/login.defs", {}).get("size")
+             != len(PROFILE_VIRTIOFS_LOGIN_DEFS)
+             or expected.get("/etc/login.defs", {}).get("sha256")
+             != PROFILE_VIRTIOFS_LOGIN_DEFS_SHA256
              or any(expected.get(path, {}).get("type") != "directory"
                     for path in ("/etc", "/workspace", "/run/profile", "/proc", "/tmp"))):
         raise Refused("minimal virtiofs root manifest omits a required runtime path")
@@ -952,8 +964,11 @@ def _service_workspace_socket_ready(name: str) -> None:
         raise Refused("profile socket readiness has no assigned workspace")
     _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
     # Resolve the pinned policy while its root-only enrollment record is still
-    # readable. The shared socket normalizer itself must run as the owner.
+    # readable. Verify virtiofsd has finished its namespace setup and reached
+    # its vhost-user accept loop before normalizing the socket path. A connect
+    # probe would consume virtiofsd's single-client listener.
     policy = _workspace_policy(instance)
+    _verify_profile_workspace_started(instance, mapping, during_start=True)
     owner = pwd.getpwuid(instance.owner_uid)
     os.setgroups([])
     os.setgid(instance.vm_gid)
@@ -966,15 +981,72 @@ def _service_workspace_socket_ready(name: str) -> None:
         uid=owner.pw_uid, gid=instance.vm_gid)
 
 
-def _verify_profile_workspace_started(instance, mapping: dict) -> None:
-    """Prove the installed workspace unit reached the assigned export before QEMU starts."""
+def _verify_workspace_capability_boundary(status_payload: str) -> None:
+    """Check the live systemd-private namespace credentials before virtiofsd starts."""
+    status = {
+        key: value.strip()
+        for line in status_payload.splitlines()
+        if ":" in line
+        for key, value in (line.split(":", 1),)
+    }
+    expected = "00000000000000c0"
+    if (any(status.get(key, "").lower() != expected
+            for key in ("CapBnd", "CapPrm", "CapEff", "CapAmb"))
+            or status.get("NoNewPrivs") != "1"
+            or status.get("Groups", "") != ""):
+        raise Refused("workspace parent user namespace has an unexpected capability or group set")
+
+
+def _service_workspace_capability_check(_name: str) -> None:
+    """Prove systemd's bounded capabilities are effective only at its PrivateUsers boundary."""
+    try:
+        status_payload = pathlib.Path("/proc/self/status").read_text()
+    except OSError as error:
+        raise Refused("workspace parent user namespace credentials are unavailable") from error
+    _verify_workspace_capability_boundary(status_payload)
+    print("profile workspace parent-userns capability boundary verified", flush=True)
+
+
+def _workspace_daemon_ready_log(instance, invocation_id: str, daemon_pid: int) -> bool:
+    """Match virtiofsd's post-initialization accept-loop log to this invocation."""
+    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
+        raise Refused("profile workspace invocation identity is unavailable")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/journalctl", "--no-pager", "--output=json", "--lines=128",
+             "--unit", instance.workspace_unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("profile workspace readiness log could not be inspected") from error
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise Refused("profile workspace readiness log is unavailable or oversized")
+    for line in result.stdout.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (type(entry) is dict
+                and entry.get("_SYSTEMD_INVOCATION_ID") == invocation_id
+                and entry.get("_PID") == str(daemon_pid)
+                and isinstance(entry.get("MESSAGE"), str)
+                and "Waiting for vhost-user socket connection" in entry["MESSAGE"]):
+            return True
+    return False
+
+
+def _verify_profile_workspace_started(instance, mapping: dict, *,
+                                      during_start: bool = False) -> None:
+    """Prove the fixed daemon completed confinement and initialized its listener."""
     if os.geteuid() != 0:
         raise Refused("profile workspace startup verification requires its fixed owner operation")
     workspace = mapping.get("workspace")
     if not isinstance(workspace, dict):
         raise Refused("profile workspace startup verification has no assigned workspace")
     policy = _workspace_policy(instance)
-    properties = ("ActiveState", "SubState", "MainPID", "ControlGroup", "User", "Group")
+    properties = ("ActiveState", "SubState", "MainPID", "ControlGroup", "User", "Group",
+                  "InvocationID", "NoNewPrivileges", "PrivateUsers",
+                  "CapabilityBoundingSet", "AmbientCapabilities")
     try:
         result = subprocess.run(
             ["/usr/bin/systemctl", "show", "--no-pager",
@@ -990,11 +1062,21 @@ def _verify_profile_workspace_started(instance, mapping: dict) -> None:
         key, separator, value = line.partition("=")
         if separator:
             state[key] = value
-    if (state.get("ActiveState") != "active" or state.get("SubState") != "running"
+    lifecycle_ready = (
+        state.get("ActiveState") == "active" and state.get("SubState") == "running")
+    lifecycle_starting = (
+        state.get("ActiveState") == "activating" and state.get("SubState") == "start-post")
+    if ((not lifecycle_ready and not (during_start and lifecycle_starting))
             or state.get("User") != str(instance.owner_uid)
             or state.get("Group") != instance.vm_user
+            or state.get("NoNewPrivileges") != "yes"
+            or state.get("PrivateUsers") != "yes"
+            or set(state.get("CapabilityBoundingSet", "").upper().split())
+            != {"CAP_SETUID", "CAP_SETGID"}
+            or set(state.get("AmbientCapabilities", "").upper().split())
+            != {"CAP_SETUID", "CAP_SETGID"}
             or re.fullmatch(r"[1-9][0-9]{0,8}", state.get("MainPID", "")) is None):
-        raise Refused("profile workspace unit is not running with its fixed owner identity before QEMU")
+        raise Refused("profile workspace unit has unsafe identity or privilege state before QEMU")
 
     cgroup_text = state.get("ControlGroup", "")
     cgroup = pathlib.PurePosixPath(cgroup_text)
@@ -1007,8 +1089,8 @@ def _verify_profile_workspace_started(instance, mapping: dict) -> None:
         "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=instance.vm_gid,
         socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
         shared_dir=pathlib.Path("/workspace"), socket_group=instance.vm_user)
-    daemon: tuple[pathlib.Path, dict, os.stat_result] | None = None
-    deadline = time.monotonic() + 5.0
+    daemon: tuple[int, pathlib.Path, dict, os.stat_result] | None = None
+    deadline = time.monotonic() + 8.0
     last_error: OSError | ValueError | None = None
     while time.monotonic() < deadline:
         try:
@@ -1030,7 +1112,7 @@ def _verify_profile_workspace_started(instance, mapping: dict) -> None:
                     if ":" in line
                     for key, value in (line.split(":", 1),)
                 }
-                daemon = (proc, status, root_info)
+                daemon = (pid, proc, status, root_info)
                 break
             if daemon is not None:
                 break
@@ -1046,7 +1128,7 @@ def _verify_profile_workspace_started(instance, mapping: dict) -> None:
         raise Refused("live virtiofsd did not reach its assigned workspace namespace before QEMU"
                       + detail)
 
-    proc, status, root_info = daemon
+    daemon_pid, proc, status, root_info = daemon
     try:
         namespaces = {
             name: (os.stat(proc / "ns" / name).st_dev, os.stat(proc / "ns" / name).st_ino)
@@ -1080,12 +1162,20 @@ def _verify_profile_workspace_started(instance, mapping: dict) -> None:
                 and (soft_limit != hard_limit or hard_limit >= descriptor_target))):
         raise Refused("profile virtiofsd did not reach its fixed namespace, identity, root, or limit before QEMU")
 
-    try:
-        policy.verify_profile_service_socket(
-            instance.workspace_runtime, instance.workspace_socket,
-            owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
-    except policy.Refused as error:
-        raise Refused(str(error)) from error
+    log_deadline = time.monotonic() + 5.0
+    while not _workspace_daemon_ready_log(
+            instance, state.get("InvocationID", ""), daemon_pid):
+        if time.monotonic() >= log_deadline:
+            raise Refused("live virtiofsd did not initialize its vhost-user listener before QEMU")
+        time.sleep(0.05)
+
+    if not during_start:
+        try:
+            policy.verify_profile_service_socket(
+                instance.workspace_runtime, instance.workspace_socket,
+                owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
+        except policy.Refused as error:
+            raise Refused(str(error)) from error
 
 
 def _profile_workspace_record(instance, raw_path: str, repository: str,
@@ -2116,6 +2206,11 @@ def _reject_duplicate_pairs(pairs):
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
+        if (len(argv) == 3 and argv[0] == "service"
+                and argv[1] == "workspace-capability-check"
+                and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
+            _service_workspace_capability_check(argv[2])
+            return 0
         if os.geteuid() != 0:
             raise Refused("profile control requires its fixed root-owned sudo entrypoint")
         if argv:

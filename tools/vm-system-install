@@ -186,7 +186,8 @@ PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
+    "2737dc7a2f4ccd31be3d2492a479fa27ca3ddcd6ac718f54777a2341c6fa44a8")
+PROFILE_VIRTIOFS_LOGIN_DEFS = b"GRANT_AUX_GROUP_SUBIDS yes\n"
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
@@ -215,6 +216,7 @@ def _profile_virtiofs_recipe(payload: bytes) -> dict:
             "/usr/lib/qemu/virtiofsd", "/usr/lib/virtiofsd",
         ],
         "namespace_helpers": ["/usr/bin/newuidmap", "/usr/bin/newgidmap"],
+        "namespace_helper_login_defs": PROFILE_VIRTIOFS_LOGIN_DEFS.decode("ascii"),
         "dependency_resolver": "/usr/bin/ldd",
         "required_directories": [
             "/dev", "/etc", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
@@ -328,6 +330,28 @@ def _copy_profile_root_file(source: pathlib.Path, destination: pathlib.Path,
             "sha256": hashlib.sha256(payload).hexdigest()}
 
 
+def _write_profile_root_file(destination: pathlib.Path, payload: bytes,
+                             *, mode: int = 0o444) -> dict:
+    if mode != 0o444 or not payload or len(payload) > 4096:
+        refuse("minimal virtiofs root generated file is outside its fixed policy")
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                refuse("minimal virtiofs root generated file write made no progress")
+            view = view[count:]
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return {"type": "file", "mode": mode, "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest()}
+
+
 def _profile_root_entry(path: pathlib.Path, root: pathlib.Path) -> str:
     return "/" + path.relative_to(root).as_posix()
 
@@ -375,6 +399,12 @@ def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> Non
             or any(expected.get(path, {}).get("type") != "file"
                    or expected.get(path, {}).get("mode") != 0o555
                    for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
+            or expected.get("/etc/login.defs", {}).get("type") != "file"
+            or expected.get("/etc/login.defs", {}).get("mode") != 0o444
+            or expected.get("/etc/login.defs", {}).get("size")
+            != len(PROFILE_VIRTIOFS_LOGIN_DEFS)
+            or expected.get("/etc/login.defs", {}).get("sha256")
+            != hashlib.sha256(PROFILE_VIRTIOFS_LOGIN_DEFS).hexdigest()
             or expected.get("/dev/null", {}).get("type") != "character-device"
             or expected.get("/dev/null", {}).get("major") != 1
             or expected.get("/dev/null", {}).get("minor") != 3
@@ -498,6 +528,12 @@ def _install_profile_virtiofs_root(recipe_payload: bytes) -> None:
             if previous is not None and previous != row:
                 refuse("virtiofs dependency paths collide in the minimal root")
             entries[row["path"]] = row
+
+        login_defs = recipe["namespace_helper_login_defs"].encode("ascii")
+        login_defs_row = _write_profile_root_file(
+            stage / "etc/login.defs", login_defs)
+        login_defs_row["path"] = "/etc/login.defs"
+        entries["/etc/login.defs"] = login_defs_row
 
         for required in recipe["required_directories"]:
             directory_paths.add(pathlib.Path(required))

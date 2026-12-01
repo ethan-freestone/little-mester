@@ -179,8 +179,13 @@ class RequestTests(unittest.TestCase):
         self.assertIn(f"RootDirectory={CONTROL.PROFILE_VIRTIOFS_ROOT}\n", unit)
         self.assertIn("RootDirectoryStartOnly=yes\n", unit)
         self.assertIn("SupplementaryGroups=\n", unit)
+        self.assertIn("NoNewPrivileges=yes\n", unit)
+        self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", unit)
+        self.assertIn("AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n", unit)
         self.assertIn("ExecStartPre=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-check dev\n", unit)
+        self.assertIn("ExecStartPre=/usr/bin/python3 -I "
+                      f"{CONTROL.FIXED_HELPER} service workspace-capability-check dev\n", unit)
         self.assertIn("ExecStart=/usr/bin/virtiofsd --socket-path /run/profile/virtiofs.sock "
                       f"--socket-group {instance.vm_user} --shared-dir /workspace "
                       "--sandbox namespace --no-announce-submounts "
@@ -190,17 +195,36 @@ class RequestTests(unittest.TestCase):
         self.assertIn("ProtectProc=invisible\nProcSubset=all\n", unit)
         self.assertIn("TemporaryFileSystem=/proc/sys/fs:ro\n", unit)
         self.assertIn("BindReadOnlyPaths=/etc/group:/etc/group "
-                      "/etc/login.defs:/etc/login.defs "
                       "/etc/nsswitch.conf:/etc/nsswitch.conf "
                       "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid "
                       "/etc/subuid:/etc/subuid /proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n",
                       unit)
         self.assertNotIn("/dev/nr_open", unit)
+        self.assertNotIn("/etc/login.defs:/etc/login.defs", unit)
         self.assertNotIn("PrivatePIDs=", unit)
         self.assertIn("ReadWritePaths=/workspace /run/profile\n", unit)
         self.assertEqual(unit.count("ExecStart="), 1)
         self.assertNotIn("/usr/bin/false", unit)
         self.assertNotIn("virtiofsd\n", unit)
+
+    def test_workspace_parent_namespace_capability_check_rejects_broad_or_effective_caps(self):
+        status = (
+            "CapBnd:\t00000000000000c0\n"
+            "CapPrm:\t00000000000000c0\n"
+            "CapEff:\t00000000000000c0\n"
+            "CapAmb:\t00000000000000c0\n"
+            "NoNewPrivs:\t1\nGroups:\t\n")
+        CONTROL._verify_workspace_capability_boundary(status)
+        for field, value in (("CapBnd", "000001ffffffffff"),
+                             ("CapEff", "0000000000000000"),
+                             ("CapAmb", "0000000000000000"),
+                             ("NoNewPrivs", "0"),
+                             ("Groups", "1001")):
+            with self.subTest(field=field), self.assertRaises(CONTROL.Refused):
+                changed = status.replace(
+                    next(line for line in status.splitlines() if line.startswith(field + ":")),
+                    f"{field}:\t{value}")
+                CONTROL._verify_workspace_capability_boundary(changed)
 
     def test_workspace_socket_readiness_loads_pinned_policy_before_dropping_privileges(self):
         owner = pwd.getpwuid(os.getuid())
@@ -220,6 +244,9 @@ class RequestTests(unittest.TestCase):
               mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
               mock.patch.object(CONTROL, "_workspace_policy",
                                 side_effect=lambda _instance: events.append("policy") or policy),
+              mock.patch.object(CONTROL, "_verify_profile_workspace_started",
+                                side_effect=lambda *_args, **_kwargs:
+                                events.append("daemon-ready")),
               mock.patch.object(CONTROL.os, "setgroups",
                                 side_effect=lambda _groups: events.append("setgroups")),
               mock.patch.object(CONTROL.os, "setgid",
@@ -229,10 +256,56 @@ class RequestTests(unittest.TestCase):
               mock.patch("ctypes.CDLL", return_value=libc)):
             CONTROL._service_workspace_socket_ready("dev")
 
-        self.assertEqual(events, ["policy", "setgroups", "setgid", "setuid", "socket"])
+        self.assertEqual(events, ["policy", "daemon-ready", "setgroups", "setgid", "setuid", "socket"])
         policy.fix_profile_socket_permissions.assert_called_once_with(
             pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
             uid=owner.pw_uid, gid=instance.vm_gid)
+
+    def test_workspace_socket_ready_refuses_metadata_only_startup(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                                   workspace_unit="profile-workspace.service")
+        policy = SimpleNamespace(Refused=RuntimeError,
+                                 fix_profile_socket_permissions=mock.Mock())
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, {"workspace": {"path": "/tmp"}}, instance)),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_verify_profile_workspace_started",
+                                side_effect=CONTROL.Refused("namespace setup failed")) as verify,
+              mock.patch.object(CONTROL.os, "setgroups") as setgroups,
+              mock.patch.object(CONTROL.os, "setgid") as setgid,
+              mock.patch.object(CONTROL.os, "setuid") as setuid):
+            with self.assertRaisesRegex(CONTROL.Refused, "namespace setup failed"):
+                CONTROL._service_workspace_socket_ready("dev")
+        verify.assert_called_once_with(instance, {"workspace": {"path": "/tmp"}},
+                                       during_start=True)
+        setgroups.assert_not_called()
+        setgid.assert_not_called()
+        setuid.assert_not_called()
+        policy.fix_profile_socket_permissions.assert_not_called()
+
+    def test_workspace_ready_log_is_bound_to_the_current_invocation_and_daemon_pid(self):
+        instance = SimpleNamespace(workspace_unit="profile-workspace.service")
+        invocation = "a" * 32
+
+        def journal_entry(*, invocation_id=invocation, pid="1234", message=(
+                "INFO virtiofsd: Waiting for vhost-user socket connection...")):
+            return json.dumps({"_SYSTEMD_INVOCATION_ID": invocation_id,
+                               "_PID": pid, "MESSAGE": message})
+
+        for lines, expected in (
+                ([journal_entry()], True),
+                ([journal_entry(invocation_id="b" * 32)], False),
+                ([journal_entry(pid="9999")], False),
+                ([journal_entry(message="newuidmap: mapping failed")], False)):
+            with self.subTest(lines=lines), mock.patch.object(
+                    CONTROL.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["journalctl"], 0, "\n".join(lines), "")):
+                self.assertEqual(CONTROL._workspace_daemon_ready_log(
+                    instance, invocation, 1234), expected)
 
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
         owner = pwd.getpwuid(os.getuid())
@@ -915,8 +988,29 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
         self.assertEqual(parsed["namespace_helpers"],
                          ["/usr/bin/newuidmap", "/usr/bin/newgidmap"])
+        self.assertEqual(parsed["namespace_helper_login_defs"],
+                         "GRANT_AUX_GROUP_SUBIDS yes\n")
         with self.assertRaises(RuntimeError):
             INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
+
+    def test_minimal_root_login_defs_is_written_as_fixed_read_only_helper_policy(self):
+        root = pathlib.Path(self.temp.name) / "minimal-root"
+        destination = root / "etc/login.defs"
+        with mock.patch.object(INSTALLER.os, "fchown") as fchown:
+            row = INSTALLER._write_profile_root_file(
+                destination, b"GRANT_AUX_GROUP_SUBIDS yes\n")
+        fchown.assert_called_once_with(mock.ANY, 0, 0)
+        self.assertEqual(destination.read_bytes(), b"GRANT_AUX_GROUP_SUBIDS yes\n")
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o444)
+        self.assertEqual(row, {
+            "type": "file", "mode": 0o444,
+            "size": len(b"GRANT_AUX_GROUP_SUBIDS yes\n"),
+            "sha256": __import__("hashlib").sha256(
+                b"GRANT_AUX_GROUP_SUBIDS yes\n").hexdigest(),
+        })
+        with self.assertRaises(FileExistsError):
+            INSTALLER._write_profile_root_file(
+                destination, b"GRANT_AUX_GROUP_SUBIDS no\n")
 
     def test_profile_dependency_output_parser_accepts_only_fixed_absolute_files(self):
         resolver = pathlib.Path("/usr/bin/ldd")

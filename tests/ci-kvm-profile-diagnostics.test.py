@@ -167,12 +167,18 @@ class ProfileCleanupTests(unittest.TestCase):
         PROFILE.verify_profile_workspace_proc_exposure(inaccessible)
 
     def test_workspace_process_observation_script_compiles(self):
+        invocation = "a" * 32
         unit = ("ActiveState=active\nMainPID=123\n"
+                f"InvocationID={invocation}\n"
                 "ControlGroup=/system.slice/profile-workspace.service\n")
         process = json.dumps({"main": {}, "virtiofsd": [], "workspace_identity": None}) + "\n"
+        journal = json.dumps({
+            "_SYSTEMD_INVOCATION_ID": invocation,
+            "MESSAGE": "profile workspace parent-userns capability boundary verified",
+        }) + "\n"
         with mock.patch.object(
                 PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
-                side_effect=[(0, unit, False), (0, process, False)]) as command:
+                side_effect=[(0, unit, False), (0, process, False), (0, journal, False)]) as command:
             PROFILE.profile_workspace_process_evidence(
                 SimpleNamespace(workspace_unit="profile-workspace.service"), "/tmp")
         script_argv = command.call_args_list[1].args[0]

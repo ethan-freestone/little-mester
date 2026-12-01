@@ -512,8 +512,10 @@ def profile_workspace_process_evidence(
     """Read bounded effective-unit and live-process evidence for the workspace service."""
     properties = (
         "ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
+        "InvocationID,"
         "ProtectProc,ProcSubset,PrivateDevices,ProtectKernelTunables,NoNewPrivileges,"
-        "TemporaryFileSystem,BindReadOnlyPaths,ExecStart"
+        "PrivateUsers,CapabilityBoundingSet,AmbientCapabilities,"
+        "TemporaryFileSystem,BindReadOnlyPaths,ExecStart,ExecStartPre"
     )
     result = SINGLETON_CI.bounded_diagnostic_command(
         ["/usr/bin/systemctl", "show", "--no-pager",
@@ -582,12 +584,13 @@ def record(number):
  namespaces={name:os.readlink(proc/"ns"/name) for name in ("user","mnt","pid","net")}
  return {"pid":number,"effective_uid":uid[1],"effective_gid":gid[1],
           "root":os.readlink(proc/"root"),"root_device":info.st_dev,
-          "root_inode":info.st_ino,"argv":argv,"namespaces":namespaces,
-          "uid_map":(proc/"uid_map").read_text().split(),
-          "gid_map":(proc/"gid_map").read_text().split(),
-          "supplementary_groups":status.get("Groups","").split(),
-          "no_new_privs":status.get("NoNewPrivs")=="1",
-          "max_open_files":list(map(int,limits))}
+           "root_inode":info.st_ino,"argv":argv,"namespaces":namespaces,
+           "uid_map":(proc/"uid_map").read_text().split(),
+           "gid_map":(proc/"gid_map").read_text().split(),
+           "supplementary_groups":status.get("Groups","").split(),
+           "no_new_privs":status.get("NoNewPrivs")=="1",
+           "nested_userns_capability_bounding":status.get("CapBnd","").lower(),
+           "max_open_files":list(map(int,limits))}
 members=[]
 for number in pids:
  try: members.append(record(number))
@@ -615,6 +618,28 @@ print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace
         raise RuntimeError("live workspace process evidence is malformed") from error
     if type(process) is not dict:
         raise RuntimeError("live workspace process evidence is malformed")
+    invocation_id = unit.get("InvocationID", "")
+    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
+        raise RuntimeError("workspace systemd invocation identity is unavailable")
+    journal_rc, journal_output, journal_truncated = SINGLETON_CI.bounded_diagnostic_command(
+        ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+         "--output=json", "--lines=128",
+         "--unit", instance.workspace_unit])
+    if journal_rc or journal_truncated:
+        raise RuntimeError("workspace startup journal is unavailable for invocation evidence")
+    capability_boundary_verified = False
+    for line in journal_output.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (type(entry) is dict
+                and entry.get("_SYSTEMD_INVOCATION_ID") == invocation_id
+                and entry.get("MESSAGE")
+                == "profile workspace parent-userns capability boundary verified"):
+            capability_boundary_verified = True
+            break
+    process["parent_userns_capability_boundary_verified"] = capability_boundary_verified
     return {"unit": unit, "process": process}
 
 
@@ -681,14 +706,28 @@ def verify_profile_workspace_service(
             and unit.get("ProtectKernelTunables") == "yes"
             and unit.get("NoNewPrivileges") == "yes",
             "effective workspace device/kernel privilege policy differs from the fixed unit")
+    require(unit.get("PrivateUsers") == "yes"
+            and set(unit.get("CapabilityBoundingSet", "").upper().split())
+            == {"CAP_SETUID", "CAP_SETGID"}
+            and set(unit.get("AmbientCapabilities", "").upper().split())
+            == {"CAP_SETUID", "CAP_SETGID"},
+            "effective workspace ID-mapping capabilities are not narrowly scoped to its private user namespace")
+    require("workspace-capability-check" in unit.get("ExecStartPre", ""),
+            "effective workspace unit omits its live parent-userns capability check")
+    require(processes.get("parent_userns_capability_boundary_verified") is True,
+            "workspace start did not verify the live systemd parent-userns capability boundary")
     bind_read_only = unit.get("BindReadOnlyPaths", "")
     require("/proc/sys/fs" in unit.get("TemporaryFileSystem", "")
             and all(f"{path}:{path}" in bind_read_only for path in (
-                "/etc/group", "/etc/login.defs", "/etc/nsswitch.conf", "/etc/passwd",
+                "/etc/group", "/etc/nsswitch.conf", "/etc/passwd",
                 "/etc/subgid", "/etc/subuid"))
             and "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open"
             in bind_read_only and "/dev/nr_open" not in bind_read_only,
             "effective workspace unit omits the namespace-helper or narrow nr_open read-only binds")
+    login_defs = SINGLETON_CI.protected_file_bytes(
+        CONTROL.PROFILE_VIRTIOFS_ROOT / "etc/login.defs", limit=4096)
+    require(login_defs == b"GRANT_AUX_GROUP_SUBIDS yes\n",
+            "minimal root does not scope auxiliary-group mapping authorization to the workspace helper")
     require("virtiofsd" in unit.get("ExecStart", "")
             and "--sandbox" in unit.get("ExecStart", "")
             and "namespace" in unit.get("ExecStart", "")
