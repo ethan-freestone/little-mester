@@ -1639,9 +1639,10 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
 
 
 def _load_profile(name: str, *, owner_uid: int | None = None,
-                  verify_runtime: bool = True):
+                  verify_runtime: bool = True, require_ready: bool = True):
     core = _core()
-    mapping, instance = core.load_mapping(name, expected_owner_uid=owner_uid, require_ready=True)
+    mapping, instance = core.load_mapping(
+        name, expected_owner_uid=owner_uid, require_ready=require_ready)
     if (mapping["base"]["source_sha256"] != _provision().IMAGE_SHA256
             or mapping["base"]["manifest_sha256"] != PROFILE_BASE_MANIFEST):
         raise Refused("profile mapping does not identify the fixed approved-base manifest")
@@ -2259,7 +2260,11 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, 
         admission_fd = _take_code_lock(exclusive=True)
     try:
         core, mapping, instance = _load_profile(
-            name, owner_uid=caller_uid, verify_runtime=operation not in ("status", "down"))
+            name, owner_uid=caller_uid,
+            verify_runtime=operation not in ("status", "down"),
+            require_ready=operation != "status")
+        if operation == "status" and mapping["state"] not in ("ready", "unprovisioned"):
+            raise Refused("named profile has an incomplete lifecycle transaction")
         unit_states = {unit: _systemd_state(unit) for unit in (
             instance.vm_unit, instance.proxy_unit,
             instance.workspace_unit, instance.metrics_unit)}
@@ -2275,7 +2280,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, 
             os.close(admission_fd)
     if operation == "status":
         workspace_state = "assigned" if mapping["workspace"] is not None else "unassigned"
-        print(f"Profile: {name}\nRuntime: {mapping['runtime']['sha']}\n"
+        print(f"Profile: {name}\nState: {mapping['state']}\n"
+              f"Runtime: {mapping['runtime']['sha']}\n"
               f"VM: {vm_state}\nProxy: {unit_states[instance.proxy_unit]}\n"
               f"Workspace service: {unit_states[instance.workspace_unit]}\n"
               f"Metrics service: {unit_states[instance.metrics_unit]}\n"

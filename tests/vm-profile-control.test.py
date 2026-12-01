@@ -135,6 +135,34 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("private_path", output.getvalue())
         self.assertNotIn("must/not/be-emitted", output.getvalue())
 
+    def test_status_reports_unprovisioned_without_allowing_guest_operations(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        mapping = {"state": "unprovisioned", "workspace": None,
+                   "runtime": {"sha": "a" * 40}}
+        core = SimpleNamespace()
+        output = io.StringIO()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(core, mapping, instance)) as load_profile,
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(
+                CONTROL._owner_operation("status", "dev", None, owner_uid), 0)
+        load_profile.assert_called_once_with(
+            "dev", owner_uid=owner_uid, verify_runtime=False, require_ready=False)
+        self.assertIn("State: unprovisioned", output.getvalue())
+        self.assertIn("Runtime: " + "a" * 40, output.getvalue())
+
+        with mock.patch.object(CONTROL, "_require_owner"), \
+             mock.patch.object(CONTROL, "_load_profile",
+                               side_effect=CONTROL.Refused("profile is not ready")) as load_profile:
+            with self.assertRaisesRegex(CONTROL.Refused, "not ready"):
+                CONTROL._owner_operation("ssh", "dev", None, owner_uid)
+        self.assertEqual(load_profile.call_args.kwargs["require_ready"], True)
+
     def test_profile_up_workspace_request_is_typed_and_closed(self):
         request = self.read_request((json.dumps({
             "schema_version": 1, "operation": "up", "name": "dev",
