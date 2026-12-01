@@ -396,6 +396,9 @@ def _ensure_profile_catalog() -> None:
 
 def _profile_catalog_mappings() -> dict[str, dict]:
     """Read every existing profile mapping; never ignore unknown catalog objects."""
+    if not MAPPING_ROOT.exists() and not MAPPING_ROOT.is_symlink():
+        _check_protected_ancestry(MAPPING_ROOT.parent)
+        return {}
     _safe_root_dir(MAPPING_ROOT, mode=0o700)
     core = _core()
     policy = core._instance_policy()
@@ -2192,7 +2195,33 @@ def _cleanup_proxy_port_file(instance) -> None:
     os.unlink(path)
 
 
-def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_uid: int,
+def _profile_public_record(core, mapping: dict, caller_uid: int) -> dict:
+    """Return only stable owner-facing identity, lifecycle, and revision fields."""
+    if mapping.get("owner_uid") != caller_uid:
+        raise Refused("profile catalog contains metadata for a different owner")
+    try:
+        instance = core.instance_from_mapping(
+            mapping, expected_owner_uid=caller_uid, require_ready=False)
+    except core.Refused as error:
+        raise Refused("profile catalog contains invalid protected metadata") from error
+    record = {
+        "name": mapping["name"],
+        "state": mapping["state"],
+        "runtime_sha": mapping["runtime"]["sha"],
+        "workspace": "assigned" if mapping["workspace"] is not None else "unassigned",
+        "services": None,
+    }
+    if mapping["state"] in ("ready", "unprovisioned"):
+        record["services"] = {
+            "vm": _systemd_state(instance.vm_unit),
+            "proxy": _systemd_state(instance.proxy_unit),
+            "workspace": _systemd_state(instance.workspace_unit),
+            "metrics": _systemd_state(instance.metrics_unit),
+        }
+    return record
+
+
+def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, caller_uid: int,
                      workspace_path: str | None = None, repository: str | None = None,
                      unsafe_recurse: bool = False, reassign: bool = False) -> int:
     _require_owner(caller_uid)
@@ -2201,6 +2230,26 @@ def _owner_operation(operation: str, name: str, runtime_sha: str | None, caller_
             raise Refused("named profile install requires a pinned runtime SHA")
         _install_profile(name, runtime_sha, caller_uid)
         return 0
+    if operation == "profiles-list":
+        core = _core()
+        rows = [_profile_public_record(core, mapping, caller_uid)
+                for _name, mapping in sorted(_profile_catalog_mappings().items())]
+        print(json.dumps({"profiles": rows}, sort_keys=True, separators=(",", ":")))
+        return 0
+    if operation == "profiles-show":
+        if name is None:
+            raise Refused("profile show requires a profile name")
+        core = _core()
+        try:
+            mapping, _instance = core.load_mapping(
+                name, expected_owner_uid=caller_uid, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile metadata is unavailable or invalid") from error
+        print(json.dumps(_profile_public_record(core, mapping, caller_uid),
+                         sort_keys=True, separators=(",", ":")))
+        return 0
+    if name is None:
+        raise Refused("named profile operation requires a profile name")
     admission_fd = None
     if operation == "up":
         # Check admission before reading the mutable mapping/runtime. The
@@ -2323,13 +2372,27 @@ def _read_request() -> dict:
         raise Refused("profile control request has unknown fields")
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
-    if request.get("operation") not in ("install", "up", "down", "status", "ssh", "tui"):
+    if request.get("operation") not in (
+            "install", "up", "down", "status", "ssh", "tui",
+            "profiles-list", "profiles-show"):
         raise Refused("profile control operation is not allowlisted")
+    if request["operation"] == "profiles-list":
+        if set(request) != {"schema_version", "operation"}:
+            raise Refused("profile list request has an incomplete schema")
+        return {"operation": request["operation"], "name": None, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
     name = request.get("name")
     policy = _core()._instance_policy()
     if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
             or name in policy.RESERVED_NAMES):
         raise Refused("profile selector is outside its allowed grammar")
+    if request["operation"] == "profiles-show":
+        if set(request) != {"schema_version", "operation", "name"}:
+            raise Refused("profile show request has an incomplete schema")
+        return {"operation": request["operation"], "name": name, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
     workspace_path = repository = None
     unsafe_recurse = reassign = False
     if request["operation"] == "install":

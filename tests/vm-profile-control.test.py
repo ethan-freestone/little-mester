@@ -59,6 +59,82 @@ class RequestTests(unittest.TestCase):
             "workspace_path": None, "repository": None,
             "unsafe_recurse": False, "reassign": False})
 
+    def test_profile_catalog_protocol_is_closed_and_owner_scoped(self):
+        listing = self.read_request(b'{"schema_version":1,"operation":"profiles-list"}\n')
+        self.assertEqual(listing, {
+            "operation": "profiles-list", "name": None, "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False})
+        shown = self.read_request(
+            b'{"schema_version":1,"operation":"profiles-show","name":"docs"}\n')
+        self.assertEqual(shown["operation"], "profiles-show")
+        self.assertEqual(shown["name"], "docs")
+        for payload in (
+                b'{"schema_version":1,"operation":"profiles-list","name":"docs"}',
+                b'{"schema_version":1,"operation":"profiles-list","runtime_sha":"a"}',
+                b'{"schema_version":1,"operation":"profiles-show"}',
+                b'{"schema_version":1,"operation":"profiles-show","name":"system"}',
+                b'{"schema_version":1,"operation":"profiles-show","name":"docs",'
+                b'"runtime_sha":"a"}'):
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
+    def test_profile_public_record_contains_only_owner_safe_fields(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            instance_from_mapping=mock.Mock(return_value=instance))
+        mapping = {
+            "name": "dev", "owner_uid": owner_uid, "state": "ready",
+            "runtime": {"sha": "a" * 40}, "workspace": {"path": "/private/workspace"},
+            "client_secret": "must-not-be-emitted",
+        }
+        with mock.patch.object(CONTROL, "_systemd_state", return_value="inactive") as state:
+            record = CONTROL._profile_public_record(core, mapping, owner_uid)
+        core.instance_from_mapping.assert_called_once_with(
+            mapping, expected_owner_uid=owner_uid, require_ready=False)
+        self.assertEqual(record, {
+            "name": "dev", "state": "ready", "runtime_sha": "a" * 40,
+            "workspace": "assigned",
+            "services": {"vm": "inactive", "proxy": "inactive",
+                         "workspace": "inactive", "metrics": "inactive"},
+        })
+        self.assertEqual(state.call_count, 4)
+        with self.assertRaisesRegex(CONTROL.Refused, "different owner"):
+            CONTROL._profile_public_record(core, mapping, owner_uid + 1)
+
+    def test_profile_list_operation_emits_sorted_secret_free_catalog(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            instance_from_mapping=mock.Mock(return_value=instance))
+        mappings = {
+            name: {"name": name, "owner_uid": owner_uid, "state": "unprovisioned",
+                   "runtime": {"sha": sha * 40}, "workspace": None,
+                   "private_path": "/must/not/be-emitted"}
+            for name, sha in (("zeta", "b"), ("alpha", "a"))
+        }
+        output = io.StringIO()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value=mappings),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(
+                CONTROL._owner_operation("profiles-list", None, None, owner_uid), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([row["name"] for row in result["profiles"]], ["alpha", "zeta"])
+        self.assertTrue(all(row["services"]["vm"] == "inactive"
+                            for row in result["profiles"]))
+        self.assertNotIn("private_path", output.getvalue())
+        self.assertNotIn("must/not/be-emitted", output.getvalue())
+
     def test_profile_up_workspace_request_is_typed_and_closed(self):
         request = self.read_request((json.dumps({
             "schema_version": 1, "operation": "up", "name": "dev",
