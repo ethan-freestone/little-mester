@@ -3,16 +3,17 @@
 
 from __future__ import annotations
 
-import importlib.util
-import importlib.machinery
-import hashlib
 import contextlib
 import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
 import pathlib
 import pwd
+import re
 import socket
 import stat
 import subprocess
@@ -23,7 +24,6 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
-
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -125,6 +125,115 @@ class RequestTests(unittest.TestCase):
                     "schema_version": 1, "operation": "install", "name": "dev",
                     "runtime_sha": sha,
                 }) + "\n").encode())
+
+    def test_profile_port_reservations_allocate_distinct_three_port_blocks(self):
+        reserved: set[int] = set()
+
+        class FakeSocket:
+            def __init__(self, *_args):
+                self.port = None
+
+            def bind(self, address):
+                port = address[1]
+                if port in reserved:
+                    raise OSError("address already reserved")
+                reserved.add(port)
+                self.port = port
+
+            def close(self):
+                if self.port is not None:
+                    reserved.discard(self.port)
+                    self.port = None
+
+        with mock.patch.object(CONTROL.socket, "socket", side_effect=FakeSocket):
+            first, first_sockets = CONTROL._reserve_profile_port_block(set())
+            second, second_sockets = CONTROL._reserve_profile_port_block(set())
+        try:
+            self.assertEqual((first, first + 1, first + 2), tuple(sorted(
+                sock.port for sock in first_sockets)))
+            self.assertEqual((second, second + 1, second + 2), tuple(sorted(
+                sock.port for sock in second_sockets)))
+            self.assertNotEqual(first, second)
+            self.assertEqual(len(reserved), 6)
+        finally:
+            for sock in (*first_sockets, *second_sockets):
+                sock.close()
+        self.assertFalse(reserved)
+
+    def test_profile_catalog_accepts_multiple_valid_mappings_and_rejects_collisions(self):
+        class Core:
+            Refused = RuntimeError
+
+            @staticmethod
+            def _instance_policy():
+                return SimpleNamespace(
+                    PROFILE_NAME=re.compile(r"[a-z][a-z0-9-]{0,31}\Z"),
+                    RESERVED_NAMES={"system", "profiles"})
+
+            def __init__(self, ports):
+                self.ports = ports
+
+            def load_mapping(self, name, *, require_ready):
+                self.assert_ready = require_ready
+                return ({"name": name, "resources": {"ssh_port": self.ports[name]}}, None)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            for name in ("dev", "docs"):
+                (root / name).mkdir(mode=0o700)
+                (root / name / "profile.json").write_text("{}", encoding="ascii")
+            core = Core({"dev": 22223, "docs": 22226})
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_core", return_value=core)):
+                mappings = CONTROL._profile_catalog_mappings()
+                self.assertEqual(set(mappings), {"dev", "docs"})
+                self.assertFalse(core.assert_ready)
+                duplicate = Core({"dev": 22223, "docs": 22223})
+                with mock.patch.object(CONTROL, "_core", return_value=duplicate):
+                    with self.assertRaisesRegex(CONTROL.Refused, "colliding endpoint"):
+                        CONTROL._profile_catalog_mappings()
+
+    def test_profile_install_reserves_name_under_catalog_directory_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp) / "profiles"
+            root.mkdir(mode=0o700)
+
+            def mkdir(path, *, uid=0, gid=0, mode=0o700):
+                path.mkdir(mode=mode)
+
+            def open_lock(directory, *, create):
+                path = directory / "install.lock"
+                flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+                if create:
+                    flags |= os.O_CREAT | os.O_EXCL
+                fd = os.open(path, flags, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    os.close(fd)
+                    raise CONTROL.Refused("profile installation is already in progress") from error
+                return fd
+
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_ensure_profile_catalog"),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                  mock.patch.object(CONTROL, "_mkdir", side_effect=mkdir),
+                  mock.patch.object(CONTROL, "_open_profile_install_lock",
+                                    side_effect=open_lock)):
+                port, reservations, existing, install_lock_fd = \
+                    CONTROL._reserve_profile_install("dev", os.getuid())
+                try:
+                    self.assertIsNone(existing)
+                    self.assertTrue(22223 <= port <= 23220)
+                    self.assertTrue((root / "dev").is_dir())
+                    with self.assertRaisesRegex(CONTROL.Refused, "already in progress"):
+                        CONTROL._reserve_profile_install("dev", os.getuid())
+                finally:
+                    for listener in reservations:
+                        listener.close()
+                    os.close(install_lock_fd)
 
     def test_request_rejects_duplicate_keys_unknown_fields_reserved_names_and_bounds(self):
         bad = (

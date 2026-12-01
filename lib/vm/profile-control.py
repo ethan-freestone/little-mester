@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Small signed host control plane for one named persistent VM profile.
+"""Small signed host control plane for named persistent VM profiles.
 
 The fixed helper owns profile metadata and lifecycle effects. Profile QEMU is
 started through the shared system VM launcher after the protected v2 mapping
@@ -8,13 +8,15 @@ and each backing descriptor have been revalidated.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import grp
 import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import pwd
-import grp
 import re
 import shlex
 import socket
@@ -23,10 +25,7 @@ import subprocess
 import sys
 import time
 import uuid
-import errno
-import fcntl
 from typing import TypedDict
-
 
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 FIXED_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -340,6 +339,7 @@ def _runtime_manifest(runtime_sha: str) -> str:
 
 def _instance(name: str, owner_uid: int, runtime_sha: str, *, vm_uid: int = 1,
               vm_gid: int = 1, proxy_uid: int = 2, proxy_gid: int = 2,
+              ssh_port: int = 22223,
               workspace_path: str | None = None, workspace_device: int | None = None,
               workspace_inode: int | None = None,
               workspace_mount_id: int | None = None):
@@ -349,7 +349,7 @@ def _instance(name: str, owner_uid: int, runtime_sha: str, *, vm_uid: int = 1,
         name=name, owner_uid=owner_uid, runtime_sha=runtime_sha,
         vm_uid=vm_uid, vm_gid=vm_gid, proxy_uid=proxy_uid, proxy_gid=proxy_gid,
         base_source_sha256=_provision().IMAGE_SHA256,
-        base_manifest_sha256=PROFILE_BASE_MANIFEST, ssh_port=22223,
+        base_manifest_sha256=PROFILE_BASE_MANIFEST, ssh_port=ssh_port,
         cpus=2, memory_mib=4096, workspace_path=workspace_path,
         workspace_device=workspace_device, workspace_inode=workspace_inode,
         workspace_mount_id=workspace_mount_id)
@@ -386,17 +386,205 @@ def _create_account(name: str, home: pathlib.Path) -> tuple[int, int]:
     return user.pw_uid, group.gr_gid
 
 
-def _check_empty_catalog() -> None:
+def _ensure_profile_catalog() -> None:
     for root in (MAPPING_ROOT, STATE_ROOT):
         if root.exists() or root.is_symlink():
             _safe_root_dir(root, mode=0o700 if root == MAPPING_ROOT else 0o711)
-            try:
-                if any(root.iterdir()):
-                    raise Refused("the minimal profile controller supports one retained named profile")
-            except OSError as error:
-                raise Refused("could not safely inspect the named profile catalog") from error
         else:
             _mkdir(root, mode=0o700 if root == MAPPING_ROOT else 0o711)
+
+
+def _profile_catalog_mappings() -> dict[str, dict]:
+    """Read every existing profile mapping; never ignore unknown catalog objects."""
+    _safe_root_dir(MAPPING_ROOT, mode=0o700)
+    core = _core()
+    policy = core._instance_policy()
+    mappings: dict[str, dict] = {}
+    try:
+        names = sorted(os.listdir(MAPPING_ROOT))
+    except OSError as error:
+        raise Refused("could not safely inspect the named profile catalog") from error
+    used_ports: set[int] = set()
+    for name in names:
+        if not policy.PROFILE_NAME.fullmatch(name) or name in policy.RESERVED_NAMES:
+            raise Refused("profile catalog contains an unknown or reserved entry")
+        directory = MAPPING_ROOT / name
+        _safe_root_dir(directory, mode=0o700)
+        try:
+            contents = os.listdir(directory)
+        except OSError as error:
+            raise Refused("could not inspect a protected profile catalog entry") from error
+        # An empty root-owned directory is an in-progress install name reservation.
+        # It consumes no resources yet; any other incomplete entry fails closed.
+        if not contents:
+            continue
+        if contents == ["install.lock"]:
+            _verify_profile_install_lock(directory / "install.lock")
+            continue
+        if contents != ["profile.json"]:
+            raise Refused("profile catalog entry contains unknown files")
+        try:
+            mapping, _instance = core.load_mapping(name, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile catalog contains invalid protected metadata") from error
+        port = mapping["resources"]["ssh_port"]
+        if port in used_ports:
+            raise Refused("profile catalog contains colliding endpoint allocations")
+        used_ports.add(port)
+        mappings[name] = mapping
+    return mappings
+
+
+def _verify_profile_install_lock(path: pathlib.Path) -> os.stat_result:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile install reservation lock is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("profile install reservation lock has unsafe metadata")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _open_profile_install_lock(directory: pathlib.Path, *, create: bool) -> int:
+    path = directory / "install.lock"
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600) if create else os.open(path, flags)
+    except OSError as error:
+        raise Refused("profile install reservation lock is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if create:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("profile install reservation lock has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile installation is already in progress") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _remove_profile_install_lock(name: str, lock_fd: int) -> None:
+    directory_fd = os.open(MAPPING_ROOT / name,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        lock_info = os.fstat(lock_fd)
+        current = os.stat("install.lock", dir_fd=directory_fd, follow_symlinks=False)
+        if ((lock_info.st_dev, lock_info.st_ino) != (current.st_dev, current.st_ino)
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != 0
+                or current.st_gid != 0 or stat.S_IMODE(current.st_mode) != 0o600
+                or current.st_nlink != 1):
+            raise Refused("profile install reservation changed before mapping publication")
+        os.unlink("install.lock", dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except OSError as error:
+        raise Refused("profile install reservation could not be retired") from error
+    finally:
+        os.close(directory_fd)
+
+
+def _reserve_profile_port_block(used_ports: set[int]) -> tuple[int, list[socket.socket]]:
+    """Reserve one free loopback SSH/proxy/metrics block until its mapping is published."""
+    for ssh_port in range(22223, 23221, 3):
+        if ssh_port in used_ports:
+            continue
+        reservations: list[socket.socket] = []
+        try:
+            for port in (ssh_port, ssh_port + 1, ssh_port + 2):
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    listener.bind(("127.0.0.1", port))
+                except OSError:
+                    listener.close()
+                    raise
+                reservations.append(listener)
+        except OSError:
+            for listener in reservations:
+                listener.close()
+            continue
+        return ssh_port, reservations
+    raise Refused("no free named-profile loopback endpoint block is available")
+
+
+def _reserve_profile_install(
+        name: str, owner_uid: int
+        ) -> tuple[int | None, list[socket.socket], dict | None, int | None]:
+    """Serialize the catalog snapshot and reserve a name and endpoint block."""
+    policy = _core()._instance_policy()
+    if not policy.PROFILE_NAME.fullmatch(name) or name in policy.RESERVED_NAMES:
+        raise Refused("profile selector is outside its allowed grammar")
+    _ensure_profile_catalog()
+    try:
+        lock_fd = os.open(MAPPING_ROOT, os.O_RDONLY | os.O_DIRECTORY
+                          | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile catalog lock directory is unavailable") from error
+    try:
+        _safe_root_dir(MAPPING_ROOT, mode=0o700)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile catalog is busy with another install") from error
+        mappings = _profile_catalog_mappings()
+        if name in mappings:
+            return None, [], mappings[name], None
+        name_path = MAPPING_ROOT / name
+        reservation_exists = name_path.exists() or name_path.is_symlink()
+        if reservation_exists:
+            _safe_root_dir(name_path, mode=0o700)
+            try:
+                contents = os.listdir(name_path)
+                if contents not in ([], ["install.lock"]):
+                    raise Refused("preserving an incomplete profile name reservation")
+            except OSError as error:
+                raise Refused("could not inspect an incomplete profile name reservation") from error
+            install_lock_fd = _open_profile_install_lock(
+                name_path, create=not contents)
+            try:
+                provisional = _instance(name, owner_uid, "0" * 40)
+                _system_account_absent(provisional.vm_user)
+                _system_account_absent(provisional.proxy_user)
+                if provisional.state_root.exists() or provisional.state_root.is_symlink():
+                    raise Refused("preserving incomplete profile state from an interrupted install")
+            except BaseException:
+                os.close(install_lock_fd)
+                raise
+        else:
+            _mkdir(name_path, mode=0o700)
+            install_lock_fd = _open_profile_install_lock(name_path, create=True)
+        try:
+            ssh_port, reservations = _reserve_profile_port_block(
+                {mapping["resources"]["ssh_port"] for mapping in mappings.values()})
+            return ssh_port, reservations, None, install_lock_fd
+        except BaseException:
+            os.close(install_lock_fd)
+            raise
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _ensure_base(instance, provision) -> dict[str, int | str]:
@@ -1307,31 +1495,49 @@ def _install_profile(name: str, runtime_sha: str, caller_uid: int) -> None:
 
 def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> None:
     _require_owner(caller_uid)
-    _verify_profile_virtiofs_root()
-    runtime_manifest = _runtime_manifest(runtime_sha)
-    _check_empty_catalog()
     if caller_uid <= 0:
         raise Refused("profile owner UID is outside the accepted range")
-    provisional = _instance(name, caller_uid, runtime_sha)
+    _verify_profile_virtiofs_root()
+    runtime_manifest = _runtime_manifest(runtime_sha)
+    port, reservations, existing, install_lock_fd = _reserve_profile_install(name, caller_uid)
+    if existing is not None:
+        if (existing["owner_uid"] != caller_uid
+                or existing["runtime"]["sha"] != runtime_sha):
+            raise Refused("profile name is already pinned to a different owner or runtime SHA")
+        if existing["state"] != "ready":
+            raise Refused("preserving an incomplete profile installation for owner recovery")
+        _load_profile(name, owner_uid=caller_uid)
+        print(f"Named profile {name} is already installed and remains pinned to {runtime_sha}.")
+        return
+    assert port is not None
+    try:
+        assert install_lock_fd is not None
+        _install_profile_new(name, runtime_sha, caller_uid, port,
+                             runtime_manifest, install_lock_fd)
+    finally:
+        for listener in reservations:
+            listener.close()
+        if install_lock_fd is not None:
+            os.close(install_lock_fd)
+
+
+def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
+                         ssh_port: int, runtime_manifest: str,
+                         install_lock_fd: int) -> None:
+    provisional = _instance(name, caller_uid, runtime_sha, ssh_port=ssh_port)
     if not (22223 <= provisional.ssh_port <= 23220):
         raise Refused("fixed named-profile SSH port is outside its approved range")
-    for port in (provisional.ssh_port, provisional.proxy_port, provisional.metrics_port):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError as error:
-            raise Refused("fixed named-profile port block is already in use") from error
-        finally:
-            sock.close()
 
     vm_uid, vm_gid = _create_account(provisional.vm_user, provisional.vm_state)
     proxy_uid, proxy_gid = _create_account(provisional.proxy_user, pathlib.Path("/var/empty"))
     instance = _instance(name, caller_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
+                         ssh_port=ssh_port,
                          proxy_uid=proxy_uid, proxy_gid=proxy_gid)
     if instance != provisional:
         # Account IDs are not part of any derived path/unit identity.
         for field in ("name", "owner_uid", "runtime_sha", "vm_user", "proxy_user", "vm_unit",
-                      "proxy_unit", "workspace_unit", "metrics_unit", "disk", "seed", "base_path"):
+                      "proxy_unit", "workspace_unit", "metrics_unit", "disk", "seed", "base_path",
+                      "ssh_port", "proxy_port", "metrics_port"):
             if getattr(instance, field) != getattr(provisional, field):
                 raise Refused("profile account allocation changed its derived identity")
 
@@ -1341,8 +1547,6 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
     # all root writes are complete.
     _mkdir(instance.vm_state, mode=0o700)
     _mkdir(instance.client_state, mode=0o700)
-    config_profile = MAPPING_ROOT / name
-    _mkdir(config_profile, mode=0o700)
     base_info = _ensure_base(instance, _provision())
     if (base_info.get("sha256") != _provision().IMAGE_SHA256
             or base_info.get("virtual_size") != _provision().PROFILE_BASE_VIRTUAL_SIZE):
@@ -1372,6 +1576,7 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
     core = _core()
     mapping_path = MAPPING_ROOT / name / "profile.json"
     core.atomic_write_mapping(mapping_path, mapping)
+    _remove_profile_install_lock(name, install_lock_fd)
     mapping_info = os.lstat(mapping_path)
 
     _generate_key(instance.host_key, uid=vm_uid, gid=vm_gid,
