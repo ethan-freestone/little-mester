@@ -1228,6 +1228,53 @@ class ProfileResetTests(unittest.TestCase):
             self.assertFalse((client_dir / "control_ed25519").exists())
             self.assertFalse(stage.exists())
 
+    def test_reprovision_resume_publishes_recorded_artifacts_and_commits_ready(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reprovision-resume-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            vm_dir.mkdir()
+            client_dir.mkdir()
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            stage = root / f".reprovision-{transaction_id}"
+            (stage / "vm").mkdir(parents=True)
+            (stage / "client").mkdir()
+            staged = stage / "vm" / "seed.iso"
+            staged.write_bytes(b"new-seed")
+            staged.chmod(0o600)
+            info = staged.stat()
+            generation = "22222222-2222-4222-8222-222222222222"
+            spec = {
+                "key": "seed", "path": vm_dir / "seed.iso", "uid": uid, "gid": gid,
+                "mode": 0o600,
+                "record": {"device": info.st_dev, "inode": info.st_ino,
+                           "sha256": hashlib.sha256(b"new-seed").hexdigest()},
+            }
+            mapping = {
+                "name": "dev", "state": "installing",
+                "transaction": {"schema_version": 2, "operation": "install",
+                                "transaction_id": transaction_id, "phase": "moving-seed",
+                                "mode": "reprovision", "generation": generation},
+                "provisioning": {"generation": generation, "artifacts": {}},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            published = []
+
+            def publish(_core, value):
+                published.append(value)
+                return value
+
+            with (mock.patch.object(CONTROL, "_profile_provisioning_specs", return_value=[spec]),
+                  mock.patch.object(CONTROL, "_verify_reprovision_layout"),
+                  mock.patch.object(CONTROL, "_reset_profile_mapping_update", side_effect=publish),
+                  contextlib.redirect_stdout(io.StringIO())):
+                CONTROL._resume_profile_reprovision(mapping, instance, core=object())
+            self.assertEqual(published[-1]["state"], "ready")
+            self.assertIsNone(published[-1]["transaction"])
+            self.assertEqual(published[-1]["provisioning"]["generation"], generation)
+            self.assertEqual((vm_dir / "seed.iso").read_bytes(), b"new-seed")
+            self.assertFalse(stage.exists())
+
     def test_reset_retains_a_concurrently_replaced_artifact(self):
         uid, gid = os.geteuid(), os.getegid()
         with tempfile.TemporaryDirectory(prefix="profile-reset-race-") as temporary:

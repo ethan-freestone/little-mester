@@ -9,6 +9,7 @@ and each backing descriptor have been revalidated.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import errno
 import fcntl
 import grp
@@ -1537,13 +1538,33 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
     runtime_manifest = _runtime_manifest(runtime_sha)
     port, reservations, existing, install_lock_fd = _reserve_profile_install(name, caller_uid)
     if existing is not None:
-        if (existing["owner_uid"] != caller_uid
-                or existing["runtime"]["sha"] != runtime_sha):
-            raise Refused("profile name is already pinned to a different owner or runtime SHA")
-        if existing["state"] != "ready":
-            raise Refused("preserving an incomplete profile installation for owner recovery")
-        _load_profile(name, owner_uid=caller_uid)
-        print(f"Named profile {name} is already installed and remains pinned to {runtime_sha}.")
+        operation_fd = _take_profile_operation_lock(name)
+        try:
+            core = _core()
+            try:
+                current, instance = core.load_mapping(
+                    name, expected_owner_uid=caller_uid, require_ready=False)
+            except (core.Refused, OSError) as error:
+                raise Refused("profile metadata is unavailable or invalid during install") from error
+            if current != existing:
+                raise Refused("profile changed during install preflight; retry the explicit install")
+            if (current["owner_uid"] != caller_uid
+                    or current["runtime"]["sha"] != runtime_sha
+                    or current["runtime"]["manifest_sha256"] != runtime_manifest):
+                raise Refused("profile name is already pinned to a different owner or runtime SHA")
+            if current["state"] == "ready":
+                _load_profile(name, owner_uid=caller_uid)
+                print(f"Named profile {name} is already installed and remains pinned to {runtime_sha}.")
+            elif current["state"] == "unprovisioned":
+                _start_profile_reprovision(current, instance)
+            elif (current["state"] == "installing"
+                  and current["transaction"]["operation"] == "install"
+                  and current["transaction"]["mode"] == "reprovision"):
+                _resume_profile_reprovision(current, instance)
+            else:
+                raise Refused("preserving an incomplete or foreign profile lifecycle transaction")
+        finally:
+            os.close(operation_fd)
         return
     assert port is not None
     try:
@@ -2602,6 +2623,283 @@ def _resume_profile_reset(core, mapping: dict, instance, specs: list[dict],
     print(f"Named profile {mapping['name']} is unprovisioned; workspace and runtime were retained.")
 
 
+def _profile_provisioning_specs(mapping: dict, instance) -> list[dict]:
+    if mapping["provisioning"] is None:
+        raise Refused("profile reprovision journal has no artifact identity record")
+    return _reset_artifact_specs(mapping, instance)
+
+
+def _reprovision_stage_path(stage: pathlib.Path, spec: dict) -> pathlib.Path:
+    group = "vm" if spec["key"] in ("disk", "seed", "host-private", "host-public") else "client"
+    return stage / group / spec["path"].name
+
+
+def _write_profile_bytes(path: pathlib.Path, payload: bytes, *, uid: int,
+                          gid: int, mode: int) -> None:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    except OSError as error:
+        raise Refused(f"preserving pre-existing reprovision artifact: {path.name}") from error
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise Refused("profile artifact write made no progress")
+            view = view[count:]
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(path.parent)
+
+
+def _fsync_profile_file(path: pathlib.Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("reprovision artifact cannot be durably reopened") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Refused("reprovision artifact type/link count is unsafe before journaling")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_reprovision_layout(mapping: dict, instance, stage: pathlib.Path | None) -> None:
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.state_root, mode=0o711)
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    stage_name = None if stage is None else stage.name
+    try:
+        root_entries = set(os.listdir(instance.state_root))
+        vm_entries = set(os.listdir(instance.vm_state))
+        client_entries = set(os.listdir(instance.client_state))
+    except OSError as error:
+        raise Refused("profile reprovision state cannot be safely enumerated") from error
+    if mapping["state"] == "unprovisioned":
+        if root_entries != {"vm", "client"} or vm_entries or client_entries:
+            raise Refused("unprovisioned profile contains stale or unknown persistent artifacts")
+        return
+    if mapping["state"] != "installing" or stage_name is None:
+        raise Refused("profile reprovision layout has no active install journal")
+    phase = mapping["transaction"]["phase"]
+    allowed_root = {"vm", "client"}
+    if stage.exists() or stage.is_symlink():
+        allowed_root.add(stage_name)
+        _safe_root_dir(stage, mode=0o700)
+        try:
+            stage_entries = set(os.listdir(stage))
+        except OSError as error:
+            raise Refused("profile reprovision stage cannot be inspected") from error
+        if stage_entries != {"vm", "client"}:
+            raise Refused("profile reprovision stage has an unexpected layout")
+        _safe_root_dir(stage / "vm", uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+        _safe_root_dir(stage / "client", uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    elif phase != "published":
+        raise Refused("profile reprovision stage disappeared before publication completed")
+    if root_entries != allowed_root:
+        raise Refused("profile state root contains unknown reprovision objects")
+    expected_vm = {instance.disk.name, instance.seed.name, instance.host_key.name,
+                   pathlib.Path(str(instance.host_key) + ".pub").name}
+    expected_client = {instance.control_key.name,
+                       pathlib.Path(str(instance.control_key) + ".pub").name,
+                       instance.known_hosts.name}
+    if not vm_entries <= expected_vm or not client_entries <= expected_client:
+        raise Refused("profile reprovision found unknown live artifact names")
+    if stage.exists() or stage.is_symlink():
+        try:
+            staged_vm = set(os.listdir(stage / "vm"))
+            staged_client = set(os.listdir(stage / "client"))
+        except OSError as error:
+            raise Refused("profile reprovision staging directories cannot be enumerated") from error
+        if not staged_vm <= expected_vm or not staged_client <= expected_client:
+            raise Refused("profile reprovision stage contains unknown artifact names")
+    if mapping["provisioning"] is None:
+        if phase != "prepared" or vm_entries or client_entries:
+            raise Refused("incomplete reprovision has unjournaled artifacts")
+        if stage.exists() and any(os.listdir(stage / section) for section in ("vm", "client")):
+            raise Refused("incomplete reprovision stage contains unjournaled artifacts")
+
+
+def _start_profile_reprovision(core, mapping: dict, instance) -> None:
+    if mapping["state"] != "unprovisioned" or mapping["provisioning"] is not None:
+        raise Refused("only an unprovisioned profile can begin reprovisioning")
+    if mapping["runtime"]["sha"] != instance.runtime_sha:
+        raise Refused("reprovision cannot change the profile's pinned runtime SHA")
+    _require_profile_units_stopped(instance)
+    _verify_profile_accounts(mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+    expected_dropin = (None if mapping["workspace"] is None
+                       else _expected_workspace_dropin(instance))
+    _verify_workspace_dropin(instance, expected_dropin)
+    _verify_reprovision_layout(mapping, instance, None)
+    base_info = _ensure_base(instance, _provision())
+    if (base_info.get("sha256") != _provision().IMAGE_SHA256
+            or base_info.get("virtual_size") != _provision().PROFILE_BASE_VIRTUAL_SIZE):
+        raise Refused("approved profile base does not match the fixed v2 image contract")
+    updated = json.loads(json.dumps(mapping))
+    generation = str(uuid.uuid4())
+    updated["state"] = "installing"
+    updated["transaction"] = {
+        "schema_version": 2, "operation": "install", "transaction_id": str(uuid.uuid4()),
+        "phase": "prepared", "mode": "reprovision", "generation": generation,
+    }
+    _reset_profile_mapping_update(core, updated)
+    _resume_profile_reprovision(updated, instance, core=core)
+
+
+def _resume_profile_reprovision(mapping: dict, instance, *, core=None) -> None:
+    core = _core() if core is None else core
+    transaction = mapping["transaction"]
+    if (mapping["state"] != "installing" or transaction["operation"] != "install"
+            or transaction["mode"] != "reprovision"):
+        raise Refused("profile does not contain an explicit reprovision transaction")
+    transaction_id = transaction["transaction_id"]
+    stage = instance.state_root / f".reprovision-{transaction_id}"
+    _verify_reprovision_layout(mapping, instance, stage)
+    if mapping["provisioning"] is None:
+        if transaction["phase"] != "prepared":
+            raise Refused("reprovision journal phase has no staged artifact identities")
+        if stage.exists() or stage.is_symlink():
+            raise Refused("preserving incomplete reprovision stage without artifact identities")
+        _build_profile_reprovision_stage(core, mapping, instance, stage)
+        return
+
+    specs = _profile_provisioning_specs(mapping, instance)
+    keys = tuple(spec["key"] for spec in specs)
+    phase = transaction["phase"]
+    valid_phases = {"staged", "published"} | {
+        f"{prefix}-{key}" for prefix in ("moving", "moved") for key in keys}
+    if phase not in valid_phases:
+        raise Refused("reprovision journal phase is unsupported")
+    if phase != "published":
+        for spec in specs:
+            source = spec["path"]
+            staged = _reprovision_stage_path(stage, spec)
+            source_exists = source.exists() or source.is_symlink()
+            staged_exists = staged.exists() or staged.is_symlink()
+            if source_exists == staged_exists:
+                raise Refused("reprovision found a missing or duplicate authorized artifact")
+            candidate = source if source_exists else staged
+            _verify_reset_artifact(candidate, {**spec, "base_path": instance.base_path})
+            if staged_exists:
+                mapping = _reset_profile_mapping_update(
+                    core, _reset_phase(mapping, f"moving-{spec['key']}"))
+                stage_fd = os.open(staged.parent, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC)
+                source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    _rename_noreplace(stage_fd, staged.name, source_fd, source.name)
+                    os.fsync(source_fd)
+                    os.fsync(stage_fd)
+                    _verify_reset_artifact(source, {**spec, "base_path": instance.base_path})
+                finally:
+                    os.close(source_fd)
+                    os.close(stage_fd)
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"moved-{spec['key']}"))
+        mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "published"))
+    for spec in specs:
+        _verify_reset_artifact(spec["path"], {**spec, "base_path": instance.base_path})
+    _verify_reprovision_layout(mapping, instance, stage)
+    if stage.exists():
+        for section in ("vm", "client"):
+            path = stage / section
+            if os.listdir(path):
+                raise Refused("reprovision stage retained files after publication")
+            os.rmdir(path)
+        os.rmdir(stage)
+        _fsync_directory(instance.state_root)
+    updated = json.loads(json.dumps(mapping))
+    updated["state"] = "ready"
+    updated["transaction"] = None
+    _reset_profile_mapping_update(core, updated)
+    print(f"Reprovisioned named profile {mapping['name']} at its retained runtime SHA.")
+
+
+def _build_profile_reprovision_stage(core, mapping: dict, instance,
+                                     stage: pathlib.Path) -> None:
+    transaction = mapping["transaction"]
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _mkdir(stage, mode=0o700)
+    _fsync_directory(instance.state_root)
+    _mkdir(stage / "vm", uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _mkdir(stage / "client", uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _fsync_directory(stage)
+    staged_instance = dataclasses.replace(
+        instance, vm_state=stage / "vm", client_state=stage / "client",
+        disk=stage / "vm" / instance.disk.name, seed=stage / "vm" / instance.seed.name,
+        host_key=stage / "vm" / instance.host_key.name,
+        control_key=stage / "client" / instance.control_key.name,
+        known_hosts=stage / "client" / instance.known_hosts.name)
+    _generate_key(staged_instance.host_key, uid=vm_user.pw_uid, gid=instance.vm_gid,
+                  label=f"little-mester-profile-{instance.name}-host")
+    _generate_key(staged_instance.control_key, uid=owner.pw_uid, gid=owner.pw_gid,
+                  label=f"little-mester-profile-{instance.name}-control")
+    _seed_profile(staged_instance, owner_uid=mapping["owner_uid"])
+    host_public = pathlib.Path(str(staged_instance.host_key) + ".pub").read_text(
+        encoding="ascii").strip()
+    _write_profile_bytes(
+        staged_instance.known_hosts,
+        f"[127.0.0.1]:{instance.ssh_port} {host_public}\n".encode("ascii"),
+        uid=owner.pw_uid, gid=owner.pw_gid, mode=0o600)
+    directory_fd = os.open(staged_instance.vm_state,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        disk_info = _provision().create_profile_overlay(
+            base_path=str(instance.base_path), base_sha256=_provision().IMAGE_SHA256,
+            base_virtual_size=_provision().PROFILE_BASE_VIRTUAL_SIZE,
+            directory_fd=directory_fd, directory_uid=vm_user.pw_uid,
+            directory_gid=instance.vm_gid)
+    finally:
+        os.close(directory_fd)
+    for path in (
+            staged_instance.disk, staged_instance.seed, staged_instance.host_key,
+            pathlib.Path(str(staged_instance.host_key) + ".pub"),
+            staged_instance.control_key,
+            pathlib.Path(str(staged_instance.control_key) + ".pub"),
+            staged_instance.known_hosts):
+        _fsync_profile_file(path)
+    _fsync_directory(staged_instance.vm_state)
+    _fsync_directory(staged_instance.client_state)
+    _fsync_directory(stage)
+    artifacts = {
+        "disk": {key: disk_info[key] for key in (
+            "device", "inode", "virtual_size", "allocated_bytes")},
+        "seed": _file_record(staged_instance.seed, uid=vm_user.pw_uid,
+                             gid=instance.vm_gid, mode=0o600, digest=True),
+        "host_private": _file_record(staged_instance.host_key, uid=vm_user.pw_uid,
+                                     gid=instance.vm_gid, mode=0o600, digest=False),
+        "host_public": _file_record(
+            pathlib.Path(str(staged_instance.host_key) + ".pub"), uid=vm_user.pw_uid,
+            gid=instance.vm_gid, mode=0o644, digest=True),
+        "client_private": _file_record(staged_instance.control_key, uid=owner.pw_uid,
+                                       gid=owner.pw_gid, mode=0o600, digest=False),
+        "client_public": _file_record(
+            pathlib.Path(str(staged_instance.control_key) + ".pub"), uid=owner.pw_uid,
+            gid=owner.pw_gid, mode=0o644, digest=True),
+        "known_hosts": _file_record(staged_instance.known_hosts, uid=owner.pw_uid,
+                                    gid=owner.pw_gid, mode=0o600, digest=True),
+    }
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = "staged"
+    updated["provisioning"] = {
+        "generation": transaction["generation"], "artifacts": artifacts}
+    _reset_profile_mapping_update(core, updated)
+    _resume_profile_reprovision(updated, instance, core=core)
+
+
 def _cleanup_proxy_port_file(instance) -> None:
     path = instance.proxy_port_file
     try:
@@ -2803,14 +3101,14 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
     if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
             or name in policy.RESERVED_NAMES):
         raise Refused("profile selector is outside its allowed grammar")
-    # First install is serialized by its catalog reservation and install.lock.
-    # Existing-profile install/reprovision must share the same lifecycle lock as
-    # reset, reassignment, start, and stop.
-    profile_dir = MAPPING_ROOT / name
-    if operation == "install" and not (profile_dir.exists() or profile_dir.is_symlink()):
+    if operation == "install":
+        # Install owns its catalog reservation and takes the profile lock only
+        # after the catalog snapshot, preserving the global lock order.
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign)
+    # First install is serialized by its catalog reservation and install.lock.
+    # Other profile operations share the directory-inode lifecycle lock.
     lock_fd = _take_profile_operation_lock(name)
     try:
         return _owner_operation_unlocked(

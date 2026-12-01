@@ -1244,6 +1244,41 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix,
             workspace_dir=None, unsafe_recurse=False, reassign=False)
 
+    def test_existing_profile_install_uses_its_recorded_sha_after_checkout_switch(self):
+        pinned, checkout = "a" * 40, "b" * 40
+        catalog = json.dumps({"profiles": [{
+            "name": "ci-profile", "state": "unprovisioned", "runtime_sha": pinned,
+            "workspace": "assigned", "services": None,
+        }]}).encode()
+        results = [
+            subprocess.CompletedProcess([], 0, catalog, b""),
+            subprocess.CompletedProcess([], 0, b"", b""),
+        ]
+        with (mock.patch.object(acceptance.subprocess, "run", side_effect=results) as run,
+              mock.patch.object(acceptance, "candidate_commit") as candidate,
+              mock.patch.object(acceptance, "install_candidate") as install):
+            self.assertEqual(acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha=checkout), 0)
+        candidate.assert_not_called()
+        install.assert_not_called()
+        self.assertEqual(run.call_count, 2)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["runtime_sha"], pinned)
+
+    def test_new_profile_install_still_validates_and_installs_checkout_candidate(self):
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-candidate-") as temporary:
+            target = pathlib.Path(temporary) / "absent-runtime"
+            with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=None),
+                  mock.patch.object(acceptance, "candidate_commit") as candidate,
+                  mock.patch.object(acceptance, "install_path", return_value=target),
+                  mock.patch.object(acceptance, "install_candidate") as install,
+                  mock.patch.object(acceptance.subprocess, "run", return_value=(
+                      subprocess.CompletedProcess([], 0, b"", b"")))):
+                self.assertEqual(acceptance.owner_profile(
+                    "install", "ci-profile", repository=ROOT, sha="c" * 40), 0)
+            candidate.assert_called_once_with(ROOT, "c" * 40)
+            install.assert_called_once_with(ROOT, "c" * 40, None)
+
     def test_profile_up_cli_forwards_workspace_boundary_and_explicit_reassignment(self):
         with tempfile.TemporaryDirectory(prefix="profile-workspace-") as temporary:
             workspace = pathlib.Path(temporary)

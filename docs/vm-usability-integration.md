@@ -842,22 +842,34 @@ recovery always requires all expected units to remain known and inactive. The
 readiness/status output identifies the exact unit/process preventing the
 operation.
 
-After a fresh exact TTY confirmation, reset atomically writes a versioned
-`resetting` journal and deletes only these fixed profile-owned leaves using
+After an exact TTY confirmation, reset atomically writes a versioned
+`resetting` journal and retires only these fixed profile-owned leaves using
 descriptor-relative no-follow checks: the leaves `vm/disk.qcow2`, `vm/seed.iso`,
 `vm/ssh_host_ed25519_key` and its `.pub`, plus `client/control_ed25519`,
 `client/control_ed25519.pub`, and
 `client/known_hosts` under the profile's fixed `/var/lib/little-mester-vm/profiles/<name>/`
 root. V1 stores no guest credentials, preferences or session snapshots outside
 the guest disk; they are removed with that disk. The implementation never
-walks or recursively deletes a workspace or caller-supplied path. Before each
-unlink it records the expected device/inode/type in the journal; missing leaves
-are an idempotent success, but a replaced inode, symlink, mount point, unknown
-child, or path escape stops recovery and retains the journal for inspection.
-Reset preserves the ready profile mapping/runtime pin, service accounts/units,
-and workspace assignment. A retry requires the same
-interactive confirmation, revalidates the full stopped predicate, then resumes
-from the last verified step. Other operations refuse while `resetting`.
+walks or recursively deletes a workspace or caller-supplied path. The reset
+journal retains the complete artifact identity record and moves each verified
+leaf into a private transaction directory using an atomic no-replace rename
+before unlinking it. A replaced inode, digest mismatch, symlink, unknown child,
+or path escape stops recovery and retains all remaining evidence. Reset preserves
+the profile mapping, runtime/base pins, service accounts/units, resources and
+workspace assignment, then commits `unprovisioned` with provisioning evidence
+cleared. A retry requires the same interactive confirmation, revalidates the
+fully stopped predicate, then resumes from the durable phase. Other operations
+refuse while `resetting`; `up` never provisions implicitly.
+
+An explicit `install` on that same profile reprovisions its retained identity:
+it uses the mapping's recorded runtime SHA, base, endpoint block, accounts,
+units, and workspace, creates new independent disk/seed/SSH artifacts in a
+transaction-owned private stage, journals their inode/digest evidence, then
+publishes them with no-replace moves before returning the mapping to `ready`.
+It cannot retarget the profile to the caller's current checkout SHA. An
+interrupted transaction resumes only from matching staged identities; a
+partially generated stage without published artifact evidence is preserved and
+refused for manual recovery.
 
 Remove similarly journals `removing`, retains the SHA reference and profile
 name reservation, and confirms the stopped predicate before mutation. It may
@@ -934,16 +946,18 @@ acceptance workflow to exercise the equivalent production-installed profile
 paths and shared acceptance contracts; a separate profile-only probe is not a
 substitute for that workflow.
 
-- `install` is the only profile operation dependent on checkout `HEAD`: it uses
-  only the committed tree at the full `HEAD` SHA (uncommitted working-tree
-  changes are not installed), creates or verifies/reuses the immutable install,
-  then atomically creates the selected profile's mapping. It never overwrites an
-   existing runtime. Repeating for the same managed profile/SHA is safe; a
-   different already-pinned SHA refuses. No `--sha` or `/opt` path is required
-   in ordinary use. It requires the common compatible helper installed by
-   `./lab vm bootstrap`; missing helper/enrollment names that prerequisite, not
-   a checkout sudo fallback. Legacy/unknown trees are preserved and not
-   auto-adopted.
+- A first `install` is the only profile operation dependent on checkout `HEAD`:
+  it uses only the committed tree at the full `HEAD` SHA (uncommitted
+  working-tree changes are not installed), creates or verifies/reuses the
+  immutable install, then creates the selected profile. For an existing profile
+  the owner runner obtains the SHA from the fixed helper's protected catalog;
+  repeating `install` is idempotent at that SHA, and after reset it explicitly
+  reprovisions at that SHA regardless of checkout branch. It never overwrites
+  an existing runtime or retargets a profile. No `--sha` or `/opt` path is
+  required in ordinary use. It requires the common compatible helper installed
+  by `./lab vm bootstrap`; missing helper/enrollment names that prerequisite,
+  not a checkout sudo fallback. Legacy/unknown trees are preserved and not
+  auto-adopted.
 - Runtime-executing profile operations use that profile's validated recorded
   SHA. Fixed-helper safety operations (`status`, `down`, `reset`, `remove`, and
   profile display) may operate from valid protected metadata if the runtime is
@@ -952,11 +966,12 @@ substitute for that workflow.
   revision, but not protected paths, credentials or secret material.
 - `down` stops the selected profile and preserves all its persistent state.
   `reset` requires a stopped profile and exact interactive confirmation; it
-  deletes that profile's guest disk/seed and host/guest SSH identities. Guest
-  credentials, preferences and session state inside that disk are removed with
-  it. Reset preserves the profile mapping/runtime pin, service accounts/units
-  and workspace assignment. It leaves the profile stopped;
-  the next `up` provisions a fresh guest. `remove` also requires a stopped
+  deletes that profile's guest disk/seed and host/guest SSH identities, then
+  reports `unprovisioned`. Guest credentials, preferences and session state
+  inside that disk are removed with it. Reset preserves the profile mapping,
+  runtime/base pins, resource allocations, service accounts/units and workspace
+  assignment. It leaves the profile stopped; a later explicit `install`
+  reprovisions it, while `up` refuses without mutation. `remove` also requires a stopped
   profile and exact interactive confirmation; it removes only that profile's
   mapping, units, accounts, identities, assignment metadata, configuration and
   persistent disk/state. Neither command deletes or modifies workspace contents

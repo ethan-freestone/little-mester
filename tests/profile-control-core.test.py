@@ -184,6 +184,29 @@ class ProfileMappingTests(unittest.TestCase):
         with self.assertRaisesRegex(core.Refused, "generation"):
             core.validate_mapping(invalid)
 
+    def test_reprovision_journal_publishes_only_its_matching_staged_generation(self):
+        mapping = ready_mapping()
+        generation = str(uuid.uuid4())
+        mapping.update(
+            state="installing",
+            transaction={
+                "schema_version": 2, "operation": "install",
+                "transaction_id": str(uuid.uuid4()), "phase": "staged",
+                "mode": "reprovision", "generation": generation,
+            },
+            provisioning={"generation": generation,
+                          "artifacts": mapping["provisioning"]["artifacts"]},
+        )
+        self.assertEqual(core.validate_mapping(mapping)["state"], "installing")
+        invalid = copy.deepcopy(mapping)
+        invalid["transaction"]["generation"] = str(uuid.uuid4())
+        with self.assertRaisesRegex(core.Refused, "generation"):
+            core.validate_mapping(invalid)
+        fresh = copy.deepcopy(mapping)
+        fresh["transaction"]["mode"] = "fresh"
+        with self.assertRaisesRegex(core.Refused, "fresh installing"):
+            core.validate_mapping(fresh)
+
     def test_workspace_must_be_a_canonical_absolute_path(self):
         for path in ("//tmp/work", "/tmp/../etc", "/tmp/./work", "/tmp/work/"):
             mapping = ready_mapping()

@@ -242,6 +242,34 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
 PROFILE_CONTROL_ENTRY = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 
 
+def _installed_profile_pin(name: str) -> str | None:
+    """Resolve an existing profile's SHA from the fixed helper, never checkout state."""
+    request = {"schema_version": 1, "operation": "profiles-list"}
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    result = subprocess.run(
+        [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "could not read the protected profile catalog before install")
+    try:
+        catalog = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected profile catalog response is malformed") from error
+    if (not isinstance(catalog, dict) or set(catalog) != {"profiles"}
+            or not isinstance(catalog["profiles"], list)):
+        raise GateError("BLOCKED", "protected profile catalog response has an invalid shape")
+    matches = [row for row in catalog["profiles"]
+               if isinstance(row, dict) and row.get("name") == name]
+    if len(matches) > 1:
+        raise GateError("BLOCKED", "protected profile catalog contains duplicate profile identities")
+    if not matches:
+        return None
+    pinned = matches[0].get("runtime_sha")
+    if not isinstance(pinned, str) or not SHA_RE.fullmatch(pinned):
+        raise GateError("BLOCKED", "existing profile has no valid recorded runtime pin")
+    return pinned
+
+
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
@@ -256,12 +284,20 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
     if operation == "install":
         if repository is None or sha is None:
             raise GateError("BLOCKED", "profile install requires a pinned candidate repository and SHA")
-        candidate_commit(repository, sha)
-        target = install_path(sha, prefix)
-        if target.exists() or target.is_symlink():
-            verify_install(repository, sha, prefix)
+        existing_sha = _installed_profile_pin(name)
+        if existing_sha is not None:
+            if prefix is not None:
+                raise GateError("BLOCKED", "--prefix applies only to a new profile runtime install")
+            # Reset/reprovision and idempotent install always dispatch the SHA
+            # already recorded by the fixed helper, regardless of checkout HEAD.
+            sha = existing_sha
         else:
-            install_candidate(repository, sha, prefix)
+            candidate_commit(repository, sha)
+            target = install_path(sha, prefix)
+            if target.exists() or target.is_symlink():
+                verify_install(repository, sha, prefix)
+            else:
+                install_candidate(repository, sha, prefix)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
     elif operation in ("up", "down", "status", "ssh", "tui", "reset"):

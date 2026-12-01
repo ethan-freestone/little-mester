@@ -11,9 +11,8 @@ import pathlib
 import re
 import stat
 import sys
-from types import ModuleType
 import uuid
-
+from types import ModuleType
 
 MAPPING_SCHEMA_VERSION = 2
 RUNTIME_API_VERSION = 1
@@ -337,8 +336,13 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
         raise Refused("profile mapping state, transaction, and provisioning evidence disagree")
     if state == "installing" and transaction["generation"] is None:
         raise Refused("install transaction has no durable provisioning-generation ID")
-    if state == "installing" and provisioning is not None:
-        raise Refused("installing mapping cannot publish current provisioning evidence")
+    if state == "installing":
+        mode = transaction.get("mode")
+        if mode == "fresh" and provisioning is not None:
+            raise Refused("fresh installing mapping cannot publish provisioning evidence")
+        if mode == "reprovision" and provisioning is not None:
+            if transaction["generation"] != provisioning["generation"]:
+                raise Refused("reprovision transaction does not identify its staged generation")
     if state == "resetting" and transaction["generation"] != provisioning["generation"]:
         raise Refused("reset transaction does not identify the retained provisioning generation")
     if state == "removing":
