@@ -129,7 +129,10 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertNotIn("verify_profile_proc_exposure", source)
         self.assertIn("proc_exposure", source)
         self.assertIn("profile_workspace_process_evidence", source)
-        self.assertIn("profile_workspace_unit_only_start", source)
+        self.assertIn("timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START", source)
+        self.assertEqual(
+            PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value,
+            "profile_workspace_unit_only_start")
         self.assertIn("profile_workspace_socket_evidence", source)
 
     def test_workspace_proc_assertion_requires_only_read_only_nr_open(self):
