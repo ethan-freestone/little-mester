@@ -91,6 +91,7 @@ class ProfileCleanupTests(unittest.TestCase):
             vm_unit="profile.service", proxy_unit="profile-proxy.service",
             workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service",
             workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"),
+            metrics_socket=pathlib.Path("/run/profile/metrics.sock"),
             qmp_socket=pathlib.Path("/run/profile/qmp.sock"),
             proxy_port_file=pathlib.Path("/run/profile/proxy/port"))
 
