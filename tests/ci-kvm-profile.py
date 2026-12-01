@@ -343,7 +343,8 @@ def verify_profile_network(instance) -> None:
     SYSTEM_ACCEPTANCE._network_checks(
         state, ssh_port=instance.ssh_port, proxy_port=instance.proxy_port,
         metrics_port=instance.metrics_port, metrics_socket=str(instance.metrics_socket),
-        metrics_user=instance.vm_user, proxy_unit=instance.proxy_unit,
+        metrics_user=instance.vm_user, metrics_unit=instance.metrics_unit,
+        proxy_unit=instance.proxy_unit,
         state_reader=SINGLETON_CI.service_state)
 
 
@@ -1303,6 +1304,12 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         f"profile_started={'true' if PROFILE_STARTED else 'false'}",
         f"qualification_phase={PROFILE_QUALIFICATION_PHASE}",
     ]
+    try:
+        groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
+    except OSError:
+        groups = "unavailable"
+    lines.append(f"qualification_process_identity=uid:{os.getuid()} euid:{os.geteuid()} "
+                 f"gid:{os.getgid()} egid:{os.getegid()} groups:{groups}")
     if failure is not None:
         message = SINGLETON_CI.sanitize_diagnostic_output(str(failure))
         message = message.replace("\r", " ").replace("\n", " ")[:512]
@@ -1319,6 +1326,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
                 "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
+                "RuntimeDirectory,RuntimeDirectoryMode,UMask,"
                 "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
                 "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootDirectoryStartOnly,RootImage,"
@@ -1338,8 +1346,11 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                  "-n", "120", "-o", "short-iso"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
                 ("proxy-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.proxy_port}"]),
-                ("metrics-socket", ["/usr/bin/stat", "-c",
-                                     "%F %a %u:%g %h", "--", str(instance.metrics_socket)]),
+                # Root-only metadata inspection is for failure evidence only;
+                # profile service readiness remains the production socket gate.
+                ("metrics-socket-ancestry", ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+                 "-c", SINGLETON_CI.METRICS_PATH_METADATA_SCRIPT,
+                 str(instance.metrics_socket)]),
             )
             for label, argv in commands:
                 try:

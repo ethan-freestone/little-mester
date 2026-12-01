@@ -710,6 +710,12 @@ def check_private_runtime_chain(
         check_private_directory(current, uid)
 
 
+def _install_metadata(info: os.stat_result) -> str:
+    """Render bounded, content-free metadata for an installation refusal."""
+    return (f"type={stat.filemode(info.st_mode)} uid={info.st_uid} gid={info.st_gid} "
+            f"mode={stat.S_IMODE(info.st_mode):04o} nlink={info.st_nlink}")
+
+
 def verify_install(repo: pathlib.Path, sha: str,
                    prefix: pathlib.Path | None = None) -> pathlib.Path:
     root = install_path(sha, prefix)
@@ -724,9 +730,16 @@ def verify_install(repo: pathlib.Path, sha: str,
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
             if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise GateError("BLOCKED", "installation contains a symlink or non-directory")
+                raise GateError(
+                    "BLOCKED", f"installation directory type differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] expected[type=directory]")
             if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
-                raise GateError("BLOCKED", "installation directory ownership or mode differs")
+                raise GateError(
+                    "BLOCKED", f"installation directory metadata differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] "
+                    "expected[type=directory uid=0 gid=0 mode=0755]")
             observed.add(relative)
         for name in files:
             path = parent / name
@@ -737,14 +750,29 @@ def verify_install(repo: pathlib.Path, sha: str,
                         or info.st_uid != 0 or info.st_gid != 0
                         or stat.S_IMODE(info.st_mode) != GENERATED_INSTALL_FILES[relative]
                         or info.st_nlink != 1):
-                    raise GateError("BLOCKED", "manager runtime manifest metadata differs")
+                    mode = GENERATED_INSTALL_FILES[relative]
+                    raise GateError(
+                        "BLOCKED", f"installation file metadata differs: path={str(path)!r} "
+                        f"relative={relative!r} "
+                        f"observed[{_install_metadata(info)}] "
+                        f"expected[type=regular uid=0 gid=0 mode={mode:04o} nlink=1]")
                 observed.add(relative)
                 continue
             if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise GateError("BLOCKED", "installation contains a symlink or non-regular file")
+                raise GateError(
+                    "BLOCKED", f"installation file type differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] expected[type=regular]")
             if (info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
                     or stat.S_IMODE(info.st_mode) != INSTALL_FILES.get(relative)):
-                raise GateError("BLOCKED", "installation file ownership or mode differs")
+                expected_mode = INSTALL_FILES.get(relative)
+                expected_mode_text = (f"{expected_mode:04o}" if expected_mode is not None
+                                      else "not-allowlisted")
+                raise GateError(
+                    "BLOCKED", f"installation file metadata differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] "
+                    f"expected[type=regular uid=0 gid=0 mode={expected_mode_text} nlink=1]")
             source = git(repo, "show", f"{sha}:{relative}")
             installed = _read_install_bytes(repo, path, relative)
             if source.returncode or installed != source.stdout:

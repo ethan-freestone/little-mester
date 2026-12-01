@@ -3031,28 +3031,11 @@ def _service_metrics_ready(name: str) -> None:
         raise Refused("profile metrics readiness helper must be root-invoked")
     _core, mapping, instance = _load_profile(name, verify_runtime=False)
     _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
-    vm_user = pwd.getpwnam(instance.vm_user)
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        try:
-            info = os.lstat(instance.metrics_socket)
-            if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != vm_user.pw_uid
-                    or info.st_gid != vm_user.pw_gid
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                raise Refused("profile metrics socket metadata is unsafe")
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                probe.settimeout(1.0)
-                probe.connect(str(instance.metrics_socket))
-            finally:
-                probe.close()
-            return
-        except OSError as error:
-            if error.errno not in (errno.ENOENT, errno.ECONNREFUSED,
-                                   errno.EAGAIN, errno.EINTR):
-                raise Refused("profile metrics socket failed readiness validation") from error
-            time.sleep(0.05)
-    raise Refused("profile metrics socket did not become ready")
+    lifecycle = _system_vm(instance)
+    try:
+        lifecycle.metrics_ready(instance, root_inspection=True)
+    except lifecycle.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def _cleanup_workspace_socket(instance) -> None:

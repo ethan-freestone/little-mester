@@ -602,15 +602,21 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             os.chmod(path, 0o600)
             instance = SimpleNamespace(
                 name="dev", vm_user=owner.pw_name, qmp_runtime=path.parent,
-                metrics_socket=path, metrics_unit="profile-metrics.service",
+                kind="profile", metrics_socket=path,
+                metrics_unit="profile-metrics.service",
                 vm_unit="profile-vm.service")
+            metrics_ready = mock.Mock()
+            lifecycle = SimpleNamespace(metrics_ready=metrics_ready, Refused=RuntimeError)
             try:
                 with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
                       mock.patch.object(CONTROL, "_load_profile",
                                         return_value=(None, {}, instance)),
-                      mock.patch.object(CONTROL, "_verify_unit_bytes") as verify_unit):
+                      mock.patch.object(CONTROL, "_verify_unit_bytes") as verify_unit,
+                      mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle) as system_vm):
                     CONTROL._service_metrics_ready("dev")
                 verify_unit.assert_called_once()
+                system_vm.assert_called_once_with(instance)
+                metrics_ready.assert_called_once_with(instance, root_inspection=True)
             finally:
                 listener.close()
 

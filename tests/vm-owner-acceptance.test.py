@@ -1288,6 +1288,28 @@ class OwnerAcceptanceTests(unittest.TestCase):
             candidate.assert_called_once_with(ROOT, "c" * 40)
             install.assert_called_once_with(ROOT, "c" * 40, None)
 
+    def test_existing_candidate_profile_install_reuses_default_install_verifier(self):
+        sha = "d" * 40
+        prefix = pathlib.Path("/srv/little-mester-ci")
+        with tempfile.TemporaryDirectory(prefix="profile-existing-runtime-") as temporary:
+            target = pathlib.Path(temporary) / sha
+            target.mkdir()
+            with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=None),
+                  mock.patch.object(acceptance, "candidate_commit") as candidate,
+                  mock.patch.object(acceptance, "install_path", return_value=target),
+                  mock.patch.object(acceptance, "verify_install", return_value=target) as verify,
+                  mock.patch.object(acceptance.subprocess, "run", return_value=(
+                      subprocess.CompletedProcess([], 0, b"", b""))) as run):
+                self.assertEqual(acceptance.owner_profile(
+                    "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix), 0)
+        candidate.assert_called_once_with(ROOT, sha)
+        verify.assert_called_once_with(ROOT, sha, prefix)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request, {
+            "name": "ci-profile", "operation": "install",
+            "runtime_sha": sha, "schema_version": 1,
+        })
+
     def test_profile_up_cli_forwards_workspace_boundary_and_explicit_reassignment(self):
         with tempfile.TemporaryDirectory(prefix="profile-workspace-") as temporary:
             workspace = pathlib.Path(temporary)
@@ -1991,6 +2013,26 @@ class OwnerAcceptanceTests(unittest.TestCase):
             self.assertIn("component='/opt/little-mester'", diagnostic)
             self.assertIn("type=lrwxrwxrwx", diagnostic)
             self.assertIn("checks=not-directory,symlink", diagnostic)
+
+    def test_install_verifier_reports_exact_file_metadata_without_reading_contents(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="install-metadata-diagnostic-") as temporary:
+            root = pathlib.Path(temporary) / sha
+            root.mkdir()
+            (root / "lab-vm").write_bytes(b"candidate bytes are not included in diagnostics")
+            info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o640, st_uid=1234, st_gid=2345, st_nlink=2)
+            with (mock.patch.object(acceptance, "install_path", return_value=root),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance.os, "lstat", return_value=info)):
+                with self.assertRaises(acceptance.GateError) as refused:
+                    acceptance.verify_install(ROOT, sha)
+        diagnostic = str(refused.exception)
+        self.assertIn(f"path='{root / 'lab-vm'}'", diagnostic)
+        self.assertIn("relative='lab-vm'", diagnostic)
+        self.assertIn("observed[type=-rw-r----- uid=1234 gid=2345 mode=0640 nlink=2]", diagnostic)
+        self.assertIn("expected[type=regular uid=0 gid=0 mode=0755 nlink=1]", diagnostic)
+        self.assertNotIn("candidate bytes", diagnostic)
 
     def test_install_archive_contains_exactly_the_worker_allowlisted_runtime(self):
         head = subprocess.run(

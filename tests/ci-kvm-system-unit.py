@@ -44,6 +44,27 @@ UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
 WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
+METRICS_SOCKET_PATH = "/run/little-mester-vm-metrics/metrics.sock"
+METRICS_PATH_METADATA_SCRIPT = (
+    "import json,os,pathlib,stat,sys\n"
+    "target=sys.argv[1]\n"
+    "if (not target.startswith('/') or str(pathlib.PurePosixPath(target))!=target "
+    "or '..' in pathlib.PurePosixPath(target).parts): raise SystemExit(2)\n"
+    "current='/'\nroot_info=os.lstat(current)\n"
+    "rows=[{'path':current,'type':stat.filemode(root_info.st_mode),"
+    "'uid':root_info.st_uid,'gid':root_info.st_gid,"
+    "'mode':format(stat.S_IMODE(root_info.st_mode),'04o'),'nlink':root_info.st_nlink}]\n"
+    "for component in target.split('/')[1:]:\n"
+    " current=os.path.join(current,component)\n"
+    " try: info=os.lstat(current)\n"
+    " except OSError as error:\n"
+    "  rows.append({'path':current,'unavailable':type(error).__name__}); break\n"
+    " rows.append({'path':current,'type':stat.filemode(info.st_mode),"
+    "'uid':info.st_uid,'gid':info.st_gid,"
+    "'mode':format(stat.S_IMODE(info.st_mode),'04o'),'nlink':info.st_nlink})\n"
+    " if current != target and not stat.S_ISDIR(info.st_mode): break\n"
+    "print(json.dumps(rows,sort_keys=True,separators=(',',':')))\n"
+)
 PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm.py": ("lib/vm/system-vm.py", 0o644),
     "/usr/lib/little-mester-vm/vm-instance.py": ("lib/vm/vm-instance.py", 0o644),
@@ -510,7 +531,8 @@ def report_startup_diagnostics() -> None:
     properties = (
         "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
         "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
-        "TimeoutStopUSec,ExecStartPre,ExecStart,ExecStartPost,ExecStop"
+        "TimeoutStopUSec,ExecStartPre,ExecStart,ExecStartPost,ExecStop,User,Group,"
+        "RuntimeDirectory,RuntimeDirectoryMode,ReadWritePaths,RestrictAddressFamilies"
     )
     commands = (
         ("unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
@@ -521,6 +543,10 @@ def report_startup_diagnostics() -> None:
         ("unit-and-guest-journal", ["/usr/bin/journalctl", "--no-pager", "-b",
           "-u", UNIT, "-u", PROXY_UNIT, "-u", WORKSPACE_UNIT, "-u", METRICS_UNIT,
           "-n", "120", "-o", "short-iso"]),
+        # Root-only metadata inspection is diagnostic evidence, not an
+        # acceptance shortcut; production ExecStartPost remains the socket gate.
+        ("metrics-socket-ancestry", ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+          "-c", METRICS_PATH_METADATA_SCRIPT, METRICS_SOCKET_PATH]),
     )
     print("production_unit_failure_diagnostics=BEGIN", flush=True)
     for label, argv in commands:

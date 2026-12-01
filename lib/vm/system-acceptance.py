@@ -1104,7 +1104,7 @@ def verify(root: pathlib.Path, progress=None, *,
             + _render_effective_policy_mismatches(mismatches))
     metrics_service = service_state(METRICS_UNIT)
     if metrics_service.get("ActiveState") == "active":
-        _metrics_socket_check()
+        _metrics_socket_check(service_unit=METRICS_UNIT)
     identity = disk_identity()
     _mark(progress, "deployed_candidate_verification",
           initial_vm_state=states[0], initial_proxy_state=states[1],
@@ -1131,6 +1131,7 @@ def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
                     proxy_port: int = 32128, metrics_port: int = 32129,
                     metrics_socket: str = "/run/little-mester-vm-metrics/metrics.sock",
                     metrics_user: str = "lm-vm",
+                    metrics_unit: str = METRICS_UNIT,
                     proxy_unit: str = PROXY_UNIT,
                     state_reader=service_state) -> None:
     pid = int(vm["MainPID"])
@@ -1160,21 +1161,43 @@ def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
             or f"*:{proxy_port}".encode("ascii") in listeners):
         raise AcceptanceError("proxy listener is not loopback-only")
     _metrics_socket_check(metrics_socket, reserved_port=metrics_port,
-                          service_user=metrics_user)
+                          service_user=metrics_user, service_unit=metrics_unit,
+                          state_reader=state_reader)
 
 
 def _metrics_socket_check(path: str = "/run/little-mester-vm-metrics/metrics.sock", *,
                           reserved_port: int = 32129,
-                          service_user: str = "lm-vm") -> None:
+                          service_user: str = "lm-vm",
+                          service_unit: str = METRICS_UNIT,
+                          state_reader=service_state) -> None:
+    """Require successful production socket readiness without crossing its DAC boundary.
+
+    The private metrics unit's ExecStartPost validates the socket type, owner,
+    group, mode, link count, and live Unix connection as the service identity
+    (or through the fixed root profile helper). An unprivileged owner/CI caller
+    cannot lstat through the intentionally 0700 runtime directory, so acceptance
+    consumes systemd's active-main-process result instead of bypassing that
+    boundary with broader permissions.
+    """
     try:
-        info = os.lstat(path)
-        service = pwd.getpwnam(service_user)
-    except (OSError, KeyError) as error:
-        raise AcceptanceError("private host metrics socket is unavailable") from error
-    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != service.pw_uid or info.st_gid != service.pw_gid
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-        raise AcceptanceError("private host metrics socket identity or permissions are unsafe")
+        groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
+    except OSError:
+        groups = "unavailable"
+    caller = (f"uid={os.getuid()} euid={os.geteuid()} gid={os.getgid()} "
+              f"egid={os.getegid()} groups={groups}")
+    try:
+        pwd.getpwnam(service_user)
+        state = state_reader(service_unit)
+        main_pid = int(state.get("MainPID", "0"))
+    except (OSError, KeyError, ValueError) as error:
+        raise AcceptanceError(
+            f"private host metrics socket is unavailable: unit={service_unit!r} "
+            f"socket={path!r} caller[{caller}]") from error
+    if (state.get("ActiveState") != "active" or main_pid <= 1
+            or state.get("Result") != "success"):
+        raise AcceptanceError(
+            f"private metrics readiness check has not passed: unit={service_unit!r} "
+            f"socket={path!r} caller[{caller}]")
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
     if any(len(fields := line.split()) >= 4
            and fields[3].rsplit(":", 1)[-1] == str(reserved_port)

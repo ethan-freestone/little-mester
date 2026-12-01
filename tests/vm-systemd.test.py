@@ -101,6 +101,41 @@ class SystemdPolicyTests(unittest.TestCase):
               self.assertRaisesRegex(vm.Refused, "identity is unsafe")):
             vm.metrics_ready(instance)
 
+    def test_profile_metrics_ready_can_use_the_fixed_root_helper_for_private_metadata(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="metrics-root-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            instance = SimpleNamespace(kind="profile", vm_user=owner.pw_name,
+                                       metrics_socket=path)
+            try:
+                with mock.patch.object(vm.os, "geteuid", return_value=0), \
+                     mock.patch.object(vm.pwd, "getpwnam", return_value=owner), \
+                     mock.patch.object(vm, "_validate_metrics_socket") as validate:
+                    vm.metrics_ready(instance, root_inspection=True)
+                validate.assert_called_once_with(
+                    path, service_uid=owner.pw_uid, service_gid=owner.pw_gid)
+            finally:
+                listener.close()
+
+    def test_root_metrics_inspection_is_not_a_general_identity_bypass(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(kind="singleton", vm_user=owner.pw_name,
+                                   metrics_socket=pathlib.Path("/unused/metrics.sock"))
+        with (mock.patch.object(vm.os, "geteuid", return_value=0),
+              mock.patch.object(vm.pwd, "getpwnam", return_value=owner),
+              self.assertRaisesRegex(vm.Refused, "restricted to the fixed profile")):
+            vm.metrics_ready(instance, root_inspection=True)
+        profile = SimpleNamespace(kind="profile", vm_user=owner.pw_name,
+                                  metrics_socket=pathlib.Path("/unused/metrics.sock"))
+        with (mock.patch.object(vm.os, "geteuid", return_value=owner.pw_uid),
+              mock.patch.object(vm.pwd, "getpwnam", return_value=owner),
+              self.assertRaisesRegex(vm.Refused, "restricted to the fixed profile")):
+            vm.metrics_ready(profile, root_inspection=True)
+
     def test_static_fixed_layout_accepts_only_a_truly_absent_workspace_assignment(self):
         policy = SimpleNamespace(ASSIGNMENT=pathlib.Path("/absent/workspace.json"),
                                  read_assignment=mock.Mock())
@@ -2867,13 +2902,12 @@ class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
             + b"\0")
         listener_listing = (b"LISTEN 0 10 127.0.0.1:24321 0.0.0.0:*\n"
                             b"LISTEN 0 10 127.0.0.1:34321 0.0.0.0:*\n")
-        reader = mock.Mock(return_value={"ActiveState": "active", "MainPID": "4243"})
+        reader = mock.Mock(return_value={"ActiveState": "active", "MainPID": "4243",
+                                        "Result": "success"})
         connection = mock.MagicMock()
-        metrics_info = os.stat_result((stat.S_IFSOCK | 0o600, 1, 1, 1, 991, 991, 0,
-                                       0, 0, 0))
         with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
                                 side_effect=lambda _path: command_line),
-              mock.patch.object(acceptance.os, "lstat", return_value=metrics_info),
+              mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError) as lstat,
               mock.patch.object(acceptance.pwd, "getpwnam",
                                 return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
               mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
@@ -2884,9 +2918,14 @@ class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
                 {"MainPID": "4242"}, ssh_port=ports["ssh"],
                 proxy_port=ports["proxy"], metrics_port=ports["metrics"],
                 metrics_socket=metrics_socket, metrics_user="lmv-test",
+                metrics_unit="little-mester-vm-profile-a-metrics.service",
                 proxy_unit="little-mester-vm-profile-a-proxy.service",
                 state_reader=reader)
-        reader.assert_called_once_with("little-mester-vm-profile-a-proxy.service")
+        self.assertEqual(reader.call_args_list, [
+            mock.call("little-mester-vm-profile-a-proxy.service"),
+            mock.call("little-mester-vm-profile-a-metrics.service"),
+        ])
+        lstat.assert_not_called()
         connect.assert_called_once_with(("127.0.0.1", ports["proxy"]), timeout=2)
         self.assertEqual(run.call_args_list,
                          [mock.call(["/usr/bin/ss", "-H", "-ltn"]),
@@ -2897,7 +2936,6 @@ class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
             b"")
         with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
                                 side_effect=lambda _path: missing_metrics),
-              mock.patch.object(acceptance.os, "lstat", return_value=metrics_info),
               mock.patch.object(acceptance.pwd, "getpwnam",
                                 return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
               mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
@@ -2909,6 +2947,27 @@ class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
                 {"MainPID": "4242"}, ssh_port=ports["ssh"], proxy_port=ports["proxy"],
                 metrics_port=ports["metrics"], metrics_socket=metrics_socket,
                 metrics_user="lmv-test", state_reader=reader)
+
+    def test_metrics_acceptance_uses_successful_service_readiness_not_private_path_access(self):
+        with (mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError) as lstat,
+              mock.patch.object(acceptance.pwd, "getpwnam", return_value=object()),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(stdout=b"")) as run):
+            acceptance._metrics_socket_check(
+                "/run/little-mester-vm-metrics/metrics.sock",
+                service_unit="little-mester-vm-metrics.service",
+                state_reader=lambda _unit: {
+                    "ActiveState": "active", "MainPID": "4243", "Result": "success"})
+        lstat.assert_not_called()
+        run.assert_called_once_with(["/usr/bin/ss", "-H", "-ltn"])
+
+        with (mock.patch.object(acceptance.pwd, "getpwnam", return_value=object()),
+              mock.patch.object(acceptance, "run") as run,
+              self.assertRaisesRegex(acceptance.AcceptanceError, "readiness check has not passed")):
+            acceptance._metrics_socket_check(
+                "/run/little-mester-vm-metrics/metrics.sock",
+                state_reader=lambda _unit: {
+                    "ActiveState": "active", "MainPID": "4243", "Result": "exit-code"})
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

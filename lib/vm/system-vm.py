@@ -264,16 +264,22 @@ def _validate_metrics_socket(path: pathlib.Path, *, service_uid: int,
         raise Refused("profile-private metrics socket identity or permissions are unsafe")
 
 
-def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0) -> None:
+def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0,
+                  root_inspection: bool = False) -> None:
     """Gate dependent QEMU startup on a live, private metrics socket."""
     if (type(timeout_seconds) not in (int, float)
             or not 0 < timeout_seconds <= 30):
         raise Refused("metrics readiness deadline is outside its fixed bound")
+    if type(root_inspection) is not bool:
+        raise Refused("metrics readiness inspection mode is invalid")
     try:
         service = pwd.getpwnam(instance.vm_user)
     except KeyError as error:
         raise Refused("metrics service identity is unavailable") from error
-    if os.geteuid() != service.pw_uid or os.getegid() != service.pw_gid:
+    if root_inspection:
+        if (getattr(instance, "kind", None) != "profile" or os.geteuid() != 0):
+            raise Refused("root metrics inspection is restricted to the fixed profile readiness helper")
+    elif os.geteuid() != service.pw_uid or os.getegid() != service.pw_gid:
         raise Refused("metrics readiness check must run as its service identity")
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:

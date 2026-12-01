@@ -63,6 +63,36 @@ class HostedSystemUnitTests(unittest.TestCase):
     GROUPADD_ARGV = ["/usr/bin/sudo", "-n", "/usr/sbin/groupadd",
                      "--system", DIAGNOSTIC_GROUP]
 
+    def test_private_metrics_failure_metadata_script_is_bounded_path_only_evidence(self):
+        compile(unit.METRICS_PATH_METADATA_SCRIPT,
+                "metrics-path-metadata-diagnostic", "exec")
+        with tempfile.TemporaryDirectory(prefix="metrics-path-diagnostic-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            path.write_text("not socket contents", encoding="ascii")
+            path.chmod(0o644)
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", unit.METRICS_PATH_METADATA_SCRIPT,
+                 str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            records = json.loads(result.stdout)
+            expected_paths = ["/"]
+            current = pathlib.Path("/")
+            for component in path.parts[1:]:
+                current /= component
+                expected_paths.append(str(current))
+            self.assertEqual([row["path"] for row in records], expected_paths)
+            self.assertEqual(records[-1], {
+                "path": str(path), "type": "-rw-r--r--", "uid": os.getuid(),
+                "gid": os.getgid(), "mode": "0644", "nlink": 1,
+            })
+            self.assertNotIn("not socket contents", result.stdout.decode())
+        self.assertEqual(unit.METRICS_SOCKET_PATH,
+                         "/run/little-mester-vm-metrics/metrics.sock")
+        source = pathlib.Path(unit.__file__).read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory,RuntimeDirectoryMode,ReadWritePaths", source)
+        self.assertIn("production ExecStartPost remains the socket gate", source)
+
     @staticmethod
     def _group(name="lm-vm-control", gid=987):
         return SimpleNamespace(gr_name=name, gr_gid=gid)
