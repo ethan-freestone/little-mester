@@ -399,10 +399,11 @@ class RequestTests(unittest.TestCase):
         self.assertIn("ExecStartPre=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-check dev\n", unit)
         self.assertIn("ExecStart=/usr/bin/virtiofsd --socket-path /run/profile/virtiofs.sock "
-                      f"--socket-group {instance.vm_user} --shared-dir /workspace "
+                      "--shared-dir /workspace "
                       "--sandbox namespace --no-announce-submounts "
                       f"--uid-map=:1000:1000:1: --gid-map=:1000:{pwd.getpwuid(instance.owner_uid).pw_gid}:1:\n",
                       unit)
+        self.assertNotIn("--socket-group", unit)
         self.assertIn("ExecStartPost=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
         self.assertIn("ProtectProc=invisible\nProcSubset=all\n", unit)

@@ -26,7 +26,6 @@ import tempfile
 import time
 import uuid
 
-
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
 TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
@@ -704,8 +703,8 @@ def verify_profile_workspace_service(
     require("virtiofsd" in unit.get("ExecStart", "")
             and "--sandbox" in unit.get("ExecStart", "")
             and "namespace" in unit.get("ExecStart", "")
-            and f"--socket-group {instance.vm_user}" in unit.get("ExecStart", ""),
-            "effective workspace invocation does not use virtiofsd namespace isolation")
+            and "--socket-group" not in unit.get("ExecStart", ""),
+            "effective workspace invocation must use namespace isolation and inherit its socket group")
     workspace_identity = processes.get("workspace_identity")
     daemons = processes.get("virtiofsd", [])
     require(isinstance(workspace_identity, list) and len(workspace_identity) == 2,
@@ -725,9 +724,8 @@ def verify_profile_workspace_service(
             "live virtiofsd process invocation differs from the namespace policy")
     require(f"--uid-map=:1000:{owner_uid}:1:" in argv
             and f"--gid-map=:1000:{owner_gid}:1:" in argv
-            and "--socket-group" in argv
-            and argv[argv.index("--socket-group") + 1] == instance.vm_user,
-            "live virtiofsd process identity mappings differ from the profile")
+            and "--socket-group" not in argv,
+            "live virtiofsd process mappings or inherited socket-group policy differ from the profile")
     namespaces = daemon.get("namespaces", {})
     require(set(namespaces) == {"user", "mnt", "pid", "net"}
             and all(value != os.readlink(f"/proc/self/ns/{name}")

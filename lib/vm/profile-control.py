@@ -900,10 +900,15 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
         policy = _workspace_policy(instance)
         owner = pwd.getpwuid(instance.owner_uid)
         try:
+            # The socket directory carries the profile VM GID via setgid. Let
+            # the kernel inherit that group: virtiofsd's explicit
+            # --socket-group path tries to set a GID that is not mapped in
+            # this PrivateUsers namespace (EINVAL), despite the socket having
+            # the correct inherited group. ExecStartPost normalizes its mode.
             virtiofsd_argv = policy.build_virtiofsd_argv(
                 "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=owner.pw_gid,
                 socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
-                shared_dir=pathlib.Path("/workspace"), socket_group=instance.vm_user)
+                shared_dir=pathlib.Path("/workspace"), socket_group=None)
         except policy.Refused as error:
             raise Refused(str(error)) from error
         virtiofsd_command = " ".join(shlex.quote(arg) for arg in virtiofsd_argv)
@@ -1246,7 +1251,7 @@ def _verify_profile_workspace_started(instance, mapping: dict, *,
     expected_argv = policy.build_virtiofsd_argv(
         "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=owner.pw_gid,
         socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
-        shared_dir=pathlib.Path("/workspace"), socket_group=instance.vm_user)
+        shared_dir=pathlib.Path("/workspace"), socket_group=None)
     daemon: tuple[int, pathlib.Path, dict, os.stat_result] | None = None
     deadline = time.monotonic() + 8.0
     last_error: OSError | ValueError | None = None

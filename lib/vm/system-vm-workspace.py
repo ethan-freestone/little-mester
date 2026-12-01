@@ -6,16 +6,16 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import grp
 import json
 import os
 import pathlib
+import pwd
 import re
 import secrets
 import stat
 import subprocess
 import sys
-import pwd
-import grp
 import time
 from dataclasses import dataclass
 
@@ -854,6 +854,11 @@ def build_virtiofsd_argv(executable: str, *, uid: int, gid: int,
                          socket_path: pathlib.Path = SOCKET,
                          shared_dir: pathlib.Path = SHARE_DIR,
                          socket_group: str | None = "lm-vm-control") -> list[str]:
+    """Render the shared virtiofsd invocation.
+
+    ``None`` preserves the socket directory's setgid-inherited group instead
+    of asking virtiofsd to resolve/set a group inside a private user namespace.
+    """
     if (executable not in VIRTIOFSD_CANDIDATES or type(uid) is not int or uid <= 0
             or type(gid) is not int or gid < 0
             or (socket_group is not None and (not isinstance(socket_group, str)

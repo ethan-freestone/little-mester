@@ -13,7 +13,6 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -533,6 +532,10 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("--gid-map=:1000:1002:1:", argv)
         self.assertEqual(argv[argv.index("--socket-group") + 1], "lm-vm-control")
         self.assertIn("--no-announce-submounts", argv)
+        profile_argv = workspace.build_virtiofsd_argv(
+            "/usr/libexec/virtiofsd", uid=1001, gid=1002, socket_group=None)
+        self.assertNotIn("--socket-group", profile_argv)
+        self.assertIn("--gid-map=:1000:1002:1:", profile_argv)
         with self.assertRaises(workspace.Refused):
             workspace.build_virtiofsd_argv("/tmp/virtiofsd", uid=1001, gid=1002)
 
