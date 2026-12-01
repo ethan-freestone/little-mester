@@ -2226,6 +2226,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None, 
                      unsafe_recurse: bool = False, reassign: bool = False) -> int:
     _require_owner(caller_uid)
     if operation == "install":
+        if name is None:
+            raise Refused("named profile install requires a profile name")
         if runtime_sha is None:
             raise Refused("named profile install requires a pinned runtime SHA")
         _install_profile(name, runtime_sha, caller_uid)
