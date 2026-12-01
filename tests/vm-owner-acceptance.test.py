@@ -1098,6 +1098,15 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertIn("--parent-accept", source)
         self.assertIn("--milestone M2", source)
 
+    def test_runtime_inventory_includes_generated_manifest_but_archive_does_not(self):
+        generated = acceptance.GENERATED_INSTALL_FILES
+        self.assertEqual(generated, {"manifest.json": 0o444})
+        self.assertEqual(acceptance.INSTALL_RUNTIME_FILES,
+                         {**acceptance.INSTALL_FILES, **generated})
+        archive_manifest = json.loads(acceptance.installer_manifest())
+        self.assertNotIn("manifest.json", archive_manifest["files"])
+        self.assertNotIn("manifest.json", archive_manifest["directories"])
+
     @staticmethod
     def runtime_fixture(temporary, *, system_mode=0o755, system_uid=0):
         root = pathlib.Path(temporary)

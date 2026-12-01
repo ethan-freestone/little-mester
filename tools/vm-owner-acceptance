@@ -112,6 +112,10 @@ INSTALL_FILES = {
     "sudoers/little-mester-vm": 0o444,
     "sudoers/little-mester-vm-profile-control": 0o444,
 }
+# The source archive contains only INSTALL_FILES; install_candidate generates
+# this authenticated inventory file after verifying and extracting those bytes.
+GENERATED_INSTALL_FILES = {"manifest.json": 0o444}
+INSTALL_RUNTIME_FILES = {**INSTALL_FILES, **GENERATED_INSTALL_FILES}
 INSTALL_DIRS = {
     "agent", "agent/opencode", "agent/opencode/plugins",
     "agent/opencode/plugins/little-mester-exit-confirm", "lib", "lib/vm", "scripts", "tools",
@@ -699,7 +703,7 @@ def verify_install(repo: pathlib.Path, sha: str,
                    prefix: pathlib.Path | None = None) -> pathlib.Path:
     root = install_path(sha, prefix)
     check_directory_chain(root, 0, 0o755)
-    expected = set(INSTALL_FILES) | INSTALL_DIRS
+    expected = set(INSTALL_RUNTIME_FILES) | INSTALL_DIRS
     observed: set[str] = set()
     manifest_rows = []
     for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
@@ -717,11 +721,13 @@ def verify_install(repo: pathlib.Path, sha: str,
             path = parent / name
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
-            if relative == "manifest.json":
+            if relative in GENERATED_INSTALL_FILES:
                 if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
                         or info.st_uid != 0 or info.st_gid != 0
-                or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink != 1):
+                        or stat.S_IMODE(info.st_mode) != GENERATED_INSTALL_FILES[relative]
+                        or info.st_nlink != 1):
                     raise GateError("BLOCKED", "manager runtime manifest metadata differs")
+                observed.add(relative)
                 continue
             if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 raise GateError("BLOCKED", "installation contains a symlink or non-regular file")

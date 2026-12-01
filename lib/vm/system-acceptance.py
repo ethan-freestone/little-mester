@@ -345,7 +345,8 @@ def _maintenance_condition_state(conditions, marker: str) -> str:
     return "present"
 
 
-def _effective_maintenance_condition(unit: str) -> str:
+def effective_maintenance_condition(unit: str) -> str:
+    """Return the canonical state of the effective negated maintenance condition."""
     manager = "org.freedesktop.systemd1"
     manager_path = "/org/freedesktop/systemd1"
     try:
@@ -925,7 +926,7 @@ def verify(root: pathlib.Path, progress=None, *,
     condition_states = {}
     for unit in SYSTEM_UNITS:
         try:
-            condition_states[unit] = _effective_maintenance_condition(unit)
+            condition_states[unit] = effective_maintenance_condition(unit)
         except (AcceptanceError, ValueError, UnicodeError, TypeError):
             condition_states[unit] = "malformed/unsupported"
 

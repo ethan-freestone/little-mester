@@ -181,6 +181,7 @@ PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-con
 PROFILE_CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
 PROFILE_CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 PROFILE_CONTROL_API = 3
+_SYSTEM_ACCEPTANCE_MODULE = None
 PROFILE_CONTROL_GUARD_TARGETS = {
     "little-mester-vm.service": pathlib.Path(
         "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf"),
@@ -2314,12 +2315,53 @@ def _profile_control_guard_installed() -> bool:
     return True
 
 
+def _system_acceptance_module():
+    """Load the pinned acceptance module's shared effective-condition verifier."""
+    global _SYSTEM_ACCEPTANCE_MODULE
+    if _SYSTEM_ACCEPTANCE_MODULE is not None:
+        return _SYSTEM_ACCEPTANCE_MODULE
+    helper_path = pathlib.Path(__file__).absolute().parent.parent / "lib/vm/system-acceptance.py"
+    try:
+        info = os.lstat(helper_path)
+    except OSError as error:
+        raise RuntimeError("shared systemd acceptance primitive is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid not in (0, os.geteuid())
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+        refuse("shared systemd acceptance primitive has unsafe metadata")
+    spec = importlib.util.spec_from_file_location(
+        f"vm_system_install_acceptance_{id(globals())}", helper_path)
+    if spec is None or spec.loader is None:
+        refuse("shared systemd acceptance primitive cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as error:
+        raise RuntimeError("shared systemd acceptance primitive failed to load") from error
+    try:
+        marker = pathlib.Path(module.CONFIG) / "code-update.in-progress"
+        condition_primitive = module.effective_maintenance_condition
+    except (AttributeError, TypeError) as error:
+        raise RuntimeError("shared systemd acceptance primitive has an incomplete contract") from error
+    if (not callable(condition_primitive) or marker != CODE_UPDATE_MARKER):
+        refuse("shared systemd acceptance primitive differs from the fixed maintenance contract")
+    _SYSTEM_ACCEPTANCE_MODULE = module
+    return module
+
+
+def _effective_maintenance_condition_state(unit: str) -> str:
+    if unit not in SYSTEM_UNITS:
+        refuse("maintenance-condition verifier received an unknown fixed unit")
+    return _system_acceptance_module().effective_maintenance_condition(unit)
+
+
 def _verify_effective_unit_guard(unit: str, owner: str, *,
                                  require_locked_launcher: bool = False) -> None:
     expected_dropin = f"/etc/systemd/system/{unit}.d/90-code-update-guard.conf"
     profile_guard = _profile_control_guard_installed()
     properties = {}
-    for name in ("DropInPaths", "ExecStart", "ExecStartPre", "ConditionPathExists"):
+    for name in ("DropInPaths", "ExecStart", "ExecStartPre"):
         result = subprocess.run(["/usr/bin/systemctl", "show", f"--property={name}",
                                  "--value", unit], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -2392,8 +2434,15 @@ def _verify_effective_unit_guard(unit: str, owner: str, *,
                           + " ".join(role or ()))
         if (start_match is None or (start_match.group(1), start_match.group(2)) != expected_start):
             refuse(f"effective locked-service launcher is missing or overridden: {unit}")
-    if f"!{CODE_UPDATE_MARKER}" not in properties["ConditionPathExists"]:
-        refuse(f"effective maintenance-marker guard is missing or overridden: {unit}")
+    condition_state = _effective_maintenance_condition_state(unit)
+    if condition_state != "present":
+        allowed_states = {"present", "missing", "conflicting", "lookup-failed",
+                          "unavailable", "malformed/unsupported", "identity-mismatch",
+                          "load-state-mismatch"}
+        if not isinstance(condition_state, str) or condition_state not in allowed_states:
+            condition_state = "malformed/unsupported"
+        refuse(f"effective maintenance-marker guard is missing or overridden: "
+               f"{unit} ({condition_state})")
 
 
 def _install_transaction_guards(root: pathlib.Path, owner: str, managed_dirs, *,

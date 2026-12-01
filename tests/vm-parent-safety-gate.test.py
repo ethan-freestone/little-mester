@@ -652,7 +652,7 @@ class ProcessScanTests(unittest.TestCase):
         sudo = "/usr/bin/sudo"
         root = getattr(cls, "protected_root", None)
         if root is not None and root.exists():
-            for relative in owner_acceptance.INSTALL_FILES:
+            for relative in owner_acceptance.INSTALL_RUNTIME_FILES:
                 path = root / relative
                 if path.exists() or path.is_symlink():
                     subprocess.run([sudo, "-n", "/usr/bin/rm", "--", str(path)],
@@ -973,6 +973,38 @@ class PrivilegedPrerequisiteBranchTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                             AssertionError, "CI requires noninteractive sudo"):
                         ProcessScanTests.setUpClass()
+
+
+class InstallFixtureCleanupTests(unittest.TestCase):
+    def test_cleanup_removes_generated_manifest_from_exact_runtime_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="lm-scanner-cleanup-") as temporary:
+            prefix = pathlib.Path(temporary) / "install"
+            root = prefix / "v3" / ("a" * 40)
+            root.mkdir(parents=True)
+            (root / "manifest.json").write_text("fixture manifest\n", encoding="ascii")
+
+            def remove_exact(argv, **kwargs):
+                self.assertEqual(argv[:2], ["/usr/bin/sudo", "-n"])
+                operation = argv[2]
+                target = pathlib.Path(argv[-1])
+                self.assertNotIn("-r", argv)
+                if operation == "/usr/bin/rm":
+                    self.assertEqual(target, root / "manifest.json")
+                    target.unlink()
+                elif operation == "/usr/bin/rmdir":
+                    self.assertIn(target, {root, prefix / "v3", prefix})
+                    target.rmdir()
+                else:
+                    self.fail(f"unexpected cleanup command: {operation}")
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (mock.patch.object(ProcessScanTests, "protected_root", root, create=True),
+                  mock.patch.object(ProcessScanTests, "install_prefix", prefix, create=True),
+                  mock.patch.object(subprocess, "run", side_effect=remove_exact)):
+                ProcessScanTests._remove_install_fixture()
+
+            self.assertFalse(root.exists())
+            self.assertFalse(prefix.exists())
 
 
 class SafetyGateCliIntegrationTests(unittest.TestCase):

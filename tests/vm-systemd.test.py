@@ -274,7 +274,6 @@ class SystemdPolicyTests(unittest.TestCase):
                 "{ path=/usr/bin/flock ; argv[]=/usr/bin/flock --shared --nonblock "
                 "/etc/little-mester-vm/code-update.lock /usr/bin/true ; "
                 "ignore_errors=no ; start_time=[n/a] }"),
-            "ConditionPathExists": "!/etc/little-mester-vm/code-update.in-progress",
         }
 
         def show(command, **_kwargs):
@@ -282,16 +281,58 @@ class SystemdPolicyTests(unittest.TestCase):
                                  if arg.startswith("--property="))
             return subprocess.CompletedProcess(command, 0, stdout=values[property_name], stderr="")
 
-        with mock.patch.object(system_installer.subprocess, "run", side_effect=show), \
+        with mock.patch.object(system_installer.subprocess, "run", side_effect=show) as run, \
              mock.patch.object(system_installer.pwd, "getpwnam",
-                               return_value=type("Account", (), {"pw_name": "owner"})()):
+                               return_value=type("Account", (), {"pw_name": "owner"})()), \
+             mock.patch.object(system_installer, "_profile_control_guard_installed",
+                               return_value=False), \
+             mock.patch.object(system_installer, "_effective_maintenance_condition_state",
+                               return_value="present") as condition:
             system_installer._verify_effective_unit_guard(unit, "owner", require_locked_launcher=True)
+            self.assertEqual(condition.call_args_list, [mock.call(unit)])
+            self.assertFalse(any("ConditionPathExists" in argument
+                                 for call in run.call_args_list for argument in call.args[0]))
+
+            # The signed profile-exclusion drop-in appends its start check after
+            # the existing fixed-system check and shared code-update flock.
+            values["DropInPaths"] += f" /etc/systemd/system/{unit}.d/95-profile-exclusion.conf"
+            values["ExecStartPre"] += (
+                " ; { path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+                "/usr/libexec/little-mester-vm/profile-control singleton-start-guard ; "
+                "ignore_errors=no ; start_time=[n/a] }")
+            with mock.patch.object(system_installer, "_profile_control_guard_installed",
+                                   return_value=True):
+                system_installer._verify_effective_unit_guard(
+                    unit, "owner", require_locked_launcher=True)
+
             values["ExecStart"] = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=/usr/bin/qemu-system-x86_64 ; ignore_errors=no }"
             # A legacy direct-exec unit is allowed during pre-replacement
             # guard installation, but not at successful completion.
-            system_installer._verify_effective_unit_guard(unit, "owner")
-            with self.assertRaisesRegex(RuntimeError, "locked-service launcher"):
-                system_installer._verify_effective_unit_guard(unit, "owner", require_locked_launcher=True)
+            with mock.patch.object(system_installer, "_profile_control_guard_installed",
+                                   return_value=True):
+                system_installer._verify_effective_unit_guard(unit, "owner")
+                with self.assertRaisesRegex(RuntimeError, "locked-service launcher"):
+                    system_installer._verify_effective_unit_guard(
+                        unit, "owner", require_locked_launcher=True)
+
+    def test_installer_uses_shared_system_acceptance_condition_primitive(self):
+        unit = "little-mester-vm.service"
+        shared = type("Shared", (), {
+            "effective_maintenance_condition": mock.Mock(return_value="present")})()
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", shared):
+            self.assertEqual(system_installer._effective_maintenance_condition_state(unit),
+                             "present")
+        shared.effective_maintenance_condition.assert_called_once_with(unit)
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", shared), \
+             self.assertRaisesRegex(RuntimeError, "unknown fixed unit"):
+            system_installer._effective_maintenance_condition_state("untrusted.service")
+
+    def test_installer_loads_the_shared_condition_primitive_from_its_pinned_source_tree(self):
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", None):
+            shared = system_installer._system_acceptance_module()
+        expected = ROOT / "lib/vm/system-acceptance.py"
+        self.assertEqual(pathlib.Path(shared.__file__).resolve(), expected.resolve())
+        self.assertTrue(callable(shared.effective_maintenance_condition))
 
     def test_qemu_is_main_process_and_service_policy_has_bounded_cgroup_fallback(self):
         unit = (ROOT / "systemd/little-mester-vm.service").read_text()
@@ -1593,7 +1634,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 ]}).encode(), b""),
         ]
         with mock.patch.object(acceptance, "run", side_effect=replies) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(fixed_unit), "present")
+            self.assertEqual(acceptance.effective_maintenance_condition(fixed_unit), "present")
         self.assertEqual(run.call_args_list, [
             mock.call(load_call, operation="load effective systemd unit"),
             mock.call(identity_call, operation="read systemd unit Id"),
@@ -1607,7 +1648,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 outcomes = list(replies)
                 outcomes[failed_call] = acceptance.AcceptanceError("busctl failed")
                 with mock.patch.object(acceptance, "run", side_effect=outcomes) as run:
-                    self.assertEqual(acceptance._effective_maintenance_condition(fixed_unit),
+                    self.assertEqual(acceptance.effective_maintenance_condition(fixed_unit),
                                      expected_label)
                 self.assertEqual(run.call_count, failed_call + 1)
 
@@ -1621,7 +1662,7 @@ class SystemdPolicyTests(unittest.TestCase):
             with self.subTest(label=label):
                 replies[3] = subprocess.CompletedProcess(conditions_call, 0, payload, b"")
                 with mock.patch.object(acceptance, "run", side_effect=replies):
-                    result = acceptance._effective_maintenance_condition(fixed_unit)
+                    result = acceptance.effective_maintenance_condition(fixed_unit)
                 self.assertEqual(result, label)
 
     def test_effective_maintenance_condition_rejects_wrong_path_identity_and_load_state(self):
@@ -1636,25 +1677,25 @@ class SystemdPolicyTests(unittest.TestCase):
         wrong_path = subprocess.CompletedProcess([], 0,
             b'o "/org/freedesktop/systemd1/unit/other_2eservice"', b"")
         with mock.patch.object(acceptance, "run", return_value=wrong_path) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit),
+            self.assertEqual(acceptance.effective_maintenance_condition(unit),
                              "malformed/unsupported")
         run.assert_called_once()
 
         with mock.patch.object(acceptance, "run", side_effect=[load, string_reply("other.service")]) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit), "identity-mismatch")
+            self.assertEqual(acceptance.effective_maintenance_condition(unit), "identity-mismatch")
         self.assertEqual(run.call_count, 2)
 
         for state in ("not-found", "masked", "error"):
             with self.subTest(load_state=state), mock.patch.object(
                     acceptance, "run", side_effect=[load, string_reply(unit), string_reply(state)]) as run:
-                self.assertEqual(acceptance._effective_maintenance_condition(unit),
+                self.assertEqual(acceptance.effective_maintenance_condition(unit),
                                  "load-state-mismatch")
             self.assertEqual(run.call_count, 3)
 
         malformed_identity = subprocess.CompletedProcess([], 0,
             b'{"type":"u","data":"little-mester-vm.service"}', b"")
         with mock.patch.object(acceptance, "run", side_effect=[load, malformed_identity]) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit),
+            self.assertEqual(acceptance.effective_maintenance_condition(unit),
                              "malformed/unsupported")
         self.assertEqual(run.call_count, 2)
 
@@ -1676,7 +1717,7 @@ class SystemdPolicyTests(unittest.TestCase):
             self.skipTest("debug-shell.service is already resident; unloaded precondition unavailable")
         self.assertIn(b"Unit debug-shell.service not loaded", before.stderr)
 
-        result = acceptance._effective_maintenance_condition(unit)
+        result = acceptance.effective_maintenance_condition(unit)
         self.assertIn(result, {"present", "missing", "conflicting"})
 
         object_path = acceptance._expected_systemd_unit_object_path(unit)
