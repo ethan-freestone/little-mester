@@ -132,6 +132,14 @@ def main() -> int:
     regression_failure = check_extensionless_f821_regression(ruff)
     if regression_failure:
         diagnostics.append(regression_failure)
+    stage_contract = subprocess.run(
+        [sys.executable, "-I", str(ROOT / "scripts/check-stage-contract.py")],
+        cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        check=False)
+    if stage_contract.returncode:
+        diagnostics.append(stage_contract.stdout.rstrip())
+    else:
+        print(stage_contract.stdout.rstrip())
     checks = (
         ([mypy, "--check-untyped-defs", "--no-incremental", *MYPY_CHECK_UNTYPED_SCOPE],
          "mypy check_untyped_defs"),

@@ -164,8 +164,8 @@ run_all_parallel() {
   local failure_status=0 finished_pid='' worker_status=0 worker_name worker_stage token
   local worker_action
   local -a names=(bats python-tests node-tickets hygiene)
-  local -a stages=(validation_bats validation_python_tests
-    validation_node_tickets validation_hygiene)
+  local -a stage_refs=(VALIDATION_BATS VALIDATION_PYTHON_TESTS
+    VALIDATION_NODE_TICKETS VALIDATION_HYGIENE)
   local -a actions=(bats python-tests node-tickets hygiene)
   local -A job_for_pid=() stage_for_pid=() token_for_pid=() started_for_pid=()
 
@@ -184,7 +184,7 @@ run_all_parallel() {
     while ((parallel_signal == 0 && failure_status == 0 && next < ${#names[@]}
         && running < jobs)); do
       worker_name=${names[$next]}
-      worker_stage=${stages[$next]}
+      worker_stage=${stage_refs[$next]}
       worker_action=${actions[$next]}
       if ! token="$("${report_command[@]}" begin "$worker_stage")"; then
         failure_status=2

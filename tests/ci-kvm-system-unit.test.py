@@ -2459,7 +2459,8 @@ class HostedSystemUnitTests(unittest.TestCase):
                 [sys.executable, "-c",
                  "import time; print('child-is-running', flush=True); time.sleep(2)"],
                 timeout=4, capture=False, stream=True, stdout_stream=child_output,
-                stderr_stream=child_output, reporter=timer, stage="guest_readiness_ssh",
+                stderr_stream=child_output, reporter=timer,
+                stage=unit.Stage.GUEST_READINESS_SSH,
                 operation="live_progress_regression", progress_interval=0.05))
 
         worker = threading.Thread(target=execute)

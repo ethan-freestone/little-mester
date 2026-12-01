@@ -58,21 +58,25 @@ CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
+Stage = STAGE_REPORTING.Stage
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
 CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
 
 
 def run(argv: list[str], *, timeout: int = 60, check: bool = True,
-        env: dict[str, str] | None = None, reporter=None, stage: str | None = None,
+        env: dict[str, str] | None = None, reporter=None, stage: Stage | None = None,
+        diagnostic_stage: str | None = None,
         progress_interval: float = 0, progress=None,
         capture_diagnostics: bool = False) -> subprocess.CompletedProcess:
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_LAST_COMMAND = list(argv)
-    PROFILE_LAST_COMMAND_STAGE = stage
+    PROFILE_LAST_COMMAND_STAGE = stage.value if stage is not None else diagnostic_stage
     PROFILE_LAST_COMMAND_RESULT = None
     if stage is not None:
-        PROFILE_QUALIFICATION_PHASE = stage
+        PROFILE_QUALIFICATION_PHASE = stage.value
+    elif diagnostic_stage is not None:
+        PROFILE_QUALIFICATION_PHASE = diagnostic_stage
     try:
         if capture_diagnostics:
             result = STAGE_REPORTING.run_process(
@@ -119,7 +123,7 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
-def timed_run(label: str, argv: list[str], *, timeout: int,
+def timed_run(label: Stage, argv: list[str], *, timeout: int,
               env: dict[str, str] | None = None, progress=None,
               check: bool = True, capture_diagnostics: bool = False
               ) -> subprocess.CompletedProcess:
@@ -229,7 +233,7 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90, reporter=None) -> None:
             now = time.monotonic()
             if reporter is not None and now >= next_progress:
                 reporter.progress(
-                    "profile_interactive_ssh",
+                    Stage.PROFILE_INTERACTIVE_SSH,
                     elapsed_ms=max(0, round((now - started) * 1000)),
                     phase="waiting-for-interactive-prompt" if not sent_exit else "closing-session",
                     bytes_received=len(output))
@@ -311,7 +315,8 @@ def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
                 break
             now = time.monotonic()
             if reporter is not None and now >= next_progress:
-                reporter.progress("profile_tui", elapsed_ms=round((time.monotonic()-started)*1000),
+                reporter.progress(Stage.PROFILE_TUI,
+                                  elapsed_ms=round((time.monotonic()-started)*1000),
                                   bytes_received=len(output), interrupted=interrupted)
                 next_progress = now + 10
         if status is None:
@@ -400,7 +405,7 @@ def profile_metrics_identity(instance) -> tuple[str, int]:
 
 
 def cleanup_profile(owner_uid: int, sha: str, *, reporter=None,
-                    stage: str = "profile_final_cleanup") -> None:
+                    stage: Stage = Stage.PROFILE_FINAL_CLEANUP) -> None:
     instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
     unit_root = pathlib.Path("/etc/systemd/system")
     unit_files = {unit_root / unit: SINGLETON_CI.protected_path_lstat(unit_root / unit)
@@ -799,7 +804,7 @@ print("workspace_assignment="+mapping["workspace"]["path"])
     run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
          str(CONTROL_HELPER), instance.name, str(instance.owner_uid),
          str(workspace), str(repository)], timeout=90, capture_diagnostics=True,
-        stage="profile_workspace_unit_only_prepare")
+        diagnostic_stage="profile_workspace_unit_only_prepare")
 
 
 def append_last_command_diagnostics(lines: list[str]) -> None:
@@ -1027,13 +1032,13 @@ def qualification() -> None:
             raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
 
     capture_profile_journal_cursor()
-    PROFILE_QUALIFICATION_PHASE = "profile_candidate_install"
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CANDIDATE_INSTALL.value
     candidate_timer = STAGE_REPORTING.StageTimer()
-    with candidate_timer.timed_stage("profile_candidate_install"):
+    with candidate_timer.timed_stage(Stage.PROFILE_CANDIDATE_INSTALL):
         SINGLETON_CI.install_pinned_candidate(
             sha, timeout=180,
             command_runner=lambda argv, **options: run(
-                argv, reporter=candidate_timer, stage="profile_candidate_install",
+                argv, reporter=candidate_timer, stage=Stage.PROFILE_CANDIDATE_INSTALL,
                 progress_interval=15, capture_diagnostics=True, **options))
         candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
         require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
@@ -1045,30 +1050,30 @@ def qualification() -> None:
     # Enroll the owner and install fixed host prerequisites through the same
     # production installer used by the singleton acceptance path. This job has
     # its own fresh runner, so it cannot rely on the default-instance job.
-    PROFILE_QUALIFICATION_PHASE = "profile_host_enrollment"
-    timed_run("profile_host_enrollment",
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_HOST_ENROLLMENT.value
+    timed_run(Stage.PROFILE_HOST_ENROLLMENT,
               ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")],
               timeout=300, capture_diagnostics=True)
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
 
-    PROFILE_QUALIFICATION_PHASE = "profile_signature"
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_SIGNATURE.value
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
                                      dir=os.environ.get("RUNNER_TEMP")) as raw_temp:
         temp = pathlib.Path(raw_temp)
-        with STAGE_REPORTING.StageTimer().timed_stage("profile_signature"):
+        with STAGE_REPORTING.StageTimer().timed_stage(Stage.PROFILE_SIGNATURE):
             _, public_key, bundle, signature = create_signed_bundle(sha, temp)
-        PROFILE_QUALIFICATION_PHASE = "profile_control_install"
+        PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CONTROL_INSTALL.value
         control_timer = STAGE_REPORTING.StageTimer()
-        with control_timer.timed_stage("profile_control_install"):
+        with control_timer.timed_stage(Stage.PROFILE_CONTROL_INSTALL):
             run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
                  "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15,
-                reporter=control_timer, stage="profile_control_install", progress_interval=15,
+                reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
                 capture_diagnostics=True)
             run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
                  str(candidate / "tools/vm-system-install"), "--install-profile-control",
-                  "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
-                 reporter=control_timer, stage="profile_control_install", progress_interval=15,
-                 capture_diagnostics=True)
+                 "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
+                reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
+                capture_diagnostics=True)
             SINGLETON_CI.verify_profile_control_assets(sha)
         print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
         root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
@@ -1088,8 +1093,8 @@ def qualification() -> None:
         workspace_info = os.lstat(workspace)
         require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
                 "hosted workspace fixture has unsafe ownership or mode")
-        PROFILE_QUALIFICATION_PHASE = "profile_install"
-        timed_run("profile_install",
+        PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
+        timed_run(Stage.PROFILE_INSTALL,
                   [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
                    "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
                   capture_diagnostics=True)
@@ -1112,8 +1117,8 @@ def qualification() -> None:
         require(qemu_before.get("ActiveState") in ("inactive", "failed")
                 and qemu_before.get("MainPID") == "0",
                 "named profile QEMU was active before workspace-only qualification")
-        PROFILE_QUALIFICATION_PHASE = "profile_workspace_unit_only_start"
-        timed_run("profile_workspace_unit_only_start",
+        PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value
+        timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
                   ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
                    instance.workspace_unit], timeout=60, capture_diagnostics=True)
         standalone_evidence = verify_profile_workspace_service(instance, owner_uid, workspace)
@@ -1126,7 +1131,7 @@ def qualification() -> None:
         require(qemu_still_stopped.get("ActiveState") in ("inactive", "failed")
                 and qemu_still_stopped.get("MainPID") == "0",
                 "workspace-only qualification unexpectedly started named profile QEMU")
-        timed_run("profile_workspace_unit_only_down",
+        timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_DOWN,
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, capture_diagnostics=True)
         require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState")
@@ -1140,19 +1145,19 @@ def qualification() -> None:
 
         # Now exercise the normal owner command, which starts workspace first,
         # verifies the live daemon, and only then starts QEMU.
-        PROFILE_QUALIFICATION_PHASE = "profile_vm_start_readiness"
+        PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_VM_START_READINESS.value
         startup_timer = STAGE_REPORTING.StageTimer()
-        with startup_timer.timed_stage("profile_vm_start_readiness"):
+        with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
             run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
                  "--dir", str(workspace)],
                  timeout=1050, env=env, reporter=startup_timer,
-                 stage="profile_vm_start_readiness", progress_interval=15,
+                 stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
                  capture_diagnostics=True,
                  progress=_profile_startup_progress(instance))
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("workspace", {}).get("path") == str(workspace),
                 "profile did not commit its exact requested workspace assignment")
-        timed_run("profile_status",
+        timed_run(Stage.PROFILE_STATUS,
                   [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                   timeout=30, env=env)
         workspace_service_evidence = verify_profile_workspace_service(instance, owner_uid, workspace)
@@ -1183,15 +1188,15 @@ def qualification() -> None:
         print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
               flush=True)
         ssh_timer = STAGE_REPORTING.StageTimer()
-        with ssh_timer.timed_stage("profile_interactive_ssh"):
+        with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
             pty_ssh(env, reporter=ssh_timer)
         print("profile_ssh=PASS strict_host_key_pinned_interactive_session=true", flush=True)
         tui_timer = STAGE_REPORTING.StageTimer()
-        with tui_timer.timed_stage("profile_tui"):
+        with tui_timer.timed_stage(Stage.PROFILE_TUI):
             pty_tui(env, reporter=tui_timer)
         print("profile_tui=PASS public_tty_route=true model_calls=0", flush=True)
 
-        timed_run("profile_forced_process_stop",
+        timed_run(Stage.PROFILE_FORCED_PROCESS_STOP,
                   ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
                    "--signal=KILL", "--kill-who=main", instance.vm_unit],
                   timeout=30, env=env)
@@ -1204,7 +1209,7 @@ def qualification() -> None:
             time.sleep(0.25)
         else:
             raise RuntimeError("forced profile QEMU stop did not reach a dead systemd state")
-        timed_run("profile_forced_stop_recovery_cleanup",
+        timed_run(Stage.PROFILE_FORCED_STOP_RECOVERY_CLEANUP,
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, progress=_profile_shutdown_progress(instance))
         require(SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
@@ -1213,10 +1218,10 @@ def qualification() -> None:
                     pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
                 and SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
                 "forced-stop cleanup left stale QMP, workspace socket/pid, or proxy evidence")
-        timed_run("profile_forced_stop_recovery_restart",
+        timed_run(Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART,
                   [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
                   timeout=1050, env=env, reporter=startup_timer,
-                  stage="profile_forced_stop_recovery_restart", progress_interval=15,
+                  stage=Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART, progress_interval=15,
                   progress=_profile_startup_progress(instance))
         verify_profile_network(instance)
         metrics_after = profile_metrics_identity(instance)
@@ -1232,7 +1237,7 @@ def qualification() -> None:
                 "workspace fixture changed across forced-stop recovery")
         print("profile_forced_stop_recovery=PASS disk_marker=true workspace=true metrics_run_id_rotated=true",
               flush=True)
-        timed_run("profile_graceful_shutdown",
+        timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
                   [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
                   timeout=90, env=env, progress=_profile_shutdown_progress(instance))
 
@@ -1271,7 +1276,7 @@ def main() -> int:
     if sys.argv[1:] == ["--cleanup"]:
         try:
             cleanup_timer = STAGE_REPORTING.StageTimer()
-            with cleanup_timer.timed_stage("profile_final_cleanup"):
+            with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
                 cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
             return 0
         except BaseException as error:  # noqa: BLE001 - cleanup is an explicit hosted gate
@@ -1299,7 +1304,7 @@ def main() -> int:
         if PROFILE_STARTED:
             try:
                 cleanup_timer = STAGE_REPORTING.StageTimer()
-                with cleanup_timer.timed_stage("profile_final_cleanup"):
+                with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
                     cleanup_profile(os.getuid(), sha, reporter=cleanup_timer)
             except BaseException as error:  # noqa: BLE001
                 detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]

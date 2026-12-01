@@ -452,6 +452,7 @@ if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
 _STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
 _STAGE_REPORTING_SPEC.loader.exec_module(_STAGE_REPORTING)
 StageTimer = _STAGE_REPORTING.StageTimer
+Stage = _STAGE_REPORTING.Stage
 _DIAGNOSTIC_OUTPUT_LIMIT = 1200
 
 
@@ -461,7 +462,7 @@ def _safe_output(value: bytes | str | None) -> str:
 
 def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
         operation: str = "fixed acceptance command", stream: bool = False,
-        reporter=None, stage: str | None = None, progress_interval: float = 0,
+        reporter=None, stage: Stage | None = None, progress_interval: float = 0,
         progress=None) -> subprocess.CompletedProcess:
     try:
         result = _STAGE_REPORTING.run_process(
@@ -1261,10 +1262,10 @@ def accept(root: pathlib.Path, progress=None) -> int:
     stage = "guest_readiness_ssh"
     operation = "start_initial_vm"
     try:
-        with timer.timed_stage("initial_vm_start_readiness"):
+        with timer.timed_stage(Stage.INITIAL_VM_START_READINESS):
             run([str(root / "lab-vm"), "system", "up"], timeout=1005,
                 operation=operation, capture=False, stream=True, reporter=timer,
-                stage="initial_vm_start_readiness", progress_interval=15,
+                stage=Stage.INITIAL_VM_START_READINESS, progress_interval=15,
                 progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_initial_guest_readiness"
             first = _wait_active(UNIT, operation=operation)
@@ -1278,36 +1279,36 @@ def accept(root: pathlib.Path, progress=None) -> int:
         if duplicate.get("MainPID") != first.get("MainPID"):
             raise AcceptanceError("duplicate start replaced the active QEMU MainPID")
         operation = "verify_initial_network_boundaries"
-        with timer.timed_stage("network_boundaries"):
+        with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
             _network_checks(first)
         _mark(progress, "network_boundaries")
         print("system_vm_gate=network_boundaries:PASS")
         stage = "host_metrics_transport"
         operation = "verify_host_metrics_transport"
-        with timer.timed_stage("host_metrics_transport"):
+        with timer.timed_stage(Stage.HOST_METRICS_TRANSPORT):
             _host_metrics_check()
         _mark(progress, "host_metrics_transport")
         print("system_vm_gate=host_metrics_transport:PASS source=host")
         stage = "persistence_fixture"
         operation = "create_and_verify_persistence_marker"
-        with timer.timed_stage("persistence_fixture"):
+        with timer.timed_stage(Stage.PERSISTENCE_FIXTURE):
             _guest_ssh(_guest_persistence_marker_command("create", marker, expected),
                        operation=operation)
         stage = "direct_egress_blocked"
         operation = "verify_direct_egress_is_blocked"
-        with timer.timed_stage("direct_egress_blocked"):
+        with timer.timed_stage(Stage.DIRECT_EGRESS_BLOCKED):
             _guest_ssh(direct_egress_blocked_command(),
                        operation=operation)
         _mark(progress, "direct_egress_blocked")
         print("system_vm_gate=direct_egress_blocked:PASS")
         stage = "opencode_tui"
         operation = "exercise_opencode_tui"
-        with timer.timed_stage("opencode_tui"):
+        with timer.timed_stage(Stage.OPENCODE_TUI):
             _tui_check(root)
         _mark(progress, "opencode_tui")
         print("system_vm_gate=opencode_tui:PASS")
         stage = "same_disk_persistence"
-        with timer.timed_stage("clean_vm_shutdown"):
+        with timer.timed_stage(Stage.CLEAN_VM_SHUTDOWN):
             operation = "stop_vm_cleanly_before_restart"
             run([str(root / "lab-vm"), "system", "down"], timeout=60, operation=operation)
             operation = "verify_clean_vm_shutdown"
@@ -1315,11 +1316,11 @@ def accept(root: pathlib.Path, progress=None) -> int:
             operation = "verify_disk_identity_after_shutdown"
             if disk_identity() != before_disk:
                 raise AcceptanceError("fixed disk identity changed during shutdown")
-        with timer.timed_stage("same_disk_restart_readiness"):
+        with timer.timed_stage(Stage.SAME_DISK_RESTART_READINESS):
             operation = "restart_vm_on_same_disk"
             run([str(root / "lab-vm"), "system", "up"], timeout=1005,
                 operation=operation, capture=False, stream=True, reporter=timer,
-                stage="same_disk_restart_readiness", progress_interval=15,
+                stage=Stage.SAME_DISK_RESTART_READINESS, progress_interval=15,
                 progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_restarted_guest_readiness"
             restarted = _wait_active(UNIT, operation=operation)
@@ -1333,7 +1334,7 @@ def accept(root: pathlib.Path, progress=None) -> int:
             _guest_ssh(_guest_persistence_marker_command("remove", marker, expected),
                        operation=operation)
             operation = "verify_restarted_network_boundaries"
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
                 _network_checks(restarted)
         _mark(progress, "same_disk_persistence")
         _mark(progress, "final_vm_state", final_vm_state=restarted,

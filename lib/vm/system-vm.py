@@ -51,6 +51,7 @@ if STAGE_REPORTING_SPEC is None or STAGE_REPORTING_SPEC.loader is None:
 STAGE_REPORTING = importlib.util.module_from_spec(STAGE_REPORTING_SPEC)
 STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
 StageTimer = STAGE_REPORTING.StageTimer
+Stage = STAGE_REPORTING.Stage
 
 SERVICE_USER = INSTANCE.vm_user
 PROXY_USER = INSTANCE.proxy_user
@@ -1243,7 +1244,7 @@ def _readiness_progress(started: float, phase: str, attempts: int, last: str,
         return
     elapsed = max(0, int(now - started))
     STAGE_REPORTING.StageTimer().progress(
-        "guest_readiness_ssh", elapsed_ms=elapsed * 1000,
+        Stage.GUEST_READINESS_SSH, elapsed_ms=elapsed * 1000,
         phase=phase, attempts=attempts, last=last)
     last_report[0] = now
 
@@ -1385,7 +1386,7 @@ def _ensure_guest_ready(*, qemu_pid: int | None = None,
         _readiness_progress(started, phase, count, last, last_report)
 
     try:
-        with StageTimer().timed_stage("guest_readiness_ssh"):
+        with StageTimer().timed_stage(Stage.GUEST_READINESS_SSH):
             cloud_init_ready_wait_ms = _wait_for_guest_provisioning(
                 deadline=deadline, guest_ssh_options=guest_ssh_options,
                 qemu_check=check_qemu, progress=progress)

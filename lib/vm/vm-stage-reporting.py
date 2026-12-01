@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import enum
 import json
 import math
 import os
@@ -19,20 +20,64 @@ import time
 from collections.abc import Callable, Mapping
 
 
-TIMED_STAGE_LABELS = frozenset({
-    "initial_vm_start_readiness", "acceptance_checks", "clean_vm_shutdown",
-    "same_disk_restart_readiness", "forced_stop_recovery", "final_cleanup",
-    "candidate_install", "fresh_provisioning", "image_download_checksum",
-    "image_conversion_resize", "cloud_seed_generation", "guest_readiness_ssh",
-    "network_boundaries", "persistence_fixture", "host_metrics_transport",
-    "direct_egress_blocked", "opencode_tui", "profile_vm_start_readiness",
-    "profile_candidate_install", "profile_host_enrollment", "profile_control_install",
-    "profile_signature", "profile_install", "profile_status", "profile_interactive_ssh",
-    "profile_graceful_shutdown", "profile_final_cleanup", "transient_prepare",
-    "transient_boot", "transient_config_tmux", "transient_restricted_reboot_egress_persistence",
-    "transient_synthetic_oauth", "transient_cleanup", "validation_bats",
-    "validation_python_tests", "validation_node_tickets", "validation_hygiene",
-})
+@enum.unique
+class Stage(str, enum.Enum):
+    """Authoritative stage references shared by Python, shell, and the CLI."""
+
+    INITIAL_VM_START_READINESS = "initial_vm_start_readiness"
+    ACCEPTANCE_CHECKS = "acceptance_checks"
+    CLEAN_VM_SHUTDOWN = "clean_vm_shutdown"
+    SAME_DISK_RESTART_READINESS = "same_disk_restart_readiness"
+    FORCED_STOP_RECOVERY = "forced_stop_recovery"
+    FINAL_CLEANUP = "final_cleanup"
+    CANDIDATE_INSTALL = "candidate_install"
+    FRESH_PROVISIONING = "fresh_provisioning"
+    IMAGE_DOWNLOAD_CHECKSUM = "image_download_checksum"
+    IMAGE_CONVERSION_RESIZE = "image_conversion_resize"
+    CLOUD_SEED_GENERATION = "cloud_seed_generation"
+    GUEST_READINESS_SSH = "guest_readiness_ssh"
+    NETWORK_BOUNDARIES = "network_boundaries"
+    PERSISTENCE_FIXTURE = "persistence_fixture"
+    HOST_METRICS_TRANSPORT = "host_metrics_transport"
+    DIRECT_EGRESS_BLOCKED = "direct_egress_blocked"
+    OPENCODE_TUI = "opencode_tui"
+    PROFILE_VM_START_READINESS = "profile_vm_start_readiness"
+    PROFILE_CANDIDATE_INSTALL = "profile_candidate_install"
+    PROFILE_HOST_ENROLLMENT = "profile_host_enrollment"
+    PROFILE_CONTROL_INSTALL = "profile_control_install"
+    PROFILE_SIGNATURE = "profile_signature"
+    PROFILE_INSTALL = "profile_install"
+    PROFILE_STATUS = "profile_status"
+    PROFILE_INTERACTIVE_SSH = "profile_interactive_ssh"
+    PROFILE_TUI = "profile_tui"
+    PROFILE_GRACEFUL_SHUTDOWN = "profile_graceful_shutdown"
+    PROFILE_FINAL_CLEANUP = "profile_final_cleanup"
+    PROFILE_WORKSPACE_UNIT_ONLY_START = "profile_workspace_unit_only_start"
+    PROFILE_WORKSPACE_UNIT_ONLY_DOWN = "profile_workspace_unit_only_down"
+    PROFILE_FORCED_PROCESS_STOP = "profile_forced_process_stop"
+    PROFILE_FORCED_STOP_RECOVERY_CLEANUP = "profile_forced_stop_recovery_cleanup"
+    PROFILE_FORCED_STOP_RECOVERY_RESTART = "profile_forced_stop_recovery_restart"
+    TRANSIENT_PREPARE = "transient_prepare"
+    TRANSIENT_BOOT = "transient_boot"
+    TRANSIENT_CONFIG_TMUX = "transient_config_tmux"
+    TRANSIENT_RESTRICTED_REBOOT_EGRESS_PERSISTENCE = (
+        "transient_restricted_reboot_egress_persistence")
+    TRANSIENT_SYNTHETIC_OAUTH = "transient_synthetic_oauth"
+    TRANSIENT_CLEANUP = "transient_cleanup"
+    VALIDATION_BATS = "validation_bats"
+    VALIDATION_PYTHON_TESTS = "validation_python_tests"
+    VALIDATION_NODE_TICKETS = "validation_node_tickets"
+    VALIDATION_HYGIENE = "validation_hygiene"
+
+
+def stage_from_reference(reference: str) -> Stage:
+    """Resolve a source-level enum member name used by non-Python consumers."""
+    if type(reference) is not str:
+        raise ValueError("stage reference is not registered")
+    try:
+        return Stage[reference]
+    except KeyError as error:
+        raise ValueError("stage reference is not registered") from error
 
 _SENSITIVE_OUTPUT_LINE = re.compile(
     r"(?i)(auth|permission denied|publickey|private[_ -]?key|identity|password|token|secret|"
@@ -106,7 +151,7 @@ class StageTimer:
         self.monotonic = time.monotonic if monotonic is None else monotonic
 
     @contextlib.contextmanager
-    def timed_stage(self, label: str):
+    def timed_stage(self, label: Stage):
         started = self.start_stage(label)
         try:
             yield
@@ -119,20 +164,20 @@ class StageTimer:
         else:
             self.end_stage(label, started, "PASS")
 
-    def start_stage(self, label: str) -> float:
+    def start_stage(self, label: Stage) -> float:
         self._require_label(label)
         started = self.monotonic()
         self._emit("START", label, self.wall_clock())
         return started
 
-    def end_stage(self, label: str, started: float, outcome: str) -> None:
+    def end_stage(self, label: Stage, started: float, outcome: str) -> None:
         self._require_label(label)
         if outcome not in ("PASS", "FAIL"):
             raise ValueError("stage outcome is not allowlisted")
         elapsed_ms = max(0, round((self.monotonic() - started) * 1000))
         self._emit("END", label, self.wall_clock(), elapsed_ms=elapsed_ms, outcome=outcome)
 
-    def progress(self, label: str, *, elapsed_ms: int, **fields: object) -> None:
+    def progress(self, label: Stage, *, elapsed_ms: int, **fields: object) -> None:
         self._require_label(label)
         if type(elapsed_ms) is not int or elapsed_ms < 0:
             raise ValueError("progress elapsed time is invalid")
@@ -153,15 +198,15 @@ class StageTimer:
         self._emit("PROGRESS", label, self.wall_clock(), **safe_fields)
 
     @staticmethod
-    def _require_label(label: str) -> None:
-        if label not in TIMED_STAGE_LABELS:
+    def _require_label(label: Stage) -> None:
+        if not isinstance(label, Stage):
             raise ValueError("stage label is not allowlisted")
 
-    def _emit(self, event: str, label: str, timestamp: datetime.datetime, **extra) -> None:
+    def _emit(self, event: str, label: Stage, timestamp: datetime.datetime, **extra) -> None:
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("stage clock must return a timezone-aware timestamp")
         timestamp = timestamp.astimezone(datetime.timezone.utc)
-        record = {"event": event, "label": label,
+        record = {"event": event, "label": label.value,
                   "timestamp": timestamp.isoformat().replace("+00:00", "Z"), **extra}
         self.stream.write("system_vm_stage=" + json.dumps(record, separators=(",", ":")) + "\n")
         self.stream.flush()
@@ -237,7 +282,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 stream_limit: int = 256 * 1024,
                 kill_on_output_limit: bool = False, merge_stderr: bool = False,
                 stdout_stream=None, stderr_stream=None, env: dict[str, str] | None = None,
-                reporter: StageTimer | None = None, stage: str | None = None,
+                reporter: StageTimer | None = None, stage: Stage | None = None,
                 operation: str | None = None, progress_interval: float = 0,
                 kill_after: float = 0, new_session: bool = True,
                 preserve_stdout: bool = False,
@@ -256,7 +301,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or type(preserve_stdout) is not bool
             or (preserve_stdout and (merge_stderr or not stream))):
         raise ValueError("subprocess bounds or argv are invalid")
-    if progress_interval and (reporter is None or stage not in TIMED_STAGE_LABELS):
+    if stage is not None and not isinstance(stage, Stage):
+        raise ValueError("stage reference is not registered")
+    if progress_interval and (reporter is None or stage is None):
         raise ValueError("progress requires a shared reporter and allowlisted stage")
     out_target = (sys.stdout.buffer if preserve_stdout and stdout_stream is None
                   else sys.stdout if stdout_stream is None else stdout_stream)
@@ -478,6 +525,8 @@ def _reporter_cli(argv: list[str]) -> int:
             if (options.progress_interval > 0
                     and (options.stage is None or options.stage_token is None)):
                 raise ValueError("progress requires a stage label and timer token")
+            stage = (None if options.stage is None
+                     else stage_from_reference(options.stage))
             if options.stage_token is not None and not math.isfinite(options.stage_token):
                 raise ValueError("stage timer token is invalid")
             result = run_process(
@@ -485,7 +534,7 @@ def _reporter_cli(argv: list[str]) -> int:
                 output_limit=options.output_limit, stream_limit=options.stream_limit,
                 kill_on_output_limit=options.kill_on_output_limit,
                 merge_stderr=options.merge_stderr, reporter=reporter,
-                stage=options.stage, operation=options.operation,
+                stage=stage, operation=options.operation,
                 progress_interval=options.progress_interval,
                 kill_after=options.kill_after,
                 new_session=not options.inherit_process_group,
@@ -519,17 +568,17 @@ def _reporter_cli(argv: list[str]) -> int:
         except (ValueError, OSError):
             return 2
     if not argv or argv[0] not in ("begin", "progress", "end"):
-        print("usage: vm-stage-reporting.py {begin|progress|end|sanitize} LABEL [TOKEN] [key=value ...]",
+        print("usage: vm-stage-reporting.py {begin|progress|end|sanitize} STAGE_REF [TOKEN] [key=value ...]",
               file=sys.stderr)
         return 2
     action, *args = argv
     if not args:
         return 2
-    label = args.pop(0)
     timer = StageTimer(stream=sys.stderr)
     try:
+        stage = stage_from_reference(args.pop(0))
         if action == "begin":
-            token = timer.start_stage(label)
+            token = timer.start_stage(stage)
             print(f"{token:.9f}")
             return 0
         if not args:
@@ -538,7 +587,7 @@ def _reporter_cli(argv: list[str]) -> int:
         if action == "end":
             if len(args) != 1 or args[0] not in ("PASS", "FAIL"):
                 return 2
-            timer.end_stage(label, started, args[0])
+            timer.end_stage(stage, started, args[0])
             return 0
         fields = {}
         for item in args:
@@ -546,7 +595,7 @@ def _reporter_cli(argv: list[str]) -> int:
             if not separator:
                 return 2
             fields[key] = value
-        timer.progress(label, elapsed_ms=max(0, round((time.monotonic() - started) * 1000)),
+        timer.progress(stage, elapsed_ms=max(0, round((time.monotonic() - started) * 1000)),
                        **fields)
         return 0
     except (TypeError, ValueError) as error:

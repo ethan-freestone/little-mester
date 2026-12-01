@@ -2395,9 +2395,9 @@ class StageTimerTests(unittest.TestCase):
         timer = acceptance.StageTimer(
             output, wall_clock=self.fixed_wall_clock(), monotonic=iter((4.0, 4.125, 8.0, 8.010)).__next__)
 
-        with timer.timed_stage("guest_readiness_ssh"):
+        with timer.timed_stage(acceptance.Stage.GUEST_READINESS_SSH):
             pass
-        with timer.timed_stage("guest_readiness_ssh"):
+        with timer.timed_stage(acceptance.Stage.GUEST_READINESS_SSH):
             pass
 
         expected = (
@@ -2426,7 +2426,7 @@ class StageTimerTests(unittest.TestCase):
             wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
             monotonic=iter((1.0, 3.5)).__next__)
         with self.assertRaises(KeyboardInterrupt) as raised:
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 raise failure
         self.assertIs(raised.exception, failure)
         self.assertEqual(output.getvalue(),
@@ -2448,7 +2448,7 @@ class StageTimerTests(unittest.TestCase):
         with mock.patch.object(acceptance._STAGE_REPORTING.datetime, "datetime") as clock:
             clock.now.return_value = timestamp
             timer = acceptance.StageTimer(output, monotonic=iter((0.0, 0.0)).__next__)
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 pass
             clock.now.assert_called_with(datetime.timezone.utc)
 
@@ -2456,7 +2456,7 @@ class StageTimerTests(unittest.TestCase):
         timer = acceptance.StageTimer(
             output, wall_clock=lambda: datetime.datetime(2026, 11, 21), monotonic=lambda: 0)
         with self.assertRaisesRegex(ValueError, "timezone-aware"):
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 pass
         self.assertEqual(output.getvalue(), "")
 
@@ -2467,12 +2467,39 @@ class StageTimerTests(unittest.TestCase):
             wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
             monotonic=iter((0.0, 0.001)).__next__)
         with self.assertRaisesRegex(RuntimeError, "command-secret-value"):
-            with timer.timed_stage("persistence_fixture"):
+            with timer.timed_stage(acceptance.Stage.PERSISTENCE_FIXTURE):
                 raise RuntimeError("command-secret-value ghp_1234567890abcdefghijklmnop")
         rendered = output.getvalue()
         self.assertIn('"outcome":"FAIL"', rendered)
         for forbidden in ("command-secret-value", "ghp_1234567890", "RuntimeError", "secret"):
             self.assertNotIn(forbidden, rendered)
+
+    def test_progress_record_uses_registered_reference_and_safe_fields(self):
+        output = io.StringIO()
+        timer = acceptance.StageTimer(
+            output,
+            wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
+            monotonic=lambda: 0)
+        timer.progress(acceptance.Stage.NETWORK_BOUNDARIES, elapsed_ms=250,
+                       phase="probing", operation="bounded-check")
+        record = json.loads(output.getvalue().partition("=")[2])
+        self.assertEqual(record["event"], "PROGRESS")
+        self.assertEqual(record["label"], "network_boundaries")
+        self.assertEqual(record["elapsed_ms"], 250)
+        self.assertEqual(record["phase"], "probing")
+
+    def test_shared_process_runner_preserves_completed_process_result_semantics(self):
+        command = [sys.executable, "-c",
+                   "import sys; print('captured-out'); print('captured-err', file=sys.stderr); sys.exit(7)"]
+        result = acceptance._STAGE_REPORTING.run_process(
+            command, timeout=5, capture=True, reporter=acceptance.StageTimer(io.StringIO()),
+            stage=acceptance.Stage.CLEAN_VM_SHUTDOWN)
+        self.assertIsInstance(result, subprocess.CompletedProcess)
+        self.assertEqual(result.args, command)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"captured-out\n")
+        self.assertEqual(result.stderr, b"captured-err\n")
+        self.assertFalse(result.output_truncated)
 
 
 class HostMetricsAcceptanceTests(unittest.TestCase):

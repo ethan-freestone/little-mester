@@ -15,8 +15,8 @@ ssh_guest() {
   (( remaining < limit )) && limit=$remaining
   shared_run=(python3 -I "$runner" run --timeout "$limit" --kill-after 1
     --stream-limit 262144 --operation guest_ssh)
-  if [[ -n "${stage_report_label:-}" && -n "${stage_report_token:-}" ]]; then
-    shared_run+=(--stage "$stage_report_label" --stage-token "$stage_report_token"
+  if [[ -n "${stage_report_ref:-}" && -n "${stage_report_token:-}" ]]; then
+    shared_run+=(--stage "$stage_report_ref" --stage-token "$stage_report_token"
       --progress-interval 15)
   fi
   if [[ -n "$output_file" ]]; then

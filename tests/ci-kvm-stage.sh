@@ -176,8 +176,8 @@ owner_shutdown() {
   local timeout_seconds=${1:-15}
   local -a command=(python3 -I "$reporting_helper" run --timeout "$timeout_seconds"
     --kill-after 1 --operation qemu_shutdown)
-  if [[ -n "$stage_report_label" && -n "$stage_report_token" ]]; then
-    command+=(--stage "$stage_report_label" --stage-token "$stage_report_token"
+  if [[ -n "$stage_report_ref" && -n "$stage_report_token" ]]; then
+    command+=(--stage "$stage_report_ref" --stage-token "$stage_report_token"
       --progress-interval 15)
   fi
   command+=(-- python3 -I "$owner_helper" shutdown "${state_args[@]}")
@@ -312,7 +312,7 @@ oauth_cleanup_status=0
 qemu_deadline=0
 stage_deadline=0
 stage_name=''
-stage_report_label=''
+stage_report_ref=''
 stage_report_token=''
 
 verify_overlay_identity() {
@@ -328,15 +328,15 @@ stage_start() {
   stage_deadline=$((SECONDS + $2))
   next_progress=$((SECONDS + 15))
   case "$1" in
-    prepare) stage_report_label=transient_prepare ;;
-    boot) stage_report_label=transient_boot ;;
-    config-tmux) stage_report_label=transient_config_tmux ;;
-    restricted-reboot-egress-persistence) stage_report_label=transient_restricted_reboot_egress_persistence ;;
-    synthetic-oauth) stage_report_label=transient_synthetic_oauth ;;
-    cleanup) stage_report_label=transient_cleanup ;;
+    prepare) stage_report_ref=TRANSIENT_PREPARE ;;
+    boot) stage_report_ref=TRANSIENT_BOOT ;;
+    config-tmux) stage_report_ref=TRANSIENT_CONFIG_TMUX ;;
+    restricted-reboot-egress-persistence) stage_report_ref=TRANSIENT_RESTRICTED_REBOOT_EGRESS_PERSISTENCE ;;
+    synthetic-oauth) stage_report_ref=TRANSIENT_SYNTHETIC_OAUTH ;;
+    cleanup) stage_report_ref=TRANSIENT_CLEANUP ;;
     *) fail 'shared stage reporter rejected an unknown stage' ;;
   esac
-  stage_report_token="$(python3 -I "$reporting_helper" begin "$stage_report_label")" \
+  stage_report_token="$(python3 -I "$reporting_helper" begin "$stage_report_ref")" \
     || fail 'could not start the shared CI stage reporter'
   printf '::group::KVM_STAGE_START name=%s source_head_sha=%s workflow_sha=%s deadline_seconds=%s\n' \
     "$1" "${LM_CI_SOURCE_HEAD_SHA:-not-provided}" "${GITHUB_SHA:-local}" "$2"
@@ -344,15 +344,15 @@ stage_start() {
 
 stage_progress() {
   [[ -n "${stage_report_token:-}" ]] || return 0
-  python3 -I "$reporting_helper" progress "$stage_report_label" "$stage_report_token" "$@" >&2 || true
+  python3 -I "$reporting_helper" progress "$stage_report_ref" "$stage_report_token" "$@" >&2 || true
 }
 
 stage_report_end() {
   local outcome=$1
   [[ -n "${stage_report_token:-}" ]] || return 0
-  python3 -I "$reporting_helper" end "$stage_report_label" "$stage_report_token" "$outcome"
+  python3 -I "$reporting_helper" end "$stage_report_ref" "$stage_report_token" "$outcome"
   stage_report_token=''
-  stage_report_label=''
+  stage_report_ref=''
 }
 
 stage_remaining() {

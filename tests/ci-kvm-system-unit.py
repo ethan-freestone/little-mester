@@ -30,6 +30,7 @@ if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
     raise RuntimeError("shared VM stage reporter is unavailable")
 STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
 _STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
+Stage = STAGE_REPORTING.Stage
 _WORKSPACE_MODULE_SPEC = importlib.util.spec_from_file_location(
     "system_vm_workspace", REPO / "lib/vm/system-vm-workspace.py")
 if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
@@ -159,7 +160,7 @@ SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 def run(argv: list[str], *, timeout: int = 30, check: bool = True,
         capture: bool = True, env: dict[str, str] | None = None,
-        stream: bool | None = None, reporter=None, stage: str | None = None,
+        stream: bool | None = None, reporter=None, stage: Stage | None = None,
         progress_interval: float = 0, progress=None) -> subprocess.CompletedProcess:
     result = STAGE_REPORTING.run_process(
         argv, timeout=timeout, capture=capture,
@@ -567,7 +568,7 @@ def _fixed_unit_progress(_elapsed: float) -> dict[str, object]:
 
 
 def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True,
-               reporter=None, stage: str | None = None,
+               reporter=None, stage: Stage | None = None,
                progress=None) -> subprocess.CompletedProcess:
     # The installer adds the runner to lm-vm-control. sg supplies that group to
     # this fresh process; it does not alter the runner account's persisted groups.
@@ -593,7 +594,7 @@ def invoke_shared_acceptance(sha: str, *, reporter=None) -> None:
     command = " ".join(shlex.quote(value) for value in args)
     run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60,
         capture=False, reporter=reporter,
-        stage="acceptance_checks" if reporter is not None else None,
+        stage=Stage.ACCEPTANCE_CHECKS if reporter is not None else None,
         progress_interval=15 if reporter is not None else 0,
         progress=_fixed_unit_progress if reporter is not None else None)
 
@@ -2767,7 +2768,7 @@ def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
              "--kill-whom=main", UNIT], timeout=5)
         print(f"production_unit_forced_stop_started=pidfd_bound_mainpid={pid} signal=SIGSTOP")
         down_result = invoke_lab(root, "down", 60, check=False, reporter=reporter,
-                                 stage="forced_stop_recovery" if reporter is not None else None)
+                                 stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
         stopped = service_state(UNIT)
         require(stopped.get("ActiveState") == "failed" and stopped.get("MainPID") == "0",
                 f"systemd did not finish forced fallback stop: {stopped}")
@@ -2790,7 +2791,7 @@ def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
         # protected disk is still bootable and retains the canary.
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", UNIT], timeout=5)
         invoke_lab(root, "up", 16 * 60 + 45, reporter=reporter,
-                    stage="forced_stop_recovery" if reporter is not None else None)
+                   stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
         restarted = service_state(UNIT)
         require(restarted.get("ActiveState") == "active"
                 and int(restarted.get("MainPID", "0")) > 1,
@@ -3052,7 +3053,7 @@ def _run_diagnostic_lock_fixture(action: str, *, expected: dict | None = None) -
 
 
 @contextlib.contextmanager
-def _timed_ci_stage(label: str):
+def _timed_ci_stage(label: Stage):
     timer = STAGE_REPORTING.StageTimer()
     with timer.timed_stage(label):
         yield timer
@@ -3147,16 +3148,16 @@ def main() -> int:
         require(stat.S_ISDIR(runtime_info.st_mode) and runtime_info.st_uid == os.getuid()
                 and stat.S_IMODE(runtime_info.st_mode) == 0o700,
                 "runner private runtime path is unsafe")
-        with _timed_ci_stage("candidate_install") as stage_timer:
+        with _timed_ci_stage(Stage.CANDIDATE_INSTALL) as stage_timer:
             install_pinned_candidate(
                 sha, command_runner=lambda argv, **options: run(
-                    argv, reporter=stage_timer, stage="candidate_install",
+                    argv, reporter=stage_timer, stage=Stage.CANDIDATE_INSTALL,
                     progress_interval=15, stream=True, capture=False, **options))
         installed_root = CI_INSTALL_PARENT / sha
-        with _timed_ci_stage("fresh_provisioning") as stage_timer:
+        with _timed_ci_stage(Stage.FRESH_PROVISIONING) as stage_timer:
             run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")],
                 timeout=300, capture=False, reporter=stage_timer,
-                stage="fresh_provisioning", progress_interval=15)
+                stage=Stage.FRESH_PROVISIONING, progress_interval=15)
         verify_installed_files()
         require_fixed_units_loaded()
         unit_identity_checks()
@@ -3172,11 +3173,11 @@ def main() -> int:
             "target_creator": "systemd RuntimeDirectory before namespace setup",
         }, sort_keys=True, separators=(",", ":")), flush=True)
         escape_evidence = create_escape_sentinel(workspace_path)
-        with _timed_ci_stage("acceptance_checks") as stage_timer:
+        with _timed_ci_stage(Stage.ACCEPTANCE_CHECKS) as stage_timer:
             invoke_shared_acceptance(sha, reporter=stage_timer)
         verify_workspace_startup_post()
         verify_guest_cannot_read_escape()
-        with _timed_ci_stage("forced_stop_recovery") as stage_timer:
+        with _timed_ci_stage(Stage.FORCED_STOP_RECOVERY) as stage_timer:
             force_systemd_fallback(installed_root, reporter=stage_timer)
     except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation
         failure = error
@@ -3186,9 +3187,9 @@ def main() -> int:
     finally:
         if start_attempted and installed_root is not None:
             try:
-                with _timed_ci_stage("final_cleanup") as stage_timer:
+                with _timed_ci_stage(Stage.FINAL_CLEANUP) as stage_timer:
                     invoke_lab(installed_root, "down", 45, reporter=stage_timer,
-                               stage="final_cleanup")
+                               stage=Stage.FINAL_CLEANUP)
                     assert_stopped()
                     remove_escape_sentinel(escape_evidence)
                     remove_disposable_workspace()
