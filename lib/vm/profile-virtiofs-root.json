@@ -12,7 +12,6 @@
     "/usr/bin/newuidmap",
     "/usr/bin/newgidmap"
   ],
-  "namespace_helper_login_defs": "GRANT_AUX_GROUP_SUBIDS yes\n",
   "dependency_resolver": "/usr/bin/ldd",
   "required_directories": [
     "/dev",

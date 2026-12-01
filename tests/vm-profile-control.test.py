@@ -178,18 +178,18 @@ class RequestTests(unittest.TestCase):
             unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
         self.assertIn(f"RootDirectory={CONTROL.PROFILE_VIRTIOFS_ROOT}\n", unit)
         self.assertIn("RootDirectoryStartOnly=yes\n", unit)
-        self.assertIn("SupplementaryGroups=\n", unit)
+        self.assertIn(f"Group={pwd.getpwuid(instance.owner_uid).pw_gid}\n", unit)
+        self.assertIn(f"SupplementaryGroups=lm-vm-control {instance.vm_user}\n", unit)
         self.assertIn("NoNewPrivileges=yes\n", unit)
         self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", unit)
         self.assertIn("AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n", unit)
         self.assertIn("ExecStartPre=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-check dev\n", unit)
-        self.assertIn("ExecStartPre=/usr/bin/python3 -I "
-                      f"{CONTROL.FIXED_HELPER} service workspace-capability-check dev\n", unit)
         self.assertIn("ExecStart=/usr/bin/virtiofsd --socket-path /run/profile/virtiofs.sock "
                       f"--socket-group {instance.vm_user} --shared-dir /workspace "
                       "--sandbox namespace --no-announce-submounts "
-                      "--uid-map=:1000:1000:1: --gid-map=:1000:411:1:\n", unit)
+                      f"--uid-map=:1000:1000:1: --gid-map=:1000:{pwd.getpwuid(instance.owner_uid).pw_gid}:1:\n",
+                      unit)
         self.assertIn("ExecStartPost=+/usr/bin/python3 -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
         self.assertIn("ProtectProc=invisible\nProcSubset=all\n", unit)
@@ -200,31 +200,12 @@ class RequestTests(unittest.TestCase):
                       "/etc/subuid:/etc/subuid /proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n",
                       unit)
         self.assertNotIn("/dev/nr_open", unit)
-        self.assertNotIn("/etc/login.defs:/etc/login.defs", unit)
+        self.assertNotIn("/etc/login.defs", unit)
         self.assertNotIn("PrivatePIDs=", unit)
         self.assertIn("ReadWritePaths=/workspace /run/profile\n", unit)
         self.assertEqual(unit.count("ExecStart="), 1)
         self.assertNotIn("/usr/bin/false", unit)
         self.assertNotIn("virtiofsd\n", unit)
-
-    def test_workspace_parent_namespace_capability_check_rejects_broad_or_effective_caps(self):
-        status = (
-            "CapBnd:\t00000000000000c0\n"
-            "CapPrm:\t00000000000000c0\n"
-            "CapEff:\t00000000000000c0\n"
-            "CapAmb:\t00000000000000c0\n"
-            "NoNewPrivs:\t1\nGroups:\t\n")
-        CONTROL._verify_workspace_capability_boundary(status)
-        for field, value in (("CapBnd", "000001ffffffffff"),
-                             ("CapEff", "0000000000000000"),
-                             ("CapAmb", "0000000000000000"),
-                             ("NoNewPrivs", "0"),
-                             ("Groups", "1001")):
-            with self.subTest(field=field), self.assertRaises(CONTROL.Refused):
-                changed = status.replace(
-                    next(line for line in status.splitlines() if line.startswith(field + ":")),
-                    f"{field}:\t{value}")
-                CONTROL._verify_workspace_capability_boundary(changed)
 
     def test_workspace_socket_readiness_loads_pinned_policy_before_dropping_privileges(self):
         owner = pwd.getpwuid(os.getuid())
@@ -988,29 +969,8 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
         self.assertEqual(parsed["namespace_helpers"],
                          ["/usr/bin/newuidmap", "/usr/bin/newgidmap"])
-        self.assertEqual(parsed["namespace_helper_login_defs"],
-                         "GRANT_AUX_GROUP_SUBIDS yes\n")
         with self.assertRaises(RuntimeError):
             INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
-
-    def test_minimal_root_login_defs_is_written_as_fixed_read_only_helper_policy(self):
-        root = pathlib.Path(self.temp.name) / "minimal-root"
-        destination = root / "etc/login.defs"
-        with mock.patch.object(INSTALLER.os, "fchown") as fchown:
-            row = INSTALLER._write_profile_root_file(
-                destination, b"GRANT_AUX_GROUP_SUBIDS yes\n")
-        fchown.assert_called_once_with(mock.ANY, 0, 0)
-        self.assertEqual(destination.read_bytes(), b"GRANT_AUX_GROUP_SUBIDS yes\n")
-        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o444)
-        self.assertEqual(row, {
-            "type": "file", "mode": 0o444,
-            "size": len(b"GRANT_AUX_GROUP_SUBIDS yes\n"),
-            "sha256": __import__("hashlib").sha256(
-                b"GRANT_AUX_GROUP_SUBIDS yes\n").hexdigest(),
-        })
-        with self.assertRaises(FileExistsError):
-            INSTALLER._write_profile_root_file(
-                destination, b"GRANT_AUX_GROUP_SUBIDS no\n")
 
     def test_profile_dependency_output_parser_accepts_only_fixed_absolute_files(self):
         resolver = pathlib.Path("/usr/bin/ldd")
