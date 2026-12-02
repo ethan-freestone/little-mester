@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -66,6 +67,9 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             "profile_control_core_runtime", "profile_control_vm_instance",
             "profile_control_parent_provision", "profile_control_provision_runtime",
             "profile_control_qemu_runtime", "parent_executable_policy",
+            f"profile_control_workspace_policy_{getattr(self, 'sha', '')}",
+            f"profile_control_system_vm_lifecycle_{getattr(self, 'sha', '')}",
+            "system_vm_instance_policy", "system_vm_stage_reporting",
             f"profile_smoke_runtime_manifest_{id(self)}",
             f"profile_smoke_owner_acceptance_{id(self)}",
         ):
@@ -390,6 +394,91 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                          "sudoers/little-mester-vm-profile-control"):
             self.assertEqual(stat.S_IMODE(os.stat(runtime / relative).st_mode), 0o444)
             self.assertEqual(rows[relative]["git_mode"], "100644")
+
+        # Compose the installed helper's real workspace preflight and its later
+        # pinned system-vm import against the very same worker-installed tree.
+        # Host mounts/accounts/systemd are seams here; both production entrypoint
+        # dispatch and the strict runtime verifier remain live.
+        owner_uid = max(os.getuid(), 1)
+        vm_gid = os.getgid()
+        instance = SimpleNamespace(
+            kind="profile", runtime_sha=self.sha, owner_uid=owner_uid, vm_gid=vm_gid,
+            workspace_unit="little-mester-ci-profile-workspace.service")
+        mapping = {
+            "state": "ready", "owner_uid": owner_uid,
+            "runtime": {"sha": self.sha, "manifest_sha256": consumer_digest},
+            "base": {
+                "source_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+                "manifest_sha256": helper.PROFILE_BASE_MANIFEST,
+            },
+            "workspace": {"path": "/workspace", "device": 1, "inode": 1},
+        }
+        original_core = helper._core
+
+        def prestart_core():
+            core = original_core()
+            core._instance_policy()
+            core.load_mapping = lambda _name, **_kwargs: (mapping, instance)
+            return core
+
+        original_workspace_policy = helper._workspace_policy
+
+        def prestart_workspace_policy(profile):
+            policy = original_workspace_policy(profile)
+            policy.verify_profile_share = lambda *_args, **_kwargs: None
+            policy._mount_context = lambda _path: {"is_exact_mountpoint": True}
+            return policy
+
+        runtime_directory_info = os.stat_result((
+            stat.S_IFDIR | 0o2710, 1, 1, 2, owner_uid, vm_gid, 0, 0, 0, 0))
+        real_lstat = os.lstat
+
+        def prestart_lstat(path, *args, **kwargs):
+            if os.fspath(path) == "/run/profile":
+                return runtime_directory_info
+            return real_lstat(path, *args, **kwargs)
+
+        def null_fd(*_args, **_kwargs):
+            return os.open(os.devnull, os.O_RDONLY)
+
+        previous_dont_write_bytecode = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = False
+            with (mock.patch.object(helper, "_runtime_root", return_value=runtime.parent),
+                  mock.patch.object(helper, "_check_protected_ancestry"),
+                  mock.patch.object(helper.os, "stat", side_effect=protected_stat),
+                  mock.patch.object(helper.os, "fstat", side_effect=protected_fstat),
+                  mock.patch.object(helper.os, "lstat", side_effect=prestart_lstat),
+                  mock.patch.object(helper.os, "geteuid", return_value=0),
+                  mock.patch.object(helper, "_take_maintenance_lock", side_effect=null_fd),
+                  mock.patch.object(helper, "_take_code_lock", side_effect=null_fd),
+                  mock.patch.object(helper, "_take_sha_lock", side_effect=null_fd),
+                  mock.patch.object(helper, "_core", side_effect=prestart_core),
+                  mock.patch.object(helper, "_verify_profile_accounts"),
+                  mock.patch.object(helper, "_verify_profile_virtiofs_root"),
+                  mock.patch.object(helper, "_verify_unit_bytes"),
+                  mock.patch.object(helper, "_expected_unit_text", return_value=b""),
+                  mock.patch.object(helper, "_verify_workspace_dropin"),
+                  mock.patch.object(helper, "_expected_workspace_dropin", return_value=b""),
+                  mock.patch.object(helper, "_workspace_policy",
+                                    side_effect=prestart_workspace_policy)):
+                self.assertEqual(
+                    helper.main(["service", "workspace-check", "ci-profile"]), 0)
+                self.assertTrue(sys.dont_write_bytecode)
+
+                # A separate systemd command starts a fresh interpreter. Reset
+                # the flag to prove that dispatch itself sets it before loading
+                # system-vm.py and its module-scope pinned dependencies.
+                sys.dont_write_bytecode = False
+                with mock.patch.object(
+                        helper, "_service_qemu",
+                        side_effect=lambda _name: helper._system_vm(instance)):
+                    self.assertEqual(helper.main(["service", "qemu", "ci-profile"]), 2)
+                self.assertTrue(sys.dont_write_bytecode)
+                self.assertEqual(helper._runtime_manifest(self.sha), consumer_digest)
+                self.assertFalse(any(runtime.rglob("__pycache__")))
+        finally:
+            sys.dont_write_bytecode = previous_dont_write_bytecode
 
     def test_installed_extensionless_helper_loads_its_complete_fixed_dependency_closure(self):
         helper = self._load_installed_helper()

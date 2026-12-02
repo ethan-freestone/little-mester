@@ -27,6 +27,50 @@ SPEC.loader.exec_module(PROFILE)
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
+    def test_workspace_prestart_diagnostic_rechecks_host_visible_runtime(self):
+        sha = "a" * 40
+        lines = []
+        failure = PROFILE.OWNER_ACCEPTANCE.GateError(
+            "BLOCKED", "installation directory inventory differs: "
+            "path='/srv/runtime/lib/vm/__pycache__' observed[uid=0 gid=0 mode=0755]")
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 1, b"", f"{failure}\n".encode())) as run):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("profile_runtime_host_recheck=FAIL", lines[0])
+        self.assertIn("lib/vm/__pycache__", lines[0])
+        self.assertIn("uid=0 gid=0 mode=0755", lines[0])
+        self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        self.assertEqual(run.call_args.kwargs["output_limit"], 8192)
+
+        lines.clear()
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 0, f"/srv/runtime/{sha}\n".encode(), b""))):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(lines, [
+            f"profile_runtime_host_recheck=PASS sha={sha} path=/srv/runtime/{sha}"])
+
+        lines.clear()
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                side_effect=subprocess.TimeoutExpired([], 15))):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(lines, [
+            "profile_runtime_host_recheck=unavailable error=TimeoutExpired"])
+
     def test_run_retains_command_exit_and_separate_captured_streams(self):
         completed = subprocess.CompletedProcess(
             ["/usr/bin/example"], 19, b"stdout evidence\n", b"stderr evidence\n")

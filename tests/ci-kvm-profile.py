@@ -60,6 +60,8 @@ def load_module(name: str, path: pathlib.Path):
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
 PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-install")
+OWNER_ACCEPTANCE = load_module(
+    "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
@@ -432,6 +434,67 @@ def load_qualification_instance(name: str, owner_uid: int, sha: str):
     require(mapping.get("runtime", {}).get("sha") == sha,
             "qualification profile mapping differs from the candidate runtime SHA")
     return mapping, instance
+
+
+def verify_profile_runtime_checkpoint(stage: str, sha: str) -> pathlib.Path:
+    """Re-run the owner-side exact installed-tree verifier at lifecycle edges."""
+    runtime = OWNER_ACCEPTANCE.verify_install(REPO, sha, CI_INSTALL_PREFIX)
+    require(runtime.name == sha,
+            "owner-side runtime verification returned a different installed SHA")
+    print(f"profile_runtime_tree=PASS checkpoint={stage} sha={sha}", flush=True)
+    return runtime
+
+
+def append_profile_runtime_host_recheck(lines: list[str]) -> None:
+    """Record the host-visible tree after workspace prestart refusal, if any."""
+    if PROFILE_QUALIFICATION_PHASE not in {
+            Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value,
+            Stage.PROFILE_VM_START_READINESS.value}:
+        return
+    sha = os.environ.get("GITHUB_SHA", "")
+    if not SHA_RE.fullmatch(sha):
+        lines.append("profile_runtime_host_recheck=unavailable reason=invalid-candidate-sha")
+        return
+    verifier = """\
+import importlib.machinery, importlib.util, pathlib, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("profile_runtime_host_recheck", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+if spec is None or spec.loader is None:
+    raise SystemExit("owner verifier could not be loaded")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+try:
+    runtime = module.verify_install(pathlib.Path(sys.argv[2]), sys.argv[3],
+                                    pathlib.Path(sys.argv[4]))
+except Exception as error:
+    print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+print(runtime)
+"""
+    try:
+        result = STAGE_REPORTING.run_process(
+            ["/usr/bin/python3", "-I", "-c", verifier,
+             str(REPO / "tools/vm-owner-acceptance"), str(REPO), sha,
+             str(CI_INSTALL_PREFIX)],
+            timeout=15, capture=True, stream=False, output_limit=8192,
+            env=OWNER_ACCEPTANCE.clean_env())
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        lines.append(f"profile_runtime_host_recheck=unavailable error={type(error).__name__}")
+        return
+    if result.returncode:
+        raw_detail = result.stderr or result.stdout
+        if isinstance(raw_detail, bytes):
+            raw_detail = raw_detail.decode("utf-8", "replace")
+        detail = SINGLETON_CI.sanitize_diagnostic_output(raw_detail or "")
+        detail = detail.replace("\r", " ").replace("\n", " ")[:2048]
+        lines.append(f"profile_runtime_host_recheck=FAIL sha={sha} detail={detail or '[empty]'}")
+    else:
+        raw_runtime = result.stdout
+        if isinstance(raw_runtime, bytes):
+            raw_runtime = raw_runtime.decode("utf-8", "replace")
+        runtime = SINGLETON_CI.sanitize_diagnostic_output((raw_runtime or "").strip())
+        lines.append(f"profile_runtime_host_recheck=PASS sha={sha} path={runtime or '[empty]'}")
 
 
 def create_workspace_marker(workspace: pathlib.Path, *, name: str,
@@ -1315,6 +1378,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         message = message.replace("\r", " ").replace("\n", " ")[:512]
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
+    append_profile_runtime_host_recheck(lines)
     append_last_command_diagnostics(lines)
     if not PROFILE_STARTED and failure is not None:
         lines.append("profile_startup_evidence=profile-not-started")
@@ -1526,6 +1590,7 @@ def qualification() -> None:
                 "signed common install did not publish the protected minimal virtiofs root")
         CONTROL._verify_profile_virtiofs_root()
         print("profile_workspace_root=PASS signed_recipe=true root_read_only=true", flush=True)
+        verify_profile_runtime_checkpoint("after-control-install", sha)
 
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
                "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
@@ -1547,6 +1612,7 @@ def qualification() -> None:
                 == 64 * 1024**3,
                 "named profile did not publish a ready mapping pinned to the exact candidate")
         print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB", flush=True)
+        verify_profile_runtime_checkpoint("after-profile-provisioning", sha)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
 
         # Independently start the installed workspace unit first. The protected
@@ -1555,6 +1621,7 @@ def qualification() -> None:
         PROFILE_STARTED = True
         PROFILE_QUALIFICATION_PHASE = "profile_workspace_unit_only_prepare"
         prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+        verify_profile_runtime_checkpoint("before-workspace-unit-start", sha)
         qemu_before = SINGLETON_CI.service_state(instance.vm_unit)
         require(qemu_before.get("ActiveState") in ("inactive", "failed")
                 and qemu_before.get("MainPID") == "0",

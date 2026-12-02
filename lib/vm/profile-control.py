@@ -618,9 +618,28 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
                 except OSError as error:
                     raise Refused("pinned profile runtime changed during inventory") from error
                 if stat.S_ISDIR(info.st_mode):
-                    if (relative not in PROFILE_RUNTIME_DIRECTORIES or info.st_uid != 0
-                            or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o755):
-                        raise Refused("pinned profile runtime has an unexpected or unsafe directory")
+                    failures = []
+                    if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                        failures.append("not-in-inventory")
+                    if info.st_uid != 0:
+                        failures.append("uid")
+                    if info.st_gid != 0:
+                        failures.append("gid")
+                    if stat.S_IMODE(info.st_mode) != 0o755:
+                        failures.append("mode")
+                    if failures:
+                        diagnostic_path = ascii(relative)
+                        if len(diagnostic_path) > 512:
+                            diagnostic_path = ascii(relative[:128])[:-1] + "...' (truncated)"
+                        expected = "type=directory uid=0 gid=0 mode=0755"
+                        if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                            expected = "absent (not in fixed directory inventory); " + expected
+                        raise Refused(
+                            "pinned profile runtime directory differs: "
+                            f"path={diagnostic_path} failed={','.join(failures)} "
+                            f"observed[type={stat.filemode(info.st_mode)} uid={info.st_uid} "
+                            f"gid={info.st_gid} mode={stat.S_IMODE(info.st_mode):04o} "
+                            f"dev={info.st_dev} ino={info.st_ino}] expected[{expected}]")
                     try:
                         child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                                            | os.O_CLOEXEC, dir_fd=directory_fd)

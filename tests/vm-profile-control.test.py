@@ -159,6 +159,38 @@ class RuntimeInventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
                     CONTROL._runtime_manifest(sha)
 
+    def test_runtime_manifest_directory_refusal_reports_path_metadata_and_predicate(self):
+        sha = "f" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-directory-diagnostic-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            unexpected = tree / "lib/vm/__pycache__"
+            unexpected.mkdir(mode=0o755)
+            unexpected.chmod(0o755)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                with self.assertRaises(CONTROL.Refused) as refused:
+                    CONTROL._runtime_manifest(sha)
+                message = str(refused.exception)
+                self.assertIn("path='lib/vm/__pycache__'", message)
+                self.assertIn("failed=not-in-inventory", message)
+                self.assertIn("observed[type=drwxr-xr-x uid=0 gid=0 mode=0755", message)
+                self.assertIn("expected[absent (not in fixed directory inventory); "
+                              "type=directory uid=0 gid=0 mode=0755]", message)
+
+                unexpected.rmdir()
+                allowed = tree / "lib"
+                allowed.chmod(0o700)
+                with self.assertRaises(CONTROL.Refused) as refused:
+                    CONTROL._runtime_manifest(sha)
+                message = str(refused.exception)
+                self.assertIn("path='lib'", message)
+                self.assertIn("failed=mode", message)
+                self.assertIn("observed[type=drwx------ uid=0 gid=0 mode=0700", message)
+                self.assertIn("expected[type=directory uid=0 gid=0 mode=0755]", message)
+
     def test_inventory_marks_references_legacy_and_corrupt_trees_without_pruning(self):
         sha, legacy, corrupt = "b" * 40, "c" * 40, "d" * 40
         with tempfile.TemporaryDirectory(prefix="lm-runtime-inventory-") as temporary:
