@@ -93,6 +93,10 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?im)\b(password|passwd|token|secret|authorization|api[_-]?key|private[_-]?key|"
     r"ssh[_-]?key|host[_-]?key|identity)"
     r"\b(\s*[=:]\s*)(?:\".*?\"|'.*?'|[^\r\n,;]*)", re.DOTALL)
+_SENSITIVE_OUTPUT_FIELD = re.compile(
+    r"(?i)^\s*(?:auth|authorization|password|passwd|token|secret|credential|api[_-]?key|"
+    r"private[_-]?key|ssh[_-]?key|host[_-]?key|identity)\s*[:=]")
+_PRIVATE_PROTOCOL_MARKER = re.compile(r"(?i)\bKVM_PERSISTENCE_CREATE_AUTHENTICATED\b")
 _OTHER_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")
 _SSH_PUBLIC_KEY = re.compile(
     r"(?m)\bssh-(?:ed25519|rsa|ecdsa-[A-Za-z0-9-]+)\s+"
@@ -119,7 +123,12 @@ def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) ->
     text = _GITHUB_FINE_GRAINED_TOKEN.sub("[REDACTED TOKEN]", text)
     text = _OTHER_TOKEN.sub("[REDACTED TOKEN]", text)
     text = _SECRET_ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if (stripped and not _SENSITIVE_OUTPUT_FIELD.match(stripped)
+                and not _PRIVATE_PROTOCOL_MARKER.search(stripped)):
+            lines.append(stripped)
     joined = "\n".join(lines)
     encoded = joined.encode("utf-8", "replace")
     if len(encoded) <= limit:

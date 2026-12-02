@@ -2431,6 +2431,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             "REFUSED: profile workspace unit has unsafe identity or privilege state before QEMU",
             "PermissionError: [Errno 13] Permission denied while reading the profile map",
             "Authorization: Bearer bearer-secret-value",
+            "KVM_PERSISTENCE_CREATE_AUTHENTICATED",
             'password="two words containing a secret"',
             "token='first line\nsecond secret line'",
             ("-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-key-bytes\n"
@@ -2443,6 +2444,8 @@ class HostedSystemUnitTests(unittest.TestCase):
                        "second secret line", "private-key-bytes", "A" * 48,
                        "sk-" + "x" * 32):
             self.assertNotIn(secret, sanitized)
+        self.assertNotIn("Authorization:", sanitized)
+        self.assertNotIn("KVM_PERSISTENCE_CREATE_AUTHENTICATED", sanitized)
         self.assertIn("REFUSED: profile workspace unit has unsafe identity", sanitized)
         self.assertIn("PermissionError: [Errno 13] Permission denied", sanitized)
         self.assertIn("[REDACTED PRIVATE KEY BLOCK]", sanitized)
