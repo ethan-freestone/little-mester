@@ -96,6 +96,9 @@ _SECRET_ASSIGNMENT = re.compile(
 _SENSITIVE_OUTPUT_FIELD = re.compile(
     r"(?i)^\s*(?:auth|authorization|password|passwd|token|secret|credential|api[_-]?key|"
     r"private[_-]?key|ssh[_-]?key|host[_-]?key|identity)\s*[:=]")
+_SSH_AUTH_FAILURE = re.compile(
+    r"(?i)^\s*permission denied\s+\((?:publickey|password|keyboard-interactive|"
+    r"gssapi-with-mic|hostbased|none)(?:,[a-z0-9-]+)*\)\.?\s*$")
 _PRIVATE_PROTOCOL_MARKER = re.compile(r"(?i)\bKVM_PERSISTENCE_CREATE_AUTHENTICATED\b")
 _OTHER_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")
 _SSH_PUBLIC_KEY = re.compile(
@@ -127,6 +130,7 @@ def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) ->
     for line in text.splitlines():
         stripped = line.strip()
         if (stripped and not _SENSITIVE_OUTPUT_FIELD.match(stripped)
+                and not _SSH_AUTH_FAILURE.match(stripped)
                 and not _PRIVATE_PROTOCOL_MARKER.search(stripped)):
             lines.append(stripped)
     joined = "\n".join(lines)
