@@ -3207,6 +3207,9 @@ def _cleanup_workspace_socket(instance) -> None:
                         or current.st_nlink != 1):
                     raise Refused("profile workspace socket changed during stale cleanup")
                 if pid_info is not None:
+                    if pid_fd is None:
+                        raise Refused(
+                            "profile workspace pid-file descriptor disappeared during stale cleanup")
                     try:
                         current_pid = os.stat(
                             pid_name, dir_fd=directory_fd, follow_symlinks=False)
