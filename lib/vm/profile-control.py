@@ -1255,8 +1255,43 @@ def _system_account_absent(name: str) -> None:
     raise Refused(f"preserving pre-existing profile group: {name}")
 
 
-def _profile_account_marker(profile: str, role: str) -> str:
-    return f"little-mester-profile:{profile}:{role}"
+def _profile_account_marker(owner_uid: int, profile: str, role: str) -> str:
+    if type(owner_uid) is not int or owner_uid <= 0 or role not in ("vm", "proxy"):
+        raise Refused("profile account identity is invalid")
+    return f"little-mester-vm-profile-v1/{owner_uid}/{profile}/{role}"
+
+
+def _verify_profile_account_identity(name: str, uid: int, gid: int,
+                                     home: str, marker: str, *,
+                                     allow_blank_marker: bool = False
+                                     ) -> tuple[pwd.struct_passwd, grp.struct_group]:
+    """Require the complete private service-account identity from NSS."""
+    try:
+        user = pwd.getpwnam(name)
+    except (KeyError, OSError) as error:
+        raise Refused("profile service account identity is unavailable from NSS") from error
+    if user.pw_gecos != marker and not (allow_blank_marker and user.pw_gecos == ""):
+        raise Refused("profile service account marker is foreign")
+    try:
+        uid_user = pwd.getpwuid(uid)
+        group = grp.getgrnam(name)
+        gid_group = grp.getgrgid(gid)
+        primary_users = [item.pw_name for item in pwd.getpwall() if item.pw_gid == gid]
+        groups = grp.getgrall()
+        gids = os.getgrouplist(user.pw_name, user.pw_gid)
+    except (KeyError, OSError) as error:
+        raise Refused("profile service account identity is unavailable from NSS") from error
+    if (user.pw_name != name or user.pw_uid != uid or uid_user.pw_name != name
+            or user.pw_gid != gid or group.gr_name != name or group.gr_gid != gid
+            or gid_group.gr_name != name or not 1 <= uid < 1000 or not 1 <= gid < 1000
+            or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != home):
+        raise Refused("profile service account differs from its protected identity")
+    if (primary_users != [name] or group.gr_mem
+            or not isinstance(gids, list) or any(type(value) is not int for value in gids)
+            or set(gids) != {gid}
+            or any(name in item.gr_mem and item.gr_name != name for item in groups)):
+        raise Refused("profile service account has foreign primary or supplementary group use")
+    return user, group
 
 
 def _create_account(name: str, home: pathlib.Path, *, marker: str) -> tuple[int, int]:
@@ -1265,16 +1300,16 @@ def _create_account(name: str, home: pathlib.Path, *, marker: str) -> tuple[int,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    timeout=20, check=True)
     group = grp.getgrnam(name)
-    subprocess.run(["/usr/sbin/useradd", "--system", "--no-create-home", "--home-dir",
-                    str(home), "--shell", "/usr/sbin/nologin", "--comment", marker,
+    subprocess.run(["/usr/sbin/useradd", "--system", "--no-create-home",
+                    "--no-log-init", "--home-dir", str(home),
+                    "--shell", "/usr/sbin/nologin", "--comment", marker,
                     "--gid", name, name],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=20, check=True)
-    user = pwd.getpwnam(name)
-    if (user.pw_uid == 0 or user.pw_uid >= 1000 or user.pw_gid != group.gr_gid
-            or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != str(home)
-            or user.pw_gecos != marker):
-        raise Refused("generated profile service identity differs from the fixed account policy")
+    user, verified_group = _verify_profile_account_identity(
+        name, pwd.getpwnam(name).pw_uid, group.gr_gid, str(home), marker)
+    if verified_group.gr_gid != group.gr_gid:
+        raise Refused("generated profile service group changed during account creation")
     return user.pw_uid, group.gr_gid
 
 
@@ -2539,10 +2574,10 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
 
     vm_uid, vm_gid = _create_account(
         provisional.vm_user, provisional.vm_state,
-        marker=_profile_account_marker(name, "vm"))
+        marker=_profile_account_marker(caller_uid, name, "vm"))
     proxy_uid, proxy_gid = _create_account(
         provisional.proxy_user, pathlib.Path("/var/empty"),
-        marker=_profile_account_marker(name, "proxy"))
+        marker=_profile_account_marker(caller_uid, name, "proxy"))
     instance = _instance(name, caller_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
                          ssh_port=ssh_port,
                          proxy_uid=proxy_uid, proxy_gid=proxy_gid)
@@ -2650,10 +2685,16 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
 
 
 def _load_profile(name: str, *, owner_uid: int | None = None,
-                  verify_runtime: bool = True, require_ready: bool = True):
+                  verify_runtime: bool = True, require_ready: bool = True,
+                  allow_blank_account_marker: bool = False):
     core = _core()
     mapping, instance = core.load_mapping(
         name, expected_owner_uid=owner_uid, require_ready=require_ready)
+    if mapping["state"] != "removing":
+        if allow_blank_account_marker:
+            _verify_profile_accounts(mapping, allow_blank_marker=True)
+        else:
+            _verify_profile_accounts(mapping)
     if (mapping["base"]["source_sha256"] != _provision().IMAGE_SHA256
             or mapping["base"]["manifest_sha256"] != PROFILE_BASE_MANIFEST):
         raise Refused("profile mapping does not identify the fixed approved-base manifest")
@@ -3528,20 +3569,15 @@ def _fsync_directory(path: pathlib.Path) -> None:
         os.close(fd)
 
 
-def _verify_profile_accounts(mapping: dict) -> None:
+def _verify_profile_accounts(mapping: dict, *, allow_blank_marker: bool = False) -> None:
     for role in ("vm", "proxy"):
         record = mapping["accounts"][role]
-        try:
-            user = pwd.getpwnam(record["name"])
-            group = grp.getgrnam(record["name"])
-        except KeyError as error:
-            raise Refused(f"profile {role} account/group is unavailable") from error
         expected_home = (str(STATE_ROOT / mapping["name"] / "vm")
                          if role == "vm" else "/var/empty")
-        if (user.pw_uid != record["uid"] or user.pw_gid != record["gid"]
-                or group.gr_gid != record["gid"] or user.pw_shell != "/usr/sbin/nologin"
-                or user.pw_dir != expected_home or user.pw_uid == 0):
-            raise Refused(f"profile {role} account/group identity differs from its mapping")
+        _verify_profile_account_identity(
+            record["name"], record["uid"], record["gid"], expected_home,
+            _profile_account_marker(mapping["owner_uid"], mapping["name"], role),
+            allow_blank_marker=allow_blank_marker)
 
 
 def _verify_reset_layout(mapping: dict, instance) -> None:
@@ -4491,47 +4527,26 @@ def _remove_state_directories(mapping: dict, instance, stage: pathlib.Path) -> N
         pass
 
 
-def _verify_removal_account(mapping: dict, instance, role: str, *, marker_only: bool) -> None:
+def _verify_removal_account(mapping: dict, instance, role: str, *, marker_only: bool,
+                            allow_blank_marker: bool = True) -> None:
     record = mapping["accounts"][role]
-    marker = _profile_account_marker(mapping["name"], role)
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
     expected_home = str(instance.vm_state) if role == "vm" else "/var/empty"
     try:
-        user = pwd.getpwnam(record["name"])
+        pwd.getpwnam(record["name"])
     except KeyError:
         if marker_only:
             raise Refused(f"profile {role} account disappeared before its removal intent")
         return
-    try:
-        group = grp.getgrnam(record["name"])
-    except KeyError as error:
-        raise Refused(f"profile {role} group disappeared before account cleanup") from error
-    if (user.pw_uid != record["uid"] or user.pw_gid != record["gid"]
-            or user.pw_dir != expected_home or user.pw_shell != "/usr/sbin/nologin"
-            or group.gr_gid != record["gid"] or user.pw_uid < 1 or user.pw_uid >= 1000
-            or user.pw_gid < 1 or user.pw_gid >= 1000):
-        raise Refused(f"profile {role} account/group differs from its protected identity")
-    if user.pw_gecos not in ("", marker):
-        raise Refused(f"profile {role} account marker is foreign")
-    try:
-        uid_user = pwd.getpwuid(record["uid"])
-    except KeyError:
-        uid_user = None
-    if uid_user is not None and uid_user.pw_name != record["name"]:
-        raise Refused(f"profile {role} service UID has been reassigned")
-    users_of_gid = [item.pw_name for item in pwd.getpwall() if item.pw_gid == record["gid"]]
-    if users_of_gid != [record["name"]]:
-        raise Refused(f"profile {role} service GID is used by another account")
-    if set(group.gr_mem) - {record["name"]}:
-        raise Refused(f"profile {role} service group has foreign members")
-    for other in grp.getgrall():
-        if record["name"] in other.gr_mem and other.gr_name != record["name"]:
-            raise Refused(f"profile {role} service account belongs to a foreign group")
+    _verify_profile_account_identity(
+        record["name"], record["uid"], record["gid"], expected_home, marker,
+        allow_blank_marker=allow_blank_marker)
 
 
 def _mark_removal_account(mapping: dict, instance, role: str) -> None:
     _verify_removal_account(mapping, instance, role, marker_only=True)
     record = mapping["accounts"][role]
-    marker = _profile_account_marker(mapping["name"], role)
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
     user = pwd.getpwnam(record["name"])
     if user.pw_gecos == marker:
         return
@@ -4543,7 +4558,8 @@ def _mark_removal_account(mapping: dict, instance, role: str) -> None:
         stderr=subprocess.DEVNULL, timeout=20, check=False)
     if result.returncode:
         raise Refused(f"could not mark the verified generated {role} service account")
-    _verify_removal_account(mapping, instance, role, marker_only=True)
+    _verify_removal_account(mapping, instance, role, marker_only=True,
+                            allow_blank_marker=False)
 
 
 def _remove_service_user(mapping: dict, instance, role: str) -> None:
@@ -4552,8 +4568,10 @@ def _remove_service_user(mapping: dict, instance, role: str) -> None:
         user = pwd.getpwnam(record["name"])
     except KeyError:
         return
-    _verify_removal_account(mapping, instance, role, marker_only=False)
-    if user.pw_gecos != _profile_account_marker(mapping["name"], role):
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
+    _verify_removal_account(mapping, instance, role, marker_only=False,
+                            allow_blank_marker=False)
+    if user.pw_gecos != marker:
         raise Refused(f"profile {role} account lacks its durable removal marker")
     result = subprocess.run(["/usr/sbin/userdel", record["name"]],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -4715,7 +4733,7 @@ def _remove_profile(name: str, caller_uid: int) -> None:
         if mapping["state"] in ("ready", "unprovisioned") or empty_install:
             if not empty_install:
                 _require_profile_units_stopped(instance)
-            _verify_profile_accounts(mapping)
+            _verify_profile_accounts(mapping, allow_blank_marker=True)
             if empty_install:
                 _verify_empty_fresh_install_layout(mapping, instance)
                 unit_files = _capture_profile_unit_files(
@@ -5080,6 +5098,7 @@ def _resume_profile_reprovision(mapping: dict, instance, *, core=None) -> None:
     if (mapping["state"] != "installing" or transaction["operation"] != "install"
             or transaction["mode"] != "reprovision"):
         raise Refused("profile does not contain an explicit reprovision transaction")
+    _verify_profile_accounts(mapping)
     transaction_id = transaction["transaction_id"]
     stage = instance.state_root / f".reprovision-{transaction_id}"
     _verify_reprovision_layout(mapping, instance, stage)
@@ -5316,10 +5335,15 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     if operation == "remove":
         _remove_profile(name, caller_uid)
         return 0
-    core, mapping, instance = _load_profile(
-        name, owner_uid=caller_uid,
-        verify_runtime=operation not in ("status", "down"),
-        require_ready=operation != "status")
+    if operation == "down":
+        core, mapping, instance = _load_profile(
+            name, owner_uid=caller_uid, verify_runtime=False,
+            require_ready=True, allow_blank_account_marker=True)
+    else:
+        core, mapping, instance = _load_profile(
+            name, owner_uid=caller_uid,
+            verify_runtime=operation != "status",
+            require_ready=operation != "status")
     if operation == "status" and mapping["state"] not in ("ready", "unprovisioned"):
         raise Refused("named profile has an incomplete lifecycle transaction")
     unit_states = {unit: _systemd_state(unit) for unit in (

@@ -1628,9 +1628,11 @@ class ProfileResetTests(unittest.TestCase):
 
             with (mock.patch.object(CONTROL, "_profile_provisioning_specs", return_value=[spec]),
                   mock.patch.object(CONTROL, "_verify_reprovision_layout"),
+                  mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts,
                   mock.patch.object(CONTROL, "_reset_profile_mapping_update", side_effect=publish),
                   contextlib.redirect_stdout(io.StringIO())):
                 CONTROL._resume_profile_reprovision(mapping, instance, core=object())
+            verify_accounts.assert_called_once_with(mapping)
             self.assertEqual(published[-1]["state"], "ready")
             self.assertIsNone(published[-1]["transaction"])
             self.assertEqual(published[-1]["provisioning"]["generation"], generation)
@@ -1783,20 +1785,87 @@ class ProfileRemovalTests(unittest.TestCase):
         cgroup.assert_called_once_with("/system.slice/dev-vm.service", unit="dev-vm.service")
 
     def test_created_service_account_has_an_exact_profile_role_marker(self):
-        marker = "little-mester-profile:dev:vm"
-        group = SimpleNamespace(gr_gid=501)
-        user = SimpleNamespace(pw_uid=501, pw_gid=501, pw_shell="/usr/sbin/nologin",
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
+        group = SimpleNamespace(gr_name="lmv-profile", gr_gid=501, gr_mem=[])
+        user = SimpleNamespace(pw_name="lmv-profile", pw_uid=501, pw_gid=501,
+                               pw_shell="/usr/sbin/nologin",
                                pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
                                pw_gecos=marker)
         with (mock.patch.object(CONTROL, "_system_account_absent"),
               mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
               mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.os, "getgrouplist", return_value=[501]),
               mock.patch.object(CONTROL.subprocess, "run") as run):
             self.assertEqual(CONTROL._create_account(
                 "lmv-profile", pathlib.Path(user.pw_dir), marker=marker), (501, 501))
         account_command = run.call_args_list[1].args[0]
         self.assertEqual(account_command[account_command.index("--comment") + 1], marker)
         self.assertNotIn("--create-home", account_command)
+        self.assertIn("--no-log-init", account_command)
+
+    def test_profile_account_marker_is_owner_bound_and_colon_free(self):
+        self.assertEqual(
+            CONTROL._profile_account_marker(205, "dev", "vm"),
+            "little-mester-vm-profile-v1/205/dev/vm")
+        self.assertEqual(
+            CONTROL._profile_account_marker(205, "dev", "proxy"),
+            "little-mester-vm-profile-v1/205/dev/proxy")
+        self.assertNotEqual(CONTROL._profile_account_marker(205, "dev", "vm"),
+                           CONTROL._profile_account_marker(206, "dev", "vm"))
+        with self.assertRaises(CONTROL.Refused):
+            CONTROL._profile_account_marker(True, "dev", "vm")
+
+    def test_ready_profile_load_verifies_existing_os_accounts(self):
+        base = {"source_sha256": "a" * 64,
+                "manifest_sha256": CONTROL.PROFILE_BASE_MANIFEST}
+        mapping = {"state": "ready", "base": base}
+        instance = SimpleNamespace(name="dev")
+        core = SimpleNamespace(load_mapping=mock.Mock(return_value=(mapping, instance)))
+        provision = SimpleNamespace(IMAGE_SHA256=base["source_sha256"])
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(CONTROL, "_provision", return_value=provision),
+              mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts):
+            self.assertEqual(CONTROL._load_profile("dev", verify_runtime=False),
+                             (core, mapping, instance))
+            verify_accounts.assert_called_once_with(mapping)
+            verify_accounts.reset_mock()
+            self.assertEqual(CONTROL._load_profile(
+                "dev", verify_runtime=False, allow_blank_account_marker=True),
+                (core, mapping, instance))
+            verify_accounts.assert_called_once_with(mapping, allow_blank_marker=True)
+
+    def test_profile_account_verification_rejects_nss_privilege_or_identity_drift(self):
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
+        home = str(CONTROL.STATE_ROOT / "dev" / "vm")
+        user = SimpleNamespace(pw_name="lmv-profile", pw_uid=501, pw_gid=502,
+                               pw_shell="/usr/sbin/nologin", pw_dir=home, pw_gecos=marker)
+        group = SimpleNamespace(gr_name="lmv-profile", gr_gid=502, gr_mem=[])
+
+        def verify(*, gids=(502,), reverse_user=user, all_users=(user,), gecos=marker):
+            current_user = SimpleNamespace(**{**vars(user), "pw_gecos": gecos})
+            with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=current_user),
+                  mock.patch.object(CONTROL.pwd, "getpwuid", return_value=reverse_user),
+                  mock.patch.object(CONTROL.pwd, "getpwall", return_value=list(all_users)),
+                  mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+                  mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
+                  mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+                  mock.patch.object(CONTROL.os, "getgrouplist", return_value=list(gids))):
+                CONTROL._verify_profile_account_identity(
+                    "lmv-profile", 501, 502, home, marker)
+
+        verify()
+        with self.assertRaisesRegex(CONTROL.Refused, "supplementary group"):
+            verify(gids=(502, 700))
+        with self.assertRaisesRegex(CONTROL.Refused, "protected identity"):
+            verify(reverse_user=SimpleNamespace(pw_name="foreign"))
+        with self.assertRaisesRegex(CONTROL.Refused, "foreign primary"):
+            verify(all_users=(user, SimpleNamespace(pw_name="other", pw_gid=502)))
+        with self.assertRaisesRegex(CONTROL.Refused, "marker is foreign"):
+            verify(gecos="little-mester-vm-profile-v1/206/dev/vm")
 
     def test_remove_confirmation_requires_the_exact_typed_name(self):
         answer = b"remove dev\n"
@@ -1992,7 +2061,7 @@ class ProfileRemovalTests(unittest.TestCase):
                                pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
                                pw_shell="/usr/sbin/nologin", pw_gecos="foreign marker")
         group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
-        mapping = {"name": "dev", "accounts": {"vm": record}}
+        mapping = {"name": "dev", "owner_uid": 205, "accounts": {"vm": record}}
         instance = SimpleNamespace(vm_state=CONTROL.STATE_ROOT / "dev" / "vm")
         with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
               mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
@@ -2002,20 +2071,23 @@ class ProfileRemovalTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_remove_user_never_requests_home_deletion_and_recovers_absence(self):
-        marker = "little-mester-profile:dev:vm"
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
         record = {"name": "lmv-test", "uid": 500, "gid": 500}
         user = SimpleNamespace(pw_name="lmv-test", pw_uid=500, pw_gid=500,
                                pw_dir=str(CONTROL.STATE_ROOT / "dev" / "vm"),
                                pw_shell="/usr/sbin/nologin", pw_gecos=marker)
         group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
-        mapping = {"name": "dev", "accounts": {"vm": record}}
+        mapping = {"name": "dev", "owner_uid": 205, "accounts": {"vm": record}}
         instance = SimpleNamespace(vm_state=pathlib.Path(user.pw_dir))
-        lookup_user = mock.Mock(side_effect=[user, user, KeyError("already removed")])
+        lookup_user = mock.Mock(
+            side_effect=[user, user, user, KeyError("already removed")])
         with (mock.patch.object(CONTROL.pwd, "getpwnam", lookup_user),
               mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
               mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
               mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
               mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+              mock.patch.object(CONTROL.os, "getgrouplist", return_value=[500]),
               mock.patch.object(CONTROL.subprocess, "run",
                                 return_value=subprocess.CompletedProcess([], 0)) as run):
             CONTROL._remove_service_user(mapping, instance, "vm")

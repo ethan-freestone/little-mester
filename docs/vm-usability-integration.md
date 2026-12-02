@@ -895,10 +895,14 @@ marker, then remove the verified generated user accounts and groups without
 deleting a home; (5) reacquire catalog then profile lock, revalidate the
 `removing` journal and absence of units/state/accounts, and unlink the mapping
 as the final commit. An earlier blank GECOS is upgraded to the exact
-`little-mester-profile:NAME:ROLE` marker only after the protected mapping and
-complete OS identity match. A crash after any phase resumes only when the
-journal intent and recorded identity prove an already-absent unit/file/account
-was removed or was expected absent; name reuse is blocked until mapping unlink.
+`little-mester-vm-profile-v1/OWNER_UID/NAME/ROLE` marker only after the
+protected mapping and complete OS/NSS identity match. The marker is
+slash-delimited because colon is a passwd-field separator. A crash after any
+phase resumes only when the journal intent and recorded identity prove that an
+already-absent unit/file/account was removed or was expected absent; name reuse
+is blocked until mapping unlink.
+Legacy blank GECOS passes that exact identity check only for `down` and removal
+preflight; all other profile loads require the exact owner-bound marker.
 Any replacement, unmarked nonempty account comment, foreign group membership,
 unknown object, or mount boundary stops recovery; it is never deleted or
 adopted. Retries require TTY reconfirmation and revalidate the journal-aware
