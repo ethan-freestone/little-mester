@@ -359,6 +359,11 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("tests/ci-kvm-profile.py", profile)
         self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
         self.assertIn("named-profile install, KVM boot, SSH, and shutdown", profile)
+        self.assertIn("name: Permit virtiofsd namespace mounts on the disposable Ubuntu runner", profile)
+        self.assertIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
+        self.assertIn("steps.apparmor_userns.outcome == 'success'", profile)
+        self.assertLess(profile.index("kernel.apparmor_restrict_unprivileged_userns=0"),
+                        profile.index("run: python3 tests/ci-kvm-profile.py"))
         profile_harness = (ROOT / "tests/ci-kvm-profile.py").read_text()
         self.assertIn("CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX", profile_harness)
         self.assertIn('"--prefix", str(CI_INSTALL_PREFIX)', profile_harness)
@@ -2423,6 +2428,8 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_startup_diagnostic_sanitizer_redacts_multiline_credentials_and_keys(self):
         diagnostic = "\n".join((
+            "REFUSED: profile workspace unit has unsafe identity or privilege state before QEMU",
+            "PermissionError: [Errno 13] Permission denied while reading the profile map",
             "Authorization: Bearer bearer-secret-value",
             'password="two words containing a secret"',
             "token='first line\nsecond secret line'",
@@ -2436,6 +2443,8 @@ class HostedSystemUnitTests(unittest.TestCase):
                        "second secret line", "private-key-bytes", "A" * 48,
                        "sk-" + "x" * 32):
             self.assertNotIn(secret, sanitized)
+        self.assertIn("REFUSED: profile workspace unit has unsafe identity", sanitized)
+        self.assertIn("PermissionError: [Errno 13] Permission denied", sanitized)
         self.assertIn("[REDACTED PRIVATE KEY BLOCK]", sanitized)
         multibyte = unit.sanitize_diagnostic_output("界" * 20_000)
         self.assertLessEqual(len(multibyte.encode("utf-8")), unit.DIAGNOSTIC_OUTPUT_LIMIT)

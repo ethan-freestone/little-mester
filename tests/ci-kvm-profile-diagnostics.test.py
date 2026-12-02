@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -132,11 +134,66 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertIn("vm-stage-reporting.py", text)
             self.assertIn("profile_startup_evidence=profile-not-started", text)
             self.assertIn("qualification_phase=profile_host_enrollment", text)
+            self.assertIn("apparmor-unprivileged-userns-policy", text)
             self.assertIn("installer stdout", text)
             self.assertIn("installer stderr", text)
             self.assertIn("system-journal-since-profile-qualification", text)
             self.assertNotIn("profile-unit-status", text)
-            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_count, 5)
+
+    def test_failed_workspace_diagnostics_keep_structured_journal_refusal_and_process_fields(self):
+        instance = SimpleNamespace(
+            name="ci-profile", vm_unit="profile.service",
+            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
+            metrics_unit="profile-metrics.service", ssh_port=22223, proxy_port=41234,
+            metrics_socket=pathlib.Path("/run/profile/metrics.sock"))
+        refusal = {
+            "__REALTIME_TIMESTAMP": "1764693088329000000",
+            "_PID": "4164",
+            "_COMM": "python3",
+            "_SYSTEMD_UNIT": instance.workspace_unit,
+            "_SYSTEMD_INVOCATION_ID": "b" * 32,
+            "MESSAGE": "REFUSED: profile workspace unit has unsafe identity or privilege state",
+        }
+        daemon_error = {
+            "__REALTIME_TIMESTAMP": "1764693088328000000",
+            "_PID": "4161",
+            "_COMM": "virtiofsd",
+            "_SYSTEMD_UNIT": instance.workspace_unit,
+            "_SYSTEMD_INVOCATION_ID": "b" * 32,
+            "MESSAGE": "virtiofsd namespace setup failed: mount operation not permitted",
+        }
+
+        def capture(argv):
+            if "--output=json" in argv:
+                return 0, json.dumps(daemon_error) + "\n" + json.dumps(refusal) + "\n", False
+            return 0, "", False
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-structured-journal-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=capture) as commands, \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
+
+        text = output.getvalue()
+        structured = next(call.args[0] for call in commands.call_args_list
+                          if "--output=json" in call.args[0])
+        self.assertEqual(structured[structured.index("-u") + 1], instance.vm_unit)
+        self.assertIn("--output=json", structured)
+        self.assertIn("profile-journal-structured", text)
+        self.assertIn("_PID", text)
+        self.assertIn("_SYSTEMD_INVOCATION_ID", text)
+        self.assertIn("virtiofsd namespace setup failed: mount operation not permitted", text)
+        self.assertIn("REFUSED: profile workspace unit has unsafe identity", text)
 
 
 class ProfileCleanupTests(unittest.TestCase):

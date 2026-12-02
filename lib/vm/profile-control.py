@@ -1988,7 +1988,21 @@ def _expected_workspace_dropin(instance) -> bytes:
     bind_workspace = _workspace_policy(instance)._systemd_bind_path(
         instance.workspace_path, pathlib.Path("/workspace")).splitlines()[1]
     bind_runtime = f"BindPaths={instance.workspace_runtime}:/run/profile"
-    return f"[Service]\n{bind_workspace}\n{bind_runtime}\n".encode("ascii")
+    return ("[Service]\nRootDirectoryStartOnly=yes\n"
+            f"{bind_workspace}\n{bind_runtime}\n").encode("ascii")
+
+
+def _verify_workspace_root_directory_start_only(unit: str) -> None:
+    """Require PID 1 to keep host-side control helpers outside the daemon root."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=RootDirectoryStartOnly", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("profile workspace effective systemd root-directory policy is unavailable") from error
+    if result.returncode or result.stdout.strip() != "yes":
+        raise Refused("profile workspace effective systemd unit does not limit RootDirectory to ExecStart")
 
 
 def _verify_unit_bytes(unit: str, expected: bytes) -> None:
@@ -2150,6 +2164,7 @@ def _service_workspace_check(name: str) -> None:
         _verify_profile_virtiofs_root()
         _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
         _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
+        _verify_workspace_root_directory_start_only(instance.workspace_unit)
         policy = _workspace_policy(instance)
         try:
             policy.verify_profile_share(

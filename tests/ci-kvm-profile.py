@@ -1322,6 +1322,8 @@ def append_pre_profile_diagnostics(lines: list[str]) -> None:
     commands = (
         ("systemd-version", ["/usr/bin/systemctl", "--version"]),
         ("systemd-manager-state", ["/usr/bin/systemctl", "is-system-running"]),
+        ("apparmor-unprivileged-userns-policy", ["/usr/sbin/sysctl", "-n",
+                                                  "kernel.apparmor_restrict_unprivileged_userns"]),
         ("systemd-failed-units", ["/usr/bin/systemctl", "list-units", "--failed",
                                   "--no-pager", "--plain", "--no-legend"]),
     )
@@ -1390,6 +1392,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
                 "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
+                "FragmentPath,DropInPaths,NeedDaemonReload,"
                 "RuntimeDirectory,RuntimeDirectoryMode,UMask,"
                 "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
@@ -1401,13 +1404,25 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 ("profile-unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
                  f"--property={properties}", instance.vm_unit, instance.proxy_unit,
                  instance.workspace_unit, instance.metrics_unit]),
+                ("profile-loaded-unit-files", ["/usr/bin/systemctl", "cat", "--no-pager",
+                 instance.workspace_unit]),
                 ("profile-unit-status", ["/usr/bin/systemctl", "status", "--no-pager", "--full",
                  instance.vm_unit, instance.proxy_unit,
                  instance.workspace_unit, instance.metrics_unit]),
                 ("profile-journal-and-serial", ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager", "-b",
-                 "-u", instance.vm_unit, "-u", instance.proxy_unit,
-                 "-u", instance.workspace_unit, "-u", instance.metrics_unit,
-                 "-n", "120", "-o", "short-iso"]),
+                  "-u", instance.vm_unit, "-u", instance.proxy_unit,
+                  "-u", instance.workspace_unit, "-u", instance.metrics_unit,
+                  "-n", "120", "-o", "short-iso"]),
+                # Keep the systemd invocation, PID, and timestamp fields alongside
+                # the daemon/helper messages. The ExecStartPost refusal and
+                # virtiofsd's own stderr share the unit journal, so these records
+                # establish which process logged first before failed-start cleanup.
+                ("profile-journal-structured", ["/usr/bin/sudo", "-n", "/usr/bin/journalctl",
+                  "--no-pager", "-b", "-u", instance.vm_unit,
+                  "-u", instance.proxy_unit, "-u", instance.workspace_unit,
+                  "-u", instance.metrics_unit, "-n", "120", "--output=json"]),
+                ("profile-virtiofs-root-manifest", ["/usr/bin/sudo", "-n", "/usr/bin/cat",
+                 "/usr/lib/little-mester-vm/virtiofs-root/manifest.json"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
                 ("proxy-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.proxy_port}"]),
                 # Root-only metadata inspection is for failure evidence only;

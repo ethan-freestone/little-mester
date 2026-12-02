@@ -319,8 +319,24 @@ jobs:
         id: host_dependencies
         timeout-minutes: 10
         run: bash tests/ci-kvm-host-dependencies.sh install
+      - name: Permit virtiofsd namespace mounts on the disposable Ubuntu runner
+        id: apparmor_userns
+        run: |
+          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -e "$knob" ]]; then
+            before="$(<"$knob")"
+            printf 'apparmor_restrict_unprivileged_userns_before=%s\n' "$before"
+            if [[ "$before" != 0 ]]; then
+              sudo -n /usr/sbin/sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+            after="$(<"$knob")"
+            printf 'apparmor_restrict_unprivileged_userns_after=%s\n' "$after"
+            [[ "$after" == 0 ]]
+          else
+            printf 'apparmor_restrict_unprivileged_userns=not-exposed\n'
+          fi
       - name: Qualify signed named-profile install, KVM boot, SSH, and shutdown
-        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' && steps.apparmor_userns.outcome == 'success' }}
         timeout-minutes: 40
         run: python3 tests/ci-kvm-profile.py
       - name: Require named profile stopped

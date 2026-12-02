@@ -79,10 +79,6 @@ def stage_from_reference(reference: str) -> Stage:
     except KeyError as error:
         raise ValueError("stage reference is not registered") from error
 
-_SENSITIVE_OUTPUT_LINE = re.compile(
-    r"(?i)(auth|permission denied|publickey|private[_ -]?key|identity|password|token|secret|"
-    r"credential|bearer|authorization|ssh.agent|host key)"
-)
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _PRIVATE_KEY_BLOCK = re.compile(
@@ -123,12 +119,7 @@ def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) ->
     text = _GITHUB_FINE_GRAINED_TOKEN.sub("[REDACTED TOKEN]", text)
     text = _OTHER_TOKEN.sub("[REDACTED TOKEN]", text)
     text = _SECRET_ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
-    lines = []
-    for line in text.splitlines():
-        check_line = line.replace("[REDACTED PRIVATE KEY BLOCK]", "")
-        check_line = check_line.replace("[REDACTED SSH KEY]", "")
-        if line.strip() and not _SENSITIVE_OUTPUT_LINE.search(check_line):
-            lines.append(line.strip())
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     joined = "\n".join(lines)
     encoded = joined.encode("utf-8", "replace")
     if len(encoded) <= limit:

@@ -91,9 +91,9 @@ run_workflows() {
 }
 
 run_hygiene() {
-  run_shellcheck
-  run_python_validation
-  run_workflows
+  run_shellcheck || return $?
+  run_python_validation || return $?
+  run_workflows || return $?
 }
 
 run_tickets() {
@@ -113,6 +113,28 @@ run_tickets() {
 run_payload_smoke() {
   printf '\n==> Isolated installed-profile payload smoke test\n'
   "$PYTHON" "$ROOT/tests/vm-profile-install-smoke.test.py"
+}
+
+run_validation_test_worker() {
+  local requested=$1 item group status delay
+  local -a plan=()
+  case "$requested" in
+    bats|python-tests|node-tickets|hygiene) ;;
+    *) return 2 ;;
+  esac
+  [[ -n "${VALIDATE_TEST_PLAN:-}" ]] || return 2
+  IFS=',' read -r -a plan <<< "$VALIDATE_TEST_PLAN"
+  for item in "${plan[@]}"; do
+    IFS=: read -r group status delay <<< "$item"
+    [[ "$group" == "$requested" ]] || continue
+    [[ "$status" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 2
+    ((status <= 125)) || return 2
+    [[ "$delay" =~ ^[0-2](\.[0-9]{1,3})?$ ]] || return 2
+    sleep "$delay"
+    printf 'validate-test-worker: group=%s status=%s\n' "$group" "$status"
+    return "$status"
+  done
+  return 2
 }
 
 run_validation_worker() {
@@ -160,9 +182,10 @@ validation_source_state() {
 }
 
 run_all_parallel() {
-  local jobs=$1 started_ms now_ms elapsed_ms next=0 running=0
+  local jobs=$1 test_mode=${2:-0} started_ms now_ms elapsed_ms next=0 running=0
   local failure_status=0 finished_pid='' worker_status=0 worker_name worker_stage token
   local worker_action
+  local -a worker_command=()
   local -a names=(bats python-tests node-tickets hygiene)
   local -a stage_refs=(VALIDATION_BATS VALIDATION_PYTHON_TESTS
     VALIDATION_NODE_TICKETS VALIDATION_HYGIENE)
@@ -192,10 +215,15 @@ run_all_parallel() {
         break
       fi
       printf 'validate: START group=%s\n' "$worker_name"
+      if ((test_mode)); then
+        worker_command=("$ROOT/scripts/validate" __test_worker "$worker_action")
+      else
+        worker_command=("$ROOT/scripts/validate" __worker "$worker_action")
+      fi
       "${report_command[@]}" run --timeout 604800 --kill-after 1 \
         --stream-limit 2097152 --stage "$worker_stage" --stage-token "$token" \
         --progress-interval 30 --operation "$worker_name" -- \
-        "$ROOT/scripts/validate" __worker "$worker_action" &
+        "${worker_command[@]}" &
       pid=$!
       active_validation_pids+=("$pid")
       job_for_pid[$pid]=$worker_name
@@ -302,6 +330,13 @@ run_all_parallel() {
     "$jobs" "$validation_head" "$(format_validation_duration "$elapsed_ms")"
 }
 
+if [[ "${1:-}" == __test_worker ]]; then
+  shift
+  (($# == 1)) || exit 2
+  run_validation_test_worker "$1"
+  exit $?
+fi
+
 if [[ "${1:-}" == __worker ]]; then
   shift
   (($# == 1)) || exit 2
@@ -321,7 +356,11 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
 fi
 
 mode=all
-if (($#)) && [[ "$1" != --* ]]; then
+test_mode=0
+if [[ "${1:-}" == __test_all ]]; then
+  test_mode=1
+  shift
+elif (($#)) && [[ "$1" != --* ]]; then
   mode=$1
   shift
 fi
@@ -364,9 +403,14 @@ elif [[ ! "$jobs" =~ ^[1-8]$ ]]; then
   exit 2
 fi
 
+if ((test_mode)) && [[ "$mode" != all || -z "${VALIDATE_TEST_PLAN:-}" ]]; then
+  printf 'validate: internal worker test mode requires all and a test plan\n' >&2
+  exit 2
+fi
+
 case "$mode" in
   all)
-    run_all_parallel "$jobs"
+    run_all_parallel "$jobs" "$test_mode"
     ;;
   bats) run_bats ;;
   python-tests) run_python_tests ;;

@@ -571,6 +571,13 @@ uses `--sandbox=namespace --no-announce-submounts`; guest symlinks/submounts
 cannot expose paths outside the assigned workspace. There is no supplementary
 owner group containing access to other host locations and no fallback to the
 host-root filesystem. Missing namespace/root-image prerequisites refuse start.
+On Ubuntu 24.04, AppArmor's `kernel.apparmor_restrict_unprivileged_userns=1`
+can allow user-namespace creation but deny virtiofsd's initial recursive
+mount-propagation operation (`MS_SLAVE|MS_REC`) with `Permission denied`. In
+that case virtiofsd exits before its accept loop, and the post-start readiness
+gate correctly refuses the missing live daemon. This is a host AppArmor policy
+prerequisite, not a reason to broaden the service's capability set; the
+dedicated, disposable Ubuntu CI runner permits the operation for this job only.
 virtiofsd 1.10.0 creates its listener (and pid file) before reading
 `/proc/sys/fs/nr_open` and entering its user/mount/PID/network namespaces; its
 namespace setup invokes both `newuidmap` and `newgidmap`. The service therefore

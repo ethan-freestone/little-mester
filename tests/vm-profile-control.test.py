@@ -921,7 +921,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertNotIn("--no-block", systemd_argv[2])
         verify_started.assert_called_once_with(instance, mapping)
 
-    def test_profile_workspace_dropin_contains_only_canonical_bind_sources(self):
+    def test_profile_workspace_dropin_contains_canonical_binds_and_host_helper_policy(self):
         instance = CONTROL._instance(
             "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
             proxy_uid=412, proxy_gid=413, workspace_path="/home/mester/project",
@@ -931,10 +931,29 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
             payload = CONTROL._expected_workspace_dropin(instance).decode("ascii")
         self.assertEqual(payload,
-                         "[Service]\nBindPaths=/home/mester/project:/workspace\n"
+                         "[Service]\nRootDirectoryStartOnly=yes\n"
+                         "BindPaths=/home/mester/project:/workspace\n"
                          f"BindPaths={instance.workspace_runtime}:/run/profile\n")
         self.assertNotIn("ExecStart", payload)
         self.assertNotIn("ExecStartPost", payload)
+
+    def test_workspace_start_requires_effective_systemd_root_directory_start_only(self):
+        unit = "profile-workspace.service"
+        command = ["/usr/bin/systemctl", "show", "--property=RootDirectoryStartOnly",
+                   "--value", unit]
+        with mock.patch.object(CONTROL.subprocess, "run", return_value=subprocess.CompletedProcess(
+                command, 0, "yes\n", "")) as run:
+            CONTROL._verify_workspace_root_directory_start_only(unit)
+        run.assert_called_once()
+
+        for result in (
+                subprocess.CompletedProcess(command, 0, "no\n", ""),
+                subprocess.CompletedProcess(command, 1, "", "unit unavailable")):
+            with self.subTest(result=result), mock.patch.object(
+                    CONTROL.subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(
+                        CONTROL.Refused, "effective systemd unit does not limit RootDirectory"):
+                    CONTROL._verify_workspace_root_directory_start_only(unit)
 
     def test_forced_stop_qmp_recovery_removes_only_an_owned_dead_socket(self):
         owner = pwd.getpwuid(os.getuid())
