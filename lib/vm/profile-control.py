@@ -56,6 +56,8 @@ PROFILE_CONTROL_API = 3
 PROFILE_RUNTIME_API = 2
 PROFILE_CONTROL_API_MIN = 3
 PROFILE_CONTROL_API_MAX = 3
+# These are deployed filesystem modes. Manifest git_mode normalizes executable
+# versus non-executable; in particular deployed sudoers 0444 is git_mode 100644.
 PROFILE_RUNTIME_FILES = {
     "lab-vm": 0o755,
     "agent/opencode/plugins/little-mester-exit-confirm/package.json": 0o644,
