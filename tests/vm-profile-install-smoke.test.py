@@ -568,6 +568,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                   mock.patch.object(helper, "_verify_profile_accounts"),
                   mock.patch.object(helper, "_verify_profile_virtiofs_root"),
                   mock.patch.object(helper, "_verify_unit_bytes"),
+                  mock.patch.object(helper, "_verify_workspace_root_directory_start_only"),
                   mock.patch.object(helper, "_expected_unit_text", return_value=b""),
                   mock.patch.object(helper, "_verify_workspace_dropin"),
                   mock.patch.object(helper, "_expected_workspace_dropin", return_value=b""),
