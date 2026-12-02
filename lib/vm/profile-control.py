@@ -110,19 +110,20 @@ PROFILE_RUNTIME_FILES = {
     "systemd/little-mester-vm-proxy.service": 0o644,
     "systemd/little-mester-vm-workspace.service": 0o644,
     "systemd/little-mester-vm-metrics.service": 0o644,
+    "systemd/little-mester-vm.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd-tmpfiles/little-mester-vm-control.conf": 0o644,
     "sudoers/little-mester-vm": 0o444,
     "sudoers/little-mester-vm-profile-control": 0o444,
 }
-PROFILE_RUNTIME_DIRECTORIES = (
-    "agent", "agent/opencode", "agent/opencode/plugins",
-    "agent/opencode/plugins/little-mester-exit-confirm",
-    "agent/opencode/plugins/host-metrics-tui", "lib", "lib/vm", "scripts", "tools",
-    "systemd", "sudoers",
-    "systemd/little-mester-vm.service.d",
-    "systemd/little-mester-vm-proxy.service.d",
-    "systemd/little-mester-vm-workspace.service.d",
-    "systemd/little-mester-vm-metrics.service.d",
-)
+PROFILE_RUNTIME_DIRECTORIES = tuple(sorted({
+    str(parent)
+    for relative in PROFILE_RUNTIME_FILES
+    for parent in pathlib.PurePosixPath(relative).parents
+    if str(parent) != "."
+}))
 PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")

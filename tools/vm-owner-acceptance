@@ -10,6 +10,7 @@ stores a small secret-free report. It never performs automatic cleanup.
 from __future__ import annotations
 
 import argparse
+import ast
 import errno
 import fcntl
 import hashlib
@@ -49,69 +50,55 @@ MAX_ARCHIVE_FILE = 4 * 1024 * 1024
 MAX_ARCHIVE_TOTAL = 16 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-(?:[A-Za-z0-9]{8}|[0-9a-f]{32})$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-INSTALL_FILES = {
-    "lab-vm": 0o755,
-    "tools/vm-owner-acceptance": 0o755,
-    "agent/opencode/plugins/little-mester-exit-confirm/package.json": 0o644,
-    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/package.json": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/tui.tsx": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.js": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts": 0o644,
-    "lib/vm/host-launcher.sh": 0o644,
-    "lib/vm/desktop-session-env.sh": 0o644,
-    "lib/vm/cloud-init.sh": 0o644,
-    "lib/vm/proxy.py": 0o644,
-    "lib/vm/bounded-log.py": 0o644,
-    "lib/vm/executable-policy.py": 0o644,
-    "lib/vm/browser-auth-session.py": 0o644,
-    "lib/vm/callback-listener.py": 0o644,
-    "lib/vm/virtiofs-socket.py": 0o644,
-    "lib/vm/guest-user-dirs.py": 0o644,
-    "lib/vm/parent-session-contract.py": 0o644,
-    "lib/vm/guest-compatibility.py": 0o644,
-    "lib/vm/code-update-transaction.py": 0o644,
-    "lib/vm/parent-state.py": 0o644,
-    "lib/vm/parent-launcher.py": 0o644,
-    "lib/vm/parent-gate.py": 0o644,
-    "lib/vm/parent-supervisor.py": 0o644,
-    "lib/vm/parent-qemu.py": 0o644,
-    "lib/vm/parent-provision.py": 0o644,
-    "lib/vm/profile-control-core.py": 0o644,
-    "lib/vm/profile-control.py": 0o644,
-    "lib/vm/profile-virtiofs-root.json": 0o644,
-    "lib/vm/system-vm.py": 0o644,
-    "lib/vm/vm-stage-reporting.py": 0o644,
-    "lib/vm/vm-instance.py": 0o644,
-    "lib/vm/system-vm-workspace.py": 0o644,
-    "lib/vm/system-vm-metrics.py": 0o644,
-    "lib/vm/parent-metrics.py": 0o644,
-    "lib/vm/parent-metrics-collect.py": 0o644,
-    "lib/vm/guest-opencode-preferences.py": 0o644,
-    "lib/vm/system-acceptance.py": 0o644,
-    "lib/vm/host-dependencies.py": 0o644,
-    "lib/vm/guest-bootstrap.py": 0o644,
-    "scripts/parent-readonly-safety-gate.py": 0o644,
-    "tools/vm-system-install": 0o755,
-    "systemd/little-mester-vm.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm.service": 0o644,
-    "systemd/little-mester-vm-proxy.service": 0o644,
-    "systemd/little-mester-vm-workspace.service": 0o644,
-    "systemd/little-mester-vm-metrics.service": 0o644,
-    "systemd/little-mester-vm.service.d/95-profile-exclusion.conf": 0o644,
-    "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf": 0o644,
-    "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf": 0o644,
-    "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf": 0o644,
-    "systemd-tmpfiles/little-mester-vm-control.conf": 0o644,
-    # Candidate source is public deployment policy; deployed sudoers remains 0440.
-    "sudoers/little-mester-vm": 0o444,
-    "sudoers/little-mester-vm-profile-control": 0o444,
-}
+def _profile_runtime_files_from_source(source_bytes: bytes | None = None) -> dict[str, int]:
+    """Read the protected consumer's literal inventory without executing candidate code."""
+    source = ROOT / "lib/vm/profile-control.py"
+    try:
+        payload = source.read_bytes() if source_bytes is None else source_bytes
+        tree = ast.parse(payload, filename=str(source))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        raise RuntimeError("protected profile runtime inventory source is unavailable") from error
+    definitions = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            if any(isinstance(target, ast.Name)
+                   and target.id == "PROFILE_RUNTIME_FILES" for target in statement.targets):
+                definitions.append(statement.value)
+        elif (isinstance(statement, ast.AnnAssign)
+              and isinstance(statement.target, ast.Name)
+              and statement.target.id == "PROFILE_RUNTIME_FILES"):
+            definitions.append(statement.value)
+    if len(definitions) != 1:
+        raise RuntimeError("protected profile runtime inventory is not a unique literal")
+    try:
+        files = ast.literal_eval(definitions[0])
+    except (ValueError, TypeError, SyntaxError) as error:
+        raise RuntimeError("protected profile runtime inventory is not a literal mapping") from error
+    if type(files) is not dict or not files:
+        raise RuntimeError("protected profile runtime inventory has an invalid shape")
+    for relative, mode in files.items():
+        path = pathlib.PurePosixPath(relative) if isinstance(relative, str) else None
+        if (not isinstance(relative, str) or not relative.isascii()
+                or "\\" in relative or "\0" in relative
+                or path is None or not path.parts or path.is_absolute()
+                or str(path) != relative or ".." in path.parts
+                or mode not in (0o444, 0o644, 0o755)):
+            raise RuntimeError("protected profile runtime inventory contains an unsafe entry")
+    return files
+
+
+def _runtime_directories(files: dict[str, int]) -> set[str]:
+    return {
+        str(parent)
+        for relative in files
+        for parent in pathlib.PurePosixPath(relative).parents
+        if str(parent) != "."
+    }
+
+
+# The consumer's protected map is authoritative. Parse it as an AST literal so
+# owner-side archive construction never executes candidate checkout code.
+INSTALL_FILES = _profile_runtime_files_from_source()
 # The source archive contains only INSTALL_FILES; install_candidate generates
 # this authenticated inventory file after verifying and extracting those bytes.
 GENERATED_INSTALL_FILES = {"manifest.json": 0o444}
@@ -127,14 +114,7 @@ def install_sha_lock(sha: str) -> pathlib.Path:
     return INSTALL_COORDINATION_DIRECTORY / f"sha-{sha}.lock"
 
 
-INSTALL_DIRS = {
-    "agent", "agent/opencode", "agent/opencode/plugins",
-    "agent/opencode/plugins/little-mester-exit-confirm", "lib", "lib/vm", "scripts", "tools",
-    "agent/opencode/plugins/host-metrics-tui",
-    "systemd", "systemd-tmpfiles", "sudoers",
-    "systemd/little-mester-vm.service.d", "systemd/little-mester-vm-proxy.service.d",
-    "systemd/little-mester-vm-workspace.service.d", "systemd/little-mester-vm-metrics.service.d",
-}
+INSTALL_DIRS = _runtime_directories(INSTALL_FILES)
 M1_ACCEPTED_SHA = "9a98f0c93ff65d38b181ecb9ab91df0633c1d280"
 PARENT_GUEST_ASSETS = (
     "lib/vm/guest-user-dirs.py",
@@ -458,6 +438,19 @@ def git(repo: pathlib.Path, *args: str, capture: bool = True) -> subprocess.Comp
     )
 
 
+def _profile_runtime_files_from_git(repo: pathlib.Path, sha: str) -> dict[str, int]:
+    """Read the selected commit's protected-consumer policy as Git blob data."""
+    if not SHA_RE.fullmatch(sha):
+        raise GateError("BLOCKED", "runtime inventory requires a full commit SHA")
+    result = git(repo, "show", f"{sha}:lib/vm/profile-control.py")
+    if result.returncode:
+        raise GateError("BLOCKED", "pinned profile runtime inventory source is unavailable")
+    try:
+        return _profile_runtime_files_from_source(result.stdout)
+    except RuntimeError as error:
+        raise GateError("BLOCKED", "pinned profile runtime inventory is malformed") from error
+
+
 def candidate_commit(repo: pathlib.Path, sha: str) -> None:
     if not SHA_RE.fullmatch(sha):
         raise GateError("BLOCKED", "candidate must be a full lowercase 40-character commit SHA")
@@ -620,12 +613,16 @@ def install_prefix(value: str) -> pathlib.Path:
     return pathlib.Path(value)
 
 
-def installer_manifest() -> str:
-    return json.dumps({"files": INSTALL_FILES, "directories": sorted(INSTALL_DIRS)}, sort_keys=True)
+def installer_manifest(files: dict[str, int] | None = None) -> str:
+    files = INSTALL_FILES if files is None else files
+    return json.dumps({"files": files,
+                       "directories": sorted(_runtime_directories(files))}, sort_keys=True)
 
 
-def archive_arguments(repo: pathlib.Path, sha: str, git_executable: str = GIT) -> list[str]:
-    return [git_executable, "-C", str(repo), "archive", "--format=tar", sha, *INSTALL_FILES]
+def archive_arguments(repo: pathlib.Path, sha: str, git_executable: str = GIT,
+                      *, files: dict[str, int] | None = None) -> list[str]:
+    files = _profile_runtime_files_from_git(repo, sha) if files is None else files
+    return [git_executable, "-C", str(repo), "archive", "--format=tar", sha, *files]
 
 
 def check_directory_chain(path: pathlib.Path, final_uid: int, final_mode: int) -> None:
@@ -717,13 +714,16 @@ def _install_metadata(info: os.stat_result) -> str:
 
 
 def verify_install(repo: pathlib.Path, sha: str,
-                   prefix: pathlib.Path | None = None) -> pathlib.Path:
+                   prefix: pathlib.Path | None = None, *,
+                   files: dict[str, int] | None = None) -> pathlib.Path:
+    runtime_files = _profile_runtime_files_from_git(repo, sha) if files is None else files
+    directories = _runtime_directories(runtime_files)
     root = install_path(sha, prefix)
     check_directory_chain(root, 0, 0o755)
-    expected = set(INSTALL_RUNTIME_FILES) | INSTALL_DIRS
+    expected = set(runtime_files) | set(GENERATED_INSTALL_FILES) | directories
     observed: set[str] = set()
     manifest_rows = []
-    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    for directory, dirs, file_names in os.walk(root, topdown=True, followlinks=False):
         parent = pathlib.Path(directory)
         for name in list(dirs):
             path = parent / name
@@ -741,7 +741,7 @@ def verify_install(repo: pathlib.Path, sha: str,
                     f"observed[{_install_metadata(info)}] "
                     "expected[type=directory uid=0 gid=0 mode=0755]")
             observed.add(relative)
-        for name in files:
+        for name in file_names:
             path = parent / name
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
@@ -764,8 +764,8 @@ def verify_install(repo: pathlib.Path, sha: str,
                     f"relative={relative!r} "
                     f"observed[{_install_metadata(info)}] expected[type=regular]")
             if (info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
-                    or stat.S_IMODE(info.st_mode) != INSTALL_FILES.get(relative)):
-                expected_mode = INSTALL_FILES.get(relative)
+                    or stat.S_IMODE(info.st_mode) != runtime_files.get(relative)):
+                expected_mode = runtime_files.get(relative)
                 expected_mode_text = (f"{expected_mode:04o}" if expected_mode is not None
                                       else "not-allowlisted")
                 raise GateError(
@@ -778,7 +778,7 @@ def verify_install(repo: pathlib.Path, sha: str,
             if source.returncode or installed != source.stdout:
                 raise GateError("BLOCKED", "installed bytes do not match the pinned commit")
             manifest_rows.append({"path": relative,
-                                  "git_mode": "100755" if INSTALL_FILES[relative] == 0o755
+                                  "git_mode": "100755" if runtime_files[relative] == 0o755
                                   else "100644",
                                   "sha256": hashlib.sha256(installed).hexdigest()})
             observed.add(relative)
@@ -1084,10 +1084,11 @@ finally:
 
 
 def install_candidate(repo: pathlib.Path, sha: str,
-                      prefix: pathlib.Path | None = None) -> pathlib.Path:
+                     prefix: pathlib.Path | None = None) -> pathlib.Path:
     target = install_path(sha, prefix)
     if target.exists() or target.is_symlink():
         raise GateError("BLOCKED", "candidate installation path already exists; preserving it")
+    files = _profile_runtime_files_from_git(repo, sha)
     sudo = protected_executable(repo, SUDO)
     # Let sudo authenticate on the controlling terminal before its stdin is
     # occupied by the immutable archive stream. The privileged worker itself
@@ -1098,7 +1099,7 @@ def install_candidate(repo: pathlib.Path, sha: str,
     if authorization.returncode:
         raise GateError("BLOCKED", "privileged installation authorization was not granted")
     archive = subprocess.Popen(
-        archive_arguments(repo, sha, protected_executable(repo, GIT)),
+        archive_arguments(repo, sha, protected_executable(repo, GIT), files=files),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=None,
@@ -1108,7 +1109,8 @@ def install_candidate(repo: pathlib.Path, sha: str,
     try:
         worker = subprocess.run(
             [sudo, "-n", PYTHON, "-I", "-c", INSTALL_WORKER, sha,
-             installer_manifest(), str(prefix if prefix is not None else INSTALL_PARENT.parent)],
+             installer_manifest(files),
+             str(prefix if prefix is not None else INSTALL_PARENT.parent)],
             stdin=archive.stdout,
             env=clean_env(),
             check=False,
@@ -1122,7 +1124,7 @@ def install_candidate(repo: pathlib.Path, sha: str,
     archive_status = archive.wait()
     if worker.returncode or archive_status:
         raise GateError("FAIL", "protected installation failed; any partial target is preserved")
-    return verify_install(repo, sha, prefix)
+    return verify_install(repo, sha, prefix, files=files)
 
 
 def runtime_dir() -> pathlib.Path:

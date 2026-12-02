@@ -1906,7 +1906,15 @@ class OwnerAcceptanceTests(unittest.TestCase):
             for name in acceptance.INSTALL_FILES:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(ENTRY.read_bytes() if name == "tools/vm-owner-acceptance" else f"pinned:{name}\n".encode())
+                if name == "tools/vm-owner-acceptance":
+                    payload = ENTRY.read_bytes()
+                elif name == "lib/vm/profile-control.py":
+                    payload = (ROOT / name).read_bytes()
+                elif name == "lib/vm/executable-policy.py":
+                    payload = (ROOT / name).read_bytes()
+                else:
+                    payload = f"pinned:{name}\n".encode()
+                path.write_bytes(payload)
             runner_path = repo / "tools/vm-owner-acceptance"
             runner_path.parent.mkdir(parents=True, exist_ok=True)
             runner_path.write_bytes(ENTRY.read_bytes())
@@ -2026,7 +2034,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                   mock.patch.object(acceptance, "check_directory_chain"),
                   mock.patch.object(acceptance.os, "lstat", return_value=info)):
                 with self.assertRaises(acceptance.GateError) as refused:
-                    acceptance.verify_install(ROOT, sha)
+                    acceptance.verify_install(ROOT, sha, files=acceptance.INSTALL_FILES)
         diagnostic = str(refused.exception)
         self.assertIn(f"path='{root / 'lab-vm'}'", diagnostic)
         self.assertIn("relative='lab-vm'", diagnostic)
@@ -2051,14 +2059,15 @@ class OwnerAcceptanceTests(unittest.TestCase):
         if not_yet_committed:
             self.skipTest("archive exactness requires the new manifest paths to be committed; "
                           "uncommitted paths: " + ", ".join(sorted(not_yet_committed)))
+        files = acceptance._profile_runtime_files_from_git(ROOT, head)
         result = subprocess.run(
-            acceptance.archive_arguments(ROOT, head), check=True,
+            acceptance.archive_arguments(ROOT, head, files=files), check=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**acceptance.clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
         )
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
             names = {member.name.rstrip("/") for member in archive.getmembers()}
-        manifest = json.loads(acceptance.installer_manifest())
+        manifest = json.loads(acceptance.installer_manifest(files))
         expected = set(manifest["files"]) | set(manifest["directories"])
         self.assertEqual(names, expected)
         self.assertTrue({
@@ -2070,7 +2079,8 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "agent/opencode/plugins/little-mester-exit-confirm/package.json",
             "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
         }.issubset(manifest["files"]))
-        self.assertEqual(set(acceptance.archive_arguments(ROOT, head)[6:]), set(manifest["files"]))
+        self.assertEqual(set(acceptance.archive_arguments(ROOT, head, files=files)[6:]),
+                         set(manifest["files"]))
         self.assertNotIn(".github", names)
         self.assertIn('json.loads(sys.argv[2])', acceptance.INSTALL_WORKER)
         worker = acceptance.INSTALL_WORKER
@@ -2109,7 +2119,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 with self.subTest(prefix=prefix):
                     installed = subprocess.run(
                         [sys.executable, "-I", "-c", worker, head,
-                         acceptance.installer_manifest(), prefix, temporary],
+                         acceptance.installer_manifest(files), prefix, temporary],
                         input=result.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
                         preexec_fn=lambda: os.umask(0o002),
                     )

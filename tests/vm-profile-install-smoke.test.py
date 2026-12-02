@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import pwd
@@ -220,9 +222,9 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             }.get(relative, deployed_mode)
             self.assertEqual(self.owner.INSTALL_FILES[relative], expected_candidate_mode, relative)
         profile_runtime = self.candidate_helper.PROFILE_RUNTIME_FILES
-        self.assertTrue(set(profile_runtime).issubset(self.owner.INSTALL_FILES))
-        for relative, expected_mode in profile_runtime.items():
-            self.assertEqual(self.owner.INSTALL_FILES[relative], expected_mode, relative)
+        self.assertEqual(self.owner.INSTALL_FILES, profile_runtime)
+        self.assertEqual(self.owner.INSTALL_DIRS,
+                         set(self.candidate_helper.PROFILE_RUNTIME_DIRECTORIES))
         self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(installer_sources))
         self.assertTrue(installer.PERMANENT_INTERLOCK_RELATIVES.issubset(installer_sources))
         self.assertTrue(installer.UPDATE_ADDITIONALS.issubset(self.owner.INSTALL_FILES))
@@ -260,6 +262,134 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         # this isolated system layout; the loader itself remains unchanged.
         helper.FIXED_LIB = self.fixed_lib
         return helper
+
+    def test_production_installer_manifest_passes_owner_and_protected_consumers(self):
+        """Run the real archive/worker/manifest and both independent verifiers together."""
+        archive_result = subprocess.run(
+            self.owner.archive_arguments(ROOT, self.sha), check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**self.owner.clean_env(), "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": "/dev/null"},
+        )
+        worker = self.owner.INSTALL_WORKER
+        substitutions = (
+            ('or os.geteuid() != 0', 'or False'),
+            ('os.open("/run",', 'os.open(os.path.join(sys.argv[4], "run"),'),
+            ('if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
+             'if False:'),
+            ('if (control_info.st_uid != 0 or control_info.st_gid != 0\n'
+             '        or stat.S_IMODE(control_info.st_mode) != 0o755):', 'if False:'),
+            ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
+            ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
+             'if False:'),
+            ('if info.st_uid != 0:\n            failures.append("uid-not-root")',
+             'if False:\n            failures.append("uid-not-root")'),
+            ('os.fchown(child, 0, 0)', 'pass'),
+            ('os.fchown(target, 0, 0)', 'pass'),
+            ('os.fchown(lock_fd, 0, 0)', 'pass'),
+            ('os.fchown(manifest_fd, 0, 0)', 'pass'),
+            ('if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0\n'
+             '            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode\n'
+             '            or lock_info.st_nlink != 1 or lock_info.st_size != 0):', 'if False:'),
+            ('if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)\n'
+             '            or stage_info.st_uid != 0 or stage_info.st_gid != 0\n'
+             '            or stat.S_IMODE(stage_info.st_mode) != 0o700):', 'if False:'),
+            ('os.fchown(next_fd, 0, 0)', 'pass'),
+            ('os.fchown(stream.fileno(), 0, 0)', 'pass'),
+        )
+        for original, replacement in substitutions:
+            self.assertIn(original, worker)
+            worker = worker.replace(original, replacement, 1)
+
+        install_root = self.root / "worker-root"
+        (install_root / "run").mkdir(parents=True)
+        prefix_text = "/candidate-runtime"
+        prefix = install_root / prefix_text.lstrip("/")
+        installed = subprocess.run(
+            [sys.executable, "-I", "-c", worker, self.sha,
+             self.owner.installer_manifest(), prefix_text, str(install_root)],
+            input=archive_result.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False, preexec_fn=lambda: os.umask(0o002),
+        )
+        self.assertEqual(installed.returncode, 0,
+                         installed.stderr.decode("utf-8", "replace"))
+        self.assertEqual(installed.stdout, b"PINNED_INSTALL_CREATED\n")
+        runtime = prefix / "v3" / self.sha
+        self.assertTrue(runtime.is_dir())
+
+        # The sandbox substitutes only privileged ownership/ancestry metadata;
+        # archive validation, extraction, hashing, manifest generation and both
+        # production verification algorithms remain unchanged.
+        real_lstat = os.lstat
+
+        def owner_lstat(path):
+            info = real_lstat(path)
+            path = pathlib.Path(path)
+            if path == runtime or runtime in path.parents:
+                return type("RootOwnedStat", (), {
+                    "st_mode": info.st_mode, "st_uid": 0, "st_gid": 0,
+                    "st_nlink": info.st_nlink,
+                })()
+            return info
+
+        with (mock.patch.object(self.owner, "check_directory_chain"),
+              mock.patch.object(self.owner.os, "lstat", side_effect=owner_lstat)):
+            self.assertEqual(self.owner.verify_install(ROOT, self.sha, prefix), runtime)
+
+        helper = self._load_installed_helper()
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def synthetic(info):
+            return type("RootOwnedStat", (), {
+                "st_mode": info.st_mode, "st_uid": 0, "st_gid": 0,
+                "st_nlink": info.st_nlink, "st_size": info.st_size,
+                "st_dev": info.st_dev, "st_ino": info.st_ino,
+            })()
+
+        def runtime_fd(fd):
+            try:
+                opened = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
+                return opened == runtime or opened.is_relative_to(runtime)
+            except (OSError, ValueError):
+                return False
+
+        def protected_stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            dir_fd = kwargs.get("dir_fd")
+            if ((dir_fd is not None and runtime_fd(dir_fd))
+                    or (isinstance(path, (str, os.PathLike))
+                        and pathlib.Path(path).is_absolute()
+                        and (pathlib.Path(path) == runtime
+                             or pathlib.Path(path).is_relative_to(runtime)))):
+                return synthetic(info)
+            return info
+
+        def protected_fstat(fd):
+            info = real_fstat(fd)
+            return synthetic(info) if runtime_fd(fd) else info
+
+        helper._runtime_root = lambda: runtime.parent
+        manifest_bytes = (runtime / "manifest.json").read_bytes()
+        with (mock.patch.object(helper, "_check_protected_ancestry"),
+              mock.patch.object(helper.os, "stat", side_effect=protected_stat),
+              mock.patch.object(helper.os, "fstat", side_effect=protected_fstat)):
+            consumer_digest = helper._runtime_manifest(self.sha)
+
+        self.assertEqual(consumer_digest, hashlib.sha256(manifest_bytes).hexdigest())
+        manifest = json.loads(manifest_bytes)
+        rows = {row["path"]: row for row in manifest["files"]}
+        for relative in (
+                "systemd-tmpfiles/little-mester-vm-control.conf",
+                "systemd/little-mester-vm.service.d/95-profile-exclusion.conf",
+                "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf",
+                "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf",
+                "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"):
+            self.assertIn(relative, rows)
+            self.assertEqual(rows[relative]["git_mode"], "100644")
+        for relative in ("sudoers/little-mester-vm",
+                         "sudoers/little-mester-vm-profile-control"):
+            self.assertEqual(stat.S_IMODE(os.stat(runtime / relative).st_mode), 0o444)
+            self.assertEqual(rows[relative]["git_mode"], "100644")
 
     def test_installed_extensionless_helper_loads_its_complete_fixed_dependency_closure(self):
         helper = self._load_installed_helper()
