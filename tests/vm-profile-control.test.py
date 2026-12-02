@@ -986,6 +986,117 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             CONTROL._cleanup_metrics_socket(instance)
             self.assertFalse(path.exists())
 
+    @staticmethod
+    def _pre_normalization_workspace_artifacts(
+            temporary: str, owner, *, pid_payload: bytes | None = b"4161\n",
+            listening: bool = False):
+        runtime = pathlib.Path(temporary) / "workspace"
+        runtime.mkdir(mode=0o2710)
+        os.chown(runtime, owner.pw_uid, owner.pw_gid)
+        os.chmod(runtime, 0o2710)
+        path = runtime / "virtiofs.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        if listening:
+            listener.listen(1)
+        else:
+            listener.close()
+        os.chmod(path, 0o700)
+        pid_path = pathlib.Path(str(path) + ".pid")
+        if pid_payload is not None:
+            pid_path.write_bytes(pid_payload)
+            os.chown(pid_path, owner.pw_uid, owner.pw_gid)
+            pid_path.chmod(0o600)
+        instance = SimpleNamespace(
+            owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+            workspace_path=pathlib.Path("/tmp"), workspace_runtime=runtime,
+            workspace_socket=path, workspace_unit="profile-workspace.service")
+        return instance, path, pid_path, listener if listening else None
+
+    def test_cleanup_recovers_stale_0700_socket_only_with_pid_and_stopped_unit(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-pre-ready-") as temporary:
+            instance, path, pid_path, _listener = (
+                self._pre_normalization_workspace_artifacts(temporary, owner))
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed") as state,
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False) as pending):
+                CONTROL._cleanup_workspace_socket(instance)
+            state.assert_called_once_with(instance.workspace_unit)
+            pending.assert_called_once_with(instance.workspace_unit)
+            self.assertFalse(path.exists())
+            self.assertFalse(pid_path.exists())
+
+    def test_cleanup_preserves_0700_socket_without_stopped_unit_and_pid_provenance(self):
+        owner = pwd.getpwuid(os.getuid())
+
+        for scenario, pid_payload, state_value, pending_value, expected in (
+                ("missing-pid", None, "failed", False, "without pid provenance"),
+                ("active-unit", b"4161\n", "active", False, "unit is not stopped"),
+                ("pending-job", b"4161\n", "inactive", True, "unit is not stopped"),
+                ("malformed-pid", b"unknown\n", "failed", False, "malformed")):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(
+                    prefix="profile-workspace-pre-ready-refusal-") as temporary:
+                instance, path, pid_path, _listener = (
+                    self._pre_normalization_workspace_artifacts(
+                        temporary, owner, pid_payload=pid_payload))
+                with (mock.patch.object(CONTROL, "_systemd_state",
+                                        return_value=state_value) as state,
+                      mock.patch.object(CONTROL, "_unit_has_pending_job",
+                                        return_value=pending_value) as pending):
+                    with self.assertRaisesRegex(CONTROL.Refused, expected):
+                        CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(path.exists())
+                self.assertEqual(pid_path.exists(), pid_payload is not None)
+                if scenario == "missing-pid":
+                    state.assert_not_called()
+                    pending.assert_not_called()
+                elif scenario == "malformed-pid":
+                    state.assert_not_called()
+                    pending.assert_not_called()
+                else:
+                    state.assert_called_once_with(instance.workspace_unit)
+                    if scenario == "active-unit":
+                        pending.assert_not_called()
+                    else:
+                        pending.assert_called_once_with(instance.workspace_unit)
+
+    def test_cleanup_checks_live_listener_for_0700_partial_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-live-pre-ready-") as temporary:
+            instance, path, pid_path, listener = (
+                self._pre_normalization_workspace_artifacts(
+                    temporary, owner, listening=True))
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace socket"):
+                    CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(path.exists())
+            self.assertTrue(pid_path.exists())
+            listener.close()
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(path.exists())
+            self.assertFalse(pid_path.exists())
+
+    def test_cleanup_preserves_locked_pid_provenance_for_0700_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-locked-pre-ready-") as temporary:
+            instance, path, pid_path, _listener = (
+                self._pre_normalization_workspace_artifacts(temporary, owner))
+            fd = os.open(pid_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                      mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                    with self.assertRaisesRegex(
+                            CONTROL.Refused, "live profile workspace pid-file"):
+                        CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(path.exists())
+                self.assertTrue(pid_path.exists())
+            finally:
+                os.close(fd)
+
     def test_forced_stop_workspace_recovery_preserves_live_socket_evidence(self):
         owner = pwd.getpwuid(os.getuid())
         with tempfile.TemporaryDirectory(prefix="profile-workspace-recovery-") as temporary:

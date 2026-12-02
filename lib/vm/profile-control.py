@@ -2360,6 +2360,9 @@ def _verify_profile_workspace_started(instance, mapping: dict, *,
             raise Refused("live virtiofsd did not initialize its vhost-user listener before QEMU")
         time.sleep(0.05)
 
+    # During ExecStartPost, the daemon has proven its accept loop and process
+    # confinement, but its socket still has virtiofsd's pre-normalization mode.
+    # Check final 0660 socket access only on later live-service verification.
     if not during_start:
         try:
             policy.verify_profile_service_socket(
@@ -3165,9 +3168,22 @@ def _cleanup_workspace_socket(instance) -> None:
         if info is not None:
             if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner.pw_uid
                     or info.st_gid != instance.vm_gid
-                    or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)
+                    or stat.S_IMODE(info.st_mode) not in (0o660, 0o770, 0o700)
                     or info.st_nlink != 1):
                 raise Refused("preserving unexpected profile workspace socket evidence")
+            if stat.S_IMODE(info.st_mode) == 0o700:
+                # This is virtiofsd's known pre-normalization mode when its
+                # group option is intentionally omitted. Unlike a final 0660
+                # socket, accept it only with the daemon's unlocked PID record
+                # and proof that no unit start/stop job can still own it.
+                if pid_info is None:
+                    raise Refused(
+                        "preserving pre-normalization profile workspace socket without pid provenance")
+                state = _systemd_state(instance.workspace_unit)
+                if (state not in ("inactive", "failed")
+                        or _unit_has_pending_job(instance.workspace_unit)):
+                    raise Refused(
+                        "preserving pre-normalization profile workspace socket while its unit is not stopped")
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 probe.settimeout(1.0)
@@ -3187,8 +3203,26 @@ def _cleanup_workspace_socket(instance) -> None:
                 if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
                         or not stat.S_ISSOCK(current.st_mode)
                         or current.st_uid != owner.pw_uid or current.st_gid != instance.vm_gid
-                        or stat.S_IMODE(current.st_mode) not in (0o660, 0o770)):
+                        or stat.S_IMODE(current.st_mode) != stat.S_IMODE(info.st_mode)
+                        or current.st_nlink != 1):
                     raise Refused("profile workspace socket changed during stale cleanup")
+                if pid_info is not None:
+                    try:
+                        current_pid = os.stat(
+                            pid_name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        current_pid = None
+                    if (current_pid is None
+                            or (current_pid.st_dev, current_pid.st_ino)
+                            != (pid_info.st_dev, pid_info.st_ino)
+                            or not stat.S_ISREG(current_pid.st_mode)
+                            or current_pid.st_uid != owner.pw_uid
+                            or current_pid.st_gid != instance.vm_gid
+                            or stat.S_IMODE(current_pid.st_mode) != 0o600
+                            or current_pid.st_nlink != 1
+                            or os.pread(pid_fd, 65, 0) != pid_payload):
+                        raise Refused(
+                            "profile workspace pid file changed before stale socket cleanup")
                 os.unlink(path.name, dir_fd=directory_fd)
 
         if pid_fd is not None and pid_info is not None:

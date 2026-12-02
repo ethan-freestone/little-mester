@@ -542,9 +542,8 @@ minimal root is retained to restrict virtiofsd's filesystem view before its
 namespace sandbox has entered. Systemd bind-mounts exactly the canonical assigned
 workspace at `/workspace` and that profile's socket directory at `/run/profile`;
 no other host directory is visible. Read-only file binds of `/etc/group`,
-`/etc/passwd`, `/etc/nsswitch.conf`, `/etc/login.defs`, `/etc/subuid`, and
-`/etc/subgid` let virtiofsd resolve its profile-private `--socket-group` and
-allow `newuidmap`/`newgidmap` to validate the service's identity mappings; the
+`/etc/passwd`, `/etc/nsswitch.conf`, `/etc/subuid`, and `/etc/subgid` provide
+account data to `newuidmap`/`newgidmap` for the service's identity mappings; the
 only other read-only host bind is `/proc/sys/fs/nr_open`. The workspace and private
 socket-directory binds are the only writable host binds; the minimal root image
 and every other path remain read-only or inaccessible. The socket directory is owned by the
@@ -553,13 +552,20 @@ setgid so the socket is created with the expected group. The service can create
 the socket there; the VM account can traverse/connect but cannot replace it. The
 workspace service inherits no host-owner supplementary groups; it needs none
 because it owns its socket directory.
-The unit uses the enrolled owner UID with the profile's private socket group as
-its primary GID (not the owner's login group or supplementary groups), only
-inside that minimal root. It passes that group explicitly with virtiofsd's
-`--socket-group`; virtiofsd otherwise creates a socket inaccessible to the VM
-group. It uses `ProtectProc=invisible`, `ProcSubset=all`, `PrivateTmp=yes`,
+The unit uses the enrolled owner UID and primary GID. It omits virtiofsd's
+`--socket-group` because the profile VM GID is intentionally absent from
+virtiofsd's one-entry GID map; the setgid socket directory supplies that private
+group instead. With `--socket-group` omitted, virtiofsd initially creates a
+mode-`0700` socket. Only after the live daemon's invocation-bound accept-loop,
+identity, and namespace checks pass does `ExecStartPost` normalize it to the
+required `0660`. Failed-start cleanup accepts that pre-normalized mode only
+with the owned, unlocked PID sidecar, a stopped unit with no pending job, a
+refused listener probe, and stable artifact identities. The unit uses
+`ProtectProc=invisible`, `ProcSubset=all`, `PrivateTmp=yes`,
 `ProtectHome=yes`, `ProtectSystem=strict`,
-`NoNewPrivileges=yes`, an empty capability set, and `RestrictAddressFamilies=AF_UNIX`.
+`NoNewPrivileges=yes`, `PrivateUsers=yes`, and `RestrictAddressFamilies=AF_UNIX`.
+`CAP_SETUID` and `CAP_SETGID` are explicitly ambient for the namespace mapping
+helpers and are the only capabilities in the unit's bounding set.
 The fixed `virtiofsd` invocation
 uses `--sandbox=namespace --no-announce-submounts`; guest symlinks/submounts
 cannot expose paths outside the assigned workspace. There is no supplementary

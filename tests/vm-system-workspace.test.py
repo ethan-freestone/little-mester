@@ -526,6 +526,27 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("type=socket,mode=0600", message)
         self.assertIn(f"uid={os.geteuid()},gid={os.getegid()}", message)
 
+    def test_profile_socket_readiness_normalizes_virtiofsd_0700_socket(self):
+        with tempfile.TemporaryDirectory(prefix="profile-socket-normalize-") as temp:
+            runtime = pathlib.Path(temp)
+            socket_path = runtime / "virtiofs.sock"
+            runtime.chmod(0o2710)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(socket_path))
+            socket_path.chmod(0o700)
+
+            with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+                workspace.verify_profile_service_socket(
+                    runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+
+            workspace.fix_profile_socket_permissions(
+                runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
+            workspace.verify_profile_service_socket(
+                runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+
+            info = socket_path.lstat()
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o660)
+
     def test_virtiofsd_fixed_host_identity_mapping(self):
         argv = workspace.build_virtiofsd_argv("/usr/libexec/virtiofsd", uid=1001, gid=1002)
         self.assertIn("--uid-map=:1000:1001:1:", argv)

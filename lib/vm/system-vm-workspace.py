@@ -895,7 +895,13 @@ def verify_profile_share(shared_dir: pathlib.Path, *, device: int, inode: int) -
 
 def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathlib.Path,
                                     *, uid: int, gid: int, timeout: float = 8.0) -> None:
-    """Normalize only the profile-owned socket created by its workspace worker."""
+    """Normalize the daemon socket after its caller has proven accept-loop readiness.
+
+    virtiofsd creates a mode-0700 socket when --socket-group is omitted. The
+    profile caller first verifies the live process and invocation-bound ready
+    log, then this function normalizes that owned socket to its required 0660
+    connect mode. The default-instance socket contract remains separate.
+    """
     if os.geteuid() != uid or os.getegid() != gid:
         raise Refused("profile socket readiness must run as its workspace identity")
     deadline = time.monotonic() + timeout
@@ -917,12 +923,19 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
             or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid
             or info.st_gid != gid or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)):
+            or stat.S_IMODE(info.st_mode) not in (0o660, 0o770, 0o700)):
         raise Refused("profile virtiofs socket has unsafe type or ownership; "
                       + _socket_metadata(socket_dir, socket_path))
+    directory_identity = (directory.st_dev, directory.st_ino)
+    socket_identity = (info.st_dev, info.st_ino)
     os.chmod(socket_path, 0o660)
+    directory = os.lstat(socket_dir)
     info = os.lstat(socket_path)
-    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+    if ((directory.st_dev, directory.st_ino) != directory_identity
+            or not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
+            or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
+            or (info.st_dev, info.st_ino) != socket_identity
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
         raise Refused("profile virtiofs socket permissions did not normalize safely; "
                       + _socket_metadata(socket_dir, socket_path))
