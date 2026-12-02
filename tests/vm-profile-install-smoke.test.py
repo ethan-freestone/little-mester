@@ -10,10 +10,13 @@ import io
 import os
 import pathlib
 import pwd
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -293,6 +296,52 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
         self.assertTrue(all(path.is_relative_to(self.fixed_lib.resolve()) for path in loaded_paths))
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
+
+    def test_profile_control_entrypoint_prevents_bytecode_in_pinned_runtime(self):
+        runtime_root = self.root / "pinned" / "v3"
+        sha = "a" * 40
+        runtime = runtime_root / sha / "lib/vm"
+        runtime.mkdir(parents=True)
+        for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py"):
+            source = self.candidate_root / "lib/vm" / name
+            destination = runtime / name
+            shutil.copyfile(source, destination)
+            destination.chmod(stat.S_IMODE(source.stat().st_mode))
+
+        probe = textwrap.dedent('''\
+            import os, pathlib, sys, types
+
+            helper = pathlib.Path(sys.argv[1])
+            runtime_root = pathlib.Path(sys.argv[2])
+            sha = sys.argv[3]
+            namespace = {"__name__": "profile_control_bytecode_probe",
+                         "__file__": str(helper)}
+            exec(compile(helper.read_bytes(), str(helper), "exec"), namespace)
+            assert not sys.dont_write_bytecode, "-I unexpectedly disabled bytecode writes"
+            namespace["_runtime_root"] = lambda: runtime_root
+            namespace["_check_protected_ancestry"] = lambda _path: None
+            namespace["_require_regular"] = lambda _path, **_kwargs: None
+            namespace["os"].geteuid = lambda: 0
+
+            def exercise_pinned_runtime(name):
+                assert name == "ci-profile"
+                instance = types.SimpleNamespace(kind="profile", runtime_sha=sha)
+                namespace["_system_vm"](instance)
+
+            namespace["_service_qemu"] = exercise_pinned_runtime
+            status = namespace["main"](["service", "qemu", "ci-profile"])
+            assert status == 2, f"unexpected service probe status: {status}"
+            assert sys.dont_write_bytecode, "profile-control main left bytecode writes enabled"
+            assert not list(runtime_root.rglob("*.pyc")), "pinned runtime gained bytecode"
+        ''')
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", probe,
+             str(self.candidate_root / "lib/vm/profile-control.py"),
+             str(runtime_root), sha],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(runtime_root.rglob("__pycache__")))
 
     def test_missing_fixed_dependency_fails_without_source_checkout_fallback(self):
         policy_path = self.fixed_lib / "executable-policy.py"

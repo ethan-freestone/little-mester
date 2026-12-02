@@ -35,6 +35,12 @@ import sys
 import time
 
 
+# The fixed singleton executes this file directly under systemd.  Set this
+# before loading adjacent helpers; -I alone still allows bytecode-cache writes.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+
 INSTANCE_POLICY_PATH = pathlib.Path(__file__).with_name("vm-instance.py")
 INSTANCE_POLICY_SPEC = importlib.util.spec_from_file_location(
     "system_vm_instance_policy", INSTANCE_POLICY_PATH)

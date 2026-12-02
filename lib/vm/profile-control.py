@@ -5622,6 +5622,9 @@ def _reject_duplicate_pairs(pairs):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # This root-owned entrypoint loads modules from immutable pinned runtimes.
+    # -I isolates imports/environment but still permits bytecode-cache writes.
+    sys.dont_write_bytecode = True
     argv = sys.argv[1:] if argv is None else argv
     try:
         if os.geteuid() != 0:

@@ -406,6 +406,68 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertEqual(pathlib.Path(shared.__file__).resolve(), expected.resolve())
         self.assertTrue(callable(shared.effective_maintenance_condition))
 
+    def test_signed_installer_entrypoint_prevents_bytecode_for_shared_acceptance_loader(self):
+        with tempfile.TemporaryDirectory(prefix="vm-installer-bytecode-") as temporary:
+            root = pathlib.Path(temporary) / "candidate"
+            for relative in ("tools/vm-system-install", "lib/vm/system-acceptance.py",
+                             "lib/vm/vm-stage-reporting.py"):
+                source = ROOT / relative
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+
+            probe = textwrap.dedent('''\
+                import os, pathlib, sys, types
+
+                root = pathlib.Path(sys.argv[1])
+                entry = root / "tools/vm-system-install"
+                namespace = {"__name__": "vm_system_install_bytecode_probe",
+                             "__file__": str(entry)}
+                exec(compile(entry.read_bytes(), str(entry), "exec"), namespace)
+                assert not sys.dont_write_bytecode, "-I unexpectedly disabled bytecode writes"
+                namespace["source_root"] = lambda: root
+                namespace["verify_source"] = lambda _root: None
+                namespace["refuse"] = lambda _message: None
+                namespace["pwd"].getpwnam = lambda _name: types.SimpleNamespace(pw_uid=1)
+
+                def exercise_signed_loader(*_args, **_kwargs):
+                    namespace["_system_acceptance_module"]()
+
+                namespace["install_profile_control"] = exercise_signed_loader
+                os.environ["SUDO_USER"] = "fixture-owner"
+                sys.argv = [str(entry), "--install-profile-control", "--bundle", "/dev/null",
+                            "--signature", "/dev/null"]
+                assert namespace["main"]() == 0
+                assert sys.dont_write_bytecode
+                loaded = namespace["_SYSTEM_ACCEPTANCE_MODULE"]
+                assert pathlib.Path(loaded.__file__).resolve() == (
+                    root / "lib/vm/system-acceptance.py").resolve()
+                assert not list(root.rglob("*.pyc")), "pinned installer source gained bytecode"
+            ''')
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", probe, str(root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(root.rglob("__pycache__")))
+
+    def test_direct_singleton_runtime_entrypoint_prevents_helper_bytecode(self):
+        with tempfile.TemporaryDirectory(prefix="system-vm-bytecode-") as temporary:
+            runtime = pathlib.Path(temporary) / "lib/vm"
+            runtime.mkdir(parents=True)
+            for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py"):
+                source = ROOT / "lib/vm" / name
+                destination = runtime / name
+                shutil.copyfile(source, destination)
+                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+            result = subprocess.run(
+                [sys.executable, "-I", str(runtime / "system-vm.py"), "--help"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(runtime.rglob("__pycache__")))
+
     def test_qemu_is_main_process_and_service_policy_has_bounded_cgroup_fallback(self):
         unit = (ROOT / "systemd/little-mester-vm.service").read_text()
         self.assertIn("Type=exec", unit)

@@ -2851,6 +2851,9 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
 
 
 def main() -> int:
+    # Signed update/bootstrap paths dynamically load Python from the pinned
+    # source tree.  Isolated mode does not suppress .pyc writes.
+    sys.dont_write_bytecode = True
     try:
         if os.geteuid() != 0:
             refuse("explicit system VM installation requires root")
