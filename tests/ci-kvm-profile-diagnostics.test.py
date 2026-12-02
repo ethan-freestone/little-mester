@@ -27,6 +27,17 @@ SPEC.loader.exec_module(PROFILE)
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
+    def test_workspace_unit_only_preparation_starts_python_with_bytecode_disabled(self):
+        instance = SimpleNamespace(name="ci-profile", owner_uid=1000)
+        with mock.patch.object(PROFILE, "run") as run:
+            PROFILE.prepare_profile_workspace_for_unit_only(
+                instance, pathlib.Path("/workspace"), ROOT)
+        argv = run.call_args.args[0]
+        self.assertIn("-B", argv)
+        self.assertLess(argv.index("-B"), argv.index("-I"))
+        self.assertEqual(argv[argv.index("-c") + 1].splitlines()[0],
+                         "import importlib.machinery,importlib.util,pathlib,sys")
+
     def test_workspace_prestart_diagnostic_rechecks_host_visible_runtime(self):
         sha = "a" * 40
         lines = []

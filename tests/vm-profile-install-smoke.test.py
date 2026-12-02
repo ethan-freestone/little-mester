@@ -395,6 +395,117 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(runtime / relative).st_mode), 0o444)
             self.assertEqual(rows[relative]["git_mode"], "100644")
 
+        # Reproduce the hosted workspace-only preparation boundary against a
+        # disposable copy of the fully worker-installed runtime. With ordinary
+        # -I bytecode settings, its authoritative _prepare_profile_workspace()
+        # path imports the pinned workspace policy and creates lib/vm/__pycache__.
+        # The corrected -B boundary must run the same preparation without adding
+        # anything to the installed inventory.
+        reproduction_parent = self.root / "bytecode-reproduction" / "v3"
+        reproduction_parent.mkdir(parents=True)
+        reproduction_runtime = reproduction_parent / self.sha
+        shutil.copytree(runtime, reproduction_runtime, copy_function=shutil.copy2)
+        corrected_parent = self.root / "bytecode-corrected" / "v3"
+        corrected_parent.mkdir(parents=True)
+        corrected_runtime = corrected_parent / self.sha
+        shutil.copytree(runtime, corrected_runtime, copy_function=shutil.copy2)
+        with tempfile.TemporaryDirectory(prefix="lm-profile-workspace-fixture-") as temporary:
+            workspace = pathlib.Path(temporary) / "workspace"
+            workspace.mkdir(mode=0o700)
+            workspace.chmod(0o700)
+            workspace_prepare_probe = textwrap.dedent('''\
+                import importlib.machinery, importlib.util, os, pathlib, sys, types
+                helper_path = pathlib.Path(sys.argv[1])
+                runtime_parent = pathlib.Path(sys.argv[2])
+                sha, workspace, repository, no_bytecode = sys.argv[3:]
+                loader = importlib.machinery.SourceFileLoader(
+                    "hosted_profile_control", str(helper_path))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                assert spec is not None and spec.loader is not None
+                control = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = control
+                spec.loader.exec_module(control)
+                assert sys.dont_write_bytecode == (no_bytecode == "true"), \
+                    "workspace-only interpreter bytecode mode differs from its boundary"
+                control._runtime_root = lambda: runtime_parent
+                control._check_protected_ancestry = lambda _path: None
+                control._require_regular = lambda _path, **_kwargs: None
+                instance = types.SimpleNamespace(
+                    kind="profile", runtime_sha=sha, owner_uid=os.getuid(),
+                    state_root=runtime_parent.parent / "profile-state",
+                    config_root=runtime_parent.parent / "profile-config")
+                control._check_profile_workspace_overlap = lambda *_args: None
+                control._commit_profile_workspace = lambda _core, mapping, profile, record: (
+                    {**mapping, "workspace": record}, profile)
+                load_policy = control._workspace_policy
+                def workspace_policy(profile):
+                    policy = load_policy(profile)
+                    policy._mountpoints = lambda: ()
+                    policy.mount_id_for = lambda _path: 123
+                    policy._systemd_bind_path = lambda path, destination: (
+                        str(path) + ":" + str(destination))
+                    return policy
+                control._workspace_policy = workspace_policy
+                mapping, _instance = control._prepare_profile_workspace(
+                    None, {"workspace": None}, instance,
+                    workspace_path=workspace, repository=repository,
+                    unsafe_recurse=False, reassign=False)
+                assert mapping["workspace"]["path"] == workspace
+            ''')
+
+            def run_workspace_prepare(runtime_root, *, no_bytecode):
+                argv = [sys.executable]
+                if no_bytecode:
+                    argv.append("-B")
+                argv.extend(("-I", "-c", workspace_prepare_probe,
+                             str(self.helper_path), str(runtime_root.parent),
+                             self.sha, str(workspace), str(ROOT),
+                             "true" if no_bytecode else "false"))
+                return subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, check=False)
+
+            ordinary = run_workspace_prepare(reproduction_runtime, no_bytecode=False)
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            generated_cache = reproduction_runtime / "lib/vm/__pycache__"
+            self.assertTrue(generated_cache.is_dir(),
+                            "ordinary -I preparation did not reproduce the reported cache")
+            self.assertTrue(any(generated_cache.glob("system-vm-workspace.*.pyc")))
+
+            real_lstat = os.lstat
+
+            def root_owned_lstat(root):
+                def lstat(path, *args, **kwargs):
+                    info = real_lstat(path, *args, **kwargs)
+                    path = pathlib.Path(path)
+                    if path == root or root in path.parents:
+                        return SimpleNamespace(
+                            st_mode=info.st_mode, st_uid=0, st_gid=0,
+                            st_nlink=info.st_nlink)
+                    return info
+                return lstat
+
+            with (mock.patch.object(self.owner, "install_path",
+                                    return_value=reproduction_runtime),
+                  mock.patch.object(self.owner, "check_directory_chain"),
+                  mock.patch.object(self.owner.os, "lstat",
+                                    side_effect=root_owned_lstat(reproduction_runtime))):
+                with self.assertRaises(self.owner.GateError) as refusal:
+                    self.owner.verify_install(ROOT, self.sha, self.system_root)
+            self.assertIn("relative='lib/vm/__pycache__'", str(refusal.exception))
+
+            corrected = run_workspace_prepare(corrected_runtime, no_bytecode=True)
+            self.assertEqual(corrected.returncode, 0, corrected.stderr)
+            self.assertFalse(any(corrected_runtime.rglob("__pycache__")))
+            with (mock.patch.object(self.owner, "install_path",
+                                    return_value=corrected_runtime),
+                  mock.patch.object(self.owner, "check_directory_chain"),
+                  mock.patch.object(self.owner.os, "lstat",
+                                    side_effect=root_owned_lstat(corrected_runtime))):
+                self.assertEqual(
+                    self.owner.verify_install(ROOT, self.sha, self.system_root),
+                    corrected_runtime)
+
         # Compose the installed helper's real workspace preflight and its later
         # pinned system-vm import against the very same worker-installed tree.
         # Host mounts/accounts/systemd are seams here; both production entrypoint

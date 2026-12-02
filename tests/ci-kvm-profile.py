@@ -1285,7 +1285,7 @@ mapping,instance=control._prepare_profile_workspace(
 control._ensure_runtime_dirs(instance)
 print("workspace_assignment="+mapping["workspace"]["path"])
 '''
-    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", "-c", script,
          str(CONTROL_HELPER), instance.name, str(instance.owner_uid),
          str(workspace), str(repository)], timeout=90, capture_diagnostics=True,
         diagnostic_stage="profile_workspace_unit_only_prepare")
