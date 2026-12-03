@@ -637,7 +637,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         expected_dynamic_files = {
             "profile-control-core.py", "vm-instance.py", "parent-provision.py",
             "parent-qemu.py", "executable-policy.py", "system-vm.py",
-            "vm-stage-reporting.py",
+            "vm-stage-reporting.py", "vm-code-lock.py",
         }
         self.assertTrue(callable(qemu.build_system_qemu_argv))
         self.assertTrue(callable(system_vm.prepare_qemu_launch))
