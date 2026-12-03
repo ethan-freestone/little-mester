@@ -432,6 +432,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 control._require_regular = lambda _path, **_kwargs: None
                 instance = types.SimpleNamespace(
                     kind="profile", runtime_sha=sha, owner_uid=os.getuid(),
+                    workspace_uid=103, workspace_gid=104,
                     state_root=runtime_parent.parent / "profile-state",
                     config_root=runtime_parent.parent / "profile-config")
                 control._check_profile_workspace_overlap = lambda *_args: None
@@ -447,7 +448,8 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                     return policy
                 control._workspace_policy = workspace_policy
                 mapping, _instance = control._prepare_profile_workspace(
-                    None, {"workspace": None}, instance,
+                    None, {"workspace": None,
+                           "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}, instance,
                     workspace_path=workspace, repository=repository,
                     unsafe_recurse=False, reassign=False)
                 assert mapping["workspace"]["path"] == workspace
@@ -524,6 +526,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 "manifest_sha256": helper.PROFILE_BASE_MANIFEST,
             },
             "workspace": {"path": "/workspace", "device": 1, "inode": 1},
+            "accounts": {"vm": {}, "proxy": {}, "workspace": {}},
         }
         original_core = helper._core
 
