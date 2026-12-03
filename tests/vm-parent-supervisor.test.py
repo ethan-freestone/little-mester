@@ -655,6 +655,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                  "lib/vm/parent-supervisor.py", "lib/vm/parent-qemu.py",
                  "lib/vm/parent-provision.py", "lib/vm/profile-control-core.py",
                  "lib/vm/profile-control.py", "lib/vm/profile-virtiofs-root.json",
+                 "lib/vm/runtime-root.py",
                  "lib/vm/system-vm.py",
                  "lib/vm/vm-stage-reporting.py", "lib/vm/vm-instance.py",
                 "lib/vm/guest-compatibility.py", "lib/vm/code-update-transaction.py",
