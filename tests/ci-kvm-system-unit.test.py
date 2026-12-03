@@ -1015,6 +1015,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("workspace_bind_checkpoint=", source)
         self.assertIn("workspace_bind_exception=", source)
         self.assertIn('"RuntimeDirectory,RuntimeDirectoryMode,RuntimeDirectoryPreserve,"', source)
+        self.assertIn('("Type=notify\\nNotifyAccess=all\\nGroup=lm-vm-control",', source)
         self.assertIn('"BindPaths,ReadWritePaths,ProtectHome,ProtectSystem,PrivateTmp,"', source)
         self.assertNotIn('outside = runtime / f"lm-vm-bind-control-', source)
         self.assertIn("stat.S_IMODE(info.st_mode) == 0o700", source)

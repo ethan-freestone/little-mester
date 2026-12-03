@@ -997,7 +997,7 @@ def verify_service_socket() -> None:
     read_assignment(ASSIGNMENT, uid=owner_uid, verify_path=False)
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
             or directory.st_gid != expected_gid or stat.S_IMODE(directory.st_mode) != 0o750
-            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid or info.st_gid != expected_gid
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_gid != expected_gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
         raise Refused("workspace virtiofs socket has unsafe access metadata; "
                       + _socket_metadata(SOCKET_DIR, SOCKET))
@@ -1075,7 +1075,7 @@ def build_virtiofsd_argv() -> list[str]:
 
 
 def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
-                      owner_uid: int, socket_gid: int) -> None:
+                      socket_uid: int, socket_gid: int) -> None:
     """Prepare metadata privately, then publish without replacing any evidence.
 
     Stage beneath the root-controlled runtime directory. Publication therefore
@@ -1094,10 +1094,10 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
         info = os.lstat(staged)
         if not stat.S_ISSOCK(info.st_mode) or info.st_nlink != 1:
             raise Refused("workspace staged listener has unexpected identity")
-        os.chown(staged, owner_uid, socket_gid, follow_symlinks=False)
+        os.chown(staged, socket_uid, socket_gid, follow_symlinks=False)
         os.chmod(staged, 0o660, follow_symlinks=False)
         prepared = os.lstat(staged)
-        if (not stat.S_ISSOCK(prepared.st_mode) or prepared.st_uid != owner_uid
+        if (not stat.S_ISSOCK(prepared.st_mode) or prepared.st_uid != socket_uid
                 or prepared.st_gid != socket_gid or stat.S_IMODE(prepared.st_mode) != 0o660
                 or prepared.st_nlink != 1):
             raise Refused("workspace staged listener metadata did not verify")
@@ -1107,14 +1107,14 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
         os.link(staged, path, follow_symlinks=False)
         published = os.lstat(path)
         if ((published.st_dev, published.st_ino) != (prepared.st_dev, prepared.st_ino)
-                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != owner_uid
+                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != socket_uid
                 or published.st_gid != socket_gid or stat.S_IMODE(published.st_mode) != 0o660
                 or published.st_nlink != 2):
             raise Refused("published workspace listener identity or metadata changed")
         os.unlink(staged)
         published = os.lstat(path)
         if ((published.st_dev, published.st_ino) != (prepared.st_dev, prepared.st_ino)
-                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != owner_uid
+                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != socket_uid
                 or published.st_gid != socket_gid or stat.S_IMODE(published.st_mode) != 0o660
                 or published.st_nlink != 1):
             raise Refused("published workspace listener cleanup did not verify")
@@ -1342,7 +1342,7 @@ def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
 
 
 def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
-                        owner_uid: int, socket_gid: int, service_name: str,
+                        owner_uid: int, socket_uid: int, socket_gid: int, service_name: str,
                         device: int, inode: int, lock_fds: tuple[int, ...], unit: str) -> None:
     """Finite root setup; only the mapped daemon remains in the unit cgroup.
 
@@ -1394,7 +1394,7 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
     try:
         # Never unlink here: the locked caller must prove old holders dead and
         # remove only its validated stale endpoint before this bootstrap.
-        _publish_listener(listener, path, owner_uid=owner_uid, socket_gid=socket_gid)
+        _publish_listener(listener, path, socket_uid=socket_uid, socket_gid=socket_gid)
         # A fixed FD makes the production argv independently verifiable.
         try:
             os.fstat(LISTENER_FD)
@@ -1728,7 +1728,7 @@ def serve_default(*, lock_fd: int) -> None:
         SOCKET_DIR, owner_uid=assignment_uid, control_gid=control_gid)
     bootstrap_workspace(
         shared_dir=SHARE_DIR, socket_dir=SOCKET_DIR,
-        owner_uid=assignment_uid, socket_gid=control_gid,
+        owner_uid=assignment_uid, socket_uid=0, socket_gid=control_gid,
         service_name="lm-vm-workspace", device=workspace.identity[0],
         inode=workspace.identity[1], lock_fds=(lock_fd,), unit="little-mester-vm-workspace.service")
 

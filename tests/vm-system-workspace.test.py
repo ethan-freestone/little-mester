@@ -32,6 +32,41 @@ qemu = load("parent_qemu_workspace", ROOT / "lib/vm/parent-qemu.py")
 
 
 class WorkspaceIdentityMapTests(unittest.TestCase):
+    def test_default_service_socket_requires_root_control_group_ownership(self):
+        socket_dir = pathlib.Path("/run/little-mester-vm-workspace")
+        socket_path = socket_dir / "virtiofs.sock"
+        control_gid = 440
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0,
+                                     st_gid=control_gid, st_nlink=1,
+                                     st_dev=1, st_ino=2)
+        endpoint = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=0,
+                                   st_gid=control_gid, st_nlink=1,
+                                   st_dev=1, st_ino=3)
+        metadata = {socket_dir: directory, socket_path: endpoint}
+        patches = (
+            mock.patch.object(workspace, "SOCKET_DIR", socket_dir),
+            mock.patch.object(workspace, "SOCKET", socket_path),
+            mock.patch.object(workspace, "ASSIGNMENT", pathlib.Path("/assignment")),
+            mock.patch.object(workspace, "assignment_owner_uid", return_value=1000),
+            mock.patch.object(workspace, "read_assignment"),
+            mock.patch.object(workspace.grp, "getgrnam",
+                              return_value=SimpleNamespace(gr_gid=control_gid)),
+            mock.patch.object(workspace.os, "lstat", side_effect=metadata.__getitem__),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            workspace.verify_service_socket()
+
+        metadata[socket_path] = SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660, st_uid=1000, st_gid=control_gid,
+            st_nlink=1, st_dev=1, st_ino=3)
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+                workspace.verify_service_socket()
+
     def test_runtime_root_verification_does_not_require_owner_control_helper(self):
         verify = mock.Mock()
         loader = mock.Mock()
@@ -101,7 +136,7 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                     mock.patch.object(workspace.os, "chmod") as chmod:
                 with self.assertRaises(FileExistsError):
                     workspace._publish_listener(listener, target,
-                        owner_uid=os.getuid(), socket_gid=control_gid)
+                        socket_uid=os.getuid(), socket_gid=control_gid)
                 self.assertNotEqual(pathlib.Path(chown.call_args.args[0]), target)
                 self.assertNotEqual(pathlib.Path(chmod.call_args.args[0]), target)
             self.assertEqual(target.read_text(), "replacement evidence")
@@ -127,7 +162,7 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                                     side_effect=protected_socket_directory)):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                     workspace._publish_listener(
-                        listener, target, owner_uid=os.getuid(), socket_gid=control_gid)
+                        listener, target, socket_uid=os.getuid(), socket_gid=control_gid)
                     info = actual_lstat(target)
                     self.assertTrue(stat.S_ISSOCK(info.st_mode))
                     self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
@@ -264,7 +299,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
 
     def launch(self, **changes):
         args = dict(shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
-                    owner_uid=1000, socket_gid=400, service_name="lmw-test",
+                    owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
                     device=8, inode=19, lock_fds=(3,), unit="test.service")
         workspace.bootstrap_workspace(**(args | changes))
 
@@ -1285,6 +1320,7 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertNotIn(":/workspace\n", dropin)
         self.assertNotIn("/workspace", unit)
         self.assertIn("RuntimeDirectoryMode=0750", unit)
+        self.assertIn("Group=lm-vm-control", unit)
 
     def test_metrics_endpoint_uses_a_private_unix_socket_and_get_only(self):
         source = (ROOT / "lib/vm/system-vm-metrics.py").read_text()

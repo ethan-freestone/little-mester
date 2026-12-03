@@ -78,6 +78,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/browser-auth-session.py": 0o644,
     "lib/vm/callback-listener.py": 0o644,
     "lib/vm/system-vm.py": 0o644,
+    "lib/vm/vm-code-lock.py": 0o644,
     "lib/vm/system-vm-workspace.py": 0o644,
     "lib/vm/system-vm-metrics.py": 0o644,
     "lib/vm/parent-metrics.py": 0o644,
@@ -193,6 +194,14 @@ def _system_vm(instance=None):
             if instance is not None and getattr(instance, "kind", None) == "profile"
             else "profile_control_system_vm_lifecycle")
     return _load_module(name, _lib_path("system-vm.py", instance))
+
+
+def _code_lock_policy():
+    """Load the shared lock primitive independently of singleton VM installation."""
+    path = FIXED_LIB / "vm-code-lock.py"
+    _check_protected_ancestry(path.parent)
+    _require_regular(path, uid=0, gid=0, mode=0o644)
+    return _load_module("profile_control_code_lock_policy", path)
 
 
 def _workspace_policy(instance):
@@ -432,10 +441,10 @@ def _require_owner(caller_uid: int) -> None:
 
 
 def _take_code_lock(*, exclusive: bool = False) -> int:
-    lifecycle = _system_vm()
+    policy = _code_lock_policy()
     try:
-        return lifecycle.take_code_lock(exclusive=exclusive)
-    except lifecycle.Refused as error:
+        return policy.take_code_lock(exclusive=exclusive)
+    except policy.Refused as error:
         raise Refused(str(error)) from error
 
 
@@ -584,11 +593,15 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
             raise Refused("pinned profile runtime manager manifest has an unsupported schema")
         expected_paths = sorted(PROFILE_RUNTIME_FILES)
         # Preserve exact existing SHA manifests; never repin an older profile.
-        legacy_paths = sorted(set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py"})
+        legacy_without_root_verifier = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
+        legacy_without_code_lock = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/vm-code-lock.py"})
         if (all(type(row) is dict and type(row.get("path")) is str
                 for row in manifest["files"])
-                and sorted(row["path"] for row in manifest["files"]) == legacy_paths):
-            expected_paths = legacy_paths
+                and sorted(row["path"] for row in manifest["files"])
+                in (legacy_without_root_verifier, legacy_without_code_lock)):
+            expected_paths = sorted(row["path"] for row in manifest["files"])
         file_rows: dict[str, dict] = {}
         normalized_rows = []
         for row in manifest["files"]:
@@ -2119,7 +2132,8 @@ def _service_workspace(name: str) -> None:
         try:
             policy.bootstrap_workspace(
                 shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
-                owner_uid=instance.owner_uid, socket_gid=instance.vm_gid,
+                owner_uid=instance.owner_uid, socket_uid=instance.owner_uid,
+                socket_gid=instance.vm_gid,
                 service_name=instance.workspace_user,
                 device=mapping["workspace"]["device"], inode=mapping["workspace"]["inode"],
                 lock_fds=(maintenance_fd, code_fd, sha_fd), unit=instance.workspace_unit)
@@ -2288,7 +2302,7 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
         if state["LoadState"] != "loaded":
             raise Refused("workspace assignment requires known loaded consumer units")
         previous_cgroups[unit] = state["ControlGroup"]
-    lifecycle = _system_vm()
+    lifecycle = _system_vm(instance)
     try:
         returncode = lifecycle.stop_systemd_units(units)
     except lifecycle.Refused as error:
@@ -2942,7 +2956,7 @@ def _service_qmp_stop(name: str, pid_text: str) -> None:
         raise Refused("invalid fixed profile QMP stop request")
     _core, mapping, instance = _load_profile(name, verify_runtime=False)
     _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
-    lifecycle = _system_vm()
+    lifecycle = _system_vm(instance)
     vm_user = pwd.getpwuid(mapping["accounts"]["vm"]["uid"])
     _drop_privileges(vm_user, [])
     lifecycle.qmp_powerdown_and_wait(
@@ -2957,7 +2971,7 @@ def _service_qmp_status(name: str, pid_text: str) -> None:
         raise Refused("invalid fixed profile QMP observation request")
     _core, mapping, instance = _load_profile(name, verify_runtime=False)
     _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
-    lifecycle = _system_vm()
+    lifecycle = _system_vm(instance)
     observation = lifecycle.qmp_query_status(
         int(pid_text), qmp_runtime=instance.qmp_runtime,
         qmp_socket_path=instance.qmp_socket,
@@ -5444,7 +5458,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
         return 0
     if operation == "down":
-        lifecycle = _system_vm()
+        lifecycle = _system_vm(instance)
         try:
             returncode = lifecycle.stop_systemd_units(
                 (instance.vm_unit, instance.proxy_unit,

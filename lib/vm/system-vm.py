@@ -58,6 +58,13 @@ STAGE_REPORTING = importlib.util.module_from_spec(STAGE_REPORTING_SPEC)
 STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
 StageTimer = STAGE_REPORTING.StageTimer
 Stage = STAGE_REPORTING.Stage
+CODE_LOCK_SPEC = importlib.util.spec_from_file_location(
+    "system_vm_code_lock", pathlib.Path(__file__).with_name("vm-code-lock.py"))
+if CODE_LOCK_SPEC is None or CODE_LOCK_SPEC.loader is None:
+    raise RuntimeError("shared VM code-lock policy is unavailable")
+CODE_LOCK_POLICY = importlib.util.module_from_spec(CODE_LOCK_SPEC)
+sys.modules[CODE_LOCK_SPEC.name] = CODE_LOCK_POLICY
+CODE_LOCK_SPEC.loader.exec_module(CODE_LOCK_POLICY)
 
 SERVICE_USER = INSTANCE.vm_user
 PROXY_USER = INSTANCE.proxy_user
@@ -131,38 +138,17 @@ def _require_fixed_file(path: pathlib.Path, *, uid: int, mode: int,
 
 def _validate_code_lock_fd(fd: int) -> None:
     try:
-        control_gid = grp.getgrnam(CONTROL_GROUP).gr_gid
-        info = os.fstat(fd)
-        access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
-    except (KeyError, OSError) as error:
-        raise Refused("fixed code-update lock descriptor is unavailable") from error
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_uid != 0 or info.st_gid != control_gid
-            or stat.S_IMODE(info.st_mode) != 0o660 or access != os.O_RDWR):
-        raise Refused("fixed code-update lock identity is unsafe")
+        CODE_LOCK_POLICY._validate_code_lock_fd(fd)
+    except CODE_LOCK_POLICY.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def take_code_lock(*, exclusive: bool = False) -> int:
     """Open and retain the protected lifecycle lock for a service or profile."""
-    if os.geteuid() != 0 or type(exclusive) is not bool:
-        raise Refused("fixed code-update lock requires a root service request")
     try:
-        fd = os.open(CODE_UPDATE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as error:
-        raise Refused("fixed VM code-update lock is unavailable") from error
-    try:
-        _validate_code_lock_fd(fd)
-        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        try:
-            fcntl.flock(fd, operation | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise Refused("fixed VM lifecycle is blocked by another runtime or code update") from error
-        if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
-            raise Refused("fixed VM lifecycle is blocked by an incomplete code update")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        return CODE_LOCK_POLICY.take_code_lock(exclusive=exclusive)
+    except CODE_LOCK_POLICY.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def _verify_kvm_access() -> None:

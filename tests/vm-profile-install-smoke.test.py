@@ -694,6 +694,8 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         helper.FIXED_LIB = signed_root / "usr/lib/little-mester-vm"
         core_path = helper_path.parent / "profile-control-core.py"
         self.assertTrue(core_path.is_file())
+        self.assertTrue((helper.FIXED_LIB / "vm-code-lock.py").is_file())
+        self.assertFalse((helper.FIXED_LIB / "system-vm.py").exists())
         instance_policy_path = helper_path.parent / "vm-instance.py"
         self.assertTrue(instance_policy_path.is_file())
         core = helper._core()

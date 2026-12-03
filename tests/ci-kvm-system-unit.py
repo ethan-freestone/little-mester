@@ -67,6 +67,7 @@ METRICS_PATH_METADATA_SCRIPT = (
 )
 PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm.py": ("lib/vm/system-vm.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
     "/usr/lib/little-mester-vm/vm-instance.py": ("lib/vm/vm-instance.py", 0o644),
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
         ("lib/vm/system-vm-workspace.py", 0o644),
@@ -114,6 +115,7 @@ PROFILE_CONTROL_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
         ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
     "/etc/sudoers.d/little-mester-vm-profile-control":
         ("sudoers/little-mester-vm-profile-control", 0o440),
     "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf":
@@ -1553,7 +1555,8 @@ def production_workspace_reproduction_config(template: str, *, user: str, group:
     substitutions = (
         ("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
          f"ExecStart={workspace_bind_probe_exec(workspace, destination)}"),
-        ("Type=notify\nNotifyAccess=all", f"Type=exec\nUser={user}\nGroup={group}"),
+        ("Type=notify\nNotifyAccess=all\nGroup=lm-vm-control",
+         f"Type=exec\nUser={user}\nGroup={group}"),
         ("PartOf=little-mester-vm.service", f"PartOf={vm_unit}"),
         ("Before=little-mester-vm.service", f"Before={vm_unit}"),
         ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready",

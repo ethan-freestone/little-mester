@@ -41,6 +41,7 @@ FILES = {
         ("/etc/systemd/system/little-mester-vm-metrics.service", 0o644),
     "sudoers/little-mester-vm": ("/etc/sudoers.d/little-mester-vm", 0o440),
     "lib/vm/system-vm.py": ("/usr/lib/little-mester-vm/system-vm.py", 0o644),
+    "lib/vm/vm-code-lock.py": ("/usr/lib/little-mester-vm/vm-code-lock.py", 0o644),
     "lib/vm/vm-stage-reporting.py": ("/usr/lib/little-mester-vm/vm-stage-reporting.py", 0o644),
     "lib/vm/vm-instance.py": ("/usr/lib/little-mester-vm/vm-instance.py", 0o644),
     "lib/vm/profile-control-core.py":
@@ -116,6 +117,7 @@ UPDATE_ADDITIONALS = frozenset({
     "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf",
     "systemd/little-mester-vm-workspace.service",
     "systemd/little-mester-vm-metrics.service",
+    "lib/vm/vm-code-lock.py",
     "lib/vm/system-vm-workspace.py",
     "lib/vm/system-vm-metrics.py",
     "lib/vm/vm-stage-reporting.py",
@@ -146,6 +148,7 @@ PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "systemd/little-mester-vm-metrics.service",
     "sudoers/little-mester-vm",
     "lib/vm/system-vm.py",
+    "lib/vm/vm-code-lock.py",
     "lib/vm/vm-instance.py",
     "lib/vm/profile-control-core.py",
     "lib/vm/executable-policy.py",
@@ -228,6 +231,8 @@ PROFILE_CONTROL_BUNDLE_FILES = {
         (pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"), 0o644),
     "lib/vm/profile-control-core.py": (PROFILE_CONTROL_CORE, 0o644),
     "lib/vm/vm-instance.py": (PROFILE_INSTANCE_POLICY, 0o644),
+    "lib/vm/vm-code-lock.py":
+        (pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"), 0o644),
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
     "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
@@ -973,6 +978,8 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
     targets = {
         pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"):
             (payloads["lib/vm/runtime-root.py"], 0o644),
+        pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"):
+            (payloads["lib/vm/vm-code-lock.py"], 0o644),
         PROFILE_CONTROL_CORE: (payloads["lib/vm/profile-control-core.py"], 0o644),
         PROFILE_INSTANCE_POLICY: (payloads["lib/vm/vm-instance.py"], 0o644),
         PROFILE_CONTROL_HELPER: (helper, 0o755),

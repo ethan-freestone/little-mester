@@ -7,6 +7,7 @@ After=local-fs.target
 [Service]
 Type=notify
 NotifyAccess=all
+Group=lm-vm-control
 # The trusted bootstrap adopts a PID-namespace child as MainPID. systemd accepts
 # that handoff only from this unit cgroup; the confined daemon receives a scrubbed
 # environment with no NOTIFY_SOCKET after the bootstrap releases it.

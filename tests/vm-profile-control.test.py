@@ -490,8 +490,10 @@ class RuntimeInventoryTests(unittest.TestCase):
             path = tree / "manifest.json"
             manifest = json.loads(path.read_bytes())
             manifest["files"] = [row for row in manifest["files"]
-                                 if row["path"] != "lib/vm/runtime-root.py"]
+                                 if row["path"] not in {
+                                     "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"}]
             (tree / "lib/vm/runtime-root.py").unlink()
+            (tree / "lib/vm/vm-code-lock.py").unlink()
             payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True) + "\n").encode("ascii")
             path.chmod(0o644)
@@ -506,6 +508,27 @@ class RuntimeInventoryTests(unittest.TestCase):
                 (tree / "lib/vm/system-vm.py").unlink()
                 with self.assertRaises(CONTROL.Refused):
                     CONTROL._runtime_manifest(sha)
+
+    def test_runtime_without_the_shared_lock_keeps_its_exact_manifest_and_sha(self):
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-legacy-lock-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            path = tree / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["files"] = [row for row in manifest["files"]
+                                 if row["path"] != "lib/vm/vm-code-lock.py"]
+            (tree / "lib/vm/vm-code-lock.py").unlink()
+            payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True) + "\n").encode("ascii")
+            path.chmod(0o644)
+            path.write_bytes(payload)
+            path.chmod(0o444)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), hashlib.sha256(payload).hexdigest())
 
     def test_runtime_manifest_directory_refusal_reports_path_metadata_and_predicate(self):
         sha = "f" * 40
@@ -1918,11 +1941,11 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             self.assertEqual(instance.seed.read_bytes(), b"test-iso")
 
     def test_profile_lock_uses_the_shared_lifecycle_lock_and_translates_refusal(self):
-        class LifecycleRefused(RuntimeError):
+        class PolicyRefused(RuntimeError):
             pass
 
-        class Lifecycle:
-            Refused = LifecycleRefused
+        class Policy:
+            Refused = PolicyRefused
 
             def __init__(self, error=None):
                 self.error = error
@@ -1934,16 +1957,20 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                     raise self.error
                 return 64
 
-        lifecycle = Lifecycle()
-        with mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle):
+        policy = Policy()
+        with (mock.patch.object(CONTROL, "_code_lock_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("singleton VM must not be loaded"))):
             self.assertEqual(CONTROL._take_code_lock(exclusive=True), 64)
-        self.assertEqual(lifecycle.calls, [True])
+        self.assertEqual(policy.calls, [True])
 
-        lifecycle = Lifecycle(LifecycleRefused("code-update lock is busy"))
-        with (mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+        policy = Policy(PolicyRefused("code-update lock is busy"))
+        with (mock.patch.object(CONTROL, "_code_lock_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("singleton VM must not be loaded")),
               self.assertRaisesRegex(CONTROL.Refused, "code-update lock is busy")):
             CONTROL._take_code_lock()
-        self.assertEqual(lifecycle.calls, [False])
+        self.assertEqual(policy.calls, [False])
 
     def test_qemu_service_acquires_shared_lifecycle_lock_before_loading_mapping(self):
         order = []
@@ -3243,6 +3270,9 @@ class SignedBundleTests(unittest.TestCase):
                          (self.payloads["lib/vm/profile-control-core.py"], 0o644))
         self.assertEqual(targets[INSTALLER.PROFILE_INSTANCE_POLICY],
                          (self.payloads["lib/vm/vm-instance.py"], 0o644))
+        code_lock_path = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
+        self.assertEqual(targets[code_lock_path],
+                         (self.payloads["lib/vm/vm-code-lock.py"], 0o644))
 
     def test_committed_candidate_ci_bundle_passes_production_verifier(self):
         result = subprocess.run(

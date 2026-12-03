@@ -329,7 +329,7 @@ class SystemdPolicyTests(unittest.TestCase):
                                return_value=type("Group", (), {"gr_name": "owner-group"})()):
             payload = system_installer.source_payload(ROOT, relative, "owner").decode()
         self.assertNotIn("\nUser=", payload)
-        self.assertNotIn("\nGroup=", payload)
+        self.assertIn("\nGroup=lm-vm-control\n", payload)
         self.assertIn("Type=notify\n", payload)
         self.assertIn("NotifyAccess=all", payload)
         self.assertIn("locked-service workspace --owner=owner\n", payload)
@@ -458,7 +458,8 @@ class SystemdPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="system-vm-bytecode-") as temporary:
             runtime = pathlib.Path(temporary) / "lib/vm"
             runtime.mkdir(parents=True)
-            for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py"):
+            for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py",
+                         "vm-code-lock.py"):
                 source = ROOT / "lib/vm" / name
                 destination = runtime / name
                 shutil.copyfile(source, destination)
@@ -559,6 +560,10 @@ class SystemdPolicyTests(unittest.TestCase):
             "/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "guest-ready"])
         self.assertEqual(system_installer.FILES["lib/vm/system-vm.py"],
                          ("/usr/lib/little-mester-vm/system-vm.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/vm-code-lock.py"],
+                         ("/usr/lib/little-mester-vm/vm-code-lock.py", 0o644))
+        self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES["lib/vm/vm-code-lock.py"],
+                         (pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"), 0o644))
         self.assertIn("def _locked_service_exec", (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn('if args.action == "guest-ready":\n            _qemu_guest_ready()',
                       (ROOT / "lib/vm/system-vm.py").read_text())
@@ -1123,6 +1128,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/guest-bootstrap.py": ("/usr/lib/little-mester-vm/guest-bootstrap.py"',
                       installer)
         self.assertIn('"lib/vm/system-vm.py": ("/usr/lib/little-mester-vm/system-vm.py"', installer)
+        self.assertIn('"lib/vm/vm-code-lock.py": ("/usr/lib/little-mester-vm/vm-code-lock.py"', installer)
         self.assertIn('"lib/vm/system-vm-workspace.py": ("/usr/lib/little-mester-vm/system-vm-workspace.py"', installer)
         self.assertIn('"lib/vm/system-vm-metrics.py":', installer)
         self.assertIn('"lib/vm/parent-metrics-collect.py":', installer)
