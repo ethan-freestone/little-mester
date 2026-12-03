@@ -1096,11 +1096,28 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
             raise Refused("workspace staged listener has unexpected identity")
         os.chown(staged, owner_uid, socket_gid, follow_symlinks=False)
         os.chmod(staged, 0o660, follow_symlinks=False)
+        prepared = os.lstat(staged)
+        if (not stat.S_ISSOCK(prepared.st_mode) or prepared.st_uid != owner_uid
+                or prepared.st_gid != socket_gid or stat.S_IMODE(prepared.st_mode) != 0o660
+                or prepared.st_nlink != 1):
+            raise Refused("workspace staged listener metadata did not verify")
         listener.listen(1)
         # link is atomic, refuses an existing endpoint, and preserves the bound
         # inode. Cleanup touches only private staging, never the public path.
         os.link(staged, path, follow_symlinks=False)
+        published = os.lstat(path)
+        if ((published.st_dev, published.st_ino) != (prepared.st_dev, prepared.st_ino)
+                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != owner_uid
+                or published.st_gid != socket_gid or stat.S_IMODE(published.st_mode) != 0o660
+                or published.st_nlink != 2):
+            raise Refused("published workspace listener identity or metadata changed")
         os.unlink(staged)
+        published = os.lstat(path)
+        if ((published.st_dev, published.st_ino) != (prepared.st_dev, prepared.st_ino)
+                or not stat.S_ISSOCK(published.st_mode) or published.st_uid != owner_uid
+                or published.st_gid != socket_gid or stat.S_IMODE(published.st_mode) != 0o660
+                or published.st_nlink != 1):
+            raise Refused("published workspace listener cleanup did not verify")
 
 
 def _syscall(name: str, *args) -> None:
@@ -1535,7 +1552,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, timeout=5, check=False)
     state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "main"
+    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "all"
             or (state.get("ActiveState"), state.get("SubState")) not in
             (("active", "running"), ("activating", "start-post"))
             or state.get("User", "") not in ("", "root", "0")
@@ -1555,6 +1572,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     while True:
         try:
             argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
+            environment = (proc / "environ").read_bytes()
             status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
                           if ":" in line)
             root = os.stat(proc / "root")
@@ -1565,6 +1583,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     and namespaces and status.get("NSpid", "").split()[-1:] == ["1"]
                     and status.get("Uid", "").split() == [str(service.pw_uid)] * 4
                     and status.get("Gid", "").split() == [str(service.pw_gid)] * 4
+                    and b"NOTIFY_SOCKET=" not in environment
                     and not status.get("Groups", "").split()
                     and status.get("NoNewPrivs", "").strip() == "1"
                     and status.get("Seccomp", "").strip() == "2"

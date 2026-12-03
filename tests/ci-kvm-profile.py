@@ -1302,7 +1302,7 @@ def verify_profile_workspace_service(
     unit = evidence["unit"]
     processes = evidence["process"]
     require(unit.get("User", "") in ("", "root", "0") and unit.get("Group", "") in ("", "root", "0")
-            and unit.get("Type") == "notify" and unit.get("NotifyAccess") == "main",
+            and unit.get("Type") == "notify" and unit.get("NotifyAccess") == "all",
             "effective workspace unit does not use the finite root notify bootstrap")
     owner_gid = pwd.getpwuid(owner_uid).pw_gid
     require(not unit.get("SupplementaryGroups", "").split() and not unit.get("RootDirectory", ""),

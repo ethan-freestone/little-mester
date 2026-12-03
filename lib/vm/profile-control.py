@@ -1981,7 +1981,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             "[Unit]\n"
             f"Description=Little Mester workspace export for profile {instance.name}\n"
             f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
-            "[Service]\nType=notify\nNotifyAccess=main\n"
+            "[Service]\nType=notify\nNotifyAccess=all\n"
             f"RuntimeDirectory={instance.workspace_unit.removesuffix('.service')}-staging\n"
             "RuntimeDirectoryMode=0700\n"
             "UMask=0007\n"

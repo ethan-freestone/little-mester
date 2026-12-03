@@ -6,7 +6,10 @@ After=local-fs.target
 
 [Service]
 Type=notify
-NotifyAccess=main
+NotifyAccess=all
+# The trusted bootstrap adopts a PID-namespace child as MainPID. systemd accepts
+# that handoff only from this unit cgroup; the confined daemon receives a scrubbed
+# environment with no NOTIFY_SOCKET after the bootstrap releases it.
 RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share little-mester-vm-workspace-staging
 RuntimeDirectoryMode=0750
 UMask=0077

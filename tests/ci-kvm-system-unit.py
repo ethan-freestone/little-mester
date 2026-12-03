@@ -71,6 +71,8 @@ PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
         ("lib/vm/system-vm-workspace.py", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
+    "/usr/lib/little-mester-vm/profile-control-core.py":
+        ("lib/vm/profile-control-core.py", 0o644),
     "/usr/lib/little-mester-vm/parent-qemu.py": ("lib/vm/parent-qemu.py", 0o644),
     "/usr/lib/little-mester-vm/guest-bootstrap.py": ("lib/vm/guest-bootstrap.py", 0o644),
     "/usr/lib/little-mester-vm/guest-opencode-preferences.py":
@@ -107,7 +109,7 @@ PINNED_INSTALL_ASSETS = {
 PROFILE_CONTROL_INSTALL_ASSETS = {
     "/usr/libexec/little-mester-vm/profile-control":
         ("lib/vm/profile-control.py", 0o755),
-    "/usr/lib/little-mester-vm/profile-control-core.py":
+    "/usr/libexec/little-mester-vm/profile-control-core.py":
         ("lib/vm/profile-control-core.py", 0o644),
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
         ("lib/vm/profile-virtiofs-root.json", 0o644),
@@ -1551,7 +1553,7 @@ def production_workspace_reproduction_config(template: str, *, user: str, group:
     substitutions = (
         ("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
          f"ExecStart={workspace_bind_probe_exec(workspace, destination)}"),
-        ("Type=notify\nNotifyAccess=main", f"Type=exec\nUser={user}\nGroup={group}"),
+        ("Type=notify\nNotifyAccess=all", f"Type=exec\nUser={user}\nGroup={group}"),
         ("PartOf=little-mester-vm.service", f"PartOf={vm_unit}"),
         ("Before=little-mester-vm.service", f"Before={vm_unit}"),
         ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready",

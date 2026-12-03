@@ -87,9 +87,12 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                                            st_uid=0, st_gid=control_gid)
                 info = real_lstat(path, *args, **kwargs)
                 if pathlib.Path(path).name == "socket":
-                    return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600,
+                    # _publish_listener verifies both the staged metadata after
+                    # normalization and the public inode before cleanup. The
+                    # mocked bind/chown/chmod need to expose the normalized stat.
+                    return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660,
                                            st_nlink=1, st_uid=os.getuid(),
-                                           st_gid=control_gid)
+                                           st_gid=control_gid, st_dev=1, st_ino=2)
                 return info
             with mock.patch.object(workspace.grp, "getgrnam",
                                    return_value=SimpleNamespace(gr_gid=control_gid)), \
@@ -1239,7 +1242,7 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertTrue(unit_path.is_file())
         unit = unit_path.read_text()
         self.assertIn("Type=notify", unit)
-        self.assertIn("NotifyAccess=main", unit)
+        self.assertIn("NotifyAccess=all", unit)
         self.assertNotIn("ExecStartPre=", unit)
         self.assertIn("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@", unit)
         self.assertIn("code-update.lock", unit)

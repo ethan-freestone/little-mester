@@ -1198,7 +1198,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertNotIn("PrivateUsers=", unit)
         self.assertNotIn("ExecStartPre=", unit)
         self.assertIn(f"ExecStart=/usr/bin/python3 -B -I {CONTROL.FIXED_HELPER} service workspace dev\n", unit)
-        self.assertIn("Type=notify\nNotifyAccess=main\n", unit)
+        self.assertIn("Type=notify\nNotifyAccess=all\n", unit)
         self.assertNotIn("--socket-group", unit)
         self.assertIn("ExecStartPost=/usr/bin/python3 -B -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)

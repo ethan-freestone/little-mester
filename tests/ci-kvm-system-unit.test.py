@@ -617,6 +617,14 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_profile_control_install_reuses_exact_asset_and_sudoers_verification(self):
         sha = "e" * 40
         assets = unit.PROFILE_CONTROL_INSTALL_ASSETS
+        singleton_assets = unit.PINNED_INSTALL_ASSETS
+        self.assertEqual(
+            assets["/usr/libexec/little-mester-vm/profile-control-core.py"],
+            ("lib/vm/profile-control-core.py", 0o644))
+        self.assertNotIn("/usr/lib/little-mester-vm/profile-control-core.py", assets)
+        self.assertEqual(
+            singleton_assets["/usr/lib/little-mester-vm/profile-control-core.py"],
+            ("lib/vm/profile-control-core.py", 0o644))
         payloads = {destination: f"pinned:{source}".encode()
                     for destination, (source, _mode) in assets.items()}
 

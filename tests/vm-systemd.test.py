@@ -330,7 +330,8 @@ class SystemdPolicyTests(unittest.TestCase):
             payload = system_installer.source_payload(ROOT, relative, "owner").decode()
         self.assertNotIn("\nUser=", payload)
         self.assertNotIn("\nGroup=", payload)
-        self.assertIn("Type=notify\nNotifyAccess=main\n", payload)
+        self.assertIn("Type=notify\n", payload)
+        self.assertIn("NotifyAccess=all", payload)
         self.assertIn("locked-service workspace --owner=owner\n", payload)
         self.assertNotIn("@LM_VM_OWNER", payload)
 
