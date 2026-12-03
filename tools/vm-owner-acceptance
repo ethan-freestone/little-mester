@@ -196,11 +196,14 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
                     workspace_dir: str | None = None, unsafe_recurse: bool = False,
                     reassign: bool = False) -> int:
     """Dispatch fixed VM operations and the shared installed acceptance command."""
-    if operation in ("verify", "accept"):
-        if operation == "accept" and not approve_lifecycle:
+    if operation in ("verify", "accept", "workspace-accept"):
+        if operation in ("accept", "workspace-accept") and not approve_lifecycle:
             if not sys.stdin.isatty():
                 raise GateError("BLOCKED", "lifecycle acceptance requires --approve-system-vm-lifecycle")
-            print("Acceptance may stop and restart the fixed production VM, including if it is already running; success leaves it running.")
+            if operation == "workspace-accept":
+                print("Acceptance may start and stop only the fixed workspace service; it will not start the VM.")
+            else:
+                print("Acceptance may stop and restart the fixed production VM, including if it is already running; success leaves it running.")
             if input("Type ACCEPT SYSTEM VM LIFECYCLE: ") != "ACCEPT SYSTEM VM LIFECYCLE":
                 raise GateError("BLOCKED", "owner declined system VM lifecycle acceptance")
         module_path = root / "lib/vm/system-acceptance.py"
@@ -212,6 +215,8 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
         if operation == "verify":
             module.verify(root, progress=progress)
             return 0
+        if operation == "workspace-accept":
+            return module.accept_workspace(root, progress=progress)
         return module.accept(root, progress=progress)
     if operation not in ("up", "down", "status", "ssh", "auth", "tui"):
         raise GateError("BLOCKED", "unsupported fixed system VM operation")
@@ -1815,12 +1820,14 @@ def _post_failure_parent_evidence(root: pathlib.Path) -> dict:
 
 
 def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
-    if mode in ("system_vm_verify", "system_vm_accept"):
+    if mode in ("system_vm_verify", "system_vm_accept", "system_vm_workspace_accept"):
         gates = ["candidate", "deployed_candidate_verification"]
         if mode == "system_vm_accept":
             gates += ["preflight", "proxy_private_target_policy", "guest_readiness_ssh",
                       "network_boundaries", "host_metrics_transport", "direct_egress_blocked", "opencode_tui",
                       "same_disk_persistence", "final_vm_state"]
+        elif mode == "system_vm_workspace_accept":
+            gates.append("workspace_unit_qualification")
         return {
             "version": 1,
             "candidate_sha": sha,
@@ -1829,8 +1836,8 @@ def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
             "status": "IN_PROGRESS",
             "gates": {name: "NOT_RUN" for name in gates},
             "evidence": {"report": str(report_dir / "report.json"),
-                         **({"restoration_outcome": "NOT_REQUIRED"}
-                            if mode == "system_vm_accept" else {})},
+                          **({"restoration_outcome": "NOT_REQUIRED"}
+                             if mode == "system_vm_accept" else {})},
             "notes": [],
         }
     gates = [
@@ -2714,7 +2721,8 @@ def print_report(data: dict) -> None:
     print(f"Report: {data['evidence']['report']}")
     for name, status in data["gates"].items():
         print(f"{name}: {status}")
-    if data["mode"] in ("system_vm_verify", "system_vm_accept"):
+    if data["mode"] in ("system_vm_verify", "system_vm_accept",
+                         "system_vm_workspace_accept"):
         diagnostic = data.get("evidence", {}).get("failure_diagnostic")
         if isinstance(diagnostic, dict):
             print("system_vm_failure_diagnostic=" + json.dumps(diagnostic, sort_keys=True,
@@ -2768,8 +2776,9 @@ def parser() -> argparse.ArgumentParser:
     modes = p.add_mutually_exclusive_group()
     for name in ("preflight", "install", "storage-proof", "run", "verify-cleanup", "all", "parent-accept"):
         modes.add_argument(f"--{name}", action="store_true", dest=name.replace("-", "_"))
-    modes.add_argument("--system-vm", choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui"),
-                       help="verify read-only, explicitly accept the fixed VM lifecycle, or run one fixed operation")
+    modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
+                                                "up", "down", "status", "ssh", "auth", "tui"),
+                       help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
     p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
@@ -2912,8 +2921,8 @@ def main(argv: list[str] | None = None) -> int:
             return 3
     if not args.sha:
         parser().error("--sha is required for acceptance and VM operations")
-    if args.approve_system_vm_lifecycle and args.system_vm != "accept":
-        parser().error("--approve-system-vm-lifecycle is valid only with --system-vm accept")
+    if args.approve_system_vm_lifecycle and args.system_vm not in ("accept", "workspace-accept"):
+        parser().error("--approve-system-vm-lifecycle is valid only with an acceptance operation")
     if (args.workspace_dir or args.unsafe_recurse or args.reassign) and args.system_vm != "up":
         parser().error("--dir, --unsafe-recurse, and --reassign are valid only with --system-vm up")
     if (args.unsafe_recurse or args.reassign) and not args.workspace_dir:
@@ -2921,7 +2930,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.system_vm:
         if not args.repo:
             parser().error("--system-vm requires --repo PATH for the candidate source repository")
-        if args.system_vm not in ("verify", "accept"):
+        if args.system_vm not in ("verify", "accept", "workspace-accept"):
             try:
                 if args.system_vm in ("up", "ssh", "auth", "tui"):
                     load_host_dependencies().ensure("production")
@@ -2937,7 +2946,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             repo = pathlib.Path(args.repo).resolve(strict=True)
             report_dir = new_report_dir()
-            mode = "system_vm_verify" if args.system_vm == "verify" else "system_vm_accept"
+            mode = {
+                "verify": "system_vm_verify",
+                "accept": "system_vm_accept",
+                "workspace-accept": "system_vm_workspace_accept",
+            }[args.system_vm]
             data = report_template(args.sha, mode, report_dir)
             save_report(report_dir, data)
         except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:

@@ -125,19 +125,29 @@ deployment and VM lifecycle approvals remain separate.
 Hosted CI reads the same apt package definitions for its VM host and local
 acceptance utilities while retaining independent job setup and cleanup.
 
-The SHA-pinned owner-acceptance command offers read-only verification and an
-explicit lifecycle acceptance mode:
+The SHA-pinned owner-acceptance command offers read-only verification, a
+workspace-unit-only qualification, and full VM lifecycle acceptance:
 
 ```sh
 tools/vm-owner-acceptance --system-vm verify --sha <commit> --repo <source-repository>
+tools/vm-owner-acceptance --system-vm workspace-accept --approve-system-vm-lifecycle \
+  --sha <commit> --repo <source-repository>
 tools/vm-owner-acceptance --system-vm accept --sha <commit> --repo <source-repository>
 ```
 
 `verify` never changes lifecycle state. `accept` requires the exact interactive
 confirmation or `--approve-system-vm-lifecycle`, checks the deployed candidate,
 network restrictions, OpenCode TUI, and same-disk persistence across restart,
-then leaves the VM running. Hosted CI invokes this same installed command, then
-runs CI-only forced-stop fault injection and disposable cleanup. Neither this
+then leaves the VM running. `workspace-accept` requires the same explicit
+approval, verifies the protected workspace assignment and production unit, and
+starts/stops only the workspace unit when the fixed VM services are all stopped.
+It verifies the live confined daemon and socket without consuming the
+single-client listener, then proves the workspace service is inactive and the VM,
+proxy, and metrics services remain unchanged. Mixed lifecycle states are
+preserved and refused; when all services were already running, it verifies them
+without restarting anything. This focused operation never starts the VM or guest.
+Hosted CI invokes the full `accept` command, then runs CI-only forced-stop fault
+injection and disposable cleanup. Neither this
 command nor the fixed owner interface accepts a unit, disk path, QEMU option,
 arbitrary systemd property, or remote command. `up` waits for cloud-init, SSH,
 and the protected session-contract readiness checks, mounts the assigned
@@ -185,21 +195,19 @@ uses a fixed private QMP socket and waits for the exact MainPID to exit. A
 failed/expired QMP exchange returns failure; systemd then applies the declared
 control-group TERM/KILL fallback. Automatic restart is disabled.
 
-### Planned profile-aware CLI contract — not implemented
+### Profile-aware CLI
 
-The next usability integration is designed to keep the mutable repository
-checkout, immutable protected runtime at `/opt/little-mester/v3/<SHA>`, and
-persistent VM profile distinct. Its proposed shared interface and file-ownership
-boundaries are in [`vm-usability-integration.md`](vm-usability-integration.md).
-For named profiles, only an explicit `./lab vm [--profile NAME] install` may
-derive a candidate SHA from the checkout; subsequent profile commands use the
-selected profile's recorded installed SHA. Legacy fixed-system `verify`/`accept`
-remain on their existing protected owner-acceptance path. Switching checkout
-branches must not update,
-rebuild, or invalidate a profile. Identical immutable installs may be shared;
-profile state must remain isolated. A future explicit profile update/migration is
-out of scope. Treat the contract as design intent until the implementation,
-review, tests, and owner acceptance are complete.
+The CLI keeps the mutable repository checkout, immutable protected runtime at
+`/opt/little-mester/v3/<SHA>`, and persistent VM profiles distinct. Named-profile
+operations use the profile's recorded runtime pin; only explicit `install`
+selects the checkout's committed SHA. The default profile is selected by the
+bare `./lab vm` route, while `--profile NAME` selects another profile. See
+[`vm-usability-integration.md`](vm-usability-integration.md) for the implementation
+contract and trust boundaries. Switching checkout branches does not retarget an
+installed profile; identical immutable runtimes may be shared while profile state
+remains isolated. The current source implementation and local qualification do
+not substitute for hosted KVM/production-systemd qualification or owner
+acceptance, which remain separate evidence.
 
 Owner design decision (2026-11-24): named profiles must remain usable alongside
 the original `feat/vm-approach` development VM. That VM is distinct from this
@@ -214,4 +222,4 @@ active profiles' unused cgroup headroom, requested profile caps, and a host
 reserve.
 The singleton gate/drop-ins are temporary and their authorized retirement/removal
 belongs in the later comprehensive cleanup roadmap (#57), after its required
-gates and explicit owner authorization. None of this is implemented yet.
+gates and explicit owner authorization.

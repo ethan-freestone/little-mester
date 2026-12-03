@@ -218,7 +218,8 @@ PROFILE_CONTROL_SUDOERS_BYTES = (
 PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
-PROFILE_CONTROL_CORE = pathlib.Path("/usr/lib/little-mester-vm/profile-control-core.py")
+PROFILE_CONTROL_CORE = pathlib.Path("/usr/libexec/little-mester-vm/profile-control-core.py")
+PROFILE_INSTANCE_POLICY = pathlib.Path("/usr/libexec/little-mester-vm/vm-instance.py")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
@@ -226,6 +227,7 @@ PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/runtime-root.py":
         (pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"), 0o644),
     "lib/vm/profile-control-core.py": (PROFILE_CONTROL_CORE, 0o644),
+    "lib/vm/vm-instance.py": (PROFILE_INSTANCE_POLICY, 0o644),
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
     "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
@@ -972,6 +974,7 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
         pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"):
             (payloads["lib/vm/runtime-root.py"], 0o644),
         PROFILE_CONTROL_CORE: (payloads["lib/vm/profile-control-core.py"], 0o644),
+        PROFILE_INSTANCE_POLICY: (payloads["lib/vm/vm-instance.py"], 0o644),
         PROFILE_CONTROL_HELPER: (helper, 0o755),
         PROFILE_VIRTIOFS_ROOT_RECIPE: (recipe, 0o644),
         PROFILE_CONTROL_SUDOERS: (payloads["sudoers/little-mester-vm-profile-control"], 0o440),
@@ -1513,8 +1516,7 @@ def _validate_existing_profile_control_assets(
     manifest_present = PROFILE_CONTROL_MANIFEST.exists() or PROFILE_CONTROL_MANIFEST.is_symlink()
     if not manifest_present:
         shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
-                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
-                  PROFILE_CONTROL_CORE}
+                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
         present = {path for path in shared if path.exists() or path.is_symlink()}
         root_present = PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink()
         if present or root_present:
@@ -1549,6 +1551,10 @@ def _validate_existing_profile_control_assets(
         if path == PROFILE_CONTROL_CORE and current is None:
             # Older signed helper enrollments did not bundle this dependency.
             # The authenticated update transaction may add it, but never replace drift.
+            continue
+        if path == PROFILE_INSTANCE_POLICY and current is None:
+            # Older signed helper enrollments did not include the core's sibling
+            # policy module. The authenticated update may add this dependency.
             continue
         if (current is None or current["uid"] != 0 or current["gid"] != 0
                 or current["mode"] != mode or current["size"] != len(payload)

@@ -546,8 +546,9 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             policy.bootstrap_workspace = mock.Mock()
             return policy
 
+        control_gid = 55
         runtime_directory_info = os.stat_result((
-            stat.S_IFDIR | 0o2710, 1, 1, 2, owner_uid, vm_gid, 0, 0, 0, 0))
+            stat.S_IFDIR | 0o750, 1, 1, 2, 0, control_gid, 0, 0, 0, 0))
         real_lstat = os.lstat
 
         def prestart_lstat(path, *args, **kwargs):
@@ -561,25 +562,33 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         previous_dont_write_bytecode = sys.dont_write_bytecode
         try:
             sys.dont_write_bytecode = False
-            with (mock.patch.object(helper, "_runtime_root", return_value=runtime.parent),
-                  mock.patch.object(helper, "_check_protected_ancestry"),
-                  mock.patch.object(helper.os, "stat", side_effect=protected_stat),
-                  mock.patch.object(helper.os, "fstat", side_effect=protected_fstat),
-                  mock.patch.object(helper.os, "lstat", side_effect=prestart_lstat),
-                  mock.patch.object(helper.os, "geteuid", return_value=0),
-                  mock.patch.object(helper, "_take_maintenance_lock", side_effect=null_fd),
-                  mock.patch.object(helper, "_take_code_lock", side_effect=null_fd),
-                  mock.patch.object(helper, "_take_sha_lock", side_effect=null_fd),
-                  mock.patch.object(helper, "_core", side_effect=prestart_core),
-                  mock.patch.object(helper, "_verify_profile_accounts"),
-                  mock.patch.object(helper, "_verify_profile_virtiofs_root"),
-                  mock.patch.object(helper, "_verify_unit_bytes"),
-                   mock.patch.object(helper, "_verify_workspace_root_directory_start_only", create=True),
-                  mock.patch.object(helper, "_expected_unit_text", return_value=b""),
-                  mock.patch.object(helper, "_verify_workspace_dropin"),
-                  mock.patch.object(helper, "_expected_workspace_dropin", return_value=b""),
-                  mock.patch.object(helper, "_workspace_policy",
-                                    side_effect=prestart_workspace_policy)):
+            patches = (
+                mock.patch.object(helper, "_runtime_root", return_value=runtime.parent),
+                mock.patch.object(helper, "_check_protected_ancestry"),
+                mock.patch.object(helper.os, "stat", side_effect=protected_stat),
+                mock.patch.object(helper.os, "fstat", side_effect=protected_fstat),
+                mock.patch.object(helper.os, "lstat", side_effect=prestart_lstat),
+                mock.patch.object(helper.os, "geteuid", return_value=0),
+                mock.patch.object(helper, "_take_maintenance_lock", side_effect=null_fd),
+                mock.patch.object(helper, "_take_code_lock", side_effect=null_fd),
+                mock.patch.object(helper, "_take_sha_lock", side_effect=null_fd),
+                mock.patch.object(helper, "_core", side_effect=prestart_core),
+                mock.patch.object(helper, "_verify_profile_accounts"),
+                mock.patch.object(helper, "_verify_profile_virtiofs_root"),
+                mock.patch.object(helper, "_verify_unit_bytes"),
+                mock.patch.object(helper, "_ensure_runtime_dirs"),
+                mock.patch.object(helper.grp, "getgrnam",
+                                  return_value=SimpleNamespace(gr_gid=control_gid)),
+                mock.patch.object(helper, "_verify_workspace_root_directory_start_only", create=True),
+                mock.patch.object(helper, "_expected_unit_text", return_value=b""),
+                mock.patch.object(helper, "_verify_workspace_dropin"),
+                mock.patch.object(helper, "_expected_workspace_dropin", return_value=b""),
+                mock.patch.object(helper, "_workspace_policy",
+                                  side_effect=prestart_workspace_policy),
+            )
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
                 self.assertEqual(
                     helper.main(["service", "workspace" if hasattr(helper, "_service_workspace")
                                  else "workspace-check", "ci-profile"]), 0)
@@ -632,8 +641,34 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertTrue(callable(qemu.build_system_qemu_argv))
         self.assertTrue(callable(system_vm.prepare_qemu_launch))
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
-        self.assertTrue(all(path.is_relative_to(self.fixed_lib.resolve()) for path in loaded_paths))
+        signed_lib = self.helper_path.parent.resolve()
+        singleton_lib = self.fixed_lib.resolve()
+        self.assertTrue((singleton_lib / "profile-control-core.py").is_file())
+        for path in loaded_paths:
+            if path.name in {"profile-control-core.py", "vm-instance.py"}:
+                self.assertTrue(path.is_relative_to(signed_lib), path)
+            else:
+                self.assertTrue(path.is_relative_to(singleton_lib), path)
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
+
+    def test_signed_control_core_never_falls_back_to_singleton_library(self):
+        installer = self.system_installer
+        isolated = self.root / "missing-signed-core-system"
+        helper_path = isolated / pathlib.Path(
+            installer.PROFILE_CONTROL_HELPER).relative_to("/")
+        helper_path.parent.mkdir(parents=True)
+        helper_path.write_bytes((ROOT / "lib/vm/profile-control.py").read_bytes())
+        helper_path.chmod(0o755)
+        singleton_core = isolated / "usr/lib/little-mester-vm/profile-control-core.py"
+        singleton_core.parent.mkdir(parents=True)
+        singleton_core.write_bytes((ROOT / "lib/vm/profile-control-core.py").read_bytes())
+        singleton_core.chmod(0o644)
+        helper = load_extensionless(
+            f"profile_smoke_missing_signed_core_{id(self)}", helper_path)
+        helper.FIXED_LIB = isolated / "usr/lib/little-mester-vm"
+
+        with self.assertRaises(OSError):
+            helper._core()
 
     def test_signed_installed_helper_lists_catalog_from_its_bundled_core_read_only(self):
         installer = load_extensionless(
@@ -652,8 +687,12 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         helper = load_extensionless(
             f"profile_smoke_signed_control_{id(self)}", helper_path)
         helper.FIXED_LIB = signed_root / "usr/lib/little-mester-vm"
-        core_path = helper.FIXED_LIB / "profile-control-core.py"
+        core_path = helper_path.parent / "profile-control-core.py"
         self.assertTrue(core_path.is_file())
+        instance_policy_path = helper_path.parent / "vm-instance.py"
+        self.assertTrue(instance_policy_path.is_file())
+        core = helper._core()
+        self.assertTrue(core._instance_policy().Instance)
         catalog = self.root / "read-only-profiles"
         payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
         stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")

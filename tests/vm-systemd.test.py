@@ -235,14 +235,14 @@ class SystemdPolicyTests(unittest.TestCase):
                   self.assertRaises(RuntimeError)):
                 system_installer._validate_existing_vm_state_directory()
 
-    def test_workspace_daemon_acceptance_checks_kernel_nnp_not_unit_property(self):
+    def test_workspace_daemon_acceptance_requires_kernel_nnp_confinement(self):
         active = {"ActiveState": "active", "MainPID": "123"}
         with mock.patch.object(acceptance, "service_state", return_value=active), \
-                mock.patch.object(pathlib.Path, "read_text", return_value="Name:\tvirtiofsd\nNoNewPrivs:\t0\n"):
+                mock.patch.object(pathlib.Path, "read_text", return_value="Name:\tvirtiofsd\nNoNewPrivs:\t1\n"):
             acceptance._verify_workspace_daemon_privileges()
         with mock.patch.object(acceptance, "service_state", return_value=active), \
-                mock.patch.object(pathlib.Path, "read_text", return_value="NoNewPrivs:\t1\n"), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "effective NoNewPrivs"):
+                mock.patch.object(pathlib.Path, "read_text", return_value="NoNewPrivs:\t0\n"), \
+                self.assertRaisesRegex(acceptance.AcceptanceError, "required NoNewPrivs confinement"):
             acceptance._verify_workspace_daemon_privileges()
 
     def test_system_installer_discovers_root_from_protected_installed_location(self):
@@ -984,6 +984,8 @@ class SystemdPolicyTests(unittest.TestCase):
         entries = [line for line in sudoers if line.startswith("%")]
         self.assertEqual(entries, [
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl start little-mester-vm.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl start little-mester-vm-workspace.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm-workspace.service",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service little-mester-vm-proxy.service little-mester-vm-workspace.service little-mester-vm-metrics.service",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py configure",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/stat --format=%f\\:%d\\:%i -- /var/lib/little-mester-vm/disk.qcow2",
@@ -1394,11 +1396,87 @@ class SystemdPolicyTests(unittest.TestCase):
         with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
                 self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
             owner.owner_system_vm(pathlib.Path("/opt/fixed"), "accept")
+        with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
+                self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
+            owner.owner_system_vm(pathlib.Path("/opt/fixed"), "workspace-accept")
 
     def test_owner_acceptance_cli_has_read_only_verify_and_explicit_accept_modes(self):
         cli = (ROOT / "tools/vm-owner-acceptance").read_text()
-        self.assertIn('choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui")', cli)
+        self.assertIn('choices=("verify", "accept", "workspace-accept",', cli)
         self.assertIn('"--approve-system-vm-lifecycle"', cli)
+
+    def test_workspace_acceptance_starts_only_the_workspace_unit_then_cleans_it(self):
+        states = {unit: {"ActiveState": "inactive", "MainPID": "0"}
+                  for unit in acceptance.SYSTEM_UNITS}
+
+        def run_fixed(argv, **_kwargs):
+            self.assertEqual(argv[:4], ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", argv[3]])
+            if argv[3] == "start":
+                self.assertEqual(argv[4], acceptance.WORKSPACE_UNIT)
+                states[acceptance.WORKSPACE_UNIT] = {
+                    "ActiveState": "active", "MainPID": "1234"}
+            elif argv[3] == "stop":
+                self.assertEqual(argv[4], acceptance.WORKSPACE_UNIT)
+                states[acceptance.WORKSPACE_UNIT] = {
+                    "ActiveState": "inactive", "MainPID": "0"}
+            else:
+                self.fail(f"unexpected system lifecycle command: {argv}")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        policy = SimpleNamespace(verify_service_socket=mock.Mock(),
+                                 SOCKET=pathlib.Path("/missing/workspace.sock"))
+        progress = []
+        with (mock.patch.object(acceptance, "verify") as verify,
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run", side_effect=run_fixed) as run,
+              mock.patch.object(acceptance, "_wait_active", return_value={
+                  "ActiveState": "active", "MainPID": "1234"}),
+              mock.patch.object(acceptance, "_verify_workspace_daemon_privileges") as privileges,
+              mock.patch.object(acceptance, "_load_workspace_policy", return_value=policy)):
+            result = acceptance.accept_workspace(
+                pathlib.Path("/opt/candidate"),
+                progress=lambda name, **fields: progress.append((name, fields)))
+
+        self.assertEqual(result, 0)
+        verify.assert_called_once_with(pathlib.Path("/opt/candidate"),
+                                       progress=mock.ANY, require_workspace=True)
+        self.assertEqual([call.args[0][3] for call in run.call_args_list], ["start", "stop"])
+        self.assertTrue(all(call.args[0][4] == acceptance.WORKSPACE_UNIT
+                            for call in run.call_args_list))
+        privileges.assert_called_once_with()
+        policy.verify_service_socket.assert_called_once_with()
+        self.assertEqual([name for name, _fields in progress], ["workspace_unit_qualification"])
+        self.assertTrue(all(states[unit]["ActiveState"] == "inactive"
+                            for unit in acceptance.SYSTEM_UNITS))
+
+    def test_workspace_acceptance_preserves_an_already_running_vm(self):
+        states = {unit: {"ActiveState": "active", "MainPID": str(1000 + index)}
+                  for index, unit in enumerate(acceptance.SYSTEM_UNITS)}
+        before = {unit: dict(state) for unit, state in states.items()}
+        policy = SimpleNamespace(verify_service_socket=mock.Mock(), SOCKET=pathlib.Path("/unused"))
+        with (mock.patch.object(acceptance, "verify"),
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run") as run,
+              mock.patch.object(acceptance, "_verify_workspace_daemon_privileges"),
+              mock.patch.object(acceptance, "_load_workspace_policy", return_value=policy)):
+            self.assertEqual(acceptance.accept_workspace(pathlib.Path("/opt/candidate")), 0)
+        run.assert_not_called()
+        self.assertEqual(states, before)
+        policy.verify_service_socket.assert_called_once_with()
+
+    def test_workspace_acceptance_refuses_mixed_lifecycle_without_mutation(self):
+        states = {unit: {"ActiveState": "inactive", "MainPID": "0"}
+                  for unit in acceptance.SYSTEM_UNITS}
+        states[acceptance.UNIT] = {"ActiveState": "active", "MainPID": "1234"}
+        with (mock.patch.object(acceptance, "verify"),
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run") as run):
+            with self.assertRaisesRegex(acceptance.AcceptanceError, "state is mixed"):
+                acceptance.accept_workspace(pathlib.Path("/opt/candidate"))
+        run.assert_not_called()
 
     def test_acceptance_refuses_ambiguous_start_states_without_stopping_vm(self):
         with mock.patch.object(acceptance, "service_state", return_value={
@@ -1976,6 +2054,13 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("deployed_candidate_verification", report["gates"])
         self.assertIn("same_disk_persistence", report["gates"])
         self.assertIn("final_vm_state", report["gates"])
+
+    def test_workspace_acceptance_report_tracks_only_candidate_and_unit_qualification(self):
+        report = owner.report_template(
+            "a" * 40, "system_vm_workspace_accept", pathlib.Path("attempt"))
+        self.assertEqual(set(report["gates"]), {
+            "candidate", "deployed_candidate_verification", "workspace_unit_qualification"})
+        self.assertNotIn("restoration_outcome", report["evidence"])
 
     def test_acceptance_command_failure_has_bounded_sanitized_operation_diagnostic(self):
         result = subprocess.CompletedProcess(

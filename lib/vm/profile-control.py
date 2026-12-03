@@ -174,7 +174,11 @@ def _lib_path(name: str, instance=None) -> pathlib.Path:
 
 
 def _core():
-    return _load_module("profile_control_core_runtime", _lib_path("profile-control-core.py"))
+    # Keep the signed control core adjacent to this entrypoint. In production
+    # both are installed from the authenticated bundle under /usr/libexec;
+    # never fall back to the singleton VM's similarly named module.
+    path = pathlib.Path(__file__).resolve().parent / "profile-control-core.py"
+    return _load_module("profile_control_core_runtime", path)
 
 
 def _provision():
@@ -2104,9 +2108,10 @@ def _service_workspace(name: str) -> None:
             if isinstance(error, Refused):
                 raise
             raise Refused("profile workspace service binds are unavailable") from error
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
         if (not stat.S_ISDIR(runtime_info.st_mode) or stat.S_ISLNK(runtime_info.st_mode)
-                or runtime_info.st_uid != instance.owner_uid or runtime_info.st_gid != instance.vm_gid
-                or stat.S_IMODE(runtime_info.st_mode) != 0o2710
+                or runtime_info.st_uid != 0 or runtime_info.st_gid != control_gid
+                or stat.S_IMODE(runtime_info.st_mode) != 0o750
                 or not runtime_mount.get("is_exact_mountpoint")):
             raise Refused("profile socket-directory bind differs from its protected identity")
         try:
@@ -2638,11 +2643,54 @@ def _ensure_runtime_dirs(instance) -> None:
                            (instance.proxy_runtime, instance.proxy_user)):
         user = pwd.getpwnam(username)
         ensure(path, uid=user.pw_uid, gid=user.pw_gid, mode=0o700)
+    _ensure_workspace_runtime_dir(instance)
     owner = pwd.getpwuid(instance.owner_uid)
-    workspace_path = instance.workspace_runtime
-    ensure(workspace_path, uid=owner.pw_uid, gid=instance.vm_gid, mode=0o2710)
     readiness_runtime = _profile_readiness_runtime(instance)
     ensure(readiness_runtime, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+
+
+def _ensure_workspace_runtime_dir(instance) -> None:
+    """Keep socket staging on a root-controlled mount with the public endpoint."""
+    path = instance.workspace_runtime
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    owner = pwd.getpwuid(instance.owner_uid)
+    wanted = (0, control_gid, 0o750)
+    legacy = (owner.pw_uid, instance.vm_gid, 0o2710)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        _mkdir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        return
+    observed = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    if observed == wanted:
+        _safe_root_dir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        return
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or observed != legacy):
+        raise Refused("profile workspace runtime directory has unsafe identity or mode")
+
+    # Older profile helpers made this directory owner-writable. The parent is
+    # root-controlled and the exact directory inode is retained while its
+    # metadata is migrated, so no path replacement or contents are discarded.
+    _safe_root_dir(path.parent, mode=0o711)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(opened.st_mode)
+                or (opened.st_uid, opened.st_gid, stat.S_IMODE(opened.st_mode)) != legacy):
+            raise Refused("profile workspace runtime directory changed during migration")
+        os.fchown(fd, wanted[0], wanted[1])
+        os.fchmod(fd, wanted[2])
+        verified = os.fstat(fd)
+        current = os.lstat(path)
+        if ((verified.st_dev, verified.st_ino) != (info.st_dev, info.st_ino)
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or (verified.st_uid, verified.st_gid, stat.S_IMODE(verified.st_mode)) != wanted
+                or (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != wanted):
+            raise Refused("profile workspace runtime directory migration did not verify")
+    finally:
+        os.close(fd)
 
 
 def _profile_readiness_runtime(instance) -> pathlib.Path:
@@ -2980,10 +3028,14 @@ def _cleanup_workspace_socket(instance) -> None:
     pid_info = None
     try:
         directory_info = os.fstat(directory_fd)
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+        directory_identity = (directory_info.st_uid, directory_info.st_gid,
+                              stat.S_IMODE(directory_info.st_mode))
         if (not stat.S_ISDIR(directory_info.st_mode)
-                or directory_info.st_uid != owner.pw_uid
-                or directory_info.st_gid != instance.vm_gid
-                or stat.S_IMODE(directory_info.st_mode) != 0o2710):
+                or directory_identity not in {
+                    (0, control_gid, 0o750),
+                    (owner.pw_uid, instance.vm_gid, 0o2710),
+                }):
             raise Refused("profile workspace runtime directory has unsafe metadata")
 
         try:
@@ -4296,10 +4348,13 @@ def _remove_runtime_tree(mapping: dict, instance) -> None:
     owner = pwd.getpwuid(mapping["owner_uid"])
     vm = pwd.getpwnam(instance.vm_user)
     proxy = pwd.getpwnam(instance.proxy_user)
+    if instance.workspace_runtime.exists():
+        _ensure_workspace_runtime_dir(instance)
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
     expected = {
         "vm": (vm.pw_uid, vm.pw_gid, 0o700),
         "proxy": (proxy.pw_uid, proxy.pw_gid, 0o700),
-        "workspace": (owner.pw_uid, instance.vm_gid, 0o2710),
+        "workspace": (0, control_gid, 0o750),
         "readiness": (owner.pw_uid, owner.pw_gid, 0o700),
     }
     try:

@@ -72,6 +72,7 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
     def test_listener_metadata_is_private_and_public_replacement_is_untouched(self):
         with tempfile.TemporaryDirectory() as raw:
             parent = pathlib.Path(raw)
+            control_gid = os.getgid()
             target = parent / "public"
             target.write_text("replacement evidence")
             before = target.stat()
@@ -81,21 +82,59 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             listener.bind.side_effect = bind
             real_lstat = os.lstat
             def lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == parent:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
                 info = real_lstat(path, *args, **kwargs)
                 if pathlib.Path(path).name == "socket":
-                    return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_nlink=1)
+                    return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600,
+                                           st_nlink=1, st_uid=os.getuid(),
+                                           st_gid=control_gid)
                 return info
-            with mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
+            with mock.patch.object(workspace.grp, "getgrnam",
+                                   return_value=SimpleNamespace(gr_gid=control_gid)), \
+                    mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
                     mock.patch.object(workspace.os, "chown") as chown, \
                     mock.patch.object(workspace.os, "chmod") as chmod:
                 with self.assertRaises(FileExistsError):
                     workspace._publish_listener(listener, target,
-                        owner_uid=os.getuid(), socket_gid=os.getgid(), staging_parent=raw)
+                        owner_uid=os.getuid(), socket_gid=control_gid)
                 self.assertNotEqual(pathlib.Path(chown.call_args.args[0]), target)
                 self.assertNotEqual(pathlib.Path(chmod.call_args.args[0]), target)
             self.assertEqual(target.read_text(), "replacement evidence")
             self.assertEqual(target.stat().st_ino, before.st_ino)
             self.assertEqual(target.stat().st_mode, before.st_mode)
+
+    def test_listener_stages_inside_the_protected_socket_mount_and_publishes_atomically(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-socket-mount-") as raw:
+            parent = pathlib.Path(raw)
+            target = parent / "virtiofs.sock"
+            control_gid = os.getgid()
+            actual_lstat = os.lstat
+
+            def protected_socket_directory(path, *args, **kwargs):
+                if pathlib.Path(path) == parent:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
+                return actual_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=control_gid)),
+                  mock.patch.object(workspace.os, "lstat",
+                                    side_effect=protected_socket_directory)):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    workspace._publish_listener(
+                        listener, target, owner_uid=os.getuid(), socket_gid=control_gid)
+                    info = actual_lstat(target)
+                    self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                    self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                                      info.st_nlink),
+                                     (os.getuid(), control_gid, 0o660, 1))
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.connect(str(target))
+                        accepted, _ = listener.accept()
+                        accepted.close()
+            self.assertEqual(list(parent.iterdir()), [target])
 
     def maps(self, **overrides):
         args = dict(service_uid=901, service_gid=902, owner_uid=1000, owner_gid=1000,
@@ -184,11 +223,13 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(workspace, name))
         stack.enter_context(mock.patch.object(workspace, "_private_service_account", return_value=self.service))
         stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=self.owner))
+        stack.enter_context(mock.patch.object(
+            workspace.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=55)))
         stack.enter_context(mock.patch.object(workspace.os, "getgrouplist", return_value=[1000, 27]))
         stack.enter_context(mock.patch.object(workspace.os, "getuid", return_value=0))
         stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
         stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=SimpleNamespace(
-            st_mode=stat.S_IFDIR | 0o2710, st_uid=1000, st_gid=400)))
+            st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)))
         self.regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
 
         def fstat(fd):
@@ -1024,7 +1065,7 @@ class ServiceBoundaryTests(unittest.TestCase):
             diagnostic = workspace._workspace_bind_diagnostic(assigned, target, True)
         self.assertEqual(diagnostic["diagnosis"], "bind-target-identity-mismatch")
 
-    def test_post_start_normalizes_socket_metadata_as_owner_without_root_privileges(self):
+    def test_post_start_normalizes_socket_metadata_without_changing_runtime_directory(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime = pathlib.Path(temp)
             socket_path = runtime / "virtiofs.sock"
@@ -1034,6 +1075,12 @@ class ServiceBoundaryTests(unittest.TestCase):
             runtime.chmod(0o750)
             owner_uid, control_gid = os.getuid(), os.getgid()
             owner = SimpleNamespace(pw_uid=owner_uid, pw_gid=control_gid)
+            real_lstat = os.lstat
+            def lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == runtime:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
+                return real_lstat(path, *args, **kwargs)
             with mock.patch.object(workspace, "SOCKET", socket_path), \
                     mock.patch.object(workspace, "SOCKET_DIR", runtime), \
                     mock.patch.object(workspace, "assignment_owner_uid", return_value=owner_uid), \
@@ -1042,31 +1089,91 @@ class ServiceBoundaryTests(unittest.TestCase):
                     mock.patch.object(workspace.grp, "getgrnam",
                                       return_value=SimpleNamespace(gr_gid=control_gid)), \
                     mock.patch.object(workspace.os, "geteuid", return_value=owner_uid), \
-                    mock.patch.object(workspace.os, "chown", wraps=os.chown) as chown:
+                    mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
+                    mock.patch.object(workspace.os, "chown") as chown:
                 workspace.fix_socket_permissions()
-            chown.assert_called_once_with(runtime, owner_uid, control_gid,
-                                          follow_symlinks=False)
+            chown.assert_not_called()
             info = socket_path.lstat()
             self.assertTrue(stat.S_ISSOCK(info.st_mode))
             self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                              (owner_uid, control_gid, 0o660))
 
+    def test_default_runtime_directory_migrates_legacy_owner_in_place(self):
+        owner_uid, control_gid = os.getuid(), os.getgid()
+        with tempfile.TemporaryDirectory(prefix="default-workspace-runtime-migration-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o750)
+            runtime.chmod(0o750)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            before = os.lstat(runtime)
+            migration = {"complete": False}
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            def root_owned(info):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0,
+                                       st_gid=control_gid, st_dev=info.st_dev,
+                                       st_ino=info.st_ino, st_nlink=info.st_nlink)
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path) == runtime and migration["complete"]:
+                    return root_owned(info)
+                return info
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if ((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+                        and migration["complete"]):
+                    return root_owned(info)
+                return info
+
+            def chown(fd, uid, gid):
+                self.assertEqual((uid, gid), (0, control_gid))
+                migration["complete"] = True
+
+            with (mock.patch.object(workspace.os, "lstat", side_effect=lstat),
+                  mock.patch.object(workspace.os, "fstat", side_effect=fstat),
+                  mock.patch.object(workspace.os, "fchown", side_effect=chown) as chown_call,
+                  mock.patch.object(workspace.os, "fchmod", wraps=os.fchmod)):
+                workspace._protect_default_socket_directory(
+                    runtime, owner_uid=owner_uid, control_gid=control_gid)
+
+            chown_call.assert_called_once()
+            self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
+                             (before.st_dev, before.st_ino))
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o750)
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+
+    def test_default_runtime_directory_refuses_unknown_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="default-workspace-runtime-refusal-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            with mock.patch.object(workspace.os, "fchown") as chown:
+                with self.assertRaisesRegex(workspace.Refused, "unsafe metadata"):
+                    workspace._protect_default_socket_directory(
+                        runtime, owner_uid=os.getuid(), control_gid=os.getgid())
+            chown.assert_not_called()
+
     def test_profile_socket_refusal_reports_socket_and_directory_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime = pathlib.Path(temp)
             socket_path = runtime / "virtiofs.sock"
-            runtime.chmod(0o2710)
+            runtime.chmod(0o750)
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.bind(str(socket_path))
             socket_path.chmod(0o600)
 
-            with self.assertRaises(workspace.Refused) as caught:
-                workspace.fix_profile_socket_permissions(
-                    runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
+            with mock.patch.object(workspace.grp, "getgrnam",
+                                   return_value=SimpleNamespace(gr_gid=os.getgid())):
+                with self.assertRaises(workspace.Refused) as caught:
+                    workspace.verify_profile_service_socket(
+                        runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
 
         message = str(caught.exception)
         self.assertIn("observed", message)
-        self.assertIn("type=directory,mode=2710", message)
+        self.assertIn("type=directory,mode=0750", message)
         self.assertIn("type=socket,mode=0600", message)
         self.assertIn(f"uid={os.geteuid()},gid={os.getegid()}", message)
 
@@ -1074,19 +1181,32 @@ class ServiceBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="profile-socket-normalize-") as temp:
             runtime = pathlib.Path(temp)
             socket_path = runtime / "virtiofs.sock"
-            runtime.chmod(0o2710)
+            runtime.chmod(0o750)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 listener.bind(str(socket_path))
             socket_path.chmod(0o700)
 
-            with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+            actual_lstat = os.lstat
+            def protected_runtime_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == runtime:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=os.getgid(),
+                                           st_nlink=2, st_size=0,
+                                           st_dev=runtime.stat().st_dev,
+                                           st_ino=runtime.stat().st_ino)
+                return actual_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=os.getgid())),
+                  mock.patch.object(workspace.os, "lstat",
+                                    side_effect=protected_runtime_lstat)):
+                with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+                    workspace.verify_profile_service_socket(
+                        runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+                workspace.fix_profile_socket_permissions(
+                    runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
                 workspace.verify_profile_service_socket(
                     runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
-
-            workspace.fix_profile_socket_permissions(
-                runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
-            workspace.verify_profile_service_socket(
-                runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
 
             info = socket_path.lstat()
             self.assertEqual(stat.S_IMODE(info.st_mode), 0o660)
@@ -1151,7 +1271,8 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertNotIn("ExecStartPost=+", unit)
         self.assertIn("stat.S_IMODE(info.st_mode) != 0o660", helper)
         self.assertNotIn("os.chown(SOCKET,", helper)
-        self.assertIn("os.chown(SOCKET_DIR", helper)
+        self.assertIn("_protect_default_socket_directory(", helper)
+        self.assertIn("os.fchown(directory_fd", helper)
         self.assertIn("os.chmod(SOCKET, 0o660, follow_symlinks=False)", helper)
 
     def test_systemd_host_bind_target_is_created_runtime_path_not_guest_mountpoint(self):

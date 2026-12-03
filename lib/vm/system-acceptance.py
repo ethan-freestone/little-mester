@@ -577,8 +577,8 @@ def _verify_workspace_daemon_privileges() -> None:
         if ":" in line:
             key, value = line.split(":", 1)
             values[key] = value.strip()
-    if values.get("NoNewPrivs") != "0":
-        raise AcceptanceError("workspace daemon has effective NoNewPrivs set; virtiofsd ID mapping cannot work")
+    if values.get("NoNewPrivs") != "1":
+        raise AcceptanceError("workspace daemon does not retain the required NoNewPrivs confinement")
 
 
 def _effective_argv(value: str) -> tuple[str, str]:
@@ -781,6 +781,17 @@ def _optional_workspace_assignment(workspace_policy, *, uid: int,
         raise AcceptanceError("workspace assignment is unavailable or invalid") from error
 
 
+def _load_workspace_policy(root: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(
+        "verify_system_vm_workspace", root / "lib/vm/system-vm-workspace.py")
+    if spec is None or spec.loader is None:
+        raise AcceptanceError("workspace assignment verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def verify(root: pathlib.Path, progress=None, *,
            require_workspace: bool = False) -> tuple[dict[str, str], dict[str, str]]:
     """Read-only verification: never starts, stops, installs, or repairs anything."""
@@ -866,13 +877,7 @@ def verify(root: pathlib.Path, progress=None, *,
         if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != 0
                 or stat.S_IMODE(info.st_mode) != 0o644 or target.read_bytes() != source.read_bytes()):
             raise AcceptanceError(f"deployed host metrics plugin differs from candidate: {name}")
-    workspace_spec = importlib.util.spec_from_file_location(
-        "verify_system_vm_workspace", root / "lib/vm/system-vm-workspace.py")
-    if workspace_spec is None or workspace_spec.loader is None:
-        raise AcceptanceError("workspace assignment verifier is unavailable")
-    workspace_policy = importlib.util.module_from_spec(workspace_spec)
-    sys.modules[workspace_spec.name] = workspace_policy
-    workspace_spec.loader.exec_module(workspace_policy)
+    workspace_policy = _load_workspace_policy(root)
     assignment = _optional_workspace_assignment(
         workspace_policy, uid=os.getuid(), required=require_workspace)
     profile_guard_installed = _control_manifest_guard_state()
@@ -1146,6 +1151,96 @@ def verify(root: pathlib.Path, progress=None, *,
     print("system_vm_gate=deployed_candidate_verification:PASS")
     print(f"system_vm_verify=PASS disk_device={identity[0]} disk_inode={identity[1]}")
     return states[0], states[1]
+
+
+def accept_workspace(root: pathlib.Path, progress=None) -> int:
+    """Qualify the production workspace service without starting the VM or guest."""
+    verify(root, progress=progress, require_workspace=True)
+    before = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+    active = [before[unit].get("ActiveState") == "active" for unit in SYSTEM_UNITS]
+    if all(active):
+        if any(int(before[unit].get("MainPID", "0")) <= 1 for unit in SYSTEM_UNITS):
+            raise AcceptanceError("active workspace lifecycle has an invalid MainPID")
+        started_here = False
+        workspace_pid = before[WORKSPACE_UNIT]["MainPID"]
+    elif not any(active) and all(
+            before[unit].get("ActiveState") == "inactive"
+            and before[unit].get("MainPID") == "0" for unit in SYSTEM_UNITS):
+        started_here = True
+        workspace_pid = None
+    else:
+        raise AcceptanceError(
+            "fixed VM lifecycle state is mixed or failed; preserving all services")
+
+    workspace_policy = _load_workspace_policy(root)
+    failure: BaseException | None = None
+    cleanup_failure: BaseException | None = None
+    try:
+        if started_here:
+            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", WORKSPACE_UNIT],
+                timeout=60, operation="start isolated workspace unit")
+            workspace = _wait_active(WORKSPACE_UNIT, timeout=45,
+                                     operation="wait for isolated workspace readiness")
+            workspace_pid = workspace.get("MainPID")
+            if workspace_pid is None or int(workspace_pid) <= 1:
+                raise AcceptanceError("workspace service entered active state without its daemon PID")
+
+        # Type=notify startup's root ExecStartPost has already proved namespace
+        # confinement and the single-client accept loop. Never connect-probe it.
+        _verify_workspace_daemon_privileges()
+        workspace_policy.verify_service_socket()
+        checked = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+        for unit in SYSTEM_UNITS:
+            expected = (("active", workspace_pid) if unit == WORKSPACE_UNIT and started_here
+                        else (before[unit].get("ActiveState"), before[unit].get("MainPID")))
+            observed = (checked[unit].get("ActiveState"), checked[unit].get("MainPID"))
+            if observed != expected:
+                raise AcceptanceError(
+                    f"workspace qualification changed the service state: {unit}")
+    except BaseException as error:
+        failure = error
+    finally:
+        if started_here:
+            try:
+                run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", WORKSPACE_UNIT],
+                    timeout=30, operation="stop isolated workspace unit")
+                final = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+                for unit in SYSTEM_UNITS:
+                    state = final[unit]
+                    if (state.get("ActiveState") not in ("inactive", "failed")
+                            or state.get("MainPID") != "0"):
+                        raise AcceptanceError(
+                            f"workspace-only cleanup left a unit active: {unit}")
+                for unit in (UNIT, PROXY_UNIT, METRICS_UNIT):
+                    if ((final[unit].get("ActiveState"), final[unit].get("MainPID"))
+                            != (before[unit].get("ActiveState"), before[unit].get("MainPID"))):
+                        raise AcceptanceError(
+                            f"workspace-only cleanup changed an unrelated unit: {unit}")
+                try:
+                    os.lstat(workspace_policy.SOCKET)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise AcceptanceError(
+                        "workspace socket remains after unit-only cleanup; preserving it")
+                if failure is None and final[WORKSPACE_UNIT].get("ActiveState") != "inactive":
+                    raise AcceptanceError("workspace unit did not return to inactive state")
+            except BaseException as error:
+                cleanup_failure = error
+
+    if cleanup_failure is not None:
+        raise AcceptanceError(
+            "workspace-only qualification could not prove safe service cleanup") from cleanup_failure
+    if failure is not None:
+        raise failure
+    final_workspace = service_state(WORKSPACE_UNIT)
+    _mark(progress, "workspace_unit_qualification",
+          workspace_unit_state=final_workspace,
+          started_for_qualification=started_here,
+          final_vm_state=service_state(UNIT), final_proxy_state=service_state(PROXY_UNIT))
+    print("system_vm_gate=workspace_unit_qualification:PASS")
+    print(f"system_vm_workspace_accept=PASS started_for_qualification={str(started_here).lower()}")
+    return 0
 
 
 def _wait_active(unit: str, timeout: int = 900, *,

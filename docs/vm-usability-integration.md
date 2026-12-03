@@ -1,8 +1,9 @@
 # VM usability integration: shared profile and CLI contract
 
-**Status:** design baseline for tickets #66–#70; not implemented. The profile
-and CLI streams must use this contract or obtain an explicit reviewed change to
-it before implementing divergent behavior. The integration PR remains based on
+**Status:** design baseline for tickets #66–#70, with implementation now present
+in the profile-control and CLI paths. This document records contract intent; it
+does not establish hosted KVM qualification or owner acceptance. Any implementation
+divergence requires an explicit reviewed change to the contract. The integration PR remains based on
 `e10ebd76e1e362c7b6e95bdb631d12c22b2e2d7f` on
 `feat/vm-useability-tweaks`, targeting `feat/vm-approach-3`.
 
@@ -582,82 +583,49 @@ and namespace-inode comparisons alone do not prove network isolation. Full
 revocation qualification remains pending; no passing local static/unit test
 changes that status.
 
-#### Current legacy launch path — not Phase 1 qualification
+#### Workspace socket ownership and publication (hosted qualification pending)
 
-Workspace sharing is the deliberate host-owner identity exception: it reads the
-owner's assigned workspace without recursively changing its ACLs, but it must
-not see any other host path or same-owner process. The unit runs `virtiofsd`
-inside an artifact-provided, root-owned, non-writable minimal `RootDirectory` that
-contains only the fixed daemon, its required libraries, `/dev/null`, `/etc/group`,
-and the minimal runtime files. Unlike the singleton's established systemd sandbox,
-`ProtectSystem=strict` alone leaves other owner-readable host files visible; the
-minimal root is retained to restrict virtiofsd's filesystem view before its
-namespace sandbox has entered. Systemd bind-mounts exactly the canonical assigned
-workspace at `/workspace` and that profile's socket directory at `/run/profile`;
-no other host directory is visible. Read-only file binds of `/etc/group`,
-`/etc/passwd`, `/etc/nsswitch.conf`, `/etc/subuid`, and `/etc/subgid` provide
-account data to `newuidmap`/`newgidmap` for the service's identity mappings; the
-only other read-only host bind is `/proc/sys/fs/nr_open`. The workspace and private
-socket-directory binds are the only writable host binds; the minimal root image
-and every other path remain read-only or inaccessible. The socket directory is owned by the
-enrolled owner UID, grouped to the profile's private VM socket group, and
-setgid so the socket is created with the expected group. The service can create
-the socket there; the VM account can traverse/connect but cannot replace it. The
-workspace service inherits no host-owner supplementary groups; it needs none
-because it owns its socket directory.
-The unit uses the enrolled owner UID and primary GID. It omits virtiofsd's
-`--socket-group` because the profile VM GID is intentionally absent from
-virtiofsd's one-entry GID map; the setgid socket directory supplies that private
-group instead. With `--socket-group` omitted, virtiofsd initially creates a
-mode-`0700` socket. Only after the live daemon's invocation-bound accept-loop,
-identity, and namespace checks pass does `ExecStartPost` normalize it to the
-required `0660`. Failed-start cleanup accepts that pre-normalized mode only
-with the owned, unlocked PID sidecar, a stopped unit with no pending job, a
-refused listener probe, and stable artifact identities. The unit uses
-`ProtectProc=invisible`, `ProcSubset=all`, `PrivateTmp=yes`,
-`ProtectHome=yes`, `ProtectSystem=strict`,
-`NoNewPrivileges=yes`, `PrivateUsers=yes`, and `RestrictAddressFamilies=AF_UNIX`.
-`CAP_SETUID` and `CAP_SETGID` are explicitly ambient for the namespace mapping
-helpers and are the only capabilities in the unit's bounding set.
-The fixed `virtiofsd` invocation
-uses `--sandbox=namespace --no-announce-submounts`; guest symlinks/submounts
-cannot expose paths outside the assigned workspace. There is no supplementary
-owner group containing access to other host locations and no fallback to the
-host-root filesystem. Missing namespace/root-image prerequisites refuse start.
-On Ubuntu 24.04, AppArmor's `kernel.apparmor_restrict_unprivileged_userns=1`
-can allow user-namespace creation but deny virtiofsd's initial recursive
-mount-propagation operation (`MS_SLAVE|MS_REC`) with `Permission denied`. In
-that case virtiofsd exits before its accept loop, and the post-start readiness
-gate correctly refuses the missing live daemon. This is a host AppArmor policy
-limitation of this legacy launch path. The legacy workflow relaxed that policy
-on its disposable runner; the current workflow no longer does so.
-virtiofsd 1.10.0 creates its listener (and pid file) before reading
-`/proc/sys/fs/nr_open` and entering its user/mount/PID/network namespaces; its
-namespace setup invokes both `newuidmap` and `newgidmap`. The service therefore
-binds the host `nr_open` file directly, read-only, onto
-`/proc/sys/fs/nr_open`, while a read-only temporary `/proc/sys/fs` hides other
-sysctls. A `/dev/nr_open` staging alias is intentionally not used: systemd
-resolves a later bind source in the host namespace, not from an earlier staged
-target, and the old chain exposed an empty file. virtiofsd attempts a descriptor
-limit of `min(1,000,000, nr_open)` and falls back to its inherited hard limit if
-it cannot raise the limit. A successful live daemon is checked for its maps,
-namespace identities, and actual `RLIMIT_NOFILE` before QEMU is started. If
-startup fails after listener creation, diagnostics retain the
-socket, parent-directory, and virtiofsd pid-file metadata so stale-socket
-ownership and provenance can be distinguished. After the unit is stopped, cleanup
-removes only an owned regular `.pid` file with the expected bounded PID record
-and a successfully acquired nonblocking `flock` (virtiofsd holds that lock for
-its lifetime); malformed, changed, or still-locked evidence is preserved.
-Tests run attempts from inside the actual service and guest against another
-workspace, private disk/keys/config/socket/history, `/home`, `/etc`, `/var/lib`,
-and same-owner host processes; every attempt outside the assigned share must
-fail.
+Workspace sharing remains the deliberate host-owner identity exception: the
+service sees only its assigned workspace, not other host paths or same-owner
+processes. The profile unit starts a finite root bootstrap and executes the
+confined `virtiofsd` inside the signed minimal root; systemd binds the canonical
+workspace at `/workspace` and the profile runtime directory at `/run/profile`.
+The listener is created and published by the root bootstrap, not by a daemon
+with write access to the public socket directory. Both default and profile
+socket directories are root-owned, group-owned by `lm-vm-control`, and mode
+`0750`. This lets the enrolled owner traverse the directory while preventing
+that owner or a VM service from replacing the public socket entry.
 
-Hosted qualification first starts the actual installed workspace unit by itself,
-proves the VM unit remains inactive, and inspects the live daemon's effective
-unit, root, identity maps, namespaces, proc exposure, descriptor limits, and
-socket/pid-file metadata. It then stops and verifies cleanup before exercising
-the normal named-profile KVM path.
+Profile socket nodes are owner-UID/profile-VM-GID mode `0660`; the VM process
+runs as that owner and can connect to the socket, while the private group is
+retained as socket metadata. The singleton socket node is owner-UID/
+`lm-vm-control` mode `0660`; its fixed VM service has the matching supplementary
+group. In both cases the parent directory is not writable by the owner or VM.
+The workspace unit's `ExecStartPost`/readiness checks verify the daemon's
+identity, namespace and accept-loop evidence and the exact socket metadata
+without consuming the single-client listener.
+
+To avoid cross-mount `EXDEV` while retaining atomic no-replace publication, the
+bootstrap stages the listener in a private temporary child of the protected
+socket directory, prepares its owner/group/mode there, then publishes it with a
+hard link in that same directory. An existing public endpoint is never
+overwritten. Runtime-directory migration accepts only the exact known legacy
+metadata, changes ownership/mode on the same directory inode without discarding
+entries, and refuses unknown metadata. The workspace unit remains authoritative
+for its runtime directories, startup timeout, and `ExecStartPost`.
+
+These protections and local regression tests are not hosted qualification.
+Hosted KVM evidence must still exercise the installed unit, daemon confinement,
+socket access, and stop/cleanup behavior; no protected host has been changed by
+this source work.
+
+The focused owner-acceptance operation can start only the workspace unit when
+all fixed VM services are stopped, verify its live runtime and socket, then stop
+it and prove the other services remained inactive. It requires explicit owner
+approval, never starts the VM or guest, and refuses mixed lifecycle state.
+Running services are verified without a restart. This supplies a narrowly
+scoped qualification path; actual hosted execution and owner acceptance remain
+pending.
 
 The fixed system VM remains available as the explicit transitional singleton
 route (`./lab vm system ...`); installing or selecting a profile never adopts,

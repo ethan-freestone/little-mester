@@ -966,23 +966,19 @@ def fix_socket_permissions() -> None:
         directory = os.lstat(SOCKET_DIR)
     except (KeyError, OSError) as error:
         raise Refused("workspace runtime directory or socket is unavailable") from error
-    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != owner.pw_uid
-            or directory.st_gid not in (owner.pw_gid, control_gid)
-            or stat.S_IMODE(directory.st_mode) != 0o750
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
+            or directory.st_gid != control_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner.pw_uid
-            or info.st_gid != control_gid or stat.S_IMODE(info.st_mode) != 0o770
+            or info.st_gid != control_gid or stat.S_IMODE(info.st_mode) not in (0o660, 0o770)
             or info.st_nlink != 1):
         raise Refused("virtiofs socket has unsafe type, owner, or runtime directory")
-    # virtiofsd's --socket-group intentionally yields 0770 (its fixed umask
-    # protects all other users). The assigned owner is also a member of the
-    # fixed control group, so it can safely assign that group to its private
-    # runtime directory and remove the semantically unused socket execute bits.
-    os.chown(SOCKET_DIR, owner.pw_uid, control_gid, follow_symlinks=False)
-    os.chmod(SOCKET_DIR, 0o750, follow_symlinks=False)
+    # Keep the endpoint directory root-controlled so the enrolled owner can
+    # traverse it through the control group but cannot replace the listener.
+    # The staged socket itself carries the assigned owner and control group.
     os.chmod(SOCKET, 0o660, follow_symlinks=False)
     directory = os.lstat(SOCKET_DIR)
     info = os.lstat(SOCKET)
-    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != owner.pw_uid
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
             or directory.st_gid != control_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner.pw_uid
             or info.st_gid != control_gid or stat.S_IMODE(info.st_mode) != 0o660
@@ -999,7 +995,7 @@ def verify_service_socket() -> None:
     except (OSError, KeyError) as error:
         raise Refused("workspace virtiofs socket is unavailable") from error
     read_assignment(ASSIGNMENT, uid=owner_uid, verify_path=False)
-    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != owner_uid
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
             or directory.st_gid != expected_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid or info.st_gid != expected_gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
@@ -1013,10 +1009,13 @@ def verify_profile_service_socket(socket_dir: pathlib.Path, socket_path: pathlib
     try:
         directory = os.lstat(socket_dir)
         info = os.lstat(socket_path)
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
     except OSError as error:
         raise Refused("profile workspace virtiofs socket is unavailable") from error
-    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != owner_uid
-            or directory.st_gid != vm_gid or stat.S_IMODE(directory.st_mode) != 0o2710
+    except KeyError as error:
+        raise Refused("profile workspace control group is unavailable") from error
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
+            or directory.st_gid != control_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid
             or info.st_gid != vm_gid or stat.S_IMODE(info.st_mode) != 0o660
             or info.st_nlink != 1):
@@ -1076,19 +1075,20 @@ def build_virtiofsd_argv() -> list[str]:
 
 
 def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
-                      owner_uid: int, socket_gid: int,
-                      staging_parent: str = "/run") -> None:
+                      owner_uid: int, socket_gid: int) -> None:
     """Prepare metadata privately, then publish without replacing any evidence.
 
-    The destination is owner writable. Never perform a privileged metadata
-    operation through it: even a non-symlink replacement can be a hardlink.
-    Staging must be on the same filesystem and beneath a trusted root parent.
+    Stage beneath the root-controlled runtime directory. Publication therefore
+    stays on the same systemd mount, and the no-replace hardlink remains atomic.
     """
-    parent = os.lstat(staging_parent)
-    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
-            or parent.st_mode & 0o022):
+    socket_dir = path.parent
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    parent = os.lstat(socket_dir)
+    if (not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode)
+            or parent.st_uid != 0 or parent.st_gid != control_gid
+            or stat.S_IMODE(parent.st_mode) != 0o750):
         raise Refused("workspace socket staging parent is not protected")
-    with tempfile.TemporaryDirectory(prefix=".lm-vfs-", dir=staging_parent) as raw:
+    with tempfile.TemporaryDirectory(prefix=".lm-vfs-", dir=socket_dir) as raw:
         staged = pathlib.Path(raw) / "socket"
         listener.bind(str(staged))
         info = os.lstat(staged)
@@ -1361,9 +1361,10 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
     verify_profile_share(shared_dir, device=device, inode=inode)
     _verify_runtime_root()
     directory = os.lstat(socket_dir)
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
     if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
-            or directory.st_uid != owner_uid or directory.st_gid != socket_gid
-            or stat.S_IMODE(directory.st_mode) not in (0o2710, 0o750)):
+            or directory.st_uid != 0 or directory.st_gid != control_gid
+            or stat.S_IMODE(directory.st_mode) != 0o750):
         raise Refused("workspace listener directory differs from its protected identity")
     path = socket_dir / "virtiofs.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1376,8 +1377,7 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
     try:
         # Never unlink here: the locked caller must prove old holders dead and
         # remove only its validated stale endpoint before this bootstrap.
-        _publish_listener(listener, path, owner_uid=owner_uid, socket_gid=socket_gid,
-                          staging_parent=f"/run/{unit.removesuffix('.service')}-staging")
+        _publish_listener(listener, path, owner_uid=owner_uid, socket_gid=socket_gid)
         # A fixed FD makes the production argv independently verifiable.
         try:
             os.fstat(LISTENER_FD)
@@ -1618,6 +1618,7 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
         try:
             directory = os.lstat(socket_dir)
             info = os.lstat(socket_path)
+            control_gid = grp.getgrnam("lm-vm-control").gr_gid
             break
         except FileNotFoundError:
             if time.monotonic() >= deadline:
@@ -1628,8 +1629,10 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
         except OSError as error:
             raise Refused("profile virtiofs socket is unavailable; "
                           + _socket_metadata(socket_dir, socket_path)) from error
-    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
-            or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
+        except KeyError as error:
+            raise Refused("profile workspace control group is unavailable") from error
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
+            or directory.st_gid != control_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid
             or info.st_gid != gid or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) not in (0o660, 0o770, 0o700)):
@@ -1641,13 +1644,53 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
     directory = os.lstat(socket_dir)
     info = os.lstat(socket_path)
     if ((directory.st_dev, directory.st_ino) != directory_identity
-            or not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid
-            or directory.st_gid != gid or stat.S_IMODE(directory.st_mode) != 0o2710
+            or not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
+            or directory.st_gid != control_gid or stat.S_IMODE(directory.st_mode) != 0o750
             or (info.st_dev, info.st_ino) != socket_identity
             or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
             or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1):
         raise Refused("profile virtiofs socket permissions did not normalize safely; "
                       + _socket_metadata(socket_dir, socket_path))
+
+
+def _protect_default_socket_directory(socket_dir: pathlib.Path, *, owner_uid: int,
+                                      control_gid: int) -> None:
+    """Migrate the old owner-writable endpoint directory in place, preserving entries."""
+    wanted = (0, control_gid, 0o750)
+    legacy = (owner_uid, control_gid, 0o750)
+    root_default = (0, 0, 0o750)
+    try:
+        before = os.lstat(socket_dir)
+        if (not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(before.st_mode)
+                or (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode))
+                not in {wanted, legacy, root_default}):
+            raise Refused("default workspace runtime directory has unsafe metadata")
+        directory_fd = os.open(
+            socket_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("default workspace runtime directory is unavailable") from error
+    try:
+        opened = os.fstat(directory_fd)
+        observed = (opened.st_uid, opened.st_gid, stat.S_IMODE(opened.st_mode))
+        accepted = {wanted, legacy, root_default}
+        if ((opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+                or not stat.S_ISDIR(opened.st_mode) or observed not in accepted):
+            raise Refused("default workspace runtime directory changed during migration")
+        if observed != wanted:
+            os.fchown(directory_fd, *wanted[:2])
+            os.fchmod(directory_fd, wanted[2])
+        verified = os.fstat(directory_fd)
+        current = os.lstat(socket_dir)
+        if ((verified.st_dev, verified.st_ino) != (before.st_dev, before.st_ino)
+                or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+                or not stat.S_ISDIR(verified.st_mode) or stat.S_ISLNK(current.st_mode)
+                or (verified.st_uid, verified.st_gid, stat.S_IMODE(verified.st_mode)) != wanted
+                or (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != wanted):
+            raise Refused("default workspace runtime directory migration did not verify")
+    except OSError as error:
+        raise Refused("default workspace runtime directory migration failed") from error
+    finally:
+        os.close(directory_fd)
 
 
 def serve_default(*, lock_fd: int) -> None:
@@ -1662,13 +1705,8 @@ def serve_default(*, lock_fd: int) -> None:
     _verify_bind_identity(workspace, SHARE_DIR, dropin_matches)
     reject_nested_mounts(_mountpoints())
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
-    directory = os.lstat(SOCKET_DIR)
-    if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
-            or stat.S_IMODE(directory.st_mode) != 0o750
-            or (directory.st_uid, directory.st_gid) not in
-            ((0, 0), (assignment_uid, control_gid))):
-        raise Refused("default workspace runtime directory has unsafe metadata")
-    os.chown(SOCKET_DIR, assignment_uid, control_gid, follow_symlinks=False)
+    _protect_default_socket_directory(
+        SOCKET_DIR, owner_uid=assignment_uid, control_gid=control_gid)
     bootstrap_workspace(
         shared_dir=SHARE_DIR, socket_dir=SOCKET_DIR,
         owner_uid=assignment_uid, socket_gid=control_gid,

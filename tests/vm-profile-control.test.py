@@ -1101,6 +1101,82 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             clock.sleep.assert_called_once_with(0.01)
             self.assertTrue(qmp.is_dir())
 
+    def test_workspace_runtime_directory_migrates_legacy_identity_without_replacing_contents(self):
+        owner = pwd.getpwuid(os.getuid())
+        control_gid = 55
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-runtime-migration-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o2710)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            before = os.lstat(runtime)
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid, workspace_runtime=runtime)
+            migration = {"complete": False}
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            def observed_after_migration(info):
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=control_gid,
+                    st_dev=info.st_dev, st_ino=info.st_ino)
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path) == runtime and migration["complete"]:
+                    return observed_after_migration(info)
+                return info
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if ((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+                        and migration["complete"]):
+                    return observed_after_migration(info)
+                return info
+
+            def chown(fd, uid, gid):
+                self.assertEqual((uid, gid), (0, control_gid))
+                migration["complete"] = True
+
+            def safe_parent(path, *, uid=0, gid=0, mode=None):
+                self.assertEqual(path, runtime.parent)
+                self.assertEqual((uid, gid, mode), (0, 0, 0o711))
+                return real_lstat(path)
+
+            with (mock.patch.object(CONTROL.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=control_gid)),
+                  mock.patch.object(CONTROL.os, "lstat", side_effect=lstat),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fstat),
+                  mock.patch.object(CONTROL.os, "fchown", side_effect=chown) as chown_call,
+                  mock.patch.object(CONTROL, "_safe_root_dir", side_effect=safe_parent)):
+                CONTROL._ensure_workspace_runtime_dir(instance)
+
+            chown_call.assert_called_once()
+            self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
+                             (before.st_dev, before.st_ino))
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o750)
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+
+    def test_workspace_runtime_directory_refuses_unknown_identity_without_mutation(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-runtime-refusal-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid + 1,
+                workspace_runtime=runtime)
+            with (mock.patch.object(CONTROL.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=55)),
+                  mock.patch.object(CONTROL.os, "fchown") as chown):
+                with self.assertRaisesRegex(CONTROL.Refused, "unsafe identity or mode"):
+                    CONTROL._ensure_workspace_runtime_dir(instance)
+            chown.assert_not_called()
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o700)
+
     def test_profile_workspace_unit_uses_minimal_root_and_narrow_nr_open_bind(self):
         instance = CONTROL._instance(
             "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
@@ -3097,8 +3173,7 @@ class SignedBundleTests(unittest.TestCase):
         targets = {path: (payloads[relative], mode)
                    for relative, (path, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items()}
         shared = {INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE,
-                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
-                  INSTALLER.PROFILE_CONTROL_CORE}
+                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
         present = shared | {INSTALLER.PROFILE_VIRTIOFS_ROOT}
         states = {path: {"uid": 0, "gid": 0, "mode": targets[path][1],
                          "size": len(targets[path][0]),
@@ -3152,6 +3227,22 @@ class SignedBundleTests(unittest.TestCase):
             with mock.patch.object(INSTALLER, "_control_target_state", return_value=drifted):
                 with self.assertRaisesRegex(RuntimeError, "drifted"):
                     INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_signed_core_dependencies_do_not_overwrite_default_vm_assets(self):
+        default_core = pathlib.Path(
+            INSTALLER.FILES["lib/vm/profile-control-core.py"][0])
+        default_instance = pathlib.Path(INSTALLER.FILES["lib/vm/vm-instance.py"][0])
+        self.assertNotEqual(INSTALLER.PROFILE_CONTROL_CORE, default_core)
+        self.assertNotEqual(INSTALLER.PROFILE_INSTANCE_POLICY, default_instance)
+        self.assertEqual(INSTALLER.PROFILE_CONTROL_CORE.parent,
+                         INSTALLER.PROFILE_INSTANCE_POLICY.parent)
+        targets = INSTALLER._control_targets(
+            ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
+            pathlib.Path("/opt/little-mester/v3"))
+        self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
+                         (self.payloads["lib/vm/profile-control-core.py"], 0o644))
+        self.assertEqual(targets[INSTALLER.PROFILE_INSTANCE_POLICY],
+                         (self.payloads["lib/vm/vm-instance.py"], 0o644))
 
     def test_committed_candidate_ci_bundle_passes_production_verifier(self):
         result = subprocess.run(
