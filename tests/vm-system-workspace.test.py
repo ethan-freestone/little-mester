@@ -1121,7 +1121,10 @@ class ServiceBoundaryTests(unittest.TestCase):
                            "ProtectKernelModules=", "RestrictSUIDSGID=",
                            "LockPersonality=", "RestrictAddressFamilies="):
             self.assertNotIn(forced_nnp, unit)
-        self.assertIn("RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share", unit)
+        self.assertIn(
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging", unit)
+        self.assertIn("TimeoutStartSec=45s", unit)
         self.assertIn("ReadWritePaths=/run/little-mester-vm-workspace-share", unit)
         self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready", unit)
         self.assertNotIn("ExecStartPost=+", unit)

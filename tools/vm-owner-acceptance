@@ -250,7 +250,14 @@ def _installed_profile_pin(name: str) -> str | None:
         [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), check=False)
     if result.returncode:
-        raise GateError("BLOCKED", "could not read the protected profile catalog before install")
+        detail = result.stderr.decode("utf-8", errors="replace")
+        detail = "".join(character if 0x20 <= ord(character) < 0x7f else " "
+                          for character in detail)
+        detail = " ".join(detail.split())[:512]
+        message = "could not read the protected profile catalog before install"
+        if detail:
+            message += f" (helper refusal: {detail})"
+        raise GateError("BLOCKED", message)
     try:
         catalog = json.loads(result.stdout)
     except (ValueError, UnicodeDecodeError) as error:

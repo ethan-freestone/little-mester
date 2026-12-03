@@ -1295,8 +1295,27 @@ class OwnerAcceptanceTests(unittest.TestCase):
         candidate.assert_not_called()
         install.assert_not_called()
         self.assertEqual(run.call_count, 2)
+        self.assertEqual(json.loads(run.call_args_list[0].kwargs["input"]), {
+            "schema_version": 1, "operation": "profiles-list",
+        })
         request = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(request["runtime_sha"], pinned)
+
+    def test_protected_catalog_refusal_includes_bounded_helper_stderr(self):
+        stderr = b"REFUSED: could not safely inspect the named profile catalog\n"
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", stderr))):
+            with self.assertRaisesRegex(
+                    acceptance.GateError,
+                    "helper refusal: REFUSED: could not safely inspect the named profile catalog"):
+                acceptance._installed_profile_pin("ci-profile")
+
+        oversized = b"x" * 1024
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", oversized))):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance._installed_profile_pin("ci-profile")
+        self.assertLessEqual(len(str(raised.exception)), 600)
 
     def test_new_profile_install_still_validates_and_installs_checkout_candidate(self):
         with tempfile.TemporaryDirectory(prefix="profile-runtime-candidate-") as temporary:

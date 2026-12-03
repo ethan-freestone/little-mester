@@ -36,7 +36,7 @@ _EFFECTIVE_DIAGNOSTIC_PROPERTIES = frozenset({
     "NeedDaemonReload", "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop",
     "ExecStopPost", "Requires", "BindsTo", "SupplementaryGroups", "ProtectHome",
     "NoExecPaths", "ExecPaths", "ReadWritePaths", "BindPaths",
-    "RestrictAddressFamilies",
+    "RestrictAddressFamilies", "RuntimeDirectory", "TimeoutStartUSec",
 })
 _FIXED_FRAGMENT_PATHS = {
     UNIT: "/etc/systemd/system/little-mester-vm.service",
@@ -237,9 +237,17 @@ def _safe_effective_observation(property_name: str, value: str) -> str:
     if property_name in ("ExecPaths", "ReadWritePaths", "ReadOnlyPaths"):
         return f"path-list mismatch;entries={len(value.split())}"
     if property_name == "RuntimeDirectory":
-        return "private-metrics-runtime" if value == "little-mester-vm-metrics" else "unexpected"
+        if value == "little-mester-vm-metrics":
+            return "private-metrics-runtime"
+        if value == (
+                "little-mester-vm-workspace little-mester-vm-workspace-share "
+                "little-mester-vm-workspace-staging"):
+            return "workspace-runtime-directories"
+        return "unexpected"
     if property_name == "RuntimeDirectoryMode":
         return value if value == "0700" else "unexpected"
+    if property_name == "TimeoutStartUSec":
+        return value if value == "45s" else "unexpected"
     if property_name == "BindPaths":
         return f"bind-list mismatch;fields={len(value.split(':'))}"
     return "<unrecognized>"
@@ -658,6 +666,18 @@ def render_workspace_unit_template(payload: bytes, *, owner: str, owner_group: s
     return payload
 
 
+def _unit_directive_value(unit_text: str, name: str) -> str:
+    """Read one unambiguous fixed directive from a shipped unit template."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+        raise AcceptanceError("candidate systemd directive name is invalid")
+    prefix = f"{name}="
+    values = [line[len(prefix):] for line in unit_text.splitlines()
+              if line.startswith(prefix)]
+    if len(values) != 1 or not values[0]:
+        raise AcceptanceError(f"candidate workspace unit has no unique {name} directive")
+    return values[0]
+
+
 def _control_manifest_guard_state() -> bool:
     manifest_path = pathlib.Path(_CONTROL_MANIFEST_PATH)
     try:
@@ -867,8 +887,8 @@ def verify(root: pathlib.Path, progress=None, *,
                        "--property=ExecStartPre", "--property=ExecStartPost", "--property=ExecStop",
                        "--property=ExecStopPost", "--property=ProtectHome",
                        "--property=RestrictAddressFamilies", "--property=ReadWritePaths",
-                        "--property=ReadOnlyPaths", "--property=RuntimeDirectory",
-                        "--property=RuntimeDirectoryMode",
+                       "--property=ReadOnlyPaths", "--property=RuntimeDirectory",
+                       "--property=RuntimeDirectoryMode", "--property=TimeoutStartUSec",
                        "--property=BindPaths",
                        "--property=Requires", "--property=BindsTo", "--property=After",
                        "--property=SupplementaryGroups",
@@ -891,6 +911,14 @@ def verify(root: pathlib.Path, progress=None, *,
     owner_name = owner_account.pw_name
     expected_workspace = [*helper, "workspace", f"--owner={owner_name}"]
     expected_metrics = [*helper, "metrics"]
+    workspace_unit_template = (root / "systemd/little-mester-vm-workspace.service").read_text(
+        encoding="utf-8")
+    workspace_runtime_directories = _unit_directive_value(
+        workspace_unit_template, "RuntimeDirectory")
+    workspace_start_timeout = _unit_directive_value(
+        workspace_unit_template, "TimeoutStartSec")
+    workspace_start_post = shlex.split(_unit_directive_value(
+        workspace_unit_template, "ExecStartPost"))
     guard_command = ["/usr/bin/flock", "--shared", "--nonblock",
                      "/etc/little-mester-vm/code-update.lock", "/usr/bin/true"]
     profile_guard_command = ["/usr/bin/python3", "-I", _PROFILE_CONTROL_HELPER,
@@ -915,8 +943,7 @@ def verify(root: pathlib.Path, progress=None, *,
     expected_workspace_commands = {
         "ExecStart": expected_workspace,
         "ExecStartPre": expected_component_pre,
-        "ExecStartPost": ["/usr/bin/python3", "-I",
-                          "/usr/lib/little-mester-vm/system-vm-workspace.py", "socket-permissions"],
+        "ExecStartPost": workspace_start_post,
     }
     expected_metrics_commands = {
         "ExecStart": expected_metrics,
@@ -1041,6 +1068,12 @@ def verify(root: pathlib.Path, progress=None, *,
         for property_name, expected, matches in workspace_checks:
             compare(WORKSPACE_UNIT, property_name, expected,
                     workspace_properties.get(property_name, ""), matches)
+        compare(WORKSPACE_UNIT, "RuntimeDirectory", "candidate workspace runtime directories",
+                workspace_properties.get("RuntimeDirectory", ""),
+                workspace_properties.get("RuntimeDirectory", "") == workspace_runtime_directories)
+        compare(WORKSPACE_UNIT, "TimeoutStartUSec", "candidate workspace startup timeout",
+                workspace_properties.get("TimeoutStartUSec", ""),
+                workspace_properties.get("TimeoutStartUSec", "") == workspace_start_timeout)
         bind_value = workspace_properties.get("BindPaths", "")
         if assignment is None:
             bind_matches = bind_value in ("", "-")

@@ -952,9 +952,15 @@ class HostedSystemUnitTests(unittest.TestCase):
                          source.index("def disposable_workspace_path")]
         main = source[source.index("def main()") :]
         self.assertIn('"--property=ExecStartPost"', checker)
-        self.assertIn('"socket-permissions"', checker)
+        self.assertIn('r"^ExecStartPost=(.*)$"', checker)
+        self.assertIn("expected_post = shlex.split(matches[0])", checker)
+        self.assertNotIn("socket-permissions", checker)
         self.assertIn('"code=exited"', checker)
         self.assertIn('"production workspace ExecStartPost did not complete', checker)
+        production_unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
+        self.assertIn(
+            "ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/"
+            "system-vm-workspace.py default-ready", production_unit)
         self.assertLess(main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"),
                         main.index("verify_workspace_startup_post()"))
         self.assertLess(main.index("verify_workspace_startup_post()"),
@@ -964,7 +970,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
         self.assertIn("ProtectHome=tmpfs", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share", unit)
+        self.assertIn(
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging", unit)
+        self.assertIn("TimeoutStartSec=45s", unit)
         self.assertNotIn("ProtectHome=yes", unit)
         helper = (ROOT / "lib/vm/system-vm-workspace.py").read_text()
         self.assertIn('"destination_mount": target_mount', helper)
@@ -1037,7 +1046,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("unrelated_home_hidden", repro)
         self.assertIn('ExecStartPost=/usr/bin/true', repro)
         for directive in (
-            "Type=notify", "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share",
+            "Type=notify",
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging",
+            "TimeoutStartSec=45s",
             "ExecStartPost=", "NoExecPaths=/", "ExecPaths=/usr/bin /usr/lib",
             "PrivateTmp=yes", "ProtectHome=tmpfs", "ProtectSystem=strict",
             "ProtectControlGroups=yes", "ReadWritePaths=/run/little-mester-vm-workspace-share",
@@ -1064,6 +1076,19 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("production_workspace_reproduction_config", repro)
         self.assertIn('"/usr/bin/systemctl", "cat"', repro)
         self.assertIn("merged_workspace_dropin_matches", repro)
+
+    def test_system_acceptance_reads_workspace_unit_contract_from_candidate(self):
+        template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
+        self.assertEqual(system_acceptance._unit_directive_value(template, "RuntimeDirectory"),
+                         "little-mester-vm-workspace little-mester-vm-workspace-share "
+                         "little-mester-vm-workspace-staging")
+        self.assertEqual(system_acceptance._unit_directive_value(template, "TimeoutStartSec"),
+                         "45s")
+        self.assertEqual(shlex.split(system_acceptance._unit_directive_value(
+            template, "ExecStartPost"))[-1], "default-ready")
+        with self.assertRaisesRegex(system_acceptance.AcceptanceError, "no unique RuntimeDirectory"):
+            system_acceptance._unit_directive_value(
+                template + "RuntimeDirectory=foreign\n", "RuntimeDirectory")
 
     def test_namespace_classifier_requires_explicit_226_or_healthy_active_service(self):
         classify = unit.classify_namespace_reproduction

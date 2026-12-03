@@ -646,10 +646,16 @@ def verify_workspace_startup_post() -> None:
     require(properties.get("ActiveState") == "active" and properties.get("SubState") == "running",
             "production workspace service is not active after VM acceptance")
     post = properties.get("ExecStartPost", "")
-    require("socket-permissions" in post and "code=exited" in post
+    unit_text = (REPO / "systemd/little-mester-vm-workspace.service").read_text(
+        encoding="utf-8")
+    matches = re.findall(r"^ExecStartPost=(.*)$", unit_text, flags=re.MULTILINE)
+    require(len(matches) == 1, "production workspace unit has no unique ExecStartPost")
+    expected_post = shlex.split(matches[0])
+    require(bool(expected_post) and "argv[]=" + " ".join(expected_post) in post
+            and "code=exited" in post
             and re.search(r"\bstatus=0(?:/|\s|;|})", post) is not None,
             "production workspace ExecStartPost did not complete socket readiness successfully")
-    print("production_workspace_exec_start_post=PASS socket_metadata=owner-normalized")
+    print("production_workspace_exec_start_post=PASS production_readiness=verified")
 
 
 def disposable_workspace_path() -> pathlib.Path:
@@ -1744,7 +1750,8 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
     destination = "/run/little-mester-vm-workspace-share"
     user = pwd.getpwuid(os.getuid()).pw_name
     group = grp.getgrgid(os.getgid()).gr_name
-    runtime_paths = ("/run/little-mester-vm-workspace", destination, "/run/little-mester-vm")
+    runtime_paths = ("/run/little-mester-vm-workspace", destination,
+                     "/run/little-mester-vm-workspace-staging", "/run/little-mester-vm")
     for raw in runtime_paths:
         path = pathlib.Path(raw)
         require(not path.exists() and not path.is_symlink(),
@@ -2255,10 +2262,12 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         workspace_state = states[graph_workspace_unit]
         expected = {
             "Type": "exec", "User": user, "Group": group,
-            "RuntimeDirectory": "little-mester-vm-workspace little-mester-vm-workspace-share",
+            "RuntimeDirectory": (
+                "little-mester-vm-workspace little-mester-vm-workspace-share "
+                "little-mester-vm-workspace-staging"),
             "RuntimeDirectoryMode": "0750", "RuntimeDirectoryPreserve": "no",
             "UMask": "0077", "Restart": "no",
-            "KillMode": "control-group", "TimeoutStartUSec": "20s", "TimeoutStopUSec": "10s",
+            "KillMode": "control-group", "TimeoutStartUSec": "45s", "TimeoutStopUSec": "10s",
             "NoNewPrivileges": "yes", "NoExecPaths": "/", "PrivateTmp": "yes",
             "ProtectHome": "tmpfs", "ProtectSystem": "strict", "ProtectControlGroups": "yes",
         }

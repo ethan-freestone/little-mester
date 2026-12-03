@@ -653,6 +653,33 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
                 self.read_request(payload)
 
+    def test_installed_helper_lists_an_absent_first_install_catalog(self):
+        payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-empty-catalog-") as temporary:
+            catalog = pathlib.Path(temporary) / "profiles"
+            maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+            try:
+                with (mock.patch.object(CONTROL.sys, "stdin", stdin),
+                      contextlib.redirect_stdout(stdout),
+                      mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(os.getuid())}),
+                      mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                        return_value=maintenance_fd),
+                      mock.patch.object(CONTROL, "_require_owner"),
+                      mock.patch.object(CONTROL, "_core", return_value=SimpleNamespace()),
+                      mock.patch.object(CONTROL, "MAPPING_ROOT", catalog),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry")):
+                    self.assertEqual(CONTROL.main([]), 0)
+            finally:
+                try:
+                    os.close(maintenance_fd)
+                except OSError:
+                    pass
+        self.assertEqual(json.loads(stdout.getvalue()), {"profiles": []})
+        self.assertFalse(catalog.exists())
+
     def test_profile_public_record_contains_only_owner_safe_fields(self):
         owner_uid = os.getuid()
         instance = SimpleNamespace(
