@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -633,6 +634,62 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
         self.assertTrue(all(path.is_relative_to(self.fixed_lib.resolve()) for path in loaded_paths))
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
+
+    def test_signed_installed_helper_lists_catalog_from_its_bundled_core_read_only(self):
+        installer = load_extensionless(
+            f"profile_smoke_signed_installer_{id(self)}", ROOT / "tools/vm-system-install")
+        core_relative = "lib/vm/profile-control-core.py"
+        self.assertIn(core_relative, installer.PROFILE_CONTROL_BUNDLE_FILES)
+        signed_root = self.root / "signed-only-system"
+        for relative, (destination, mode) in installer.PROFILE_CONTROL_BUNDLE_FILES.items():
+            installed = signed_root / pathlib.Path(destination).relative_to("/")
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes((ROOT / relative).read_bytes())
+            installed.chmod(mode)
+
+        helper_path = signed_root / pathlib.Path(
+            installer.PROFILE_CONTROL_HELPER).relative_to("/")
+        helper = load_extensionless(
+            f"profile_smoke_signed_control_{id(self)}", helper_path)
+        helper.FIXED_LIB = signed_root / "usr/lib/little-mester-vm"
+        core_path = helper.FIXED_LIB / "profile-control-core.py"
+        self.assertTrue(core_path.is_file())
+        catalog = self.root / "read-only-profiles"
+        payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        output = io.StringIO()
+        loaded_paths = []
+        original_spec_from_file_location = importlib.util.spec_from_file_location
+        original_dont_write_bytecode = sys.dont_write_bytecode
+        maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+
+        def record_module_path(name, location, *args, **kwargs):
+            loaded_paths.append(pathlib.Path(location).resolve())
+            return original_spec_from_file_location(name, location, *args, **kwargs)
+
+        try:
+            with (mock.patch.object(helper.sys, "stdin", stdin),
+                  contextlib.redirect_stdout(output),
+                  mock.patch.object(helper.os, "geteuid", return_value=0),
+                  mock.patch.dict(helper.os.environ, {"SUDO_UID": str(os.getuid())}),
+                  mock.patch.object(helper, "_take_maintenance_lock",
+                                    return_value=maintenance_fd),
+                  mock.patch.object(helper, "_require_owner"),
+                  mock.patch.object(helper, "_check_protected_ancestry"),
+                  mock.patch.object(helper, "MAPPING_ROOT", catalog),
+                  mock.patch.object(importlib.util, "spec_from_file_location",
+                                    side_effect=record_module_path)):
+                self.assertEqual(helper.main([]), 0)
+        finally:
+            sys.dont_write_bytecode = original_dont_write_bytecode
+            try:
+                os.close(maintenance_fd)
+            except OSError:
+                pass
+
+        self.assertEqual(json.loads(output.getvalue()), {"profiles": []})
+        self.assertFalse(catalog.exists(), "read-only catalog listing created its directory")
+        self.assertEqual(loaded_paths, [core_path.resolve()])
 
     def test_profile_control_entrypoint_prevents_bytecode_in_pinned_runtime(self):
         runtime_root = self.root / "pinned" / "v3"

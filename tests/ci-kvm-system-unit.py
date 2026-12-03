@@ -107,6 +107,8 @@ PINNED_INSTALL_ASSETS = {
 PROFILE_CONTROL_INSTALL_ASSETS = {
     "/usr/libexec/little-mester-vm/profile-control":
         ("lib/vm/profile-control.py", 0o755),
+    "/usr/lib/little-mester-vm/profile-control-core.py":
+        ("lib/vm/profile-control-core.py", 0o644),
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
         ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
@@ -1752,6 +1754,9 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
     group = grp.getgrgid(os.getgid()).gr_name
     runtime_paths = ("/run/little-mester-vm-workspace", destination,
                      "/run/little-mester-vm-workspace-staging", "/run/little-mester-vm")
+    # The workspace service unit is authoritative for these three retained paths;
+    # the fourth belongs to the parent VM unit and is not part of this lifecycle.
+    workspace_runtime_paths = runtime_paths[:3]
     for raw in runtime_paths:
         path = pathlib.Path(raw)
         require(not path.exists() and not path.is_symlink(),
@@ -2078,7 +2083,7 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 and int(state.get("MainPID", "0") or "0") > 1)
             if label == "runtime-directory-preserve" and lifetime_healthy:
                 # Capture the exact first healthy identity before systemd stops the service.
-                for raw in runtime_paths[:2]:
+                for raw in workspace_runtime_paths:
                     retained_runtime[raw] = runtime_directory_identity(
                         os.lstat(raw), expected_uid=os.getuid(), expected_gid=os.getgid(),
                         expected_mode=0o750)
@@ -2114,14 +2119,14 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                     return restarted.get("_lifetime_healthy") == "yes"
 
                 lifecycle = run_preserved_runtime_lifecycle(
-                    runtime_paths[:2], first_start_healthy=True,
+                    workspace_runtime_paths, first_start_healthy=True,
                     stop=stop_preserved_service, restart=restart_preserved_service,
                     expected_uid=os.getuid(), expected_gid=os.getgid(),
                     expected_mode=0o750)
                 print("workspace_bind_case_lifecycle=" + json.dumps({
                     "case": label, "lifetime_probe": lifecycle,
                     "runtime_directories_after_stop": [
-                        _host_path_evidence(pathlib.Path(raw)) for raw in runtime_paths[:2]],
+                        _host_path_evidence(pathlib.Path(raw)) for raw in workspace_runtime_paths],
                 }, sort_keys=True, separators=(",", ":")), flush=True)
                 return {**state, "_lifetime_healthy": "yes"}
 

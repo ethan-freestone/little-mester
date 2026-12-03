@@ -62,8 +62,12 @@ VIRTIOFSD_CANDIDATES = (
 MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 LISTENER_FD = 64
-# virtiofsd 1.10.1 main.rs::drop_capabilities(), with inode handles disabled.
+# virtiofsd 1.10.0/1.10.1 main.rs::drop_capabilities(), with inode handles disabled.
 DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
+# 1.10.1 changes fallback behavior when user-namespace metadata is unavailable.
+# This launcher requires readable namespace maps and setgroups=allow, then
+# clears supplementary groups before exec; Noble's 1.10.0 package follows that path.
+REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.10.0", "virtiofsd 1.10.1"))
 # Needed only until the daemon's chroot/capng initialization has completed.
 EXEC_CAPS = DAEMON_CAPS | {8, 18}  # SETPCAP, SYS_CHROOT
 BOOTSTRAP_CAP_NAMES = (
@@ -1246,8 +1250,8 @@ def _verify_runtime_root() -> None:
     result = subprocess.run([str(executable), "--version"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, timeout=5, check=False)
-    if result.returncode or result.stdout.strip() != "virtiofsd 1.10.1":
-        raise Refused("workspace runtime requires the reviewed virtiofsd 1.10.1")
+    if result.returncode or result.stdout.strip() not in REVIEWED_VIRTIOFSD_VERSIONS:
+        raise Refused("workspace runtime requires reviewed virtiofsd 1.10.0 or 1.10.1")
 
 
 def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:

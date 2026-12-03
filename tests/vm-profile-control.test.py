@@ -3084,6 +3084,8 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(payloads, self.payloads)
         self.assertEqual(payloads["lib/vm/profile-virtiofs-root.json"],
                          (ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes())
+        self.assertEqual(payloads["lib/vm/profile-control-core.py"],
+                         (ROOT / "lib/vm/profile-control-core.py").read_bytes())
         self.assertEqual(payloads["sudoers/little-mester-vm-profile-control"],
                          INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
         self.assertEqual(payloads["systemd/little-mester-vm.service.d/95-profile-exclusion.conf"],
@@ -3095,7 +3097,8 @@ class SignedBundleTests(unittest.TestCase):
         targets = {path: (payloads[relative], mode)
                    for relative, (path, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items()}
         shared = {INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE,
-                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
+                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
+                  INSTALLER.PROFILE_CONTROL_CORE}
         present = shared | {INSTALLER.PROFILE_VIRTIOFS_ROOT}
         states = {path: {"uid": 0, "gid": 0, "mode": targets[path][1],
                          "size": len(targets[path][0]),
@@ -3134,6 +3137,21 @@ class SignedBundleTests(unittest.TestCase):
             read.return_value = self.payloads["lib/vm/profile-control.py"]
             with self.assertRaisesRegex(RuntimeError, "drifted"):
                 INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_missing_signed_control_core_is_additive_but_existing_drift_refuses(self):
+        path = INSTALLER.PROFILE_CONTROL_CORE
+        targets = {path: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}
+        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
+              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
+              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root")):
+            INSTALLER._validate_existing_profile_control_assets(targets)
+            drifted = {"uid": 0, "gid": 0, "mode": 0o644, "size": 1,
+                       "sha256": "0" * 64}
+            with mock.patch.object(INSTALLER, "_control_target_state", return_value=drifted):
+                with self.assertRaisesRegex(RuntimeError, "drifted"):
+                    INSTALLER._validate_existing_profile_control_assets(targets)
 
     def test_committed_candidate_ci_bundle_passes_production_verifier(self):
         result = subprocess.run(
@@ -3262,6 +3280,9 @@ class SignedBundleTests(unittest.TestCase):
                 candidate, "test-owner", str(bundle_path), str(signature_path))
 
         targets = new_journal.call_args.args[0]
+        self.assertIn(INSTALLER.PROFILE_CONTROL_CORE, targets)
+        self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
+                         (self.payloads["lib/vm/profile-control-core.py"], 0o644))
         self.assertIn(owner_record, targets)
         self.assertEqual(targets[owner_record][1], 0o600)
         self.assertEqual(json.loads(targets[owner_record][0]), {

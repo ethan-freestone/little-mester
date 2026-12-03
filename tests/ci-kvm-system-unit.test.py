@@ -1758,8 +1758,9 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_preserved_runtime_lifecycle_captures_healthy_identity_before_stop_and_restarts(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = pathlib.Path(temporary) / "runtime"
-            path.mkdir(mode=0o700)
+            paths = tuple(pathlib.Path(temporary) / f"runtime-{index}" for index in range(3))
+            for path in paths:
+                path.mkdir(mode=0o700)
             events = []
 
             def stop():
@@ -1770,12 +1771,12 @@ class HostedSystemUnitTests(unittest.TestCase):
                 return True
 
             result = unit.run_preserved_runtime_lifecycle(
-                (path,), first_start_healthy=True, stop=stop, restart=restart)
+                paths, first_start_healthy=True, stop=stop, restart=restart)
             self.assertEqual(events, ["stop", "start", "stop"])
             self.assertEqual(result, "EXERCISED")
             events.clear()
             self.assertEqual(unit.run_preserved_runtime_lifecycle(
-                (path,), first_start_healthy=False, stop=stop, restart=restart),
+                paths, first_start_healthy=False, stop=stop, restart=restart),
                 "NOT_EXERCISED")
             self.assertEqual(events, [])
 
@@ -1803,6 +1804,23 @@ class HostedSystemUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "identity"):
                     unit.run_preserved_runtime_lifecycle(
                         (path,), first_start_healthy=True, stop=stop, restart=restart)
+
+    def test_preserved_runtime_lifecycle_checks_the_third_workspace_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = tuple(pathlib.Path(temporary) / f"runtime-{index}" for index in range(3))
+            for path in paths:
+                path.mkdir(mode=0o700)
+
+            def replace_third():
+                replacement = pathlib.Path(temporary) / "replacement"
+                replacement.mkdir(mode=0o700)
+                paths[2].rmdir()
+                replacement.rename(paths[2])
+
+            with self.assertRaisesRegex(RuntimeError, "identity"):
+                unit.run_preserved_runtime_lifecycle(
+                    paths, first_start_healthy=True, stop=replace_third,
+                    restart=lambda: True)
 
     def test_preserved_restart_uses_a_fresh_distinct_journal_cursor(self):
         cursors = iter(("first-cursor", "restart-cursor"))
@@ -2252,6 +2270,8 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"lifetime_probe": "NOT_EXERCISED"', reproduction)
         self.assertIn('classification == "NOT_REPRODUCED"', reproduction)
         self.assertNotIn("reset_failed_and_verify((start_unit,))", reproduction)
+        self.assertIn("workspace_runtime_paths = runtime_paths[:3]", reproduction)
+        self.assertNotIn("runtime_paths[:2]", reproduction)
 
     def test_preserved_runtime_fixture_requires_expected_service_owner_group_and_mode(self):
         with tempfile.TemporaryDirectory() as temporary:

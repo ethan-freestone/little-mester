@@ -41,12 +41,33 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
               mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
               mock.patch.object(workspace.importlib.util, "module_from_spec",
                                 return_value=SimpleNamespace(verify=verify)),
-              mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
-                  returncode=0, stdout="virtiofsd 1.10.1\n"))):
-            workspace._verify_runtime_root()
-            source_loader.assert_called_once_with(
+              mock.patch.object(workspace.subprocess, "run") as run):
+            for version in sorted(workspace.REVIEWED_VIRTIOFSD_VERSIONS):
+                with self.subTest(version=version):
+                    run.return_value = SimpleNamespace(returncode=0, stdout=version + "\n")
+                    workspace._verify_runtime_root()
+            self.assertEqual(source_loader.call_count, 2)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(run.call_count, 2)
+            source_loader.assert_called_with(
                 "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
-            verify.assert_called_once_with()
+
+    def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(verify=mock.Mock())),
+              mock.patch.object(workspace.subprocess, "run") as run):
+            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.10.2\n"),
+                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.11.0\n"),
+                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.10.0\n")):
+                with self.subTest(result=result), self.assertRaisesRegex(
+                        workspace.Refused, "reviewed virtiofsd"):
+                    run.return_value = result
+                    workspace._verify_runtime_root()
 
     def test_listener_metadata_is_private_and_public_replacement_is_untouched(self):
         with tempfile.TemporaryDirectory() as raw:
