@@ -2065,6 +2065,8 @@ def _verify_workspace_dropin(instance, expected: bytes | None) -> None:
 def _verify_profile_virtiofs_root() -> None:
     path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
     spec = importlib.util.spec_from_file_location("profile_runtime_root", path)
+    if spec is None or spec.loader is None:
+        raise Refused("shared minimal-root verifier is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
