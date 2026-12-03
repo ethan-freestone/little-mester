@@ -532,6 +532,20 @@ private identity is exposed through virtiofs. The virtiofs socket is mode
 owner UID and grouped to the profile VM account's private primary
 group; the setgid bit gives the socket that group.
 
+Profile-only host enrollment must prepare the shared state parent before the
+first profile reservation: ensure the exact system group `lm-vm` exists with no
+unexpected supplementary members, then create `/var/lib/little-mester-vm` as
+root:`lm-vm` mode `0751` only when absent. This is shared directory substrate,
+not singleton installation: do not create the `lm-vm` user, singleton units,
+disk, seed, or credentials. An existing root-owned `lm-vm` parent at mode
+`0751` is validated and preserved; the exact legacy `0750` parent is upgraded
+to `0751` by the existing explicit state-directory migration. Symlinks,
+unexpected owner/group/mode, and other partial state refuse. The fixed-system
+installer may later enroll its service account and reuse this exact parent.
+Profile ancestry validation accepts this root-owned parent without requiring
+that the optional singleton account already exist; any legacy non-root-owned
+exception remains limited to its complete exact identity and mode.
+
 #### Phase 1 workspace access contract — qualification pending
 
 The supported target is **owner-owned workspace files**, including mode-`0600`
@@ -594,7 +608,14 @@ The listener is created and published by the root bootstrap, not by a daemon
 with write access to the public socket directory. Both default and profile
 socket directories are root-owned, group-owned by `lm-vm-control`, and mode
 `0750`. This lets the enrolled owner traverse the directory while preventing
-that owner or a VM service from replacing the public socket entry.
+that owner or a VM service from replacing the public socket entry. The default
+singleton workspace unit runs its trusted bootstrap as root with primary
+`Group=lm-vm-control`, so systemd creates the runtime directories with the
+required group; its effective acceptance and readiness policies require that
+exact group and empty `SupplementaryGroups`. Generated profile workspace units
+leave the primary group at root and their readiness policy requires the root
+group. These role-specific contracts are not interchangeable; other groups
+are not accepted as equivalent.
 
 Profile socket nodes are owner-UID/profile-VM-GID mode `0660`; the VM process
 runs as that owner and can connect to the socket, while the private group is
@@ -618,6 +639,16 @@ These protections and local regression tests are not hosted qualification.
 Hosted KVM evidence must still exercise the installed unit, daemon confinement,
 socket access, and stop/cleanup behavior; no protected host has been changed by
 this source work.
+
+Hosted profile qualification must also use the public lifecycle to prove
+workspace reassignment, not only initial assignment or internal helper calls:
+start with workspace A, write and verify a guest marker, stop, explicitly
+reassign to workspace B, and verify the guest can read/write B but cannot see
+A's marker through the export. A later `up` without a workspace argument must
+retain B and the same guest disk state. A denied/active reassignment must leave
+the committed assignment and peer profile unchanged. The fixed default-instance
+acceptance remains a separate gate and must continue to pass its existing
+workspace service checks.
 
 The focused owner-acceptance operation can start only the workspace unit when
 all fixed VM services are stopped, verify its live runtime and socket, then stop

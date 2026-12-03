@@ -57,7 +57,6 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             for patcher in patches:
                 stack.enter_context(patcher)
             workspace.verify_service_socket()
-
         metadata[socket_path] = SimpleNamespace(
             st_mode=stat.S_IFSOCK | 0o660, st_uid=1000, st_gid=control_gid,
             st_nlink=1, st_dev=1, st_ino=3)
@@ -66,7 +65,6 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                 stack.enter_context(patcher)
             with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
                 workspace.verify_service_socket()
-
     def test_runtime_root_verification_does_not_require_owner_control_helper(self):
         verify = mock.Mock()
         loader = mock.Mock()
@@ -228,6 +226,55 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             self.maps(supplementary_gids=gids + [800])
         with self.assertRaisesRegex(workspace.Refused, "malformed"):
             self.maps(supplementary_gids=[1000] * 65537)
+
+
+class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
+    def test_default_bootstrap_requires_exact_control_group_but_profiles_remain_root(self):
+        default_unit = "little-mester-vm-workspace.service"
+        profile_unit = "little-mester-vm-profile-012345abcdef-workspace.service"
+        self.assertTrue(workspace.workspace_unit_group_matches(
+            default_unit, "lm-vm-control"))
+        for group in ("", "root", "0", "lm-vm-workspace"):
+            with self.subTest(default_group=group):
+                self.assertFalse(workspace.workspace_unit_group_matches(default_unit, group))
+        for group in ("", "root", "0"):
+            with self.subTest(profile_group=group):
+                self.assertTrue(workspace.workspace_unit_group_matches(profile_unit, group))
+        self.assertFalse(workspace.workspace_unit_group_matches(
+            profile_unit, "lm-vm-control"))
+        self.assertFalse(workspace.workspace_unit_group_matches(
+            "little-mester-profile-dev-workspace.service", ""))
+
+    def test_readiness_enforces_group_contract_before_daemon_probe(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        invocation = "a" * 32
+        cases = (("lm-vm-control", "", "workspace daemon did not prove confinement"),
+                 ("root", "", "workspace unit has unsafe notify, identity, or privilege state"),
+                 ("lm-vm-control", "unexpected", "workspace unit has unsafe notify, identity, or privilege state"))
+        for group, supplementary, message in cases:
+            properties = "\n".join((
+                "Type=notify", "NotifyAccess=all", "ActiveState=activating",
+                "SubState=start-post", "MainPID=123456789", "ControlGroup=/system.slice/test",
+                f"InvocationID={invocation}", "User=", f"Group={group}",
+                f"SupplementaryGroups={supplementary}", "PrivateUsers=no",
+                "NoNewPrivileges=yes",
+                f"CapabilityBoundingSet={workspace.BOOTSTRAP_CAP_NAMES}",
+                "AmbientCapabilities="))
+
+            with self.subTest(group=group, supplementary=supplementary):
+                with (mock.patch.object(workspace.os, "geteuid", return_value=0),
+                      mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
+                      mock.patch.object(workspace, "_private_service_account", return_value=service),
+                      mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
+                      mock.patch.object(workspace, "workspace_identity_maps"),
+                      mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
+                          returncode=0, stdout=properties, stderr="")),
+                      mock.patch.object(workspace.time, "monotonic", side_effect=[0.0, 9.0]),
+                      self.assertRaisesRegex(workspace.Refused, message)):
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-workspace.service",
+                        service_name="lm-vm-workspace", owner_uid=1000, device=1, inode=2)
 
 
 class WorkspaceBootstrapParentTests(unittest.TestCase):

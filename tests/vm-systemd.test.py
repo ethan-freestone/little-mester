@@ -1604,6 +1604,8 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('("SupplementaryGroups", "empty"', acceptance_source)
         self.assertIn('("NoNewPrivileges", "yes"', acceptance_source)
         self.assertIn("NoNewPrivileges=yes", unit_source)
+        self.assertIn('("Group", "lm-vm-control"', acceptance_source)
+        self.assertNotIn('("Group", "root bootstrap"', acceptance_source)
 
     def test_workspace_acceptance_requires_bind_compatible_home_isolation(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()

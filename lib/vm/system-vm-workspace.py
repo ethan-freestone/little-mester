@@ -1528,6 +1528,15 @@ def _accept_loop_log(unit: str, invocation_id: str, pid: int) -> bool:
     return False
 
 
+def workspace_unit_group_matches(unit: str, group: str) -> bool:
+    """Apply the installed group contract for the singleton or a generated profile unit."""
+    if unit == "little-mester-vm-workspace.service":
+        return group == "lm-vm-control"
+    if re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service", unit):
+        return group in ("", "root", "0")
+    return False
+
+
 def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     device: int, inode: int) -> None:
     """Independently prove post-exec confinement and the actual accept loop.
@@ -1544,7 +1553,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
         owner_uid=owner_uid, owner_gid=owner.pw_gid,
         supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
     properties = ("Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
-                  "InvocationID", "User", "Group", "PrivateUsers", "NoNewPrivileges",
+                  "InvocationID", "User", "Group", "SupplementaryGroups", "PrivateUsers", "NoNewPrivileges",
                   "CapabilityBoundingSet", "AmbientCapabilities")
     result = subprocess.run(
         ["/usr/bin/systemctl", "show", "--no-pager",
@@ -1556,7 +1565,8 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
             or (state.get("ActiveState"), state.get("SubState")) not in
             (("active", "running"), ("activating", "start-post"))
             or state.get("User", "") not in ("", "root", "0")
-            or state.get("Group", "") not in ("", "root", "0")
+            or not workspace_unit_group_matches(unit, state.get("Group", ""))
+            or state.get("SupplementaryGroups", "").split()
             or state.get("PrivateUsers") not in ("no", "false")
             or state.get("NoNewPrivileges") != "yes"
             or state.get("AmbientCapabilities", "")

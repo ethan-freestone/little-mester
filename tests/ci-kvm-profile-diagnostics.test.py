@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import stat
 import subprocess
 import sys
@@ -112,6 +113,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertTrue(run_process.call_args.kwargs["capture"])
         self.assertTrue(run_process.call_args.kwargs["stream"])
 
+
     def test_prestart_failure_writes_private_bounded_actionable_artifact(self):
         with tempfile.TemporaryDirectory(prefix="lm-profile-diagnostics-") as temp:
             failure = RuntimeError("candidate is missing lib/vm/vm-stage-reporting.py")
@@ -204,6 +206,173 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("_SYSTEMD_INVOCATION_ID", text)
         self.assertIn("virtiofsd namespace setup failed: mount operation not permitted", text)
         self.assertIn("REFUSED: profile workspace unit has unsafe identity", text)
+
+
+class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
+    def test_export_absence_probe_is_bounded_to_a_safe_workspace_leaf(self):
+        command = PROFILE.profile_workspace_export_absence_command(
+            ".profile-a-only-marker")
+        argv = shlex.split(command)
+        self.assertEqual(argv[:2], ["python3", "-I"])
+        self.assertEqual(argv[2], "-c")
+        source = argv[3]
+        compile(source, "workspace-export-absence", "exec")
+        self.assertIn("'/workspace/.profile-a-only-marker'", source)
+        self.assertIn("FileNotFoundError", source)
+        self.assertIn("old workspace export is visible", source)
+        for unsafe in ("../outside", "/etc/passwd", "a/b", ""):
+            with self.subTest(unsafe=unsafe), self.assertRaises(RuntimeError):
+                PROFILE.profile_workspace_export_absence_command(unsafe)
+
+    def test_public_reassignment_checks_old_export_disk_and_live_peer(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-profile-public-switch-test-") as raw:
+            root = pathlib.Path(raw)
+            workspace_a = root / "workspace-a"
+            workspace_b = root / "workspace-b"
+            denied = root / "workspace-denied"
+            for path in (workspace_a, workspace_b, denied):
+                path.mkdir(mode=0o700)
+            old_token = "workspace-a-token"
+            (workspace_a / ".profile-host-fixture").write_text(old_token, encoding="ascii")
+            primary = SimpleNamespace(
+                name="ci-profile", owner_uid=1000, runtime_sha=sha,
+                vm_unit="ci-profile.service", proxy_unit="ci-profile-proxy.service",
+                workspace_unit="ci-profile-workspace.service",
+                metrics_unit="ci-profile-metrics.service", workspace_path=workspace_a)
+            peer = SimpleNamespace(
+                name="ci-profile-peer", owner_uid=1000, runtime_sha=sha,
+                vm_unit="ci-profile-peer.service", proxy_unit="ci-profile-peer-proxy.service",
+                workspace_unit="ci-profile-peer-workspace.service",
+                metrics_unit="ci-profile-peer-metrics.service", workspace_path=root / "peer")
+            states = {unit: {"ActiveState": "active", "MainPID": str(100 + index)}
+                      for index, unit in enumerate((
+                          primary.vm_unit, primary.proxy_unit, primary.workspace_unit,
+                          primary.metrics_unit, peer.vm_unit, peer.proxy_unit,
+                          peer.workspace_unit, peer.metrics_unit))}
+            assigned = {"path": workspace_a}
+
+            def switch_command(argv, **_kwargs):
+                operation = argv[3]
+                name = argv[4]
+                if name == primary.name and operation == "up" and "--dir" in argv:
+                    requested = pathlib.Path(argv[argv.index("--dir") + 1])
+                    if requested == denied:
+                        return subprocess.CompletedProcess(argv, 3, "", "active refusal")
+                    assigned["path"] = requested
+                if name == primary.name:
+                    active = operation == "up"
+                    for unit in (primary.vm_unit, primary.proxy_unit,
+                                 primary.workspace_unit, primary.metrics_unit):
+                        states[unit] = ({"ActiveState": "active", "MainPID": "999"}
+                                        if active else
+                                        {"ActiveState": "inactive", "MainPID": "0"})
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def load_instance(name, owner_uid, runtime_sha):
+                current = primary if name == primary.name else peer
+                loaded = SimpleNamespace(**vars(current))
+                if name == primary.name:
+                    loaded.workspace_path = assigned["path"]
+                return ({"workspace": {"path": str(loaded.workspace_path)},
+                         "runtime": {"sha": runtime_sha}}, loaded)
+
+            def write_workspace_fixture(instance, workspace, expected):
+                host_input = workspace / ".profile-host-fixture"
+                host_input.write_text(expected, encoding="ascii")
+                guest_output = workspace / ".profile-guest-fixture"
+                guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
+                return guest_output
+
+            with (mock.patch.object(PROFILE, "run", side_effect=switch_command) as run,
+                  mock.patch.object(PROFILE, "load_qualification_instance",
+                                    side_effect=load_instance),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                                    side_effect=lambda unit: dict(states[unit])),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_service",
+                                    return_value={"unit": {"ActiveState": "active"}}),
+                  mock.patch.object(PROFILE, "verify_profile_workspace",
+                                    side_effect=write_workspace_fixture),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_readback") as readback,
+                  mock.patch.object(PROFILE, "profile_guest_ssh", return_value=b"") as guest_ssh,
+                  mock.patch.object(
+                      PROFILE.SYSTEM_ACCEPTANCE, "_guest_persistence_marker_command",
+                      side_effect=lambda operation, *_args:
+                      f"{operation} persistent guest disk marker")):
+                result = PROFILE.qualify_public_workspace_reassignment(
+                    primary, peer, workspace_a, workspace_b, denied, old_token,
+                    "disk-marker", "disk-value", {"PATH": "/usr/bin"})
+
+            self.assertEqual(result.workspace_path, workspace_b)
+            self.assertEqual((workspace_a / ".profile-host-fixture").read_text(), old_token)
+            self.assertEqual((workspace_b / ".profile-host-fixture").read_text(),
+                             "workspace-b-token")
+            self.assertEqual(readback.call_count, 1)
+            guest_commands = [call.args[1] for call in guest_ssh.call_args_list]
+            self.assertIn("verify persistent guest disk marker", guest_commands)
+            self.assertEqual(guest_commands.count("verify persistent guest disk marker"), 2)
+            self.assertEqual(guest_commands.count("remove persistent guest disk marker"), 1)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 5)
+            self.assertEqual(commands[0][3:5], ["up", "ci-profile"])
+            self.assertIn(str(denied), commands[0])
+            self.assertEqual(commands[1][3:5], ["down", "ci-profile"])
+            self.assertEqual(commands[2][3:5], ["up", "ci-profile"])
+            self.assertIn("--reassign", commands[2])
+            self.assertIn(str(workspace_b), commands[2])
+            self.assertEqual(commands[3][3:5], ["down", "ci-profile"])
+            self.assertEqual(commands[4][3:5], ["up", "ci-profile"])
+            self.assertNotIn("--dir", commands[4])
+
+
+class ProfileOnlyHostPreparationTests(unittest.TestCase):
+    def test_host_prerequisite_check_allows_state_parent_but_no_singleton_identity(self):
+        gid = 998
+        state_parent = pathlib.Path("/var/lib/little-mester-vm")
+        observed = []
+        state = {"mode": stat.S_IFDIR | 0o751, "uid": 0, "gid": gid,
+                 "nlink": 2, "size": 0, "device": 1, "inode": 2}
+
+        def lstat(path):
+            path = pathlib.Path(path)
+            observed.append(path)
+            return state if path == state_parent else None
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=lstat),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=gid)),
+              mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=KeyError("absent"))):
+            PROFILE.verify_profile_host_preparation()
+
+        self.assertIn(state_parent, observed)
+        self.assertIn(pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"), observed)
+        self.assertIn(pathlib.Path("/etc/systemd/system/little-mester-vm.service"), observed)
+
+    def test_host_prerequisite_check_rejects_unexpected_singleton_user_or_parent(self):
+        state_parent = pathlib.Path("/var/lib/little-mester-vm")
+        info = {"mode": stat.S_IFDIR | 0o750, "uid": 0, "gid": 998,
+                "nlink": 2, "size": 0, "device": 1, "inode": 2}
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                return_value=info),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=998)),
+              mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=KeyError("absent")),
+              self.assertRaisesRegex(RuntimeError, "state parent")):
+            PROFILE.verify_profile_host_preparation()
+
+        info["mode"] = stat.S_IFDIR | 0o751
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=lambda path: ({"mode": stat.S_IFDIR | 0o751,
+                                    "uid": 0, "gid": 998, "nlink": 2, "size": 0,
+                                    "device": 1, "inode": 2}
+                                    if pathlib.Path(path) == state_parent else None)),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=998)),
+              mock.patch.object(PROFILE.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_name="lm-vm")),
+              self.assertRaisesRegex(RuntimeError, "singleton service account")):
+            PROFILE.verify_profile_host_preparation()
 
 
 class ProfileCleanupTests(unittest.TestCase):

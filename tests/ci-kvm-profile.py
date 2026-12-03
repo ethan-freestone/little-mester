@@ -8,6 +8,7 @@ after the fixed production installer has enrolled its unprivileged owner.
 from __future__ import annotations
 
 import hashlib
+import grp
 import importlib.machinery
 import importlib.util
 import io
@@ -157,6 +158,41 @@ def capture_profile_journal_cursor() -> None:
 def assert_absent(path: pathlib.Path) -> None:
     if SINGLETON_CI.protected_path_lstat(path) is not None:
         raise RuntimeError(f"fresh hosted profile target already exists; preserving it: {path}")
+
+
+def verify_profile_host_preparation() -> None:
+    """Prove profile enrollment created shared storage, not the fixed singleton VM."""
+    state_parent = pathlib.Path("/var/lib/little-mester-vm")
+    state = SINGLETON_CI.protected_path_lstat(state_parent)
+    try:
+        state_gid = grp.getgrnam("lm-vm").gr_gid
+    except KeyError as error:
+        raise RuntimeError("profile state parent lm-vm group is unavailable") from error
+    require(state is not None and stat.S_ISDIR(state["mode"])
+            and not stat.S_ISLNK(state["mode"]) and state["uid"] == 0
+            and state["gid"] == state_gid and stat.S_IMODE(state["mode"]) == 0o751,
+            "profile state parent does not match root:lm-vm mode 0751")
+
+    for username in ("lm-vm", "lm-vm-proxy", "lm-vm-workspace"):
+        try:
+            pwd.getpwnam(username)
+        except KeyError:
+            continue
+        raise RuntimeError(
+            f"profile-only host preparation unexpectedly installed singleton service account: {username}")
+
+    absent = (
+        pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"),
+        pathlib.Path("/var/lib/little-mester-vm/seed.iso"),
+        pathlib.Path("/var/lib/little-mester-vm/profiles"),
+        pathlib.Path("/var/lib/little-mester-vm/bases"),
+        *(pathlib.Path("/etc/systemd/system") / unit
+          for unit in SYSTEM_ACCEPTANCE.SYSTEM_UNITS),
+    )
+    for path in absent:
+        assert_absent(path)
+    print("profile_host_substrate=PASS state_parent=root:lm-vm:0751 "
+          "singleton_account=false singleton_units=false singleton_disk=false", flush=True)
 
 
 def assert_kvm() -> None:
@@ -502,6 +538,153 @@ def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: st
     )
     profile_guest_ssh(instance, f"python3 -I -c {shlex.quote(script)}")
     verify_profile_workspace_secondary_gid_readback(instance, expected)
+
+
+def profile_workspace_export_absence_command(filename: str) -> str:
+    """Probe one safe leaf under /workspace without allowing path traversal."""
+    if (not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", filename)
+            or filename in (".", "..")):
+        raise RuntimeError("workspace export probe requires one safe leaf name")
+    script = (
+        "import os\n"
+        f"path='/workspace/{filename}'\n"
+        "try:\n"
+        " fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)\n"
+        "except FileNotFoundError:\n"
+        " pass\n"
+        "else:\n"
+        " os.close(fd)\n"
+        " raise SystemExit('old workspace export is visible')\n"
+    )
+    return "python3 -I -c " + shlex.quote(script)
+
+
+def qualify_public_workspace_reassignment(
+        instance, peer_instance, workspace_a: pathlib.Path, workspace_b: pathlib.Path,
+        workspace_denied: pathlib.Path, workspace_a_token: str,
+        persistence_marker: str, persistence_value: str, env: dict[str, str]):
+    """Exercise stopped A→B reassignment and retained assignment through public CLI routes."""
+    global PROFILE_QUALIFICATION_PHASE
+    require(instance.workspace_path == workspace_a,
+            "primary profile is not currently assigned to workspace A")
+    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
+            == workspace_a_token,
+            "workspace A fixture changed before public reassignment")
+    require(not (workspace_b / ".profile-host-fixture").exists(),
+            "workspace B is not a fresh export-isolation fixture")
+    require(not any(workspace_denied.iterdir()),
+            "active-reassignment denial fixture is not empty")
+
+    def unit_signature(target):
+        result = {}
+        for unit in (target.vm_unit, target.proxy_unit,
+                     target.workspace_unit, target.metrics_unit):
+            state = SINGLETON_CI.service_state(unit)
+            result[unit] = (state.get("ActiveState"), state.get("MainPID"))
+        return result
+
+    def require_peer_unchanged(expected, label: str) -> None:
+        observed = unit_signature(peer_instance)
+        require(observed == expected and all(
+            active == "active" and pid is not None and int(pid) > 1
+            for active, pid in observed.values()),
+            f"{label} changed or stopped the same-SHA peer profile")
+
+    initial_primary = unit_signature(instance)
+    initial_peer = unit_signature(peer_instance)
+    require(all(active == "active" and pid is not None and int(pid) > 1
+                for active, pid in initial_primary.values()),
+            "public workspace reassignment requires an active primary profile")
+    require_peer_unchanged(initial_peer, "initial profile state")
+
+    PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_active_reassignment_refusal"
+    refused = run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
+                   "--dir", str(workspace_denied), "--reassign"],
+                  timeout=120, check=False, env=env, capture_diagnostics=True,
+                  diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    require(refused.returncode != 0,
+            "active public workspace reassignment unexpectedly succeeded")
+    mapping, unchanged = load_qualification_instance(
+        PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
+    require(mapping.get("workspace", {}).get("path") == str(workspace_a)
+            and unchanged.workspace_path == workspace_a,
+            "refused active reassignment changed the committed workspace")
+    require(unit_signature(unchanged) == initial_primary,
+            "refused active reassignment changed the primary service lifecycle")
+    require_peer_unchanged(initial_peer, "refused active reassignment")
+    require(not any(workspace_denied.iterdir()),
+            "refused active reassignment modified its candidate workspace")
+
+    PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_down_for_reassignment"
+    run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+        timeout=90, env=env, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    stopped = unit_signature(unchanged)
+    require(all(active in ("inactive", "failed") and pid == "0"
+                for active, pid in stopped.values()),
+            "public profile down did not stop every primary service before reassignment")
+    require_peer_unchanged(initial_peer, "primary profile down")
+
+    PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassign_a_to_b"
+    run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
+         "--dir", str(workspace_b), "--reassign"],
+        timeout=1050, env=env, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    mapping, reassigned = load_qualification_instance(
+        PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
+    require(mapping.get("workspace", {}).get("path") == str(workspace_b)
+            and reassigned.workspace_path == workspace_b
+            and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
+            "public A→B reassignment did not preserve the pinned profile mapping")
+    verify_profile_workspace_service(reassigned, reassigned.owner_uid, workspace_b)
+    require_peer_unchanged(initial_peer, "public A→B reassignment")
+    profile_guest_ssh(
+        reassigned, profile_workspace_export_absence_command(".profile-host-fixture"))
+    workspace_b_token = "workspace-b-token"
+    workspace_b_guest_file = verify_profile_workspace(
+        reassigned, workspace_b, workspace_b_token)
+    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
+            == workspace_a_token,
+            "public A→B reassignment modified the detached workspace A")
+    require(workspace_b_guest_file.read_text(encoding="ascii")
+            == "guest-workspace-" + workspace_b_token,
+            "guest write after A→B reassignment did not reach workspace B")
+    profile_guest_ssh(reassigned, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+        "verify", persistence_marker, persistence_value))
+    print("profile_public_workspace_reassign=PASS from=A to=B old_export=isolated "
+          "disk_persistence=true", flush=True)
+
+    PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassign_retained"
+    run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+        timeout=90, env=env, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    stopped = unit_signature(reassigned)
+    require(all(active in ("inactive", "failed") and pid == "0"
+                for active, pid in stopped.values()),
+            "public profile down did not stop every service before retained-assignment start")
+    require_peer_unchanged(initial_peer, "primary profile down after reassignment")
+    run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+        timeout=1050, env=env, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    mapping, retained = load_qualification_instance(
+        PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
+    require(mapping.get("workspace", {}).get("path") == str(workspace_b)
+            and retained.workspace_path == workspace_b,
+            "public up without --dir did not retain workspace B")
+    verify_profile_workspace_service(retained, retained.owner_uid, workspace_b)
+    verify_profile_workspace_readback(
+        retained, workspace_b_guest_file, workspace_b_token)
+    profile_guest_ssh(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+        "verify", persistence_marker, persistence_value))
+    profile_guest_ssh(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+        "remove", persistence_marker, persistence_value))
+    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
+            == workspace_a_token,
+            "retained workspace-B start modified detached workspace A")
+    require_peer_unchanged(initial_peer, "up without --dir after reassignment")
+    print("profile_public_workspace_reassign_retained=PASS workspace=B "
+          "up_without_dir=true peer_unchanged=true", flush=True)
+    return retained
 
 
 def profile_metrics_identity(instance) -> tuple[str, int]:
@@ -1800,6 +1983,7 @@ def qualification(*, service_only: bool = False) -> None:
               ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install"),
                "--prepare-profile-host", "--owner", owner.pw_name],
               timeout=300, capture_diagnostics=True)
+    verify_profile_host_preparation()
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
@@ -2006,8 +2190,6 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
         profile_guest_ssh(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
             "verify", persistence_marker, persistence_value))
-        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
-            "remove", persistence_marker, persistence_value))
         verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
         require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
                 "workspace fixture changed across forced-stop recovery")
@@ -2052,6 +2234,30 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             peer_instance, owner_uid, peer_workspace)
         require(peer_workspace_evidence["unit"].get("ActiveState") == "active",
                 "peer profile workspace process did not reach its active installed unit")
+
+        reassigned_workspace = pathlib.Path(tempfile.mkdtemp(
+            prefix="lm-profile-public-reassigned-workspace-", dir="/tmp"))
+        os.chmod(reassigned_workspace, 0o700)
+        reassigned_info = os.lstat(reassigned_workspace)
+        require(reassigned_info.st_uid == owner_uid
+                and stat.S_IMODE(reassigned_info.st_mode) == 0o700,
+                "public reassignment workspace fixture has unsafe ownership or mode")
+        denied_workspace = pathlib.Path(tempfile.mkdtemp(
+            prefix="lm-profile-public-denied-workspace-", dir="/tmp"))
+        os.chmod(denied_workspace, 0o700)
+        denied_info = os.lstat(denied_workspace)
+        require(denied_info.st_uid == owner_uid
+                and stat.S_IMODE(denied_info.st_mode) == 0o700
+                and not any(denied_workspace.iterdir()),
+                "active-reassignment refusal fixture has unsafe identity or contents")
+        PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassignment"
+        instance = qualify_public_workspace_reassignment(
+            instance, peer_instance, workspace, reassigned_workspace, denied_workspace,
+            workspace_token, persistence_marker, persistence_value, env)
+        workspace = reassigned_workspace
+        workspace_marker = workspace / ".profile-guest-fixture"
+        workspace_token = "workspace-b-token"
+        denied_workspace.rmdir()
 
         first_marker = create_workspace_marker(
             workspace, name=PROFILE_NAME, owner_uid=owner_uid)

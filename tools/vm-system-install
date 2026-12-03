@@ -2035,6 +2035,17 @@ def ensure_dir(path: pathlib.Path, *, group: str, mode: int) -> None:
     os.chmod(path, mode)
 
 
+def _ensure_profile_state_parent() -> None:
+    """Prepare shared profile storage without enrolling the singleton VM account."""
+    validate_root_directory(VM_STATE_DIRECTORY.parent)
+    group = validate_group("lm-vm", allowed_members=set())
+    if group is None:
+        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
+            refuse("preserving profile state parent without its expected lm-vm group")
+        ensure_group("lm-vm", allowed_members=set())
+    ensure_dir(VM_STATE_DIRECTORY, group="lm-vm", mode=VM_STATE_DIRECTORY_MODE)
+
+
 def _validate_existing_vm_state_directory() -> None:
     """Validate the exact current or legacy state-parent policy before updates."""
     expected_gid = grp.getgrnam("lm-vm").gr_gid
@@ -2852,6 +2863,7 @@ def prepare_profile_host(root: pathlib.Path, owner: str) -> None:
     if state is not None and (state["mode"] != mode or
             base64.b64decode(state["content"]) != source_payload(root, relative, owner)):
         refuse("preserving pre-existing non-matching workspace helper")
+    _ensure_profile_state_parent()
     ensure_group("lm-vm-control", allowed_members={owner})
     ensure_dir(pathlib.Path("/etc/little-mester-vm"), group="lm-vm-control", mode=0o750)
     ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)

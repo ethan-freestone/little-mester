@@ -3041,7 +3041,9 @@ class ProfileHostPreparationTests(unittest.TestCase):
               mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
               mock.patch.object(INSTALLER, "validate_root_directory"),
               mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+              mock.patch.object(INSTALLER, "_ensure_profile_state_parent") as ensure_state_parent,
               mock.patch.object(INSTALLER, "ensure_dir"),
+              mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
               mock.patch.object(INSTALLER, "install_file") as install_file,
               mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
               mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
@@ -3052,6 +3054,7 @@ class ProfileHostPreparationTests(unittest.TestCase):
             INSTALLER.prepare_profile_host(candidate, owner)
 
         ensure_group.assert_called_once_with("lm-vm-control", allowed_members={owner})
+        ensure_state_parent.assert_called_once_with()
         release_lock.assert_called_once_with(73)
         run.assert_called_once_with(
             ["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
@@ -3061,6 +3064,7 @@ class ProfileHostPreparationTests(unittest.TestCase):
                          (candidate / "lib/vm/system-vm-workspace.py",
                           helper_destination, 0o644))
         self.assertNotEqual(helper_destination, INSTALLER.OWNER_RECORD)
+        ensure_user.assert_not_called()
 
     def test_host_preparation_refuses_a_different_existing_owner_record(self):
         owner = "profile-owner"
@@ -3077,6 +3081,104 @@ class ProfileHostPreparationTests(unittest.TestCase):
                     pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40), owner)
         ensure_group.assert_not_called()
         install_file.assert_not_called()
+
+
+class ProfileStateParentTests(unittest.TestCase):
+    def test_profile_only_preparation_creates_only_the_shared_state_parent(self):
+        with (mock.patch.object(INSTALLER, "validate_root_directory") as validate_parent,
+              mock.patch.object(INSTALLER, "validate_group", return_value=None) as validate_group,
+              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+              mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
+              mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
+              mock.patch.object(pathlib.Path, "exists", return_value=False),
+              mock.patch.object(pathlib.Path, "is_symlink", return_value=False)):
+            INSTALLER._ensure_profile_state_parent()
+
+        validate_parent.assert_called_once_with(pathlib.Path("/var/lib"))
+        validate_group.assert_called_once_with("lm-vm", allowed_members=set())
+        ensure_group.assert_called_once_with("lm-vm", allowed_members=set())
+        ensure_dir.assert_called_once_with(
+            pathlib.Path("/var/lib/little-mester-vm"), group="lm-vm", mode=0o751)
+        ensure_user.assert_not_called()
+
+    def test_missing_group_does_not_adopt_an_existing_state_parent(self):
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=None),
+              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+              mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
+              mock.patch.object(pathlib.Path, "exists", return_value=True),
+              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
+              self.assertRaisesRegex(RuntimeError, "without its expected lm-vm group")):
+            INSTALLER._ensure_profile_state_parent()
+
+        ensure_group.assert_not_called()
+        ensure_dir.assert_not_called()
+
+    def test_profile_ancestry_reports_missing_component_and_errno(self):
+        missing = pathlib.Path("/var/lib/little-mester-vm")
+
+        def fake_lstat(path):
+            if pathlib.Path(path) == missing:
+                raise FileNotFoundError(2, "No such file or directory", str(missing))
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+
+        with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+              self.assertRaisesRegex(CONTROL.Refused, r"/var/lib/little-mester-vm.*errno=2")):
+            CONTROL._check_protected_ancestry(missing)
+
+    def test_root_owned_state_parent_does_not_require_singleton_account(self):
+        expected_group = SimpleNamespace(gr_gid=998)
+        components = {
+            pathlib.Path("/var"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                   st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                       st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib/little-mester-vm"): SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=expected_group.gr_gid),
+        }
+
+        def fake_lstat(path):
+            if pathlib.Path(path) == pathlib.Path("/"):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            return components[pathlib.Path(path)]
+
+        with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
+              mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=KeyError("lm-vm"))):
+            CONTROL._check_protected_ancestry(pathlib.Path("/var/lib/little-mester-vm"))
+
+    def test_state_parent_rejects_wrong_owner_group_type_and_mode(self):
+        expected_group = SimpleNamespace(gr_gid=998)
+        valid_ancestors = {
+            pathlib.Path("/"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                st_uid=0, st_gid=0),
+            pathlib.Path("/var"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                   st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                       st_uid=0, st_gid=0),
+        }
+        unsafe = (
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=1001, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=999),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o757, st_uid=0, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0, st_gid=998),
+        )
+
+        for info in unsafe:
+            with self.subTest(info=info):
+                def fake_lstat(path):
+                    path = pathlib.Path(path)
+                    if path == pathlib.Path("/var/lib/little-mester-vm"):
+                        return info
+                    return valid_ancestors[path]
+
+                with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+                      mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
+                      mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=KeyError("lm-vm")),
+                      self.assertRaises(CONTROL.Refused)):
+                    CONTROL._check_protected_ancestry(
+                        pathlib.Path("/var/lib/little-mester-vm"))
 
 
 class SignedBundleTests(unittest.TestCase):

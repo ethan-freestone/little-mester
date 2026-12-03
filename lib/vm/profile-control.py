@@ -233,17 +233,31 @@ def _check_protected_ancestry(path: pathlib.Path) -> None:
         try:
             info = os.lstat(current)
         except OSError as error:
-            raise Refused("protected profile path ancestry is unavailable") from error
+            raise Refused(
+                f"protected profile path ancestry is unavailable at {current} "
+                f"(errno={error.errno if error.errno is not None else 'unknown'})") from error
         fixed_state_parent = pathlib.Path("/var/lib/little-mester-vm")
-        try:
-            fixed_state_gid = grp.getgrnam("lm-vm").gr_gid
-        except KeyError:
-            fixed_state_gid = -1
-        fixed_state_ok = (current == fixed_state_parent and info.st_uid == pwd.getpwnam("lm-vm").pw_uid
-                          and info.st_gid == fixed_state_gid
-                          and stat.S_IMODE(info.st_mode) == 0o750)
+        if current == fixed_state_parent:
+            try:
+                fixed_state_gid = grp.getgrnam("lm-vm").gr_gid
+            except KeyError as error:
+                raise Refused("protected profile state parent group lm-vm is unavailable") from error
+            fixed_state_mode = stat.S_IMODE(info.st_mode)
+            fixed_state_ok = (info.st_gid == fixed_state_gid
+                              and fixed_state_mode in (0o750, 0o751))
+            if info.st_uid != 0:
+                try:
+                    legacy_uid = pwd.getpwnam("lm-vm").pw_uid
+                except KeyError:
+                    legacy_uid = -1
+                fixed_state_ok = (fixed_state_ok and info.st_uid == legacy_uid
+                                  and fixed_state_mode == 0o750)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or not fixed_state_ok):
+                raise Refused("protected profile state parent has unsafe identity or mode")
+            continue
         if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-                or (info.st_uid != 0 and not fixed_state_ok)
+                or info.st_uid != 0
                 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
             raise Refused("protected profile path ancestry is not root-controlled")
 
