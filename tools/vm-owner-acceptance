@@ -1271,8 +1271,11 @@ def state_root() -> pathlib.Path:
     return path
 
 
-def installed_preflight(root: pathlib.Path, workspace: str | None) -> None:
+def installed_preflight(root: pathlib.Path, workspace: str | None, *,
+                        workspace_services_only: bool = False) -> None:
     command = [str(root / "lab-vm"), "preflight"]
+    if workspace_services_only:
+        command.append("--workspace-services-only")
     if workspace:
         command.extend(["--workspace", workspace])
     status = subprocess.run(command, stdin=subprocess.DEVNULL, env=clean_env(), check=False).returncode
@@ -2789,6 +2792,8 @@ def parser() -> argparse.ArgumentParser:
                    help="protected root-owned install prefix (default: /opt/little-mester)")
     p.add_argument("--repo", help="repository containing the exact candidate commit")
     p.add_argument("--workspace", help="existing owner-provisioned bounded filesystem root")
+    p.add_argument("--workspace-services-only", action="store_true",
+                   help="for --install, preflight workspace services without requiring VM/KVM execution")
     p.add_argument("--model", help="exact OpenAI model identifier (required for --parent-accept)")
     p.add_argument("--run-id", help="exact fresh VM run id for read-only cleanup verification")
     p.add_argument("--debug", action="store_true", help="stream bounded, sanitized guest provisioning progress during --run/--all")
@@ -2815,6 +2820,8 @@ def load_host_dependencies():
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept")
+    if args.workspace_services_only and not args.install:
+        parser().error("--workspace-services-only is valid only with --install")
     if args.profiles_operation or args.runtime_operation or args.dry_run:
         if (args.profile_operation or args.profile_dir
                 or args.profile_unsafe_recurse or args.profile_reassign
@@ -3057,7 +3064,10 @@ def main(argv: list[str] | None = None) -> int:
             root = install_candidate(repo, args.sha, args.prefix)
             data["gates"]["install"] = "PASS"
             current_gate = "preflight"
-            installed_preflight(root, args.workspace)
+            if args.workspace_services_only:
+                installed_preflight(root, args.workspace, workspace_services_only=True)
+            else:
+                installed_preflight(root, args.workspace)
             data["gates"]["preflight"] = "PASS"
             if mode == "install":
                 data["status"] = "PASS"

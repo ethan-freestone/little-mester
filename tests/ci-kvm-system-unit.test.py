@@ -650,6 +650,16 @@ class HostedSystemUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "full exact commit SHA"):
             unit.install_pinned_candidate("not-a-sha", command_runner=runner)
 
+    def test_workspace_services_install_uses_preflight_scope_without_kvm(self):
+        sha = "e" * 40
+        expected = [str(unit.REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
+                    "--prefix", str(unit.CI_INSTALL_PREFIX), "--repo", str(unit.REPO),
+                    "--workspace-services-only"]
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0))
+        unit.install_pinned_candidate(sha, workspace_services_only=True,
+                                      command_runner=runner)
+        runner.assert_called_once_with(expected, timeout=120)
+
     def test_sudoers_bytes_use_only_the_fixed_read_only_sudo_cat(self):
         payload = (b"%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop "
                    b"little-mester-vm.service little-mester-vm-proxy.service "
@@ -1407,6 +1417,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                          "/usr/bin/python3")
         self.assertEqual(unit.unit_executable_from_text(generated, "ExecStartPost"),
                          "/usr/bin/true")
+        self.assertIn("NoNewPrivileges=yes", generated)
         reproduction = SCRIPT.read_text()[SCRIPT.read_text().index(
             "def run_production_dependency_reproduction"):]
         self.assertIn("unit_executable_from_text(workspace_text, key)", reproduction)
@@ -1425,9 +1436,23 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("exact_destination_mountpoint", probe_code)
         self.assertIn("unrelated_home_hidden", probe_code)
         self.assertIn("service_identity_matches", probe_code)
+        self.assertNotIn("expected_group", probe_code)
+        self.assertNotIn("identity['groups']", probe_code)
         probe_gate = probe_code.split("valid = all(", 1)[1].split("if not valid:", 1)[0]
         self.assertNotIn("unrelated_home_hidden", probe_gate)
         self.assertIn("target_matches_prestart_source", SCRIPT.read_text())
+
+    def test_installed_workspace_unit_marker_contract_matches_current_template(self):
+        template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
+        owner = unit.pwd.getpwuid(os.getuid())
+        with mock.patch.object(unit, "git_object_bytes", return_value=template):
+            rendered = unit.expected_installed_bytes(
+                "a" * 40, "systemd/little-mester-vm-workspace.service")
+        self.assertEqual(template.count(b"@LM_VM_OWNER@"), 1)
+        self.assertEqual(template.count(b"@LM_VM_OWNER_GROUP@"), 0)
+        self.assertNotIn(b"@LM_VM_OWNER@", rendered)
+        self.assertEqual(rendered,
+                         template.replace(b"@LM_VM_OWNER@", owner.pw_name.encode("ascii")))
 
     def test_namespace_probe_mount_identity_uses_prestart_host_source_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:

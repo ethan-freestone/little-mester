@@ -1781,7 +1781,7 @@ def qualification(*, service_only: bool = False) -> None:
     candidate_timer = STAGE_REPORTING.StageTimer()
     with candidate_timer.timed_stage(Stage.PROFILE_CANDIDATE_INSTALL):
         SINGLETON_CI.install_pinned_candidate(
-            sha, timeout=180,
+            sha, timeout=180, workspace_services_only=service_only,
             command_runner=lambda argv, **options: run(
                 argv, reporter=candidate_timer, stage=Stage.PROFILE_CANDIDATE_INSTALL,
                 progress_interval=15, capture_diagnostics=True, **options))

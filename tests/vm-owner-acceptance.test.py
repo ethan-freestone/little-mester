@@ -1241,6 +1241,30 @@ class OwnerAcceptanceTests(unittest.TestCase):
             self.assertEqual(result, 0)
             install.assert_called_once_with(ROOT, sha, prefix)
 
+    def test_workspace_services_install_requests_scoped_preflight(self):
+        sha = "b" * 40
+        root = pathlib.Path("/srv/little-mester-ci/v3") / sha
+        with tempfile.TemporaryDirectory() as temporary:
+            report_dir = pathlib.Path(temporary) / "attempt"
+            report_dir.mkdir(mode=0o700)
+            with (
+                mock.patch.object(acceptance, "new_report_dir", return_value=report_dir),
+                mock.patch.object(acceptance, "candidate_commit"),
+                mock.patch.object(acceptance, "install_candidate", return_value=root),
+                mock.patch.object(acceptance, "installed_preflight") as preflight,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                result = acceptance.main([
+                    "--install", "--workspace-services-only", "--sha", sha,
+                    "--repo", str(ROOT)])
+        self.assertEqual(result, 0)
+        preflight.assert_called_once_with(root, None, workspace_services_only=True)
+
+    def test_workspace_services_preflight_scope_is_only_valid_for_install(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            acceptance.main(["--preflight", "--workspace-services-only", "--sha", "c" * 40,
+                             "--repo", str(ROOT)])
+
     def test_profile_install_cli_uses_the_existing_protected_prefix_option(self):
         sha = "a" * 40
         prefix = pathlib.Path("/srv/little-mester-ci")

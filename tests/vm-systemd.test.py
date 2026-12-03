@@ -469,6 +469,83 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(any(runtime.rglob("__pycache__")))
 
+    def test_workspace_services_host_preflight_does_not_require_kvm(self):
+        script = textwrap.dedent(f"""\
+            set -euo pipefail
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_require_kvm() {{ printf 'KVM_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_commands() {{ printf 'VM_COMMANDS_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_workspace_commands() {{ printf 'WORKSPACE_COMMANDS_CHECKED\\n'; return 0; }}
+            vm_host_preflight --workspace-services-only
+        """)
+        result = subprocess.run(["/usr/bin/bash", "-c", script],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WORKSPACE_COMMANDS_CHECKED", result.stdout)
+        self.assertIn("HOST_WORKSPACE_SERVICES_PREFLIGHT_PASS", result.stdout)
+        self.assertNotIn("KVM_CHECK_CALLED", result.stdout)
+        self.assertNotIn("VM_COMMANDS_CHECK_CALLED", result.stdout)
+
+    def test_full_host_preflight_still_requires_kvm_before_vm_commands(self):
+        script = textwrap.dedent(f"""\
+            set -euo pipefail
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_require_kvm() {{ printf 'KVM_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_commands() {{ printf 'VM_COMMANDS_CHECK_CALLED\\n'; return 0; }}
+            vm_host_preflight
+        """)
+        result = subprocess.run(["/usr/bin/bash", "-c", script],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("KVM_CHECK_CALLED", result.stdout)
+        self.assertNotIn("VM_COMMANDS_CHECK_CALLED", result.stdout)
+
+    def test_profile_control_bootstrap_accepts_only_the_pre_enrolled_trust_key(self):
+        with tempfile.TemporaryDirectory(prefix="profile-control-substrate-") as temporary:
+            config = pathlib.Path(temporary) / "config"
+            config.mkdir(mode=0o750)
+            lock = config / "code-update.lock"
+            lock.write_bytes(b"")
+            lock.chmod(0o660)
+            trust_key = config / "profile-control-trust.pem"
+            trust_key.write_bytes(b"pre-enrolled public key")
+            trust_key.chmod(0o644)
+            control_gid = 4321
+            directory_info = SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=control_gid)
+            key_info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_nlink=1)
+            lock_info = SimpleNamespace(
+                st_size=0, st_mode=stat.S_IFREG | 0o660, st_nlink=1,
+                st_uid=0, st_gid=control_gid)
+            real_lstat = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                path = pathlib.Path(path)
+                if path == config:
+                    return directory_info
+                if path == trust_key:
+                    return key_info
+                return real_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
+                  mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
+                  mock.patch.object(system_installer.os, "fstat", return_value=lock_info)):
+                system_installer._ensure_profile_control_substrate(control_gid)
+
+            unexpected = config / "foreign.conf"
+            unexpected.write_text("preserve me")
+            with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
+                  mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
+                  self.assertRaisesRegex(RuntimeError, "unexpected config substrate entries")):
+                system_installer._ensure_profile_control_substrate(control_gid)
+
     def test_qemu_is_main_process_and_service_policy_has_bounded_cgroup_fallback(self):
         unit = (ROOT / "systemd/little-mester-vm.service").read_text()
         self.assertIn("Type=exec", unit)
@@ -1435,8 +1512,13 @@ class SystemdPolicyTests(unittest.TestCase):
     def test_owner_acceptance_no_longer_depends_on_sg_but_ci_group_activation_remains(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()
         ci_source = (ROOT / "tests/ci-kvm-system-unit.py").read_text()
+        unit_source = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
         self.assertNotIn("/usr/bin/sg", acceptance_source)
         self.assertIn('"/usr/bin/sg", "lm-vm-control", "-c"', ci_source)
+        self.assertIn('(\"User\", \"root bootstrap\"', acceptance_source)
+        self.assertIn('("SupplementaryGroups", "empty"', acceptance_source)
+        self.assertIn('("NoNewPrivileges", "yes"', acceptance_source)
+        self.assertIn("NoNewPrivileges=yes", unit_source)
 
     def test_workspace_acceptance_requires_bind_compatible_home_isolation(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()

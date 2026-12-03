@@ -265,6 +265,26 @@ vm_host_resolve_virtiofsd() {
   return 1
 }
 
+vm_host_require_workspace_commands() {
+  local command executable
+  for command in python3 systemctl; do
+    executable="$(command -v "$command" 2>/dev/null || true)"
+    [[ -n "$executable" ]] || {
+      vm_host_error "required workspace host command missing: $command (host installation is never performed automatically)"
+      return 1
+    }
+    python3 -I "$VM_HOST_SCRIPT_ROOT/lib/vm/executable-policy.py" "$executable" >/dev/null || {
+      vm_host_error "workspace host command is not from a protected root-owned path: $command"
+      return 1
+    }
+  done
+  systemctl show --property=Version --value >/dev/null 2>&1 || {
+    vm_host_error 'systemd system manager is unavailable for workspace services'
+    return 1
+  }
+  vm_host_resolve_virtiofsd || return 1
+}
+
 vm_host_require_commands() {
   local command
   for command in qemu-system-x86_64 qemu-img curl cat mv ssh ssh-keygen ssh-keyscan socat python3 timeout sha256sum date mktemp mkdir chmod stat id grep rm sleep readlink; do
@@ -293,10 +313,13 @@ vm_host_require_commands() {
 }
 
 vm_host_preflight() {
-  local selected_workspace="" arg home state_root workspace
+  local selected_workspace="" workspace_services_only=0 arg home state_root workspace
   while (($#)); do
     arg="$1"; shift
     case "$arg" in
+      --workspace-services-only)
+        (( workspace_services_only == 0 )) || { vm_host_error '--workspace-services-only may appear only once'; return 2; }
+        workspace_services_only=1 ;;
       --workspace)
         (($#)) || { vm_host_error '--workspace requires a value'; return 2; }
         [[ -z "$selected_workspace" ]] || { vm_host_error '--workspace may appear only once'; return 2; }
@@ -304,15 +327,23 @@ vm_host_preflight() {
       *) vm_host_error "unsupported preflight argument: $arg"; return 2 ;;
     esac
   done
-  vm_host_require_kvm || return 1
-  vm_host_require_commands || return 1
+  if (( workspace_services_only )); then
+    vm_host_require_workspace_commands || return 1
+  else
+    vm_host_require_kvm || return 1
+    vm_host_require_commands || return 1
+  fi
   if [[ -n "$selected_workspace" ]]; then
     home="$(vm_host_account_home)" || { vm_host_error 'could not resolve invoking account home'; return 1; }
     state_root="$home/.local/state/little-mester/v3-smoke"
     workspace="$(vm_host_validate_workspace "$selected_workspace" "$VM_HOST_SCRIPT_ROOT" "$state_root")" || return 1
     vm_host_check_workspace_filesystem "$workspace" || return 1
   fi
-  printf 'HOST_PREFLIGHT_PASS\n'
+  if (( workspace_services_only )); then
+    printf 'HOST_WORKSPACE_SERVICES_PREFLIGHT_PASS\n'
+  else
+    printf 'HOST_PREFLIGHT_PASS\n'
+  fi
 }
 
 vm_host_is_under() {

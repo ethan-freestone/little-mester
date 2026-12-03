@@ -814,7 +814,7 @@ def _run_transient_bind_case(argv: list[str], *, unit_name: str, source: pathlib
                     "LoadState": "loaded",
                     "User": pwd.getpwuid(os.getuid()).pw_name,
                     "Group": grp.getgrgid(os.getgid()).gr_name,
-                    "SupplementaryGroups": "lm-vm-control",
+                    "SupplementaryGroups": "",
                     "RuntimeDirectory": "little-mester-vm-workspace little-mester-vm-workspace-share",
                     "RuntimeDirectoryMode": "0750",
                     "RuntimeDirectoryPreserve": "no",
@@ -942,9 +942,10 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
                 'mode': source_stat.st_mode & 0o777, 'exact_mountpoint': exact,
                 'marker_matches': item.read_bytes() == sys.argv[5].encode(),
                 'unrelated_home_hidden': home_hidden,
-                'identity_matches': identity['euid'] == int(sys.argv[7])
-                    and identity['egid'] == int(sys.argv[8])
-                    and int(sys.argv[9]) in identity['groups'],
+                'identity_matches': identity['uid'] == int(sys.argv[7])
+                    and identity['euid'] == int(sys.argv[7])
+                    and identity['gid'] == int(sys.argv[8])
+                    and identity['egid'] == int(sys.argv[8]),
             }
             print('WORKSPACE_BIND_REPRO_IDENTITY ' + json.dumps(identity, sort_keys=True), flush=True)
             print('WORKSPACE_BIND_REPRO_TARGET ' + json.dumps(evidence, sort_keys=True), flush=True)
@@ -967,13 +968,11 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
             "--property=ProtectSystem=strict", "--property=PrivateTmp=yes",
             "--property=NoNewPrivileges=no", "--property=NoExecPaths=/",
             f"--property=ExecPaths={exec_paths}", "--property=ProtectControlGroups=yes",
-            "--property=SupplementaryGroups=lm-vm-control",
             f"--property=ReadWritePaths={' '.join(map(str, runtime_directories))}",
             f"--property=BindPaths={source}:{destination}",
             "/usr/bin/python3", "-I", "-c", code, str(destination), marker_name,
             str(source_stat.st_dev), str(source_stat.st_ino), marker.decode("ascii"),
             pwd.getpwuid(os.getuid()).pw_dir, str(os.getuid()), str(os.getgid()),
-            str(grp.getgrnam("lm-vm-control").gr_gid),
         ]
         _workspace_bind_checkpoint("before-systemd-run", paths, operation=operation)
         operation = "run-transient-systemd-case"
@@ -1579,17 +1578,11 @@ def unit_executable_from_text(unit_text: str, property_name: str) -> str:
 def workspace_bind_probe_exec(workspace: pathlib.Path, destination: str) -> str:
     """Build a disposable in-namespace probe as one systemd-quoted argv item."""
     home = pwd.getpwuid(os.getuid()).pw_dir
-    try:
-        group_gid = grp.getgrnam("lm-vm-control").gr_gid
-    except KeyError:
-        # Local unit tests do not install the CI-only control group. The hosted
-        # reproduction requires it through the production unit properties.
-        group_gid = os.getgid()
     probe = textwrap.dedent(f"""\
         import errno, json, os, pathlib, sys, time
         target = pathlib.Path({destination!r})
         unrelated_home = pathlib.Path({home!r})
-        expected_uid, expected_gid, expected_group = {os.getuid()}, {os.getgid()}, {group_gid}
+        expected_uid, expected_gid = {os.getuid()}, {os.getgid()}
         target_info = os.stat(target, follow_symlinks=False)
         mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
         mountpoints = set()
@@ -1616,8 +1609,9 @@ def workspace_bind_probe_exec(workspace: pathlib.Path, destination: str) -> str:
                         'uid': target_info.st_uid, 'gid': target_info.st_gid}},
             'exact_destination_mountpoint': str(target) in mountpoints,
             'unrelated_home_hidden': home_hidden,
-            'service_identity_matches': identity['euid'] == expected_uid
-                and identity['egid'] == expected_gid and expected_group in identity['groups'],
+            'service_identity_matches': identity['uid'] == expected_uid
+                and identity['euid'] == expected_uid and identity['gid'] == expected_gid
+                and identity['egid'] == expected_gid,
         }}
         print('WORKSPACE_FILE_BIND_PROBE ' + json.dumps(
             {{'identity': identity, 'evidence': evidence}}, sort_keys=True), flush=True)
@@ -2265,13 +2259,15 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             "RuntimeDirectoryMode": "0750", "RuntimeDirectoryPreserve": "no",
             "UMask": "0077", "Restart": "no",
             "KillMode": "control-group", "TimeoutStartUSec": "20s", "TimeoutStopUSec": "10s",
-            "NoNewPrivileges": "no", "NoExecPaths": "/", "PrivateTmp": "yes",
+            "NoNewPrivileges": "yes", "NoExecPaths": "/", "PrivateTmp": "yes",
             "ProtectHome": "tmpfs", "ProtectSystem": "strict", "ProtectControlGroups": "yes",
         }
         mismatches = {key: {"expected": value, "actual": workspace_state.get(key)}
                       for key, value in expected.items() if workspace_state.get(key) != value}
-        for key, value in (("SupplementaryGroups", "lm-vm-control"),
-                           ("ExecPaths", "/usr/bin"), ("ReadWritePaths", destination),
+        if workspace_state.get("SupplementaryGroups", "") != "":
+            mismatches["SupplementaryGroups"] = {
+                "expected": "", "actual": workspace_state.get("SupplementaryGroups")}
+        for key, value in (("ExecPaths", "/usr/bin"), ("ReadWritePaths", destination),
                            ("PartOf", vm_unit), ("Before", vm_unit),
                            ("After", "local-fs.target")):
             if value not in workspace_state.get(key, ""):
@@ -2621,8 +2617,8 @@ def expected_installed_bytes(sha: str, source: str) -> bytes:
     payload = git_object_bytes(sha, source)
     if source == "systemd/little-mester-vm-workspace.service":
         owner = pwd.getpwuid(os.getuid())
-        for marker, value, count in ((b"@LM_VM_OWNER@", owner.pw_name, 2),
-                                     (b"@LM_VM_OWNER_GROUP@", grp.getgrgid(owner.pw_gid).gr_name, 1)):
+        for marker, value, count in ((b"@LM_VM_OWNER@", owner.pw_name, 1),
+                                     (b"@LM_VM_OWNER_GROUP@", grp.getgrgid(owner.pw_gid).gr_name, 0)):
             require(payload.count(marker) == count,
                     "pinned workspace unit identity marker is ambiguous")
             payload = payload.replace(marker, value.encode("ascii"))
@@ -2665,14 +2661,16 @@ def verify_profile_control_assets(sha: str) -> None:
 
 
 def install_pinned_candidate(sha: str, *, timeout: int = 120,
+                            workspace_services_only: bool = False,
                             command_runner=None) -> subprocess.CompletedProcess:
     """Install one exact owner candidate through the shared CI command path."""
     require(SHA_RE.fullmatch(sha) is not None, "candidate install requires a full exact commit SHA")
     command_runner = run if command_runner is None else command_runner
-    return command_runner(
-        [str(REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
-         "--prefix", str(CI_INSTALL_PREFIX), "--repo", str(REPO)],
-        timeout=timeout)
+    command = [str(REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
+               "--prefix", str(CI_INSTALL_PREFIX), "--repo", str(REPO)]
+    if workspace_services_only:
+        command.append("--workspace-services-only")
+    return command_runner(command, timeout=timeout)
 
 
 def verify_installed_files() -> None:

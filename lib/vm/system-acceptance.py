@@ -1021,15 +1021,16 @@ def verify(root: pathlib.Path, progress=None, *,
             compare(PROXY_UNIT, name, "empty or -", observed, observed in ("", "-"))
 
     if WORKSPACE_UNIT in unit_properties:
-        workspace_group = grp.getgrgid(owner_account.pw_gid).gr_name
         workspace_checks = (
-            ("User", owner_name, workspace_properties.get("User", "") == owner_name),
-            ("Group", workspace_group, workspace_properties.get("Group", "") == workspace_group),
-            ("SupplementaryGroups", "includes lm-vm-control",
-             "lm-vm-control" in workspace_properties.get("SupplementaryGroups", "")),
+            ("User", "root bootstrap",
+             workspace_properties.get("User", "") in ("", "root", "0")),
+            ("Group", "root bootstrap",
+             workspace_properties.get("Group", "") in ("", "root", "0")),
+            ("SupplementaryGroups", "empty",
+             not workspace_properties.get("SupplementaryGroups", "").split()),
             ("ProtectHome", "tmpfs", workspace_properties.get("ProtectHome") == "tmpfs"),
             ("ProtectSystem", "strict", workspace_properties.get("ProtectSystem") == "strict"),
-            ("NoNewPrivileges", "no", workspace_properties.get("NoNewPrivileges") == "no"),
+            ("NoNewPrivileges", "yes", workspace_properties.get("NoNewPrivileges") == "yes"),
             ("NoExecPaths", "/", workspace_properties.get("NoExecPaths") == "/"),
             ("ExecPaths", "includes fixed executable paths",
              all(path in workspace_properties.get("ExecPaths", "")
