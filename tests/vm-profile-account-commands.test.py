@@ -316,11 +316,17 @@ class ProfileAccountCommandTests(unittest.TestCase):
         with db.patch_control():
             uid, gid = CONTROL._create_account(
                 "lmv-dev", CONTROL.STATE_ROOT / "dev" / "vm", marker=marker)
+            proxy_uid, proxy_gid = CONTROL._create_account(
+                "lmp-dev", pathlib.Path("/var/empty"),
+                marker=CONTROL._profile_account_marker(205, "dev", "proxy"))
             (db.root / "etc/group").write_text(
                 (db.root / "etc/group").read_text(encoding="ascii")
                 + f"foreign:x:700:lmv-dev\n", encoding="ascii")
             mapping = {"name": "dev", "owner_uid": 205,
-                       "accounts": {"vm": {"name": "lmv-dev", "uid": uid, "gid": gid}}}
+                       "accounts": {
+                           "vm": {"name": "lmv-dev", "uid": uid, "gid": gid},
+                           "proxy": {"name": "lmp-dev", "uid": proxy_uid, "gid": proxy_gid},
+                       }}
             with self.assertRaisesRegex(CONTROL.Refused, "supplementary group"):
                 CONTROL._verify_profile_accounts(mapping)
 
