@@ -359,10 +359,11 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("tests/ci-kvm-profile.py", profile)
         self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
         self.assertIn("named-profile install, KVM boot, SSH, and shutdown", profile)
-        self.assertIn("name: Permit virtiofsd namespace mounts on the disposable Ubuntu runner", profile)
-        self.assertIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
-        self.assertIn("steps.apparmor_userns.outcome == 'success'", profile)
-        self.assertLess(profile.index("kernel.apparmor_restrict_unprivileged_userns=0"),
+        self.assertIn("Report ordinary runner user-namespace policy without changing it", profile)
+        self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
+        self.assertNotIn("sysctl -w", profile)
+        self.assertNotIn("steps.apparmor_userns", profile)
+        self.assertLess(profile.index("Report ordinary runner user-namespace policy"),
                         profile.index("run: python3 tests/ci-kvm-profile.py"))
         profile_harness = (ROOT / "tests/ci-kvm-profile.py").read_text()
         self.assertIn("CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX", profile_harness)
@@ -1026,7 +1027,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("unrelated_home_hidden", repro)
         self.assertIn('ExecStartPost=/usr/bin/true', repro)
         for directive in (
-            "Type=exec", "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share",
+            "Type=notify", "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share",
             "ExecStartPost=", "NoExecPaths=/", "ExecPaths=/usr/bin /usr/lib",
             "PrivateTmp=yes", "ProtectHome=tmpfs", "ProtectSystem=strict",
             "ProtectControlGroups=yes", "ReadWritePaths=/run/little-mester-vm-workspace-share",
@@ -2693,13 +2694,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
         rendered = system_acceptance.render_workspace_unit_template(
             template, owner="fixture-owner", owner_group="fixture-group")
-        self.assertEqual(rendered.count(b"fixture-owner"), 2)
-        self.assertEqual(rendered.count(b"fixture-group"), 1)
+        self.assertEqual(rendered.count(b"fixture-owner"), 1)
+        self.assertEqual(rendered.count(b"fixture-group"), 0)
         self.assertNotIn(b"@LM_VM_OWNER@", rendered)
         self.assertNotIn(b"@LM_VM_OWNER_GROUP@", rendered)
         for malformed in (template.replace(b"@LM_VM_OWNER@", b"", 1),
                           template + b"\n# @LM_VM_OWNER@\n",
-                          template.replace(b"@LM_VM_OWNER_GROUP@", b"", 1),
                           template + b"\n# @LM_VM_OWNER_GROUP@\n"):
             with self.subTest(malformed=malformed[-32:]), \
                     self.assertRaises(system_acceptance.AcceptanceError):

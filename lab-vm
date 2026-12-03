@@ -78,6 +78,7 @@ dependencies = [
     root / "lib/vm/profile-control.py",
     root / "lib/vm/profile-virtiofs-root.json",
     root / "sudoers/little-mester-vm-profile-control",
+    root / "lib/vm/runtime-root.py",
     root / "lib/vm/system-vm-workspace.py",
     root / "lib/vm/system-vm-metrics.py",
     root / "lib/vm/parent-metrics.py",

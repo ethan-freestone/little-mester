@@ -531,6 +531,59 @@ private identity is exposed through virtiofs. The virtiofs socket is mode
 owner UID and grouped to the profile VM account's private primary
 group; the setgid bit gives the socket that group.
 
+#### Phase 1 workspace access contract — qualification pending
+
+The supported target is **owner-owned workspace files**, including mode-`0600`
+files with a mapped owner secondary GID, guest-created owner-owned files, and
+normal unprivileged host-owner editing. The implemented shared bootstrap maps only
+the dedicated instance identity, the enrolled owner UID/primary GID, and a
+bounded, numerically ordered, deduplicated snapshot of the owner's supplementary
+GIDs (namespace GID `1001+`). Too many groups must refuse start, never silently
+truncate the snapshot or substitute a broad ID range.
+`system-vm-workspace.py::workspace_identity_maps` constructs and validates those
+exact singleton map payloads and is wired into the namespace bootstrap. This is
+implementation, not hosted qualification or evidence of end-to-end usability.
+
+Foreign-UID files accessible only through supplementary group membership and
+files with unmapped historical GIDs are **unsupported**. There is no membership
+sync, custom virtiofsd build, ownership/mode/ACL repair, or less-confined fallback
+for such files. A refused operation must remain refused. This is not a promise
+of exact ordinary-owner DAC equivalence: scoped namespace capabilities are part
+of the reviewed design. Group-only mode `0060` is not an owner-access fixture;
+ordinary file owners do not fall through to the group permission bits.
+
+The existing real guest acceptance path now requires read/write, rename/unlink,
+and SGID-directory create operations on owner-owned secondary-GID fixtures,
+checks unchanged host ownership/group/mode, performs a normal host-owner edit,
+and reads that edit again after restart. These are qualification requirements,
+**not evidence of a working launcher**. Qualification of the shared root bootstrap,
+two-service hosted confinement under normal host policy, and the
+full OpenCode/TUI stop/restart run are still pending. The legacy launch path
+described below must not be treated as qualifying this contract.
+The hosted profile workflow no longer disables AppArmor's unprivileged-userns
+restriction. It reports the runner policy unchanged; until the launcher is
+replaced, a legacy startup refusal is a failure, not a reason to relax policy.
+
+The required contract for changed and unchanged assignment starts is to stop all old consumers and require
+inactive units, `MainPID=0`, no pending jobs, and recursively empty cgroups before
+assignment publication or later socket cleanup/restart. This revokes only holders
+confined to the managed cgroups; it cannot revoke deliberately exported external
+FDs or namespace handles, which the replacement bootstrap must not export.
+
+The candidate still requires hosted qualification of shared pinned helper/root
+provenance, production owner enrollment in service-only CI, legacy immutable
+mapping/runtime compatibility, and default assignment revocation under the
+production service manager. Local tests now exercise the default stop/job/cgroup
+barrier and lifecycle-lock lifetime, but do not prove host or end-to-end behavior.
+Service-only checks are limited observations: they do not
+qualify revocation of a deliberate open-workspace-FD holder, SIGTERM-resistant
+descendant or stale connected client, do not inventory every process/thread,
+and namespace-inode comparisons alone do not prove network isolation. Full
+revocation qualification remains pending; no passing local static/unit test
+changes that status.
+
+#### Current legacy launch path — not Phase 1 qualification
+
 Workspace sharing is the deliberate host-owner identity exception: it reads the
 owner's assigned workspace without recursively changing its ACLs, but it must
 not see any other host path or same-owner process. The unit runs `virtiofsd`
@@ -576,8 +629,8 @@ can allow user-namespace creation but deny virtiofsd's initial recursive
 mount-propagation operation (`MS_SLAVE|MS_REC`) with `Permission denied`. In
 that case virtiofsd exits before its accept loop, and the post-start readiness
 gate correctly refuses the missing live daemon. This is a host AppArmor policy
-prerequisite, not a reason to broaden the service's capability set; the
-dedicated, disposable Ubuntu CI runner permits the operation for this job only.
+limitation of this legacy launch path. The legacy workflow relaxed that policy
+on its disposable runner; the current workflow no longer does so.
 virtiofsd 1.10.0 creates its listener (and pid file) before reading
 `/proc/sys/fs/nr_open` and entering its user/mount/PID/network namespaces; its
 namespace setup invokes both `newuidmap` and `newgidmap`. The service therefore
@@ -1037,6 +1090,12 @@ substitute for that workflow.
   Guest/user actions are delegated only to the exact
   `/opt/little-mester/v3/<SHA>/lib/vm/profile-runtime.py` entrypoint. No public
   profile operation imports executable modules from the checkout.
+- Pre-workspace-account schema-v2 mappings remain readable and manageable
+  (`list`, `show`, `status`, `down`, and confirmed `remove`) without rewriting
+  the mapping, changing its runtime pin, or resetting its guest state. Because
+  the required workspace service identity cannot be inferred safely, `up` and
+  workspace assignment/reassignment refuse these legacy mappings; no implicit
+  migration or identity allocation is attempted.
 - Profile SSH host ports are allocated from the managed profile range
   `22223–23222`, with the existing singleton port `22222` reserved. Allocation
   is serialized, recorded in the profile mapping and checked against existing

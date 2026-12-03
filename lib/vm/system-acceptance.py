@@ -644,9 +644,9 @@ def _mark(progress, name: str, **evidence) -> None:
 
 
 def render_workspace_unit_template(payload: bytes, *, owner: str, owner_group: str) -> bytes:
-    """Render the exact fixed owner identity in both workspace unit positions."""
-    markers = ((b"@LM_VM_OWNER@", owner, 2),
-               (b"@LM_VM_OWNER_GROUP@", owner_group, 1))
+    """Render the owner argument; the finite bootstrap itself runs as root."""
+    markers = ((b"@LM_VM_OWNER@", owner, 1),
+               (b"@LM_VM_OWNER_GROUP@", owner_group, 0))
     for marker, value, count in markers:
         if payload.count(marker) != count:
             raise AcceptanceError("candidate workspace unit identity marker is ambiguous")

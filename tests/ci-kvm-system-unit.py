@@ -70,6 +70,7 @@ PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/vm-instance.py": ("lib/vm/vm-instance.py", 0o644),
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
         ("lib/vm/system-vm-workspace.py", 0o644),
+    "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
     "/usr/lib/little-mester-vm/parent-qemu.py": ("lib/vm/parent-qemu.py", 0o644),
     "/usr/lib/little-mester-vm/guest-bootstrap.py": ("lib/vm/guest-bootstrap.py", 0o644),
     "/usr/lib/little-mester-vm/guest-opencode-preferences.py":
@@ -108,6 +109,7 @@ PROFILE_CONTROL_INSTALL_ASSETS = {
         ("lib/vm/profile-control.py", 0o755),
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
         ("lib/vm/profile-virtiofs-root.json", 0o644),
+    "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
     "/etc/sudoers.d/little-mester-vm-profile-control":
         ("sudoers/little-mester-vm-profile-control", 0o440),
     "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf":
@@ -1540,12 +1542,12 @@ def production_workspace_reproduction_config(template: str, *, user: str, group:
                                                destination: str) -> tuple[str, str]:
     """Render the disposable service from production template plus its generated drop-in."""
     substitutions = (
-        ("ExecStart=+/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
+        ("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
          f"ExecStart={workspace_bind_probe_exec(workspace, destination)}"),
-        ("@LM_VM_OWNER@", user), ("@LM_VM_OWNER_GROUP@", group),
+        ("Type=notify\nNotifyAccess=main", f"Type=exec\nUser={user}\nGroup={group}"),
         ("PartOf=little-mester-vm.service", f"PartOf={vm_unit}"),
         ("Before=little-mester-vm.service", f"Before={vm_unit}"),
-        ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py socket-permissions",
+        ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready",
          "ExecStartPost=/usr/bin/true"),
     )
     for original, replacement in substitutions:

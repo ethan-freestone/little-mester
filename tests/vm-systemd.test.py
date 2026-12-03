@@ -321,15 +321,16 @@ class SystemdPolicyTests(unittest.TestCase):
         rollback.assert_called_once_with(root, "owner", "a" * 40)
         update.assert_not_called()
 
-    def test_workspace_unit_owner_is_substituted_into_launcher_and_user(self):
+    def test_workspace_unit_owner_is_substituted_only_into_root_bootstrap_argument(self):
         relative = "systemd/little-mester-vm-workspace.service"
         with mock.patch.object(system_installer.pwd, "getpwnam",
                                return_value=type("Account", (), {"pw_gid": 42})()), \
              mock.patch.object(system_installer.grp, "getgrgid",
                                return_value=type("Group", (), {"gr_name": "owner-group"})()):
             payload = system_installer.source_payload(ROOT, relative, "owner").decode()
-        self.assertIn("User=owner\n", payload)
-        self.assertIn("Group=owner-group\n", payload)
+        self.assertNotIn("\nUser=", payload)
+        self.assertNotIn("\nGroup=", payload)
+        self.assertIn("Type=notify\nNotifyAccess=main\n", payload)
         self.assertIn("locked-service workspace --owner=owner\n", payload)
         self.assertNotIn("@LM_VM_OWNER", payload)
 
@@ -1080,6 +1081,10 @@ class SystemdPolicyTests(unittest.TestCase):
                            installer.index("def rollback_code_only(")]
         self.assertLess(update.index("_write_transaction_marker(marker)"),
                         update.index("_install_transaction_guards(root"))
+        self.assertLess(update.index("_write_candidate_files(pending"),
+                        update.index("_install_profile_virtiofs_root("))
+        self.assertLess(update.index("_install_profile_virtiofs_root("),
+                        update.index("_finish_code_operation("))
         self.assertLess(update.index('_take_profile_control_lock(\n        "maintenance.lock"'),
                         update.index("_ensure_code_update_lock(control_gid)"))
         self.assertIn("--update-code-only", installer)

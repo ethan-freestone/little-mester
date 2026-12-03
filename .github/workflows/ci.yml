@@ -256,6 +256,54 @@ jobs:
         timeout-minutes: 2
         run: python3 tests/ci-kvm-system-unit.py --cleanup
 
+  # Actual workspace services qualify independently of KVM availability.
+  vm-workspace-services:
+    name: VM workspace production services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify workspace-service candidate provenance and report ordinary host policy
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$LM_CI_SOURCE_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf 'source_head_sha=%s\nworkflow_sha=%s\n' "$LM_CI_SOURCE_HEAD_SHA" "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse HEAD^2)" = "$LM_CI_SOURCE_HEAD_SHA"
+          else
+            test "$LM_CI_SOURCE_HEAD_SHA" = "$GITHUB_SHA"
+          fi
+          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$knob" ]]; then
+            printf 'apparmor_restrict_unprivileged_userns=%s (unchanged)\n' "$(<"$knob")"
+          fi
+      - name: Update host package indexes
+        timeout-minutes: 4
+        run: bash tests/ci-kvm-host-dependencies.sh update
+      - name: Install production host dependencies
+        timeout-minutes: 10
+        run: bash tests/ci-kvm-host-dependencies.sh install
+      - name: Qualify two actual generated workspace services without QEMU
+        timeout-minutes: 28
+        run: python3 tests/ci-kvm-profile.py --workspace-services-only
+      - name: Require workspace services stopped
+        if: always()
+        timeout-minutes: 2
+        run: python3 tests/ci-kvm-profile.py --cleanup
+      - name: Upload bounded workspace-service failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vm-workspace-service-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/little-mester-profile-failure-diagnostics.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
   # ── 7. Exact named-profile production acceptance on its own hosted KVM runner ──
   vm-profile-integration:
     name: VM profile integration tests
@@ -319,24 +367,16 @@ jobs:
         id: host_dependencies
         timeout-minutes: 10
         run: bash tests/ci-kvm-host-dependencies.sh install
-      - name: Permit virtiofsd namespace mounts on the disposable Ubuntu runner
-        id: apparmor_userns
+      - name: Report ordinary runner user-namespace policy without changing it
         run: |
           knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
           if [[ -e "$knob" ]]; then
-            before="$(<"$knob")"
-            printf 'apparmor_restrict_unprivileged_userns_before=%s\n' "$before"
-            if [[ "$before" != 0 ]]; then
-              sudo -n /usr/sbin/sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            fi
-            after="$(<"$knob")"
-            printf 'apparmor_restrict_unprivileged_userns_after=%s\n' "$after"
-            [[ "$after" == 0 ]]
+            printf 'apparmor_restrict_unprivileged_userns=%s (unchanged)\n' "$(<"$knob")"
           else
             printf 'apparmor_restrict_unprivileged_userns=not-exposed\n'
           fi
       - name: Qualify signed named-profile install, KVM boot, SSH, and shutdown
-        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' && steps.apparmor_userns.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
         timeout-minutes: 40
         run: python3 tests/ci-kvm-profile.py
       - name: Require named profile stopped

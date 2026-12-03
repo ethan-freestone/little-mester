@@ -5,24 +5,26 @@ Before=little-mester-vm.service
 After=local-fs.target
 
 [Service]
-Type=exec
-User=@LM_VM_OWNER@
-Group=@LM_VM_OWNER_GROUP@
-SupplementaryGroups=lm-vm-control
-RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share
+Type=notify
+NotifyAccess=main
+RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share little-mester-vm-workspace-staging
 RuntimeDirectoryMode=0750
 UMask=0077
-ExecStart=+/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@
-ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py socket-permissions
+ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@
+ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready
 Restart=no
 KillMode=control-group
-TimeoutStartSec=20s
+TimeoutStartSec=45s
 TimeoutStopSec=10s
-NoNewPrivileges=no
+SendSIGKILL=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP
+DevicePolicy=closed
+DeviceAllow=/dev/null r
 NoExecPaths=/
 ExecPaths=/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64
 PrivateTmp=yes
 ProtectHome=tmpfs
 ProtectSystem=strict
 ProtectControlGroups=yes
-ReadWritePaths=/run/little-mester-vm-workspace-share /run/little-mester-vm-workspace /etc/little-mester-vm/code-update.lock
+ReadWritePaths=/run/little-mester-vm-workspace-share /run/little-mester-vm-workspace /run/little-mester-vm-workspace-staging /etc/little-mester-vm/code-update.lock

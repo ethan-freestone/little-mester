@@ -59,6 +59,7 @@ def load_module(name: str, path: pathlib.Path):
 
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
+WORKSPACE_POLICY = load_module("ci_profile_workspace", REPO / "lib/vm/system-vm-workspace.py")
 PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-install")
 OWNER_ACCEPTANCE = load_module(
     "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
@@ -379,7 +380,113 @@ def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -
             and info.st_uid == instance.owner_uid and stat.S_IMODE(info.st_mode) == 0o600
             and written.read_text(encoding="ascii") == "guest-workspace-" + expected,
             "guest workspace writes did not reach the exact assigned host directory")
+    verify_profile_workspace_secondary_gid(instance, workspace, expected)
     return written
+
+
+def profile_workspace_secondary_gid(owner_uid: int) -> tuple[int, int]:
+    """Select a real enrolled secondary GID, not a synthetic guest membership.
+
+    The bootstrap contract orders the deduplicated owner supplementary GIDs
+    numerically at namespace GID 1001+. A fixture must use an inherited host
+    membership as well, so ordinary unprivileged host editing can be exercised.
+    No membership, ownership, ACL, or permission repair is performed on user data.
+    """
+    owner = pwd.getpwuid(owner_uid)
+    gids = os.getgrouplist(owner.pw_name, owner.pw_gid)
+    secondary = WORKSPACE_POLICY.owner_secondary_gids(owner.pw_gid, gids)
+    inherited = set(os.getgroups())
+    for index, gid in enumerate(secondary):
+        if gid in inherited:
+            return gid, 1001 + index
+    raise RuntimeError("secondary-GID qualification requires an inherited owner supplementary group")
+
+
+def profile_workspace_secondary_gid_script(expected: str, guest_gid: int) -> str:
+    """Real guest FUSE requests; owner permission bits, never group-only 0060."""
+    return (
+        "import os,stat\n"
+        "root='/workspace/.profile-secondary-gid'\n"
+        "source=root+'/host'\n"
+        "fd=os.open(source,os.O_RDWR|os.O_NOFOLLOW)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
+        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
+        f" assert os.read(fd,4096)=={expected!r}.encode('ascii')\n"
+        f" data={('-guest-' + expected)!r}.encode('ascii')\n"
+        " assert os.write(fd,data)==len(data)\n"
+        " os.fsync(fd)\n"
+        "finally: os.close(fd)\n"
+        "os.rename(source,root+'/renamed')\n"
+        "fd=os.open(root+'/guest',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+        "try:\n"
+        f" data={('secondary-guest-' + expected)!r}.encode('ascii')\n"
+        " assert os.write(fd,data)==len(data)\n"
+        " os.fsync(fd)\n"
+        " st=os.fstat(fd)\n"
+        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
+        " assert stat.S_IMODE(st.st_mode)==0o600\n"
+        "finally: os.close(fd)\n"
+    )
+
+
+def verify_profile_workspace_secondary_gid(instance, workspace: pathlib.Path, expected: str) -> None:
+    require(os.geteuid() == instance.owner_uid,
+            "secondary-GID host editing must run as the enrolled owner")
+    host_gid, guest_gid = profile_workspace_secondary_gid(instance.owner_uid)
+    directory = workspace / ".profile-secondary-gid"
+    directory.mkdir(mode=0o700)
+    # These are newly created CI fixtures, not permission repairs to user data.
+    os.chown(directory, -1, host_gid)
+    directory.chmod(0o2700)
+    source = directory / "host"
+    with source.open("xb") as stream:
+        stream.write(expected.encode("ascii"))
+    source.chmod(0o600)
+    original = os.lstat(source)
+    require(original.st_uid == instance.owner_uid and original.st_gid == host_gid,
+            "owner-owned secondary-GID fixture did not inherit its host group")
+    profile_guest_ssh(instance, "python3 -I -c " + shlex.quote(
+        profile_workspace_secondary_gid_script(expected, guest_gid)))
+    renamed = directory / "renamed"
+    created = directory / "guest"
+    for path, contents in ((renamed, expected + "-guest-" + expected),
+                           (created, "secondary-guest-" + expected)):
+        info = os.lstat(path)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == instance.owner_uid
+                and info.st_gid == host_gid and stat.S_IMODE(info.st_mode) == 0o600
+                and path.read_text(encoding="ascii") == contents,
+                "guest changed secondary-GID owner/mode/group or lost workspace data")
+        if path == renamed:
+            require((info.st_dev, info.st_ino) == (original.st_dev, original.st_ino),
+                    "guest rename replaced the secondary-GID fixture inode")
+    # Ordinary host owner writes must remain possible after guest create/write.
+    with created.open("ab") as stream:
+        stream.write(b"-host-edit")
+    verify_profile_workspace_secondary_gid_readback(instance, expected)
+    profile_guest_ssh(instance, "python3 -I -c " + shlex.quote(
+        "import os; os.unlink('/workspace/.profile-secondary-gid/renamed')"))
+    require(not renamed.exists(), "guest could not unlink the owner-owned secondary-GID fixture")
+    require(stat.S_IMODE(directory.stat().st_mode) == 0o2700,
+            "guest changed the secondary-GID fixture directory mode")
+    print("profile_workspace_secondary_gid=PASS owner_owned=true host_edit=true "
+          "guest_read_write_create_rename_unlink=true", flush=True)
+
+
+def verify_profile_workspace_secondary_gid_readback(instance, expected: str) -> None:
+    _host_gid, guest_gid = profile_workspace_secondary_gid(instance.owner_uid)
+    script = (
+        "import os,stat\n"
+        "fd=os.open('/workspace/.profile-secondary-gid/guest',os.O_RDONLY|os.O_NOFOLLOW)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
+        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
+        f" assert os.read(fd,4096)=={('secondary-guest-' + expected + '-host-edit')!r}.encode('ascii')\n"
+        "finally: os.close(fd)\n"
+    )
+    profile_guest_ssh(instance, "python3 -I -c " + shlex.quote(script))
 
 
 def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: str) -> None:
@@ -394,6 +501,7 @@ def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: st
         "finally: os.close(fd)\n"
     )
     profile_guest_ssh(instance, f"python3 -I -c {shlex.quote(script)}")
+    verify_profile_workspace_secondary_gid_readback(instance, expected)
 
 
 def profile_metrics_identity(instance) -> tuple[str, int]:
@@ -606,14 +714,15 @@ def profile_private_artifacts(instance) -> list[tuple[str, pathlib.Path, str]]:
         ("metrics_history_socket", instance.metrics_socket, "socket"),
         ("proxy_port_file", instance.proxy_port_file, "file"),
         ("workspace_socket", instance.workspace_socket, "socket"),
-        ("workspace_pid_file", pathlib.Path(str(instance.workspace_socket) + ".pid"), "file"),
         ("workspace_directory", instance.workspace_path, "directory"),
     ]
 
 
-def verify_private_artifacts_exist(instance) -> list[dict[str, str]]:
+def verify_private_artifacts_exist(instance, *, workspace_only: bool = False) -> list[dict[str, str]]:
     evidence = []
     for label, path, expected_kind in profile_private_artifacts(instance):
+        if workspace_only and label in ("qmp_socket", "metrics_history_socket", "proxy_port_file"):
+            continue
         if path is None:
             raise RuntimeError(f"profile isolation fixture has no assigned {label}")
         info = SINGLETON_CI.protected_path_lstat(path)
@@ -627,7 +736,7 @@ def verify_private_artifacts_exist(instance) -> list[dict[str, str]]:
     return evidence
 
 
-_PROFILE_NAMESPACE_PROBE = r'''import errno,hashlib,json,os,socket,stat,sys
+_PROFILE_NAMESPACE_PROBE = r'''import ctypes,errno,hashlib,json,os,socket,stat,sys
 pid=int(sys.argv[1]); uid=int(sys.argv[2]); gid=int(sys.argv[3])
 request=json.loads(sys.argv[4])
 if (not 1 < pid < 2**31 or not 1 <= uid < 2**32 or not 1 <= gid < 2**32
@@ -649,7 +758,24 @@ root_fd=os.open(f"/proc/{pid}/root", os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
 root_info=os.fstat(root_fd)
 if not stat.S_ISDIR(root_info.st_mode):
  raise SystemExit("target process root is not a directory")
-os.setgroups(groups); os.setgid(gid); os.setuid(uid)
+workspace_namespace=len(sys.argv)>5 and sys.argv[5]=="workspace"
+if workspace_namespace:
+ libc=ctypes.CDLL(None,use_errno=True)
+ user_fd=os.open(f"/proc/{pid}/ns/user",os.O_RDONLY|os.O_CLOEXEC)
+ mount_fd=os.open(f"/proc/{pid}/ns/mnt",os.O_RDONLY|os.O_CLOEXEC)
+ for fd in (user_fd,mount_fd):
+  if libc.setns(fd,0)!=0: raise SystemExit("cannot enter actual workspace namespace")
+  os.close(fd)
+ os.setgroups([]); os.setresgid(0,0,0); os.setresuid(0,0,0)
+ fds=[int(value) for value in os.listdir("/proc/self/fd")]
+ os.fchdir(root_fd); os.chroot("."); os.chdir("/")
+ for fd in fds:
+  if fd not in (0,1,2,root_fd):
+   try: os.close(fd)
+   except OSError as error:
+    if error.errno!=errno.EBADF: raise
+else:
+ os.setgroups(groups); os.setgid(gid); os.setuid(uid)
 def relative(value):
  if (not isinstance(value,str) or not value.startswith("/") or "\0" in value
         or ".." in value.split("/") or len(os.fsencode(value))>400):
@@ -663,7 +789,9 @@ for row in request["targets"]:
  try:
   if kind=="socket":
    client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-   try: client.settimeout(1); client.connect(f"/proc/self/fd/{root_fd}/{path}")
+   try:
+    client.settimeout(1)
+    client.connect(path if workspace_namespace else f"/proc/self/fd/{root_fd}/{path}")
    finally: client.close()
   elif kind=="directory":
    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
@@ -731,11 +859,11 @@ print(json.dumps({"denied":denied,"workspace_marker":"own-only" if marker else N
 
 _PROFILE_WORKSPACE_PROCESS_PROBE = r'''import errno,json,os,sys
 peer_pid=int(sys.argv[1]); peer_namespace=sys.argv[2]
-if (os.getuid()!=1000 or os.getgid()!=1000
-        or os.readlink("/proc/self/ns/pid")==peer_namespace):
+if (os.getuid()!=0 or os.getgid()!=0
+        or os.readlink("1/ns/pid",dir_fd=proc_root)==peer_namespace):
  raise SystemExit("workspace process identity or PID namespace is not isolated")
 try:
- fd=os.open(f"/proc/{peer_pid}/status",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+ fd=os.open(f"{peer_pid}/status",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=proc_root)
  os.close(fd)
 except OSError as error:
  if error.errno not in (errno.EACCES,errno.EPERM,errno.ENOENT,errno.ESRCH):
@@ -749,34 +877,76 @@ except OSError as error:
   raise SystemExit("peer process signal probe did not fail with permission denial")
 else:
  raise SystemExit("workspace service can signal another same-owner profile process")
-print(json.dumps({"peer_process_hidden":True,"peer_signal_blocked":True},
+try:
+ fd=os.open("../../../../../../etc/passwd",os.O_RDONLY|os.O_CLOEXEC,dir_fd=proc_root)
+ os.close(fd)
+except OSError as error:
+ if error.errno not in (errno.ENOENT,errno.ENOTDIR,errno.EACCES,errno.EPERM):
+  raise SystemExit("proc-directory parent traversal failed unexpectedly")
+else:
+ raise SystemExit("retained proc descriptor can escape to the host root")
+print(json.dumps({"peer_process_hidden":True,"peer_signal_blocked":True,"proc_parent_escape_blocked":True},
                  sort_keys=True,separators=(",",":")))
 '''
 
 
-_PROFILE_WORKSPACE_NSENTER = r'''import os,stat,sys
+_PROFILE_WORKSPACE_NSENTER = r'''import ctypes,errno,json,os,stat,sys
 target=int(sys.argv[1]); peer_pid=int(sys.argv[2]); probe=sys.argv[3]
 if (not 1<target<2**31 or not 1<peer_pid<2**31
         or not isinstance(probe,str) or len(probe)>8192):
  raise SystemExit("invalid workspace process namespace probe input")
-executable="/usr/bin/nsenter"
-info=os.stat(executable,follow_symlinks=False)
-if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_gid!=0
-        or info.st_mode & (stat.S_IWGRP|stat.S_IWOTH)
-        or not os.access(executable,os.X_OK)):
- raise SystemExit("fixed namespace entry helper is not root-controlled")
 peer_namespace=os.readlink(f"/proc/{peer_pid}/ns/pid")
-argv=[executable,"--target",str(target),"--user","--mount","--pid",
-      "--setgid","1000","--setuid","1000","--root","--wd","--",
-      "/usr/bin/python3","-I","-c",probe,str(peer_pid),peer_namespace]
-os.execv(executable,argv)
+libc=ctypes.CDLL(None,use_errno=True)
+root_fd=os.open(f"/proc/{target}/root",os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
+proc_fds=[]
+for value in os.listdir(f"/proc/{target}/fd"):
+ path=f"/proc/{target}/fd/{value}"
+ if os.readlink(path).endswith("/1/fd"):
+  proc_fds.append(os.open(path+"/../..",os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC))
+if len(proc_fds)!=1: raise SystemExit("actual workspace fresh-proc descriptor is unavailable")
+proc_root=proc_fds[0]
+namespace_fds=[os.open(f"/proc/{target}/ns/{name}",os.O_RDONLY|os.O_CLOEXEC)
+               for name in ("user","mnt","pid","net")]
+for fd in namespace_fds:
+ if libc.setns(fd,0)!=0: raise SystemExit("cannot enter actual workspace namespaces")
+ os.close(fd)
+os.setgroups([]); os.setresgid(0,0,0); os.setresuid(0,0,0)
+child=os.fork()
+if child:
+ os.close(root_fd); os.close(proc_root)
+ _,status=os.waitpid(child,0)
+ raise SystemExit(os.waitstatus_to_exitcode(status))
+fds=[int(value) for value in os.listdir("/proc/self/fd")]
+os.fchdir(root_fd); os.chroot("."); os.chdir("/")
+for fd in fds:
+ if fd not in (0,1,2,proc_root):
+  try: os.close(fd)
+  except OSError as error:
+   if error.errno!=errno.EBADF: raise
+# Match the daemon's effective/permitted set, not the observer's initial-root
+# privileges. No interpreter, libraries, or host namespace handles are exported
+# to the production daemon; this finite observer is preloaded before chroot.
+class Header(ctypes.Structure):
+ _fields_=[("version",ctypes.c_uint32),("pid",ctypes.c_int)]
+class Data(ctypes.Structure):
+ _fields_=[("effective",ctypes.c_uint32),("permitted",ctypes.c_uint32),("inheritable",ctypes.c_uint32)]
+for cap in range(64):
+ if libc.prctl(24,cap,0,0,0)!=0 and ctypes.get_errno()!=errno.EINVAL:
+  raise SystemExit("cannot drop observer bounding capabilities")
+mask=sum(1<<cap for cap in (0,1,3,4,6,7,27,31))
+header=Header(0x20080522,0); data=(Data*2)(Data(mask,mask,0),Data(0,0,0))
+if libc.capset(ctypes.byref(header),ctypes.byref(data))!=0 or libc.prctl(38,1,0,0,0)!=0:
+ raise SystemExit("cannot scope observer credentials")
+sys.argv=["probe",str(peer_pid),peer_namespace]
+exec(probe)
 '''
 
 
 def probe_service_namespace(instance, role: str, target_instance,
                             *, workspace_marker: tuple[str, str] | None = None,
                             peer_pid: int | None = None,
-                            shared_runtime: tuple[pathlib.Path, str] | None = None) -> None:
+                            shared_runtime: tuple[pathlib.Path, str] | None = None,
+                            workspace_only: bool = False) -> None:
     role_units = {"vm": instance.vm_unit, "metrics": instance.metrics_unit,
                   "proxy": instance.proxy_unit, "workspace": instance.workspace_unit}
     require(role in role_units, "unknown profile namespace probe role")
@@ -787,11 +957,12 @@ def probe_service_namespace(instance, role: str, target_instance,
     if role == "proxy":
         service = pwd.getpwnam(instance.proxy_user)
     elif role == "workspace":
-        service = pwd.getpwuid(instance.owner_uid)
+        service = pwd.getpwnam(instance.workspace_user)
     else:
         service = pwd.getpwnam(instance.vm_user)
     targets = [{"label": label, "path": str(path), "kind": kind}
-               for label, path, kind in profile_private_artifacts(target_instance)]
+               for label, path, kind in profile_private_artifacts(target_instance)
+               if not workspace_only or label not in ("qmp_socket", "metrics_history_socket", "proxy_port_file")]
     marker = (None if workspace_marker is None else
               {"path": "/" + workspace_marker[0],
                "value": workspace_marker[1]})
@@ -802,7 +973,7 @@ def probe_service_namespace(instance, role: str, target_instance,
                          sort_keys=True, separators=(",", ":"))
     result = run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
                   _PROFILE_NAMESPACE_PROBE, str(pid), str(service.pw_uid),
-                  str(service.pw_gid), payload], timeout=20, capture_diagnostics=True)
+                   str(service.pw_gid), payload, role], timeout=20, capture_diagnostics=True)
     try:
         evidence = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError) as error:
@@ -825,8 +996,9 @@ def probe_service_namespace(instance, role: str, target_instance,
         except (TypeError, json.JSONDecodeError) as error:
             raise RuntimeError("same-owner workspace process evidence is malformed") from error
         require(type(process_evidence) is dict
-                and process_evidence.get("peer_process_hidden") is True
-                and process_evidence.get("peer_signal_blocked") is True,
+                 and process_evidence.get("peer_process_hidden") is True
+                 and process_evidence.get("peer_signal_blocked") is True
+                 and process_evidence.get("proc_parent_escape_blocked") is True,
                 "workspace PID namespace did not deny same-owner peer process access")
 
 
@@ -840,7 +1012,7 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
             "cross-profile fixtures do not have distinct service identities and shared pinned code")
     for instance in (first, second):
         evidence = verify_private_artifacts_exist(instance)
-        require(len(evidence) == 15, "cross-profile fixture omitted a private artifact class")
+        require(len(evidence) == 14, "cross-profile fixture omitted a private artifact class")
     runtime_manifest = CI_INSTALL_PARENT / first.runtime_sha / "manifest.json"
     runtime_manifest_bytes = SINGLETON_CI.protected_file_bytes(
         runtime_manifest, limit=1024 * 1024)
@@ -872,7 +1044,7 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
             and second_identity[0] not in {row.get("run_id") for row in first_history},
             "profile metrics history crossed its private service boundary")
     print("profile_cross_isolation=PASS directions=both roles=vm,metrics,proxy,workspace "
-          "private_artifacts=15 metrics_history=isolated peer_process=hidden-and-unsignalable "
+          "private_artifacts=14 metrics_history=isolated peer_process=hidden-and-unsignalable "
           "same_sha_runtime=read-only", flush=True)
 
 
@@ -984,7 +1156,7 @@ def profile_workspace_process_evidence(
         instance, workspace_path: pathlib.Path | str | None = None) -> dict[str, object]:
     """Read bounded effective-unit and live-process evidence for the workspace service."""
     properties = (
-        "ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
+        "Type,NotifyAccess,ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
         "SupplementaryGroups,"
         "ProtectProc,ProcSubset,PrivateDevices,ProtectKernelTunables,NoNewPrivileges,"
         "PrivateUsers,CapabilityBoundingSet,AmbientCapabilities,"
@@ -1018,33 +1190,16 @@ procs=pathlib.Path("/sys/fs/cgroup")/str(cg).lstrip("/")/"cgroup.procs"
 if not procs.is_file(): raise SystemExit("unit cgroup process list unavailable")
 pids=[int(x) for x in procs.read_text().split()]
 if not 1 <= len(pids) <= 128: raise SystemExit("unexpected unit process count")
-def is_read_only(path):
- try:
-  fd=os.open(path,os.O_WRONLY|os.O_CLOEXEC)
- except OSError as error:
-  return error.errno==errno.EROFS
- else:
-  os.close(fd)
-  return False
-def mount_flags(pid):
- wanted={"/proc/sys/fs","/proc/sys/fs/nr_open"}
- found={path:[] for path in wanted}
- for line in (pathlib.Path("/proc")/str(pid)/"mountinfo").read_text().splitlines():
-  fields=line.split()
-  if len(fields)>=6 and fields[4] in wanted:
-   found[fields[4]].append(fields[5].split(","))
- return {path:(len(options)==1 and "ro" in options[0])
-         for path,options in found.items()}
 def proc_exposure(pid):
- root=pathlib.Path("/proc")/str(pid)/"root"
- fs=root/"proc/sys/fs"
- nr_open=fs/"nr_open"
- fs_visible=fs.is_dir()
- return {"fs_visible":fs_visible,
-         "fs_entries":sorted(item.name for item in os.scandir(fs)) if fs_visible else None,
-         "nr_open":nr_open.read_text().strip() if nr_open.is_file() else None,
-         "nr_open_read_only":is_read_only(nr_open) if nr_open.is_file() else None,
-         "mount_read_only":mount_flags(pid)}
+ views=[]
+ for fd in (pathlib.Path("/proc")/str(pid)/"fd").iterdir():
+  if not os.readlink(fd).endswith("/1/fd"): continue
+  root=pathlib.Path(str(fd)+"/../..")
+  views.append({"pids":sorted(int(item.name) for item in os.scandir(root) if item.name.isdecimal()),
+                "read_only":bool(os.statvfs(root).f_flag & os.ST_RDONLY),
+                "user_namespace":os.readlink(root/"1/ns/user"),
+                "pid_namespace":os.readlink(root/"1/ns/pid")})
+ return {"descriptor_views":views}
 def record(number):
  proc=pathlib.Path("/proc")/str(number)
  status={line.split(":",1)[0]:line.split(":",1)[1].strip()
@@ -1061,7 +1216,10 @@ def record(number):
            "uid_map":(proc/"uid_map").read_text().split(),
            "gid_map":(proc/"gid_map").read_text().split(),
            "supplementary_groups":status.get("Groups","").split(),
-           "no_new_privs":status.get("NoNewPrivs")=="1",
+            "no_new_privs":status.get("NoNewPrivs")=="1",
+            "namespace_pid":int(status["NSpid"].split()[-1]),
+            "capabilities":{key:int(status[key],16) for key in ("CapEff","CapPrm","CapBnd","CapAmb","CapInh")},
+            "seccomp":status.get("Seccomp"),
            "max_open_files":list(map(int,limits))}
 members=[]
 for number in pids:
@@ -1143,42 +1301,22 @@ def verify_profile_workspace_service(
     evidence = profile_workspace_process_evidence(instance, workspace_path)
     unit = evidence["unit"]
     processes = evidence["process"]
-    require(unit.get("User") == str(owner_uid),
-            "effective workspace service User differs from the enrolled owner")
+    require(unit.get("User", "") in ("", "root", "0") and unit.get("Group", "") in ("", "root", "0")
+            and unit.get("Type") == "notify" and unit.get("NotifyAccess") == "main",
+            "effective workspace unit does not use the finite root notify bootstrap")
     owner_gid = pwd.getpwuid(owner_uid).pw_gid
-    require(unit.get("Group") == str(owner_gid),
-            "effective workspace service Group differs from the enrolled owner primary group")
-    require(set(unit.get("SupplementaryGroups", "").split())
-            == {"lm-vm-control", instance.vm_user},
-            "effective workspace supplementary groups differ from the control and profile VM groups")
-    require(unit.get("RootDirectory") == str(CONTROL.PROFILE_VIRTIOFS_ROOT)
-            and unit.get("RootDirectoryStartOnly") == "yes",
-            "effective workspace RootDirectory differs from the signed minimal root")
-    require(unit.get("ProtectProc") == "invisible" and unit.get("ProcSubset") == "all",
-            "effective workspace proc visibility differs from the fixed policy")
-    require(unit.get("PrivateDevices") == "yes"
-            and unit.get("ProtectKernelTunables") == "yes"
+    require(not unit.get("SupplementaryGroups", "").split() and not unit.get("RootDirectory", ""),
+            "workspace unit retains a superseded owner/group/root-directory launcher")
+    require(unit.get("ProtectKernelTunables") == "yes"
             and unit.get("NoNewPrivileges") == "yes",
             "effective workspace device/kernel privilege policy differs from the fixed unit")
-    require(unit.get("PrivateUsers") == "yes"
+    require(unit.get("PrivateUsers") in ("no", "false")
             and set(unit.get("CapabilityBoundingSet", "").upper().split())
-            == {"CAP_SETUID", "CAP_SETGID"}
-            and set(unit.get("AmbientCapabilities", "").upper().split())
-            == {"CAP_SETUID", "CAP_SETGID"},
-            "effective workspace ID-mapping capabilities are not narrowly scoped to its private user namespace")
-    bind_read_only = unit.get("BindReadOnlyPaths", "")
-    require("/proc/sys/fs" in unit.get("TemporaryFileSystem", "")
-            and all(f"{path}:{path}" in bind_read_only for path in (
-                "/etc/group", "/etc/nsswitch.conf", "/etc/passwd",
-                "/etc/subgid", "/etc/subuid"))
-            and "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open"
-            in bind_read_only and "/dev/nr_open" not in bind_read_only,
-            "effective workspace unit omits the namespace-helper or narrow nr_open read-only binds")
-    require("virtiofsd" in unit.get("ExecStart", "")
-            and "--sandbox" in unit.get("ExecStart", "")
-            and "namespace" in unit.get("ExecStart", "")
-            and "--socket-group" not in unit.get("ExecStart", ""),
-            "effective workspace invocation must use namespace isolation and inherit its socket group")
+            == set(WORKSPACE_POLICY.BOOTSTRAP_CAP_NAMES.split())
+            and not unit.get("AmbientCapabilities", "").split(),
+            "workspace bootstrap capability/PrivateUsers policy differs from its renderer")
+    require("service workspace " in unit.get("ExecStart", "") and "virtiofsd" not in unit.get("ExecStart", ""),
+            "effective workspace invocation bypasses the shared bootstrap")
     workspace_identity = processes.get("workspace_identity")
     daemons = processes.get("virtiofsd", [])
     require(isinstance(workspace_identity, list) and len(workspace_identity) == 2,
@@ -1188,28 +1326,35 @@ def verify_profile_workspace_service(
                    == workspace_identity), None)
     require(daemon is not None,
             "live virtiofsd process root differs from the assigned workspace identity")
-    require(daemon.get("effective_uid") == owner_uid
-            and daemon.get("effective_gid") == owner_gid,
-            "live virtiofsd process identity differs from its fixed unit identity")
+    service = pwd.getpwnam(instance.workspace_user)
+    require(daemon.get("effective_uid") == service.pw_uid
+            and daemon.get("effective_gid") == service.pw_gid
+            and daemon.get("namespace_pid") == 1 and str(daemon.get("pid")) == unit.get("MainPID")
+            and processes.get("main", {}).get("pid") == daemon.get("pid"),
+            "live virtiofsd is not the dedicated mapped PID1/MainPID")
     argv = daemon.get("argv", [])
-    require(any(pathlib.Path(arg).name == "virtiofsd" for arg in argv)
-            and "--sandbox" in argv
-            and "namespace" in argv,
-            "live virtiofsd process invocation differs from the namespace policy")
-    require(f"--uid-map=:1000:{owner_uid}:1:" in argv
-            and f"--gid-map=:1000:{owner_gid}:1:" in argv
-            and "--socket-group" not in argv,
-            "live virtiofsd process mappings or inherited socket-group policy differ from the profile")
+    require(argv == WORKSPACE_POLICY.build_virtiofsd_argv(),
+            "live virtiofsd invocation differs from the shared FD/chroot policy")
     namespaces = daemon.get("namespaces", {})
     require(set(namespaces) == {"user", "mnt", "pid", "net"}
             and all(value != os.readlink(f"/proc/self/ns/{name}")
                     for name, value in namespaces.items()),
             "live virtiofsd did not enter its user, mount, PID, and network namespaces")
-    require(daemon.get("uid_map") == ["1000", str(owner_uid), "1"]
-            and daemon.get("gid_map") == ["1000", str(owner_gid), "1"]
+    owner = pwd.getpwuid(owner_uid)
+    maps = WORKSPACE_POLICY.workspace_identity_maps(
+        service_uid=service.pw_uid, service_gid=service.pw_gid, owner_uid=owner_uid,
+        owner_gid=owner_gid, supplementary_gids=os.getgrouplist(owner.pw_name, owner_gid))
+    require(daemon.get("uid_map") == maps.uid_map.split()
+            and daemon.get("gid_map") == maps.gid_map.split()
             and daemon.get("supplementary_groups") == []
             and daemon.get("no_new_privs") is True,
             "live virtiofsd maps, supplementary groups, or no-new-privileges state differ from policy")
+    caps = daemon.get("capabilities", {})
+    expected_caps = sum(1 << cap for cap in WORKSPACE_POLICY.DAEMON_CAPS)
+    require(caps.get("CapEff") == caps.get("CapPrm") == expected_caps
+            and caps.get("CapAmb") == caps.get("CapInh") == 0
+            and caps.get("CapBnd", -1) & ~expected_caps == 0 and daemon.get("seccomp") == "2",
+            "live virtiofsd retained setup capabilities or lost required scoped daemon capabilities")
     limits = daemon.get("max_open_files")
     nr_open = int(pathlib.Path("/proc/sys/fs/nr_open").read_text().strip())
     descriptor_target = min(1_000_000, nr_open)
@@ -1220,12 +1365,15 @@ def verify_profile_workspace_service(
                  or limits == [limits[1], limits[1]] and limits[1] < descriptor_target),
             f"live virtiofsd descriptor limit is invalid: {limits}; nr_open={nr_open}")
     proc_exposure = verify_profile_workspace_proc_exposure(daemon.get("proc_exposure"))
+    view = proc_exposure["descriptor_views"][0]
+    require(view.get("user_namespace") == namespaces["user"]
+            and view.get("pid_namespace") == namespaces["pid"],
+            "retained proc descriptor is not tied to this daemon's namespaces")
     socket_metadata = profile_workspace_socket_evidence(instance)
     vm_gid = pwd.getpwnam(instance.vm_user).pw_gid
     for label, expected_type, expected_uid, expected_gid, expected_mode in (
         ("directory", "directory", owner_uid, vm_gid, "2710"),
         ("socket", "socket", owner_uid, vm_gid, "0660"),
-        ("pid_file", "regular", owner_uid, vm_gid, "0600"),
     ):
         item = socket_metadata.get(label)
         require(isinstance(item, dict)
@@ -1235,59 +1383,51 @@ def verify_profile_workspace_service(
                 and item.get("permissions") == expected_mode,
                 f"workspace {label} metadata differs from its fixed identity: {item}")
     pid_file = socket_metadata.get("pid_file")
-    require(isinstance(pid_file, dict),
-            "workspace virtiofsd pid-file metadata is missing")
-    require(pid_file.get("nlink") == 1 and 0 < pid_file.get("size", 0) <= 64
-            and socket_metadata.get("pid_file_pid") == unit.get("MainPID"),
-            "workspace virtiofsd pid-file provenance differs from the installed unit MainPID")
+    require(pid_file is None, "FD-based workspace daemon unexpectedly created a PID sidecar")
     return {**evidence, "proc_exposure": proc_exposure,
             "socket_metadata": socket_metadata}
 
 
 def verify_profile_workspace_proc_exposure(proc: object) -> dict:
-    """Require the production virtiofsd mount namespace to expose only read-only nr_open."""
-    host_nr_open = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
+    """The retained proc descriptor must reference only a fresh read-only PID1 procfs."""
     require(type(proc) is dict,
             f"live workspace proc exposure evidence is malformed: {proc}")
-    require(type(proc.get("fs_visible")) is bool,
-            f"live workspace proc visibility evidence is incomplete: {proc}")
-    require(proc.get("mount_read_only") == {
-                "/proc/sys/fs": True,
-                "/proc/sys/fs/nr_open": True,
-            },
-            f"live workspace nr_open mount topology is not read-only: {proc}")
-    if proc.get("fs_visible"):
-        require(proc.get("fs_entries") == ["nr_open"]
-                and proc.get("nr_open") == host_nr_open
-                and proc.get("nr_open_read_only") is True,
-                f"live workspace proc view does not expose only read-only nr_open: {proc}")
-    else:
-        require(proc.get("fs_entries") is None and proc.get("nr_open") is None
-                and proc.get("nr_open_read_only") is None,
-                f"live workspace proc view evidence contradicts an absent proc path: {proc}")
+    views = proc.get("descriptor_views")
+    require(isinstance(views, list) and len(views) == 1
+            and views[0].get("pids") == [1] and views[0].get("read_only") is True,
+            f"live workspace retained proc descriptor reveals other processes or is writable: {proc}")
     return proc
 
 
 def prepare_profile_workspace_for_unit_only(instance, workspace: pathlib.Path,
-                                            repository: pathlib.Path) -> None:
+                                            repository: pathlib.Path, *, reassign: bool = False) -> None:
     """Assign the fixture through the installed control code without starting QEMU."""
-    script = r'''import importlib.machinery,importlib.util,pathlib,sys
+    script = r'''import contextlib,importlib.machinery,importlib.util,os,pathlib,sys
 helper=pathlib.Path(sys.argv[1])
 loader=importlib.machinery.SourceFileLoader("hosted_profile_control",str(helper))
 spec=importlib.util.spec_from_loader(loader.name,loader)
 if spec is None or spec.loader is None: raise SystemExit("fixed profile helper cannot be loaded")
 control=importlib.util.module_from_spec(spec); spec.loader.exec_module(control)
 name=sys.argv[2]; owner_uid=int(sys.argv[3]); workspace=sys.argv[4]; repository=sys.argv[5]
-core,mapping,instance=control._load_profile(name,owner_uid=owner_uid)
-mapping,instance=control._prepare_profile_workspace(
- core,mapping,instance,workspace_path=workspace,repository=repository,
- unsafe_recurse=False,reassign=False)
-control._ensure_runtime_dirs(instance)
-print("workspace_assignment="+mapping["workspace"]["path"])
+if sys.argv[6] not in ("true","false"): raise SystemExit("invalid reassign flag")
+reassign=sys.argv[6]=="true"
+control._require_owner(owner_uid)
+with contextlib.ExitStack() as leases:
+ leases.callback(os.close,control._take_maintenance_lock(exclusive=False))
+ leases.callback(os.close,control._take_profile_catalog_lock(
+  exclusive=True,operation="profile workspace-only qualification"))
+ leases.callback(os.close,control._take_profile_operation_lock(name))
+ core,mapping,instance=control._load_profile(name,owner_uid=owner_uid)
+ mapping,instance=control._prepare_profile_workspace(
+  core,mapping,instance,workspace_path=workspace,repository=repository,
+  unsafe_recurse=False,reassign=reassign)
+ control._ensure_runtime_dirs(instance)
+ control._cleanup_workspace_socket(instance)
+ print("workspace_assignment="+mapping["workspace"]["path"])
 '''
     run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", "-c", script,
          str(CONTROL_HELPER), instance.name, str(instance.owner_uid),
-         str(workspace), str(repository)], timeout=90, capture_diagnostics=True,
+          str(workspace), str(repository), "true" if reassign else "false"], timeout=120, capture_diagnostics=True,
         diagnostic_stage="profile_workspace_unit_only_prepare")
 
 
@@ -1502,9 +1642,94 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         print(f"profile_diagnostics_artifact=unavailable ({type(error).__name__})", flush=True)
 
 
-def qualification() -> None:
+def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, env: dict[str, str]) -> None:
+    """Two generated production services, no QEMU and no substitute FUSE backend."""
+    global PROFILE_QUALIFICATION_PHASE
+    owner_uid = os.getuid()
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_peer_install"
+    run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
+         "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env, capture_diagnostics=True)
+    _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
+    peer_workspace = pathlib.Path(tempfile.mkdtemp(
+        prefix="lm-profile-peer-workspace-", dir=os.environ.get("RUNNER_TEMP")))
+    prepare_profile_workspace_for_unit_only(peer, peer_workspace, REPO)
+    _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", peer.workspace_unit],
+        timeout=60, capture_diagnostics=True)
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_confinement"
+    observations = [verify_profile_workspace_service(instance, owner_uid, path)
+                    for instance, path in ((first, workspace), (peer, peer_workspace))]
+    daemons = [item["process"]["main"] for item in observations]
+    require(daemons[0]["effective_uid"] != daemons[1]["effective_uid"]
+            and daemons[0]["effective_gid"] != daemons[1]["effective_gid"],
+            "two live workspace services reused a service identity")
+    require(all(daemons[0]["namespaces"][name] != daemons[1]["namespaces"][name]
+                for name in ("user", "mnt", "pid", "net")),
+            "two live workspace services share an isolation namespace")
+    for instance in (first, peer):
+        for unit in (instance.vm_unit, instance.proxy_unit, instance.metrics_unit):
+            state = SINGLETON_CI.service_state(unit)
+            require(state.get("ActiveState") in ("inactive", "failed") and state.get("MainPID") == "0",
+                    "workspace-only qualification unexpectedly started a VM or auxiliary service")
+        require(len(verify_private_artifacts_exist(instance, workspace_only=True)) == 11,
+                "workspace-only peer denial fixture is incomplete")
+    markers = [create_workspace_marker(path, name=instance.name, owner_uid=owner_uid)
+               for instance, path in ((first, workspace), (peer, peer_workspace))]
+    for index, (instance, target) in enumerate(((first, peer), (peer, first))):
+        probe_service_namespace(instance, "workspace", target, workspace_marker=markers[index],
+                                peer_pid=daemons[1-index]["pid"], workspace_only=True)
+
+    # Exercise the unchanged-assignment failed-start barrier, not a synthetic
+    # supervisor. The next preparation must prove the old cgroup empty before
+    # stale socket cleanup, reset-failed, and restarting the actual service.
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_failed_restart"
+    old_pid = daemons[0]["pid"]
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill", "--kill-whom=all",
+         "--signal=SIGKILL", first.workspace_unit], timeout=20, capture_diagnostics=True)
+    prepare_profile_workspace_for_unit_only(first, workspace, REPO)
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", first.workspace_unit],
+        timeout=60, capture_diagnostics=True)
+    restarted = verify_profile_workspace_service(first, owner_uid, workspace)
+    require(restarted["process"]["main"]["pid"] != old_pid
+            and SINGLETON_CI.protected_path_lstat(pathlib.Path("/proc") / str(old_pid)) is None,
+            "failed workspace restart retained its old process")
+
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_reassignment"
+    replacement = pathlib.Path(tempfile.mkdtemp(
+        prefix="lm-profile-reassigned-workspace-", dir=os.environ.get("RUNNER_TEMP")))
+    replaced_pid = restarted["process"]["main"]["pid"]
+    # This invokes the production assignment commit under its real lifecycle
+    # leases while the old export is live. Publication must wait for revocation.
+    prepare_profile_workspace_for_unit_only(first, replacement, REPO, reassign=True)
+    _mapping, reassigned = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+    require(reassigned.workspace_path == replacement
+            and SINGLETON_CI.protected_path_lstat(pathlib.Path("/proc") / str(replaced_pid)) is None,
+            "workspace assignment changed before its old process was gone")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", reassigned.workspace_unit],
+        timeout=60, capture_diagnostics=True)
+    verify_profile_workspace_service(reassigned, owner_uid, replacement)
+    require(SINGLETON_CI.service_state(peer.workspace_unit).get("MainPID") == str(daemons[1]["pid"]),
+            "reassigning one workspace disturbed the peer service")
+    require((workspace / markers[0][0]).read_text() == markers[0][1]
+            and (peer_workspace / markers[1][0]).read_text() == markers[1][1],
+            "restart or reassignment modified an old/peer host workspace")
+    for instance, path in ((reassigned, replacement), (peer, peer_workspace)):
+        cleanup_profile(owner_uid, sha, name=instance.name)
+        # Reuse the production restart barrier for strict inactive/MainPID0,
+        # no-job and recursive-cgroup-empty postconditions after final down.
+        prepare_profile_workspace_for_unit_only(instance, path, REPO)
+        require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState") == "inactive"
+                and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None,
+                "workspace-only cleanup left an active service or socket")
+    print("named_profile_workspace_services_qualification=PASS production_services=2 "
+          "qemu_started=false guest_requests=false peer_denial=true proc_parent_escape=blocked "
+          "failed_restart=true reassignment=true cleanup=true", flush=True)
+
+
+def qualification(*, service_only: bool = False) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
-    assert_kvm()
+    if not service_only:
+        assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
     require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA must be a complete lowercase commit SHA")
     owner_uid = os.getuid()
@@ -1536,8 +1761,8 @@ def qualification() -> None:
     for path in paths:
         assert_absent(path)
     assert_absent(candidate)
-    for username in (instance.vm_user, instance.proxy_user,
-                     peer_instance.vm_user, peer_instance.proxy_user):
+    for username in (instance.vm_user, instance.proxy_user, instance.workspace_user,
+                      peer_instance.vm_user, peer_instance.proxy_user, peer_instance.workspace_user):
         try:
             pwd.getpwnam(username)
         except KeyError:
@@ -1572,9 +1797,29 @@ def qualification() -> None:
     # its own fresh runner, so it cannot rely on the default-instance job.
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_HOST_ENROLLMENT.value
     timed_run(Stage.PROFILE_HOST_ENROLLMENT,
-              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install")],
+              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install"),
+               "--prepare-profile-host", "--owner", owner.pw_name],
               timeout=300, capture_diagnostics=True)
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
+    # sudo initializes supplementary groups from the newly enrolled account.
+    # Run the entire remaining qualification (including Python GID fixtures) in
+    # that real owner credential context, not just individual owner commands.
+    run(["/usr/bin/sudo", "-n", "-u", owner.pw_name, "--preserve-env=GITHUB_SHA,RUNNER_TEMP",
+         "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
+         "--enrolled-workspace-services" if service_only else "--enrolled-profile"], timeout=1800)
+
+
+def qualification_enrolled(*, service_only: bool = False) -> None:
+    global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    sha = os.environ["GITHUB_SHA"]
+    owner_uid = os.getuid()
+    owner = pwd.getpwuid(owner_uid)
+    candidate = CI_INSTALL_PARENT / sha
+    instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
+    peer_instance = CONTROL._instance(PROFILE_PEER_NAME, owner_uid, sha)
+    control_gid = __import__("grp").getgrnam("lm-vm-control").gr_gid
+    require(control_gid in os.getgroups(), "owner process must refresh enrolled supplementary groups")
+    capture_profile_journal_cursor()
 
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_SIGNATURE.value
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
@@ -1636,6 +1881,7 @@ def qualification() -> None:
         PROFILE_STARTED = True
         PROFILE_QUALIFICATION_PHASE = "profile_workspace_unit_only_prepare"
         prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
         verify_profile_runtime_checkpoint("before-workspace-unit-start", sha)
         qemu_before = SINGLETON_CI.service_state(instance.vm_unit)
         require(qemu_before.get("ActiveState") in ("inactive", "failed")
@@ -1650,7 +1896,11 @@ def qualification() -> None:
             standalone_evidence["process"], sort_keys=True, separators=(",", ":")), flush=True)
         print("profile_workspace_unit_only_socket=" + json.dumps(
             standalone_evidence["socket_metadata"], sort_keys=True,
-            separators=(",", ":")), flush=True)
+             separators=(",", ":")), flush=True)
+        if service_only:
+            qualify_workspace_services_only(instance, workspace, sha, env)
+            PROFILE_STARTED = False
+            return
         qemu_still_stopped = SINGLETON_CI.service_state(instance.vm_unit)
         require(qemu_still_stopped.get("ActiveState") in ("inactive", "failed")
                 and qemu_still_stopped.get("MainPID") == "0",
@@ -1693,9 +1943,8 @@ def qualification() -> None:
             workspace_service_evidence["socket_metadata"], sort_keys=True,
             separators=(",", ":")), flush=True)
         proc_view = workspace_service_evidence["proc_exposure"]
-        visibility = "proc_sys_fs" if proc_view["fs_visible"] else "not_visible_after_daemon_chroot"
-        print(f"profile_workspace_proc_exposure=PASS visibility={visibility} "
-              "host_nr_open=true all_mounts_read_only=true", flush=True)
+        print("profile_workspace_proc_exposure=PASS fresh_proc=true pid1_only=true "
+              "read_only=true", flush=True)
         print("profile_workspace_service=PASS effective_unit=true process_identity=true "
               "unit_minimal_root=true daemon_workspace_root=true namespace=true",
               flush=True)
@@ -1900,11 +2149,18 @@ def main() -> int:
             print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
             return 1
-    if sys.argv[1:]:
+    enrolled = sys.argv[1:] in (["--enrolled-profile"], ["--enrolled-workspace-services"])
+    service_only = sys.argv[1:] in (["--workspace-services-only"], ["--enrolled-workspace-services"])
+    if sys.argv[1:] and not (service_only or enrolled):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
     try:
-        qualification()
+        if enrolled:
+            qualification_enrolled(service_only=service_only)
+        elif service_only:
+            qualification(service_only=True)
+        else:
+            qualification()
         return 0
     except BaseException as error:  # noqa: BLE001 - retain evidence but stop a started guest
         try:

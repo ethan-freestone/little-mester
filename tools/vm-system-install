@@ -22,6 +22,9 @@ import sys
 import tarfile
 
 FILES = {
+    "lib/vm/runtime-root.py": ("/usr/lib/little-mester-vm/runtime-root.py", 0o644),
+    "lib/vm/profile-virtiofs-root.json":
+        ("/usr/lib/little-mester-vm/profile-virtiofs-root.json", 0o644),
     "systemd/little-mester-vm.service.d/90-code-update-guard.conf":
         ("/etc/systemd/system/little-mester-vm.service.d/90-code-update-guard.conf", 0o644),
     "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf":
@@ -105,6 +108,8 @@ PROVISION_PARTIALS = (
     "/var/lib/little-mester-vm/meta-data",
 )
 UPDATE_ADDITIONALS = frozenset({
+    "lib/vm/runtime-root.py",
+    "lib/vm/profile-virtiofs-root.json",
     "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
     "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
     "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
@@ -129,6 +134,8 @@ UPDATE_ADDITIONALS = frozenset({
     "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
 })
 PERMANENT_INTERLOCK_RELATIVES = frozenset({
+    "lib/vm/runtime-root.py",
+    "lib/vm/profile-virtiofs-root.json",
     "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
     "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
     "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
@@ -215,6 +222,8 @@ PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
+    "lib/vm/runtime-root.py":
+        (pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"), 0o644),
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
     "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
@@ -365,114 +374,14 @@ def _copy_profile_root_file(source: pathlib.Path, destination: pathlib.Path,
             "sha256": hashlib.sha256(payload).hexdigest()}
 
 
-def _profile_root_entry(path: pathlib.Path, root: pathlib.Path) -> str:
-    return "/" + path.relative_to(root).as_posix()
-
-
 def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> None:
-    try:
-        root_info = os.lstat(root)
-        manifest_path = root / PROFILE_VIRTIOFS_ROOT_MANIFEST
-        manifest_info = os.lstat(manifest_path)
-        manifest_payload = manifest_path.read_bytes()
-        manifest = json.loads(manifest_payload)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise RuntimeError("minimal virtiofs root or its manifest is unavailable") from error
-    if (not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)
-            or root_info.st_uid != 0 or root_info.st_gid != 0
-            or stat.S_IMODE(root_info.st_mode) != 0o555
-            or not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_uid != 0
-            or manifest_info.st_gid != 0 or stat.S_IMODE(manifest_info.st_mode) != 0o444
-            or manifest_info.st_nlink != 1 or manifest_info.st_size > 256 * 1024
-            or type(manifest) is not dict
-            or set(manifest) != {"schema_version", "recipe_sha256", "entries"}
-            or type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != 1 or manifest["recipe_sha256"] != recipe_sha256
-            or type(manifest["entries"]) is not list):
-        refuse("minimal virtiofs root metadata or manifest is unsafe")
-    expected: dict[str, dict] = {}
-    for row in manifest["entries"]:
-        if (type(row) is not dict or not isinstance(row.get("path"), str)
-                or not row["path"].startswith("/")
-                or pathlib.PurePosixPath(row["path"]).as_posix() != row["path"]
-                or ".." in pathlib.PurePosixPath(row["path"]).parts
-                or row["path"] in ("/", "/manifest.json")
-                or row["path"] in expected):
-            refuse("minimal virtiofs root manifest entry is malformed")
-        fields = {
-            "directory": {"path", "type", "mode"},
-            "file": {"path", "type", "mode", "size", "sha256"},
-            "character-device": {"path", "type", "mode", "major", "minor"},
-        }.get(row.get("type"))
-        if fields is None or set(row) != fields:
-            refuse("minimal virtiofs root manifest entry has unknown fields")
-        expected[row["path"]] = row
-    if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
-            or expected.get("/usr/bin/virtiofsd", {}).get("mode") != 0o555
-            or any(expected.get(path, {}).get("type") != "file"
-                   or expected.get(path, {}).get("mode") != 0o555
-                   for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
-            or expected.get("/dev/null", {}).get("type") != "character-device"
-            or expected.get("/dev/null", {}).get("major") != 1
-            or expected.get("/dev/null", {}).get("minor") != 3
-            or any(expected.get(path, {}).get("type") != "directory"
-                    for path in ("/etc", "/workspace", "/run/profile", "/proc", "/tmp"))):
-        refuse("minimal virtiofs root manifest omits a required runtime path")
-    actual_paths = set()
-    for current, directories, files in os.walk(root, followlinks=False):
-        parent = pathlib.Path(current)
-        for name in directories:
-            path = parent / name
-            info = os.lstat(path)
-            logical = _profile_root_entry(path, root)
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != 0 or info.st_gid != 0
-                    or stat.S_IMODE(info.st_mode) != 0o555):
-                refuse("minimal virtiofs root directory is unsafe")
-            actual_paths.add(logical)
-        for name in files:
-            path = parent / name
-            logical = _profile_root_entry(path, root)
-            info = os.lstat(path)
-            if logical == "/manifest.json":
-                if ((info.st_dev, info.st_ino) != (manifest_info.st_dev, manifest_info.st_ino)
-                        or not stat.S_ISREG(info.st_mode)):
-                    refuse("minimal virtiofs root manifest changed during verification")
-                actual_paths.add(logical)
-                continue
-            row = expected.get(logical)
-            if row is None:
-                refuse("minimal virtiofs root contains an unmanifested file")
-            if row.get("type") == "file":
-                if (type(row.get("mode")) is not int or row["mode"] not in (0o444, 0o555)
-                        or type(row.get("size")) is not int
-                        or not 1 <= row["size"] <= 128 * 1024 * 1024
-                        or not isinstance(row.get("sha256"), str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
-                    refuse("minimal virtiofs root file manifest metadata is malformed")
-                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != 0 or info.st_gid != 0
-                        or stat.S_IMODE(info.st_mode) != row.get("mode")
-                        or info.st_nlink != 1 or info.st_size != row.get("size")):
-                    refuse("minimal virtiofs root file metadata differs from its manifest")
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                if digest != row.get("sha256"):
-                    refuse("minimal virtiofs root file digest differs from its manifest")
-            elif row.get("type") == "character-device":
-                if (type(row.get("mode")) is not int or type(row.get("major")) is not int
-                        or type(row.get("minor")) is not int
-                        or not stat.S_ISCHR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                        or stat.S_IMODE(info.st_mode) != row.get("mode")
-                        or os.major(info.st_rdev) != row.get("major")
-                        or os.minor(info.st_rdev) != row.get("minor")):
-                    refuse("minimal virtiofs root device differs from its manifest")
-            elif (row.get("type") != "directory" or type(row.get("mode")) is not int
-                  or row["mode"] != 0o555):
-                refuse("minimal virtiofs root manifest has an unsupported entry type")
-            actual_paths.add(logical)
-    actual_paths.discard("/manifest.json")
-    if actual_paths != set(expected):
-        refuse("minimal virtiofs root entries differ from its manifest")
+    verifier_path = pathlib.Path(__file__).resolve().parent.parent / "lib/vm/runtime-root.py"
+    spec = importlib.util.spec_from_file_location("installer_runtime_root", verifier_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if recipe_sha256 != module.RECIPE_SHA256:
+        refuse("minimal-root recipe pin differs from the shared verifier")
+    module.verify(root, PROFILE_VIRTIOFS_ROOT_RECIPE)
 
 
 def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str) -> None:
@@ -603,6 +512,7 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
         finally:
             os.close(fd)
         os.chmod(stage, 0o555)
+        _verify_profile_virtiofs_root(stage, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
         stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(stage_fd)
@@ -630,12 +540,9 @@ def source_payload(root: pathlib.Path, relative: str, owner: str) -> bytes:
     if relative == "systemd/little-mester-vm-workspace.service":
         owner_marker = b"@LM_VM_OWNER@"
         group_marker = b"@LM_VM_OWNER_GROUP@"
-        if payload.count(owner_marker) != 2 or payload.count(group_marker) != 1:
-            refuse("workspace unit must bind both launcher and User to one fixed owner")
-        owner_info = pwd.getpwnam(owner)
-        owner_group = grp.getgrgid(owner_info.pw_gid).gr_name
+        if payload.count(owner_marker) != 1 or group_marker in payload:
+            refuse("workspace bootstrap unit must bind its launcher to one fixed owner")
         payload = payload.replace(owner_marker, owner.encode("ascii"))
-        payload = payload.replace(group_marker, owner_group.encode("ascii"))
     return payload
 
 
@@ -1060,6 +967,8 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
     if runtime_root.name != "v3" or not runtime_root.is_absolute():
         refuse("pinned profile runtime parent is not the fixed v3 installation root")
     targets = {
+        pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"):
+            (payloads["lib/vm/runtime-root.py"], 0o644),
         PROFILE_CONTROL_HELPER: (helper, 0o755),
         PROFILE_VIRTIOFS_ROOT_RECIPE: (recipe, 0o644),
         PROFILE_CONTROL_SUDOERS: (payloads["sudoers/little-mester-vm-profile-control"], 0o440),
@@ -1600,17 +1509,39 @@ def _validate_existing_profile_control_assets(
         targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
     manifest_present = PROFILE_CONTROL_MANIFEST.exists() or PROFILE_CONTROL_MANIFEST.is_symlink()
     if not manifest_present:
+        shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
+                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
+        present = {path for path in shared if path.exists() or path.is_symlink()}
+        root_present = PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink()
+        if present or root_present:
+            if present != shared or not root_present:
+                refuse("partial shared minimal-root bootstrap; preserving it")
+            for path in shared:
+                payload, mode = targets[path]
+                current = _control_target_state(path)
+                if (current is None or current["uid"] != 0 or current["gid"] != 0
+                        or current["mode"] != mode or current["size"] != len(payload)
+                        or current["sha256"] != hashlib.sha256(payload).hexdigest()):
+                    refuse("shared minimal-root bootstrap asset drifted; preserving it")
+            _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                        PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
         for path in targets:
+            if path in shared:
+                continue
             if path.exists() or path.is_symlink():
                 refuse(f"unmanifested profile-control asset exists; preserving it: {path}")
-        if PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink():
-            refuse("unmanifested minimal virtiofs root exists; preserving it")
         return
     _profile_control_guard_installed()
     for path, (payload, mode) in targets.items():
         if path == PROFILE_CONTROL_HELPER or path == PROFILE_CONTROL_MANIFEST:
             continue
         current = _control_target_state(path)
+        if (path == pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py") and current is None
+                and not re.search(rb"(?m)^SHARED_RUNTIME_ROOT_API\s*=",
+                                  PROFILE_CONTROL_HELPER.read_bytes())):
+            # The manifest-verified old helper predates this additive artifact.
+            # Once the new helper is enrolled, absence is drift, not an upgrade.
+            continue
         if (current is None or current["uid"] != 0 or current["gid"] != 0
                 or current["mode"] != mode or current["size"] != len(payload)
                 or current["sha256"] != hashlib.sha256(payload).hexdigest()):
@@ -1953,10 +1884,11 @@ def preflight(root: pathlib.Path, owner: str) -> None:
     for raw in PROTECTED_PARENTS:
         validate_root_directory(pathlib.Path(raw))
 
-    for name in ("lm-vm", "lm-vm-proxy", "lm-vm-control"):
+    for name in ("lm-vm", "lm-vm-proxy", "lm-vm-workspace", "lm-vm-control"):
         validate_group(name, allowed_members={owner} if name == "lm-vm-control" else set())
     validate_user("lm-vm", "lm-vm", "/var/lib/little-mester-vm")
     validate_user("lm-vm-proxy", "lm-vm-proxy", "/var/empty")
+    validate_user("lm-vm-workspace", "lm-vm-workspace", "/var/empty")
 
     for raw, group, mode in (
         ("/usr/lib/little-mester-vm", "root", 0o755),
@@ -1996,6 +1928,10 @@ def preflight(root: pathlib.Path, owner: str) -> None:
                 or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != mode
                 or target.read_bytes() != source_payload(root, relative, owner)):
             refuse(f"preserving pre-existing non-matching protected install target: {target}")
+
+    if PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink():
+        _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                    PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
 
     for raw, allowed in (
         ("/etc/little-mester-vm", {pathlib.Path(path).name for path in PROVISION_FINALS[2:]} |
@@ -2772,6 +2708,12 @@ def update_code_only(root: pathlib.Path, owner: str, previous_sha: str) -> None:
         _write_candidate_files(pending, txn=txn, snapshot_path=snapshot_path,
                                target_map=target_map, expected_candidate=candidate,
                                candidate_sha=root.name)
+        # The shared launcher now depends on this fixed, recipe-verified root.
+        # Build it additively during the protected code update as well as on
+        # fresh install; an already present root is verified and never replaced.
+        _install_profile_virtiofs_root(
+            (root / "lib/vm/profile-virtiofs-root.json").read_bytes(),
+            transaction_id=secrets.token_hex(16))
         _finish_code_operation(root, owner, before_state, state_paths, txn=txn,
                                 snapshot_path=snapshot_path, phase="verified-update",
                                 marker=marker)
@@ -2850,6 +2792,50 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
         _release_profile_control_lock(maintenance_fd)
 
 
+def prepare_profile_host(root: pathlib.Path, owner: str) -> None:
+    """Explicit administrator enrollment; no VM identities, device policy or QEMU."""
+    if os.geteuid() != 0:
+        refuse("profile host preparation requires root")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root":
+        refuse("profile host preparation requires an exact non-root owner name")
+    account = pwd.getpwnam(owner)
+    if account.pw_uid == 0:
+        refuse("root cannot be enrolled as the profile-control owner")
+    validate_group("lm-vm-control", allowed_members={owner})
+    expected_owner = (json.dumps({"schema_version": 2, "uid": account.pw_uid,
+                                  "runtime_root": str(root.parent)},
+                                 sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    existing = _control_target_state(OWNER_RECORD)
+    if existing is not None and base64.b64decode(existing["content"]) != expected_owner:
+        refuse("preserving pre-existing profile-control owner enrollment")
+    for raw in ("/usr/lib", "/etc", "/var/lib"):
+        validate_root_directory(pathlib.Path(raw))
+    # Workspace units use this fixed readiness helper even for named profiles.
+    relative = "lib/vm/system-vm-workspace.py"
+    target, mode = FILES[relative]
+    state = _control_target_state(pathlib.Path(target))
+    if state is not None and (state["mode"] != mode or
+            base64.b64decode(state["content"]) != source_payload(root, relative, owner)):
+        refuse("preserving pre-existing non-matching workspace helper")
+    ensure_group("lm-vm-control", allowed_members={owner})
+    ensure_dir(pathlib.Path("/etc/little-mester-vm"), group="lm-vm-control", mode=0o750)
+    ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)
+    install_file(root / relative, pathlib.Path(target), mode,
+                 payload=source_payload(root, relative, owner))
+    lock_fd = _ensure_code_update_lock(grp.getgrnam("lm-vm-control").gr_gid)
+    _release_code_update_lock(lock_fd)
+    group = validate_group("lm-vm-control", allowed_members={owner})
+    if owner not in group.gr_mem and account.pw_gid != group.gr_gid:
+        subprocess.run(["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
+                       check=True, stdin=subprocess.DEVNULL)
+    group = validate_group("lm-vm-control", allowed_members={owner})
+    if group.gr_gid not in os.getgrouplist(owner, account.pw_gid):
+        refuse("profile-control owner enrollment did not verify")
+    # The signed profile-control transaction publishes OWNER_RECORD together
+    # with its helper and manifest. Preparing only the host prerequisites must
+    # not create a partial/unmanifested signed-control installation.
+
+
 def main() -> int:
     # Signed update/bootstrap paths dynamically load Python from the pinned
     # source tree.  Isolated mode does not suppress .pyc writes.
@@ -2858,16 +2844,21 @@ def main() -> int:
         if os.geteuid() != 0:
             refuse("explicit system VM installation requires root")
         args = sys.argv[1:]
+        prepare_mode = len(args) == 3 and args[:2] == ["--prepare-profile-host", "--owner"]
         update_mode = len(args) == 3 and args[0] == "--update-code-only" and args[1] == "--previous-sha"
         rollback_mode = len(args) == 3 and args[0] == "--rollback-code-only" and args[1] == "--candidate-sha"
         profile_control_mode = (
             len(args) in (5, 6) and args[0] == "--install-profile-control"
             and args[1] == "--bundle" and args[3] == "--signature"
             and (len(args) == 5 or args[5] == "--recover"))
-        if args and not (update_mode or rollback_mode or profile_control_mode):
+        if args and not (update_mode or rollback_mode or profile_control_mode or prepare_mode):
             refuse("supported operations are fresh install, code-only update/rollback, or signed --install-profile-control --bundle PATH --signature PATH [--recover]")
         root = source_root()
         verify_source(root)
+        if prepare_mode:
+            prepare_profile_host(root, args[2])
+            print("Profile host prerequisites installed; no VM provisioned or started.")
+            return 0
         owner = os.environ.get("SUDO_USER", "")
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root":
             refuse("run the explicit installer through sudo from the intended owner account")
@@ -2909,9 +2900,11 @@ def main() -> int:
         # with these exact fixed names are ever created by this explicit tool.
         ensure_group("lm-vm")
         ensure_group("lm-vm-proxy")
+        ensure_group("lm-vm-workspace")
         ensure_group("lm-vm-control", allowed_members={owner})
         ensure_user("lm-vm", "lm-vm", "/var/lib/little-mester-vm")
         ensure_user("lm-vm-proxy", "lm-vm-proxy", "/var/empty")
+        ensure_user("lm-vm-workspace", "lm-vm-workspace", "/var/empty")
         ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)
         ensure_dir(pathlib.Path("/usr/lib/little-mester-vm/plugins"), group="root", mode=0o755)
         ensure_dir(pathlib.Path("/usr/lib/little-mester-vm/host-metrics-tui"),
@@ -2931,6 +2924,9 @@ def main() -> int:
         for relative, (target, mode) in FILES.items():
             install_file(root / relative, pathlib.Path(target), mode,
                          payload=source_payload(root, relative, owner))
+        _install_profile_virtiofs_root(
+            (root / "lib/vm/profile-virtiofs-root.json").read_bytes(),
+            transaction_id=secrets.token_hex(16))
         # Existing provisioning evidence was refused before any host mutation.
         subprocess.run(["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py",
                        "provision"], check=True, stdin=subprocess.DEVNULL)

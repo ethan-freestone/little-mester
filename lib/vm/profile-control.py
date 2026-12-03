@@ -100,6 +100,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/parent-supervisor.py": 0o644,
     "lib/vm/profile-control.py": 0o644,
     "lib/vm/profile-virtiofs-root.json": 0o644,
+    "lib/vm/runtime-root.py": 0o644,
     "lib/vm/system-acceptance.py": 0o644,
     "lib/vm/host-dependencies.py": 0o644,
     "scripts/parent-readonly-safety-gate.py": 0o644,
@@ -120,6 +121,7 @@ PROFILE_RUNTIME_FILES = {
     "sudoers/little-mester-vm": 0o444,
     "sudoers/little-mester-vm-profile-control": 0o444,
 }
+SHARED_RUNTIME_ROOT_API = 1
 PROFILE_RUNTIME_DIRECTORIES = tuple(sorted({
     str(parent)
     for relative in PROFILE_RUNTIME_FILES
@@ -575,6 +577,12 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
                 or not isinstance(manifest["files"], list)):
             raise Refused("pinned profile runtime manager manifest has an unsupported schema")
         expected_paths = sorted(PROFILE_RUNTIME_FILES)
+        # Preserve exact existing SHA manifests; never repin an older profile.
+        legacy_paths = sorted(set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py"})
+        if (all(type(row) is dict and type(row.get("path")) is str
+                for row in manifest["files"])
+                and sorted(row["path"] for row in manifest["files"]) == legacy_paths):
+            expected_paths = legacy_paths
         file_rows: dict[str, dict] = {}
         normalized_rows = []
         for row in manifest["files"]:
@@ -591,7 +599,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
                 raise Refused("pinned profile runtime file path or mode differs from policy")
             file_rows[row["path"]] = row
             normalized_rows.append(row)
-        if sorted(file_rows) != expected_paths or len(file_rows) != len(PROFILE_RUNTIME_FILES):
+        if sorted(file_rows) != expected_paths:
             raise Refused("pinned profile runtime file inventory is incomplete or has extras")
         if manifest["files"] != sorted(normalized_rows, key=lambda row: row["path"]):
             raise Refused("pinned profile runtime file inventory is not canonically ordered")
@@ -684,7 +692,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
 
         walk(root_fd, "")
         if (actual_directories != set(PROFILE_RUNTIME_DIRECTORIES)
-                or actual_files != set(PROFILE_RUNTIME_FILES) | {"manifest.json"}):
+                or actual_files != set(expected_paths) | {"manifest.json"}):
             raise Refused("pinned profile runtime tree differs from its immutable manifest")
         root_current = os.stat(root, follow_symlinks=False)
         if (root_current.st_dev, root_current.st_ino) != (root_info.st_dev, root_info.st_ino):
@@ -1246,6 +1254,7 @@ def _verify_control_manifest(*, required: bool) -> dict | None:
 
 def _instance(name: str, owner_uid: int, runtime_sha: str, *, vm_uid: int = 1,
               vm_gid: int = 1, proxy_uid: int = 2, proxy_gid: int = 2,
+              workspace_uid: int = 3, workspace_gid: int = 3,
               ssh_port: int = 22223,
               workspace_path: str | None = None, workspace_device: int | None = None,
               workspace_inode: int | None = None,
@@ -1255,6 +1264,7 @@ def _instance(name: str, owner_uid: int, runtime_sha: str, *, vm_uid: int = 1,
     return policy.Instance.profile(
         name=name, owner_uid=owner_uid, runtime_sha=runtime_sha,
         vm_uid=vm_uid, vm_gid=vm_gid, proxy_uid=proxy_uid, proxy_gid=proxy_gid,
+        workspace_uid=workspace_uid, workspace_gid=workspace_gid,
         base_source_sha256=_provision().IMAGE_SHA256,
         base_manifest_sha256=PROFILE_BASE_MANIFEST, ssh_port=ssh_port,
         cpus=2, memory_mib=4096, workspace_path=workspace_path,
@@ -1277,7 +1287,7 @@ def _system_account_absent(name: str) -> None:
 
 
 def _profile_account_marker(owner_uid: int, profile: str, role: str) -> str:
-    if type(owner_uid) is not int or owner_uid <= 0 or role not in ("vm", "proxy"):
+    if type(owner_uid) is not int or owner_uid <= 0 or role not in ("vm", "proxy", "workspace"):
         raise Refused("profile account identity is invalid")
     return f"little-mester-vm-profile-v1/{owner_uid}/{profile}/{role}"
 
@@ -1298,6 +1308,7 @@ def _verify_profile_account_identity(name: str, uid: int, gid: int,
         group = grp.getgrnam(name)
         gid_group = grp.getgrgid(gid)
         primary_users = [item.pw_name for item in pwd.getpwall() if item.pw_gid == gid]
+        uid_users = [item.pw_name for item in pwd.getpwall() if item.pw_uid == uid]
         groups = grp.getgrall()
         gids = os.getgrouplist(user.pw_name, user.pw_gid)
     except (KeyError, OSError) as error:
@@ -1307,7 +1318,7 @@ def _verify_profile_account_identity(name: str, uid: int, gid: int,
             or gid_group.gr_name != name or not 1 <= uid < 1000 or not 1 <= gid < 1000
             or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != home):
         raise Refused("profile service account differs from its protected identity")
-    if (primary_users != [name] or group.gr_mem
+    if (primary_users != [name] or uid_users != [name] or group.gr_mem
             or not isinstance(gids, list) or any(type(value) is not int for value in gids)
             or set(gids) != {gid}
             or any(name in item.gr_mem and item.gr_name != name for item in groups)):
@@ -1585,6 +1596,7 @@ def _reserve_profile_install(
                 provisional = _instance(name, owner_uid, "0" * 40)
                 _system_account_absent(provisional.vm_user)
                 _system_account_absent(provisional.proxy_user)
+                _system_account_absent(provisional.workspace_user)
                 if provisional.state_root.exists() or provisional.state_root.is_symlink():
                     raise Refused("preserving incomplete profile state from an interrupted install")
             except BaseException:
@@ -1915,50 +1927,69 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"ReadWritePaths={instance.proxy_runtime} {CODE_LOCK} {CONTROL_LOCK_ROOT}\n"
         ).encode("ascii")
     if role == "workspace":
+        if instance.workspace_uid is None:
+            # This is a byte-for-byte compatibility renderer for pre-workspace-
+            # account mappings, used only to inspect/remove their old unit file.
+            # Legacy workspace execution is refused; never launch this older
+            # direct virtiofsd path from the updated helper.
+            owner = pwd.getpwuid(instance.owner_uid)
+            legacy_argv = (
+                "/usr/bin/virtiofsd", "--socket-path", "/run/profile/virtiofs.sock",
+                "--shared-dir", "/workspace", "--sandbox", "namespace",
+                "--no-announce-submounts", f"--uid-map=:1000:{instance.owner_uid}:1:",
+                f"--gid-map=:1000:{owner.pw_gid}:1:",
+            )
+            legacy_command = " ".join(shlex.quote(arg) for arg in legacy_argv)
+            return (
+                "[Unit]\n"
+                f"Description=Little Mester workspace export for profile {instance.name}\n"
+                f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
+                "[Service]\nType=exec\n"
+                f"User={instance.owner_uid}\nGroup={owner.pw_gid}\n"
+                f"SupplementaryGroups=lm-vm-control {instance.vm_user}\n"
+                "UMask=0007\n"
+                f"RootDirectory={PROFILE_VIRTIOFS_ROOT}\n"
+                "RootDirectoryStartOnly=yes\n"
+                f"ExecStartPre=+/usr/bin/python3 -I {helper} service workspace-check {instance.name}\n"
+                f"ExecStart={legacy_command}\n"
+                f"ExecStartPost=+/usr/bin/python3 -I {helper} service workspace-socket-ready {instance.name}\n"
+                "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
+                "NoNewPrivileges=yes\n"
+                "CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
+                "AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n"
+                "ProtectProc=invisible\nProcSubset=all\n"
+                "TemporaryFileSystem=/proc/sys/fs:ro\n"
+                "BindReadOnlyPaths=/etc/group:/etc/group "
+                "/etc/nsswitch.conf:/etc/nsswitch.conf "
+                "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid /etc/subuid:/etc/subuid "
+                "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n"
+                "PrivateTmp=yes\n"
+                "PrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
+                "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+                "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
+                "RestrictAddressFamilies=AF_UNIX\nDevicePolicy=closed\nDeviceAllow=/dev/null r\n"
+                "ReadWritePaths=/workspace /run/profile\n"
+            ).encode("ascii")
         policy = _workspace_policy(instance)
-        owner = pwd.getpwuid(instance.owner_uid)
-        try:
-            # The socket directory carries the profile VM GID via setgid. Let
-            # the kernel inherit that group: virtiofsd's explicit
-            # --socket-group path tries to set a GID that is not mapped in
-            # this PrivateUsers namespace (EINVAL), despite the socket having
-            # the correct inherited group. ExecStartPost normalizes its mode.
-            virtiofsd_argv = policy.build_virtiofsd_argv(
-                "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=owner.pw_gid,
-                socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
-                shared_dir=pathlib.Path("/workspace"), socket_group=None)
-        except policy.Refused as error:
-            raise Refused(str(error)) from error
-        virtiofsd_command = " ".join(shlex.quote(arg) for arg in virtiofsd_argv)
         return (
             "[Unit]\n"
             f"Description=Little Mester workspace export for profile {instance.name}\n"
             f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
-            "[Service]\nType=exec\n"
-            f"User={instance.owner_uid}\nGroup={owner.pw_gid}\n"
-            f"SupplementaryGroups=lm-vm-control {instance.vm_user}\n"
+            "[Service]\nType=notify\nNotifyAccess=main\n"
+            f"RuntimeDirectory={instance.workspace_unit.removesuffix('.service')}-staging\n"
+            "RuntimeDirectoryMode=0700\n"
             "UMask=0007\n"
-            f"RootDirectory={PROFILE_VIRTIOFS_ROOT}\n"
-            "RootDirectoryStartOnly=yes\n"
-            f"ExecStartPre=+/usr/bin/python3 -I {helper} service workspace-check {instance.name}\n"
-            f"ExecStart={virtiofsd_command}\n"
-            f"ExecStartPost=+/usr/bin/python3 -I {helper} service workspace-socket-ready {instance.name}\n"
-            "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
+            f"ExecStart=/usr/bin/python3 -B -I {helper} service workspace {instance.name}\n"
+            f"ExecStartPost=/usr/bin/python3 -B -I {helper} service workspace-socket-ready {instance.name}\n"
+            "Restart=no\nKillMode=control-group\nTimeoutStartSec=45s\nTimeoutStopSec=10s\nSendSIGKILL=yes\n"
             "NoNewPrivileges=yes\n"
-            "CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
-            "AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n"
-            "ProtectProc=invisible\nProcSubset=all\n"
-            "TemporaryFileSystem=/proc/sys/fs:ro\n"
-            "BindReadOnlyPaths=/etc/group:/etc/group "
-            "/etc/nsswitch.conf:/etc/nsswitch.conf "
-            "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid /etc/subuid:/etc/subuid "
-            "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n"
+            f"CapabilityBoundingSet={policy.BOOTSTRAP_CAP_NAMES}\n"
             "PrivateTmp=yes\n"
-            "PrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
+            "ProtectHome=yes\nProtectSystem=strict\n"
             "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
             "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
             "RestrictAddressFamilies=AF_UNIX\nDevicePolicy=closed\nDeviceAllow=/dev/null r\n"
-            "ReadWritePaths=/workspace /run/profile\n"
+            f"ReadWritePaths=/workspace /run/profile /run/{instance.workspace_unit.removesuffix('.service')}-staging {CODE_LOCK} {CONTROL_LOCK_ROOT}\n"
         ).encode("ascii")
     if role == "metrics":
         return (
@@ -1988,21 +2019,9 @@ def _expected_workspace_dropin(instance) -> bytes:
     bind_workspace = _workspace_policy(instance)._systemd_bind_path(
         instance.workspace_path, pathlib.Path("/workspace")).splitlines()[1]
     bind_runtime = f"BindPaths={instance.workspace_runtime}:/run/profile"
-    return ("[Service]\nRootDirectoryStartOnly=yes\n"
-            f"{bind_workspace}\n{bind_runtime}\n").encode("ascii")
-
-
-def _verify_workspace_root_directory_start_only(unit: str) -> None:
-    """Require PID 1 to keep host-side control helpers outside the daemon root."""
-    try:
-        result = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--property=RootDirectoryStartOnly", "--value", unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("profile workspace effective systemd root-directory policy is unavailable") from error
-    if result.returncode or result.stdout.strip() != "yes":
-        raise Refused("profile workspace effective systemd unit does not limit RootDirectory to ExecStart")
+    root_only = "RootDirectoryStartOnly=yes\n" if instance.workspace_uid is None else ""
+    return ("[Service]\n" + root_only
+            + f"{bind_workspace}\n{bind_runtime}\n").encode("ascii")
 
 
 def _verify_unit_bytes(unit: str, expected: bytes) -> None:
@@ -2044,127 +2063,34 @@ def _verify_workspace_dropin(instance, expected: bytes | None) -> None:
 
 
 def _verify_profile_virtiofs_root() -> None:
-    recipe_payload = _read_bounded(PROFILE_VIRTIOFS_ROOT_RECIPE, uid=0, mode=0o644, limit=4096)
-    if hashlib.sha256(recipe_payload).hexdigest() != PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256:
-        raise Refused("minimal virtiofs root recipe is not the signed fixed artifact")
-    recipe_info = os.lstat(PROFILE_VIRTIOFS_ROOT_RECIPE)
-    if recipe_info.st_gid != 0:
-        raise Refused("minimal virtiofs root recipe has an unsafe group")
+    path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
+    spec = importlib.util.spec_from_file_location("profile_runtime_root", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     try:
-        manifest_payload = _read_bounded(
-            PROFILE_VIRTIOFS_ROOT_MANIFEST, uid=0, mode=0o444, limit=256 * 1024)
-        manifest_info = os.lstat(PROFILE_VIRTIOFS_ROOT_MANIFEST)
-        manifest = json.loads(manifest_payload, object_pairs_hook=_reject_duplicate_pairs)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise Refused("minimal virtiofs root manifest is unavailable or malformed") from error
-    _check_protected_ancestry(PROFILE_VIRTIOFS_ROOT)
-    _safe_root_dir(PROFILE_VIRTIOFS_ROOT, mode=0o555)
-    if (manifest_info.st_gid != 0 or manifest_info.st_nlink != 1
-            or type(manifest) is not dict
-            or set(manifest) != {"schema_version", "recipe_sha256", "entries"}
-            or type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != 1
-            or manifest["recipe_sha256"] != PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256
-            or type(manifest["entries"]) is not list):
-        raise Refused("minimal virtiofs root manifest has unsafe metadata or policy")
-    expected: dict[str, dict] = {}
-    for row in manifest["entries"]:
-        if (type(row) is not dict or not isinstance(row.get("path"), str)
-                or not row["path"].startswith("/")
-                or pathlib.PurePosixPath(row["path"]).as_posix() != row["path"]
-                or ".." in pathlib.PurePosixPath(row["path"]).parts
-                or row["path"] in ("/", "/manifest.json")
-                or row["path"] in expected):
-            raise Refused("minimal virtiofs root manifest entry is malformed")
-        kind = row.get("type")
-        if not isinstance(kind, str):
-            raise Refused("minimal virtiofs root manifest entry has an invalid type")
-        fields = {
-            "directory": {"path", "type", "mode"},
-            "file": {"path", "type", "mode", "size", "sha256"},
-            "character-device": {"path", "type", "mode", "major", "minor"},
-        }.get(kind)
-        if fields is None or set(row) != fields:
-            raise Refused("minimal virtiofs root manifest entry has unknown fields")
-        expected[row["path"]] = row
-    if (expected.get("/usr/bin/virtiofsd", {}).get("type") != "file"
-             or expected.get("/dev/null", {}).get("type") != "character-device"
-             or any(expected.get(path, {}).get("type") != "file"
-                    or expected.get(path, {}).get("mode") != 0o555
-                    for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
-             or any(expected.get(path, {}).get("type") != "directory"
-                    for path in ("/etc", "/workspace", "/run/profile", "/proc", "/tmp"))):
-        raise Refused("minimal virtiofs root manifest omits a required runtime path")
-
-    actual_paths = set()
-    for current, directories, files in os.walk(PROFILE_VIRTIOFS_ROOT, followlinks=False):
-        parent = pathlib.Path(current)
-        for name in directories:
-            path = parent / name
-            logical = "/" + path.relative_to(PROFILE_VIRTIOFS_ROOT).as_posix()
-            row = expected.get(logical)
-            info = os.lstat(path)
-            if (row is None or row.get("type") != "directory"
-                    or not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != 0 or info.st_gid != 0
-                    or stat.S_IMODE(info.st_mode) != row.get("mode")
-                    or row.get("mode") != 0o555):
-                raise Refused("minimal virtiofs root directory differs from its manifest")
-            actual_paths.add(logical)
-        for name in files:
-            path = parent / name
-            logical = "/" + path.relative_to(PROFILE_VIRTIOFS_ROOT).as_posix()
-            info = os.lstat(path)
-            if logical == "/manifest.json":
-                if ((info.st_dev, info.st_ino) != (manifest_info.st_dev, manifest_info.st_ino)
-                        or not stat.S_ISREG(info.st_mode)):
-                    raise Refused("minimal virtiofs root manifest changed during verification")
-                actual_paths.add(logical)
-                continue
-            row = expected.get(logical)
-            if row is None:
-                raise Refused("minimal virtiofs root contains an unmanifested file")
-            if row["type"] == "file":
-                if (type(row["mode"]) is not int
-                        or row["mode"] not in (0o444, 0o555)
-                        or type(row["size"]) is not int
-                        or row["size"] < 1 or not isinstance(row["sha256"], str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
-                    raise Refused("minimal virtiofs root file manifest metadata is malformed")
-                file_info = _require_regular(
-                    path, uid=0, gid=0, mode=row["mode"], digest=row["sha256"])
-                if file_info.st_size != row["size"]:
-                    raise Refused("minimal virtiofs root file size differs from its manifest")
-            elif row["type"] == "character-device":
-                if (type(row["mode"]) is not int or type(row["major"]) is not int
-                        or type(row["minor"]) is not int or not stat.S_ISCHR(info.st_mode)
-                        or info.st_uid != 0 or info.st_gid != 0
-                        or stat.S_IMODE(info.st_mode) != row["mode"]
-                        or os.major(info.st_rdev) != row["major"]
-                        or os.minor(info.st_rdev) != row["minor"]):
-                    raise Refused("minimal virtiofs root device differs from its manifest")
-            else:
-                raise Refused("minimal virtiofs root manifest has an invalid file entry")
-            actual_paths.add(logical)
-    actual_paths.discard("/manifest.json")
-    if actual_paths != set(expected):
-        raise Refused("minimal virtiofs root contents differ from its manifest")
+        module.verify(PROFILE_VIRTIOFS_ROOT, PROFILE_VIRTIOFS_ROOT_RECIPE)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise Refused(str(error)) from error
 
 
-def _service_workspace_check(name: str) -> None:
+def _service_workspace(name: str) -> None:
     if os.geteuid() != 0:
         raise Refused("profile workspace preflight requires its fixed systemd service")
     maintenance_fd = _take_maintenance_lock(exclusive=False)
     code_fd = None
+    sha_fd = None
     try:
         code_fd = _take_code_lock()
         _core_mapping, mapping, instance = _load_profile(name)
+        _require_recorded_workspace_account(mapping)
+        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile workspace runtime changed before start")
         if mapping["workspace"] is None:
             raise Refused("profile workspace service has no assigned workspace")
         _verify_profile_virtiofs_root()
         _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
         _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
-        _verify_workspace_root_directory_start_only(instance.workspace_unit)
         policy = _workspace_policy(instance)
         try:
             policy.verify_profile_share(
@@ -2181,9 +2107,20 @@ def _service_workspace_check(name: str) -> None:
                 or stat.S_IMODE(runtime_info.st_mode) != 0o2710
                 or not runtime_mount.get("is_exact_mountpoint")):
             raise Refused("profile socket-directory bind differs from its protected identity")
+        try:
+            policy.bootstrap_workspace(
+                shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
+                owner_uid=instance.owner_uid, socket_gid=instance.vm_gid,
+                service_name=instance.workspace_user,
+                device=mapping["workspace"]["device"], inode=mapping["workspace"]["inode"],
+                lock_fds=(maintenance_fd, code_fd, sha_fd), unit=instance.workspace_unit)
+        except policy.Refused as error:
+            raise Refused(str(error)) from error
     finally:
         if code_fd is not None:
             os.close(code_fd)
+        if sha_fd is not None:
+            os.close(sha_fd)
         os.close(maintenance_fd)
 
 
@@ -2191,6 +2128,7 @@ def _service_workspace_socket_ready(name: str) -> None:
     if os.geteuid() != 0:
         raise Refused("profile socket readiness requires its fixed systemd service")
     _core_mapping, mapping, instance = _load_profile(name)
+    _require_recorded_workspace_account(mapping)
     if mapping["workspace"] is None:
         raise Refused("profile socket readiness has no assigned workspace")
     _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
@@ -2200,44 +2138,9 @@ def _service_workspace_socket_ready(name: str) -> None:
     # probe would consume virtiofsd's single-client listener.
     policy = _workspace_policy(instance)
     _verify_profile_workspace_started(instance, mapping, during_start=True)
-    owner = pwd.getpwuid(instance.owner_uid)
-    os.setgroups([])
-    os.setgid(instance.vm_gid)
-    os.setuid(instance.owner_uid)
-    libc = __import__("ctypes").CDLL(None, use_errno=True)
-    if libc.prctl(38, 1, 0, 0, 0) != 0:
-        raise Refused("profile socket readiness could not set no_new_privs")
-    policy.fix_profile_socket_permissions(
+    policy.verify_profile_service_socket(
         pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
-        uid=owner.pw_uid, gid=instance.vm_gid)
-
-
-def _workspace_daemon_ready_log(instance, invocation_id: str, daemon_pid: int) -> bool:
-    """Match virtiofsd's post-initialization accept-loop log to this invocation."""
-    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
-        raise Refused("profile workspace invocation identity is unavailable")
-    try:
-        result = subprocess.run(
-            ["/usr/bin/journalctl", "--no-pager", "--output=json", "--lines=128",
-             "--unit", instance.workspace_unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("profile workspace readiness log could not be inspected") from error
-    if result.returncode or len(result.stdout) > 1024 * 1024:
-        raise Refused("profile workspace readiness log is unavailable or oversized")
-    for line in result.stdout.splitlines():
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (type(entry) is dict
-                and entry.get("_SYSTEMD_INVOCATION_ID") == invocation_id
-                and entry.get("_PID") == str(daemon_pid)
-                and isinstance(entry.get("MESSAGE"), str)
-                and "Waiting for vhost-user socket connection" in entry["MESSAGE"]):
-            return True
-    return False
+        owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
 
 
 def _verify_profile_workspace_started(instance, mapping: dict, *,
@@ -2245,150 +2148,28 @@ def _verify_profile_workspace_started(instance, mapping: dict, *,
     """Prove the fixed daemon completed confinement and initialized its listener."""
     if os.geteuid() != 0:
         raise Refused("profile workspace startup verification requires its fixed owner operation")
+    _require_recorded_workspace_account(mapping)
     workspace = mapping.get("workspace")
     if not isinstance(workspace, dict):
         raise Refused("profile workspace startup verification has no assigned workspace")
     policy = _workspace_policy(instance)
-    owner = pwd.getpwuid(instance.owner_uid)
-    properties = ("ActiveState", "SubState", "MainPID", "ControlGroup", "User", "Group",
-                  "InvocationID", "NoNewPrivileges", "PrivateUsers",
-                  "CapabilityBoundingSet", "AmbientCapabilities")
     try:
-        result = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--no-pager",
-             *(f"--property={name}" for name in properties), instance.workspace_unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("profile workspace systemd state could not be inspected before QEMU") from error
-    if result.returncode:
-        raise Refused("profile workspace systemd state could not be inspected before QEMU")
-    state = {}
-    for line in result.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            state[key] = value
-    lifecycle_ready = (
-        state.get("ActiveState") == "active" and state.get("SubState") == "running")
-    lifecycle_starting = (
-        state.get("ActiveState") == "activating" and state.get("SubState") == "start-post")
-    if ((not lifecycle_ready and not (during_start and lifecycle_starting))
-            or state.get("User") != str(instance.owner_uid)
-            or state.get("Group") != str(owner.pw_gid)
-            or state.get("NoNewPrivileges") != "yes"
-            or state.get("PrivateUsers") != "yes"
-            or set(state.get("CapabilityBoundingSet", "").upper().split())
-            != {"CAP_SETUID", "CAP_SETGID"}
-            or set(state.get("AmbientCapabilities", "").upper().split())
-            != {"CAP_SETUID", "CAP_SETGID"}
-            or re.fullmatch(r"[1-9][0-9]{0,8}", state.get("MainPID", "")) is None):
-        raise Refused("profile workspace unit has unsafe identity or privilege state before QEMU")
-
-    cgroup_text = state.get("ControlGroup", "")
-    cgroup = pathlib.PurePosixPath(cgroup_text)
-    if (not cgroup.is_absolute() or ".." in cgroup.parts
-            or cgroup == pathlib.PurePosixPath("/")):
-        raise Refused("profile workspace cgroup is unsafe before QEMU")
-    process_list = pathlib.Path("/sys/fs/cgroup") / str(cgroup).lstrip("/") / "cgroup.procs"
-    expected_root = (workspace.get("device"), workspace.get("inode"))
-    expected_argv = policy.build_virtiofsd_argv(
-        "/usr/bin/virtiofsd", uid=instance.owner_uid, gid=owner.pw_gid,
-        socket_path=pathlib.Path("/run/profile/virtiofs.sock"),
-        shared_dir=pathlib.Path("/workspace"), socket_group=None)
-    daemon: tuple[int, pathlib.Path, dict, os.stat_result] | None = None
-    deadline = time.monotonic() + 8.0
-    last_error: OSError | ValueError | None = None
-    while time.monotonic() < deadline:
-        try:
-            pids = [int(value) for value in process_list.read_text().split()]
-            if not 1 <= len(pids) <= 128:
-                raise Refused("profile workspace cgroup process count is outside its fixed bound")
-            for pid in pids:
-                proc = pathlib.Path("/proc") / str(pid)
-                argv = [os.fsdecode(item) for item in (proc / "cmdline").read_bytes().split(b"\0")
-                        if item]
-                if argv != expected_argv:
-                    continue
-                root_info = os.stat(proc / "root")
-                if (root_info.st_dev, root_info.st_ino) != expected_root:
-                    continue
-                status = {
-                    key: value.strip()
-                    for line in (proc / "status").read_text().splitlines()
-                    if ":" in line
-                    for key, value in (line.split(":", 1),)
-                }
-                daemon = (pid, proc, status, root_info)
-                break
-            if daemon is not None:
-                break
-        except (OSError, ValueError) as error:
-            last_error = error
-        else:
-            last_error = None
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
-    if daemon is None:
-        detail = f": {type(last_error).__name__}" if last_error is not None else ""
-        raise Refused("live virtiofsd did not reach its assigned workspace namespace before QEMU"
-                      + detail)
-
-    daemon_pid, proc, status, root_info = daemon
-    try:
-        namespaces = {
-            name: (os.stat(proc / "ns" / name).st_dev, os.stat(proc / "ns" / name).st_ino)
-            != (os.stat(pathlib.Path("/proc/self/ns") / name).st_dev,
-                os.stat(pathlib.Path("/proc/self/ns") / name).st_ino)
-            for name in ("user", "mnt", "pid", "net")
-        }
-        uid_map = (proc / "uid_map").read_text().split()
-        gid_map = (proc / "gid_map").read_text().split()
-        supplementary_groups = status.get("Groups", "").split()
-        limits = next(line.split()[3:5] for line in (proc / "limits").read_text().splitlines()
-                      if line.startswith("Max open files"))
-        nr_open = int(pathlib.Path("/proc/sys/fs/nr_open").read_text().strip())
-        soft_limit, hard_limit = map(int, limits)
-        expected_uid_map = ["1000", str(instance.owner_uid), "1"]
-        expected_gid_map = ["1000", str(owner.pw_gid), "1"]
-        effective_uid = int(status["Uid"].split()[1])
-        effective_gid = int(status["Gid"].split()[1])
-        no_new_privs = status.get("NoNewPrivs") == "1"
-        descriptor_target = min(1_000_000, nr_open)
-    except (OSError, KeyError, IndexError, ValueError, StopIteration) as error:
-        raise Refused("profile virtiofsd process evidence is unavailable before QEMU") from error
-
-    if (effective_uid != instance.owner_uid
-            or effective_gid != owner.pw_gid
-            or not all(namespaces.values()) or uid_map != expected_uid_map
-            or gid_map != expected_gid_map or supplementary_groups or not no_new_privs
-            or nr_open <= 0 or soft_limit <= 0 or soft_limit > hard_limit
-            or hard_limit <= 0
-            or (soft_limit < descriptor_target
-                and (soft_limit != hard_limit or hard_limit >= descriptor_target))):
-        raise Refused("profile virtiofsd did not reach its fixed namespace, identity, root, or limit before QEMU")
-
-    log_deadline = time.monotonic() + 5.0
-    while not _workspace_daemon_ready_log(
-            instance, state.get("InvocationID", ""), daemon_pid):
-        if time.monotonic() >= log_deadline:
-            raise Refused("live virtiofsd did not initialize its vhost-user listener before QEMU")
-        time.sleep(0.05)
-
-    # During ExecStartPost, the daemon has proven its accept loop and process
-    # confinement, but its socket still has virtiofsd's pre-normalization mode.
-    # Check final 0660 socket access only on later live-service verification.
-    if not during_start:
-        try:
-            policy.verify_profile_service_socket(
-                instance.workspace_runtime, instance.workspace_socket,
-                owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
-        except policy.Refused as error:
-            raise Refused(str(error)) from error
+        policy.workspace_ready(unit=instance.workspace_unit, service_name=instance.workspace_user,
+                               owner_uid=instance.owner_uid, device=workspace["device"],
+                               inode=workspace["inode"])
+        policy.verify_profile_service_socket(
+            instance.workspace_runtime, instance.workspace_socket,
+            owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
+    except policy.Refused as error:
+        raise Refused(str(error)) from error
 
 
 def _profile_workspace_record(instance, raw_path: str, repository: str,
                               *, unsafe_recurse: bool) -> dict:
+    if instance.workspace_uid is None or instance.workspace_gid is None:
+        raise Refused(
+            "legacy profile has no recorded workspace service identity; "
+            "workspace assignment is disabled without migrating its mapping")
     if (not isinstance(raw_path, str) or not raw_path or len(raw_path.encode("utf-8")) > 4096
             or not isinstance(repository, str) or not repository.startswith("/")
             or type(unsafe_recurse) is not bool):
@@ -2485,6 +2266,58 @@ def _check_profile_workspace_overlap(core, instance, record: dict) -> None:
 
 
 def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
+    _require_recorded_workspace_account(mapping)
+    # The operation/catalog leases held by the caller serialize assignment
+    # with profile lifecycle requests. ActiveState alone is not revocation:
+    # a failed unit can still have descendants holding the old export. This
+    # barrier also applies to an unchanged assignment: up from failed must
+    # prove all old holders gone before later socket cleanup and restart.
+    units = _profile_unit_names(instance)
+    previous_cgroups = {}
+    for unit in units:
+        state = _query_systemd_unit(unit)
+        if state["LoadState"] != "loaded":
+            raise Refused("workspace assignment requires known loaded consumer units")
+        previous_cgroups[unit] = state["ControlGroup"]
+    lifecycle = _system_vm()
+    try:
+        returncode = lifecycle.stop_systemd_units(units)
+    except lifecycle.Refused as error:
+        raise Refused("workspace assignment could not stop old consumers") from error
+    if returncode:
+        raise Refused("workspace assignment could not stop old consumers")
+    try:
+        stopped_states = {unit: _query_systemd_unit(unit) for unit in units}
+        if any(state["LoadState"] != "loaded" or state["ActiveState"] not in ("inactive", "failed")
+               or state["MainPID"] != "0" for state in stopped_states.values()):
+            raise Refused("workspace consumers remain active or ambiguous after stop")
+        failed = [unit for unit, state in stopped_states.items() if state["ActiveState"] == "failed"]
+        if not failed:
+            _require_profile_units_stopped(instance)
+        # systemd may clear ControlGroup once inactive. Inspect the captured
+        # pre-stop path as well as the current renderer's fixed slice fallback.
+        # Do not assume an older effective unit could never use another slice.
+        for unit in units:
+            paths = {f"/system.slice/{unit}", previous_cgroups[unit],
+                     stopped_states[unit]["ControlGroup"]} - {""}
+            for path in sorted(paths):
+                _require_empty_cgroup_tree(path, unit=unit)
+        _check_profile_jobs(units)
+        if failed:
+            # A stop can leave a failed unit failed. Clear that state only
+            # after all old holders/jobs/ports have been proved gone, then
+            # independently require the same inactive postcondition as a
+            # normal stopped start. Never mask live failed-unit evidence.
+            _assert_profile_ports_unbound(instance)
+            reset = subprocess.run(["/usr/bin/systemctl", "reset-failed", *failed],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10, check=False)
+            if reset.returncode:
+                raise Refused("workspace consumer failure state could not be reset")
+            _require_profile_units_stopped(instance)
+            _check_profile_jobs(units)
+    except Refused as error:
+        raise Refused("workspace assignment requires all old consumers to be gone") from error
     updated = json.loads(json.dumps(mapping))
     updated["workspace"] = record
     next_instance = core.instance_from_mapping(
@@ -2515,6 +2348,7 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
 def _prepare_profile_workspace(core, mapping: dict, instance, *,
                                workspace_path: str | None, repository: str | None,
                                unsafe_recurse: bool, reassign: bool):
+    _require_recorded_workspace_account(mapping)
     if type(unsafe_recurse) is not bool or type(reassign) is not bool:
         raise Refused("profile workspace flags are malformed")
     if workspace_path is None:
@@ -2617,7 +2451,11 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
     proxy_uid, proxy_gid = _create_account(
         provisional.proxy_user, pathlib.Path("/var/empty"),
         marker=_profile_account_marker(caller_uid, name, "proxy"))
+    workspace_uid, workspace_gid = _create_account(
+        provisional.workspace_user, pathlib.Path("/var/empty"),
+        marker=_profile_account_marker(caller_uid, name, "workspace"))
     instance = _instance(name, caller_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
+                         workspace_uid=workspace_uid, workspace_gid=workspace_gid,
                          ssh_port=ssh_port,
                          proxy_uid=proxy_uid, proxy_gid=proxy_gid)
     if instance != provisional:
@@ -2656,6 +2494,7 @@ def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
         "accounts": {
             "vm": {"name": instance.vm_user, "uid": vm_uid, "gid": vm_gid},
             "proxy": {"name": instance.proxy_user, "uid": proxy_uid, "gid": proxy_gid},
+            "workspace": {"name": instance.workspace_user, "uid": workspace_uid, "gid": workspace_gid},
         },
         "units": {"vm": instance.vm_unit, "proxy": instance.proxy_unit,
                   "workspace": instance.workspace_unit, "metrics": instance.metrics_unit},
@@ -3643,7 +3482,7 @@ def _fsync_directory(path: pathlib.Path) -> None:
 
 
 def _verify_profile_accounts(mapping: dict, *, allow_blank_marker: bool = False) -> None:
-    for role in ("vm", "proxy"):
+    for role in _profile_account_roles(mapping):
         record = mapping["accounts"][role]
         expected_home = (str(STATE_ROOT / mapping["name"] / "vm")
                          if role == "vm" else "/var/empty")
@@ -3651,6 +3490,22 @@ def _verify_profile_accounts(mapping: dict, *, allow_blank_marker: bool = False)
             record["name"], record["uid"], record["gid"], expected_home,
             _profile_account_marker(mapping["owner_uid"], mapping["name"], role),
             allow_blank_marker=allow_blank_marker)
+
+
+def _profile_account_roles(mapping: dict) -> tuple[str, ...]:
+    """Keep pre-workspace-account v2 profiles readable/removable without migration."""
+    accounts = mapping.get("accounts")
+    if not isinstance(accounts, dict) or set(accounts) not in (
+            {"vm", "proxy"}, {"vm", "proxy", "workspace"}):
+        raise Refused("profile account inventory is malformed")
+    return tuple(role for role in ("vm", "proxy", "workspace") if role in accounts)
+
+
+def _require_recorded_workspace_account(mapping: dict) -> None:
+    if "workspace" not in _profile_account_roles(mapping):
+        raise Refused(
+            "legacy profile has no recorded workspace service identity; "
+            "workspace start/reassignment is disabled without migrating its mapping")
 
 
 def _verify_reset_layout(mapping: dict, instance) -> None:
@@ -3833,7 +3688,7 @@ def _remove_phase_order(mapping: dict, instance, specs: list[dict]) -> list[str]
         phases.extend((f"state-moving-{key}", f"state-moved-{key}",
                        f"state-retiring-{key}", f"state-retired-{key}"))
     phases.extend(("state-directories-removing", "state-removed"))
-    for role in ("vm", "proxy"):
+    for role in _profile_account_roles(mapping):
         phases.extend((f"account-marking-{role}", f"account-marked-{role}",
                        f"account-removing-{role}-user", f"account-removed-{role}-user",
                        f"account-removing-{role}-group", f"account-removed-{role}-group"))
@@ -4683,7 +4538,7 @@ def _remove_service_group(mapping: dict, role: str) -> None:
 
 
 def _remove_account_absent(mapping: dict) -> None:
-    for role in ("vm", "proxy"):
+    for role in _profile_account_roles(mapping):
         record = mapping["accounts"][role]
         try:
             pwd.getpwnam(record["name"])
@@ -4774,7 +4629,8 @@ def _remove_profile_components(core, mapping: dict, instance) -> dict:
         core, mapping, order, "state-directories-removing", "state-removed",
         lambda: _remove_state_directories(mapping, instance, stage))
 
-    for role in ("vm", "proxy"):
+    account_roles = _profile_account_roles(mapping)
+    for role in account_roles:
         mapping = _remove_run_step(
             core, mapping, order, f"account-marking-{role}", f"account-marked-{role}",
             lambda role=role: _mark_removal_account(mapping, instance, role))
@@ -4788,7 +4644,8 @@ def _remove_profile_components(core, mapping: dict, instance) -> dict:
             lambda role=role: _remove_service_group(mapping, role))
     _remove_account_absent(mapping)
     mapping = _remove_run_step(
-        core, mapping, order, "account-removed-proxy-group", "accounts-removed", lambda: None)
+        core, mapping, order, f"account-removed-{account_roles[-1]}-group",
+        "accounts-removed", lambda: None)
     return mapping
 
 
@@ -5424,6 +5281,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         instance.workspace_unit, instance.metrics_unit)}
     vm_state = unit_states[instance.vm_unit]
     if operation == "up":
+        _require_recorded_workspace_account(mapping)
         if any(state not in ("inactive", "failed") for state in unit_states.values()):
             raise Refused("named profile services are active or transitioning")
         mapping, instance = _prepare_profile_workspace(
@@ -5735,7 +5593,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if (len(argv) == 3 and argv[0] == "service"
                     and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics", "metrics-ready",
-                                   "workspace-check", "workspace-socket-ready")
+                                    "workspace", "workspace-socket-ready")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 if argv[1] == "qemu":
                     _service_qemu(argv[2])
@@ -5749,8 +5607,8 @@ def main(argv: list[str] | None = None) -> int:
                 if argv[1] == "metrics-ready":
                     _service_metrics_ready(argv[2])
                     return 0
-                if argv[1] == "workspace-check":
-                    _service_workspace_check(argv[2])
+                if argv[1] == "workspace":
+                    _service_workspace(argv[2])
                     return 0
                 if argv[1] == "workspace-socket-ready":
                     _service_workspace_socket_ready(argv[2])

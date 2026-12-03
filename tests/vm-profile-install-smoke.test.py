@@ -514,6 +514,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         vm_gid = os.getgid()
         instance = SimpleNamespace(
             kind="profile", runtime_sha=self.sha, owner_uid=owner_uid, vm_gid=vm_gid,
+            workspace_user="lmw-ci-profile",
             workspace_unit="little-mester-ci-profile-workspace.service")
         mapping = {
             "state": "ready", "owner_uid": owner_uid,
@@ -538,6 +539,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             policy = original_workspace_policy(profile)
             policy.verify_profile_share = lambda *_args, **_kwargs: None
             policy._mount_context = lambda _path: {"is_exact_mountpoint": True}
+            policy.bootstrap_workspace = mock.Mock()
             return policy
 
         runtime_directory_info = os.stat_result((
@@ -568,14 +570,15 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                   mock.patch.object(helper, "_verify_profile_accounts"),
                   mock.patch.object(helper, "_verify_profile_virtiofs_root"),
                   mock.patch.object(helper, "_verify_unit_bytes"),
-                  mock.patch.object(helper, "_verify_workspace_root_directory_start_only"),
+                   mock.patch.object(helper, "_verify_workspace_root_directory_start_only", create=True),
                   mock.patch.object(helper, "_expected_unit_text", return_value=b""),
                   mock.patch.object(helper, "_verify_workspace_dropin"),
                   mock.patch.object(helper, "_expected_workspace_dropin", return_value=b""),
                   mock.patch.object(helper, "_workspace_policy",
                                     side_effect=prestart_workspace_policy)):
                 self.assertEqual(
-                    helper.main(["service", "workspace-check", "ci-profile"]), 0)
+                    helper.main(["service", "workspace" if hasattr(helper, "_service_workspace")
+                                 else "workspace-check", "ci-profile"]), 0)
                 self.assertTrue(sys.dont_write_bytecode)
 
                 # A separate systemd command starts a fresh interpreter. Reset

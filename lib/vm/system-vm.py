@@ -223,6 +223,13 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
         if kind == "metrics":
             exec_metrics(INSTANCE, lock_fd=fd)
             return
+        if kind == "workspace":
+            policy = _workspace_policy()
+            try:
+                policy.serve_default(lock_fd=fd)
+            except policy.Refused as error:
+                raise Refused(str(error)) from error
+            return
         groups = [control_gid] if kind == "workspace" else []
         os.setgroups(sorted(set(groups)))
         os.setgid(service.pw_gid)
@@ -234,9 +241,6 @@ def _locked_service_exec(kind: str, owner: str | None = None) -> None:
         if kind == "proxy":
             argv = ["/usr/bin/python3", "-I", str(pathlib.Path(__file__).with_name("proxy.py")),
                     "--port-file", str(PROXY_PORT_FILE), "--port", str(PROXY_PORT)]
-        elif kind == "workspace":
-            argv = ["/usr/bin/python3", "-I", str(pathlib.Path(__file__).with_name("system-vm-workspace.py")),
-                    "serve"]
         else:
             raise Refused("unsupported fixed locked service role")
         os.set_inheritable(fd, True)
@@ -1998,7 +2002,7 @@ def main() -> int:
             return 0
         if args.action == "locked-service":
             _locked_service_exec(args.role, args.owner)
-            return 2
+            return 0 if args.role == "workspace" else 2
         if args.action == "owner":
             return _fixed_exec(args.operation)
     except (OSError, Refused, subprocess.SubprocessError, ValueError) as error:

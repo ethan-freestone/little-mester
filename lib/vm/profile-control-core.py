@@ -140,7 +140,8 @@ def mapping_schema() -> dict:
                 "memory_mib": {"type": "integer", "minimum": 256, "maximum": 65536},
                 "ssh_port": {"type": "integer", "minimum": 22223, "maximum": 23220},
             }, ("cpus", "memory_mib", "ssh_port")),
-            "accounts": _object({"vm": identity, "proxy": identity}, ("vm", "proxy")),
+            "accounts": _object({"vm": identity, "proxy": identity, "workspace": identity},
+                                ("vm", "proxy")),
             "units": _object({
                 "vm": {"type": "string", "pattern": r"^[A-Za-z0-9_.@:-]+\.service$"},
                 "proxy": {"type": "string", "pattern": r"^[A-Za-z0-9_.@:-]+\.service$"},
@@ -253,16 +254,22 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
     if (ssh_port - 22223) % 3:
         raise Refused("profile SSH port is not the start of a reserved three-port block")
 
-    accounts = _exact_object(record["accounts"], {"vm", "proxy"}, "accounts")
-    for role in ("vm", "proxy"):
+    accounts = record["accounts"]
+    if (not isinstance(accounts, dict)
+            or set(accounts) not in ({"vm", "proxy"}, {"vm", "proxy", "workspace"})):
+        raise Refused("profile mapping accounts has an unknown or missing field")
+    account_roles = ("vm", "proxy", "workspace") if "workspace" in accounts else ("vm", "proxy")
+    for role in account_roles:
         identity = _exact_object(accounts[role], {"name", "uid", "gid"}, f"{role} account")
         if not isinstance(identity["name"], str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}",
                                                                        identity["name"]):
             raise Refused(f"profile {role} account name is invalid")
         _integer(identity["uid"], 1, 999, f"{role} UID")
         _integer(identity["gid"], 1, 999, f"{role} GID")
-    if accounts["vm"]["uid"] == accounts["proxy"]["uid"] or accounts["vm"]["gid"] == accounts["proxy"]["gid"]:
-        raise Refused("profile VM and proxy OS identities must be distinct")
+    if (len({account["uid"] for account in accounts.values()}) != len(account_roles)
+            or len({account["gid"] for account in accounts.values()}) != len(account_roles)
+            or record["owner_uid"] in {account["uid"] for account in accounts.values()}):
+        raise Refused("profile service OS identities must be distinct from each other and owner")
 
     units = _exact_object(record["units"], {"vm", "proxy", "workspace", "metrics"}, "units")
     if any(not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit)
@@ -414,6 +421,8 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
             runtime_sha=record["runtime"]["sha"],
             vm_uid=accounts["vm"]["uid"], vm_gid=accounts["vm"]["gid"],
             proxy_uid=accounts["proxy"]["uid"], proxy_gid=accounts["proxy"]["gid"],
+            workspace_uid=(accounts["workspace"]["uid"] if "workspace" in accounts else None),
+            workspace_gid=(accounts["workspace"]["gid"] if "workspace" in accounts else None),
             base_source_sha256=record["base"]["source_sha256"],
             base_manifest_sha256=record["base"]["manifest_sha256"],
             ssh_port=record["resources"]["ssh_port"],
@@ -429,6 +438,8 @@ def instance_from_mapping(value: object, *, expected_name: str | None = None,
         "vm_unit": units["vm"], "proxy_unit": units["proxy"],
         "workspace_unit": units["workspace"], "metrics_unit": units["metrics"],
     }
+    if "workspace" in accounts:
+        expected["workspace_user"] = accounts["workspace"]["name"]
     for field, value in expected.items():
             if getattr(instance, field) != value:
                 raise Refused(f"profile mapping {field.replace('_', ' ')} is not its derived identity")

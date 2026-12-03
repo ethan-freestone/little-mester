@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Unprivileged shared minimal-root contract tests (no mounts or devices)."""
+import ast
+import hashlib
+import importlib.util
+import json
+import pathlib
+import stat
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+SOURCE = pathlib.Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("runtime_root_tests", SOURCE / "lib/vm/runtime-root.py")
+verifier = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verifier)
+
+
+class RuntimeRootTests(unittest.TestCase):
+    def setUp(self):
+        self.entries = [{"path": path, "type": "directory", "mode": 0o555}
+                        for path in ("/dev", "/etc", "/proc", "/run", "/tmp", "/usr",
+                                     "/usr/bin", "/workspace", "/run/profile")]
+        self.payloads = {verifier.RECIPE: (SOURCE / "lib/vm/profile-virtiofs-root.json").read_bytes()}
+        for path in ("/usr/bin/virtiofsd", "/usr/bin/newuidmap", "/usr/bin/newgidmap"):
+            payload = path.encode()
+            self.payloads[verifier.ROOT / path[1:]] = payload
+            self.entries.append({"path": path, "type": "file", "mode": 0o555,
+                                 "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()})
+        self.entries.append({"path": "/dev/null", "type": "character-device", "mode": 0o666,
+                             "major": 1, "minor": 3})
+
+    def verify(self):
+        manifest = {"schema_version": 1, "recipe_sha256": verifier.RECIPE_SHA256,
+                    "entries": self.entries}
+        self.payloads[verifier.ROOT / "manifest.json"] = json.dumps(manifest).encode()
+        rows = {verifier.ROOT / row["path"][1:]: row for row in self.entries}
+        def info(path):
+            row = rows.get(pathlib.Path(path), {"type": "directory", "mode": 0o555})
+            kind = {"directory": stat.S_IFDIR, "file": stat.S_IFREG,
+                    "character-device": stat.S_IFCHR}[row["type"]]
+            return SimpleNamespace(st_mode=kind | row["mode"], st_uid=0, st_gid=0,
+                                   st_size=row.get("size", 0), st_rdev=verifier.os.makedev(1, 3))
+        tree = {}
+        for path, row in rows.items():
+            directories, files = tree.setdefault(path.parent, ([], []))
+            (directories if row["type"] == "directory" else files).append(path.name)
+        walk = [(str(path), dirs, files) for path, (dirs, files) in tree.items()]
+        with (mock.patch.object(verifier, "_read", side_effect=lambda path, *_: self.payloads[path]),
+              mock.patch.object(verifier.os, "lstat", side_effect=info),
+              mock.patch.object(verifier.os, "walk", return_value=walk)):
+            verifier.verify()
+
+    def test_fresh_shared_root_needs_no_owner_helper(self):
+        self.verify()
+
+    def test_modified_recipe_or_file_and_missing_paths_are_refused(self):
+        recipe = self.payloads[verifier.RECIPE]
+        self.payloads[verifier.RECIPE] += b" "
+        with self.assertRaisesRegex(RuntimeError, "recipe"):
+            self.verify()
+        self.payloads[verifier.RECIPE] = recipe
+        executable = verifier.ROOT / "usr/bin/virtiofsd"
+        original = self.payloads[executable]
+        self.payloads[executable] = b"tampered"
+        with self.assertRaises(RuntimeError):
+            self.verify()
+        self.payloads[executable] = original
+        self.entries = [row for row in self.entries if row["path"] != "/run/profile"]
+        with self.assertRaisesRegex(RuntimeError, "directory"):
+            self.verify()
+
+    def test_default_install_builds_before_provision_and_workspace_imports_shared_api(self):
+        installer = ast.parse((SOURCE / "tools/vm-system-install").read_text())
+        inventory = next(node.value for node in installer.body if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == "FILES"
+                                 for target in node.targets))
+        files = ast.literal_eval(inventory)
+        self.assertEqual(files["lib/vm/runtime-root.py"],
+                         ("/usr/lib/little-mester-vm/runtime-root.py", 0o644))
+        self.assertEqual(files["lib/vm/profile-virtiofs-root.json"],
+                         (str(verifier.RECIPE), 0o644))
+        main = next(node for node in installer.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "main")
+        builds = [node.lineno for node in ast.walk(main) if isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Name) and node.func.id == "_install_profile_virtiofs_root"]
+        self.assertEqual(len(builds), 1)
+        provision = [node.lineno for node in ast.walk(main) if isinstance(node, ast.Constant)
+                     and node.value == "provision"]
+        self.assertEqual(len(provision), 1)
+        self.assertLess(builds[0], provision[0])
+        workspace = (SOURCE / "lib/vm/system-vm-workspace.py").read_text()
+        body = workspace.split("def _verify_runtime_root()", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn('"/usr/lib/little-mester-vm/runtime-root.py"', body)
+        self.assertNotIn("/usr/libexec/little-mester-vm/profile-control", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

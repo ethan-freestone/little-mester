@@ -34,6 +34,7 @@ class InstanceDescriptorTests(unittest.TestCase):
         self.assertEqual(instance.name, "little-mester-system-vm")
         self.assertEqual(instance.vm_user, "lm-vm")
         self.assertEqual(instance.proxy_user, "lm-vm-proxy")
+        self.assertEqual(instance.workspace_user, "lm-vm-workspace")
         self.assertEqual(instance.state_root, pathlib.Path("/var/lib/little-mester-vm"))
         self.assertEqual(instance.config_root, pathlib.Path("/etc/little-mester-vm"))
         self.assertEqual(instance.disk, pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"))
@@ -81,6 +82,8 @@ class InstanceDescriptorTests(unittest.TestCase):
         other = self.profile(name="test", owner_uid=1001, ssh_port=22226,
                              vm_uid=410, vm_gid=411, proxy_uid=412, proxy_gid=413)
         self.assertNotEqual(first.vm_user, other.vm_user)
+        self.assertNotEqual(first.workspace_user, other.workspace_user)
+        self.assertEqual(len({first.vm_user, first.proxy_user, first.workspace_user}), 3)
         self.assertNotEqual(first.vm_unit, other.vm_unit)
         self.assertNotEqual(first.disk, other.disk)
         self.assertEqual(first.runtime_sha, "a" * 40)

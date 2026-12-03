@@ -64,6 +64,14 @@ class Instance:
     workspace_device: int | None
     workspace_inode: int | None
     workspace_mount_id: int | None
+    workspace_uid: int | None = None
+    workspace_gid: int | None = None
+
+    @property
+    def workspace_user(self) -> str:
+        if self.kind == "singleton":
+            return "lm-vm-workspace"
+        return "lmw-" + self.vm_user.removeprefix("lmv-")
 
     @property
     def qmp_socket(self) -> pathlib.Path:
@@ -125,8 +133,9 @@ class Instance:
                 base_source_sha256: str, base_manifest_sha256: str, ssh_port: int,
                 cpus: int = 2, memory_mib: int = 4096,
                 workspace_path: str | None = None, workspace_device: int | None = None,
-                workspace_inode: int | None = None,
-                workspace_mount_id: int | None = None) -> "Instance":
+                 workspace_inode: int | None = None,
+                 workspace_mount_id: int | None = None,
+                 workspace_uid: int = 3, workspace_gid: int = 3) -> "Instance":
         """Validate mapping values and derive every privileged path/name locally.
 
         The caller must first read and validate the protected mapping. Neither a
@@ -148,6 +157,14 @@ class Instance:
             raise InvalidInstance("profile service GID is outside its allowed range")
         if vm_uid == proxy_uid or vm_gid == proxy_gid:
             raise InvalidInstance("profile VM and proxy identities must be distinct")
+        if (workspace_uid is None) != (workspace_gid is None):
+            raise InvalidInstance("profile workspace identity must be complete or absent")
+        if workspace_uid is not None and (
+                type(workspace_uid) is not int or not 1 <= workspace_uid < 1000
+                or type(workspace_gid) is not int or not 1 <= workspace_gid < 1000
+                or workspace_uid in (vm_uid, proxy_uid, owner_uid)
+                or workspace_gid in (vm_gid, proxy_gid)):
+            raise InvalidInstance("profile workspace identity must be private and distinct")
         if not isinstance(runtime_sha, str) or not COMMIT_SHA.fullmatch(runtime_sha):
             raise InvalidInstance("profile runtime pin must be a complete lowercase commit SHA")
         if (not isinstance(base_source_sha256, str)
@@ -201,4 +218,5 @@ class Instance:
             metrics_unit=vm_unit.removesuffix(".service") + "-metrics.service",
             workspace_path=None if workspace_path is None else pathlib.Path(workspace_path),
             workspace_device=workspace_device, workspace_inode=workspace_inode,
-            workspace_mount_id=workspace_mount_id)
+            workspace_mount_id=workspace_mount_id,
+            workspace_uid=workspace_uid, workspace_gid=workspace_gid)

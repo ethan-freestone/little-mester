@@ -4,19 +4,26 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import fcntl
 import grp
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
 import pwd
 import re
+import select
+import signal
+import socket
 import secrets
 import stat
 import subprocess
 import sys
 import time
+import tempfile
 from dataclasses import dataclass
 
 
@@ -39,12 +46,85 @@ SOCKET_DIR = pathlib.Path("/run/little-mester-vm-workspace")
 SOCKET = SOCKET_DIR / "virtiofs.sock"
 SHARE_DIR = pathlib.Path("/run/little-mester-vm-workspace-share")
 VM_UNIT = "little-mester-vm.service"
+DEFAULT_UNITS = (
+    VM_UNIT, "little-mester-vm-proxy.service",
+    "little-mester-vm-workspace.service", "little-mester-vm-metrics.service",
+)
+CODE_UPDATE_LOCK = pathlib.Path("/etc/little-mester-vm/code-update.lock")
+CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress")
+CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
 VIRTIOFSD_CANDIDATES = (
     "/usr/bin/virtiofsd",
     "/usr/libexec/virtiofsd",
     "/usr/lib/qemu/virtiofsd",
     "/usr/lib/virtiofsd",
 )
+MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
+RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
+LISTENER_FD = 64
+# virtiofsd 1.10.1 main.rs::drop_capabilities(), with inode handles disabled.
+DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
+# Needed only until the daemon's chroot/capng initialization has completed.
+EXEC_CAPS = DAEMON_CAPS | {8, 18}  # SETPCAP, SYS_CHROOT
+BOOTSTRAP_CAP_NAMES = (
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
+
+
+@dataclass(frozen=True)
+class WorkspaceIdentityMaps:
+    """Exact parent-written map payloads for the reviewed bootstrap contract.
+
+    These are kernel uid_map/gid_map rows, not virtiofsd --uid-map/--gid-map
+    arguments. The daemon must enter chroot as namespace root, with no inherited
+    supplementary membership; mapping an ID does not grant group membership.
+    """
+
+    uid_map: str
+    gid_map: str
+
+
+def owner_secondary_gids(owner_gid: int, supplementary_gids: list[int] | tuple[int, ...]
+                         ) -> tuple[int, ...]:
+    """Validate and order an NSS snapshot without broadening or truncating it."""
+    if (type(owner_gid) is not int or not 0 <= owner_gid < 2**32 - 1
+            or not isinstance(supplementary_gids, (list, tuple))
+            or len(supplementary_gids) > 65536
+            or any(type(gid) is not int or not 0 <= gid < 2**32 - 1
+                   for gid in supplementary_gids)):
+        raise Refused("workspace owner supplementary GID snapshot is malformed")
+    secondary = tuple(sorted(set(supplementary_gids) - {owner_gid}))
+    if len(secondary) > MAX_OWNER_SUPPLEMENTARY_GROUPS:
+        raise Refused("workspace owner supplementary GID snapshot exceeds its fixed bound")
+    return secondary
+
+
+def workspace_identity_maps(*, service_uid: int, service_gid: int,
+                             owner_uid: int, owner_gid: int,
+                             supplementary_gids: list[int] | tuple[int, ...]
+                             ) -> WorkspaceIdentityMaps:
+    """Construct bounded singleton maps; never truncate or map host root UID.
+
+    Account allocation/private-account verification remains the caller's job.
+    Secondary inode GIDs must be mapped for scoped namespace DAC capabilities;
+    foreign-UID/group-only access and unmapped historical GIDs are unsupported.
+    This constructor does not change any host file metadata or group membership.
+    """
+    if (type(service_uid) is not int or not 1 <= service_uid < 1000
+            or type(service_gid) is not int or not 1 <= service_gid < 1000
+            or type(owner_uid) is not int or not 1 <= owner_uid < 2**32 - 1
+            or type(owner_gid) is not int or not 0 <= owner_gid < 2**32 - 1
+            or service_uid == owner_uid or service_gid == owner_gid):
+        raise Refused("workspace namespace service/owner identities are invalid or overlap")
+    secondary = owner_secondary_gids(owner_gid, supplementary_gids)
+    if service_gid in secondary:
+        raise Refused("workspace service GID must not belong to the owner")
+    uid_rows = ((0, service_uid), (1000, owner_uid))
+    gid_rows = ((0, service_gid), (1000, owner_gid),
+                *((1001 + index, gid) for index, gid in enumerate(secondary)))
+    return WorkspaceIdentityMaps(
+        uid_map="".join(f"{inside} {outside} 1\n" for inside, outside in uid_rows),
+        gid_map="".join(f"{inside} {outside} 1\n" for inside, outside in gid_rows))
 
 
 def _inside(path: pathlib.Path, parent: pathlib.Path) -> bool:
@@ -608,7 +688,7 @@ def _restore_workspace_pair(assignment_path: pathlib.Path, dropin_path: pathlib.
     if (current_dropin not in (dropin, previous_dropin)
             or current_assignment not in (assignment, previous_assignment)):
         raise Refused(
-            "workspace configuration changed during rollback; preserving both files for recovery")
+                "workspace configuration changed during rollback; preserving both files for recovery")
 
     if current_dropin == dropin:
         if previous_dropin is None:
@@ -625,6 +705,135 @@ def _restore_workspace_pair(assignment_path: pathlib.Path, dropin_path: pathlib.
                               mode=0o640, group=control_gid, replace=True)
 
 
+def _default_unit_state(unit: str) -> dict[str, str]:
+    if unit not in DEFAULT_UNITS:
+        raise Refused("default workspace lifecycle unit is outside its fixed set")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager",
+             "--property=LoadState", "--property=ActiveState", "--property=MainPID",
+             "--property=ControlGroup", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("default workspace lifecycle state is unavailable") from error
+    if result.returncode:
+        raise Refused("default workspace lifecycle state query failed")
+    values = {}
+    for line in result.stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in values:
+            raise Refused("default workspace lifecycle state is ambiguous")
+        values[key] = value
+    if (values.get("LoadState") != "loaded"
+            or values.get("ActiveState") not in ("active", "activating", "deactivating",
+                                                  "failed", "inactive")
+            or re.fullmatch(r"[0-9]{1,10}", values.get("MainPID", "")) is None):
+        raise Refused("default workspace lifecycle state is malformed or unsupported")
+    group = values.get("ControlGroup", "")
+    if group:
+        path = pathlib.PurePosixPath(group)
+        if (not path.is_absolute() or ".." in path.parts or "//" in group
+                or not path.is_relative_to(pathlib.PurePosixPath("/system.slice"))):
+            raise Refused("default workspace service cgroup is outside the fixed system slice")
+    return values
+
+
+def _take_default_reassignment_lock(control_gid: int) -> int:
+    try:
+        fd = os.open(CODE_UPDATE_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != control_gid
+                or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("default workspace lifecycle lock has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("default workspace reassignment raced another VM lifecycle operation") from error
+        if CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink():
+            raise Refused("default workspace reassignment is blocked by an incomplete code update")
+        return fd
+    except BaseException:
+        if "fd" in locals():
+            os.close(fd)
+        raise
+
+
+def _require_empty_default_cgroup(raw_group: str, *, unit: str) -> None:
+    if unit not in DEFAULT_UNITS:
+        raise Refused("default workspace cgroup check is outside its fixed unit set")
+    group = pathlib.PurePosixPath(raw_group)
+    if (not group.is_absolute() or ".." in group.parts
+            or not group.is_relative_to(pathlib.PurePosixPath("/system.slice"))):
+        raise Refused("default workspace cgroup path is unsafe")
+    path = CGROUP_ROOT / str(group).lstrip("/")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise Refused("default workspace cgroup is unavailable") from error
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise Refused("default workspace cgroup path is not a real directory")
+    if _cgroup_members(str(group)):
+        raise Refused(f"default workspace cgroup still has processes: {unit}")
+
+
+def _require_no_default_unit_jobs() -> None:
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager", "--plain"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("default workspace systemd job state is unavailable") from error
+    if result.returncode:
+        raise Refused("default workspace systemd job query failed")
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if not fields or line.strip() == "No jobs running.":
+            continue
+        if len(fields) < 4 or not fields[0].isdecimal():
+            raise Refused("default workspace systemd job output is malformed")
+        if fields[1] in DEFAULT_UNITS:
+            raise Refused("default workspace unit still has a pending systemd job")
+
+
+def _revoke_default_workspace_access() -> int:
+    """Stop all default consumers, then hold the lifecycle lock through publication."""
+    before = {unit: _default_unit_state(unit) for unit in DEFAULT_UNITS}
+    try:
+        stopped = subprocess.run(
+            ["/usr/bin/systemctl", "stop", *DEFAULT_UNITS],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("default workspace consumers could not be stopped") from error
+    if stopped.returncode:
+        raise Refused("default workspace consumers could not be stopped")
+
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    lock_fd = _take_default_reassignment_lock(control_gid)
+    try:
+        after = {unit: _default_unit_state(unit) for unit in DEFAULT_UNITS}
+        for unit in DEFAULT_UNITS:
+            state = after[unit]
+            if state["ActiveState"] not in ("inactive", "failed") or state["MainPID"] != "0":
+                raise Refused(f"default workspace stop left a live consumer: {unit}")
+            captured = {f"/system.slice/{unit}", before[unit].get("ControlGroup", ""),
+                        state.get("ControlGroup", "")} - {""}
+            for group in sorted(captured):
+                _require_empty_default_cgroup(group, unit=unit)
+        _require_no_default_unit_jobs()
+        return lock_fd
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+
 def configure(raw_path: str, repository: pathlib.Path, *, owner_uid: int,
               unsafe_recurse: bool, reassign: bool) -> Workspace:
     if os.geteuid() != 0:
@@ -638,20 +847,13 @@ def configure(raw_path: str, repository: pathlib.Path, *, owner_uid: int,
         raise Refused("root cannot be the workspace owner")
     lock_path = pathlib.Path("/run/little-mester-vm-workspace-config.lock")
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lifecycle_lock_fd = None
     try:
         lock_info = os.fstat(lock_fd)
         if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0
                 or stat.S_IMODE(lock_info.st_mode) != 0o600 or lock_info.st_nlink != 1):
             raise Refused("workspace configuration lock has unsafe metadata")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        for unit in (VM_UNIT, "little-mester-vm-proxy.service",
-                     "little-mester-vm-workspace.service", "little-mester-vm-metrics.service"):
-            state = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState",
-                                    "--value", unit], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   text=True, check=False)
-            if state.returncode or state.stdout.strip() not in ("inactive", "failed"):
-                raise Refused("workspace cannot be assigned or changed unless both fixed services are stopped")
         home = pathlib.Path(owner.pw_dir)
         workspace = validate_workspace(
             raw_path, uid=owner_uid, home=home, repository=repository,
@@ -669,6 +871,13 @@ def configure(raw_path: str, repository: pathlib.Path, *, owner_uid: int,
         if previous is not None and previous != workspace and not reassign:
             raise Refused("workspace is already assigned; use explicit --reassign while the VM is stopped")
         if previous == workspace:
+            for unit in DEFAULT_UNITS:
+                state = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState",
+                                        "--value", unit], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       text=True, check=False)
+                if state.returncode or state.stdout.strip() not in ("inactive", "failed"):
+                    raise Refused("workspace configuration can only be checked while fixed services are stopped")
             try:
                 if DROPIN.read_bytes() != _systemd_bind_path(workspace.path).encode("utf-8"):
                     raise Refused("workspace assignment and systemd bind configuration disagree")
@@ -677,6 +886,7 @@ def configure(raw_path: str, repository: pathlib.Path, *, owner_uid: int,
             return workspace
         rendered = _systemd_bind_path(workspace.path).encode("utf-8")
         assignment = (json.dumps(_payload(workspace), sort_keys=True, separators=(",", ":")) + "\n").encode()
+        lifecycle_lock_fd = _revoke_default_workspace_access()
         previous_assignment_bytes = ASSIGNMENT.read_bytes() if previous is not None else None
         if previous is None:
             try:
@@ -724,7 +934,11 @@ def configure(raw_path: str, repository: pathlib.Path, *, owner_uid: int,
             raise primary_error
         return workspace
     finally:
-        os.close(lock_fd)
+        try:
+            if lifecycle_lock_fd is not None:
+                os.close(lifecycle_lock_fd)
+        finally:
+            os.close(lock_fd)
 
 
 def fix_socket_permissions() -> None:
@@ -850,31 +1064,522 @@ def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str
     return f"observed {_path_metadata(socket_dir)} {_path_metadata(socket_path)}"
 
 
-def build_virtiofsd_argv(executable: str, *, uid: int, gid: int,
-                         socket_path: pathlib.Path = SOCKET,
-                         shared_dir: pathlib.Path = SHARE_DIR,
-                         socket_group: str | None = "lm-vm-control") -> list[str]:
-    """Render the shared virtiofsd invocation.
+def build_virtiofsd_argv() -> list[str]:
+    """Only the bootstrap may launch the protected, already mapped daemon."""
+    return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
+            "--shared-dir", "/workspace", "--sandbox", "chroot",
+            "--no-announce-submounts", "--inode-file-handles=never"]
 
-    ``None`` preserves the socket directory's setgid-inherited group instead
-    of asking virtiofsd to resolve/set a group inside a private user namespace.
+
+def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
+                      owner_uid: int, socket_gid: int,
+                      staging_parent: str = "/run") -> None:
+    """Prepare metadata privately, then publish without replacing any evidence.
+
+    The destination is owner writable. Never perform a privileged metadata
+    operation through it: even a non-symlink replacement can be a hardlink.
+    Staging must be on the same filesystem and beneath a trusted root parent.
     """
-    if (executable not in VIRTIOFSD_CANDIDATES or type(uid) is not int or uid <= 0
-            or type(gid) is not int or gid < 0
-            or (socket_group is not None and (not isinstance(socket_group, str)
-                or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", socket_group)))):
-        raise Refused("virtiofsd executable or fixed identity mapping is invalid")
-    for path in (socket_path, shared_dir):
-        if (not isinstance(path, pathlib.Path) or not path.is_absolute()
-                or any(character in str(path) for character in ("\0", "\n", "\r", ","))):
-            raise Refused("virtiofsd socket/share path is outside its fixed absolute-path policy")
-    argv = [executable, "--socket-path", str(socket_path)]
-    if socket_group is not None:
-        argv.extend(("--socket-group", socket_group))
-    argv.extend(("--shared-dir", str(shared_dir), "--sandbox", "namespace",
-                 "--no-announce-submounts", f"--uid-map=:1000:{uid}:1:",
-                 f"--gid-map=:1000:{gid}:1:"))
-    return argv
+    parent = os.lstat(staging_parent)
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+            or parent.st_mode & 0o022):
+        raise Refused("workspace socket staging parent is not protected")
+    with tempfile.TemporaryDirectory(prefix=".lm-vfs-", dir=staging_parent) as raw:
+        staged = pathlib.Path(raw) / "socket"
+        listener.bind(str(staged))
+        info = os.lstat(staged)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_nlink != 1:
+            raise Refused("workspace staged listener has unexpected identity")
+        os.chown(staged, owner_uid, socket_gid, follow_symlinks=False)
+        os.chmod(staged, 0o660, follow_symlinks=False)
+        listener.listen(1)
+        # link is atomic, refuses an existing endpoint, and preserves the bound
+        # inode. Cleanup touches only private staging, never the public path.
+        os.link(staged, path, follow_symlinks=False)
+        os.unlink(staged)
+
+
+def _syscall(name: str, *args) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if getattr(libc, name)(*args) != 0:
+        error = ctypes.get_errno()
+        raise Refused(f"workspace bootstrap {name} failed (errno={error})")
+
+
+def _mount(source: str | None, target: pathlib.Path, kind: str | None, flags: int) -> None:
+    _syscall("mount", None if source is None else os.fsencode(source),
+             os.fsencode(target), None if kind is None else kind.encode("ascii"),
+             ctypes.c_ulong(flags), None)
+
+
+def _pipe_line(fd: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < 64:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], max(0, remaining))[0]:
+            raise Refused("workspace namespace handoff timed out")
+        block = os.read(fd, 1)
+        if not block:
+            raise Refused("workspace namespace handoff ended before completion")
+        data.extend(block)
+        if block == b"\n":
+            return bytes(data)
+    raise Refused("workspace namespace handoff message exceeds its bound")
+
+
+def _close_except(keep: set[int]) -> None:
+    """No directory, namespace, workspace, or bootstrap pipe FD survives exec."""
+    # This enumeration must occur against our fresh PID-namespace procfs.
+    for raw in os.listdir("/proc/self/fd"):
+        fd = int(raw)
+        if fd not in keep:
+            try:
+                os.close(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+
+
+def _exec_capabilities() -> None:
+    """Drop mount/network/setup powers in the child userns before daemon exec."""
+    last = int(pathlib.Path("/proc/sys/kernel/cap_last_cap").read_text().strip())
+    if not 31 <= last <= 63:
+        raise Refused("workspace capability ABI exceeds its fixed bound")
+    for cap in range(last + 1):
+        if cap not in EXEC_CAPS:
+            _syscall("prctl", 24, cap, 0, 0, 0)  # PR_CAPBSET_DROP
+    class Header(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+    class Data(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                    ("inheritable", ctypes.c_uint32)]
+    mask = sum(1 << cap for cap in EXEC_CAPS)
+    header = Header(0x20080522, 0)
+    data = (Data * 2)(Data(mask & 0xffffffff, mask & 0xffffffff, 0),
+                      Data(mask >> 32, mask >> 32, 0))
+    _syscall("capset", ctypes.byref(header), ctypes.byref(data))
+    _syscall("prctl", 38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+
+
+def _private_service_account(name: str, owner_uid: int) -> pwd.struct_passwd:
+    try:
+        user = pwd.getpwnam(name)
+        group = grp.getgrnam(name)
+        if (not 1 <= user.pw_uid < 1000 or not 1 <= user.pw_gid < 1000
+                or user.pw_uid == owner_uid or group.gr_gid != user.pw_gid
+                or pwd.getpwuid(user.pw_uid).pw_name != name
+                or grp.getgrgid(user.pw_gid).gr_name != name
+                or user.pw_dir != "/var/empty" or user.pw_shell != "/usr/sbin/nologin"
+                or group.gr_mem or set(os.getgrouplist(name, user.pw_gid)) != {user.pw_gid}
+                or [u.pw_name for u in pwd.getpwall() if u.pw_gid == user.pw_gid] != [name]
+                or [u.pw_name for u in pwd.getpwall() if u.pw_uid == user.pw_uid] != [name]
+                or any(name in g.gr_mem for g in grp.getgrall())):
+            raise Refused("workspace service account is not private and dedicated")
+    except (KeyError, OSError) as error:
+        raise Refused("workspace service account is unavailable") from error
+    return user
+
+
+def _require_unused_service_uid(uid: int) -> None:
+    entries = os.listdir("/proc")
+    if len(entries) > 131072:
+        raise Refused("workspace process inventory exceeds its fixed bound")
+    for entry in entries:
+        if not entry.isdecimal():
+            continue
+        try:
+            status = (pathlib.Path("/proc") / entry / "status").read_text()
+        except FileNotFoundError:
+            continue  # a process exited during the bounded snapshot
+        for line in status.splitlines():
+            if line.startswith("Uid:") and uid in map(int, line.split()[1:]):
+                raise Refused("workspace service identity already has a live process")
+
+
+def _cgroup_members(raw_group: str) -> set[int]:
+    group = pathlib.PurePosixPath(raw_group)
+    if not group.is_absolute() or group == pathlib.PurePosixPath("/") or ".." in group.parts:
+        raise Refused("workspace bootstrap cgroup path is unsafe")
+    root = pathlib.Path("/sys/fs/cgroup") / str(group).lstrip("/")
+    count = 0
+    members: set[int] = set()
+    for current, directories, _files in os.walk(root, followlinks=False):
+        count += 1
+        if count > 4096 or any((pathlib.Path(current) / name).is_symlink() for name in directories):
+            raise Refused("workspace bootstrap cgroup tree is unsafe or exceeds its bound")
+        fd = os.open(pathlib.Path(current) / "cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            payload = os.read(fd, 1024 * 1024 + 1)
+        finally:
+            os.close(fd)
+        if len(payload) > 1024 * 1024:
+            raise Refused("workspace cgroup process inventory exceeds its fixed bound")
+        members.update(int(value) for value in payload.split())
+    if not count:
+        raise Refused("workspace bootstrap cgroup is unavailable")
+    return members
+
+
+def _require_bootstrap_only_cgroup() -> None:
+    raw = pathlib.Path("/proc/self/cgroup").read_text().strip()
+    if not raw.startswith("0::/") or "\n" in raw:
+        raise Refused("workspace bootstrap requires a unified service cgroup")
+    if _cgroup_members(raw[3:]) != {os.getpid()}:
+        raise Refused("workspace bootstrap cgroup still contains old holders")
+
+
+def _verify_runtime_root() -> None:
+    # The shared verifier is installed before owner enrollment is available.
+    path = "/usr/lib/little-mester-vm/runtime-root.py"
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("workspace_root_verifier", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None or spec.loader is None:
+        raise Refused("workspace runtime-root verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        module.verify()
+    except (OSError, ValueError, RuntimeError) as error:
+        raise Refused(str(error)) from error
+    executable = RUNTIME_ROOT / "usr/bin/virtiofsd"
+    result = subprocess.run([str(executable), "--version"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, timeout=5, check=False)
+    if result.returncode or result.stdout.strip() != "virtiofsd 1.10.1":
+        raise Refused("workspace runtime requires the reviewed virtiofsd 1.10.1")
+
+
+def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
+    address = os.environ.get("NOTIFY_SOCKET", "")
+    if not address or address[0] not in ("/", "@"):
+        raise Refused("workspace bootstrap requires its systemd notify socket")
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.connect(address)
+        notify.sendall(f"MAINPID={pid}\nREADY=1".encode("ascii"))
+    # Do not exit until PID 1 acknowledges the replacement MainPID. This is a
+    # finite barrier against systemd processing our SIGCHLD before the notify
+    # datagram. It is not a supervisor or accept-loop readiness check.
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("workspace systemd MainPID acknowledgement timed out")
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=min(2, remaining), check=False)
+        if result.returncode == 0 and result.stdout.strip() == str(pid):
+            return
+        time.sleep(0.01)
+
+
+def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
+                         lock_fds: tuple[int, ...], ready_fd: int,
+                         release_fd: int, deadline: float) -> None:
+    # sandbox=chroot retains a proc-directory FD outside /workspace. A plain
+    # chroot here would let a compromised daemon walk its parents to the host
+    # root. Use the pinned sandbox.rs setup_mounts() pivot_root(".", ".") /
+    # detach pattern, but make the existing protected minimal root the mount-
+    # namespace root before the daemon performs its own workspace chroot.
+    numbers = {"x86_64": 155, "aarch64": 41}
+    number = numbers.get(os.uname().machine)
+    if number is None:
+        raise Refused("workspace pivot_root syscall ABI is unsupported on this host")
+    _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096)
+    _mount("proc", RUNTIME_ROOT / "proc", "proc", 1 | 2 | 4 | 8)
+    _mount(str(shared_dir), RUNTIME_ROOT / "workspace", None, 4096)
+    mounted = os.stat(RUNTIME_ROOT / "workspace")
+    if (mounted.st_dev, mounted.st_ino) != (device, inode):
+        raise Refused("workspace bind identity changed during namespace setup")
+    old_root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    new_root = os.open(RUNTIME_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fchdir(new_root)
+        _syscall("syscall", number, b".", b".")
+        os.fchdir(old_root)
+        _mount(None, pathlib.Path("."), None, 16384 | 524288)  # REC|SLAVE
+        _syscall("umount2", b".", 2)  # MNT_DETACH: no host mount parent remains
+        os.fchdir(new_root)
+    finally:
+        os.close(new_root)
+        os.close(old_root)
+    os.chdir("/")
+    for fd in lock_fds:
+        os.set_inheritable(fd, True)
+    _close_except({0, 1, 2, LISTENER_FD, ready_fd, release_fd, *lock_fds})
+    _exec_capabilities()
+    os.write(ready_fd, b"R\n")
+    if _pipe_line(release_fd, deadline) != b"E\n":
+        raise Refused("workspace exec release is malformed")
+    os.close(release_fd)
+    # ready_fd is CLOEXEC: EOF tells the host parent exec occurred.
+    os.execve("/usr/bin/virtiofsd", build_virtiofsd_argv(),
+              {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+    raise Refused("workspace daemon exec returned unexpectedly")
+
+
+def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
+                        owner_uid: int, socket_gid: int, service_name: str,
+                        device: int, inode: int, lock_fds: tuple[int, ...], unit: str) -> None:
+    """Finite root setup; only the mapped daemon remains in the unit cgroup.
+
+    The caller holds the lifecycle/code leases and verifies its exact unit and
+    protected assignment. Listener metadata retains the existing owner/VM
+    access contract; the daemon never opens its host socket directory.
+    """
+    if os.geteuid() != 0 or os.getuid() != 0:
+        raise Refused("workspace bootstrap must run as host root")
+    if (pathlib.Path("/proc/self/uid_map").read_text().split() != ["0", "0", "4294967295"]
+            or pathlib.Path("/proc/self/gid_map").read_text().split() != ["0", "0", "4294967295"]):
+        raise Refused("workspace bootstrap must begin in the host identity namespace")
+    if not os.environ.get("NOTIFY_SOCKET", "").startswith(("/", "@")):
+        raise Refused("workspace bootstrap requires its systemd notify socket")
+    if re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
+        raise Refused("workspace bootstrap unit identity is invalid")
+    if (type(lock_fds) is not tuple or not lock_fds or len(lock_fds) > 3
+            or len(set(lock_fds)) != len(lock_fds)
+            or any(type(fd) is not int or fd < 3 or fd == LISTENER_FD for fd in lock_fds)):
+        raise Refused("workspace bootstrap lifecycle descriptor allowlist is invalid")
+    for fd in lock_fds:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+            raise Refused("workspace lifecycle descriptor is not a protected regular lock")
+    owner = pwd.getpwuid(owner_uid)
+    service = _private_service_account(service_name, owner_uid)
+    _require_unused_service_uid(service.pw_uid)
+    _require_bootstrap_only_cgroup()
+    maps = workspace_identity_maps(
+        service_uid=service.pw_uid, service_gid=service.pw_gid,
+        owner_uid=owner_uid, owner_gid=owner.pw_gid,
+        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
+    verify_profile_share(shared_dir, device=device, inode=inode)
+    _verify_runtime_root()
+    directory = os.lstat(socket_dir)
+    if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
+            or directory.st_uid != owner_uid or directory.st_gid != socket_gid
+            or stat.S_IMODE(directory.st_mode) not in (0o2710, 0o750)):
+        raise Refused("workspace listener directory differs from its protected identity")
+    path = socket_dir / "virtiofs.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pipes: list[int] = []
+    child = None
+    pidfd = None
+    handed_off = False
+    owns_listener_fd = False
+    deadline = time.monotonic() + 12.0
+    try:
+        # Never unlink here: the locked caller must prove old holders dead and
+        # remove only its validated stale endpoint before this bootstrap.
+        _publish_listener(listener, path, owner_uid=owner_uid, socket_gid=socket_gid,
+                          staging_parent=f"/run/{unit.removesuffix('.service')}-staging")
+        # A fixed FD makes the production argv independently verifiable.
+        try:
+            os.fstat(LISTENER_FD)
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+        else:
+            raise Refused("workspace fixed listener descriptor is already occupied")
+        os.dup2(listener.fileno(), LISTENER_FD, inheritable=True)
+        owns_listener_fd = True
+        listener.close()
+        ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
+        release_r, release_w = os.pipe2(os.O_CLOEXEC)
+        pid_r, pid_w = os.pipe2(os.O_CLOEXEC)
+        pipes.extend((ready_r, ready_w, release_r, release_w, pid_r, pid_w))
+        child = os.fork()
+        if child == 0:
+            try:
+                for fd in (ready_r, release_w, pid_r):
+                    os.close(fd)
+                _syscall("unshare", 0x10000000)  # CLONE_NEWUSER, host-root maps it
+                os.write(ready_w, b"U\n")
+                if _pipe_line(release_r, deadline) != b"M\n":
+                    raise Refused("workspace map release is malformed")
+                os.setgroups([])
+                os.setresgid(0, 0, 0)
+                os.setresuid(0, 0, 0)
+                _syscall("unshare", 0x00020000 | 0x20000000 | 0x40000000)
+                _mount(None, pathlib.Path("/"), None, 16384 | 262144)  # REC|PRIVATE
+                pid1 = os.fork()
+                if pid1:
+                    os.write(pid_w, f"{pid1}\n".encode("ascii"))
+                    os._exit(0)
+                os.close(pid_w)
+                _exec_workspace_pid1(shared_dir=shared_dir, device=device, inode=inode,
+                                     lock_fds=lock_fds, ready_fd=ready_w,
+                                     release_fd=release_r, deadline=deadline)
+            except BaseException as error:
+                print(f"workspace namespace child refused: {error}", file=sys.stderr, flush=True)
+                os._exit(1)
+        for fd in (ready_w, release_r, pid_w):
+            os.close(fd)
+            pipes.remove(fd)
+        if _pipe_line(ready_r, deadline) != b"U\n":
+            raise Refused("workspace user namespace handshake is malformed")
+        proc = pathlib.Path("/proc") / str(child)
+        if (proc / "setgroups").read_text().strip() != "allow":
+            raise Refused("workspace namespace must retain setgroups=allow")
+        (proc / "uid_map").write_text(maps.uid_map, encoding="ascii")
+        (proc / "gid_map").write_text(maps.gid_map, encoding="ascii")
+        os.write(release_w, b"M\n")
+        raw_pid = _pipe_line(pid_r, deadline)
+        if re.fullmatch(rb"[1-9][0-9]{0,9}\n", raw_pid) is None:
+            raise Refused("workspace PID namespace handoff is malformed")
+        daemon_pid = int(raw_pid)
+        if _pipe_line(ready_r, deadline) != b"R\n":
+            raise Refused("workspace PID1 readiness handshake is malformed")
+        proc = pathlib.Path("/proc") / str(daemon_pid)
+        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+                      if ":" in line)
+        if (status.get("NSpid", "").split()[-1:] != ["1"]
+                or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
+                or (proc / "uid_map").read_text().split() != maps.uid_map.split()
+                or (proc / "gid_map").read_text().split() != maps.gid_map.split()
+                or (proc / "cgroup").read_bytes() != pathlib.Path("/proc/self/cgroup").read_bytes()):
+            raise Refused("workspace handoff did not identify the mapped PID1 in this cgroup")
+        pidfd = os.pidfd_open(daemon_pid, 0)
+        os.write(release_w, b"E\n")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([ready_r], [], [], max(0, remaining))[0]:
+            raise Refused("workspace daemon exec timed out")
+        if os.read(ready_r, 1):
+            raise Refused("workspace daemon exec handshake is malformed")
+        # The intermediate reports PID1 and exits without supervising it.
+        while True:
+            waited, result = os.waitpid(child, os.WNOHANG)
+            if waited:
+                child = None
+                break
+            if time.monotonic() >= deadline:
+                raise Refused("workspace namespace intermediate exit timed out")
+            time.sleep(0.01)
+        if result != 0:
+            raise Refused("workspace namespace intermediate did not exit cleanly")
+        if select.select([pidfd], [], [], 0)[0]:
+            raise Refused("workspace PID1 exited before its notify handoff")
+        _notify_mainpid(daemon_pid, unit, deadline)
+        handed_off = True
+    finally:
+        listener.close()
+        for fd in pipes:
+            os.close(fd)
+        if owns_listener_fd:
+            os.close(LISTENER_FD)
+        if pidfd is not None:
+            if not handed_off:
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.close(pidfd)
+        if child is not None:
+            # systemd KillMode=control-group handles PID1 and all descendants on
+            # a failed start. Do not leave a host-root supervisor behind.
+            try:
+                os.kill(child, 9)
+            except ProcessLookupError:
+                pass
+            os.waitpid(child, 0)
+
+
+def _accept_loop_log(unit: str, invocation_id: str, pid: int) -> bool:
+    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
+        raise Refused("workspace invocation identity is unavailable")
+    logs = subprocess.run(
+        ["/usr/bin/journalctl", "--no-pager", "--output=json", "--lines=128", "--unit", unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=3, check=False)
+    if logs.returncode or len(logs.stdout) > 1024 * 1024:
+        raise Refused("workspace readiness log is unavailable or oversized")
+    for line in logs.stdout.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(entry, dict) and entry.get("_PID") == str(pid)
+                and entry.get("_SYSTEMD_INVOCATION_ID") == invocation_id
+                and isinstance(entry.get("MESSAGE"), str)
+                and "Waiting for vhost-user socket connection" in entry["MESSAGE"]):
+            return True
+    return False
+
+
+def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
+                    device: int, inode: int) -> None:
+    """Independently prove post-exec confinement and the actual accept loop.
+
+    Never connect-probe the single-client listener. READY from the finite
+    bootstrap is only a MainPID handoff, not daemon readiness evidence.
+    """
+    if os.geteuid() != 0 or re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
+        raise Refused("workspace readiness requires its fixed root service entrypoint")
+    owner = pwd.getpwuid(owner_uid)
+    service = _private_service_account(service_name, owner_uid)
+    maps = workspace_identity_maps(
+        service_uid=service.pw_uid, service_gid=service.pw_gid,
+        owner_uid=owner_uid, owner_gid=owner.pw_gid,
+        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
+    properties = ("Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
+                  "InvocationID", "User", "Group", "PrivateUsers", "NoNewPrivileges",
+                  "CapabilityBoundingSet", "AmbientCapabilities")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager",
+         *(f"--property={key}" for key in properties), unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=5, check=False)
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "main"
+            or (state.get("ActiveState"), state.get("SubState")) not in
+            (("active", "running"), ("activating", "start-post"))
+            or state.get("User", "") not in ("", "root", "0")
+            or state.get("Group", "") not in ("", "root", "0")
+            or state.get("PrivateUsers") not in ("no", "false")
+            or state.get("NoNewPrivileges") != "yes"
+            or state.get("AmbientCapabilities", "")
+            or set(state.get("CapabilityBoundingSet", "").upper().split())
+            != set(BOOTSTRAP_CAP_NAMES.split())
+            or re.fullmatch(r"[1-9][0-9]{0,9}", state.get("MainPID", "")) is None
+            or re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is None):
+        raise Refused("workspace unit has unsafe notify, identity, or privilege state")
+    pid = int(state["MainPID"])
+    proc = pathlib.Path("/proc") / str(pid)
+    expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
+    deadline = time.monotonic() + 8.0
+    while True:
+        try:
+            argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
+            status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+                          if ":" in line)
+            root = os.stat(proc / "root")
+            namespaces = all(os.stat(proc / "ns" / ns).st_ino
+                             != os.stat(pathlib.Path("/proc/self/ns") / ns).st_ino
+                             for ns in ("user", "mnt", "pid", "net"))
+            if (argv == build_virtiofsd_argv() and (root.st_dev, root.st_ino) == (device, inode)
+                    and namespaces and status.get("NSpid", "").split()[-1:] == ["1"]
+                    and status.get("Uid", "").split() == [str(service.pw_uid)] * 4
+                    and status.get("Gid", "").split() == [str(service.pw_gid)] * 4
+                    and not status.get("Groups", "").split()
+                    and status.get("NoNewPrivs", "").strip() == "1"
+                    and status.get("Seccomp", "").strip() == "2"
+                    and all(int(status[key].strip(), 16) == expected_caps
+                            for key in ("CapEff", "CapPrm"))
+                    and all(int(status[key].strip(), 16) == 0 for key in ("CapInh", "CapAmb"))
+                    and int(status["CapBnd"].strip(), 16) & ~expected_caps == 0
+                    and (proc / "uid_map").read_text().split() == maps.uid_map.split()
+                    and (proc / "gid_map").read_text().split() == maps.gid_map.split()
+                    and (proc / "setgroups").read_text().strip() == "allow"
+                    and (proc / "cgroup").read_text().strip() == "0::" + state["ControlGroup"]
+                    and _cgroup_members(state["ControlGroup"]) <= {pid, os.getpid()}):
+                if _accept_loop_log(unit, state["InvocationID"], pid):
+                    return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # bounded retries while the pinned daemon completes its chroot
+        if time.monotonic() >= deadline:
+            raise Refused("workspace daemon did not prove confinement and accept-loop readiness")
+        time.sleep(0.05)
 
 
 def verify_profile_share(shared_dir: pathlib.Path, *, device: int, inode: int) -> None:
@@ -941,31 +1646,7 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
                       + _socket_metadata(socket_dir, socket_path))
 
 
-def serve_profile(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
-                  socket_group: str | None, uid: int, gid: int,
-                  device: int, inode: int) -> None:
-    if os.geteuid() != uid or os.getegid() != gid or os.getgroups():
-        raise Refused("profile workspace service identity is not isolated")
-    verify_profile_share(shared_dir, device=device, inode=inode)
-    executable = None
-    for candidate in VIRTIOFSD_CANDIDATES:
-        try:
-            info = os.lstat(candidate)
-        except FileNotFoundError:
-            continue
-        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0
-                and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
-                and os.access(candidate, os.X_OK)):
-            executable = candidate
-            break
-    if executable is None:
-        raise Refused("no protected virtiofsd executable exists at a supported fixed path")
-    os.execv(executable, build_virtiofsd_argv(
-        executable, uid=uid, gid=gid, socket_path=socket_dir / "virtiofs.sock",
-        shared_dir=shared_dir, socket_group=socket_group))
-
-
-def _serve() -> None:
+def serve_default(*, lock_fd: int) -> None:
     assignment_uid = assignment_owner_uid()
     workspace = read_assignment(ASSIGNMENT, uid=assignment_uid, verify_path=False)
     mount_text = _systemd_bind_path(workspace.path).encode()
@@ -976,21 +1657,19 @@ def _serve() -> None:
     dropin_matches = actual == mount_text
     _verify_bind_identity(workspace, SHARE_DIR, dropin_matches)
     reject_nested_mounts(_mountpoints())
-    executable = None
-    for candidate in VIRTIOFSD_CANDIDATES:
-        try:
-            info = os.lstat(candidate)
-        except FileNotFoundError:
-            continue
-        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0
-                and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
-                and os.access(candidate, os.X_OK)):
-            executable = candidate
-            break
-    if executable is None:
-        raise Refused("no protected virtiofsd executable exists at a supported fixed path")
-    owner = pwd.getpwuid(assignment_uid)
-    os.execv(executable, build_virtiofsd_argv(executable, uid=owner.pw_uid, gid=owner.pw_gid))
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    directory = os.lstat(SOCKET_DIR)
+    if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
+            or stat.S_IMODE(directory.st_mode) != 0o750
+            or (directory.st_uid, directory.st_gid) not in
+            ((0, 0), (assignment_uid, control_gid))):
+        raise Refused("default workspace runtime directory has unsafe metadata")
+    os.chown(SOCKET_DIR, assignment_uid, control_gid, follow_symlinks=False)
+    bootstrap_workspace(
+        shared_dir=SHARE_DIR, socket_dir=SOCKET_DIR,
+        owner_uid=assignment_uid, socket_gid=control_gid,
+        service_name="lm-vm-workspace", device=workspace.identity[0],
+        inode=workspace.identity[1], lock_fds=(lock_fd,), unit="little-mester-vm-workspace.service")
 
 
 def main() -> int:
@@ -1002,18 +1681,10 @@ def main() -> int:
     check.add_argument("--home", default=str(pathlib.Path.home()))
     check.add_argument("--unsafe-recurse", action="store_true")
     commands.add_parser("configure")
-    commands.add_parser("serve")
     commands.add_parser("serve-check")
+    commands.add_parser("default-ready")
     commands.add_parser("socket-permissions")
     commands.add_parser("verify")
-    profile_serve = commands.add_parser("serve-profile")
-    profile_serve.add_argument("--shared-dir", required=True)
-    profile_serve.add_argument("--socket-dir", required=True)
-    profile_serve.add_argument("--socket-group")
-    profile_serve.add_argument("--uid", type=int, required=True)
-    profile_serve.add_argument("--gid", type=int, required=True)
-    profile_serve.add_argument("--device", type=int, required=True)
-    profile_serve.add_argument("--inode", type=int, required=True)
     socket_fix = commands.add_parser("profile-socket-permissions")
     socket_fix.add_argument("--socket-dir", required=True)
     socket_fix.add_argument("--uid", type=int, required=True)
@@ -1045,10 +1716,16 @@ def main() -> int:
                 reassign=request["reassign"])
             print(str(workspace.path))
             return 0
-        if args.action == "serve":
-            _serve()
         if args.action == "serve-check":
             verify_service_workspace()
+            return 0
+        if args.action == "default-ready":
+            owner_uid = assignment_owner_uid()
+            assigned = read_assignment(ASSIGNMENT, uid=owner_uid, verify_path=False)
+            workspace_ready(unit="little-mester-vm-workspace.service",
+                            service_name="lm-vm-workspace", owner_uid=owner_uid,
+                            device=assigned.identity[0], inode=assigned.identity[1])
+            verify_service_socket()
             return 0
         if args.action == "socket-permissions":
             fix_socket_permissions()
@@ -1056,18 +1733,12 @@ def main() -> int:
         if args.action == "verify":
             verify_service_socket()
             return 0
-        if args.action == "serve-profile":
-            serve_profile(
-                shared_dir=pathlib.Path(args.shared_dir),
-                socket_dir=pathlib.Path(args.socket_dir),
-                socket_group=args.socket_group, uid=args.uid, gid=args.gid,
-                device=args.device, inode=args.inode)
         if args.action == "profile-socket-permissions":
             socket_dir = pathlib.Path(args.socket_dir)
             fix_profile_socket_permissions(
                 socket_dir, socket_dir / "virtiofs.sock", uid=args.uid, gid=args.gid)
             return 0
-    except (OSError, Refused, ValueError) as error:
+    except (OSError, Refused, ValueError, subprocess.SubprocessError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 2
     return 2

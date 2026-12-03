@@ -29,6 +29,16 @@ SPEC.loader.exec_module(PROFILE)
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
+    def test_embedded_namespace_probe_compiles_and_rejects_input_before_host_access(self):
+        source = PROFILE._PROFILE_NAMESPACE_PROBE
+        compile(source, "<profile-namespace-probe>", "exec")
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", source, "0", "1000", "1000", "{}"],
+            capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid fixed profile namespace probe input", result.stderr)
+        self.assertNotIn("SyntaxError", result.stderr)
+
     def test_workspace_unit_only_preparation_starts_python_with_bytecode_disabled(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=1000)
         with mock.patch.object(PROFILE, "run") as run:
@@ -38,7 +48,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("-B", argv)
         self.assertLess(argv.index("-B"), argv.index("-I"))
         self.assertEqual(argv[argv.index("-c") + 1].splitlines()[0],
-                         "import importlib.machinery,importlib.util,pathlib,sys")
+                         "import contextlib,importlib.machinery,importlib.util,os,pathlib,sys")
 
     def test_workspace_prestart_diagnostic_rechecks_host_visible_runtime(self):
         sha = "a" * 40
@@ -248,36 +258,22 @@ class ProfileCleanupTests(unittest.TestCase):
             "profile_workspace_unit_only_start")
         self.assertIn("profile_workspace_socket_evidence", source)
 
-    def test_workspace_proc_assertion_requires_only_read_only_nr_open(self):
-        expected = pathlib.Path("/proc/sys/fs/nr_open").read_text().strip()
+    def test_workspace_proc_assertion_requires_one_read_only_pid1_descriptor_view(self):
         evidence = {
-            "fs_visible": True,
-            "fs_entries": ["nr_open"], "nr_open": expected,
-            "nr_open_read_only": True,
-            "mount_read_only": {
-                "/proc/sys/fs": True,
-                "/proc/sys/fs/nr_open": True,
-            },
+            "descriptor_views": [{"pids": [1], "read_only": True}],
         }
-        PROFILE.verify_profile_workspace_proc_exposure(evidence)
-        writable_mount = dict(evidence, mount_read_only={
-            "/proc/sys/fs": True, "/proc/sys/fs/nr_open": False,
-        })
-        with self.assertRaisesRegex(RuntimeError, "mount topology is not read-only"):
-            PROFILE.verify_profile_workspace_proc_exposure(writable_mount)
-        writable_file = dict(evidence, nr_open_read_only=False)
-        with self.assertRaisesRegex(RuntimeError, "only read-only nr_open"):
-            PROFILE.verify_profile_workspace_proc_exposure(writable_file)
-        overexposed = dict(evidence, fs_entries=["file-max", "nr_open"])
-        with self.assertRaisesRegex(RuntimeError, "only read-only nr_open"):
-            PROFILE.verify_profile_workspace_proc_exposure(overexposed)
-        inaccessible = {
-            "fs_visible": False,
-            "fs_entries": None, "nr_open": None,
-            "nr_open_read_only": None,
-            "mount_read_only": evidence["mount_read_only"],
-        }
-        PROFILE.verify_profile_workspace_proc_exposure(inaccessible)
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(evidence), evidence)
+        for views in (None, [],
+                      [{"pids": [1], "read_only": True}] * 2,
+                      [{"pids": [1, 2], "read_only": True}],
+                      [{"pids": [], "read_only": True}],
+                      [{"pids": [1], "read_only": False}],
+                      [{"pids": [1]}]):
+            with self.subTest(descriptor_views=views):
+                with self.assertRaisesRegex(
+                        RuntimeError, "reveals other processes or is writable"):
+                    PROFILE.verify_profile_workspace_proc_exposure(
+                        {"descriptor_views": views})
 
     def test_workspace_process_observation_script_compiles(self):
         unit = ("ActiveState=active\nMainPID=123\n"

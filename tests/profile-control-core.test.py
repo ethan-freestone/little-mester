@@ -52,6 +52,7 @@ def ready_mapping() -> dict:
         "accounts": {
             "vm": {"name": instance.vm_user, "uid": 400, "gid": 401},
             "proxy": {"name": instance.proxy_user, "uid": 402, "gid": 403},
+            "workspace": {"name": instance.workspace_user, "uid": 3, "gid": 3},
         },
         "units": {"vm": instance.vm_unit, "proxy": instance.proxy_unit,
                   "workspace": instance.workspace_unit, "metrics": instance.metrics_unit},
@@ -73,6 +74,26 @@ def ready_mapping() -> dict:
 
 
 class ProfileMappingTests(unittest.TestCase):
+    def test_workspace_account_is_optional_only_for_legacy_mappings(self):
+        mapping = ready_mapping()
+        instance = core.instance_from_mapping(mapping)
+        self.assertEqual(instance.workspace_uid, 3)
+        self.assertEqual(instance.workspace_gid, 3)
+        self.assertEqual(instance.workspace_user, mapping["accounts"]["workspace"]["name"])
+        for change in ({"uid": 400}, {"gid": 403}, {"uid": 1000},
+                       {"uid": 0}, {"name": "lmw-foreign"}):
+            candidate = copy.deepcopy(mapping)
+            candidate["accounts"]["workspace"].update(change)
+            with self.subTest(change=change), self.assertRaises(core.Refused):
+                core.instance_from_mapping(candidate)
+        del mapping["accounts"]["workspace"]
+        unchanged = copy.deepcopy(mapping)
+        legacy = core.instance_from_mapping(mapping)
+        self.assertEqual(legacy.workspace_uid, None)
+        self.assertEqual(legacy.workspace_gid, None)
+        self.assertEqual(legacy.workspace_user, "lmw-" + legacy.vm_user.removeprefix("lmv-"))
+        self.assertEqual(mapping, unchanged, "legacy metadata must not be migrated on read")
+
     def test_v2_mapping_loads_to_one_derived_instance_descriptor(self):
         mapping = ready_mapping()
         instance = core.instance_from_mapping(mapping, expected_name="dev",
