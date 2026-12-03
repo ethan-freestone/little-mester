@@ -322,7 +322,9 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_owner_verify_stays_read_only_and_accept_keeps_independent_lifecycle_gate(self):
         source = (ROOT / "tools/vm-owner-acceptance").read_text()
-        verify_branch = source.split('if args.system_vm not in ("verify", "accept"):', 1)[1].split("current_gate = \"candidate\"", 1)[0]
+        verify_branch = source.split(
+            'if args.system_vm not in ("verify", "accept", "workspace-accept"):', 1
+        )[1].split('current_gate = "candidate"', 1)[0]
         self.assertNotIn("ensure(\"acceptance\")", verify_branch)
         self.assertIn("if args.system_vm == \"accept\":", source)
         self.assertIn("--approve-system-vm-lifecycle", source)
