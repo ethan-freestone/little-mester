@@ -18,6 +18,7 @@ core = importlib.util.module_from_spec(CORE_SPEC)
 assert CORE_SPEC.loader is not None
 sys.modules[CORE_SPEC.name] = core
 CORE_SPEC.loader.exec_module(core)
+core.FIXED_LIB = ROOT / "lib/vm"
 PROVISION_SPEC = importlib.util.spec_from_file_location(
     "profile_core_parent_provision", ROOT / "lib/vm/parent-provision.py")
 provision = importlib.util.module_from_spec(PROVISION_SPEC)

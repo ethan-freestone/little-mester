@@ -18,6 +18,7 @@ MAPPING_SCHEMA_VERSION = 2
 RUNTIME_API_VERSION = 2
 HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
+FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 MAX_MAPPING_BYTES = 64 * 1024
 SHA40 = r"^[0-9a-f]{40}$"
 SHA256 = r"^[0-9a-f]{64}$"
@@ -193,7 +194,7 @@ def _uuid(value: object, label: str) -> str:
 
 
 def _approved_base_digest() -> str:
-    path = pathlib.Path(__file__).with_name("parent-provision.py")
+    path = FIXED_LIB / "parent-provision.py"
     spec = importlib.util.spec_from_file_location("profile_control_parent_provision", path)
     if spec is None or spec.loader is None:
         raise Refused("fixed approved-base policy is unavailable")

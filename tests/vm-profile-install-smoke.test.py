@@ -620,6 +620,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         with mock.patch.object(importlib.util, "spec_from_file_location",
                                side_effect=record_module_path):
             core = helper._core()
+            self.assertEqual(core.FIXED_LIB, self.fixed_lib)
             instance_policy = core._instance_policy()
             self.assertTrue(instance_policy.Instance)
             approved_base_sha = core._approved_base_digest()

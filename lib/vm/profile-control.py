@@ -178,7 +178,9 @@ def _core():
     # both are installed from the authenticated bundle under /usr/libexec;
     # never fall back to the singleton VM's similarly named module.
     path = pathlib.Path(__file__).resolve().parent / "profile-control-core.py"
-    return _load_module("profile_control_core_runtime", path)
+    core = _load_module("profile_control_core_runtime", path)
+    core.FIXED_LIB = FIXED_LIB
+    return core
 
 
 def _provision():
