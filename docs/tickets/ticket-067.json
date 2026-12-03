@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-11-24T12:46:33.911Z",
+  "updated_at": "2026-12-03T22:16:38.386Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -106,10 +106,16 @@
       "Cross-distro implementation test matrix covers exactly Ubuntu, Debian, Arch and CachyOS; Debian uses the apt package-name map, Arch/CachyOS use pacman, and all helper/artifact/runtime/profile/systemd behavior remains common. Test unknown distribution IDs fail before package transactions.",
       "Initial control-bootstrap substrate recovery test: with all four singleton units absent/no state/jobs, bootstrap may idempotently create only the exact lm-vm-control group, empty root-owned 0750 /etc/little-mester-vm directory and empty root:lm-vm-control 0660 code-update.lock under exclusive maintenance. Fault-inject after each substrate step and prove retry validates/adopts only exact objects; unexpected entries, members, ownership, mode or symlink refuse. With installed singleton units, missing/unsafe code lock refuses rather than reconstructing it.",
       "Distribution matrix supersession: earlier cross-distribution tests naming only Ubuntu/CachyOS are partial and are not sufficient; the acceptance matrix is exactly Ubuntu, Debian, Arch and CachyOS, with apt on Debian/Ubuntu and pacman on Arch/CachyOS. Current host-dependencies.py rejects Debian, which must be corrected in #70.",
-      "Fixed singleton workspace verifier state regression covers both assigned and pristine-unassigned states: when assignment exists, exact 20 drop-in bytes and path identity are required; when absent, only a stopped unit with no 20 drop-in/bind is accepted by static layout verification. Full live owner acceptance remains assignment-required; stale/mixed state fails."
+      "Fixed singleton workspace verifier state regression covers both assigned and pristine-unassigned states: when assignment exists, exact 20 drop-in bytes and path identity are required; when absent, only a stopped unit with no 20 drop-in/bind is accepted by static layout verification. Full live owner acceptance remains assignment-required; stale/mixed state fails.",
+      "Installed default-unit acceptance regression: require the workspace bootstrap's exact Group=lm-vm-control while preserving root User, empty SupplementaryGroups, existing hardening, runtime-directory ownership and socket metadata; prove unexpected groups still fail closed.",
+      "Clean profile-only host regression: signed profile-control install and public profile install must work with no singleton units or lm-vm service account; create/reuse only the exact root-owned /var/lib/little-mester-vm state parent contract and keep profile state separate. Refuse symlink, foreign owner/group, writable, or unexpected pre-existing state.",
+      "Protected ancestry diagnostics regression: unavailable ancestry reports the exact failed component and errno while retaining fail-closed behavior; root-owned shared state parent works without requiring the fixed singleton account, and valid legacy fixed-state ancestry remains supported.",
+      "Hosted public workspace switch: profile A is assigned workspace A, started, writes a persistent guest marker, stops, explicitly reassigns to workspace B, and restarts; guest reads/writes B, cannot see A's marker through the export, and subsequent up without --dir retains B. Repeat with a same-SHA peer profile and prove the peer remains live/isolated."
     ],
     "created": [
-      "tests/vm-profile-control-core.test.py"
+      "tests/vm-profile-control-core.test.py",
+      "tests/vm-system-workspace.test.py::WorkspaceUnitGroupPolicyTests — exact lm-vm-control group required for the singleton workspace readiness unit; generated profile workspace units retain root-group policy.",
+      "tests/vm-profile-control.test.py::ProfileStateParentTests — profile-only shared state-parent creation, no singleton account, and fail-closed ancestry metadata/errno behavior."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -118,8 +124,28 @@
       "RuntimeManifestTests.test_rejects_unsorted_duplicate_missing_and_unsafe_inventory",
       "PinnedRuntimeTests.test_profiles_select_independent_sha_roots_without_checkout_resolution",
       "PinnedRuntimeTests.test_rejects_missing_files_symlinks_and_wrong_modes",
-      "PinnedRuntimeTests.test_rejects_modified_runtime_digest_and_extra_inventory_path"
+      "PinnedRuntimeTests.test_rejects_modified_runtime_digest_and_extra_inventory_path",
+      "Default workspace-ready now validates the installed Group=lm-vm-control contract before daemon process probes; profile workspace service Group remains empty/root.",
+      "Profile-only enrollment prepares root:lm-vm mode 0751 shared state substrate without singleton account or VM artifacts.",
+      "scripts/validate --serial — all repository-wide Bats, Python, Node/ticket, and hygiene checks PASS on current implementation (2026-12-03).",
+      "systemd-analyze verify systemd/little-mester-vm.service systemd/little-mester-vm-proxy.service systemd/little-mester-vm-workspace.service systemd/little-mester-vm-metrics.service — PASS.",
+      "KVM device readable/writable locally; no host-mutating KVM qualification or hosted CI result claimed.",
+      "scripts/validate --serial — PASS after Sol review fixes, including supplementary-group readiness enforcement (2026-12-03).",
+      "Sol code review (GPT-6.1 Sol) of the exact uncommitted working-tree candidate against 89ce201 — no blockers after requested fixes; source review only, not hosted KVM or owner acceptance (2026-12-03).",
+      "Implementation candidate locally committed as 47d37e6b86cd66b3c833635d72d9c72cba09e1a0 on feat/vm-profiles; not pushed from the VM. Hosted CI and owner live acceptance remain pending."
     ]
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-03T22:15:05.086Z",
+      "author": "cli",
+      "body": "Phase 1 implementation is committed as 47d37e6b86cd66b3c833635d72d9c72cba09e1a0. Local validation, focused suites, and systemd-analyze verification passed; Sol's re-review found no blockers. Hosted CI is still running, and owner live VM acceptance has not been run. Awaiting the hosted CI result and owner validation."
+    },
+    {
+      "timestamp": "2026-12-03T22:16:38.385Z",
+      "author": "cli",
+      "body": "Per the owner's explicit override, use the ticket CLI to add progress comments despite the general MCP-only guidance, because comments have a known feature gap there. Put progress updates in the ticket's comments, not tests.cases; tests.cases are reserved for actual tests/cases completed."
+    }
+  ]
 }
