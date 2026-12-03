@@ -645,9 +645,13 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         signed_lib = self.helper_path.parent.resolve()
         singleton_lib = self.fixed_lib.resolve()
         self.assertTrue((singleton_lib / "profile-control-core.py").is_file())
+        self.assertIn((signed_lib / "vm-instance.py").resolve(), loaded_paths)
         for path in loaded_paths:
-            if path.name in {"profile-control-core.py", "vm-instance.py"}:
+            if path.name == "profile-control-core.py":
                 self.assertTrue(path.is_relative_to(signed_lib), path)
+            elif path.name == "vm-instance.py":
+                self.assertIn(path, {signed_lib / "vm-instance.py",
+                                     singleton_lib / "vm-instance.py"})
             else:
                 self.assertTrue(path.is_relative_to(singleton_lib), path)
         self.assertFalse(any(path.is_relative_to(ROOT / "lib/vm") for path in loaded_paths))
