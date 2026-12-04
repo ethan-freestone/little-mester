@@ -29,6 +29,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from types import SimpleNamespace
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
@@ -147,6 +148,8 @@ OWNER_ACCEPTANCE = load_module(
     "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
+WORKSPACE_SANDBOX_PROBE = load_module(
+    "ci_workspace_sandbox_probe", REPO / "tests/ci-workspace-sandbox-probe.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 Stage = STAGE_REPORTING.Stage
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
@@ -2477,8 +2480,11 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
           "failed_restart=true reassignment=true cleanup=true", flush=True)
 
 
-def qualification(*, service_only: bool = False) -> None:
+def qualification(*, service_only: bool = False, sandbox_variant: str | None = None) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    if sandbox_variant is not None:
+        WORKSPACE_SANDBOX_PROBE.validate_variant(sandbox_variant)
+        service_only = True
     if not service_only:
         assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
@@ -2557,14 +2563,205 @@ def qualification(*, service_only: bool = False) -> None:
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
     # that real owner credential context, not just individual owner commands.
-    run(["/usr/bin/sudo", "-n", "-u", owner.pw_name, "--preserve-env=GITHUB_SHA,RUNNER_TEMP",
+    preserve_environment = "GITHUB_SHA,RUNNER_TEMP"
+    if sandbox_variant is not None:
+        preserve_environment += (
+            ",LM_CI_SOURCE_HEAD_SHA,LM_CI_RUNNER_ENVIRONMENT,LM_CI_PR_MERGE_PARENT_SHA"
+            ",GITHUB_EVENT_NAME,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT")
+    run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
+         f"--preserve-env={preserve_environment}",
          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-         "--enrolled-workspace-services" if service_only else "--enrolled-profile"], timeout=1800)
+         *( ["--enrolled-workspace-sandbox-experiment", sandbox_variant]
+            if sandbox_variant is not None else
+            ["--enrolled-workspace-services"] if service_only else ["--enrolled-profile"] )],
+        timeout=1800)
 
 
-def qualification_enrolled(*, service_only: bool = False) -> None:
+def workspace_sandbox_helper_source() -> tuple[pathlib.Path, str]:
+    source_path = REPO / "tests/ci-workspace-sandbox-probe.py"
+    source_info = os.lstat(source_path)
+    if (not stat.S_ISREG(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode)
+            or source_info.st_uid != os.getuid() or source_info.st_nlink != 1
+            or not 1 <= source_info.st_size <= 256 * 1024):
+        raise RuntimeError("workspace sandbox helper source is not a bounded regular file")
+    source_bytes = source_path.read_bytes()
+    if len(source_bytes) != source_info.st_size:
+        raise RuntimeError("workspace sandbox helper source changed while hashing")
+    return source_path, hashlib.sha256(source_bytes).hexdigest()
+
+
+def run_workspace_sandbox_experiment(instance, variant: str, owner_uid: int) -> None:
+    """Stage the root-owned probe, then let it run only the bounded matrix."""
+    variant = WORKSPACE_SANDBOX_PROBE.validate_variant(variant)
+    if owner_uid != os.getuid():
+        raise RuntimeError("workspace sandbox diagnostic owner context changed")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", "")
+    workflow_sha = os.environ.get("GITHUB_SHA", "")
+    merge_parent = os.environ.get("LM_CI_PR_MERGE_PARENT_SHA", "not-applicable")
+    runner_environment = os.environ.get("LM_CI_RUNNER_ENVIRONMENT", "")
+    runner_temp = os.environ.get("RUNNER_TEMP", "")
+    # Reject malformed workflow metadata before using it in a root-owned path
+    # or an ExecStart argument.
+    WORKSPACE_SANDBOX_PROBE.unit_name(run_id, attempt, variant, "baseline")
+    source_path, helper_sha = workspace_sandbox_helper_source()
+    helper_root = WORKSPACE_SANDBOX_PROBE.stage_root(run_id, attempt, variant)
+    helper_path = helper_root / "probe.py"
+    runtime_root = WORKSPACE_SANDBOX_PROBE.RUNTIME_ROOT
+    for operator in ("-e", "-L"):
+        run(["/usr/bin/sudo", "-n", "/usr/bin/test", "!", operator,
+             str(runtime_root)], timeout=10)
+    run(["/usr/bin/sudo", "-n", "/usr/bin/mkdir", "-m", "0755", str(runtime_root)], timeout=10)
+    for operator in ("-e", "-L"):
+        run(["/usr/bin/sudo", "-n", "/usr/bin/test", "!", operator,
+             str(helper_root)], timeout=10)
+    if helper_root.exists() or helper_root.is_symlink():
+        raise RuntimeError("workspace sandbox diagnostic helper path already exists")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-d", "-o", "root", "-g", "root",
+         "-m", "0755", str(helper_root)], timeout=15)
+    run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
+         "-m", "0555", str(source_path), str(helper_path)], timeout=15)
+    verified_helper = subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", str(helper_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if (verified_helper.returncode or not verified_helper.stdout.split()
+            or verified_helper.stdout.split()[0] != helper_sha):
+        raise RuntimeError("root-owned workspace sandbox helper SHA-256 verification failed")
+    arguments = [
+        "/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", str(helper_path), "--experiment",
+        "--helper-sha", helper_sha, "--run-id", run_id, "--attempt", attempt,
+        "--variant", variant, "--owner-uid", str(owner_uid),
+        "--runner-environment", runner_environment, "--runner-label", "ubuntu-24.04",
+        "--source-sha", source_sha, "--workflow-sha", workflow_sha,
+        "--merge-parent-sha", merge_parent, "--runner-temp", runner_temp,
+    ]
+    result = run(arguments, timeout=240, check=False)
+    if result.returncode:
+        raise RuntimeError("workspace sandbox diagnostic harness failed; see bounded result artifact")
+    artifact = WORKSPACE_SANDBOX_PROBE._artifact_path(SimpleNamespace(
+        variant=variant, run_id=run_id, attempt=attempt, runner_temp=runner_temp))
+    owner = pwd.getpwuid(owner_uid)
+    raw_payload = WORKSPACE_SANDBOX_PROBE._read_bounded_artifact(
+        artifact, owner_uid=owner.pw_uid, owner_gid=owner.pw_gid)
+    payload = json.loads(raw_payload.decode("ascii"))
+    payload = WORKSPACE_SANDBOX_PROBE._validate_summary_payload(payload)
+    runs = payload["runs"]
+    expected_roles = WORKSPACE_SANDBOX_PROBE.RUN_ROLES[variant]
+    if (payload["variant_id"] != variant
+            or tuple(run["role"] for run in runs) != expected_roles
+            or any((run.get("effective_sandbox") or {}).get("matches") is not True
+                   or run.get("cleanup", {}).get("verified") is not True
+                   for run in runs)
+            or payload["harness_errors"] != []
+            or payload["production_files_unchanged"] is not True
+            or payload["production_units_stopped"] is not True
+            or payload["production_sandbox_unchanged"] is not True
+            or payload["cleanup_verified"] is not True):
+        raise RuntimeError("workspace sandbox diagnostic cleanup or production-file contract failed")
+    print(f"workspace_sandbox_experiment=RECORDED variant={variant} "
+          f"roles={len(runs)} causal_claim=false", flush=True)
+
+
+def cleanup_workspace_sandbox_probe(variant: str) -> None:
+    """Idempotently clean only this workflow attempt's fixed diagnostic names."""
+    variant = WORKSPACE_SANDBOX_PROBE.validate_variant(variant)
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", "")
+    workflow_sha = os.environ.get("GITHUB_SHA", "")
+    merge_parent = os.environ.get("LM_CI_PR_MERGE_PARENT_SHA", "not-applicable")
+    runner_environment = os.environ.get("LM_CI_RUNNER_ENVIRONMENT", "")
+    runner_temp = os.environ.get("RUNNER_TEMP", "")
+    WORKSPACE_SANDBOX_PROBE.unit_name(run_id, attempt, variant, "baseline")
+    _source_path, helper_sha = workspace_sandbox_helper_source()
+    helper_root = WORKSPACE_SANDBOX_PROBE.stage_root(run_id, attempt, variant)
+    helper_path = helper_root / "probe.py"
+    common = [
+        "--helper-sha", helper_sha, "--run-id", run_id, "--attempt", attempt,
+        "--variant", variant, "--owner-uid", str(os.getuid()),
+        "--runner-environment", runner_environment, "--runner-label", "ubuntu-24.04",
+        "--source-sha", source_sha, "--workflow-sha", workflow_sha,
+        "--merge-parent-sha", merge_parent, "--runner-temp", runner_temp,
+    ]
+    if helper_path.exists() or helper_path.is_symlink():
+        verified_helper = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", str(helper_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False)
+        if (verified_helper.returncode or not verified_helper.stdout.split()
+                or verified_helper.stdout.split()[0] != helper_sha):
+            raise RuntimeError("workspace sandbox cleanup refused an unverified helper")
+        run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", str(helper_path),
+             "--cleanup", *common], timeout=90)
+        return
+    # If the root-owned helper is absent, its own finally/cleanup completed.
+    # Fail closed on any residual unit fragment rather than deleting unknown
+    # systemd state from a shell glob or a caller-supplied path.
+    instance = CONTROL._instance(PROFILE_NAME, os.getuid(), workflow_sha)
+    residual_paths = [
+        pathlib.Path(instance.workspace_socket),
+        pathlib.Path(str(instance.workspace_socket) + ".pid"),
+        WORKSPACE_SANDBOX_PROBE._workspace_staging_directory(instance),
+    ]
+    for role in WORKSPACE_SANDBOX_PROBE.RUN_ROLES[variant]:
+        unit = WORKSPACE_SANDBOX_PROBE.unit_name(run_id, attempt, variant, role)
+        residual_paths.append(WORKSPACE_SANDBOX_PROBE._result_file_path(instance, unit))
+        residual_paths.append(WORKSPACE_SANDBOX_PROBE._socket_ownership_path(
+            SimpleNamespace(run_id=run_id, attempt=attempt, variant=variant), role))
+        for path in (WORKSPACE_SANDBOX_PROBE._unit_file_path(unit),
+                     WORKSPACE_SANDBOX_PROBE._workspace_dropin_path(unit),
+                     WORKSPACE_SANDBOX_PROBE._dropin_paths(unit)[0]):
+            if path.exists() or path.is_symlink():
+                raise RuntimeError("workspace sandbox cleanup found a diagnostic residue")
+        state = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False)
+        if state.returncode:
+            raise RuntimeError("workspace sandbox cleanup could not inspect a diagnostic unit")
+        if (len(state.stdout.splitlines()) != 1
+                or state.stdout.splitlines()[0] != "LoadState=not-found"):
+            raise RuntimeError("workspace sandbox cleanup found a loaded diagnostic unit")
+    if any(path.exists() or path.is_symlink() for path in residual_paths):
+        raise RuntimeError("workspace sandbox cleanup found a runtime residue")
+    if helper_root.exists() or helper_root.is_symlink():
+        run(["/usr/bin/sudo", "-n", "/usr/bin/rmdir", str(helper_root)], timeout=10)
+    runtime_root = WORKSPACE_SANDBOX_PROBE.RUNTIME_ROOT
+    if runtime_root.exists() or runtime_root.is_symlink():
+        info = os.lstat(runtime_root)
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o755 or list(runtime_root.iterdir())):
+            raise RuntimeError("workspace sandbox cleanup found a diagnostic runtime residue")
+        run(["/usr/bin/sudo", "-n", "/usr/bin/rmdir", str(runtime_root)], timeout=10)
+
+
+def write_workspace_sandbox_failure_artifact(variant: str, code: str) -> None:
+    """Leave a fixed, bounded summary when profile setup fails before probe start."""
+    args = SimpleNamespace(
+        variant=WORKSPACE_SANDBOX_PROBE.validate_variant(variant),
+        run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+        runner_temp=os.environ.get("RUNNER_TEMP", ""),
+        owner_uid=os.getuid(),
+        runner_environment=os.environ.get("LM_CI_RUNNER_ENVIRONMENT", ""),
+        runner_label="ubuntu-24.04",
+        source_sha=os.environ.get("LM_CI_SOURCE_HEAD_SHA", ""),
+        workflow_sha=os.environ.get("GITHUB_SHA", ""),
+        merge_parent_sha=os.environ.get("LM_CI_PR_MERGE_PARENT_SHA", "not-applicable"),
+    )
+    WORKSPACE_SANDBOX_PROBE._write_harness_failure_artifact(args, code)
+
+
+def qualification_enrolled(*, service_only: bool = False,
+                           sandbox_variant: str | None = None) -> None:
     global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     sha = os.environ["GITHUB_SHA"]
+    if sandbox_variant is not None:
+        WORKSPACE_SANDBOX_PROBE.validate_variant(sandbox_variant)
+        service_only = True
     owner_uid = os.getuid()
     owner = pwd.getpwuid(owner_uid)
     candidate = CI_INSTALL_PARENT / sha
@@ -2674,7 +2871,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         # Independently start the installed workspace unit first. The protected
         # installer has created the real unit; only its fixed assignment helper
         # is used here so the virtiofsd service can be qualified with QEMU off.
-        PROFILE_STARTED = True
+        PROFILE_STARTED = sandbox_variant is None
         PROFILE_QUALIFICATION_PHASE = "profile_workspace_unit_only_prepare"
         prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
@@ -2683,6 +2880,11 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         require(qemu_before.get("ActiveState") in ("inactive", "failed")
                 and qemu_before.get("MainPID") == "0",
                 "named profile QEMU was active before workspace-only qualification")
+        if sandbox_variant is not None:
+            PROFILE_QUALIFICATION_PHASE = "workspace_sandbox_diagnostic"
+            run_workspace_sandbox_experiment(instance, sandbox_variant, owner_uid)
+            PROFILE_STARTED = False
+            return
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value
         timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
                   ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
@@ -2948,6 +3150,18 @@ def main() -> int:
     if not SHA_RE.fullmatch(sha):
         print("profile qualification requires GITHUB_SHA", file=sys.stderr)
         return 2
+    if len(sys.argv) == 3 and sys.argv[1] == "--workspace-sandbox-cleanup":
+        try:
+            cleanup_workspace_sandbox_probe(sys.argv[2])
+            print("workspace_sandbox_cleanup=PASS diagnostic_units_only=true", flush=True)
+            return 0
+        except BaseException as error:  # noqa: BLE001 - explicit always-run cleanup
+            print(f"workspace_sandbox_cleanup=FAIL class={type(error).__name__}",
+                  file=sys.stderr, flush=True)
+            print("cleanup_incomplete=true final_cleanup_boundary="
+                  "ephemeral GitHub-hosted runner destruction",
+                  file=sys.stderr, flush=True)
+            return 1
     if sys.argv[1:] == ["--cleanup"]:
         failures = []
         try:
@@ -2967,28 +3181,48 @@ def main() -> int:
             print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
             return 1
-    enrolled = sys.argv[1:] in (["--enrolled-profile"], ["--enrolled-workspace-services"])
-    service_only = sys.argv[1:] in (["--workspace-services-only"], ["--enrolled-workspace-services"])
+    sandbox_variant = None
+    if len(sys.argv) == 3 and sys.argv[1] in (
+            "--workspace-sandbox-experiment", "--enrolled-workspace-sandbox-experiment"):
+        try:
+            sandbox_variant = WORKSPACE_SANDBOX_PROBE.validate_variant(sys.argv[2])
+        except WORKSPACE_SANDBOX_PROBE.ProbeError:
+            print("unsupported workspace sandbox diagnostic variant", file=sys.stderr)
+            return 2
+    enrolled = (sys.argv[1:] in (["--enrolled-profile"], ["--enrolled-workspace-services"])
+                or (sandbox_variant is not None
+                    and sys.argv[1] == "--enrolled-workspace-sandbox-experiment"))
+    service_only = (sys.argv[1:] in (["--workspace-services-only"], ["--enrolled-workspace-services"])
+                    or sandbox_variant is not None)
     if sys.argv[1:] and not (service_only or enrolled):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
     try:
         if enrolled:
-            qualification_enrolled(service_only=service_only)
+            qualification_enrolled(service_only=service_only, sandbox_variant=sandbox_variant)
         elif service_only:
-            qualification(service_only=True)
+            qualification(service_only=True, sandbox_variant=sandbox_variant)
         else:
             qualification()
         return 0
     except BaseException as error:  # noqa: BLE001 - retain evidence but stop a started guest
-        try:
-            report_profile_startup_diagnostics(error)
-        except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
-            print(f"profile_diagnostics=FAIL error={type(diagnostic_error).__name__}",
+        if sandbox_variant is not None:
+            try:
+                write_workspace_sandbox_failure_artifact(
+                    sandbox_variant, "profile-setup-failed")
+            except BaseException:
+                pass
+            print(f"workspace_sandbox_experiment=FAIL class={type(error).__name__}",
                   file=sys.stderr, flush=True)
-        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-        print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {detail}",
-              file=sys.stderr, flush=True)
+        else:
+            try:
+                report_profile_startup_diagnostics(error)
+            except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
+                print(f"profile_diagnostics=FAIL error={type(diagnostic_error).__name__}",
+                      file=sys.stderr, flush=True)
+            detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+            print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {detail}",
+                  file=sys.stderr, flush=True)
         return 1
     finally:
         if PROFILE_STARTED:
