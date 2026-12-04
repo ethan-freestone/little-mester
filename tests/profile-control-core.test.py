@@ -7,7 +7,11 @@ import copy
 import importlib.util
 import json
 import pathlib
+import stat
 import sys
+import tempfile
+from types import SimpleNamespace
+from unittest import mock
 import unittest
 import uuid
 
@@ -18,13 +22,6 @@ core = importlib.util.module_from_spec(CORE_SPEC)
 assert CORE_SPEC.loader is not None
 sys.modules[CORE_SPEC.name] = core
 CORE_SPEC.loader.exec_module(core)
-core.FIXED_LIB = ROOT / "lib/vm"
-PROVISION_SPEC = importlib.util.spec_from_file_location(
-    "profile_core_parent_provision", ROOT / "lib/vm/parent-provision.py")
-provision = importlib.util.module_from_spec(PROVISION_SPEC)
-assert PROVISION_SPEC.loader is not None
-sys.modules[PROVISION_SPEC.name] = provision
-PROVISION_SPEC.loader.exec_module(provision)
 INSTANCE_SPEC = importlib.util.spec_from_file_location(
     "profile_core_vm_instance", ROOT / "lib/vm/vm-instance.py")
 instance_policy = importlib.util.module_from_spec(INSTANCE_SPEC)
@@ -37,7 +34,7 @@ def ready_mapping() -> dict:
     instance = instance_policy.Instance.profile(
         name="dev", owner_uid=1000, runtime_sha="a" * 40,
         vm_uid=400, vm_gid=401, proxy_uid=402, proxy_gid=403,
-        base_source_sha256=provision.IMAGE_SHA256,
+        base_source_sha256=core.APPROVED_BASE_IMAGE_SHA256,
         base_manifest_sha256="b" * 64, ssh_port=22223)
     identity = {"device": 1, "inode": 101}
     digest_identity = {**identity, "sha256": "c" * 64}
@@ -47,7 +44,7 @@ def ready_mapping() -> dict:
         "runtime": {"sha": "a" * 40, "manifest_sha256": "d" * 64,
                     "helper_api": core.HELPER_API_VERSION,
                     "runtime_api": core.RUNTIME_API_VERSION},
-        "base": {"source_sha256": provision.IMAGE_SHA256,
+        "base": {"source_sha256": core.APPROVED_BASE_IMAGE_SHA256,
                  "manifest_sha256": "b" * 64},
         "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
         "accounts": {
@@ -106,7 +103,7 @@ class ProfileMappingTests(unittest.TestCase):
         self.assertEqual(instance.disk, pathlib.Path("/var/lib/little-mester-vm/profiles/dev/vm/disk.qcow2"))
         self.assertEqual(instance.base_path,
                          pathlib.Path("/var/lib/little-mester-vm/bases")
-                         / provision.IMAGE_SHA256 / "base.qcow2")
+                         / core.APPROVED_BASE_IMAGE_SHA256 / "base.qcow2")
         self.assertEqual((instance.ssh_port, instance.proxy_port, instance.metrics_port),
                          (22223, 22224, 22225))
 
@@ -115,6 +112,40 @@ class ProfileMappingTests(unittest.TestCase):
         self.assertTrue(schema_path.is_file())
         self.assertEqual(json.loads(schema_path.read_text()), core.mapping_schema())
         self.assertEqual(core.validate_mapping(ready_mapping())["state"], "ready")
+
+    def test_schema_validation_instance_and_publication_need_no_singleton_provisioner(self):
+        mapping = ready_mapping()
+        with tempfile.TemporaryDirectory(prefix="profile-core-no-provisioner-") as temporary:
+            root = pathlib.Path(temporary)
+            mapping_root = root / "profiles"
+            profile_dir = mapping_root / mapping["name"]
+            profile_dir.mkdir(parents=True)
+            path = profile_dir / "profile.json"
+            real_fstat = core.os.fstat
+
+            def root_mapping_stat(fd):
+                info = real_fstat(fd)
+                return SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0, st_nlink=1,
+                    st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+
+            with (mock.patch.object(core, "FIXED_LIB", root / "no-singleton-lib"),
+                  mock.patch.object(core, "MAPPING_PATH_ROOT", mapping_root),
+                  mock.patch.object(core, "_check_protected_directory"),
+                  mock.patch.object(core.os, "geteuid", return_value=0),
+                  mock.patch.object(core.os, "fchown"),
+                  mock.patch.object(core.os, "fstat", side_effect=root_mapping_stat),
+                  mock.patch.object(core.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=987))):
+                self.assertIn("base", core.mapping_schema()["properties"])
+                self.assertEqual(core.validate_mapping(mapping)["state"], "ready")
+                self.assertEqual(core.instance_from_mapping(mapping).runtime_sha, "a" * 40)
+                core.atomic_write_mapping(path, mapping)
+                loaded, instance = core.load_mapping("dev", expected_owner_uid=1000,
+                                                     require_ready=True)
+            self.assertEqual(loaded, mapping)
+            self.assertEqual(instance.runtime_sha, "a" * 40)
+            self.assertFalse((root / "no-singleton-lib" / "parent-provision.py").exists())
 
     def test_rejects_v1_unknown_fields_and_wrong_owner_before_instance_creation(self):
         mapping = ready_mapping()

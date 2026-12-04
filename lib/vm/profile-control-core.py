@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import grp
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import os
 import pathlib
 import re
 import stat
+import struct
 import sys
 import uuid
 from types import ModuleType
@@ -19,6 +21,29 @@ RUNTIME_API_VERSION = 2
 HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
+APPROVED_BASE_IMAGE_URL = (
+    "https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
+    "ubuntu-24.04-server-cloudimg-amd64.img")
+APPROVED_BASE_IMAGE_SHA256 = (
+    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94")
+APPROVED_BASE_VIRTUAL_SIZE = 3_758_096_384
+APPROVED_BASE_FORMAT = "qcow2"
+PROFILE_OVERLAY_SIZE = 64 * 1024**3
+PROFILE_QCOW_MAGIC = 0x514649FB
+PROFILE_QCOW_BACKING_FORMAT = 0xE2792ACA
+PROFILE_QCOW_FEATURE_TABLE = 0x6803F857
+PROFILE_QCOW_CLUSTER_SIZE = 65536
+PROFILE_QCOW_HEADER_LENGTH = 112
+PROFILE_QCOW_FEATURES = (
+    (0, 0, "dirty bit"),
+    (0, 1, "corrupt bit"),
+    (0, 2, "external data file"),
+    (0, 3, "compression type"),
+    (0, 4, "extended L2 entries"),
+    (1, 0, "lazy refcounts"),
+    (2, 0, "bitmaps"),
+    (2, 1, "raw external data"),
+)
 MAX_MAPPING_BYTES = 64 * 1024
 SHA40 = r"^[0-9a-f]{40}$"
 SHA256 = r"^[0-9a-f]{64}$"
@@ -194,14 +219,136 @@ def _uuid(value: object, label: str) -> str:
 
 
 def _approved_base_digest() -> str:
-    path = FIXED_LIB / "parent-provision.py"
-    spec = importlib.util.spec_from_file_location("profile_control_parent_provision", path)
-    if spec is None or spec.loader is None:
-        raise Refused("fixed approved-base policy is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module.IMAGE_SHA256
+    """Return the signed common policy's immutable approved-base identity."""
+    return APPROVED_BASE_IMAGE_SHA256
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < size:
+        block = os.pread(fd, size - len(chunks), offset + len(chunks))
+        if not block:
+            raise Refused("profile overlay header is truncated")
+        chunks.extend(block)
+    return bytes(chunks)
+
+
+def _profile_feature_table() -> bytes:
+    table = bytearray()
+    for feature_type, bit, name in PROFILE_QCOW_FEATURES:
+        encoded = name.encode("ascii")
+        if len(encoded) > 46:
+            raise AssertionError("fixed qcow2 feature label exceeds its field")
+        table.extend(bytes((feature_type, bit)))
+        table.extend(encoded)
+        table.extend(b"\0" * (46 - len(encoded)))
+    return bytes(table)
+
+
+def inspect_profile_overlay_fd(fd: int, *, expected_base: str,
+                               expected_identity: tuple[int, int] | None = None,
+                               expected_uid: int | None = None) -> dict[str, int | str]:
+    """Inspect the approved profile qcow2 v3 overlay using only an open FD.
+
+    This fixed-helper copy intentionally has no provisioning/runtime dependency:
+    it never launches a tool or opens/resolves the backing path. Callers retain
+    their operation lock and perform the path/inode checks before opening it.
+    """
+    if type(fd) is not int or fd < 0:
+        raise Refused("profile overlay descriptor is invalid")
+    if (not isinstance(expected_base, str) or not expected_base.startswith("/")
+            or os.path.realpath(expected_base) != expected_base
+            or any(character in expected_base for character in ("\0", "\n", "\r"))):
+        raise Refused("approved profile base path is not canonical")
+    backing_bytes = expected_base.encode("utf-8", errors="strict")
+    if not backing_bytes or len(backing_bytes) > 4096:
+        raise Refused("approved profile base path exceeds its fixed bound")
+    try:
+        info = os.fstat(fd)
+        access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    except OSError as error:
+        raise Refused("profile overlay descriptor is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or access_mode != os.O_RDWR
+            or (expected_uid is not None and info.st_uid != expected_uid)
+            or (expected_identity is not None
+                and (info.st_dev, info.st_ino) != expected_identity)
+            or info.st_size < PROFILE_QCOW_CLUSTER_SIZE):
+        raise Refused("profile overlay descriptor identity, owner, mode, or sparse allocation is invalid")
+
+    header = _pread_exact(fd, PROFILE_QCOW_HEADER_LENGTH, 0)
+    fields = struct.unpack(">IIQI I Q I I Q Q I I Q Q Q Q I I", header[:104])
+    (magic, version, backing_offset, backing_length, cluster_bits, virtual_size,
+     crypt_method, l1_size, l1_offset, refcount_table_offset,
+     refcount_table_clusters, snapshots, snapshots_offset, incompatible,
+     compatible, autoclear, refcount_order, header_length) = fields
+    cluster_size = 1 << cluster_bits if cluster_bits < 32 else 0
+    if (any(header[104:PROFILE_QCOW_HEADER_LENGTH])
+            or magic != PROFILE_QCOW_MAGIC or version != 3
+            or cluster_size != PROFILE_QCOW_CLUSTER_SIZE
+            or virtual_size != PROFILE_OVERLAY_SIZE or crypt_method != 0
+            or snapshots != 0 or snapshots_offset != 0
+            or incompatible != 0 or compatible != 0 or autoclear != 0
+            or refcount_order != 4 or header_length != PROFILE_QCOW_HEADER_LENGTH
+            or l1_size <= 0 or l1_size > 1_048_576
+            or l1_offset < cluster_size or l1_offset % cluster_size != 0
+            or refcount_table_offset < cluster_size
+            or refcount_table_offset % cluster_size != 0
+            or refcount_table_clusters < 1 or refcount_table_clusters > 1024
+            or l1_offset + l1_size * 8 > info.st_size
+            or refcount_table_offset + refcount_table_clusters * cluster_size > info.st_size
+            or not (l1_offset + l1_size * 8 <= refcount_table_offset
+                    or l1_offset >= refcount_table_offset + refcount_table_clusters * cluster_size)
+            or backing_length != len(backing_bytes)):
+        raise Refused("profile overlay qcow2 header has unsupported geometry or features")
+
+    expected_feature_table = _profile_feature_table()
+    position = header_length
+    saw_format = False
+    saw_feature_table = False
+    terminated = False
+    while position + 8 <= backing_offset:
+        extension_header = _pread_exact(fd, 8, position)
+        extension_magic, extension_length = struct.unpack(">II", extension_header)
+        position += 8
+        if extension_magic == 0:
+            if extension_length != 0:
+                raise Refused("profile overlay has a malformed qcow2 extension terminator")
+            terminated = True
+            break
+        if extension_length > PROFILE_QCOW_CLUSTER_SIZE or position + extension_length > backing_offset:
+            raise Refused("profile overlay qcow2 extension exceeds its fixed bounds")
+        payload = _pread_exact(fd, extension_length, position)
+        padded_length = (extension_length + 7) & ~7
+        padding = _pread_exact(fd, padded_length - extension_length, position + extension_length)
+        if any(padding):
+            raise Refused("profile overlay qcow2 extension has nonzero padding")
+        position += padded_length
+        if extension_magic == PROFILE_QCOW_BACKING_FORMAT:
+            if saw_format or payload != b"qcow2":
+                raise Refused("profile overlay backing-format extension is invalid")
+            saw_format = True
+        elif extension_magic == PROFILE_QCOW_FEATURE_TABLE:
+            if saw_feature_table or payload != expected_feature_table:
+                raise Refused("profile overlay feature table is unknown or unsupported")
+            saw_feature_table = True
+        else:
+            raise Refused("profile overlay contains an unsupported qcow2 extension")
+    if (not terminated or position != backing_offset or not saw_format or not saw_feature_table
+            or backing_offset + backing_length > info.st_size):
+        raise Refused("profile overlay qcow2 extension/backing layout is unsupported")
+    recorded_base = _pread_exact(fd, backing_length, backing_offset)
+    if recorded_base != backing_bytes:
+        raise Refused("profile overlay backing reference does not match the approved base")
+
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "virtual_size": virtual_size,
+        "allocated_bytes": info.st_blocks * 512,
+        "backing_file": expected_base,
+    }
 
 
 def _validate_artifact_identity(value: object, label: str, *, digest: bool) -> None:

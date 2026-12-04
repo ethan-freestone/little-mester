@@ -453,20 +453,34 @@ def _open_qemu_asset(path: pathlib.Path, *, uid: int, gid: int, mode: int,
         raise
 
 
-def _load_profile_provision():
-    module_path = pathlib.Path(__file__).with_name("parent-provision.py")
-    spec = importlib.util.spec_from_file_location("system_profile_provision", module_path)
-    if spec is None or spec.loader is None:
-        raise Refused("profile QEMU asset verifier is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+def _load_profile_provision(instance):
+    """Reuse profile-control's manifest-verified module under its SHA lease.
+
+    profile-control's QEMU service verifies the complete runtime manifest and
+    loads the provisioner before entering this service-user launch path. It
+    retains that SHA's shared lease through the launch, so this function must
+    never perform an independent import or fall back to another library.
+    """
+    if (getattr(instance, "kind", None) != "profile"
+            or not isinstance(getattr(instance, "runtime_sha", None), str)
+            or re.fullmatch(r"[0-9a-f]{40}", instance.runtime_sha) is None):
+        raise Refused("profile QEMU provisioner has no selected runtime identity")
+    module_path = pathlib.Path(__file__).resolve().with_name("parent-provision.py")
+    runtime_root = module_path.parent.parent.parent
+    if (module_path.parent.name != "vm" or module_path.parent.parent.name != "lib"
+            or runtime_root.name != instance.runtime_sha):
+        raise Refused("profile QEMU provisioner is outside its selected runtime SHA")
+    name = f"profile_control_provision_runtime_{instance.runtime_sha}"
+    module = sys.modules.get(name)
+    if (module is None or pathlib.Path(getattr(module, "__file__", "")) != module_path
+            or getattr(module, "__name__", None) != name):
+        raise Refused("profile QEMU provisioner has no verified selected-SHA lease")
     return module
 
 
 def _open_profile_qemu_assets(instance, artifacts: dict,
                               service: pwd.struct_passwd) -> tuple[int, int, int]:
-    provision = _load_profile_provision()
+    provision = _load_profile_provision(instance)
     opened: list[int] = []
     try:
         disk = artifacts["disk"]

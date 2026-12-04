@@ -653,9 +653,54 @@ class SystemdPolicyTests(unittest.TestCase):
                 self.assertLess(events.index("nnp"), events.index("prepare"))
                 self.assertLess(events.index("prepare"), events.index("inherit"))
 
+    def test_profile_qemu_provisioner_cache_is_sha_scoped_and_path_bound(self):
+        sha_a, sha_b = "a" * 40, "b" * 40
+        names = (f"profile_control_provision_runtime_{sha_a}",
+                 f"profile_control_provision_runtime_{sha_b}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="profile-provisioner-cache-") as temporary:
+                root = pathlib.Path(temporary)
+                paths = {}
+                verified = {}
+                for sha, marker, name in ((sha_a, "runtime-a", names[0]),
+                                          (sha_b, "runtime-b", names[1])):
+                    lib_vm = root / sha / "lib/vm"
+                    lib_vm.mkdir(parents=True)
+                    provision_path = lib_vm / "parent-provision.py"
+                    provision_path.write_text("# provisioner fixture\n", encoding="ascii")
+                    paths[sha] = lib_vm / "system-vm.py"
+                    verified[name] = SimpleNamespace(
+                        __file__=str(provision_path), __name__=name, TEST_RUNTIME=marker)
+                    sys.modules[name] = verified[name]
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    first = vm._load_profile_provision(
+                        SimpleNamespace(kind="profile", runtime_sha=sha_a))
+                with mock.patch.object(vm, "__file__", str(paths[sha_b])):
+                    second = vm._load_profile_provision(
+                        SimpleNamespace(kind="profile", runtime_sha=sha_b))
+                self.assertIs(first, verified[names[0]])
+                self.assertIs(second, verified[names[1]])
+                self.assertNotEqual(first.__name__, second.__name__)
+                self.assertEqual(pathlib.Path(first.__file__),
+                                 paths[sha_a].with_name("parent-provision.py"))
+                self.assertEqual(pathlib.Path(second.__file__),
+                                 paths[sha_b].with_name("parent-provision.py"))
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    with self.assertRaisesRegex(vm.Refused, "selected runtime SHA"):
+                        vm._load_profile_provision(
+                            SimpleNamespace(kind="profile", runtime_sha=sha_b))
+                sys.modules.pop(names[0])
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    with self.assertRaisesRegex(vm.Refused, "verified selected-SHA lease"):
+                        vm._load_profile_provision(
+                            SimpleNamespace(kind="profile", runtime_sha=sha_a))
+        finally:
+            for name in names:
+                sys.modules.pop(name, None)
+
     def test_shared_qemu_preparation_opens_multiple_instance_assets_as_service_user(self):
         service = pwd.getpwuid(os.geteuid())
-        provision = vm._load_profile_provision()
+        provision = load("system_vm_test_provision", ROOT / "lib/vm/parent-provision.py")
         opened_policy = []
 
         with tempfile.TemporaryDirectory(prefix="shared-qemu-launch-") as temporary:

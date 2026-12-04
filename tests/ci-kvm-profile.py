@@ -186,13 +186,15 @@ def verify_profile_host_preparation() -> None:
         pathlib.Path("/var/lib/little-mester-vm/seed.iso"),
         pathlib.Path("/var/lib/little-mester-vm/profiles"),
         pathlib.Path("/var/lib/little-mester-vm/bases"),
+        pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"),
         *(pathlib.Path("/etc/systemd/system") / unit
           for unit in SYSTEM_ACCEPTANCE.SYSTEM_UNITS),
     )
     for path in absent:
         assert_absent(path)
     print("profile_host_substrate=PASS state_parent=root:lm-vm:0751 "
-          "singleton_account=false singleton_units=false singleton_disk=false", flush=True)
+          "singleton_account=false singleton_units=false singleton_disk=false "
+          "singleton_provisioner=false", flush=True)
 
 
 def assert_kvm() -> None:
@@ -1984,6 +1986,7 @@ def qualification(*, service_only: bool = False) -> None:
                "--prepare-profile-host", "--owner", owner.pw_name],
               timeout=300, capture_diagnostics=True)
     verify_profile_host_preparation()
+    assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
@@ -2024,7 +2027,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
                 capture_diagnostics=True)
             SINGLETON_CI.verify_profile_control_assets(sha)
+            assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
         print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
+        print("profile_control_singleton_provisioner=ABSENT selected_runtime_only=true", flush=True)
         root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
         root_info = SINGLETON_CI.protected_path_lstat(CONTROL.PROFILE_VIRTIOFS_ROOT)
         require(root_info is not None and stat.S_ISDIR(root_info["mode"])
@@ -2052,10 +2057,51 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("state") == "ready" and mapping.get("transaction") is None
                 and mapping.get("runtime", {}).get("sha") == sha
+                and mapping.get("base", {}).get("source_sha256")
+                == CONTROL._core().APPROVED_BASE_IMAGE_SHA256
+                and mapping.get("base", {}).get("manifest_sha256")
+                == CONTROL.PROFILE_BASE_MANIFEST
                 and mapping.get("provisioning", {}).get("artifacts", {}).get("disk", {}).get("virtual_size")
                 == 64 * 1024**3,
                 "named profile did not publish a ready mapping pinned to the exact candidate")
-        print("profile_install=PASS mapping=v2 state=ready sparse_overlay=64GiB", flush=True)
+        disk_record = mapping["provisioning"]["artifacts"]["disk"]
+        base_path = instance.base_path
+        base_info = SINGLETON_CI.protected_path_lstat(base_path)
+        require(base_info is not None and stat.S_ISREG(base_info["mode"])
+                and base_info["uid"] == 0 and base_info["gid"] == 0
+                and stat.S_IMODE(base_info["mode"]) == 0o444
+                and base_info["nlink"] == 1,
+                "production profile install did not retain the protected approved base")
+        overlay_info = SINGLETON_CI.protected_path_lstat(instance.disk)
+        require(overlay_info is not None and stat.S_ISREG(overlay_info["mode"])
+                and overlay_info["uid"] == mapping["accounts"]["vm"]["uid"]
+                and overlay_info["gid"] == mapping["accounts"]["vm"]["gid"]
+                and stat.S_IMODE(overlay_info["mode"]) == 0o600
+                and overlay_info["nlink"] == 1
+                and (overlay_info["device"], overlay_info["inode"])
+                == (disk_record["device"], disk_record["inode"])
+                and overlay_info["size"] >= 65536
+                and 0 < disk_record["allocated_bytes"] < 64 * 1024**3,
+                "ready profile mapping does not identify its protected sparse overlay")
+        qemu_info_result = run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/qemu-img", "info", "--output=json",
+             "-f", "qcow2", str(instance.disk)], timeout=30, capture_diagnostics=True)
+        try:
+            qemu_info = json.loads(qemu_info_result.stdout)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError("qemu-img returned malformed installed-overlay metadata") from error
+        require(qemu_info.get("format") == "qcow2"
+                and qemu_info.get("virtual-size") == 64 * 1024**3
+                and qemu_info.get("backing-filename") == str(base_path)
+                and qemu_info.get("full-backing-filename") == str(base_path)
+                and qemu_info.get("backing-filename-format") == "qcow2"
+                and qemu_info.get("data-file") in (None, "")
+                and qemu_info.get("data-file-raw") in (None, False)
+                and qemu_info.get("actual-size") == disk_record["allocated_bytes"],
+                "public profile install did not create the expected overlay-to-base qcow2")
+        assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+        print("profile_install=PASS production_cli=true mapping=v2 state=ready "
+              "approved_base=true sparse_overlay=64GiB", flush=True)
         verify_profile_runtime_checkpoint("after-profile-provisioning", sha)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
 

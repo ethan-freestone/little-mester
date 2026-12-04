@@ -68,6 +68,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             "profile_control_core_runtime", "profile_control_vm_instance",
             "profile_control_parent_provision", "profile_control_provision_runtime",
             "profile_control_qemu_runtime", "parent_executable_policy",
+            f"profile_control_provision_runtime_{getattr(self, 'sha', '')}",
             f"profile_control_workspace_policy_{getattr(self, 'sha', '')}",
             f"profile_control_system_vm_lifecycle_{getattr(self, 'sha', '')}",
             "system_vm_instance_policy", "system_vm_stage_reporting",
@@ -624,9 +625,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             instance_policy = core._instance_policy()
             self.assertTrue(instance_policy.Instance)
             approved_base_sha = core._approved_base_digest()
-            provision = helper._provision()
-            self.assertEqual(approved_base_sha, provision.IMAGE_SHA256)
-            provision._validate_host_tool("/usr/bin/true")
             qemu = helper._load_module(
                 "profile_install_smoke_parent_qemu", helper._lib_path("parent-qemu.py"))
             system_vm = helper._system_vm()
@@ -635,10 +633,12 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertEqual(helper._lib_path("proxy.py"), self.fixed_lib / "proxy.py")
         self.assertTrue(helper._lib_path("proxy.py").is_file())
         expected_dynamic_files = {
-            "profile-control-core.py", "vm-instance.py", "parent-provision.py",
-            "parent-qemu.py", "executable-policy.py", "system-vm.py",
+            "profile-control-core.py", "vm-instance.py",
+            "parent-qemu.py", "system-vm.py",
             "vm-stage-reporting.py", "vm-code-lock.py",
         }
+        if not hasattr(core, "APPROVED_BASE_IMAGE_SHA256"):
+            expected_dynamic_files.add("parent-provision.py")
         self.assertTrue(callable(qemu.build_system_qemu_argv))
         self.assertTrue(callable(system_vm.prepare_qemu_launch))
         self.assertEqual({path.name for path in loaded_paths}, expected_dynamic_files)
@@ -737,6 +737,180 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         self.assertFalse(catalog.exists(), "read-only catalog listing created its directory")
         self.assertEqual(loaded_paths, [core_path.resolve()])
 
+    def test_copied_helper_payload_loads_only_the_selected_runtime_provisioner(self):
+        """Exercise module selection in a synthetic tree, not signed installation.
+
+        This fixture copies checkout bytes and fabricates a runtime manifest and
+        mapping. Signature verification, base download/verification, and overlay
+        creation are covered only by the clean-host production install path.
+        """
+        installer = self.system_installer
+        signed_root = self.root / "signed-selected-runtime-system"
+        for relative, (destination, mode) in installer.PROFILE_CONTROL_BUNDLE_FILES.items():
+            installed = signed_root / pathlib.Path(destination).relative_to("/")
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes((ROOT / relative).read_bytes())
+            installed.chmod(mode)
+        helper_path = signed_root / pathlib.Path(
+            installer.PROFILE_CONTROL_HELPER).relative_to("/")
+        helper = load_extensionless(
+            f"profile_smoke_selected_control_{id(self)}", helper_path)
+        helper.FIXED_LIB = signed_root / "usr/lib/little-mester-vm"
+        fixed_provisioner = helper.FIXED_LIB / "parent-provision.py"
+        self.assertFalse(fixed_provisioner.exists())
+
+        runtime_parent = self.root / "selected-runtime" / "v3"
+        runtime_parent.mkdir(parents=True)
+        runtime = runtime_parent / self.sha
+        runtime.mkdir()
+        for directory in helper.PROFILE_RUNTIME_DIRECTORIES:
+            (runtime / directory).mkdir(parents=True, exist_ok=True)
+        rows = []
+        for relative, mode in sorted(helper.PROFILE_RUNTIME_FILES.items()):
+            source = ROOT / relative
+            destination = runtime / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            payload = source.read_bytes()
+            destination.write_bytes(payload)
+            destination.chmod(mode)
+            rows.append({
+                "path": relative,
+                "git_mode": "100755" if mode == 0o755 else "100644",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            })
+        for directory in helper.PROFILE_RUNTIME_DIRECTORIES:
+            (runtime / directory).chmod(0o755)
+        runtime.chmod(0o755)
+        manifest = {
+            "schema_version": 1, "commit_sha": self.sha,
+            "profile_runtime_api": helper.PROFILE_RUNTIME_API,
+            "control_helper_api_min": helper.PROFILE_CONTROL_API_MIN,
+            "control_helper_api_max": helper.PROFILE_CONTROL_API_MAX,
+            "files": rows,
+        }
+        manifest_bytes = (json.dumps(
+            manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        manifest_path = runtime / "manifest.json"
+        manifest_path.write_bytes(manifest_bytes)
+        manifest_path.chmod(0o444)
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+        core = helper._core()
+        instance = helper._instance(
+            "smoke", 1000, self.sha, vm_uid=400, vm_gid=401,
+            proxy_uid=402, proxy_gid=403, workspace_uid=404, workspace_gid=405)
+        identity = {"device": 1, "inode": 101}
+        hashed = {**identity, "sha256": "c" * 64}
+        mapping = {
+            "schema_version": 2, "name": "smoke", "owner_uid": 1000,
+            "state": "ready", "transaction": None,
+            "runtime": {"sha": self.sha, "manifest_sha256": manifest_sha256,
+                        "helper_api": helper.PROFILE_CONTROL_API,
+                        "runtime_api": helper.PROFILE_RUNTIME_API},
+            "base": {"source_sha256": core.APPROVED_BASE_IMAGE_SHA256,
+                     "manifest_sha256": helper.PROFILE_BASE_MANIFEST},
+            "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
+            "accounts": {
+                "vm": {"name": instance.vm_user, "uid": 400, "gid": 401},
+                "proxy": {"name": instance.proxy_user, "uid": 402, "gid": 403},
+                "workspace": {"name": instance.workspace_user, "uid": 404, "gid": 405},
+            },
+            "units": {"vm": instance.vm_unit, "proxy": instance.proxy_unit,
+                      "workspace": instance.workspace_unit,
+                      "metrics": instance.metrics_unit},
+            "workspace": None,
+            "provisioning": {
+                "generation": "11111111-1111-4111-8111-111111111111",
+                "artifacts": {
+                    "disk": {"device": 1, "inode": 201,
+                             "virtual_size": 64 * 1024**3, "allocated_bytes": 200704},
+                    "seed": hashed, "host_private": {"device": 1, "inode": 202},
+                    "host_public": {**hashed, "inode": 203},
+                    "client_private": {"device": 1, "inode": 204},
+                    "client_public": {**hashed, "inode": 205},
+                    "known_hosts": {**hashed, "inode": 206},
+                },
+            },
+        }
+
+        mapping_root = self.root / "profile-mappings"
+        profile_dir = mapping_root / "smoke"
+        profile_dir.mkdir(parents=True)
+        mapping_path = profile_dir / "profile.json"
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def root_stat(info):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_blocks=getattr(info, "st_blocks", 0))
+
+        def candidate_path(path, dir_fd=None):
+            candidate = pathlib.Path(path)
+            if dir_fd is not None and not candidate.is_absolute():
+                try:
+                    candidate = pathlib.Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / candidate
+                except (OSError, ValueError):
+                    return None
+            return candidate
+
+        def protected_stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            candidate = candidate_path(path, kwargs.get("dir_fd"))
+            if candidate is not None and (candidate == runtime or candidate.is_relative_to(runtime)):
+                return root_stat(info)
+            return info
+
+        def protected_fstat(fd):
+            info = real_fstat(fd)
+            try:
+                opened = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
+            except (OSError, ValueError):
+                return info
+            if opened == mapping_path:
+                return SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0, st_nlink=1,
+                    st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+            if opened == runtime or opened.is_relative_to(runtime):
+                return root_stat(info)
+            return info
+
+        locked_fds = []
+
+        def nonblocking_sha_lease(_sha, *, exclusive, create):
+            fd = os.open(os.devnull, os.O_RDONLY)
+            locked_fds.append(fd)
+            return fd
+
+        with (mock.patch.object(helper, "_runtime_root", return_value=runtime_parent),
+              mock.patch.object(helper, "_check_protected_ancestry"),
+              mock.patch.object(helper, "_take_sha_lock", side_effect=nonblocking_sha_lease),
+              mock.patch.object(helper.os, "stat", side_effect=protected_stat),
+              mock.patch.object(helper.os, "fstat", side_effect=protected_fstat),
+              mock.patch.object(core, "MAPPING_PATH_ROOT", mapping_root),
+              mock.patch.object(core, "_check_protected_directory"),
+              mock.patch.object(core.os, "geteuid", return_value=0),
+              mock.patch.object(core.os, "fchown"),
+              mock.patch.object(core.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=987))):
+            self.assertEqual(core.mapping_schema()["properties"]["base"]["properties"]
+                             ["source_sha256"]["const"], core.APPROVED_BASE_IMAGE_SHA256)
+            core.atomic_write_mapping(mapping_path, mapping)
+            loaded, mapped_instance = core.load_mapping(
+                "smoke", expected_owner_uid=1000, require_ready=True)
+            with helper._provision(
+                    mapped_instance,
+                    expected_manifest_sha256=loaded["runtime"]["manifest_sha256"]) as provision:
+                self.assertEqual(pathlib.Path(provision.__file__),
+                                 runtime / "lib/vm/parent-provision.py")
+                self.assertEqual(provision.IMAGE_SHA256, core.APPROVED_BASE_IMAGE_SHA256)
+                self.assertTrue(locked_fds)
+                os.fstat(locked_fds[-1])
+        with self.assertRaises(OSError):
+            os.fstat(locked_fds[-1])
+        self.assertEqual(loaded, mapping)
+        self.assertFalse(fixed_provisioner.exists())
+
     def test_profile_control_entrypoint_prevents_bytecode_in_pinned_runtime(self):
         runtime_root = self.root / "pinned" / "v3"
         sha = "a" * 40
@@ -787,7 +961,9 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         policy_path = self.fixed_lib / "executable-policy.py"
         policy_path.unlink()
         helper = self._load_installed_helper()
-        provision = helper._provision()
+        provision = helper._load_module(
+            f"profile_smoke_missing_fixed_provision_{id(self)}",
+            self.fixed_lib / "parent-provision.py")
         with self.assertRaises(FileNotFoundError):
             provision._validate_host_tool("/usr/bin/true")
         self.assertFalse(policy_path.exists())
