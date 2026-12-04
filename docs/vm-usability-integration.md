@@ -576,8 +576,47 @@ two-service hosted confinement under normal host policy, and the
 full OpenCode/TUI stop/restart run are still pending. The legacy launch path
 described below must not be treated as qualifying this contract.
 The hosted profile workflow no longer disables AppArmor's unprivileged-userns
-restriction. It reports the runner policy unchanged; until the launcher is
-replaced, a legacy startup refusal is a failure, not a reason to relax policy.
+restriction. It reports the runner policy unchanged; a profile startup refusal
+is a failure, not a reason to relax policy.
+The policy value is only an observation of that job's host: it does not prove
+that AppArmor denied a particular operation, and a passing default-VM job on a
+separate runner is not a same-host control. Profile startup failures now report
+the fixed bootstrap stage/syscall and errno, plus bounded namespace/map,
+capability, `NoNewPrivs`/seccomp, security-label, and redacted mount-summary
+evidence. The profile CI artifact requests at most 80 structured kernel journal
+records after the qualification cursor and emits only fixed event classes and
+validated operation/class/mask/numeric tokens; it never emits raw messages,
+profile labels, paths, command names, or other journal fields. If no qualification
+cursor is available, kernel-journal collection is skipped and marked unavailable
+rather than falling back to the boot journal. Raw global and profile-unit journal
+messages (including the log tail shown by `systemctl status`) are omitted from the
+diagnostic artifact. A separate workspace-unit probe is limited to that validated
+generated unit after the same qualification cursor and, when systemd exposes a
+valid `InvocationID`, to that invocation. If the ID is unavailable, the artifact
+labels the documented unit-plus-cursor fallback; without a cursor there is no
+journal query. The probe accepts only the workspace bootstrap's exact stage/syscall/
+errno message and emits a strict normalized summary of namespace IDs, selected
+numeric status/capability fields, maps, security-label class, and fixed mount-target
+labels. Raw JSON, messages, arbitrary unit/profile fields, and paths are never
+emitted. The systemd unit-property/configuration evidence and bounded failure-stage
+summary remain available. These summaries may help identify a plain namespace or
+mount error when no kernel audit event exists, but are diagnostic only, not hosted
+qualification evidence: rerun hosted KVM before considering any sandbox-policy
+change. Workspace security-label evidence is likewise reduced to
+`unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
+`unavailable`, without the original profile identity.
+
+AppArmor remains an optional host LSM policy, not a runtime package or policy
+dependency; installation does not add AppArmor packages, profiles, or host
+policy changes. Do not disable AppArmor or
+`kernel.apparmor_restrict_unprivileged_userns` to make profile startup pass.
+The profile workspace unit's `ProtectKernelTunables=yes` remains in place while
+the failing mount stage is unknown. Any bootstrap-specific relaxation must first
+be demonstrated by a one-setting hosted comparison and must retain the final
+child's private namespaces, minimal root without host `/sys`, fresh read-only
+procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
+No hardening directive or AppArmor policy is changed by this diagnostic update;
+the actual startup fix remains pending a hosted profile rerun.
 
 The required contract for changed and unchanged assignment starts is to stop all old consumers and require
 inactive units, `MainPID=0`, no pending jobs, and recursively empty cgroups before

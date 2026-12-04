@@ -1861,7 +1861,9 @@ SH
     done
     return 89
   }
-  sha256sum() { return 0; }
+  # Consume the checksum pipeline input; an immediate exit can SIGPIPE printf
+  # under pipefail and make this fixture reject nondeterministically.
+  sha256sum() { cat >/dev/null; }
   qemu-img() {
     printf '%s\n' "$*" >>"$invocations"
     if [[ "$1" == convert ]]; then printf 'fresh run disk\n' >"${@: -1}"; fi

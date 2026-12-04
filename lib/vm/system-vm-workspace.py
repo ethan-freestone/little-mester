@@ -62,6 +62,16 @@ VIRTIOFSD_CANDIDATES = (
 MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 LISTENER_FD = 64
+BOOTSTRAP_DIAGNOSTIC_LIMIT = 4096
+# Filesystem types useful in bounded mount diagnostics. Anything else is
+# normalized so mountinfo cannot smuggle arbitrary text into failure logs.
+BOOTSTRAP_FILESYSTEMS = frozenset((
+    "9p", "autofs", "bpf", "btrfs", "cgroup", "cgroup2", "configfs",
+    "debugfs", "devpts", "devtmpfs", "efivarfs", "ext2", "ext3", "ext4",
+    "f2fs", "fuse", "fuseblk", "iso9660", "mqueue", "nfs", "nfs4",
+    "overlay", "proc", "ramfs", "rootfs", "securityfs", "squashfs",
+    "sysfs", "tmpfs", "tracefs", "udf", "vfat", "virtiofs", "xfs",
+))
 # virtiofsd 1.10.0/1.10.1 main.rs::drop_capabilities(), with inode handles disabled.
 DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
 # 1.10.1 changes fallback behavior when user-namespace metadata is unavailable.
@@ -1120,17 +1130,154 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
             raise Refused("published workspace listener cleanup did not verify")
 
 
-def _syscall(name: str, *args) -> None:
+def _syscall(name: str, *args, bootstrap_step: str,
+            operation: str | None = None) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if getattr(libc, name)(*args) != 0:
         error = ctypes.get_errno()
-        raise Refused(f"workspace bootstrap {name} failed (errno={error})")
+        label = operation or name
+        error_name = errno.errorcode.get(error, "UNKNOWN")
+        raise Refused(
+            f"workspace bootstrap stage={bootstrap_step} syscall={label} failed "
+            f"errno={error} ({error_name})")
 
 
-def _mount(source: str | None, target: pathlib.Path, kind: str | None, flags: int) -> None:
+def _mount(source: str | None, target: pathlib.Path, kind: str | None, flags: int,
+           *, bootstrap_step: str) -> None:
     _syscall("mount", None if source is None else os.fsencode(source),
              os.fsencode(target), None if kind is None else kind.encode("ascii"),
-             ctypes.c_ulong(flags), None)
+             ctypes.c_ulong(flags), None, bootstrap_step=bootstrap_step)
+
+
+def _bounded_proc_text(path: pathlib.Path, limit: int) -> tuple[str | None, str | None]:
+    """Read only a fixed procfs file with a strict byte bound for failure evidence."""
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(limit + 1)
+    except OSError as error:
+        return None, errno.errorcode.get(error.errno, "UNAVAILABLE")
+    if len(payload) > limit:
+        return None, "OVERSIZED"
+    return payload.decode("ascii", "replace"), None
+
+
+def _bootstrap_failure_state() -> dict:
+    """Return bounded namespace/security/mount evidence without host path disclosure."""
+    state: dict[str, object] = {"namespaces": {}}
+    namespace_ids = state["namespaces"]
+    assert isinstance(namespace_ids, dict)
+    for name in ("user", "mnt", "pid", "net"):
+        try:
+            target = os.readlink(pathlib.Path("/proc/self/ns") / name)
+        except OSError as error:
+            namespace_ids[name] = errno.errorcode.get(error.errno, "UNAVAILABLE")
+            continue
+        match = re.fullmatch(r"[a-z]+:\[([0-9]+)\]", target)
+        namespace_ids[name] = match.group(1) if match else "unavailable"
+
+    status_text, status_error = _bounded_proc_text(pathlib.Path("/proc/self/status"), 16 * 1024)
+    if status_error:
+        state["status"] = status_error
+    else:
+        selected = {"Uid", "Gid", "NSpid", "CapEff", "CapPrm", "CapBnd",
+                    "CapInh", "CapAmb", "NoNewPrivs", "Seccomp"}
+        observed = {}
+        for line in (status_text or "").splitlines():
+            key, separator, value = line.partition(":")
+            if not separator or key not in selected:
+                continue
+            value = value.strip()
+            if re.fullmatch(r"[0-9A-Fa-f \t]{1,128}", value):
+                observed[key] = " ".join(value.split())
+        state["status"] = observed
+
+    for name in ("uid_map", "gid_map"):
+        text, error = _bounded_proc_text(pathlib.Path("/proc/self") / name, 4096)
+        if error:
+            state[name] = error
+            continue
+        rows = (text or "").splitlines()
+        normalized_rows = []
+        valid_rows = True
+        for row in rows:
+            fields = row.split()
+            if (len(fields) != 3
+                    or any(re.fullmatch(r"[0-9]+", field) is None for field in fields)):
+                valid_rows = False
+                break
+            normalized_rows.append(" ".join(fields))
+        if not rows or len(rows) > 68 or not valid_rows:
+            state[name] = "invalid"
+        else:
+            state[name] = normalized_rows
+    setgroups, setgroups_error = _bounded_proc_text(pathlib.Path("/proc/self/setgroups"), 32)
+    state["setgroups"] = (setgroups.strip() if setgroups_error is None
+                           and setgroups and setgroups.strip() in ("allow", "deny")
+                           else setgroups_error or "invalid")
+
+    label, label_error = _bounded_proc_text(pathlib.Path("/proc/self/attr/current"), 256)
+    if label_error:
+        state["security_label"] = "unavailable"
+    else:
+        label_value = (label or "").strip()
+        if re.fullmatch(r"unconfined(?:\s+\((?:enforce|complain)\))?", label_value):
+            state["security_label"] = "unconfined"
+        elif (label_value.endswith(" (enforce)")
+              and label_value[:-len(" (enforce)")].strip()):
+            state["security_label"] = "confined-enforce"
+        elif (label_value.endswith(" (complain)")
+              and label_value[:-len(" (complain)")].strip()):
+            state["security_label"] = "confined-complain"
+        else:
+            state["security_label"] = "confined-unknown"
+
+    mount_targets = (
+        ("namespace_root", "/"),
+        ("assigned_workspace", "/workspace"),
+        ("profile_runtime", "/run/profile"),
+        ("default_workspace_bind", str(SHARE_DIR)),
+        ("default_socket_runtime", str(SOCKET_DIR)),
+        ("minimal_root", str(RUNTIME_ROOT)),
+        ("fresh_procfs_target", str(RUNTIME_ROOT / "proc")),
+        ("workspace_bind_target", str(RUNTIME_ROOT / "workspace")),
+    )
+    targets = {path: label for label, path in mount_targets}
+    mount_text, mount_error = _bounded_proc_text(
+        pathlib.Path("/proc/self/mountinfo"), 256 * 1024)
+    if mount_error:
+        state["mounts"] = mount_error
+    else:
+        found: dict[str, list[dict[str, object]]] = {label: [] for label, _ in mount_targets}
+        for line in (mount_text or "").splitlines():
+            fields = line.split()
+            if len(fields) < 10 or "-" not in fields:
+                continue
+            separator = fields.index("-")
+            if separator + 1 >= len(fields) or fields[4] not in targets:
+                continue
+            label = targets[fields[4]]
+            if len(found[label]) >= 2:
+                continue
+            filesystem = fields[separator + 1]
+            filesystem = filesystem if filesystem in BOOTSTRAP_FILESYSTEMS else "unknown"
+            options = set(fields[5].split(","))
+            propagation = sorted({item.split(":", 1)[0] for item in fields[6:separator]
+                                  if item.split(":", 1)[0] in
+                                  ("shared", "master", "propagate_from", "unbindable")})
+            found[label].append({
+                "mount_id": fields[0] if fields[0].isdigit() else "unknown",
+                "filesystem": filesystem,
+                "read_only": "ro" in options,
+                "propagation": propagation,
+            })
+        state["mounts"] = {
+            label: entries if entries else "not-mounted"
+            for label, entries in found.items()
+        }
+    encoded_length = len(json.dumps(state, separators=(",", ":")).encode("ascii", "replace"))
+    if encoded_length > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+        return {"diagnostics": "bounded-state-exceeded"}
+    return state
 
 
 def _pipe_line(fd: int, deadline: float) -> bytes:
@@ -1168,7 +1315,8 @@ def _exec_capabilities() -> None:
         raise Refused("workspace capability ABI exceeds its fixed bound")
     for cap in range(last + 1):
         if cap not in EXEC_CAPS:
-            _syscall("prctl", 24, cap, 0, 0, 0)  # PR_CAPBSET_DROP
+            _syscall("prctl", 24, cap, 0, 0, 0,
+                     bootstrap_step="drop-capability-bounding-set")  # PR_CAPBSET_DROP
     class Header(ctypes.Structure):
         _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
     class Data(ctypes.Structure):
@@ -1178,8 +1326,10 @@ def _exec_capabilities() -> None:
     header = Header(0x20080522, 0)
     data = (Data * 2)(Data(mask & 0xffffffff, mask & 0xffffffff, 0),
                       Data(mask >> 32, mask >> 32, 0))
-    _syscall("capset", ctypes.byref(header), ctypes.byref(data))
-    _syscall("prctl", 38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+    _syscall("capset", ctypes.byref(header), ctypes.byref(data),
+             bootstrap_step="set-exec-capabilities")
+    _syscall("prctl", 38, 1, 0, 0, 0,
+             bootstrap_step="set-no-new-privileges")  # PR_SET_NO_NEW_PRIVS
 
 
 def _private_service_account(name: str, owner_uid: int) -> pwd.struct_passwd:
@@ -1308,9 +1458,12 @@ def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
     number = numbers.get(os.uname().machine)
     if number is None:
         raise Refused("workspace pivot_root syscall ABI is unsupported on this host")
-    _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096)
-    _mount("proc", RUNTIME_ROOT / "proc", "proc", 1 | 2 | 4 | 8)
-    _mount(str(shared_dir), RUNTIME_ROOT / "workspace", None, 4096)
+    _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
+           bootstrap_step="bind-minimal-root")
+    _mount("proc", RUNTIME_ROOT / "proc", "proc", 1 | 2 | 4 | 8,
+           bootstrap_step="mount-readonly-procfs")
+    _mount(str(shared_dir), RUNTIME_ROOT / "workspace", None, 4096,
+           bootstrap_step="bind-assigned-workspace")
     mounted = os.stat(RUNTIME_ROOT / "workspace")
     if (mounted.st_dev, mounted.st_ino) != (device, inode):
         raise Refused("workspace bind identity changed during namespace setup")
@@ -1318,10 +1471,13 @@ def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
     new_root = os.open(RUNTIME_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fchdir(new_root)
-        _syscall("syscall", number, b".", b".")
+        _syscall("syscall", number, b".", b".", bootstrap_step="pivot-root",
+                 operation="pivot_root")
         os.fchdir(old_root)
-        _mount(None, pathlib.Path("."), None, 16384 | 524288)  # REC|SLAVE
-        _syscall("umount2", b".", 2)  # MNT_DETACH: no host mount parent remains
+        _mount(None, pathlib.Path("."), None, 16384 | 524288,
+               bootstrap_step="make-old-root-slave")  # REC|SLAVE
+        _syscall("umount2", b".", 2, bootstrap_step="detach-old-root",
+                 operation="umount2(MNT_DETACH)")
         os.fchdir(new_root)
     finally:
         os.close(new_root)
@@ -1415,15 +1571,19 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
             try:
                 for fd in (ready_r, release_w, pid_r):
                     os.close(fd)
-                _syscall("unshare", 0x10000000)  # CLONE_NEWUSER, host-root maps it
+                _syscall("unshare", 0x10000000, bootstrap_step="unshare-user-namespace",
+                         operation="unshare(CLONE_NEWUSER)")
                 os.write(ready_w, b"U\n")
                 if _pipe_line(release_r, deadline) != b"M\n":
                     raise Refused("workspace map release is malformed")
                 os.setgroups([])
                 os.setresgid(0, 0, 0)
                 os.setresuid(0, 0, 0)
-                _syscall("unshare", 0x00020000 | 0x20000000 | 0x40000000)
-                _mount(None, pathlib.Path("/"), None, 16384 | 262144)  # REC|PRIVATE
+                _syscall("unshare", 0x00020000 | 0x20000000 | 0x40000000,
+                         bootstrap_step="unshare-mount-pid-network-namespaces",
+                         operation="unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")
+                _mount(None, pathlib.Path("/"), None, 16384 | 262144,
+                       bootstrap_step="make-mount-tree-private")  # REC|PRIVATE
                 pid1 = os.fork()
                 if pid1:
                     os.write(pid_w, f"{pid1}\n".encode("ascii"))
@@ -1433,7 +1593,15 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                                      lock_fds=lock_fds, ready_fd=ready_w,
                                      release_fd=release_r, deadline=deadline)
             except BaseException as error:
-                print(f"workspace namespace child refused: {error}", file=sys.stderr, flush=True)
+                try:
+                    child_state = json.dumps(
+                        _bootstrap_failure_state(), sort_keys=True, separators=(",", ":"))
+                    if len(child_state.encode("ascii", "replace")) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+                        child_state = '{"diagnostics":"bounded-state-exceeded"}'
+                except BaseException:
+                    child_state = '{"diagnostics":"unavailable"}'
+                print(f"workspace namespace child refused: {error}; child_state={child_state}",
+                      file=sys.stderr, flush=True)
                 os._exit(1)
         for fd in (ready_w, release_r, pid_w):
             os.close(fd)

@@ -2638,7 +2638,9 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertIn("named_profile_failure_diagnostics=BEGIN", output.getvalue())
             self.assertTrue(commands)
             self.assertTrue(all("env" not in argv for argv in commands))
-            self.assertTrue(any("journalctl" in " ".join(argv) for argv in commands))
+            self.assertIn("state=omitted reason=raw-system-journal-disabled", payload)
+            self.assertIn("state=unavailable reason=no-qualification-cursor", payload)
+            self.assertFalse(any("journalctl" in " ".join(argv) for argv in commands))
             self.assertTrue(any("qmp-status" in argv for argv in commands))
 
     def test_named_profile_command_adapter_streams_through_shared_runner(self):

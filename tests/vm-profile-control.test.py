@@ -1451,6 +1451,13 @@ server.close()
         self.assertNotIn("SupplementaryGroups=", unit)
         self.assertIn("NoNewPrivileges=yes\n", unit)
         self.assertIn("CapabilityBoundingSet=" + SYSTEM_WORKSPACE.BOOTSTRAP_CAP_NAMES + "\n", unit)
+        for retained_policy in (
+                "ProtectHome=yes", "ProtectSystem=strict", "ProtectKernelTunables=yes",
+                "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+                "RestrictSUIDSGID=yes", "LockPersonality=yes",
+                "RestrictAddressFamilies=AF_UNIX", "DevicePolicy=closed",
+                "DeviceAllow=/dev/null r"):
+            self.assertIn(retained_policy + "\n", unit)
         self.assertNotIn("AmbientCapabilities=", unit)
         self.assertNotIn("PrivateUsers=", unit)
         self.assertNotIn("ExecStartPre=", unit)
@@ -1464,6 +1471,7 @@ server.close()
         self.assertNotIn("/dev/nr_open", unit)
         self.assertNotIn("/etc/login.defs", unit)
         self.assertNotIn("PrivatePIDs=", unit)
+        self.assertNotIn("AppArmorProfile=", unit)
         self.assertIn("ReadWritePaths=/workspace /run/profile ", unit)
         self.assertEqual(unit.count("ExecStart="), 1)
         self.assertNotIn("/usr/bin/false", unit)

@@ -5,6 +5,8 @@ import importlib.util
 import contextlib
 import errno
 import fcntl
+import io
+import json
 import os
 import pathlib
 import socket
@@ -418,8 +420,225 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             self.launch()
         self.fork.assert_not_called()
 
+    def test_child_unshare_failures_log_the_exact_namespace_stage(self):
+        class ChildStopped(Exception):
+            pass
+
+        for failing_call, expected_step, expected_operation in (
+                (1, "unshare-user-namespace", "unshare(CLONE_NEWUSER)"),
+                (2, "unshare-mount-pid-network-namespaces",
+                 "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")):
+            with self.subTest(stage=expected_step):
+                self.fork.return_value = 0
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
+                self.receive.side_effect = [b"M\n"] if failing_call == 2 else []
+                calls = [0]
+
+                def unshare(_flags):
+                    calls[0] += 1
+                    return -1 if calls[0] == failing_call else 0
+
+                libc = SimpleNamespace(unshare=mock.Mock(side_effect=unshare))
+                state = {"namespaces": {"user": "100"}, "uid_map": ["0 901 1"]}
+                output = io.StringIO()
+                with (contextlib.redirect_stderr(output),
+                      mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+                      mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
+                      mock.patch.object(workspace, "_bootstrap_failure_state", return_value=state),
+                      mock.patch.object(workspace.os, "setgroups"),
+                      mock.patch.object(workspace.os, "setresgid"),
+                      mock.patch.object(workspace.os, "setresuid"),
+                      mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
+                    with self.assertRaises(ChildStopped):
+                        self.launch()
+
+                self.assertIn("stage=" + expected_step, output.getvalue())
+                self.assertIn("syscall=" + expected_operation, output.getvalue())
+                self.assertIn("errno=1 (EPERM)", output.getvalue())
+                self.assertIn("child_state={\"namespaces\"", output.getvalue())
+                self.assertEqual(libc.unshare.call_count, failing_call)
+
+    def test_diagnostic_probe_failure_does_not_replace_original_stage_and_errno(self):
+        class ChildStopped(Exception):
+            pass
+
+        self.fork.return_value = 0
+        self.receive.side_effect = []
+        diagnostic_error = "/sensitive/diagnostic/path"
+        libc = SimpleNamespace(unshare=mock.Mock(return_value=-1))
+        output = io.StringIO()
+        with (contextlib.redirect_stderr(output),
+              mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+              mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
+              mock.patch.object(workspace, "_bootstrap_failure_state",
+                                side_effect=RuntimeError(diagnostic_error)),
+              mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
+            with self.assertRaises(ChildStopped):
+                self.launch()
+
+        rendered = output.getvalue()
+        self.assertIn("stage=unshare-user-namespace", rendered)
+        self.assertIn("syscall=unshare(CLONE_NEWUSER)", rendered)
+        self.assertIn("errno=1 (EPERM)", rendered)
+        self.assertIn('child_state={"diagnostics":"unavailable"}', rendered)
+        self.assertNotIn(diagnostic_error, rendered)
+
 
 class WorkspaceBootstrapChildTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(proc_overrides=None, *, namespace_targets=None):
+        proc_files = {
+            "/proc/self/status": b"NoNewPrivs:\t1\nSeccomp:\t2\n",
+            "/proc/self/uid_map": b"0 901 1\n1000 1200 1\n",
+            "/proc/self/gid_map": b"0 902 1\n1000 1200 1\n",
+            "/proc/self/setgroups": b"allow\n",
+            "/proc/self/attr/current": b"unconfined\n",
+            "/proc/self/mountinfo": b"1 0 0:1 / / rw - rootfs rootfs rw\n",
+        }
+        proc_files.update(proc_overrides or {})
+        namespaces = namespace_targets or {
+            name: f"{name}:[{index}]" for index, name in enumerate(
+                ("user", "mnt", "pid", "net"), 100)}
+
+        def open_proc(path, *_args, **_kwargs):
+            value = proc_files[str(path)]
+            if isinstance(value, BaseException):
+                raise value
+            return io.BytesIO(value if isinstance(value, bytes) else value.encode("ascii"))
+
+        with (mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=open_proc),
+              mock.patch.object(workspace.os, "readlink",
+                                side_effect=lambda path: namespaces[path.name])):
+            return workspace._bootstrap_failure_state()
+
+    def test_failed_fixed_syscall_names_the_stage_and_errno(self):
+        libc = SimpleNamespace(mount=mock.Mock(return_value=-1))
+        with (mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+              mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM)):
+            with self.assertRaisesRegex(
+                    workspace.Refused,
+                    r"stage=bind-assigned-workspace syscall=mount failed errno=1 \(EPERM\)"):
+                workspace._syscall("mount", bootstrap_step="bind-assigned-workspace")
+
+    def test_child_failure_snapshot_is_bounded_and_redacts_mount_sources(self):
+        mountinfo = (
+            "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n"
+            "2 1 8:1 / /workspace rw,nosuid - ext4 /private/host/workspace rw\n"
+            f"3 1 0:42 / {workspace.RUNTIME_ROOT}/proc ro,nosuid,nodev,noexec "
+            "- proc proc rw\n")
+        proc_files = {
+            "/proc/self/status": (
+                "Uid:\t0 0 0 0\nGid:\t902 902 902 902\nNSpid:\t234 1\n"
+                "CapEff:\t00000000a00425fb\nCapPrm:\t00000000a00425fb\n"
+                "CapBnd:\t00000000a00425fb\nCapInh:\t0000000000000000\n"
+                "CapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"),
+            "/proc/self/uid_map": "0 901 1\n1000 1200 1\n",
+            "/proc/self/gid_map": "0 902 1\n1000 1200 1\n1001 27 1\n",
+            "/proc/self/setgroups": "allow\n",
+            "/proc/self/attr/current": "unconfined (enforce)\n",
+            "/proc/self/mountinfo": mountinfo,
+        }
+
+        def open_proc(path, *_args, **_kwargs):
+            return io.BytesIO(proc_files[str(path)].encode("ascii"))
+
+        namespaces = {name: f"{name}:[{index}]" for index, name in enumerate(
+            ("user", "mnt", "pid", "net"), 100)}
+        with (mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=open_proc),
+              mock.patch.object(workspace.os, "readlink",
+                                side_effect=lambda path: namespaces[path.name])):
+            state = workspace._bootstrap_failure_state()
+
+        rendered = json.dumps(state, sort_keys=True)
+        self.assertLess(len(rendered.encode("ascii")), workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT)
+        self.assertEqual(state["namespaces"], {
+            "user": "100", "mnt": "101", "pid": "102", "net": "103"})
+        self.assertEqual(state["uid_map"], ["0 901 1", "1000 1200 1"])
+        self.assertEqual(state["gid_map"], ["0 902 1", "1000 1200 1", "1001 27 1"])
+        self.assertEqual(state["status"]["NoNewPrivs"], "1")
+        self.assertEqual(state["status"]["Seccomp"], "2")
+        self.assertEqual(state["security_label"], "unconfined")
+        self.assertIn("assigned_workspace", state["mounts"])
+        self.assertNotIn("/private/host/workspace", rendered)
+
+    def test_uid_and_gid_map_whitespace_is_normalized_before_validation(self):
+        state = self.snapshot({
+            "/proc/self/uid_map": b"  0\t901    1  \n 1000  1200\t1\n",
+            "/proc/self/gid_map": b" 0   902 1\n1000\t1200  1 \n 1001 27\t1\n",
+        })
+
+        self.assertEqual(state["uid_map"], ["0 901 1", "1000 1200 1"])
+        self.assertEqual(state["gid_map"], ["0 902 1", "1000 1200 1", "1001 27 1"])
+
+    def test_unknown_mount_filesystem_is_normalized_without_disclosure(self):
+        state = self.snapshot({
+            "/proc/self/mountinfo": (
+                "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n"
+                "2 1 8:1 / /workspace rw,nosuid - private-command "
+                "/private/host/workspace rw\n")})
+
+        assigned = state["mounts"]["assigned_workspace"][0]
+        self.assertEqual(assigned["filesystem"], "unknown")
+        self.assertNotIn("private-command", json.dumps(state, sort_keys=True))
+
+    def test_security_label_only_reports_fixed_classifications(self):
+        for label, expected in (
+                ("/home/owner/workspace/private-profile (enforce)", "confined-enforce"),
+                ("another_profile_name (complain)", "confined-complain")):
+            with self.subTest(label=label):
+                state = self.snapshot({"/proc/self/attr/current": label})
+                rendered = json.dumps(state, sort_keys=True)
+                self.assertEqual(state["security_label"], expected)
+                self.assertNotIn(label, rendered)
+                self.assertNotIn("another_profile_name", rendered)
+                self.assertNotIn("/home/owner/workspace", rendered)
+
+        unavailable = self.snapshot({
+            "/proc/self/attr/current": PermissionError(errno.EACCES, "denied")})
+        self.assertEqual(unavailable["security_label"], "unavailable")
+
+    def test_oversized_proc_file_is_bounded_and_aggregate_state_falls_back(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-proc-evidence-") as raw:
+            oversized_status = pathlib.Path(raw) / "status"
+            oversized_status.write_bytes(b"N" * (16 * 1024 + 1))
+            actual_open = pathlib.Path.open
+
+            def open_status(path, *args, **kwargs):
+                if str(path) == "/proc/self/status":
+                    return open(oversized_status, *args, **kwargs)
+                return actual_open(path, *args, **kwargs)
+
+            with (mock.patch.object(pathlib.Path, "open", autospec=True,
+                                    side_effect=open_status),
+                  mock.patch.object(workspace.os, "readlink",
+                                    side_effect=lambda path: f"{path.name}:[1]")):
+                state = workspace._bootstrap_failure_state()
+            self.assertEqual(state["status"], "OVERSIZED")
+
+        huge_namespace = {name: f"{name}:[{'7' * 1500}]"
+                          for name in ("user", "mnt", "pid", "net")}
+        state = self.snapshot(namespace_targets=huge_namespace)
+        self.assertEqual(state, {"diagnostics": "bounded-state-exceeded"})
+
+    def test_unavailable_and_malformed_proc_evidence_stays_classified(self):
+        unavailable = self.snapshot({
+            "/proc/self/status": PermissionError(errno.EACCES, "denied"),
+            "/proc/self/uid_map": OSError(errno.EIO, "unavailable"),
+        })
+        self.assertEqual(unavailable["status"], "EACCES")
+        self.assertEqual(unavailable["uid_map"], "EIO")
+
+        malformed = self.snapshot({
+            "/proc/self/status": b"Uid: private-user\nNoNewPrivs: invalid\n",
+            "/proc/self/uid_map": b"not a map /sensitive/path\n",
+            "/proc/self/attr/current": b"/sensitive/profile without a mode\n",
+        })
+        self.assertEqual(malformed["status"], {})
+        self.assertEqual(malformed["uid_map"], "invalid")
+        self.assertEqual(malformed["security_label"], "confined-unknown")
+        rendered = json.dumps(malformed, sort_keys=True)
+        self.assertNotIn("/sensitive", rendered)
+
     def test_descriptor_closure_keeps_only_the_explicit_allowlist(self):
         with (mock.patch.object(workspace.os, "listdir", return_value=["0", "1", "2", "3", "64", "99"]),
               mock.patch.object(workspace.os, "close") as close):
@@ -437,7 +656,8 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
         mask = data[0].effective | data[1].effective << 32
         self.assertEqual(mask, sum(1 << cap for cap in workspace.EXEC_CAPS))
         self.assertEqual(data[0].inheritable | data[1].inheritable, 0)
-        syscall.assert_any_call("prctl", 38, 1, 0, 0, 0)
+        syscall.assert_any_call("prctl", 38, 1, 0, 0, 0,
+                                bootstrap_step="set-no-new-privileges")
         self.assertNotIn(21, workspace.EXEC_CAPS)  # SYS_ADMIN never reaches exec
 
     def test_pid1_mounts_fresh_readonly_proc_closes_handles_then_execs_only_pinned_daemon(self):
@@ -445,11 +665,13 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
         class ExecReached(Exception):
             pass
         with contextlib.ExitStack() as stack:
-            mount = stack.enter_context(mock.patch.object(workspace, "_mount", side_effect=lambda *a: events.append("mount")))
+            mount = stack.enter_context(mock.patch.object(
+                workspace, "_mount", side_effect=lambda *a, **_kw: events.append("mount")))
             stack.enter_context(mock.patch.object(workspace.os, "stat", return_value=SimpleNamespace(st_dev=8, st_ino=19)))
             stack.enter_context(mock.patch.object(workspace.os, "open", side_effect=[70, 71]))
             stack.enter_context(mock.patch.object(workspace.os, "uname", return_value=SimpleNamespace(machine="x86_64")))
-            syscall = stack.enter_context(mock.patch.object(workspace, "_syscall", side_effect=lambda *a: events.append(a[0])))
+            syscall = stack.enter_context(mock.patch.object(
+                workspace, "_syscall", side_effect=lambda *a, **_kw: events.append(a[0])))
             for name in ("chroot", "chdir", "fchdir", "set_inheritable", "write", "close"):
                 stack.enter_context(mock.patch.object(workspace.os, name))
             close = stack.enter_context(mock.patch.object(workspace, "_close_except", side_effect=lambda *a: events.append("close")))
@@ -461,9 +683,22 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
                     shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
                     lock_fds=(3, 4), ready_fd=11, release_fd=12, deadline=112.0)
         self.assertEqual(events, ["mount", "mount", "mount", "syscall", "mount", "umount2", "close", "caps"])
-        mount.assert_any_call("proc", workspace.RUNTIME_ROOT / "proc", "proc", 15)
-        syscall.assert_any_call("syscall", 155, b".", b".")
-        syscall.assert_any_call("umount2", b".", 2)
+        self.assertEqual(mount.call_args_list, [
+            mock.call(str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096,
+                      bootstrap_step="bind-minimal-root"),
+            mock.call("proc", workspace.RUNTIME_ROOT / "proc", "proc", 15,
+                      bootstrap_step="mount-readonly-procfs"),
+            mock.call("/assigned", workspace.RUNTIME_ROOT / "workspace", None, 4096,
+                      bootstrap_step="bind-assigned-workspace"),
+            mock.call(None, pathlib.Path("."), None, 16384 | 524288,
+                      bootstrap_step="make-old-root-slave"),
+        ])
+        syscall.assert_any_call("syscall", 155, b".", b".",
+                                bootstrap_step="pivot-root",
+                                operation="pivot_root")
+        syscall.assert_any_call("umount2", b".", 2,
+                                bootstrap_step="detach-old-root",
+                                operation="umount2(MNT_DETACH)")
         close.assert_called_once_with({0, 1, 2, 3, 4, 11, 12, workspace.LISTENER_FD})
         execute.assert_called_once_with("/usr/bin/virtiofsd", workspace.build_virtiofsd_argv(),
                                         {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})

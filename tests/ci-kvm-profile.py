@@ -8,6 +8,7 @@ after the fixed production installer has enrolled its unprivileged owner.
 from __future__ import annotations
 
 import hashlib
+import errno
 import grp
 import importlib.machinery
 import importlib.util
@@ -46,6 +47,86 @@ PROFILE_LAST_COMMAND_RESULT: dict[str, object] | None = None
 PROFILE_JOURNAL_CURSOR: str | None = None
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
+KERNEL_JOURNAL_LIMIT = 80
+KERNEL_JOURNAL_MAX_BYTES = 64 * 1024
+KERNEL_JOURNAL_MAX_RECORD_BYTES = 8192
+KERNEL_JOURNAL_CURSOR_RE = re.compile(r"[A-Za-z0-9=;:._+-]{1,512}\Z")
+WORKSPACE_JOURNAL_LIMIT = 40
+WORKSPACE_JOURNAL_MAX_BYTES = 64 * 1024
+WORKSPACE_JOURNAL_MAX_RECORD_BYTES = 8192
+WORKSPACE_JOURNAL_TIMEOUT = 5
+WORKSPACE_JOURNAL_MAX_FAILURES = 4
+PROFILE_WORKSPACE_UNIT_RE = re.compile(
+    r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service\Z")
+SYSTEMD_INVOCATION_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
+WORKSPACE_FAILURE_MESSAGE_RE = re.compile(
+    r"workspace namespace child refused: workspace bootstrap stage="
+    r"([a-z][a-z0-9-]{0,63}) syscall=([A-Za-z0-9_()|]+) failed "
+    r"errno=([0-9]{1,5}) \(([A-Z][A-Z0-9]{0,31})\); child_state=(\{.*\})\Z")
+WORKSPACE_BOOTSTRAP_OPERATIONS = {
+    "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
+    "unshare-mount-pid-network-namespaces":
+        "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
+    "make-mount-tree-private": "mount",
+    "bind-minimal-root": "mount",
+    "mount-readonly-procfs": "mount",
+    "bind-assigned-workspace": "mount",
+    "pivot-root": "pivot_root",
+    "make-old-root-slave": "mount",
+    "detach-old-root": "umount2(MNT_DETACH)",
+    "drop-capability-bounding-set": "prctl",
+    "set-exec-capabilities": "capset",
+    "set-no-new-privileges": "prctl",
+}
+WORKSPACE_CHILD_ROOT_FIELDS = frozenset((
+    "namespaces", "status", "uid_map", "gid_map", "setgroups",
+    "security_label", "mounts", "diagnostics",
+))
+WORKSPACE_CHILD_STATE_FIELDS = frozenset((
+    "namespaces", "status", "uid_map", "gid_map", "setgroups",
+    "security_label", "mounts",
+))
+WORKSPACE_NAMESPACE_NAMES = frozenset(("user", "mnt", "pid", "net"))
+WORKSPACE_STATUS_FIELDS = frozenset((
+    "Uid", "Gid", "NSpid", "CapEff", "CapPrm", "CapBnd", "CapInh",
+    "CapAmb", "NoNewPrivs", "Seccomp",
+))
+WORKSPACE_MOUNT_TARGETS = frozenset((
+    "namespace_root", "assigned_workspace", "profile_runtime",
+    "default_workspace_bind", "default_socket_runtime", "minimal_root",
+    "fresh_procfs_target", "workspace_bind_target",
+))
+WORKSPACE_FILESYSTEMS = frozenset((
+    "9p", "autofs", "bpf", "btrfs", "cgroup", "cgroup2", "configfs",
+    "debugfs", "devpts", "devtmpfs", "efivarfs", "ext2", "ext3", "ext4",
+    "f2fs", "fuse", "fuseblk", "iso9660", "mqueue", "nfs", "nfs4",
+    "overlay", "proc", "ramfs", "rootfs", "securityfs", "squashfs",
+    "sysfs", "tmpfs", "tracefs", "udf", "vfat", "virtiofs", "xfs",
+))
+WORKSPACE_MOUNT_PROPAGATION = frozenset((
+    "shared", "master", "propagate_from", "unbindable",
+))
+WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = frozenset((
+    "unavailable", "UNAVAILABLE", "invalid", "OVERSIZED",
+    *errno.errorcode.values(),
+))
+KERNEL_AUDIT_FIELD_RE = re.compile(
+    r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{0,31})='
+    r'("([^"\\\r\n]{0,128})"|([A-Za-z0-9_.:+-]{1,128}))')
+KERNEL_AUDIT_OPERATIONS = frozenset((
+    "bind", "capable", "change_onexec", "change_profile", "chmod", "chown",
+    "connect", "create", "exec", "file", "file_lock", "file_mmap", "file_mprotect",
+    "file_perm", "getattr", "ioctl", "link", "listen", "mkdir", "mount", "mprotect",
+    "network", "open", "pivot_root", "ptrace", "read", "receive", "rename", "rmdir",
+    "send", "setattr", "signal", "socket", "socket_accept", "socket_bind",
+    "socket_connect", "socket_create", "socket_listen", "socket_recvmsg",
+    "socket_sendmsg", "umount", "unlink", "unshare", "userns_create", "write",
+))
+KERNEL_AUDIT_CLASSES = frozenset((
+    "capability", "dbus", "file", "io_uring", "mount", "network", "namespace",
+    "ptrace", "signal", "unix", "userns",
+))
+KERNEL_AUDIT_MASK_RE = re.compile(r"[rwxalckm]{1,16}\Z")
 
 
 def load_module(name: str, path: pathlib.Path):
@@ -1278,9 +1359,7 @@ def cleanup_profile(owner_uid: int, sha: str, *, name: str = PROFILE_NAME, repor
 
 
 def _profile_startup_progress(instance):
-    last_journal = [-30.0]
-
-    def collect(elapsed: float) -> dict[str, object]:
+    def collect(_elapsed: float) -> dict[str, object]:
         fields: dict[str, object] = {"phase": "systemd-start"}
         for label, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
                             ("workspace", instance.workspace_unit),
@@ -1293,26 +1372,6 @@ def _profile_startup_progress(instance):
                     fields["main_pid"] = int(state.get("MainPID", "0"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 fields[f"{label}_state"] = "unavailable"
-        if elapsed - last_journal[0] >= 30:
-            last_journal[0] = elapsed
-            try:
-                _rc, output, _truncated = SINGLETON_CI.bounded_diagnostic_command(
-                    ["/usr/bin/journalctl", "--no-pager", "-n", "40", "-o", "cat",
-                     "-u", instance.vm_unit])
-                for line in reversed(output.splitlines()):
-                    if not line.startswith("system_vm_stage="):
-                        continue
-                    try:
-                        record = json.loads(line.partition("=")[2])
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    if record.get("event") == "PROGRESS" and record.get("label") == "guest_readiness_ssh":
-                        fields["guest_phase"] = record.get("phase", "unknown")
-                        fields["guest_attempts"] = record.get("attempts", 0)
-                        fields["guest_last"] = record.get("last", "unknown")
-                        break
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                fields["guest_phase"] = "journal-unavailable"
         return fields
 
     return collect
@@ -1643,7 +1702,7 @@ def append_last_command_diagnostics(lines: list[str]) -> None:
 
 
 def append_pre_profile_diagnostics(lines: list[str]) -> None:
-    """Add read-only host systemd and journal evidence before profile units exist."""
+    """Add read-only host systemd evidence before profile units exist."""
     commands = (
         ("systemd-version", ["/usr/bin/systemctl", "--version"]),
         ("systemd-manager-state", ["/usr/bin/systemctl", "is-system-running"]),
@@ -1655,14 +1714,507 @@ def append_pre_profile_diagnostics(lines: list[str]) -> None:
     for label, argv in commands:
         _append_captured_command_diagnostic(lines, label, argv)
 
-    if PROFILE_JOURNAL_CURSOR:
-        journal_argv = SINGLETON_CI.journal_after_cursor_command(
-            PROFILE_JOURNAL_CURSOR, None)
+    lines.append("--- system-journal ---")
+    lines.append("state=omitted reason=raw-system-journal-disabled")
+    append_kernel_journal_diagnostic(lines)
+
+
+def kernel_journal_diagnostic_command() -> list[str] | None:
+    """Build a fixed, cursor-scoped query; never substitute a whole-boot query."""
+    cursor = PROFILE_JOURNAL_CURSOR
+    if not cursor:
+        return None
+    if KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None:
+        return None
+    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "-k", "-n", str(KERNEL_JOURNAL_LIMIT),
+            "--output=json"]
+
+
+def _kernel_journal_unavailable(reason: str) -> str:
+    return f"state=unavailable reason={reason}"
+
+
+def _kernel_audit_fields(message: str) -> dict[str, str]:
+    """Extract only bounded tokens whose values are later checked against allowlists."""
+    fields: dict[str, str] = {}
+    duplicates: set[str] = set()
+    for match in KERNEL_AUDIT_FIELD_RE.finditer(message):
+        key = match.group(1)
+        value = match.group(3) if match.group(3) is not None else match.group(4)
+        if value is None:
+            continue
+        if key in fields:
+            duplicates.add(key)
+        else:
+            fields[key] = value
+    for key in duplicates:
+        fields.pop(key, None)
+    return fields
+
+
+def _safe_kernel_audit_event(message: str) -> dict[str, str] | None:
+    """Summarize an audit message without returning any untrusted journal text."""
+    fields = _kernel_audit_fields(message)
+    if fields.get("apparmor") == "DENIED":
+        event_class = "apparmor-denied"
+    elif fields.get("type") in ("1326", "SECCOMP"):
+        event_class = "seccomp"
+    elif re.fullmatch(r"[0-9]{1,4}", fields.get("type", "")):
+        event_class = "audit-other"
     else:
-        journal_argv = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-                        "-b", "-n", "40", "-o", "short-iso"]
-    _append_captured_command_diagnostic(lines, "system-journal-since-profile-qualification",
-                                        journal_argv)
+        return None
+
+    summary = {"event": event_class}
+    operation = fields.get("operation")
+    if operation in KERNEL_AUDIT_OPERATIONS:
+        summary["operation"] = operation
+    audit_class = fields.get("class")
+    if audit_class in KERNEL_AUDIT_CLASSES:
+        summary["class"] = audit_class
+    for name in ("requested_mask", "denied_mask"):
+        value = fields.get(name)
+        if value is not None and KERNEL_AUDIT_MASK_RE.fullmatch(value):
+            summary[name] = value
+    raw_errno = fields.get("errno")
+    if raw_errno is not None and re.fullmatch(r"-?[0-9]{1,5}", raw_errno):
+        numeric_errno = int(raw_errno)
+        if -4095 <= numeric_errno <= 4095:
+            summary["errno"] = str(numeric_errno)
+    for name in ("pid", "uid", "gid", "auid"):
+        value = fields.get(name)
+        if value is not None and re.fullmatch(r"[0-9]{1,10}", value):
+            if int(value) <= 2**32 - 1:
+                summary[name] = value
+    return summary
+
+
+def summarize_kernel_journal_output(output: str, *, returncode: int = 0,
+                                    truncated: bool = False) -> str:
+    """Render a strict allowlist summary from bounded journalctl JSON records."""
+    if returncode != 0:
+        return _kernel_journal_unavailable("journal-command-failed")
+    if truncated:
+        return _kernel_journal_unavailable("output-truncated")
+    if not isinstance(output, str):
+        return _kernel_journal_unavailable("invalid-output")
+    if len(output.encode("utf-8", "replace")) > KERNEL_JOURNAL_MAX_BYTES:
+        return _kernel_journal_unavailable("output-oversized")
+
+    records = output.splitlines()
+    if len(records) > KERNEL_JOURNAL_LIMIT:
+        return _kernel_journal_unavailable("record-count-exceeded")
+    events = []
+    malformed = 0
+    for record in records:
+        if not record:
+            continue
+        if len(record.encode("utf-8", "replace")) > KERNEL_JOURNAL_MAX_RECORD_BYTES:
+            malformed += 1
+            continue
+        try:
+            value = json.loads(record)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            malformed += 1
+            continue
+        if type(value) is not dict or not isinstance(value.get("MESSAGE"), str):
+            malformed += 1
+            continue
+        event = _safe_kernel_audit_event(value["MESSAGE"])
+        if event is not None:
+            events.append(event)
+
+    lines = [f"state=available records={len(events)} malformed={malformed}"]
+    for event in events:
+        event_class = event.pop("event")
+        details = " ".join(f"{key}={event[key]}" for key in sorted(event))
+        lines.append("event=" + event_class + (" " + details if details else ""))
+    return "\n".join(lines)
+
+
+def kernel_journal_diagnostic_summary() -> str:
+    command = kernel_journal_diagnostic_command()
+    if command is None:
+        reason = ("no-qualification-cursor" if not PROFILE_JOURNAL_CURSOR
+                  else "invalid-qualification-cursor")
+        return _kernel_journal_unavailable(reason)
+    try:
+        returncode, output, truncated = SINGLETON_CI.bounded_diagnostic_command(command)
+    except Exception:
+        # Journal access is optional evidence and must not obscure the startup refusal.
+        return _kernel_journal_unavailable("journal-command-unavailable")
+    try:
+        return summarize_kernel_journal_output(
+            output, returncode=returncode, truncated=truncated)
+    except Exception:
+        return _kernel_journal_unavailable("invalid-journal-records")
+
+
+def append_kernel_journal_diagnostic(lines: list[str]) -> None:
+    lines.append("--- kernel-apparmor-audit-since-profile-qualification ---")
+    lines.extend(kernel_journal_diagnostic_summary().splitlines())
+
+
+def workspace_unit_journal_diagnostic_command(
+        workspace_unit: str, invocation_id: str | None) -> list[str] | None:
+    """Build a fixed generated-unit query after this qualification's cursor."""
+    cursor = PROFILE_JOURNAL_CURSOR
+    if (not isinstance(cursor, str) or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None
+            or not isinstance(workspace_unit, str)
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None
+            or (invocation_id is not None
+                and (not isinstance(invocation_id, str)
+                     or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None))):
+        return None
+    command = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+               f"--after-cursor={cursor}", "-n", str(WORKSPACE_JOURNAL_LIMIT),
+               "-u", workspace_unit, "--output=json"]
+    if invocation_id is not None:
+        command.append(f"_SYSTEMD_INVOCATION_ID={invocation_id}")
+    return command
+
+
+def workspace_unit_invocation_id_from_properties(
+        output: str, workspace_unit: str, *, returncode: int = 0,
+        truncated: bool = False) -> str | None:
+    """Read only the generated workspace unit's systemd InvocationID property."""
+    if (returncode != 0 or truncated or not isinstance(output, str)
+            or len(output.encode("utf-8", "replace")) > 256 * 1024
+            or not isinstance(workspace_unit, str)
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+        return None
+    current_unit = None
+    identifiers = []
+    for line in output.splitlines():
+        if line.startswith("Id="):
+            current_unit = line[3:] if line[3:] == workspace_unit else None
+        elif line.startswith("InvocationID=") and current_unit == workspace_unit:
+            identifiers.append(line[len("InvocationID="):])
+    if len(identifiers) != 1:
+        return None
+    invocation_id = identifiers[0]
+    if (SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
+        return None
+    return invocation_id.lower()
+
+
+def redact_workspace_identity_properties(output: str) -> str:
+    """Keep InvocationID and unit identity values out of printed property output."""
+    return "\n".join(
+        line for line in output.splitlines()
+        if not line.startswith(("Id=", "InvocationID=")))
+
+
+def _workspace_json_object_without_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _workspace_numeric_tokens(value: str, *, maximum: int, count: int = 1) -> str | None:
+    if not isinstance(value, str) or len(value) > 128:
+        return None
+    tokens = value.split()
+    if not 1 <= len(tokens) <= count or any(
+            re.fullmatch(r"[0-9]{1,20}", token) is None
+            or int(token) > maximum for token in tokens):
+        return None
+    return " ".join(tokens)
+
+
+def _workspace_mapping_rows(value) -> list[str] | str | None:
+    if isinstance(value, str) and value in WORKSPACE_DIAGNOSTIC_ERROR_TOKENS:
+        return value
+    if type(value) is not list or not 1 <= len(value) <= 68:
+        return None
+    rows = []
+    for row in value:
+        if not isinstance(row, str) or len(row) > 128:
+            return None
+        tokens = row.split()
+        if (len(tokens) != 3 or any(re.fullmatch(r"[0-9]{1,10}", token) is None
+                                     or int(token) > 2**32 - 1 for token in tokens)):
+            return None
+        inside, outside, length = map(int, tokens)
+        if (length == 0 or inside + length > 2**32
+                or outside + length > 2**32):
+            return None
+        rows.append(f"{inside} {outside} {length}")
+    return rows
+
+
+def _workspace_mount_entries(value):
+    if isinstance(value, str) and value in WORKSPACE_DIAGNOSTIC_ERROR_TOKENS:
+        return value
+    if value == "not-mounted":
+        return value
+    if type(value) is not list or not 1 <= len(value) <= 2:
+        return None
+    entries = []
+    for entry in value:
+        if type(entry) is not dict or set(entry) != {
+                "mount_id", "filesystem", "read_only", "propagation"}:
+            return None
+        mount_id = entry["mount_id"]
+        filesystem = entry["filesystem"]
+        propagation = entry["propagation"]
+        if (not isinstance(mount_id, str)
+                or re.fullmatch(r"[1-9][0-9]{0,19}", mount_id) is None
+                or int(mount_id) > 2**64 - 1
+                or not isinstance(filesystem, str)
+                or type(entry["read_only"]) is not bool
+                or type(propagation) is not list or len(propagation) > 4
+                or any(item not in WORKSPACE_MOUNT_PROPAGATION for item in propagation)
+                or len(set(propagation)) != len(propagation)):
+            return None
+        entries.append({
+            "mount_id": mount_id,
+            "filesystem": (filesystem if filesystem in WORKSPACE_FILESYSTEMS
+                           else "unknown"),
+            "read_only": entry["read_only"],
+            "propagation": sorted(propagation),
+        })
+    return entries
+
+
+def normalize_workspace_child_state(value) -> dict[str, object] | None:
+    """Validate and project child diagnostics to a path-free allowlisted shape."""
+    if type(value) is not dict or not set(value).issubset(WORKSPACE_CHILD_ROOT_FIELDS):
+        return None
+    if "diagnostics" in value:
+        if set(value) != {"diagnostics"} or value["diagnostics"] not in (
+                "unavailable", "bounded-state-exceeded"):
+            return None
+        return {"diagnostics": "unavailable"}
+    if set(value) != WORKSPACE_CHILD_STATE_FIELDS:
+        return None
+
+    normalized: dict[str, object] = {}
+    if "namespaces" in value:
+        namespaces = value["namespaces"]
+        if type(namespaces) is not dict or set(namespaces) != WORKSPACE_NAMESPACE_NAMES:
+            return None
+        safe_namespaces = {}
+        for name, raw_id in namespaces.items():
+            if not isinstance(raw_id, str):
+                return None
+            if re.fullmatch(r"[0-9]{1,20}", raw_id):
+                if int(raw_id) > 2**64 - 1:
+                    return None
+                safe_namespaces[name] = raw_id
+            elif raw_id in WORKSPACE_DIAGNOSTIC_ERROR_TOKENS:
+                safe_namespaces[name] = raw_id
+            else:
+                return None
+        normalized["namespaces"] = safe_namespaces
+
+    if "status" in value:
+        status = value["status"]
+        if isinstance(status, str):
+            if status not in WORKSPACE_DIAGNOSTIC_ERROR_TOKENS:
+                return None
+            normalized["status"] = status
+        elif type(status) is dict and set(status).issubset(WORKSPACE_STATUS_FIELDS):
+            safe_status = {}
+            for name, raw_value in status.items():
+                if not isinstance(raw_value, str) or len(raw_value) > 128:
+                    return None
+                if name in ("Uid", "Gid", "NSpid"):
+                    safe_value = _workspace_numeric_tokens(
+                        raw_value, maximum=2**32 - 1, count=4)
+                elif name.startswith("Cap"):
+                    safe_value = (raw_value if re.fullmatch(r"[0-9A-Fa-f]{1,16}",
+                                                            raw_value) else None)
+                else:
+                    maximum = 1 if name == "NoNewPrivs" else 2
+                    safe_value = _workspace_numeric_tokens(
+                        raw_value, maximum=maximum, count=1)
+                if safe_value is None:
+                    return None
+                safe_status[name] = safe_value
+            normalized["status"] = safe_status
+        else:
+            return None
+
+    for name in ("uid_map", "gid_map"):
+        if name in value:
+            rows = _workspace_mapping_rows(value[name])
+            if rows is None:
+                return None
+            normalized[name] = rows
+
+    if "setgroups" in value:
+        setgroups = value["setgroups"]
+        if (not isinstance(setgroups, str)
+                or (setgroups not in ("allow", "deny")
+                    and setgroups not in WORKSPACE_DIAGNOSTIC_ERROR_TOKENS)):
+            return None
+        normalized["setgroups"] = setgroups
+
+    if "security_label" in value:
+        label = value["security_label"]
+        if label not in ("unavailable", "unconfined", "confined-enforce",
+                         "confined-complain", "confined-unknown"):
+            return None
+        normalized["security_label"] = label
+
+    if "mounts" in value:
+        mounts = value["mounts"]
+        if type(mounts) is not dict or set(mounts) != WORKSPACE_MOUNT_TARGETS:
+            return None
+        safe_mounts = {}
+        for target, raw_entries in mounts.items():
+            entries = _workspace_mount_entries(raw_entries)
+            if entries is None:
+                return None
+            safe_mounts[target] = entries
+        normalized["mounts"] = safe_mounts
+
+    return normalized or None
+
+
+def _safe_workspace_bootstrap_record(
+        value, workspace_unit: str, invocation_id: str | None
+        ) -> tuple[dict[str, object] | None, bool]:
+    """Return a normalized failure and whether the record was malformed."""
+    if type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit:
+        return None, True
+    if invocation_id is not None:
+        observed_invocation = value.get("_SYSTEMD_INVOCATION_ID")
+        if (not isinstance(observed_invocation, str)
+                or observed_invocation.lower() != invocation_id.lower()):
+            return None, True
+    message = value.get("MESSAGE")
+    if not isinstance(message, str):
+        return None, True
+    if len(message.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES:
+        return None, True
+    match = WORKSPACE_FAILURE_MESSAGE_RE.fullmatch(message)
+    if match is None:
+        return None, True
+    stage, operation, raw_errno, error_name, child_json = match.groups()
+    if stage not in WORKSPACE_BOOTSTRAP_OPERATIONS or operation != WORKSPACE_BOOTSTRAP_OPERATIONS[stage]:
+        return None, True
+    numeric_errno = int(raw_errno)
+    expected_error = errno.errorcode.get(numeric_errno, "UNKNOWN")
+    if not 1 <= numeric_errno <= 4095 or error_name != expected_error:
+        return None, True
+    try:
+        child_value = json.loads(
+            child_json, object_pairs_hook=_workspace_json_object_without_duplicates,
+            parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("invalid JSON number")))
+        child_state = normalize_workspace_child_state(child_value)
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        child_state = None
+    malformed_child = child_state is None
+    return ({
+        "stage": stage,
+        "syscall": operation,
+        "errno": numeric_errno,
+        "error": error_name,
+        "child_state": child_state or {"diagnostics": "unavailable"},
+    }, malformed_child)
+
+
+def summarize_workspace_unit_journal_output(
+        output: str, workspace_unit: str, invocation_id: str | None, *,
+        returncode: int = 0, truncated: bool = False) -> str:
+    """Render only expected workspace bootstrap failures, never journal text."""
+    if returncode != 0:
+        return "state=unavailable reason=journal-command-failed"
+    if truncated:
+        return "state=unavailable reason=output-truncated"
+    if not isinstance(output, str):
+        return "state=unavailable reason=invalid-output"
+    if len(output.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_BYTES:
+        return "state=unavailable reason=output-oversized"
+    if (not isinstance(workspace_unit, str)
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+        return "state=unavailable reason=invalid-generated-unit"
+    if (invocation_id is not None
+            and (not isinstance(invocation_id, str)
+                 or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None)):
+        return "state=unavailable reason=invalid-invocation-id"
+
+    records = output.splitlines()
+    if len(records) > WORKSPACE_JOURNAL_LIMIT:
+        return "state=unavailable reason=record-count-exceeded"
+    failures: list[dict[str, object]] = []
+    malformed = 0
+    for record in records:
+        if not record:
+            continue
+        if len(record.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES:
+            malformed += 1
+            continue
+        try:
+            value = json.loads(
+                record, object_pairs_hook=_workspace_json_object_without_duplicates,
+                parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("invalid JSON number")))
+            failure, is_malformed = _safe_workspace_bootstrap_record(
+                value, workspace_unit, invocation_id)
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+            failure, is_malformed = None, True
+        if is_malformed:
+            malformed += 1
+        if failure is not None:
+            failures.append(failure)
+
+    scope = "current-invocation" if invocation_id is not None else "unit-after-cursor"
+    lines = [f"state=available scope={scope} records={len(failures)} malformed={malformed}",
+             "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change"]
+    for index, failure in enumerate(failures[:WORKSPACE_JOURNAL_MAX_FAILURES], start=1):
+        lines.append(
+            f"failure[{index}] stage={failure['stage']} syscall={failure['syscall']} "
+            f"errno={failure['errno']} ({failure['error']})")
+        lines.append("child_state=" + json.dumps(
+            failure["child_state"], sort_keys=True, separators=(",", ":")))
+    if len(failures) > WORKSPACE_JOURNAL_MAX_FAILURES:
+        lines.append(f"additional_failures_omitted={len(failures) - WORKSPACE_JOURNAL_MAX_FAILURES}")
+    return "\n".join(lines)
+
+
+def workspace_unit_journal_diagnostic_summary(
+        workspace_unit: str, invocation_id: str | None) -> str:
+    command = workspace_unit_journal_diagnostic_command(workspace_unit, invocation_id)
+    if command is None:
+        if not PROFILE_JOURNAL_CURSOR:
+            reason = "no-qualification-cursor"
+        elif (not isinstance(PROFILE_JOURNAL_CURSOR, str)
+              or KERNEL_JOURNAL_CURSOR_RE.fullmatch(PROFILE_JOURNAL_CURSOR) is None):
+            reason = "invalid-qualification-cursor"
+        elif (not isinstance(workspace_unit, str)
+              or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+            reason = "invalid-generated-unit"
+        else:
+            reason = "invalid-invocation-id"
+        return f"state=unavailable reason={reason}"
+    try:
+        result = STAGE_REPORTING.run_process(
+            command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
+            output_limit=WORKSPACE_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
+            merge_stderr=True)
+        raw_output = result.stdout or b""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        return summarize_workspace_unit_journal_output(
+            raw_output, workspace_unit, invocation_id,
+            returncode=result.returncode,
+            truncated=bool(getattr(result, "output_truncated", False)))
+    except Exception:
+        # Optional journal evidence must never expose command output or paths.
+        return "state=unavailable reason=journal-command-unavailable"
+
+
+def append_workspace_unit_journal_diagnostic(
+        lines: list[str], workspace_unit: str, invocation_id: str | None) -> None:
+    lines.append("--- profile-workspace-bootstrap-diagnostic ---")
+    lines.extend(workspace_unit_journal_diagnostic_summary(
+        workspace_unit, invocation_id).splitlines())
 
 
 def _append_captured_command_diagnostic(lines: list[str], label: str,
@@ -1714,38 +2266,48 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         try:
             instance = CONTROL._instance(PROFILE_NAME, os.getuid(), os.environ["GITHUB_SHA"])
             properties = (
-                "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
+                "Id,InvocationID,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
                 "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
                 "FragmentPath,DropInPaths,NeedDaemonReload,"
                 "RuntimeDirectory,RuntimeDirectoryMode,UMask,"
-                "CapabilityBoundingSet,NoNewPrivileges,ProtectSystem,ProtectHome,PrivateTmp,"
+                "CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,PrivateUsers,"
+                "ProtectSystem,ProtectHome,ProtectKernelTunables,ProtectKernelModules,"
+                "ProtectControlGroups,RestrictSUIDSGID,LockPersonality,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"
                 "BindPaths,BindReadOnlyPaths,TemporaryFileSystem,RootDirectory,RootDirectoryStartOnly,RootImage,"
                 "ProtectProc,ProcSubset,"
                 "DevicePolicy,DeviceAllow,RestrictAddressFamilies"
             )
+            workspace_invocation_id = None
+            property_command = ["/usr/bin/systemctl", "show", "--no-pager",
+                                f"--property={properties}", instance.vm_unit,
+                                instance.proxy_unit, instance.workspace_unit,
+                                instance.metrics_unit]
+            try:
+                return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(
+                    property_command)
+                workspace_invocation_id = workspace_unit_invocation_id_from_properties(
+                    output, instance.workspace_unit, returncode=return_code,
+                    truncated=truncated)
+                output = redact_workspace_identity_properties(output)
+                output = SINGLETON_CI.sanitize_diagnostic_output(output)
+                suffix = " truncated=true" if truncated else ""
+                property_lines = [f"--- profile-unit-properties exit={return_code}{suffix} ---",
+                                  output or "[no output]"]
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                property_lines = [
+                    f"--- profile-unit-properties unavailable ({type(error).__name__}) ---"]
+
+            # Emit the extracted, allowlisted bootstrap failure before verbose
+            # unit properties and configuration, without printing it a second time.
+            append_workspace_unit_journal_diagnostic(
+                lines, instance.workspace_unit, workspace_invocation_id)
+            lines.extend(property_lines)
+
             commands = (
-                ("profile-unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
-                 f"--property={properties}", instance.vm_unit, instance.proxy_unit,
-                 instance.workspace_unit, instance.metrics_unit]),
                 ("profile-loaded-unit-files", ["/usr/bin/systemctl", "cat", "--no-pager",
                  instance.workspace_unit]),
-                ("profile-unit-status", ["/usr/bin/systemctl", "status", "--no-pager", "--full",
-                 instance.vm_unit, instance.proxy_unit,
-                 instance.workspace_unit, instance.metrics_unit]),
-                ("profile-journal-and-serial", ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager", "-b",
-                  "-u", instance.vm_unit, "-u", instance.proxy_unit,
-                  "-u", instance.workspace_unit, "-u", instance.metrics_unit,
-                  "-n", "120", "-o", "short-iso"]),
-                # Keep the systemd invocation, PID, and timestamp fields alongside
-                # the daemon/helper messages. The ExecStartPost refusal and
-                # virtiofsd's own stderr share the unit journal, so these records
-                # establish which process logged first before failed-start cleanup.
-                ("profile-journal-structured", ["/usr/bin/sudo", "-n", "/usr/bin/journalctl",
-                  "--no-pager", "-b", "-u", instance.vm_unit,
-                  "-u", instance.proxy_unit, "-u", instance.workspace_unit,
-                  "-u", instance.metrics_unit, "-n", "120", "--output=json"]),
                 ("profile-virtiofs-root-manifest", ["/usr/bin/sudo", "-n", "/usr/bin/cat",
                  "/usr/lib/little-mester-vm/virtiofs-root/manifest.json"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
@@ -1765,6 +2327,10 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                     lines.append(output or "[no output]")
                 except (OSError, subprocess.SubprocessError, ValueError) as error:
                     lines.append(f"--- {label} unavailable ({type(error).__name__}) ---")
+
+            lines.append("--- system-journal ---")
+            lines.append("state=omitted reason=raw-system-journal-disabled")
+            append_kernel_journal_diagnostic(lines)
 
             try:
                 evidence = profile_workspace_process_evidence(instance)
