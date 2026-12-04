@@ -50,6 +50,72 @@ INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
 
 
+def make_probe_layout(directory: pathlib.Path,
+                     state_directory: pathlib.Path | None = None, *,
+                     config_directory: pathlib.Path | None = None,
+                     systemd_unit_directory: pathlib.Path | None = None):
+    unit_directory = systemd_unit_directory or directory / "systemd"
+    unit_directory.mkdir(mode=0o755, exist_ok=True)
+    os.chmod(unit_directory, 0o755)
+    unit = "vm-fixture.service"
+    guard = unit_directory / f"{unit}.d" / "profile-guard.conf"
+    return INSTALLER.ProfileControlLayout(
+        state_directory=state_directory or directory / "state",
+        config_directory=config_directory or directory / "config",
+        systemd_unit_directory=unit_directory,
+        system_units=(unit,),
+        manifest=directory / "control-manifest.json",
+        guard_targets=((unit, guard),),
+    )
+
+
+@contextlib.contextmanager
+def root_owned_fixture_metadata(directory: pathlib.Path, layouts, overrides=None):
+    """Use real fixture objects while supplying the host's root/group identities."""
+    overrides = {} if overrides is None else overrides
+    state_directories = {layout.state_directory for layout in layouts}
+    config_directories = {layout.config_directory for layout in layouts}
+    external_ancestors = set(directory.parents)
+    real_lstat = os.lstat
+    real_getgrnam = INSTALLER.grp.getgrnam
+
+    class FixtureStat:
+        def __init__(self, original, *, uid, gid, explicit_overrides):
+            self._original = original
+            self.st_uid = uid
+            self.st_gid = gid
+            for name, value in explicit_overrides.items():
+                setattr(self, name, value)
+
+        def __getattr__(self, name):
+            return getattr(self._original, name)
+
+    def fake_lstat(raw, *args, **kwargs):
+        path = pathlib.Path(raw)
+        result = real_lstat(path, *args, **kwargs)
+        in_fixture_tree = path == directory or directory in path.parents
+        if not in_fixture_tree and path not in external_ancestors:
+            return result
+        gid = 0
+        if path in state_directories:
+            gid = 998
+        if path in config_directories:
+            gid = 997
+        return FixtureStat(result, uid=0, gid=gid,
+                           explicit_overrides=overrides.get(path, {}))
+
+    def fake_getgrnam(name):
+        if name == "lm-vm":
+            return SimpleNamespace(gr_gid=998)
+        if name == "lm-vm-control":
+            return SimpleNamespace(gr_gid=997)
+        return real_getgrnam(name)
+
+    with (mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+          mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=fake_getgrnam)):
+        yield
+
+
 class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
     def test_service_only_assignment_holds_production_lifecycle_leases(self):
         with mock.patch.object(CI_PROFILE, "run") as run:
@@ -2867,7 +2933,8 @@ class RuntimeEnrollmentTests(unittest.TestCase):
 
 class ControlTransactionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="lm-control-transaction-")
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="lm-control-transaction-", dir=pathlib.Path.home())
         self.directory = pathlib.Path(self.temp.name)
         self.journal_root = self.directory / "journals"
         self.journal_path = self.journal_root / ("a" * 32 + ".json")
@@ -2988,45 +3055,151 @@ class ControlTransactionTests(unittest.TestCase):
         self.assertEqual(accepted["phase"], "publishing")
 
     def test_all_absent_recovery_accepts_only_transaction_owned_guard_stages(self):
-        unit = "test-vm.service"
-        dropin = pathlib.Path("/etc/systemd/system") / f"{unit}.d"
-        safe_dir = os.stat_result((stat.S_IFDIR | 0o755, 1, 0, 1, 0, 0, 0,
-                                   0, 0, 0))
-        guard = dropin / "95-profile-exclusion.conf"
-        allowed = {guard.name,
-                   f".{guard.name}.lm-control-{'d' * 32}.tmp"}
+        transaction_id = "d" * 32
+        layout = make_probe_layout(self.directory)
+        dropin = layout.guard_targets[0][1].parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        guard = layout.guard_targets[0][1]
+        guard.write_bytes(b"guard")
+        stage = dropin / f".{guard.name}.lm-control-{transaction_id}.tmp"
+        stage.write_bytes(b"transaction-owned stage")
 
-        def fake_lstat(path, *args, **kwargs):
-            if pathlib.Path(path) == dropin:
-                return safe_dir
-            raise FileNotFoundError
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            INSTALLER._control_assert_bootstrap_recovery_state(
+                "all-absent", transaction_id, layout)
 
-        def fake_exists(path):
-            return pathlib.Path(path) == dropin
+            foreign_names = (
+                "unrelated-guard.conf",
+                f".{guard.name}.lm-control-{'e' * 32}.tmp",
+                f".unrelated-guard.conf.lm-control-{transaction_id}.tmp",
+            )
+            for name in foreign_names:
+                with self.subTest(name=name):
+                    foreign = dropin / name
+                    foreign.write_bytes(b"foreign")
+                    with self.assertRaisesRegex(RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                    foreign.unlink()
 
-        with (mock.patch.object(INSTALLER, "SYSTEM_UNITS", (unit,)),
-              mock.patch.object(INSTALLER, "VM_STATE_DIRECTORY", self.directory / "state"),
-              mock.patch.object(INSTALLER, "PROFILE_CONTROL_GUARD_TARGETS", {unit: guard}),
-              mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
-              mock.patch.object(pathlib.Path, "exists", new=fake_exists),
-              mock.patch.object(pathlib.Path, "is_symlink", new=lambda _path: False),
-              mock.patch.object(INSTALLER.os, "listdir", return_value=allowed)):
-            INSTALLER._control_assert_bootstrap_recovery_state("all-absent", "d" * 32)
+    def test_all_absent_recovery_rejects_another_units_guard_names(self):
+        transaction_id = "d" * 32
+        base = make_probe_layout(self.directory)
+        units = (f"first-{base.system_units[0]}", f"second-{base.system_units[0]}")
+        guards = tuple(
+            (unit, base.systemd_unit_directory / f"{unit}.d" / f"{unit}.conf")
+            for unit in units)
+        layout = INSTALLER.ProfileControlLayout(
+            state_directory=base.state_directory,
+            config_directory=base.config_directory,
+            systemd_unit_directory=base.systemd_unit_directory,
+            system_units=units,
+            manifest=base.manifest,
+            guard_targets=guards,
+        )
+        first_dropin = guards[0][1].parent
+        first_dropin.mkdir()
+        os.chmod(first_dropin, 0o755)
+        other_guard_name = guards[1][1].name
+        transaction_stage_name = (
+            f".{other_guard_name}.lm-control-{transaction_id}.tmp")
 
-        with (mock.patch.object(INSTALLER, "SYSTEM_UNITS", (unit,)),
-              mock.patch.object(INSTALLER, "VM_STATE_DIRECTORY", self.directory / "state"),
-              mock.patch.object(INSTALLER, "PROFILE_CONTROL_GUARD_TARGETS", {unit: guard}),
-              mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
-              mock.patch.object(pathlib.Path, "exists", new=fake_exists),
-              mock.patch.object(pathlib.Path, "is_symlink", new=lambda _path: False),
-              mock.patch.object(INSTALLER.os, "listdir", return_value={"foreign.conf"}),
-              self.assertRaisesRegex(RuntimeError, "unjournaled singleton drop-in")):
-            INSTALLER._control_assert_bootstrap_recovery_state("all-absent", "d" * 32)
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            for name in (other_guard_name, transaction_stage_name):
+                with self.subTest(name=name):
+                    (first_dropin / name).write_bytes(b"foreign unit artifact")
+                    with self.assertRaisesRegex(
+                            RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                    (first_dropin / name).unlink()
+
+    def test_signed_recovery_runs_real_probe_against_prepared_selected_state(self):
+        layout = make_probe_layout(self.directory, self.directory / "recovery-state")
+        state_group = SimpleNamespace(gr_gid=998)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[])
+
+        def create_state(path, *, group, mode):
+            self.assertEqual(path, layout.state_directory)
+            path.mkdir(mode=mode)
+            os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_state)):
+            INSTALLER._ensure_profile_state_parent(layout)
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+        artifact = layout.state_directory / sorted(
+            INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES)[0]
+        artifact.write_bytes(b"prepared singleton state")
+
+        marker_path = self.directory / "maintenance-marker"
+        marker_path.write_text("present")
+        transaction_id = "d" * 32
+        journal_path = self.directory / "recovery-journal.json"
+        body = {
+            "transaction_id": transaction_id,
+            "candidate_sha": "e" * 40,
+            "artifact_sha256": "f" * 64,
+            "bootstrap_state": "all-absent",
+        }
+        marker = {
+            "owner": "profile-control",
+            "transaction_id": transaction_id,
+            "candidate_sha": body["candidate_sha"],
+            "artifact_sha256": body["artifact_sha256"],
+            "journal": str(journal_path),
+        }
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker_path))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", return_value=51))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_read_marker", return_value=marker))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_read_json", return_value={}))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_verify_seal", return_value=body))
+                owner_lookup = stack.enter_context(mock.patch.object(
+                    INSTALLER.pwd, "getpwnam"))
+                probe = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_assert_bootstrap_recovery_state",
+                    wraps=INSTALLER._control_assert_bootstrap_recovery_state))
+                resume = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_resume_profile_control_transaction"))
+                publish = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset"))
+                marker_publish = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_publish_marker"))
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER.install_profile_control(
+                        self.directory, "owner", "unused-bundle", "unused-signature",
+                        recover=True, layout=layout)
+
+        probe.assert_called_once_with("all-absent", transaction_id, layout)
+        owner_lookup.assert_not_called()
+        resume.assert_not_called()
+        publish.assert_not_called()
+        marker_publish.assert_not_called()
+        self.assertTrue(artifact.is_file())
 
 
 class ProfileHostPreparationTests(unittest.TestCase):
     def test_host_preparation_enrolls_group_without_publishing_owner_record(self):
         owner = "profile-owner"
+        with tempfile.TemporaryDirectory(prefix="profile-host-prepare-") as temporary:
+            layout = make_probe_layout(pathlib.Path(temporary))
+            self._assert_host_preparation_enrolls(owner, layout)
+
+    def _assert_host_preparation_enrolls(self, owner, layout):
         account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
         empty_group = SimpleNamespace(gr_gid=998, gr_mem=[])
         enrolled_group = SimpleNamespace(gr_gid=998, gr_mem=[owner])
@@ -3051,10 +3224,10 @@ class ProfileHostPreparationTests(unittest.TestCase):
               mock.patch.object(INSTALLER.grp, "getgrnam", return_value=enrolled_group),
               mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1200, 998]),
               mock.patch.object(INSTALLER.subprocess, "run") as run):
-            INSTALLER.prepare_profile_host(candidate, owner)
+            INSTALLER.prepare_profile_host(candidate, owner, layout=layout)
 
         ensure_group.assert_called_once_with("lm-vm-control", allowed_members={owner})
-        ensure_state_parent.assert_called_once_with()
+        ensure_state_parent.assert_called_once_with(layout)
         release_lock.assert_called_once_with(73)
         run.assert_called_once_with(
             ["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
@@ -3065,6 +3238,83 @@ class ProfileHostPreparationTests(unittest.TestCase):
                           helper_destination, 0o644))
         self.assertNotEqual(helper_destination, INSTALLER.OWNER_RECORD)
         ensure_user.assert_not_called()
+
+    def test_preparation_and_bootstrap_recovery_share_the_selected_state_path(self):
+        owner = "profile-owner"
+        account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
+        group = SimpleNamespace(gr_gid=997, gr_mem=[owner])
+        state_group = SimpleNamespace(gr_gid=998)
+        with tempfile.TemporaryDirectory(
+                prefix="profile-host-bootstrap-", dir=pathlib.Path.home()) as temporary:
+            directory = pathlib.Path(temporary)
+            install_layout = make_probe_layout(
+                directory, directory / "prepared-state",
+                config_directory=directory / "prepared-config")
+            other_layout = make_probe_layout(
+                directory, directory / "different-state",
+                config_directory=directory / "different-config")
+            candidate = pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40)
+
+            def ensure_selected_directory(path, *, group, mode):
+                if path in (install_layout.state_directory, install_layout.config_directory):
+                    path.mkdir(mode=mode)
+                    os.chmod(path, mode)
+
+            def validate_group(name, **_kwargs):
+                return state_group if name == "lm-vm" else group
+
+            with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+                  mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
+                  mock.patch.object(INSTALLER, "validate_group", side_effect=validate_group),
+                  mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+                  mock.patch.object(INSTALLER, "validate_root_directory"),
+                  mock.patch.object(INSTALLER, "ensure_group"),
+                  mock.patch.object(INSTALLER, "ensure_dir",
+                                    side_effect=ensure_selected_directory),
+                  mock.patch.object(INSTALLER, "install_file"),
+                  mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace"),
+                  mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
+                  mock.patch.object(INSTALLER, "_release_code_update_lock"),
+                  mock.patch.object(INSTALLER.grp, "getgrnam", return_value=group),
+                  mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1200, 997]),
+                  mock.patch.object(INSTALLER.subprocess, "run")):
+                INSTALLER.prepare_profile_host(candidate, owner, layout=install_layout)
+
+            self.assertTrue(install_layout.state_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(install_layout.state_directory).st_mode),
+                             INSTALLER.VM_STATE_DIRECTORY_MODE)
+            self.assertTrue(install_layout.config_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(install_layout.config_directory).st_mode),
+                             0o750)
+            transaction_id = "e" * 32
+            with root_owned_fixture_metadata(directory, (install_layout, other_layout)):
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(install_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, install_layout)
+
+                (install_layout.state_directory / "foreign-state").write_text("preserve")
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(other_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, other_layout)
+                config_artifact = install_layout.config_directory / "control_ed25519"
+                config_artifact.write_bytes(b"preserve singleton credential")
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(other_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, other_layout)
+                with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                    INSTALLER._profile_control_bootstrap_state(install_layout)
+                with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                    INSTALLER._control_assert_bootstrap_recovery_state(
+                        "all-absent", transaction_id, install_layout)
+                (install_layout.state_directory / "foreign-state").unlink()
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER._profile_control_bootstrap_state(install_layout)
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER._control_assert_bootstrap_recovery_state(
+                        "all-absent", transaction_id, install_layout)
 
     def test_host_preparation_refuses_a_different_existing_owner_record(self):
         owner = "profile-owner"
@@ -3085,34 +3335,44 @@ class ProfileHostPreparationTests(unittest.TestCase):
 
 class ProfileStateParentTests(unittest.TestCase):
     def test_profile_only_preparation_creates_only_the_shared_state_parent(self):
-        with (mock.patch.object(INSTALLER, "validate_root_directory") as validate_parent,
-              mock.patch.object(INSTALLER, "validate_group", return_value=None) as validate_group,
-              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
-              mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
-              mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
-              mock.patch.object(pathlib.Path, "exists", return_value=False),
-              mock.patch.object(pathlib.Path, "is_symlink", return_value=False)):
-            INSTALLER._ensure_profile_state_parent()
+        with tempfile.TemporaryDirectory(prefix="profile-state-parent-") as temporary:
+            directory = pathlib.Path(temporary)
+            layout = make_probe_layout(directory)
+            group = SimpleNamespace(gr_gid=998)
 
-        validate_parent.assert_called_once_with(pathlib.Path("/var/lib"))
-        validate_group.assert_called_once_with("lm-vm", allowed_members=set())
-        ensure_group.assert_called_once_with("lm-vm", allowed_members=set())
-        ensure_dir.assert_called_once_with(
-            pathlib.Path("/var/lib/little-mester-vm"), group="lm-vm", mode=0o751)
-        ensure_user.assert_not_called()
+            def create_selected_state(path, *, group, mode):
+                self.assertEqual(path, layout.state_directory)
+                path.mkdir(mode=mode)
+                os.chmod(path, mode)
+
+            with (mock.patch.object(INSTALLER, "validate_root_directory") as validate_parent,
+                  mock.patch.object(INSTALLER, "validate_group", return_value=group) as validate_group,
+                  mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+                  mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
+                  mock.patch.object(INSTALLER, "ensure_user") as ensure_user):
+                INSTALLER._ensure_profile_state_parent(layout)
+
+            validate_parent.assert_called_once_with(layout.state_directory.parent)
+            validate_group.assert_called_once_with("lm-vm", allowed_members=set())
+            ensure_group.assert_not_called()
+            self.assertTrue(layout.state_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+            ensure_user.assert_not_called()
 
     def test_missing_group_does_not_adopt_an_existing_state_parent(self):
-        with (mock.patch.object(INSTALLER, "validate_root_directory"),
-              mock.patch.object(INSTALLER, "validate_group", return_value=None),
-              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
-              mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
-              mock.patch.object(pathlib.Path, "exists", return_value=True),
-              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
-              self.assertRaisesRegex(RuntimeError, "without its expected lm-vm group")):
-            INSTALLER._ensure_profile_state_parent()
+        with tempfile.TemporaryDirectory(prefix="profile-state-parent-") as temporary:
+            directory = pathlib.Path(temporary)
+            layout = make_probe_layout(directory)
+            layout.state_directory.mkdir()
+            with (mock.patch.object(INSTALLER, "validate_root_directory"),
+                  mock.patch.object(INSTALLER, "validate_group", return_value=None),
+                  mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+                  mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
+                  self.assertRaisesRegex(RuntimeError, "without its expected lm-vm group")):
+                INSTALLER._ensure_profile_state_parent(layout)
 
-        ensure_group.assert_not_called()
-        ensure_dir.assert_not_called()
+            ensure_group.assert_not_called()
+            ensure_dir.assert_not_called()
 
     def test_profile_ancestry_reports_missing_component_and_errno(self):
         missing = pathlib.Path("/var/lib/little-mester-vm")
@@ -3181,6 +3441,508 @@ class ProfileStateParentTests(unittest.TestCase):
                         pathlib.Path("/var/lib/little-mester-vm"))
 
 
+class SingletonBootstrapStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="profile-bootstrap-state-", dir=pathlib.Path.home())
+        self.directory = pathlib.Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _layout(self, state_directory=None, *, config_directory=None,
+                systemd_unit_directory=None):
+        return make_probe_layout(
+            self.directory, state_directory, config_directory=config_directory,
+            systemd_unit_directory=systemd_unit_directory)
+
+    def _create_state(self, layout, *, namespaces=False):
+        state = layout.state_directory
+        state.mkdir()
+        os.chmod(state, INSTALLER.VM_STATE_DIRECTORY_MODE)
+        if namespaces:
+            profiles = state / "profiles"
+            bases = state / "bases"
+            profiles.mkdir(mode=0o711)
+            bases.mkdir(mode=0o755)
+            os.chmod(profiles, 0o711)
+            os.chmod(bases, 0o755)
+
+    def _create_config(self, layout, *, mode=0o750):
+        layout.config_directory.mkdir(mode=mode)
+        os.chmod(layout.config_directory, mode)
+
+    def _assert_both_accept(self, layout):
+        transaction_id = "f" * 32
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            INSTALLER._control_assert_bootstrap_recovery_state(
+                "all-absent", transaction_id, layout)
+
+    def _assert_both_refuse(self, layout, message, overrides=None):
+        transaction_id = "f" * 32
+        with root_owned_fixture_metadata(self.directory, (layout,), overrides):
+            with self.assertRaisesRegex(RuntimeError, message):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, message):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, layout)
+
+    def test_production_probe_layout_keeps_fixed_singleton_defaults(self):
+        layout = INSTALLER._default_profile_control_layout()
+        self.assertEqual(layout.state_directory, INSTALLER.VM_STATE_DIRECTORY)
+        self.assertEqual(layout.config_directory, INSTALLER.VM_CONFIG_DIRECTORY)
+        self.assertEqual(layout.systemd_unit_directory, pathlib.Path("/etc/systemd/system"))
+        self.assertEqual(layout.system_units, INSTALLER.SYSTEM_UNITS)
+        self.assertEqual(layout.manifest, INSTALLER.PROFILE_CONTROL_MANIFEST)
+        self.assertEqual(layout.guard_targets,
+                         tuple(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.items()))
+
+    def test_missing_parent_and_exact_profile_namespaces_are_accepted(self):
+        layout = self._layout()
+        self._assert_both_accept(layout)
+
+        self._create_state(layout)
+        self._assert_both_accept(layout)
+        profiles = layout.state_directory / "profiles"
+        bases = layout.state_directory / "bases"
+        profiles.mkdir(mode=0o711)
+        bases.mkdir(mode=0o755)
+        os.chmod(profiles, 0o711)
+        os.chmod(bases, 0o755)
+        # Namespace contents belong to the established profile validators;
+        # singleton admission checks only each namespace directory itself.
+        (profiles / "profile-owned-data").mkdir()
+        (profiles / "profile-owned-data" / "payload").write_text(
+            "opaque")
+        self._assert_both_accept(layout)
+
+    def test_direct_singleton_finals_partials_and_unknown_entries_are_refused(self):
+        state_names = INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES
+        for index, name in enumerate(sorted(state_names)):
+            with self.subTest(name=name):
+                case_directory = self.directory / f"state-artifact-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_state(layout)
+                (layout.state_directory / name).write_bytes(b"preserve")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    transaction_id = "f" * 32
+                    with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                        INSTALLER._profile_control_bootstrap_state(layout)
+                    with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+
+        unknown_directory = self.directory / "unknown-entry"
+        unknown_directory.mkdir(mode=0o755)
+        os.chmod(unknown_directory, 0o755)
+        layout = make_probe_layout(unknown_directory)
+        self._create_state(layout)
+        (layout.state_directory / "unrecognized").write_bytes(b"preserve")
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            transaction_id = "f" * 32
+            with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, layout)
+
+    def test_private_key_finals_in_configuration_are_refused_without_reading_them(self):
+        config_names = INSTALLER.SINGLETON_CONFIG_PROVISIONING_NAMES
+        for index, name in enumerate(sorted(config_names)):
+            with self.subTest(name=name):
+                case_directory = self.directory / f"config-artifact-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                layout.config_directory.mkdir(mode=0o750)
+                os.chmod(layout.config_directory, 0o750)
+                artifact = layout.config_directory / name
+                artifact.write_bytes(b"opaque private material")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    transaction_id = "f" * 32
+                    with mock.patch.object(
+                            pathlib.Path, "read_bytes",
+                            side_effect=AssertionError("singleton key content was read")):
+                        with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                            INSTALLER._profile_control_bootstrap_state(layout)
+                        with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                            INSTALLER._control_assert_bootstrap_recovery_state(
+                                "all-absent", transaction_id, layout)
+
+    def test_configuration_root_requires_exact_metadata_real_directory_and_no_symlinks(self):
+        for index, override in enumerate((
+                {"st_uid": 1000}, {"st_gid": 996})):
+            with self.subTest(override=override):
+                case_directory = self.directory / f"config-owner-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_config(layout)
+                self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), 0o750)
+                self._assert_both_refuse(
+                    layout, "singleton configuration directory has unsafe type, owner, group, or mode",
+                    {layout.config_directory: override})
+
+        for index, mode in enumerate((0o700, 0o755, 0o777)):
+            with self.subTest(mode=oct(mode)):
+                case_directory = self.directory / f"config-mode-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_config(layout, mode=mode)
+                self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), mode)
+                self._assert_both_refuse(
+                    layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+        file_directory = self.directory / "config-file"
+        file_directory.mkdir(mode=0o755)
+        os.chmod(file_directory, 0o755)
+        file_layout = make_probe_layout(file_directory)
+        file_layout.config_directory.write_bytes(b"not a directory")
+        os.chmod(file_layout.config_directory, 0o644)
+        self.assertTrue(stat.S_ISREG(os.lstat(file_layout.config_directory).st_mode))
+        self._assert_both_refuse(
+            file_layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+        link_directory = self.directory / "config-symlink"
+        link_directory.mkdir(mode=0o755)
+        os.chmod(link_directory, 0o755)
+        link_layout = make_probe_layout(link_directory)
+        missing_target = link_directory / "missing-config-target"
+        link_layout.config_directory.symlink_to(missing_target)
+        self.assertTrue(stat.S_ISLNK(os.lstat(link_layout.config_directory).st_mode))
+        self._assert_both_refuse(
+            link_layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+    def test_unit_directory_requires_exact_root_directory_and_safe_layout(self):
+        for index, mode in enumerate((0o700, 0o777)):
+            with self.subTest(mode=oct(mode)):
+                case_directory = self.directory / f"unit-mode-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                os.chmod(layout.systemd_unit_directory, mode)
+                self.assertEqual(
+                    stat.S_IMODE(os.lstat(layout.systemd_unit_directory).st_mode), mode)
+                self._assert_both_refuse(
+                    layout, "fixed singleton unit directory has unsafe type, owner, group, or mode")
+
+        owner_directory = self.directory / "unit-owner"
+        owner_directory.mkdir(mode=0o755)
+        os.chmod(owner_directory, 0o755)
+        owner_layout = make_probe_layout(owner_directory)
+
+        for index, override in enumerate((
+                {"st_uid": 1000}, {"st_gid": 996})):
+            with self.subTest(unit_metadata=override):
+                metadata_directory = self.directory / f"unit-metadata-{index}"
+                metadata_directory.mkdir(mode=0o755)
+                os.chmod(metadata_directory, 0o755)
+                metadata_layout = make_probe_layout(metadata_directory)
+                self.assertEqual(
+                    stat.S_IMODE(os.lstat(metadata_layout.systemd_unit_directory).st_mode),
+                    0o755)
+                self._assert_both_refuse(
+                    metadata_layout,
+                    "fixed singleton unit directory has unsafe type, owner, group, or mode",
+                    {metadata_layout.systemd_unit_directory: override})
+
+        file_directory = self.directory / "unit-file"
+        file_directory.mkdir(mode=0o755)
+        os.chmod(file_directory, 0o755)
+        file_layout = make_probe_layout(file_directory)
+        file_layout.systemd_unit_directory.rmdir()
+        file_layout.systemd_unit_directory.write_bytes(b"not a directory")
+        os.chmod(file_layout.systemd_unit_directory, 0o755)
+        self.assertTrue(stat.S_ISREG(os.lstat(file_layout.systemd_unit_directory).st_mode))
+        self._assert_both_refuse(
+            file_layout, "fixed singleton unit directory has unsafe type, owner, group, or mode")
+
+        link_directory = self.directory / "unit-symlink"
+        link_directory.mkdir(mode=0o755)
+        os.chmod(link_directory, 0o755)
+        link_layout = make_probe_layout(link_directory)
+        link_layout.systemd_unit_directory.rmdir()
+        link_layout.systemd_unit_directory.symlink_to(link_directory / "missing-unit-root")
+        self._assert_both_refuse(link_layout, "fixed singleton unit directory")
+
+        invalid_layouts = (
+            (owner_layout._replace(
+                systemd_unit_directory=(self.directory / "noncanonical" / ".." / "systemd"),
+                guard_targets=((owner_layout.system_units[0],
+                                self.directory / "noncanonical" / ".." / "systemd"
+                                / f"{owner_layout.system_units[0]}.d" / "guard.conf"),)),
+             "non-canonical path"),
+            (owner_layout._replace(
+                system_units=("../outside.service",),
+                guard_targets=(("../outside.service",
+                                owner_layout.systemd_unit_directory
+                                / "../outside.service.d" / "guard.conf"),)),
+             "invalid singleton unit inventory"),
+            (owner_layout._replace(
+                guard_targets=((owner_layout.system_units[0],
+                                self.directory / "elsewhere" / "guard.conf"),)),
+             "unsafe singleton guard path"),
+            (owner_layout._replace(
+                guard_targets=([owner_layout.system_units[0],
+                                owner_layout.guard_targets[0][1]],)),
+             "invalid guard inventory"),
+            (owner_layout._replace(
+                systemd_unit_directory=owner_layout.state_directory,
+                guard_targets=((owner_layout.system_units[0],
+                                owner_layout.state_directory
+                                / f"{owner_layout.system_units[0]}.d" / "guard.conf"),)),
+             "overlapping protected directories"),
+        )
+        for bad_layout, reason in invalid_layouts:
+            with self.subTest(reason=reason):
+                self._assert_both_refuse(bad_layout, reason)
+
+    def test_bootstrap_and_recovery_reject_foreign_guard_and_stage_names(self):
+        layout = self._layout()
+        _, guard = layout.guard_targets[0]
+        dropin = guard.parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        transaction_id = "f" * 32
+        foreign_names = (
+            f"other-{guard.name}",
+            f".{guard.name}.lm-control-{'e' * 32}.tmp",
+            f".other-{guard.name}.lm-control-{transaction_id}.tmp",
+        )
+        for name in foreign_names:
+            with self.subTest(name=name):
+                (dropin / name).write_bytes(b"foreign")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    with self.assertRaisesRegex(RuntimeError, "pre-existing unit drop-ins"):
+                        INSTALLER._profile_control_bootstrap_state(layout)
+                    with self.assertRaisesRegex(RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                (dropin / name).unlink()
+
+    def test_state_parent_and_namespaces_require_exact_metadata_and_real_directories(self):
+        layout = self._layout()
+        self._create_state(layout, namespaces=True)
+        state = layout.state_directory
+        profiles = state / "profiles"
+
+        bad_parent_metadata = (
+            {state: {"st_uid": 1000}},
+            {state: {"st_gid": 997}},
+            {state: {"st_mode": stat.S_IFDIR | 0o750}},
+            {state: {"st_mode": stat.S_IFREG | INSTALLER.VM_STATE_DIRECTORY_MODE}},
+        )
+        for overrides in bad_parent_metadata:
+            with self.subTest(overrides=overrides), root_owned_fixture_metadata(
+                    self.directory, (layout,), overrides):
+                with self.assertRaises(RuntimeError):
+                    INSTALLER._profile_control_bootstrap_state(layout)
+
+        bad_namespace_metadata = (
+            {profiles: {"st_uid": 1000}},
+            {profiles: {"st_gid": 997}},
+            {profiles: {"st_mode": stat.S_IFDIR | 0o700}},
+            {profiles: {"st_mode": stat.S_IFREG | 0o711}},
+            {state / "bases": {"st_uid": 1000}},
+            {state / "bases": {"st_gid": 997}},
+            {state / "bases": {"st_mode": stat.S_IFDIR | 0o700}},
+            {state / "bases": {"st_mode": stat.S_IFDIR | 0o777}},
+            {state / "bases": {"st_mode": stat.S_IFREG | 0o755}},
+        )
+        for overrides in bad_namespace_metadata:
+            with self.subTest(overrides=overrides), root_owned_fixture_metadata(
+                    self.directory, (layout,), overrides):
+                with self.assertRaises(RuntimeError):
+                    INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_actual_mode_0777_bases_directory_is_rejected_by_both_probes(self):
+        layout = self._layout()
+        self._create_state(layout, namespaces=True)
+        bases = layout.state_directory / "bases"
+        os.chmod(bases, 0o777)
+        self.assertEqual(stat.S_IMODE(os.lstat(bases).st_mode), 0o777)
+        self._assert_both_refuse(
+            layout, "profile namespace directory has unsafe type, owner, group, or mode")
+
+    def test_symlink_and_dangling_state_or_namespace_paths_are_refused(self):
+        layout = self._layout()
+        dangling = self.directory / "missing-target"
+        layout.state_directory.symlink_to(dangling)
+        self._assert_both_refuse(layout, "unsafe type, owner, group, or mode")
+
+        layout.state_directory.unlink()
+        self._create_state(layout, namespaces=True)
+        profiles = layout.state_directory / "profiles"
+        profiles.rmdir()
+        profiles.symlink_to(dangling)
+        self._assert_both_refuse(layout, "unsafe type, owner, group, or mode")
+
+    def test_missing_symlinked_and_writable_ancestry_and_inspection_errors_refuse(self):
+        missing_parent = self.directory / "missing-parent"
+        missing_layout = self._layout(missing_parent / "state")
+        with root_owned_fixture_metadata(self.directory, (missing_layout,)):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is missing"):
+                INSTALLER._profile_control_bootstrap_state(missing_layout)
+
+        real_parent = self.directory / "real-parent"
+        real_parent.mkdir()
+        linked_parent = self.directory / "linked-parent"
+        linked_parent.symlink_to(real_parent)
+        linked_layout = self._layout(linked_parent / "state")
+        with root_owned_fixture_metadata(self.directory, (linked_layout,)):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._profile_control_bootstrap_state(linked_layout)
+
+        layout = self._layout()
+        self._create_state(layout)
+        unsafe_ancestor = next(
+            parent for parent in layout.state_directory.parents
+            if parent in self.directory.parents)
+        with root_owned_fixture_metadata(
+                self.directory, (layout,), {unsafe_ancestor: {
+                    "st_mode": stat.S_IFDIR | 0o1777}}):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", "f" * 32, layout)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            metadata_lstat = INSTALLER.os.lstat
+
+            def fail_state_inspection(path, *args, **kwargs):
+                if pathlib.Path(path) == layout.state_directory:
+                    raise PermissionError("fixture inspection denied")
+                return metadata_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(INSTALLER.os, "lstat", side_effect=fail_state_inspection),
+                  self.assertRaisesRegex(RuntimeError, "could not inspect fixed singleton state")):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+            with (mock.patch.object(INSTALLER.os, "listdir",
+                                    side_effect=PermissionError("fixture listing denied")),
+                  self.assertRaisesRegex(RuntimeError, "could not inspect fixed singleton state entries")):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_missing_group_identity_is_ambiguous_and_refused(self):
+        layout = self._layout()
+        self._create_state(layout)
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=KeyError("lm-vm")),
+              self.assertRaisesRegex(RuntimeError, "state group lm-vm is unavailable")):
+            INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_explicit_manifest_guard_and_unit_locations_are_used(self):
+        layout = self._layout()
+        dropin = layout.guard_targets[0][1].parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        guard = layout.guard_targets[0][1]
+        guard.write_bytes(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+        os.chmod(guard, 0o644)
+        helper = self.directory / "helper"
+        helper.write_bytes(b"fixture helper")
+        os.chmod(helper, 0o755)
+        guard_digest = hashlib.sha256(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {"path": str(helper),
+                       "sha256": hashlib.sha256(helper.read_bytes()).hexdigest()},
+            "guards": {layout.system_units[0]: {"path": str(guard),
+                                                "sha256": guard_digest}},
+        }
+        layout.manifest.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+        os.chmod(layout.manifest, 0o644)
+
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER", helper),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_MANIFEST",
+                                self.directory / "unused-global-manifest")):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            guard.write_bytes(b"drifted")
+            with self.assertRaisesRegex(RuntimeError, "guard differs"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_installed_probe_uses_selected_unit_dropins_and_effective_condition_policy(self):
+        layout = self._layout()
+        unit = "vm-fixture.service"
+        guard = layout.systemd_unit_directory / f"{unit}.d" / "custom-profile-guard.conf"
+        layout = layout._replace(
+            system_units=(unit,), guard_targets=((unit, guard),))
+        unit_fragment = layout.systemd_unit_directory / unit
+        unit_fragment.write_bytes(b"[Service]\nExecStart=/usr/bin/true\n")
+        os.chmod(unit_fragment, 0o644)
+        dropin = layout.systemd_unit_directory / f"{unit}.d"
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        code_guard = dropin / "90-code-update-guard.conf"
+        code_guard.write_text("[Service]\n")
+        os.chmod(code_guard, 0o644)
+        guard.write_bytes(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+        os.chmod(guard, 0o644)
+
+        helper = self.directory / "fixture-profile-control-helper"
+        helper.write_bytes(b"fixture helper")
+        os.chmod(helper, 0o755)
+        helper_digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        guard_digest = hashlib.sha256(guard.read_bytes()).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {"path": str(helper), "sha256": helper_digest},
+            "guards": {unit: {"path": str(guard), "sha256": guard_digest}},
+        }
+        layout.manifest.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+        os.chmod(layout.manifest, 0o644)
+
+        code_command = ["/usr/bin/flock", "--shared", "--nonblock",
+                        str(INSTALLER.CODE_UPDATE_LOCK), "/usr/bin/true"]
+        profile_command = ["/usr/bin/python3", "-I", str(helper), "singleton-start-guard"]
+        properties = {
+            "DropInPaths": " ".join(map(str, (code_guard, guard))),
+            "ExecStart": "{ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no }",
+            "ExecStartPre": (
+                "{ path=/usr/bin/flock ; argv[]=" + " ".join(code_command)
+                + " ; ignore_errors=no } { path=/usr/bin/python3 ; argv[]="
+                + " ".join(profile_command) + " ; ignore_errors=no }"),
+        }
+        condition_state = {"value": "present"}
+        checked_conditions = []
+
+        def effective_condition(checked_unit):
+            checked_conditions.append(checked_unit)
+            return condition_state["value"]
+
+        def run_systemd_property(argv, *args, **kwargs):
+            self.assertEqual(argv[0], "/usr/bin/systemctl")
+            prop = next(value.split("=", 1)[1] for value in argv
+                        if value.startswith("--property="))
+            return subprocess.CompletedProcess(argv, 0, properties[prop] + "\n", "")
+
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER", helper),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_MANIFEST",
+                                self.directory / "unused-global-manifest"),
+              mock.patch.object(INSTALLER.pwd, "getpwuid",
+                                return_value=SimpleNamespace(pw_name="profile-owner")),
+              mock.patch.object(INSTALLER, "_system_acceptance_module",
+                                return_value=SimpleNamespace(
+                                    effective_maintenance_condition=effective_condition)),
+              mock.patch.object(INSTALLER.subprocess, "run", side_effect=run_systemd_property)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "installed")
+            condition_state["value"] = "missing"
+            with self.assertRaisesRegex(RuntimeError, "effective maintenance-marker guard"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+        self.assertTrue(checked_conditions)
+        self.assertEqual(set(checked_conditions), {unit})
+
+
 class SignedBundleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -3188,7 +3950,8 @@ class SignedBundleTests(unittest.TestCase):
             raise unittest.SkipTest("OpenSSL is unavailable")
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="lm-profile-control-")
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="lm-profile-control-", dir=pathlib.Path.home())
         self.directory = pathlib.Path(self.temp.name)
         self.private_key = self.directory / "signing-key.pem"
         self.public_key = self.directory / "trust.pem"
@@ -3426,6 +4189,7 @@ class SignedBundleTests(unittest.TestCase):
             target.write_bytes(payload)
         owner_record = self.directory / "profile-control-owner.json"
         marker = self.directory / "missing-code-update-marker"
+        probe_layout = make_probe_layout(self.directory, self.directory / "selected-state")
         owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
         control_group = SimpleNamespace(gr_gid=991, gr_mem=["test-owner"])
         real_lstat = os.lstat
@@ -3471,8 +4235,10 @@ class SignedBundleTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(
                 INSTALLER, "_take_profile_control_lock", side_effect=[43, 44]))
             stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
-            stack.enter_context(mock.patch.object(
+            bootstrap_state = stack.enter_context(mock.patch.object(
                 INSTALLER, "_profile_control_bootstrap_state", return_value="installed"))
+            recovery_state = stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_assert_bootstrap_recovery_state"))
             stack.enter_context(mock.patch.object(
                 INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
             stack.enter_context(mock.patch.object(INSTALLER, "_require_system_units_stopped"))
@@ -3500,10 +4266,20 @@ class SignedBundleTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(
                 INSTALLER.subprocess, "run", side_effect=run_with_test_visudo))
             INSTALLER.install_profile_control(
-                candidate, "test-owner", str(bundle_path), str(signature_path))
+                candidate, "test-owner", str(bundle_path), str(signature_path),
+                layout=probe_layout)
 
+        self.assertTrue(bootstrap_state.call_args_list)
+        self.assertTrue(all(call == mock.call(probe_layout)
+                            for call in bootstrap_state.call_args_list))
+        recovery_state.assert_called_once_with(
+            "installed", new_journal.call_args.kwargs["transaction_id"], probe_layout)
         targets = new_journal.call_args.args[0]
         self.assertIn(INSTALLER.PROFILE_CONTROL_CORE, targets)
+        self.assertIn(INSTALLER.PROFILE_CONTROL_MANIFEST, targets)
+        self.assertNotIn(probe_layout.manifest, targets)
+        self.assertTrue(set(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.values()).issubset(targets))
+        self.assertTrue(set(target for _, target in probe_layout.guard_targets).isdisjoint(targets))
         self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
                          (self.payloads["lib/vm/profile-control-core.py"], 0o644))
         self.assertIn(owner_record, targets)
@@ -3515,6 +4291,401 @@ class SignedBundleTests(unittest.TestCase):
         })
         publish_marker.assert_called_once()
         resume.assert_called_once()
+
+    def test_signed_all_absent_bootstrap_uses_prepared_state_and_real_probes(self):
+        bundle = self.bundle()
+        self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("b" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        state_group = SimpleNamespace(gr_gid=998)
+        layout = make_probe_layout(self.directory, self.directory / "selected-state")
+
+        def validate_group(name, **_kwargs):
+            return state_group if name == "lm-vm" else control_group
+
+        def create_selected_state(path, *, group, mode):
+            if path in (layout.state_directory, layout.config_directory):
+                path.mkdir(mode=mode)
+                os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+              mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner),
+              mock.patch.object(INSTALLER, "validate_group", side_effect=validate_group),
+              mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "ensure_group"),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
+              mock.patch.object(INSTALLER, "install_file"),
+              mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=42),
+              mock.patch.object(INSTALLER, "_release_code_update_lock"),
+              mock.patch.object(INSTALLER.grp, "getgrnam", return_value=control_group),
+              mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1001, 997]),
+              mock.patch.object(INSTALLER.subprocess, "run")):
+            INSTALLER.prepare_profile_host(candidate, owner_name, layout=layout)
+
+        self.assertTrue(layout.state_directory.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+        self.assertTrue(layout.config_directory.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), 0o750)
+
+        owner_record = self.directory / "profile-control-owner.json"
+        marker = self.directory / "maintenance-marker"
+        journal_root = self.directory / "control-journals"
+        published_states = {}
+        phase_updates = []
+        host_commands = []
+        real_run = subprocess.run
+
+        def publish_asset(target, payload, mode, _transaction_id):
+            published_states[target] = {
+                "uid": 0,
+                "gid": 0,
+                "mode": mode,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+
+        def write_phase(_path, record, phase):
+            phase_updates.append(phase)
+            body = INSTALLER._control_verify_seal(record)
+            body["phase"] = phase
+            return INSTALLER._control_seal(body)
+
+        def run_with_test_host_commands(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                host_commands.append(tuple(argv))
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            fixture_lstat = INSTALLER.os.lstat
+
+            def install_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == INSTALLER.PROFILE_CONTROL_MANIFEST:
+                    raise FileNotFoundError(path)
+                return fixture_lstat(path, *args, **kwargs)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker))
+                stack.enter_context(mock.patch.object(INSTALLER, "OWNER_RECORD", owner_record))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "lstat",
+                                                      side_effect=install_lstat))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_profile_control_substrate"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=42))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", side_effect=[43, 44]))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(INSTALLER, "_require_system_units_stopped"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_no_control_recovery_journal"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_control_journal_root"))
+                journal_write = stack.enter_context(mock.patch.object(INSTALLER, "_control_write_json"))
+                new_journal = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_new_journal", wraps=INSTALLER._control_new_journal))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_target_state", side_effect=published_states.get))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_publish_marker"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_write_journal_phase", side_effect=write_phase))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_remove_marker"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_directories"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset", side_effect=publish_asset))
+                stack.enter_context(mock.patch.object(INSTALLER, "_install_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_profile_control_guard_installed", return_value=True))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER.subprocess, "run", side_effect=run_with_test_host_commands))
+                INSTALLER.install_profile_control(
+                    candidate, owner_name, str(bundle_path), str(signature_path), layout=layout)
+
+        new_journal.assert_called_once()
+        journal_path, journal = journal_write.call_args.args
+        journal_write.assert_called_once_with(journal_path, journal, replace=False)
+        body = INSTALLER._control_verify_seal(journal)
+        self.assertEqual(body["operation"], "bootstrap")
+        self.assertEqual(body["bootstrap_state"], "all-absent")
+        self.assertEqual(phase_updates, ["publishing", "verified", "committed"])
+        targets = new_journal.call_args.args[0]
+        self.assertEqual(set(published_states), set(targets))
+        self.assertIn(("/usr/sbin/visudo", "-cf", str(INSTALLER.PROFILE_CONTROL_SUDOERS)),
+                      host_commands)
+        self.assertIn(("/usr/bin/systemctl", "daemon-reload"), host_commands)
+
+    def test_signed_recovery_resumes_and_verifies_prepared_same_layout_state(self):
+        bundle = self.bundle()
+        signature = self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("d" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        state_group = SimpleNamespace(gr_gid=998)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        layout = make_probe_layout(
+            self.directory, self.directory / "prepared-recovery-state")
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=lambda path, **kwargs: (
+                  path.mkdir(mode=kwargs["mode"]), os.chmod(path, kwargs["mode"])))):
+            INSTALLER._ensure_profile_state_parent(layout)
+
+        target = self.directory / "published" / "verified-core.py"
+        target.parent.mkdir(mode=0o755)
+        os.chmod(target.parent, 0o755)
+        targets = {target: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}
+        marker_path = self.directory / "maintenance-marker"
+        journal_root = self.directory / "recovery-journals"
+        transaction_id = "a" * 32
+        artifact_sha256 = hashlib.sha256(bundle).hexdigest()
+        real_fstat = os.fstat
+        real_chown = os.chown
+        real_fchown = os.fchown
+
+        def fixture_fd_path(fd):
+            try:
+                raw = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return None
+            if raw.endswith(" (deleted)"):
+                raw = raw[:-10]
+            return pathlib.Path(raw)
+
+        def fixture_fstat(fd):
+            info = real_fstat(fd)
+            path = fixture_fd_path(fd)
+            if path is None or (path != self.directory and self.directory not in path.parents):
+                return info
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+
+        def fixture_chown(path, uid, gid, *args, **kwargs):
+            path = pathlib.Path(path)
+            if path == self.directory or self.directory in path.parents:
+                return None
+            return real_chown(path, uid, gid, *args, **kwargs)
+
+        def fixture_fchown(fd, uid, gid):
+            path = fixture_fd_path(fd)
+            if path is not None and (path == self.directory or self.directory in path.parents):
+                return None
+            return real_fchown(fd, uid, gid)
+
+        real_run = subprocess.run
+
+        def run_with_test_host_commands(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                if argv[0] == "/usr/bin/systemctl" and argv[1] == "show":
+                    return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return real_run(argv, *args, **kwargs)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker_path))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_targets",
+                                                      return_value=targets))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=52))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", side_effect=[51, 53]))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_directories"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_install_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fstat",
+                                                      side_effect=fixture_fstat))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "chown",
+                                                      side_effect=fixture_chown))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fchown",
+                                                      side_effect=fixture_fchown))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER.subprocess, "run", side_effect=run_with_test_host_commands))
+
+                journal_path, journal = INSTALLER._control_new_journal(
+                    targets, transaction_id=transaction_id, operation="bootstrap",
+                    candidate_sha=candidate.name, artifact_sha256=artifact_sha256,
+                    bootstrap_state="all-absent")
+                marker = INSTALLER._control_marker_from_journal(
+                    journal_path, INSTALLER._control_verify_seal(journal))
+                INSTALLER._control_publish_marker(marker)
+                verify = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_verify_profile_control_transaction",
+                    wraps=INSTALLER._verify_profile_control_transaction))
+
+                INSTALLER.install_profile_control(
+                    candidate, owner_name, str(bundle_path), str(signature_path),
+                    recover=True, layout=layout)
+
+                final_journal = INSTALLER._control_read_json(journal_path)
+
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.kwargs["bootstrap_state"], "all-absent")
+        self.assertEqual(verify.call_args.kwargs["layout"], layout)
+        self.assertEqual(INSTALLER._control_verify_seal(final_journal)["phase"], "committed")
+        self.assertEqual(target.read_bytes(), targets[target][0])
+        self.assertFalse(marker_path.exists())
+        self.assertTrue(layout.state_directory.is_dir())
+
+    def test_bootstrap_drift_refuses_before_substrate_journal_marker_or_publication(self):
+        bundle = self.bundle()
+        self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("c" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        state_group = SimpleNamespace(gr_gid=998)
+        layout = make_probe_layout(
+            self.directory, self.directory / "drift-state",
+            config_directory=self.directory / "drift-config")
+
+        def create_state(path, *, group, mode):
+            self.assertEqual(path, layout.state_directory)
+            path.mkdir(mode=mode)
+            os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_state)):
+            INSTALLER._ensure_profile_state_parent(layout)
+
+        artifact = layout.state_directory / sorted(
+            INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES)[0]
+        marker = self.directory / "maintenance-marker"
+        journal_root = self.directory / "control-journals"
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            fixture_lstat = INSTALLER.os.lstat
+
+            def install_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == INSTALLER.PROFILE_CONTROL_MANIFEST:
+                    raise FileNotFoundError(path)
+                return fixture_lstat(path, *args, **kwargs)
+
+            def introduce_provisioning_evidence(_targets):
+                artifact.write_bytes(b"appeared after the initial singleton probe")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker))
+                stack.enter_context(mock.patch.object(INSTALLER, "OWNER_RECORD",
+                                                      self.directory / "owner-record.json"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "lstat",
+                                                      side_effect=install_lstat))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", return_value=41))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                substrate = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_substrate"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets",
+                    side_effect=introduce_provisioning_evidence))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=42))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_system_units_stopped"))
+                journal = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_new_journal"))
+                journal_write = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_write_json"))
+                publish_marker = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_publish_marker"))
+                publish_target = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset"))
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER.install_profile_control(
+                        candidate, owner_name, str(bundle_path), str(signature_path),
+                        layout=layout)
+
+        substrate.assert_not_called()
+        journal.assert_not_called()
+        journal_write.assert_not_called()
+        publish_marker.assert_not_called()
+        publish_target.assert_not_called()
+        self.assertTrue(artifact.is_file())
+        self.assertFalse(marker.exists())
+        self.assertFalse(journal_root.exists())
 
 
 if __name__ == "__main__":

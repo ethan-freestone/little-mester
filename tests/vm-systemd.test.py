@@ -363,7 +363,7 @@ class SystemdPolicyTests(unittest.TestCase):
              mock.patch.object(system_installer, "_effective_maintenance_condition_state",
                                return_value="present") as condition:
             system_installer._verify_effective_unit_guard(unit, "owner", require_locked_launcher=True)
-            self.assertEqual(condition.call_args_list, [mock.call(unit)])
+            condition.assert_called_once_with(unit, system_units=system_installer.SYSTEM_UNITS)
             self.assertFalse(any("ConditionPathExists" in argument
                                  for call in run.call_args_list for argument in call.args[0]))
 

@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from typing import NamedTuple
 
 FILES = {
     "lib/vm/runtime-root.py": ("/usr/lib/little-mester-vm/runtime-root.py", 0o644),
@@ -89,6 +90,7 @@ DIRS = ("/usr/lib/little-mester-vm", "/usr/lib/little-mester-vm/plugins",
          "/etc/systemd/system/little-mester-vm-metrics.service.d",
          "/var/lib/little-mester-vm")
 VM_STATE_DIRECTORY = pathlib.Path("/var/lib/little-mester-vm")
+VM_CONFIG_DIRECTORY = pathlib.Path("/etc/little-mester-vm")
 VM_STATE_DIRECTORY_OLD_MODE = 0o750
 VM_STATE_DIRECTORY_MODE = 0o751
 PROVISION_FINALS = (
@@ -107,6 +109,16 @@ PROVISION_PARTIALS = (
     "/var/lib/little-mester-vm/seed.iso.part",
     "/var/lib/little-mester-vm/user-data",
     "/var/lib/little-mester-vm/meta-data",
+)
+SINGLETON_STATE_PROVISIONING_NAMES = frozenset(
+    pathlib.Path(raw).name
+    for raw in (*PROVISION_FINALS, *PROVISION_PARTIALS)
+    if pathlib.Path(raw).parent == VM_STATE_DIRECTORY
+)
+SINGLETON_CONFIG_PROVISIONING_NAMES = frozenset(
+    pathlib.Path(raw).name
+    for raw in (*PROVISION_FINALS, *PROVISION_PARTIALS)
+    if pathlib.Path(raw).parent == VM_CONFIG_DIRECTORY
 )
 UPDATE_ADDITIONALS = frozenset({
     "lib/vm/runtime-root.py",
@@ -202,6 +214,43 @@ PROFILE_CONTROL_GUARD_TARGETS = {
     "little-mester-vm-metrics.service": pathlib.Path(
         "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"),
 }
+
+
+class ProfileControlLayout(NamedTuple):
+    """Explicit filesystem inputs for profile preparation and singleton probing.
+
+    Production callers use :func:`_default_profile_control_layout`; the value
+    exists so the primitives can be exercised against isolated filesystem
+    layouts without changing process-global paths or signed asset targets.
+    """
+
+    state_directory: pathlib.Path
+    config_directory: pathlib.Path
+    systemd_unit_directory: pathlib.Path
+    system_units: tuple[str, ...]
+    manifest: pathlib.Path
+    guard_targets: tuple[tuple[str, pathlib.Path], ...]
+
+
+def _default_profile_control_layout() -> ProfileControlLayout:
+    return ProfileControlLayout(
+        state_directory=VM_STATE_DIRECTORY,
+        config_directory=VM_CONFIG_DIRECTORY,
+        systemd_unit_directory=pathlib.Path("/etc/systemd/system"),
+        system_units=SYSTEM_UNITS,
+        manifest=PROFILE_CONTROL_MANIFEST,
+        guard_targets=tuple(PROFILE_CONTROL_GUARD_TARGETS.items()),
+    )
+
+
+def _profile_control_layout(layout: ProfileControlLayout | None) -> ProfileControlLayout:
+    if layout is None:
+        return _default_profile_control_layout()
+    if not isinstance(layout, ProfileControlLayout):
+        raise TypeError("profile-control layout must be an explicit ProfileControlLayout")
+    return layout
+
+
 PROFILE_CONTROL_GUARD_PAYLOAD = (
     b"[Service]\n"
     b"ExecStartPre=+/usr/bin/python3 -I "
@@ -1174,10 +1223,13 @@ def _control_remove_marker(expected: dict) -> None:
 
 def install_profile_control(root: pathlib.Path, owner: str,
                             bundle_path: str, signature_path: str, *,
-                            recover: bool = False) -> None:
+                            recover: bool = False,
+                            layout: ProfileControlLayout | None = None) -> None:
     """Install the signed owner helper under durable maintenance interlocks."""
     if os.geteuid() != 0:
         refuse("signed profile-control installation requires root")
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
     try:
         control_group = grp.getgrnam("lm-vm-control")
     except KeyError as error:
@@ -1202,14 +1254,14 @@ def install_profile_control(root: pathlib.Path, owner: str,
                 refuse("profile-control marker does not match its durable journal")
             bootstrap_state = preflight_body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, preflight_body["transaction_id"])
+                bootstrap_state, preflight_body["transaction_id"], layout)
         else:
             if recover:
                 # A journal-only prepared transaction is located and proven after
                 # the exact signed artifact has been read below.
-                bootstrap_state = _profile_control_bootstrap_state()
+                bootstrap_state = _profile_control_bootstrap_state(layout)
             else:
-                bootstrap_state = _profile_control_bootstrap_state()
+                bootstrap_state = _profile_control_bootstrap_state(layout)
         owner_info = pwd.getpwnam(owner)
         if owner_info.pw_uid == 0:
             refuse("root cannot be enrolled as the profile-control owner")
@@ -1234,8 +1286,12 @@ def install_profile_control(root: pathlib.Path, owner: str,
         if not marker_preexists:
             _validate_existing_profile_control_assets(targets)
 
-        # Verify the signed bytes before creating the one-time all-absent
-        # substrate. The exclusive maintenance lease is already held.
+        # Revalidate under the maintenance lease before creating bootstrap
+        # substrate. The later check remains under the full lock set, just
+        # before journal creation/publication.
+        if (not marker_preexists
+                and _profile_control_bootstrap_state(layout) != bootstrap_state):
+            refuse("fixed singleton installation state changed during signed bootstrap")
         if bootstrap_state == "all-absent" and not marker_preexists:
             _ensure_profile_control_substrate(control_group.gr_gid)
         code_fd = _ensure_code_update_lock(control_group.gr_gid)
@@ -1243,7 +1299,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
         admission_fd = _take_profile_control_lock(
             "host-admission.lock", mode=0o600, exclusive=True)
         _require_system_units_stopped()
-        if not marker_preexists and _profile_control_bootstrap_state() != bootstrap_state:
+        if (not marker_preexists
+                and _profile_control_bootstrap_state(layout) != bootstrap_state):
             refuse("fixed singleton installation state changed during signed bootstrap")
         _validate_profile_control_catalog_and_runtime(
             root, payloads["lib/vm/profile-control.py"])
@@ -1270,7 +1327,7 @@ def install_profile_control(root: pathlib.Path, owner: str,
                 refuse("maintenance marker and journal transaction identities differ")
             bootstrap_state = body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, body["transaction_id"])
+                bootstrap_state, body["transaction_id"], layout)
         elif recover:
             journal_path, journal = _find_control_recovery_journal(root.name, artifact_sha256)
             body = _control_validate_journal(
@@ -1281,22 +1338,29 @@ def install_profile_control(root: pathlib.Path, owner: str,
                     refuse("journal-only recovery requires every protected target to remain unchanged")
             bootstrap_state = body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, body["transaction_id"])
+                bootstrap_state, body["transaction_id"], layout)
             marker = _control_marker_from_journal(journal_path, body)
             _control_publish_marker(marker)
         else:
             if _validate_marker_if_present():
                 refuse("legacy or foreign maintenance marker is present")
-            if _profile_control_bootstrap_state() != bootstrap_state:
+            if _profile_control_bootstrap_state(layout) != bootstrap_state:
                 refuse("fixed singleton installation state changed during signed bootstrap")
             _require_no_control_recovery_journal()
             transaction_id = secrets.token_hex(16)
-            operation = "bootstrap" if not PROFILE_CONTROL_MANIFEST.exists() else "update"
+            # Probe paths are injectable for primitive tests; signed asset
+            # publication and its operation identity remain system-fixed.
+            operation = ("bootstrap" if _lstat_optional(
+                PROFILE_CONTROL_MANIFEST, "profile-control manifest") is None else "update")
             journal_path, journal = _control_new_journal(
                 targets, transaction_id=transaction_id, operation=operation,
                 candidate_sha=root.name, artifact_sha256=artifact_sha256,
                 bootstrap_state=bootstrap_state)
             body = _control_verify_seal(journal)
+            # Confirm this newly journaled state is admissible to the recovery
+            # path before publishing the marker that makes the transaction live.
+            _control_assert_bootstrap_recovery_state(
+                bootstrap_state, body["transaction_id"], layout)
             marker = _control_marker_from_journal(journal_path, body)
             _control_publish_marker(marker)
 
@@ -1304,12 +1368,14 @@ def install_profile_control(root: pathlib.Path, owner: str,
         body = _control_verify_seal(journal)
         if body["phase"] == "committed":
             _verify_profile_control_transaction(root, owner, payloads, targets,
-                                                 bootstrap_state=body["bootstrap_state"])
+                                                 bootstrap_state=body["bootstrap_state"],
+                                                 layout=layout)
             _control_remove_marker(marker)
             return
         _resume_profile_control_transaction(
             root, owner, payloads, targets, journal_path=journal_path,
-            journal=journal, marker=marker, bootstrap_state=body["bootstrap_state"])
+            journal=journal, marker=marker, bootstrap_state=body["bootstrap_state"],
+            layout=layout)
     finally:
         for fd in (admission_fd, catalog_fd, code_fd, maintenance_fd):
             if fd is not None:
@@ -1571,8 +1637,170 @@ def _validate_existing_profile_control_assets(
                                   PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
 
 
-def _control_assert_bootstrap_recovery_state(expected: str, transaction_id: str) -> None:
-    fragments = [pathlib.Path("/etc/systemd/system") / unit for unit in SYSTEM_UNITS]
+def _validate_profile_control_layout(layout: ProfileControlLayout) -> None:
+    paths = (layout.state_directory, layout.config_directory,
+             layout.systemd_unit_directory, layout.manifest)
+    for path in paths:
+        if (not isinstance(path, pathlib.Path) or not path.is_absolute()
+                or str(path) != os.path.normpath(str(path))):
+            refuse("profile-control probe layout contains a non-canonical path")
+    if (not isinstance(layout.system_units, tuple) or not layout.system_units
+            or any(not isinstance(unit, str)
+                   or re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit) is None
+                   for unit in layout.system_units)
+            or len(set(layout.system_units)) != len(layout.system_units)):
+        refuse("profile-control probe layout has an invalid singleton unit inventory")
+    if (not isinstance(layout.guard_targets, tuple)
+            or any(not isinstance(entry, tuple) or len(entry) != 2
+                   for entry in layout.guard_targets)):
+        refuse("profile-control probe layout has an invalid guard inventory")
+    try:
+        guards = dict(layout.guard_targets)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("profile-control probe layout has an invalid guard inventory") from error
+    if (len(guards) != len(layout.guard_targets)
+            or set(guards) != set(layout.system_units)):
+        refuse("profile-control probe layout guard inventory differs from its units")
+    for unit, target in guards.items():
+        if (not isinstance(target, pathlib.Path) or not target.is_absolute()
+                or str(target) != os.path.normpath(str(target))
+                or target.parent != layout.systemd_unit_directory / f"{unit}.d"):
+            refuse("profile-control probe layout has an unsafe singleton guard path")
+    directories = (layout.state_directory, layout.config_directory,
+                   layout.systemd_unit_directory)
+    for index, first in enumerate(directories):
+        for second in directories[index + 1:]:
+            if first == second or first in second.parents or second in first.parents:
+                refuse("profile-control probe layout contains overlapping protected directories")
+        if (layout.manifest == first or layout.manifest in first.parents
+                or first in layout.manifest.parents):
+            refuse("profile-control probe layout places its manifest in a protected directory")
+
+
+def _lstat_optional(path: pathlib.Path, description: str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise RuntimeError(f"could not inspect {description}: {path}") from error
+
+
+def _validate_root_controlled_ancestry(path: pathlib.Path, description: str) -> None:
+    """Check every existing parent component without following symlinks."""
+    # Walk root-to-leaf and exclude the requested leaf, which may be absent.
+    current = pathlib.Path(path.anchor)
+    for component in path.parts[1:-1]:
+        current /= component
+        info = _lstat_optional(current, f"{description} ancestry")
+        if info is None:
+            refuse(f"{description} ancestry is missing: {current}")
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse(f"{description} ancestry is not root-controlled: {current}")
+    root_info = _lstat_optional(pathlib.Path(path.anchor), f"{description} ancestry")
+    if (root_info is None or not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(root_info.st_mode) or root_info.st_uid != 0
+            or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse(f"{description} ancestry is not root-controlled: {path.anchor}")
+
+
+def _validate_existing_root_controlled_ancestry(
+        path: pathlib.Path, description: str) -> None:
+    """Validate existing parent components, allowing an absent optional asset tree."""
+    current = pathlib.Path(path.anchor)
+    root_info = _lstat_optional(current, f"{description} ancestry")
+    if (root_info is None or not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(root_info.st_mode) or root_info.st_uid != 0
+            or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse(f"{description} ancestry is not root-controlled: {path.anchor}")
+    for component in path.parts[1:-1]:
+        current /= component
+        info = _lstat_optional(current, f"{description} ancestry")
+        if info is None:
+            return
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse(f"{description} ancestry is not root-controlled: {current}")
+
+
+def _validate_profile_control_unit_directory(layout: ProfileControlLayout) -> None:
+    path = layout.systemd_unit_directory
+    _validate_root_controlled_ancestry(path, "fixed singleton unit directory")
+    info = _lstat_optional(path, "fixed singleton unit directory")
+    if info is None:
+        refuse(f"fixed singleton unit directory is missing: {path}")
+    _require_exact_directory(path, info, uid=0, gid=0, mode=0o755,
+                             description="fixed singleton unit directory")
+
+
+def _require_exact_directory(path: pathlib.Path, info: os.stat_result, *,
+                             uid: int, gid: int, mode: int, description: str) -> None:
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != uid or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != mode):
+        refuse(f"{description} has unsafe type, owner, group, or mode: {path}")
+
+
+def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
+    """Accept only the shared profile namespace beneath a pristine singleton root."""
+    _validate_profile_control_layout(layout)
+    state = layout.state_directory
+    _validate_root_controlled_ancestry(state, "fixed singleton state")
+    state_info = _lstat_optional(state, "fixed singleton state directory")
+    if state_info is not None:
+        try:
+            state_gid = grp.getgrnam("lm-vm").gr_gid
+        except KeyError as error:
+            raise RuntimeError("fixed singleton state group lm-vm is unavailable") from error
+        _require_exact_directory(state, state_info, uid=0, gid=state_gid,
+                                 mode=VM_STATE_DIRECTORY_MODE,
+                                 description="fixed singleton state parent")
+        try:
+            entries = set(os.listdir(state))
+        except OSError as error:
+            raise RuntimeError("could not inspect fixed singleton state entries") from error
+        for name in sorted(entries):
+            if name in SINGLETON_STATE_PROVISIONING_NAMES:
+                refuse("all-absent singleton state contains provisioning evidence")
+            if name not in ("profiles", "bases"):
+                refuse("all-absent singleton state contains an unexpected direct entry")
+            namespace = state / name
+            info = _lstat_optional(namespace, "profile namespace directory")
+            if info is None:
+                refuse("profile namespace changed during singleton state inspection")
+            mode = 0o711 if name == "profiles" else 0o755
+            _require_exact_directory(namespace, info, uid=0, gid=0, mode=mode,
+                                     description="profile namespace directory")
+
+    # Singleton credentials live in the separate fixed configuration root.
+    # Validate that root before checking only the known provisioning names;
+    # no key contents are parsed, adopted, or removed here.
+    config = layout.config_directory
+    _validate_root_controlled_ancestry(config, "singleton configuration")
+    config_info = _lstat_optional(config, "singleton configuration directory")
+    if config_info is None:
+        return
+    try:
+        config_gid = grp.getgrnam("lm-vm-control").gr_gid
+    except KeyError as error:
+        raise RuntimeError("singleton configuration group lm-vm-control is unavailable") from error
+    _require_exact_directory(config, config_info, uid=0, gid=config_gid, mode=0o750,
+                             description="singleton configuration directory")
+    for name in sorted(SINGLETON_CONFIG_PROVISIONING_NAMES):
+        if _lstat_optional(config / name, "singleton provisioning artifact") is not None:
+            refuse("all-absent singleton state contains provisioning evidence")
+
+
+def _control_assert_bootstrap_recovery_state(
+        expected: str, transaction_id: str,
+        layout: ProfileControlLayout | None = None) -> None:
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
+    _validate_profile_control_unit_directory(layout)
+    fragments = [layout.systemd_unit_directory / unit for unit in layout.system_units]
     present = []
     for path in fragments:
         try:
@@ -1589,21 +1817,20 @@ def _control_assert_bootstrap_recovery_state(expected: str, transaction_id: str)
     if observed != expected:
         refuse("fixed singleton component inventory differs from the durable control journal")
     if observed == "all-absent":
-        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
-            refuse("all-absent recovery found unexpected fixed singleton state")
-        allowed = {path.name for path in PROFILE_CONTROL_GUARD_TARGETS.values()}
-        allowed.update(
-            f".{path.name}.lm-control-{transaction_id}.tmp"
-            for path in PROFILE_CONTROL_GUARD_TARGETS.values())
-        for unit in SYSTEM_UNITS:
-            dropin_dir = pathlib.Path("/etc/systemd/system") / f"{unit}.d"
-            if not dropin_dir.exists() and not dropin_dir.is_symlink():
+        _assert_all_absent_singleton_state(layout)
+        guard_targets = dict(layout.guard_targets)
+        for unit in layout.system_units:
+            dropin_dir = layout.systemd_unit_directory / f"{unit}.d"
+            dropin_info = _lstat_optional(dropin_dir, "singleton drop-in directory")
+            if dropin_info is None:
                 continue
-            info = os.lstat(dropin_dir)
+            info = dropin_info
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                     or info.st_uid != 0 or info.st_gid != 0
                     or stat.S_IMODE(info.st_mode) != 0o755):
                 refuse("all-absent recovery found an unsafe singleton drop-in directory")
+            guard_name = guard_targets[unit].name
+            allowed = {guard_name, f".{guard_name}.lm-control-{transaction_id}.tmp"}
             unexpected = set(os.listdir(dropin_dir)) - allowed
             if unexpected:
                 refuse("all-absent recovery found an unjournaled singleton drop-in")
@@ -1668,7 +1895,9 @@ def _ensure_profile_control_directories() -> None:
 def _verify_profile_control_transaction(root: pathlib.Path, owner: str,
                                          payloads: dict[str, bytes],
                                          targets: dict[pathlib.Path, tuple[bytes, int]], *,
-                                         bootstrap_state: str) -> None:
+                                         bootstrap_state: str,
+                                         layout: ProfileControlLayout | None = None) -> None:
+    layout = _profile_control_layout(layout)
     for target, (payload, mode) in targets.items():
         current = _control_target_state(target)
         if (current is None or current["uid"] != 0 or current["gid"] != 0
@@ -1684,17 +1913,19 @@ def _verify_profile_control_transaction(root: pathlib.Path, owner: str,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=30, check=True)
     _require_system_units_stopped()
-    _profile_control_guard_installed()
+    _profile_control_guard_installed(layout)
     if bootstrap_state == "installed":
-        for unit in SYSTEM_UNITS:
-            _verify_effective_unit_guard(unit, owner)
+        for unit in layout.system_units:
+            _verify_effective_unit_guard(unit, owner, layout=layout)
 
 
 def _resume_profile_control_transaction(root: pathlib.Path, owner: str,
                                         payloads: dict[str, bytes],
-                                        targets: dict[pathlib.Path, tuple[bytes, int]], *,
-                                        journal_path: pathlib.Path, journal: dict,
-                                        marker: dict, bootstrap_state: str) -> None:
+                                         targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                                         journal_path: pathlib.Path, journal: dict,
+                                         marker: dict, bootstrap_state: str,
+                                         layout: ProfileControlLayout | None = None) -> None:
+    layout = _profile_control_layout(layout)
     body = _control_verify_seal(journal)
     if body["phase"] == "prepared":
         journal = _control_write_journal_phase(journal_path, journal, "publishing")
@@ -1727,20 +1958,25 @@ def _resume_profile_control_transaction(root: pathlib.Path, owner: str,
     recipe = payloads["lib/vm/profile-virtiofs-root.json"]
     _install_profile_virtiofs_root(recipe, transaction_id=body["transaction_id"])
     _verify_profile_control_transaction(root, owner, payloads, targets,
-                                        bootstrap_state=bootstrap_state)
+                                        bootstrap_state=bootstrap_state, layout=layout)
     journal = _control_write_journal_phase(journal_path, journal, "verified")
     journal = _control_write_journal_phase(journal_path, journal, "committed")
     _control_remove_marker(marker)
     print("Installed the signed minimum named-profile control helper; no profile was started.")
 
 
-def _profile_control_bootstrap_state() -> str:
-    fragments = [pathlib.Path("/etc/systemd/system") / unit for unit in SYSTEM_UNITS]
+def _profile_control_bootstrap_state(
+        layout: ProfileControlLayout | None = None) -> str:
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
+    _validate_profile_control_unit_directory(layout)
+    _validate_existing_root_controlled_ancestry(
+        layout.manifest, "profile-control manifest")
+    fragments = [layout.systemd_unit_directory / unit for unit in layout.system_units]
     present = []
     for path in fragments:
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
+        info = _lstat_optional(path, "fixed singleton unit fragment")
+        if info is None:
             present.append(False)
             continue
         if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
@@ -1751,35 +1987,34 @@ def _profile_control_bootstrap_state() -> str:
     if any(present) and not all(present):
         refuse("fixed singleton bootstrap refuses a partial component set")
     if not any(present):
-        manifest_present = (PROFILE_CONTROL_MANIFEST.exists()
-                            or PROFILE_CONTROL_MANIFEST.is_symlink())
-        for unit in SYSTEM_UNITS:
-            dropin_dir = pathlib.Path("/etc/systemd/system") / f"{unit}.d"
-            if not (dropin_dir.exists() or dropin_dir.is_symlink()):
+        manifest_info = _lstat_optional(layout.manifest, "profile-control manifest")
+        manifest_present = manifest_info is not None
+        guard_targets = dict(layout.guard_targets)
+        for unit in layout.system_units:
+            dropin_dir = layout.systemd_unit_directory / f"{unit}.d"
+            info = _lstat_optional(dropin_dir, "singleton drop-in directory")
+            if info is None:
                 continue
             if not manifest_present:
-                info = os.lstat(dropin_dir)
                 if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                         or info.st_uid != 0 or info.st_gid != 0
                         or stat.S_IMODE(info.st_mode) != 0o755
                         or os.listdir(dropin_dir)):
                     refuse("all-absent singleton bootstrap refuses pre-existing unit drop-ins")
                 continue
-            info = os.lstat(dropin_dir)
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                     or info.st_uid != 0 or info.st_gid != 0
                     or stat.S_IMODE(info.st_mode) != 0o755):
                 refuse("all-absent singleton control drop-in directory is unsafe")
-            if set(os.listdir(dropin_dir)) != {"95-profile-exclusion.conf"}:
+            if set(os.listdir(dropin_dir)) != {guard_targets[unit].name}:
                 refuse("all-absent singleton contains unowned drop-in files")
         if manifest_present:
-            _profile_control_guard_installed()
-        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
-            refuse("all-absent singleton bootstrap refuses pre-existing singleton state")
+            _profile_control_guard_installed(layout)
+        _assert_all_absent_singleton_state(layout)
         return "all-absent"
     owner = pwd.getpwuid(os.getuid()).pw_name
-    for unit in SYSTEM_UNITS:
-        _verify_effective_unit_guard(unit, owner)
+    for unit in layout.system_units:
+        _verify_effective_unit_guard(unit, owner, layout=layout)
     return "installed"
 
 
@@ -2035,15 +2270,18 @@ def ensure_dir(path: pathlib.Path, *, group: str, mode: int) -> None:
     os.chmod(path, mode)
 
 
-def _ensure_profile_state_parent() -> None:
+def _ensure_profile_state_parent(layout: ProfileControlLayout | None = None) -> None:
     """Prepare shared profile storage without enrolling the singleton VM account."""
-    validate_root_directory(VM_STATE_DIRECTORY.parent)
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
+    state_directory = layout.state_directory
+    validate_root_directory(state_directory.parent)
     group = validate_group("lm-vm", allowed_members=set())
     if group is None:
-        if VM_STATE_DIRECTORY.exists() or VM_STATE_DIRECTORY.is_symlink():
+        if (_lstat_optional(state_directory, "profile state parent") is not None):
             refuse("preserving profile state parent without its expected lm-vm group")
         ensure_group("lm-vm", allowed_members=set())
-    ensure_dir(VM_STATE_DIRECTORY, group="lm-vm", mode=VM_STATE_DIRECTORY_MODE)
+    ensure_dir(state_directory, group="lm-vm", mode=VM_STATE_DIRECTORY_MODE)
 
 
 def _validate_existing_vm_state_directory() -> None:
@@ -2246,12 +2484,22 @@ def _unique_json_pairs(pairs):
     return value
 
 
-def _profile_control_guard_installed() -> bool:
+def _profile_control_guard_installed(
+        layout: ProfileControlLayout | None = None) -> bool:
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
+    guard_targets = dict(layout.guard_targets)
+    _validate_existing_root_controlled_ancestry(
+        layout.manifest, "profile-control manifest")
+    _validate_existing_root_controlled_ancestry(
+        PROFILE_CONTROL_HELPER, "profile-control helper")
+    for path in guard_targets.values():
+        _validate_existing_root_controlled_ancestry(path, "profile exclusion guard")
     try:
-        info = os.lstat(PROFILE_CONTROL_MANIFEST)
+        info = os.lstat(layout.manifest)
     except FileNotFoundError:
-        if any(path.exists() or path.is_symlink()
-               for path in PROFILE_CONTROL_GUARD_TARGETS.values()):
+        if any(_lstat_optional(path, "profile exclusion guard") is not None
+               for path in guard_targets.values()):
             refuse("profile exclusion guard exists without its control manifest")
         return False
     if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
@@ -2260,7 +2508,7 @@ def _profile_control_guard_installed() -> bool:
             or info.st_size > 16384):
         refuse("profile exclusion control manifest has unsafe metadata")
     try:
-        manifest = json.loads(PROFILE_CONTROL_MANIFEST.read_bytes(),
+        manifest = json.loads(layout.manifest.read_bytes(),
                               object_pairs_hook=_unique_json_pairs)
         helper_info = os.lstat(PROFILE_CONTROL_HELPER)
         helper_bytes = PROFILE_CONTROL_HELPER.read_bytes()
@@ -2274,7 +2522,7 @@ def _profile_control_guard_installed() -> bool:
         "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
         "guards": {
             unit: {"path": str(target), "sha256": guard_digest}
-            for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())
+            for unit, target in sorted(guard_targets.items())
         },
     }
     if (manifest != expected or not stat.S_ISREG(helper_info.st_mode)
@@ -2282,7 +2530,7 @@ def _profile_control_guard_installed() -> bool:
             or helper_info.st_gid != 0 or stat.S_IMODE(helper_info.st_mode) != 0o755
             or helper_info.st_nlink != 1):
         refuse("profile exclusion control manifest differs from the signed helper contract")
-    for path in PROFILE_CONTROL_GUARD_TARGETS.values():
+    for path in guard_targets.values():
         try:
             guard_info = os.lstat(path)
             guard_bytes = path.read_bytes()
@@ -2332,16 +2580,24 @@ def _system_acceptance_module():
     return module
 
 
-def _effective_maintenance_condition_state(unit: str) -> str:
-    if unit not in SYSTEM_UNITS:
+def _effective_maintenance_condition_state(
+        unit: str, *, system_units: tuple[str, ...] = SYSTEM_UNITS) -> str:
+    if unit not in system_units:
         refuse("maintenance-condition verifier received an unknown fixed unit")
     return _system_acceptance_module().effective_maintenance_condition(unit)
 
 
 def _verify_effective_unit_guard(unit: str, owner: str, *,
-                                 require_locked_launcher: bool = False) -> None:
-    expected_dropin = f"/etc/systemd/system/{unit}.d/90-code-update-guard.conf"
-    profile_guard = _profile_control_guard_installed()
+                                 require_locked_launcher: bool = False,
+                                 layout: ProfileControlLayout | None = None) -> None:
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
+    if unit not in layout.system_units:
+        refuse("effective-unit verifier received a unit outside the selected layout")
+    guard_targets = dict(layout.guard_targets)
+    unit_dropin_directory = layout.systemd_unit_directory / f"{unit}.d"
+    expected_dropin = str(unit_dropin_directory / "90-code-update-guard.conf")
+    profile_guard = _profile_control_guard_installed(layout)
     properties = {}
     for name in ("DropInPaths", "ExecStart", "ExecStartPre"):
         result = subprocess.run(["/usr/bin/systemctl", "show", f"--property={name}",
@@ -2353,9 +2609,9 @@ def _verify_effective_unit_guard(unit: str, owner: str, *,
         properties[name] = result.stdout.strip()
     expected_dropins = {expected_dropin}
     if profile_guard:
-        expected_dropins.add(str(PROFILE_CONTROL_GUARD_TARGETS[unit]))
+        expected_dropins.add(str(guard_targets[unit]))
     if unit == "little-mester-vm-workspace.service":
-        assignment_dropin = "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"
+        assignment_dropin = str(unit_dropin_directory / "20-workspace.conf")
         try:
             assignment_info = os.lstat(assignment_dropin)
         except FileNotFoundError:
@@ -2416,7 +2672,8 @@ def _verify_effective_unit_guard(unit: str, owner: str, *,
                           + " ".join(role or ()))
         if (start_match is None or (start_match.group(1), start_match.group(2)) != expected_start):
             refuse(f"effective locked-service launcher is missing or overridden: {unit}")
-    condition_state = _effective_maintenance_condition_state(unit)
+    condition_state = _effective_maintenance_condition_state(
+        unit, system_units=layout.system_units)
     if condition_state != "present":
         allowed_states = {"present", "missing", "conflicting", "lookup-failed",
                           "unavailable", "malformed/unsupported", "identity-mismatch",
@@ -2838,10 +3095,13 @@ def rollback_code_only(root: pathlib.Path, owner: str, candidate_sha: str) -> No
         _release_profile_control_lock(maintenance_fd)
 
 
-def prepare_profile_host(root: pathlib.Path, owner: str) -> None:
+def prepare_profile_host(root: pathlib.Path, owner: str, *,
+                         layout: ProfileControlLayout | None = None) -> None:
     """Explicit administrator enrollment; no VM identities, device policy or QEMU."""
     if os.geteuid() != 0:
         refuse("profile host preparation requires root")
+    layout = _profile_control_layout(layout)
+    _validate_profile_control_layout(layout)
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root":
         refuse("profile host preparation requires an exact non-root owner name")
     account = pwd.getpwnam(owner)
@@ -2854,8 +3114,9 @@ def prepare_profile_host(root: pathlib.Path, owner: str) -> None:
     existing = _control_target_state(OWNER_RECORD)
     if existing is not None and base64.b64decode(existing["content"]) != expected_owner:
         refuse("preserving pre-existing profile-control owner enrollment")
-    for raw in ("/usr/lib", "/etc", "/var/lib"):
+    for raw in ("/usr/lib", "/var/lib"):
         validate_root_directory(pathlib.Path(raw))
+    validate_root_directory(layout.config_directory.parent)
     # Workspace units use this fixed readiness helper even for named profiles.
     relative = "lib/vm/system-vm-workspace.py"
     target, mode = FILES[relative]
@@ -2863,9 +3124,9 @@ def prepare_profile_host(root: pathlib.Path, owner: str) -> None:
     if state is not None and (state["mode"] != mode or
             base64.b64decode(state["content"]) != source_payload(root, relative, owner)):
         refuse("preserving pre-existing non-matching workspace helper")
-    _ensure_profile_state_parent()
+    _ensure_profile_state_parent(layout)
     ensure_group("lm-vm-control", allowed_members={owner})
-    ensure_dir(pathlib.Path("/etc/little-mester-vm"), group="lm-vm-control", mode=0o750)
+    ensure_dir(layout.config_directory, group="lm-vm-control", mode=0o750)
     ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)
     install_file(root / relative, pathlib.Path(target), mode,
                  payload=source_payload(root, relative, owner))
