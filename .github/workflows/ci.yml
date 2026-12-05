@@ -315,7 +315,6 @@ jobs:
       fail-fast: false
       matrix:
         variant:
-          - baseline
           - kernel-tunables-no
           - kernel-modules-no
           - kernel-tunables-modules-no

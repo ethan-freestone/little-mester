@@ -61,7 +61,6 @@ SYSTEMCALL_PROPERTIES = frozenset(("SystemCallFilter", "SystemCallErrorNumber",
 SYSTEMCALL_VALUE_RE = re.compile(r"[A-Za-z0-9_@! .,+:~=/\-]{0,4096}\Z")
 
 VARIANT_OVERRIDES: dict[str, dict[str, str]] = {
-    "baseline": {},
     "kernel-tunables-no": {"ProtectKernelTunables": "no"},
     "kernel-modules-no": {"ProtectKernelModules": "no"},
     "kernel-tunables-modules-no": {
@@ -69,11 +68,33 @@ VARIANT_OVERRIDES: dict[str, dict[str, str]] = {
     },
 }
 RUN_ROLES: dict[str, tuple[str, ...]] = {
-    "baseline": ("baseline",),
     "kernel-tunables-no": ("baseline", "candidate", "baseline-after"),
     "kernel-modules-no": ("baseline", "candidate", "baseline-after"),
     "kernel-tunables-modules-no": ("baseline", "candidate", "baseline-after"),
 }
+WORKSPACE_IDENTITY_ERROR_CODES = frozenset({
+    "workspace-path-invalid", "workspace-path-mismatch", "workspace-owner-mismatch",
+    "workspace-record-invalid", "workspace-record-mismatch",
+    "workspace-filesystem-identity-mismatch", "workspace-directory-unsafe",
+    "workspace-directory-mode-invalid", "workspace-directory-not-empty",
+    "workspace-directory-unavailable", "workspace-service-view-invalid",
+})
+PROBE_ERROR_CODES = frozenset({
+    "invalid-input", "unsafe-helper", "control-module-load-failed",
+    "profile-mapping-unavailable", "profile-workspace-unavailable",
+    "profile-runtime-unavailable", "profile-owner-unavailable",
+    "profile-unit-invalid",
+    "production-units-active", "production-unit-state-unavailable",
+    "unit-collision", "unit-template-drift", "systemd-unavailable", "sandbox-mismatch",
+    "probe-result-missing", "probe-result-invalid", "probe-event-invalid",
+    "cleanup-failed", "production-files-changed", "artifact-write-failed",
+    "runner-not-hosted", "host-not-ubuntu-2404", "runtime-sha-mismatch",
+    "probe-exec-attempted", "probe-returned-without-event", "unit-start-failed",
+}) | WORKSPACE_IDENTITY_ERROR_CODES
+HARNESS_ERROR_CODES = PROBE_ERROR_CODES | frozenset({
+    "harness-failed", "profile-setup-failed", "production-unit-state-changed",
+    "production-sandbox-changed",
+})
 
 BOOTSTRAP_STAGE_OPERATION = {
     "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
@@ -118,14 +139,7 @@ class ProbeError(RuntimeError):
     """A fixed, safe diagnostic harness refusal."""
 
     def __init__(self, code: str):
-        if code not in {
-                "invalid-input", "unsafe-helper", "profile-not-ready", "unit-collision",
-                "unit-template-drift", "systemd-unavailable", "sandbox-mismatch",
-                "probe-result-missing", "probe-result-invalid", "probe-event-invalid",
-                "cleanup-failed", "production-files-changed", "artifact-write-failed",
-                "runner-not-hosted", "host-not-ubuntu-2404", "runtime-sha-mismatch",
-                "probe-exec-attempted", "probe-returned-without-event", "unit-start-failed",
-        }:
+        if code not in PROBE_ERROR_CODES:
             raise ValueError("unknown fixed probe error")
         self.code = code
         super().__init__(code)
@@ -393,13 +407,19 @@ def verify_self(expected_sha: str, run_id: str, attempt: str, variant: str) -> p
 
 
 def _load_module(name: str, path: pathlib.Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_file_location(name, path, loader=loader)
-    if spec is None or spec.loader is None:
-        raise ProbeError("profile-not-ready")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        loader = importlib.machinery.SourceFileLoader(name, str(path))
+        spec = importlib.util.spec_from_file_location(name, path, loader=loader)
+        if spec is None or spec.loader is None:
+            raise ProbeError("control-module-load-failed")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    except Exception as error:
+        sys.modules.pop(name, None)
+        if isinstance(error, ProbeError):
+            raise
+        raise ProbeError("control-module-load-failed") from error
     return module
 
 
@@ -664,6 +684,50 @@ def _capture_runner_metadata(args) -> dict[str, str]:
     }
 
 
+def _best_effort_runner_metadata(args) -> dict[str, str]:
+    """Collect only bounded, allowlisted host metadata for failure artifacts."""
+    metadata = {
+        "runner_environment": ("github-hosted" if args.runner_environment == "github-hosted"
+                               else "unavailable"),
+        "runner_label": ("ubuntu-24.04" if args.runner_label == "ubuntu-24.04"
+                         else "unavailable"),
+        "ubuntu_id": "unavailable", "ubuntu_version": "unavailable",
+        "architecture": "unavailable", "kernel_release": "unavailable",
+        "systemd_version": "unavailable",
+    }
+    try:
+        release = pathlib.Path("/etc/os-release").read_text(encoding="ascii")
+        values = {}
+        for line in release.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in ("ID", "VERSION_ID"):
+                values[key] = value.strip('"')
+        if values.get("ID") == "ubuntu":
+            metadata["ubuntu_id"] = "ubuntu"
+        if (values.get("ID") == "ubuntu" and values.get("VERSION_ID") == "24.04"):
+            metadata["ubuntu_version"] = "24.04"
+    except Exception:
+        pass
+    try:
+        uname = platform.uname()
+        if (uname.machine in ("x86_64", "aarch64")
+                and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", uname.machine)):
+            metadata["architecture"] = uname.machine
+        if (isinstance(uname.release, str) and len(uname.release) <= 128
+                and re.fullmatch(r"[A-Za-z0-9._+-]+", uname.release)):
+            metadata["kernel_release"] = uname.release
+    except Exception:
+        pass
+    try:
+        systemd = _systemctl(["--version"])
+        first_line = systemd.stdout.splitlines()[0].strip() if systemd.stdout else ""
+        if (systemd.returncode == 0 and SAFE_VERSION_RE.fullmatch(first_line) is not None):
+            metadata["systemd_version"] = first_line.replace(" ", "_")
+    except Exception:
+        pass
+    return metadata
+
+
 def _build_service_argv(helper: pathlib.Path, *, args, role: str, unit: str,
                         result_path: pathlib.Path, context: dict[str, str]) -> list[str]:
     return [
@@ -825,7 +889,7 @@ def _result_in_service_path(unit: str) -> str:
 def _workspace_staging_directory(instance) -> pathlib.Path:
     name = instance.workspace_unit.removesuffix(".service") + "-staging"
     if re.fullmatch(r"[a-z0-9-]{1,160}", name) is None:
-        raise ProbeError("profile-not-ready")
+        raise ProbeError("profile-unit-invalid")
     return pathlib.Path("/run") / name
 
 
@@ -1537,17 +1601,62 @@ def cleanup_one(control, instance, *, unit: str, unit_bytes: bytes | None,
             "files_removed": True, "jobs_absent": True, "workspace_socket_absent": True}
 
 
+def _loaded_profile(control, *, owner_uid: int, verify_runtime: bool):
+    try:
+        loaded = control._load_profile(PROFILE_NAME, owner_uid=owner_uid,
+                                       verify_runtime=verify_runtime)
+    except Exception as error:
+        raise ProbeError("profile-mapping-unavailable") from error
+    if type(loaded) is not tuple or len(loaded) != 3:
+        raise ProbeError("profile-mapping-unavailable")
+    _core, mapping, instance = loaded
+    if type(mapping) is not dict:
+        raise ProbeError("profile-mapping-unavailable")
+    if mapping.get("workspace") is None:
+        raise ProbeError("profile-workspace-unavailable")
+    runtime = mapping.get("runtime")
+    if type(runtime) is not dict or SHA_RE.fullmatch(runtime.get("sha", "")) is None:
+        raise ProbeError("profile-runtime-unavailable")
+    return mapping, instance
+
+
+def _profile_paths_for_cleanup(control, *, owner_uid: int):
+    """Load the identity needed for exact cleanup without execution-only gates."""
+    return _loaded_profile(control, owner_uid=owner_uid, verify_runtime=False)
+
+
 def _profile_paths_and_state(control, *, owner_uid: int, expected_sha: str):
-    _core, mapping, instance = control._load_profile(PROFILE_NAME, owner_uid=owner_uid)
-    if mapping.get("workspace") is None or mapping["runtime"]["sha"] != expected_sha:
-        raise ProbeError("profile-not-ready")
+    try:
+        mapping, instance = _loaded_profile(
+            control, owner_uid=owner_uid, verify_runtime=True)
+    except ProbeError as verification_error:
+        if verification_error.code != "profile-mapping-unavailable":
+            raise
+        # A profile can load while its runtime verification fails. Retry only
+        # the read-only mapping load to distinguish that case from an absent or
+        # malformed mapping; it never grants execution or cleanup authority.
+        try:
+            mapping, _instance = _loaded_profile(
+                control, owner_uid=owner_uid, verify_runtime=False)
+        except ProbeError as mapping_error:
+            raise mapping_error from verification_error
+        if mapping["runtime"]["sha"] != expected_sha:
+            raise ProbeError("runtime-sha-mismatch") from verification_error
+        raise ProbeError("profile-runtime-unavailable") from verification_error
+    if mapping["runtime"]["sha"] != expected_sha:
+        raise ProbeError("runtime-sha-mismatch")
     for unit in (instance.vm_unit, instance.proxy_unit, instance.workspace_unit, instance.metrics_unit):
         state = _systemctl(["show", "--no-pager", "--property=ActiveState", "--property=MainPID", unit])
         if state.returncode:
             raise ProbeError("systemd-unavailable")
         values = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
-        if values.get("ActiveState") not in ("inactive", "failed") or values.get("MainPID") != "0":
-            raise ProbeError("profile-not-ready")
+        active_state = values.get("ActiveState")
+        main_pid = values.get("MainPID")
+        if (active_state is None or main_pid is None
+                or re.fullmatch(r"[0-9]{1,10}", main_pid) is None):
+            raise ProbeError("production-unit-state-unavailable")
+        if active_state not in ("inactive", "failed") or main_pid != "0":
+            raise ProbeError("production-units-active")
     return mapping, instance
 
 
@@ -1557,54 +1666,77 @@ def _validated_profile_owner(owner_uid: Any):
     try:
         owner = pwd.getpwuid(owner_uid)
     except KeyError as error:
-        raise ProbeError("profile-not-ready") from error
+        raise ProbeError("profile-owner-unavailable") from error
     if owner.pw_uid != owner_uid:
-        raise ProbeError("profile-not-ready")
+        raise ProbeError("profile-owner-unavailable")
     return owner
 
 
 def _verify_workspace_mapping_identity(mapping: dict[str, Any], instance,
                                        owner_uid: int, *,
-                                       workspace_view: pathlib.Path | None = None) -> pathlib.Path:
+                                       workspace_view: pathlib.Path | None = None,
+                                       require_empty: bool = True) -> pathlib.Path:
     """Validate the mapping identity through the host path or fixed service bind."""
     _validated_profile_owner(owner_uid)
     if type(mapping) is not dict:
-        raise ProbeError("profile-not-ready")
+        raise ProbeError("profile-mapping-unavailable")
     record = mapping.get("workspace")
     if (type(mapping.get("owner_uid")) is not int or mapping["owner_uid"] != owner_uid
-            or type(instance.owner_uid) is not int or instance.owner_uid != owner_uid
-            or type(record) is not dict
-            or set(record) != {"path", "device", "inode", "mount_id"}
-            or instance.workspace_path != record.get("path")
-            or instance.workspace_device != record.get("device")
-            or instance.workspace_inode != record.get("inode")
-            or type(record.get("device")) is not int or record["device"] <= 0
+            or type(getattr(instance, "owner_uid", None)) is not int
+            or instance.owner_uid != owner_uid):
+        raise ProbeError("workspace-owner-mismatch")
+    if type(record) is not dict or set(record) != {"path", "device", "inode", "mount_id"}:
+        raise ProbeError("workspace-record-invalid")
+    path_value = record.get("path")
+    if type(path_value) is not str:
+        raise ProbeError("workspace-path-invalid")
+    if (not path_value or "\0" in path_value or not os.path.isabs(path_value)
+            or path_value != os.path.normpath(path_value)):
+        raise ProbeError("workspace-path-invalid")
+    try:
+        recorded_path = pathlib.Path(path_value)
+        instance_path = pathlib.Path(instance.workspace_path)
+    except (AttributeError, TypeError, ValueError, OSError) as error:
+        raise ProbeError("workspace-path-invalid") from error
+    if instance_path != recorded_path:
+        raise ProbeError("workspace-path-mismatch")
+    if (type(record.get("device")) is not int or record["device"] <= 0
             or type(record.get("inode")) is not int or record["inode"] <= 0
             or type(record.get("mount_id")) is not int or record["mount_id"] <= 0):
-        raise ProbeError("profile-not-ready")
-    recorded_path = pathlib.Path(record["path"])
-    if not recorded_path.is_absolute() or str(recorded_path) != os.path.normpath(str(recorded_path)):
-        raise ProbeError("profile-not-ready")
-    workspace = recorded_path if workspace_view is None else pathlib.Path(workspace_view)
-    if (workspace_view is not None and workspace != pathlib.Path("/workspace")):
-        raise ProbeError("profile-not-ready")
+        raise ProbeError("workspace-record-invalid")
+    if (type(getattr(instance, "workspace_device", None)) is not int
+            or type(getattr(instance, "workspace_inode", None)) is not int
+            or instance.workspace_device != record["device"]
+            or instance.workspace_inode != record["inode"]):
+        raise ProbeError("workspace-record-mismatch")
+    try:
+        workspace = recorded_path if workspace_view is None else pathlib.Path(workspace_view)
+    except (TypeError, ValueError, OSError) as error:
+        raise ProbeError("workspace-path-invalid") from error
+    if workspace_view is not None and workspace != pathlib.Path("/workspace"):
+        raise ProbeError("workspace-service-view-invalid")
     if not workspace.is_absolute() or str(workspace) != os.path.normpath(str(workspace)):
-        raise ProbeError("profile-not-ready")
+        raise ProbeError("workspace-path-invalid")
     try:
         info = os.lstat(workspace)
-    except OSError as error:
-        raise ProbeError("profile-not-ready") from error
-    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700
-            or (info.st_dev, info.st_ino) != (record["device"], record["inode"])):
-        raise ProbeError("profile-not-ready")
-    try:
-        with os.scandir(workspace) as entries:
-            empty = next(entries, None) is None
-    except OSError as error:
-        raise ProbeError("profile-not-ready") from error
-    if not empty:
-        raise ProbeError("profile-not-ready")
+    except (OSError, ValueError) as error:
+        raise ProbeError("workspace-directory-unavailable") from error
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise ProbeError("workspace-directory-unsafe")
+    if info.st_uid != owner_uid:
+        raise ProbeError("workspace-owner-mismatch")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise ProbeError("workspace-directory-mode-invalid")
+    if (info.st_dev, info.st_ino) != (record["device"], record["inode"]):
+        raise ProbeError("workspace-filesystem-identity-mismatch")
+    if require_empty:
+        try:
+            with os.scandir(workspace) as entries:
+                empty = next(entries, None) is None
+        except (OSError, ValueError) as error:
+            raise ProbeError("workspace-directory-unavailable") from error
+        if not empty:
+            raise ProbeError("workspace-directory-not-empty")
     return workspace
 
 
@@ -1999,7 +2131,9 @@ def _write_harness_failure_artifact(args, code: str) -> None:
             return
         owner = pwd.getpwuid(args.owner_uid)
         failure_code = (code if isinstance(code, str)
-                        and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", code) else "harness-failed")
+                        and (code in HARNESS_ERROR_CODES
+                             or re.fullmatch(r"unexpected-[A-Za-z][A-Za-z0-9_]{0,63}", code))
+                        else "harness-failed")
         source_sha = args.source_sha if SHA_RE.fullmatch(args.source_sha or "") else "unavailable"
         workflow_sha = (args.workflow_sha if SHA_RE.fullmatch(args.workflow_sha or "")
                         else "unavailable")
@@ -2007,25 +2141,17 @@ def _write_harness_failure_artifact(args, code: str) -> None:
         if (merge_parent_sha != "not-applicable"
                 and SHA_RE.fullmatch(merge_parent_sha) is None):
             merge_parent_sha = "unavailable"
-        context = {
-            "runner_environment": ("github-hosted" if args.runner_environment == "github-hosted"
-                                   else "unavailable"),
-            "runner_label": ("ubuntu-24.04" if args.runner_label == "ubuntu-24.04"
-                             else "unavailable"),
-            "ubuntu_id": "ubuntu", "ubuntu_version": "24.04",
-            "architecture": "unavailable", "kernel_release": "unavailable",
-            "systemd_version": "unavailable",
-        }
+        context = _best_effort_runner_metadata(args)
         payload = {
             "schema_version": SCHEMA_VERSION, "experiment": "workspace-sandbox-matrix",
             "variant_id": args.variant, "runner": context,
             "source_sha": source_sha,
             "workflow_sha": workflow_sha,
             "merge_parent_sha": merge_parent_sha,
-            "runtime_sha": workflow_sha,
+            "runtime_sha": "unavailable",
             "runs": [], "harness_errors": [failure_code], "interpretation": "inconclusive",
-            "production_files_unchanged": False,
-            "production_units_stopped": False, "production_sandbox_unchanged": False,
+            "production_files_unchanged": None,
+            "production_units_stopped": None, "production_sandbox_unchanged": None,
             "cleanup_verified": False,
             "final_cleanup_boundary": "ephemeral GitHub-hosted runner destruction",
         }
@@ -2087,9 +2213,9 @@ def cleanup_main(args) -> int:
     if os.geteuid() != 0 or os.getuid() != 0:
         raise ProbeError("unsafe-helper")
     control = load_control()
-    mapping, instance = _profile_paths_and_state(
-        control, owner_uid=args.owner_uid, expected_sha=args.workflow_sha)
-    _verify_workspace_mapping_identity(mapping, instance, args.owner_uid)
+    mapping, instance = _profile_paths_for_cleanup(control, owner_uid=args.owner_uid)
+    _verify_workspace_mapping_identity(
+        mapping, instance, args.owner_uid, require_empty=False)
     context = _capture_runner_metadata(args)
     errors = []
     for role in _cleanup_role_order(control, instance, helper, args, context):
@@ -2158,7 +2284,8 @@ def _validate_summary_payload(value: Any) -> dict[str, Any]:
         raise ProbeError("probe-result-invalid")
     if (runner["runner_environment"] not in ("github-hosted", "unavailable")
             or runner["runner_label"] not in ("ubuntu-24.04", "unavailable")
-            or runner["ubuntu_id"] != "ubuntu" or runner["ubuntu_version"] != "24.04"):
+            or runner["ubuntu_id"] not in ("ubuntu", "unavailable")
+            or runner["ubuntu_version"] not in ("24.04", "unavailable")):
         raise ProbeError("probe-result-invalid")
     for key in ("architecture", "kernel_release", "systemd_version"):
         if not isinstance(runner[key], str) or SAFE_VERSION_RE.fullmatch(runner[key]) is None:
@@ -2202,13 +2329,21 @@ def _validate_summary_payload(value: Any) -> dict[str, Any]:
     errors = value.get("harness_errors")
     if (type(errors) is not list or len(errors) > 16
             or any(not isinstance(error, str)
-                   or re.fullmatch(r"[a-z][a-zA-Z0-9-]{0,63}", error) is None
+                   or (error not in HARNESS_ERROR_CODES
+                       and re.fullmatch(r"unexpected-[A-Za-z][A-Za-z0-9_]{0,63}", error)
+                       is None)
                    for error in errors)):
         raise ProbeError("probe-result-invalid")
-    if (type(value["production_files_unchanged"]) is not bool
-            or type(value["production_units_stopped"]) is not bool
-            or type(value["production_sandbox_unchanged"]) is not bool
-            or type(value["cleanup_verified"]) is not bool
+    if (value["production_files_unchanged"] is not None
+            and type(value["production_files_unchanged"]) is not bool):
+        raise ProbeError("probe-result-invalid")
+    if (value["production_units_stopped"] is not None
+            and type(value["production_units_stopped"]) is not bool):
+        raise ProbeError("probe-result-invalid")
+    if (value["production_sandbox_unchanged"] is not None
+            and type(value["production_sandbox_unchanged"]) is not bool):
+        raise ProbeError("probe-result-invalid")
+    if (type(value["cleanup_verified"]) is not bool
             or value["final_cleanup_boundary"] != "ephemeral GitHub-hosted runner destruction"):
         raise ProbeError("probe-result-invalid")
     if value["interpretation"] not in ("inconclusive", "diagnostic-only-no-causal-claim"):
@@ -2232,6 +2367,9 @@ def summary_main(args) -> int:
     except (UnicodeError, json.JSONDecodeError) as error:
         raise ProbeError("probe-result-missing") from error
     value = _validate_summary_payload(value)
+    def display_verification(result):
+        return "unverified" if result is None else str(result).lower()
+
     print("Workspace sandbox diagnostic (Ubuntu 24.04; diagnostic only, not a fix/qualification)")
     print(f"variant={value['variant_id']} source={value['source_sha']} workflow={value['workflow_sha']}")
     for run in value["runs"]:
@@ -2243,10 +2381,10 @@ def summary_main(args) -> int:
                   errno_name=mount.get("errno_name") or "none",
                   sandbox=(run.get("effective_sandbox") or {}).get("matches", False),
                   cleanup=run.get("cleanup", {}).get("verified", False)))
-    print(f"production_files_unchanged={value['production_files_unchanged']} "
-          f"production_units_stopped={value['production_units_stopped']} "
-          f"production_sandbox_unchanged={value['production_sandbox_unchanged']} "
-          f"cleanup_verified={value['cleanup_verified']} "
+    print(f"production_files_unchanged={display_verification(value['production_files_unchanged'])} "
+          f"production_units_stopped={display_verification(value['production_units_stopped'])} "
+          f"production_sandbox_unchanged={display_verification(value['production_sandbox_unchanged'])} "
+          f"cleanup_verified={display_verification(value['cleanup_verified'])} "
           f"errors={','.join(value['harness_errors']) or 'none'}")
     print(f"interpretation={value['interpretation']}; compare only when every effective sandbox and unit provenance matches.")
     if (value["interpretation"] == "inconclusive" or value["harness_errors"]
