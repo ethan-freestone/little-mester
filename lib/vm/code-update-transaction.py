@@ -17,7 +17,6 @@ import re
 import secrets
 import stat
 
-
 MAX_TARGET_BYTES = 2 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -138,13 +137,16 @@ def _directory_entries(managed_dirs: dict[str, tuple[pathlib.Path, int, int, int
 
 def publish_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.Path], *,
                      candidate_sha: str, previous_sha: str,
-                     managed_dirs: dict[str, tuple[pathlib.Path, int, int, int]] | None = None) -> None:
+                     managed_dirs: dict[str, tuple[pathlib.Path, int, int, int]] | None = None,
+                     transaction_id: str | None = None) -> None:
     """Durably publish one complete snapshot before target replacement begins."""
     _sha(candidate_sha)
     _sha(previous_sha)
     managed_dirs = {} if managed_dirs is None else managed_dirs
     if candidate_sha == previous_sha:
         raise Refused("candidate and previous commit must differ")
+    if transaction_id is not None and not re.fullmatch(r"[0-9a-f]{32}", transaction_id):
+        raise Refused("invalid fixed-system transaction identity")
     if not isinstance(snapshot_path, pathlib.Path):
         raise Refused("invalid rollback snapshot path")
     exists, _ = _path_chain(snapshot_path)
@@ -157,7 +159,7 @@ def publish_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.
         raise Refused("rollback snapshot directory must be private and owned by the updater")
 
     data = {
-        "schema": 1,
+        "schema": 2 if transaction_id is not None else 1,
         "candidate_sha": candidate_sha,
         "previous_sha": previous_sha,
         "phase": "prepared",
@@ -165,6 +167,8 @@ def publish_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.
         "directories": _directory_entries(managed_dirs),
         "stages": [],
     }
+    if transaction_id is not None:
+        data["transaction_id"] = transaction_id
     payload = {**data, "sha256": hashlib.sha256(_canonical(data)).hexdigest()}
     encoded = _canonical(payload)
     if len(encoded) > MAX_SNAPSHOT_BYTES:
@@ -188,7 +192,7 @@ def publish_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.
             if ((current.st_dev, current.st_ino) == (created.st_dev, created.st_ino)
                     and stat.S_ISREG(current.st_mode) and current.st_nlink == 1):
                 os.unlink(temporary)
-                parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
                     os.fsync(parent_fd)
                 finally:
@@ -232,11 +236,18 @@ def _load_snapshot(snapshot_path: pathlib.Path) -> dict:
         snapshot = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise Refused("rollback snapshot is malformed") from error
+    schema = snapshot.get("schema") if isinstance(snapshot, dict) else None
+    expected_keys = {"schema", "candidate_sha", "previous_sha", "phase",
+                     "targets", "directories", "stages", "sha256"}
+    if schema == 2:
+        expected_keys.add("transaction_id")
     if (not isinstance(snapshot, dict)
-            or set(snapshot) != {"schema", "candidate_sha", "previous_sha", "phase",
-                                "targets", "directories", "stages", "sha256"}
-            or snapshot.get("schema") != 1 or type(snapshot.get("schema")) is not int):
+            or set(snapshot) != expected_keys
+            or type(schema) is not int or schema not in (1, 2)):
         raise Refused("rollback snapshot schema is unsupported")
+    if schema == 2 and (not isinstance(snapshot.get("transaction_id"), str)
+                        or not re.fullmatch(r"[0-9a-f]{32}", snapshot["transaction_id"])):
+        raise Refused("rollback snapshot transaction identity is malformed")
     checksum = snapshot.pop("sha256")
     if (not isinstance(checksum, str)
             or not secrets.compare_digest(checksum, hashlib.sha256(_canonical(snapshot)).hexdigest())):
@@ -579,9 +590,35 @@ def _validate_dir_entry(entry: dict, path: pathlib.Path) -> tuple[bool, os.stat_
     if (not exists or info is None or not stat.S_ISDIR(info.st_mode)
             or info.st_dev != entry["dev"] or info.st_ino != entry["ino"]
             or info.st_uid != entry["uid"] or info.st_gid != entry["gid"]
-            or stat.S_IMODE(info.st_mode) != entry["mode"]):
+            or stat.S_IMODE(info.st_mode) not in {entry["mode"], entry["candidate_mode"]}):
         raise Refused("pre-existing managed directory identity changed")
     return exists, info
+
+
+def _restore_directory_mode(path: pathlib.Path, entry: dict) -> None:
+    """Restore a managed directory's snapshot mode after a candidate mode change."""
+    if entry["state"] != "directory" or entry["mode"] == entry["candidate_mode"]:
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != entry["dev"]
+                or info.st_ino != entry["ino"] or info.st_uid != entry["uid"]
+                or info.st_gid != entry["gid"]):
+            raise Refused("pre-existing managed directory identity changed during rollback")
+        actual_mode = stat.S_IMODE(info.st_mode)
+        if actual_mode == entry["mode"]:
+            return
+        if actual_mode != entry["candidate_mode"]:
+            raise Refused("managed directory mode drifted from snapshot and candidate")
+        os.fchmod(fd, entry["mode"])
+        restored = os.fstat(fd)
+        if (restored.st_dev != entry["dev"] or restored.st_ino != entry["ino"]
+                or restored.st_uid != entry["uid"] or restored.st_gid != entry["gid"]
+                or stat.S_IMODE(restored.st_mode) != entry["mode"]):
+            raise Refused("managed directory mode rollback did not verify")
+    finally:
+        os.close(fd)
 
 
 def restore_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.Path],
@@ -690,6 +727,9 @@ def restore_snapshot(snapshot_path: pathlib.Path, target_map: dict[str, pathlib.
                 os.fsync(parent_fd)
             finally:
                 os.close(parent_fd)
+
+        for logical, spec in managed_dirs.items():
+            _restore_directory_mode(spec[0], dir_by_path[logical])
 
         # Verify the complete restored file inventory and directory identity.
         for logical, path in target_map.items():

@@ -1,5 +1,5 @@
 [Unit]
-Description=Little Mester loopback-only host metrics endpoint
+Description=Little Mester private host metrics endpoint
 PartOf=little-mester-vm.service
 Before=little-mester-vm.service
 
@@ -22,8 +22,11 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_INET
-ReadWritePaths=/etc/little-mester-vm/code-update.lock
+RestrictAddressFamilies=AF_UNIX
+RuntimeDirectory=little-mester-vm-metrics
+RuntimeDirectoryMode=0700
+ReadWritePaths=/etc/little-mester-vm/code-update.lock /run/little-mester-vm-metrics
+ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py metrics-ready
 DevicePolicy=closed
 DeviceAllow=/dev/nvidiactl rw
 DeviceAllow=/dev/nvidia0 rw

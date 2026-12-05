@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Test bounded diagnostics for failures before/during named-profile startup."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_profile_diagnostics", ROOT / "tests/ci-kvm-profile.py")
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("could not load hosted profile qualification")
+PROFILE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = PROFILE
+SPEC.loader.exec_module(PROFILE)
+
+
+class EarlyProfileDiagnosticTests(unittest.TestCase):
+    WORKSPACE_UNIT = "little-mester-vm-profile-0123456789ab-workspace.service"
+    INVOCATION_ID = "b" * 32
+
+    @staticmethod
+    def workspace_child_state():
+        return {
+            "namespaces": {
+                "user": "4026532444", "mnt": "4026532445",
+                "pid": "4026532446", "net": "4026532447",
+            },
+            "status": {
+                "Uid": "0 0 0 0", "Gid": "0 0 0 0", "NSpid": "4164 1",
+                "CapEff": "00000000a80425fb", "CapPrm": "00000000a80425fb",
+                "CapBnd": "00000000a80425fb", "NoNewPrivs": "0", "Seccomp": "2",
+            },
+            "uid_map": ["0 1000 1"],
+            "gid_map": ["0 1000 1"],
+            "setgroups": "deny",
+            "security_label": "unconfined",
+            "mounts": {
+                "namespace_root": [{
+                    "mount_id": "40", "filesystem": "ext4", "read_only": False,
+                    "propagation": ["shared"],
+                }],
+                "minimal_root": [{
+                    "mount_id": "41", "filesystem": "tmpfs", "read_only": False,
+                    "propagation": [],
+                }],
+                "assigned_workspace": [{
+                    "mount_id": "42", "filesystem": "virtiofs", "read_only": False,
+                    "propagation": [],
+                }],
+                "profile_runtime": "not-mounted",
+                "default_workspace_bind": "not-mounted",
+                "default_socket_runtime": "not-mounted",
+                "fresh_procfs_target": "not-mounted",
+                "workspace_bind_target": "not-mounted",
+            },
+        }
+
+    @classmethod
+    def workspace_failure_record(cls):
+        message = (
+            "workspace namespace child refused: workspace bootstrap "
+            "stage=mount-readonly-procfs syscall=mount failed errno=1 (EPERM); "
+            "child_state=" + json.dumps(cls.workspace_child_state(), separators=(",", ":")))
+        return {
+            "_SYSTEMD_UNIT": cls.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": cls.INVOCATION_ID,
+            "MESSAGE": message,
+        }
+
+    @classmethod
+    def workspace_journal_output(cls):
+        failure = cls.workspace_failure_record()
+        decoys = [
+            {
+                "_SYSTEMD_UNIT": cls.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": cls.INVOCATION_ID,
+                "MESSAGE": (
+                    'REFUSED profile="/sensitive/profile" name="/sensitive/path" '
+                    'comm="private-command" path="/private/unit/source"'),
+                "profile": "/sensitive/profile", "name": "/sensitive/path",
+                "comm": "private-command", "unit_file": "/private/unit/source",
+            },
+            {
+                "_SYSTEMD_UNIT": "unrelated-private-unit.service",
+                "MESSAGE": "workspace namespace child refused: /private/exception/path",
+                "_EXE": "/private/command/source",
+            },
+        ]
+        return "\n".join(json.dumps(record) for record in (failure, *decoys)) + "\n"
+
+    @staticmethod
+    def profile_instance():
+        prefix = "little-mester-vm-profile-0123456789ab"
+        return SimpleNamespace(
+            name="ci-profile", vm_unit=prefix + ".service",
+            proxy_unit=prefix + "-proxy.service",
+            workspace_unit=prefix + "-workspace.service",
+            metrics_unit=prefix + "-metrics.service", ssh_port=22223, proxy_port=41234,
+            metrics_socket=pathlib.Path("/run/profile/metrics.sock"))
+
+    @classmethod
+    def systemd_properties_output(cls, instance):
+        return (
+            f"Id={instance.vm_unit}\nInvocationID={'a' * 32}\n"
+            f"Id={instance.workspace_unit}\nInvocationID={cls.INVOCATION_ID}\n"
+            "ActiveState=failed\nProtectKernelTunables=yes\n")
+
+    @staticmethod
+    def hostile_journal_output(argv):
+        if "-k" in argv:
+            message = (
+                'audit: type=1400 audit(1.2:3): apparmor="DENIED" '
+                'operation="unshare" class="namespace" denied_mask="rw" '
+                'profile="/sensitive/profile" name="/sensitive/path" '
+                'comm="private-command" path="/private/host/path" '
+                'command="/usr/bin/private-command" pid=123 errno=1')
+            return 0, json.dumps({"MESSAGE": message}) + "\n", False
+        if "-u" in argv:
+            return 0, EarlyProfileDiagnosticTests.workspace_journal_output(), False
+        # A global short-iso or JSON journal dump would return arbitrary messages.
+        return 0, (
+            '2026-12-04T12:00:00Z host kernel: profile="/sensitive/profile" '
+            'name="/sensitive/path" comm="private-command" '
+            'path="/private/host/path" command="/usr/bin/private-command"\n'), False
+
+    def assert_private_journal_values_absent(self, text):
+        for private_value in (
+                "/sensitive/profile", "/sensitive/path", "private-command",
+                "/private/host/path", "/usr/bin/private-command",
+                "/private/unit/source", "/private/command/source",
+                "/private/exception/path", "unrelated-private-unit.service",
+                "profile=", "name=", "comm="):
+            self.assertNotIn(private_value, text)
+
+    def test_embedded_namespace_probe_compiles_and_rejects_input_before_host_access(self):
+        source = PROFILE._PROFILE_NAMESPACE_PROBE
+        compile(source, "<profile-namespace-probe>", "exec")
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", source, "0", "1000", "1000", "{}"],
+            capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid fixed profile namespace probe input", result.stderr)
+        self.assertNotIn("SyntaxError", result.stderr)
+
+    def test_workspace_unit_only_preparation_starts_python_with_bytecode_disabled(self):
+        instance = SimpleNamespace(name="ci-profile", owner_uid=1000)
+        with mock.patch.object(PROFILE, "run") as run:
+            PROFILE.prepare_profile_workspace_for_unit_only(
+                instance, pathlib.Path("/workspace"), ROOT)
+        argv = run.call_args.args[0]
+        self.assertIn("-B", argv)
+        self.assertLess(argv.index("-B"), argv.index("-I"))
+        self.assertEqual(argv[argv.index("-c") + 1].splitlines()[0],
+                         "import contextlib,importlib.machinery,importlib.util,os,pathlib,sys")
+
+    def test_workspace_prestart_diagnostic_rechecks_host_visible_runtime(self):
+        sha = "a" * 40
+        lines = []
+        failure = PROFILE.OWNER_ACCEPTANCE.GateError(
+            "BLOCKED", "installation directory inventory differs: "
+            "path='/srv/runtime/lib/vm/__pycache__' observed[uid=0 gid=0 mode=0755]")
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 1, b"", f"{failure}\n".encode())) as run):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("profile_runtime_host_recheck=FAIL", lines[0])
+        self.assertIn("lib/vm/__pycache__", lines[0])
+        self.assertIn("uid=0 gid=0 mode=0755", lines[0])
+        self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        self.assertEqual(run.call_args.kwargs["output_limit"], 8192)
+
+        lines.clear()
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                return_value=subprocess.CompletedProcess(
+                                    [], 0, f"/srv/runtime/{sha}\n".encode(), b""))):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(lines, [
+            f"profile_runtime_host_recheck=PASS sha={sha} path=/srv/runtime/{sha}"])
+
+        lines.clear()
+        with (mock.patch.object(
+                PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                side_effect=subprocess.TimeoutExpired([], 15))):
+            PROFILE.append_profile_runtime_host_recheck(lines)
+        self.assertEqual(lines, [
+            "profile_runtime_host_recheck=unavailable error=TimeoutExpired"])
+
+    def test_run_retains_command_exit_and_separate_captured_streams(self):
+        completed = subprocess.CompletedProcess(
+            ["/usr/bin/example"], 19, b"stdout evidence\n", b"stderr evidence\n")
+        completed.output_truncated = False
+        with mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                               return_value=completed) as run_process:
+            result = PROFILE.run(["/usr/bin/example", "argument"], check=False,
+                                 capture_diagnostics=True)
+        self.assertEqual(result.stdout, "stdout evidence\n")
+        self.assertEqual(result.stderr, "stderr evidence\n")
+        self.assertEqual(PROFILE.PROFILE_LAST_COMMAND, ["/usr/bin/example", "argument"])
+        self.assertEqual(PROFILE.PROFILE_LAST_COMMAND_RESULT, {
+            "returncode": 19, "stdout": "stdout evidence\n",
+            "stderr": "stderr evidence\n", "truncated": False,
+        })
+        self.assertTrue(run_process.call_args.kwargs["capture"])
+        self.assertTrue(run_process.call_args.kwargs["stream"])
+
+
+    def test_prestart_failure_writes_private_bounded_actionable_artifact(self):
+        with tempfile.TemporaryDirectory(prefix="lm-profile-diagnostics-") as temp:
+            failure = RuntimeError("candidate is missing lib/vm/vm-stage-reporting.py")
+            def captured(argv, **_kwargs):
+                if any("journalctl" in str(arg) for arg in argv):
+                    return subprocess.CompletedProcess(
+                        argv, *self.hostile_journal_output(argv)[:2])
+                return subprocess.CompletedProcess(argv, 0, "host-diagnostic\n", "")
+
+            output = io.StringIO()
+            with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temp}),
+                  contextlib.redirect_stdout(output),
+                  mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                  mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "profile_host_enrollment"),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND",
+                                    ["/usr/bin/sudo", "-n", "/usr/bin/system-vm-install"]),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", "profile_host_enrollment"),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", {
+                      "returncode": 7, "stdout": "installer stdout\n",
+                      "stderr": "installer stderr\n", "truncated": False}),
+                  mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
+                  mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                   side_effect=captured) as run,
+                  mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                    side_effect=self.hostile_journal_output) as bounded):
+                PROFILE.report_profile_startup_diagnostics(failure)
+
+            artifact = pathlib.Path(temp) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            payload = artifact.read_bytes()
+            self.assertLessEqual(len(payload), PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+            self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+            text = payload.decode()
+            self.assertIn("profile_started=false", text)
+            self.assertIn("failure_type=RuntimeError", text)
+            self.assertIn("vm-stage-reporting.py", text)
+            self.assertIn("profile_startup_evidence=profile-not-started", text)
+            self.assertIn("qualification_phase=profile_host_enrollment", text)
+            self.assertIn("apparmor-unprivileged-userns-policy", text)
+            self.assertIn("installer stdout", text)
+            self.assertIn("installer stderr", text)
+            self.assertIn("state=omitted reason=raw-system-journal-disabled", text)
+            self.assertIn("kernel-apparmor-audit-since-profile-qualification", text)
+            self.assertIn("state=unavailable reason=no-qualification-cursor", text)
+            self.assertNotIn("profile-unit-status", text)
+            self.assert_private_journal_values_absent(text)
+            self.assert_private_journal_values_absent(output.getvalue())
+            self.assertEqual(run.call_count, 4)
+            self.assertFalse(any(
+                any("journalctl" in str(arg) for arg in call.args[0])
+                for call in run.call_args_list))
+            bounded.assert_not_called()
+
+    def test_prestart_failure_with_cursor_emits_only_safe_kernel_summary(self):
+        with tempfile.TemporaryDirectory(prefix="lm-profile-diagnostics-cursor-") as temp:
+            output = io.StringIO()
+
+            def captured(argv, **_kwargs):
+                if any("journalctl" in str(arg) for arg in argv):
+                    return subprocess.CompletedProcess(
+                        argv, *self.hostile_journal_output(argv)[:2])
+                return subprocess.CompletedProcess(argv, 0, "host-diagnostic\n", "")
+
+            with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temp}),
+                  contextlib.redirect_stdout(output),
+                  mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                  mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "profile_install"),
+                  mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None),
+                  mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"),
+                  mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                    side_effect=captured) as run,
+                  mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                    side_effect=self.hostile_journal_output) as bounded):
+                PROFILE.report_profile_startup_diagnostics(RuntimeError("profile install failed"))
+
+                artifact = pathlib.Path(temp) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+                text = artifact.read_text(encoding="utf-8")
+            self.assertIn("state=omitted reason=raw-system-journal-disabled", text)
+            self.assertIn("event=apparmor-denied", text)
+            self.assertIn("operation=unshare", text)
+            self.assert_private_journal_values_absent(text)
+            self.assert_private_journal_values_absent(output.getvalue())
+            self.assertEqual(run.call_count, 4)
+            self.assertFalse(any(
+                any("journalctl" in str(arg) for arg in call.args[0])
+                for call in run.call_args_list))
+            journal_calls = [call.args[0] for call in bounded.call_args_list
+                             if any("journalctl" in str(arg) for arg in call.args[0])]
+            self.assertEqual(len(journal_calls), 1)
+            self.assertIn("-k", journal_calls[0])
+            self.assertIn("--after-cursor=cursor-test", journal_calls[0])
+
+    def test_failed_workspace_diagnostics_omit_raw_journals_and_keep_properties(self):
+        instance = self.profile_instance()
+        commands_seen = []
+
+        def capture(argv):
+            commands_seen.append(argv)
+            if any("journalctl" in str(arg) for arg in argv):
+                return self.hostile_journal_output(argv)
+            if len(argv) > 1 and argv[1] == "status":
+                return 0, self.hostile_journal_output(argv)[1], False
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, self.systemd_properties_output(instance), False
+            return 0, "", False
+
+        def capture_workspace_journal(argv, **kwargs):
+            completed = subprocess.CompletedProcess(
+                argv, 0, self.workspace_journal_output().encode(), b"")
+            completed.output_truncated = False
+            workspace_journal_calls.append((argv, kwargs))
+            return completed
+
+        workspace_journal_calls = []
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-structured-journal-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=capture) as commands, \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=capture_workspace_journal), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                 mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        text = output.getvalue()
+        self.assertIn("profile-unit-properties", text)
+        self.assertIn("ActiveState=failed", text)
+        self.assertIn("ProtectKernelTunables=yes", text)
+        self.assertNotIn("profile-journal-and-serial", text)
+        self.assertNotIn("profile-journal-structured", text)
+        self.assertNotIn("profile-unit-status", text)
+        self.assertIn("state=omitted reason=raw-system-journal-disabled", text)
+        self.assertIn("state=omitted reason=raw-system-journal-disabled", artifact_text)
+        self.assertIn("profile-workspace-bootstrap-diagnostic", text)
+        self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
+        self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", artifact_text)
+        for diagnostic_text in (text, artifact_text):
+            self.assertEqual(
+                diagnostic_text.count("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)"),
+                1)
+            self.assertLess(
+                diagnostic_text.index("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)"),
+                diagnostic_text.index("--- profile-unit-properties"))
+            self.assertIn('"uid_map":["0 1000 1"]', diagnostic_text)
+            self.assertIn('"gid_map":["0 1000 1"]', diagnostic_text)
+            self.assertIn('"user":"4026532444"', diagnostic_text)
+            self.assertIn('"mnt":"4026532445"', diagnostic_text)
+            self.assertIn('"pid":"4026532446"', diagnostic_text)
+            self.assertIn('"net":"4026532447"', diagnostic_text)
+            self.assertIn('"security_label":"unconfined"', diagnostic_text)
+            self.assertIn('"fresh_procfs_target":"not-mounted"', diagnostic_text)
+            self.assertIn('"minimal_root":[{"filesystem":"tmpfs","mount_id":"41",'
+                          '"propagation":[],"read_only":false}]', diagnostic_text)
+            self.assertIn('"assigned_workspace":[{"filesystem":"virtiofs",'
+                          '"mount_id":"42","propagation":[],"read_only":false}]',
+                          diagnostic_text)
+            self.assertIn('"CapEff":"00000000a80425fb"', diagnostic_text)
+        self.assertIn("diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change", text)
+        self.assertIn("event=apparmor-denied", text)
+        self.assertIn("event=apparmor-denied", artifact_text)
+        self.assertIn("operation=unshare", text)
+        self.assert_private_journal_values_absent(text)
+        self.assert_private_journal_values_absent(artifact_text)
+        self.assert_private_journal_values_absent(output.getvalue())
+        for diagnostic_text in (text, artifact_text):
+            self.assertNotIn("workspace namespace child refused:", diagnostic_text)
+            self.assertNotIn('"MESSAGE"', diagnostic_text)
+            self.assertNotIn("_SYSTEMD_UNIT", diagnostic_text)
+        kernel_journal_calls = [call.args[0] for call in commands.call_args_list
+                                if any("journalctl" in str(arg) for arg in call.args[0])]
+        self.assertEqual(len(kernel_journal_calls), 1)
+        kernel = kernel_journal_calls[0]
+        self.assertIn("--after-cursor=cursor-test", kernel)
+        self.assertIn("--output=json", kernel)
+        self.assertIn("-k", kernel)
+        self.assertEqual(len(workspace_journal_calls), 1)
+        workspace_argv, workspace_kwargs = workspace_journal_calls[0]
+        self.assertEqual(workspace_argv[:4], [
+            "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
+        self.assertIn("--after-cursor=cursor-test", workspace_argv)
+        self.assertEqual(workspace_argv[workspace_argv.index("-u") + 1],
+                         instance.workspace_unit)
+        self.assertIn("_SYSTEMD_INVOCATION_ID=" + self.INVOCATION_ID, workspace_argv)
+        self.assertIn("--output=json", workspace_argv)
+        self.assertEqual(workspace_argv[workspace_argv.index("-n", 4) + 1], "40")
+        self.assertEqual(workspace_kwargs["timeout"], 5)
+        self.assertEqual(workspace_kwargs["output_limit"], 64 * 1024)
+        self.assertTrue(workspace_kwargs["kill_on_output_limit"])
+        self.assertFalse(workspace_kwargs["stream"])
+        self.assertTrue(workspace_kwargs["capture"])
+        self.assertTrue(workspace_kwargs["merge_stderr"])
+        properties = next(call.args[0] for call in commands.call_args_list
+                          if any(str(arg).startswith("--property=") for arg in call.args[0]))
+        requested = next(arg for arg in properties if str(arg).startswith("--property="))
+        self.assertIn("InvocationID", requested)
+        self.assertNotIn(self.INVOCATION_ID, text)
+        self.assertNotIn("cursor-test", text)
+        self.assertNotIn(self.WORKSPACE_UNIT, text)
+        self.assertNotIn("_SYSTEMD_INVOCATION_ID", text)
+        for name in ("ProtectKernelTunables", "ProtectKernelModules",
+                     "ProtectControlGroups", "RestrictSUIDSGID", "LockPersonality"):
+            self.assertIn(name, requested)
+
+    def test_poststart_failure_without_cursor_never_queries_any_journal(self):
+        instance = self.profile_instance()
+        output = io.StringIO()
+        bounded_commands = []
+
+        def capture(argv):
+            bounded_commands.append(argv)
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, self.systemd_properties_output(instance), False
+            return 0, "", False
+
+        def direct_command(argv, **_kwargs):
+            raise AssertionError("journal command must not run without a cursor")
+
+        with tempfile.TemporaryDirectory(prefix="profile-no-cursor-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=capture), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=direct_command), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        for text in (output.getvalue(), artifact_text):
+            self.assertIn("profile-workspace-bootstrap-diagnostic", text)
+            self.assertIn("state=unavailable reason=no-qualification-cursor", text)
+            self.assertIn("state=unavailable reason=no-qualification-cursor", text)
+            self.assertNotIn("mount-readonly-procfs", text)
+            self.assert_private_journal_values_absent(text)
+        self.assertFalse(any("journalctl" in arg for argv in bounded_commands for arg in argv))
+
+    def test_poststart_failure_without_invocation_id_uses_unit_cursor_fallback(self):
+        instance = self.profile_instance()
+        properties = f"Id={instance.workspace_unit}\nActiveState=failed\n"
+        workspace_journal_calls = []
+        output = io.StringIO()
+
+        def capture(argv):
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, properties, False
+            if any("journalctl" in str(arg) for arg in argv):
+                return self.hostile_journal_output(argv)
+            return 0, "", False
+
+        def capture_workspace_journal(argv, **kwargs):
+            completed = subprocess.CompletedProcess(
+                argv, 0, self.workspace_journal_output().encode(), b"")
+            completed.output_truncated = False
+            workspace_journal_calls.append((argv, kwargs))
+            return completed
+
+        with tempfile.TemporaryDirectory(prefix="profile-no-invocation-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=capture), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=capture_workspace_journal), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        for text in (output.getvalue(), artifact_text):
+            self.assertIn("scope=unit-after-cursor", text)
+            self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
+            self.assertIn("diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change",
+                          text)
+            self.assertNotIn(self.INVOCATION_ID, text)
+            self.assert_private_journal_values_absent(text)
+        self.assertEqual(len(workspace_journal_calls), 1)
+        argv = workspace_journal_calls[0][0]
+        self.assertIn("--after-cursor=cursor-test", argv)
+        self.assertEqual(argv[argv.index("-u") + 1], instance.workspace_unit)
+        self.assertFalse(any(arg.startswith("_SYSTEMD_INVOCATION_ID=") for arg in argv))
+
+    def test_workspace_journal_falls_back_to_generated_unit_and_cursor_without_invocation(self):
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
+            command = PROFILE.workspace_unit_journal_diagnostic_command(self.WORKSPACE_UNIT, None)
+        self.assertIsNotNone(command)
+        self.assertIn("--after-cursor=cursor-test", command)
+        self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
+        self.assertNotIn("_SYSTEMD_INVOCATION_ID", " ".join(command))
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
+        self.assertIn("scope=unit-after-cursor", summary)
+        self.assertIn("stage=mount-readonly-procfs", summary)
+
+    def test_workspace_journal_parser_bounds_and_skips_malformed_records_safely(self):
+        oversized = json.dumps({
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "x" * PROFILE.WORKSPACE_JOURNAL_MAX_RECORD_BYTES,
+        })
+        malformed_message = self.workspace_failure_record()
+        malformed_message["MESSAGE"] = malformed_message["MESSAGE"].replace(
+            "syscall=mount", "syscall=private-operation")
+        invalid_errno = self.workspace_failure_record()
+        invalid_errno["MESSAGE"] = invalid_errno["MESSAGE"].replace(
+            "errno=1 (EPERM)", "errno=2 (EPERM)")
+        bad_state = self.workspace_failure_record()
+        bad_state["MESSAGE"] = bad_state["MESSAGE"].replace(
+            '"user":"4026532444"', '"user":"/sensitive/path"')
+        payload = "\n".join((
+            json.dumps(self.workspace_failure_record()),
+            json.dumps(malformed_message), json.dumps(invalid_errno),
+            json.dumps(bad_state), oversized,
+        ))
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            payload, self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("records=2 malformed=4", summary)
+        self.assertIn("stage=mount-readonly-procfs", summary)
+        self.assertIn('"diagnostics":"unavailable"', summary)
+        self.assertNotIn("/sensitive/path", summary)
+        self.assertNotIn("private-operation", summary)
+        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
+            "x" * (PROFILE.WORKSPACE_JOURNAL_MAX_BYTES + 1),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID),
+            "state=unavailable reason=output-oversized")
+        too_many = "\n".join("{}" for _ in range(PROFILE.WORKSPACE_JOURNAL_LIMIT + 1))
+        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
+            too_many, self.WORKSPACE_UNIT, self.INVOCATION_ID),
+            "state=unavailable reason=record-count-exceeded")
+
+    def test_workspace_journal_normalizes_unrecognized_filesystem_names(self):
+        child_state = self.workspace_child_state()
+        child_state["mounts"]["namespace_root"][0]["filesystem"] = "private-command"
+        record = self.workspace_failure_record()
+        record["MESSAGE"] = record["MESSAGE"].split("child_state=", 1)[0] + (
+            "child_state=" + json.dumps(child_state, separators=(",", ":")))
+
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn('"filesystem":"unknown"', summary)
+        self.assertNotIn("private-command", summary)
+
+    def test_workspace_journal_capture_permission_error_is_fixed_and_bounded(self):
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=PermissionError("/sensitive/journal/path")) as run:
+            summary = PROFILE.workspace_unit_journal_diagnostic_summary(
+                self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertEqual(summary, "state=unavailable reason=journal-command-unavailable")
+        self.assertNotIn("/sensitive/journal/path", summary)
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        self.assertEqual(run.call_args.kwargs["output_limit"], 64 * 1024)
+
+    def test_kernel_journal_probe_is_bounded_and_requires_qualification_cursor(self):
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"):
+            command = PROFILE.kernel_journal_diagnostic_command()
+        self.assertEqual(command[:4], [
+            "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
+        self.assertIn("--after-cursor=cursor-value", command)
+        self.assertIn("-k", command)
+        self.assertEqual(command[command.index("-n", 4) + 1], "80")
+        self.assertIn("--output=json", command)
+
+        with (mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
+              mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command") as run):
+            command = PROFILE.kernel_journal_diagnostic_command()
+            self.assertIsNone(command)
+            self.assertEqual(PROFILE.kernel_journal_diagnostic_summary(),
+                             "state=unavailable reason=no-qualification-cursor")
+            run.assert_not_called()
+
+    def test_kernel_journal_summary_redacts_untrusted_audit_fields(self):
+        message = (
+            'audit: type=1400 audit(1.2:3): apparmor="DENIED" '
+            'operation="mount" class="file" requested_mask="rw" denied_mask="rw" '
+            'profile="/sensitive/profile" name="/sensitive/path" '
+            'comm="private-command" pid=4242 uid=1000 errno=-13')
+        payload = json.dumps({
+            "MESSAGE": message,
+            "_PID": "7777",
+            "_COMM": "host-command",
+            "_SYSTEMD_UNIT": "unrelated-host-unit.service",
+            "HOSTNAME": "private-host",
+        }) + "\n"
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  return_value=(0, payload, False)) as run:
+            summary = PROFILE.kernel_journal_diagnostic_summary()
+
+        self.assertEqual(summary, (
+            "state=available records=1 malformed=0\n"
+            "event=apparmor-denied class=file denied_mask=rw errno=-13 operation=mount "
+            "pid=4242 requested_mask=rw uid=1000"))
+        for private_value in (
+                "/sensitive/profile", "/sensitive/path", "private-command",
+                "host-command", "unrelated-host-unit.service", "private-host",
+                "profile=", "name=", "comm=", "_PID", "_SYSTEMD_UNIT"):
+            self.assertNotIn(private_value, summary)
+        argv = run.call_args.args[0]
+        self.assertIn("--after-cursor=cursor-value", argv)
+        self.assertIn("--output=json", argv)
+
+    def test_kernel_journal_summary_handles_truncated_oversized_and_unreadable_input(self):
+        secret = json.dumps({"MESSAGE": 'audit: name="/sensitive/path"'})
+        self.assertEqual(PROFILE.summarize_kernel_journal_output(
+            secret, truncated=True), "state=unavailable reason=output-truncated")
+        self.assertEqual(PROFILE.summarize_kernel_journal_output(
+            "x" * (PROFILE.KERNEL_JOURNAL_MAX_BYTES + 1)),
+            "state=unavailable reason=output-oversized")
+        oversized_record = json.dumps({"MESSAGE": "audit: type=1400 " + "x" * 9000})
+        self.assertEqual(PROFILE.summarize_kernel_journal_output(oversized_record),
+                         "state=available records=0 malformed=1")
+
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  return_value=(1, "permission denied /sensitive/path", False)):
+            denied = PROFILE.kernel_journal_diagnostic_summary()
+        self.assertEqual(denied, "state=unavailable reason=journal-command-failed")
+        self.assertNotIn("/sensitive/path", denied)
+
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=PermissionError("/sensitive/path")):
+            unavailable = PROFILE.kernel_journal_diagnostic_summary()
+        self.assertEqual(unavailable,
+                         "state=unavailable reason=journal-command-unavailable")
+        self.assertNotIn("/sensitive/path", unavailable)
+
+
+class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
+    def test_export_absence_probe_is_bounded_to_a_safe_workspace_leaf(self):
+        command = PROFILE.profile_workspace_export_absence_command(
+            ".profile-a-only-marker")
+        argv = shlex.split(command)
+        self.assertEqual(argv[:2], ["python3", "-I"])
+        self.assertEqual(argv[2], "-c")
+        source = argv[3]
+        compile(source, "workspace-export-absence", "exec")
+        self.assertIn("'/workspace/.profile-a-only-marker'", source)
+        self.assertIn("FileNotFoundError", source)
+        self.assertIn("old workspace export is visible", source)
+        for unsafe in ("../outside", "/etc/passwd", "a/b", ""):
+            with self.subTest(unsafe=unsafe), self.assertRaises(RuntimeError):
+                PROFILE.profile_workspace_export_absence_command(unsafe)
+
+    def test_public_reassignment_checks_old_export_disk_and_live_peer(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-profile-public-switch-test-") as raw:
+            root = pathlib.Path(raw)
+            workspace_a = root / "workspace-a"
+            workspace_b = root / "workspace-b"
+            denied = root / "workspace-denied"
+            for path in (workspace_a, workspace_b, denied):
+                path.mkdir(mode=0o700)
+            old_token = "workspace-a-token"
+            (workspace_a / ".profile-host-fixture").write_text(old_token, encoding="ascii")
+            primary = SimpleNamespace(
+                name="ci-profile", owner_uid=1000, runtime_sha=sha,
+                vm_unit="ci-profile.service", proxy_unit="ci-profile-proxy.service",
+                workspace_unit="ci-profile-workspace.service",
+                metrics_unit="ci-profile-metrics.service", workspace_path=workspace_a)
+            peer = SimpleNamespace(
+                name="ci-profile-peer", owner_uid=1000, runtime_sha=sha,
+                vm_unit="ci-profile-peer.service", proxy_unit="ci-profile-peer-proxy.service",
+                workspace_unit="ci-profile-peer-workspace.service",
+                metrics_unit="ci-profile-peer-metrics.service", workspace_path=root / "peer")
+            states = {unit: {"ActiveState": "active", "MainPID": str(100 + index)}
+                      for index, unit in enumerate((
+                          primary.vm_unit, primary.proxy_unit, primary.workspace_unit,
+                          primary.metrics_unit, peer.vm_unit, peer.proxy_unit,
+                          peer.workspace_unit, peer.metrics_unit))}
+            assigned = {"path": workspace_a}
+
+            def switch_command(argv, **_kwargs):
+                operation = argv[3]
+                name = argv[4]
+                if name == primary.name and operation == "up" and "--dir" in argv:
+                    requested = pathlib.Path(argv[argv.index("--dir") + 1])
+                    if requested == denied:
+                        return subprocess.CompletedProcess(argv, 3, "", "active refusal")
+                    assigned["path"] = requested
+                if name == primary.name:
+                    active = operation == "up"
+                    for unit in (primary.vm_unit, primary.proxy_unit,
+                                 primary.workspace_unit, primary.metrics_unit):
+                        states[unit] = ({"ActiveState": "active", "MainPID": "999"}
+                                        if active else
+                                        {"ActiveState": "inactive", "MainPID": "0"})
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def load_instance(name, owner_uid, runtime_sha):
+                current = primary if name == primary.name else peer
+                loaded = SimpleNamespace(**vars(current))
+                if name == primary.name:
+                    loaded.workspace_path = assigned["path"]
+                return ({"workspace": {"path": str(loaded.workspace_path)},
+                         "runtime": {"sha": runtime_sha}}, loaded)
+
+            def write_workspace_fixture(instance, workspace, expected):
+                host_input = workspace / ".profile-host-fixture"
+                host_input.write_text(expected, encoding="ascii")
+                guest_output = workspace / ".profile-guest-fixture"
+                guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
+                return guest_output
+
+            with (mock.patch.object(PROFILE, "run", side_effect=switch_command) as run,
+                  mock.patch.object(PROFILE, "load_qualification_instance",
+                                    side_effect=load_instance),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                                    side_effect=lambda unit: dict(states[unit])),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_service",
+                                    return_value={"unit": {"ActiveState": "active"}}),
+                  mock.patch.object(PROFILE, "verify_profile_workspace",
+                                    side_effect=write_workspace_fixture),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_readback") as readback,
+                  mock.patch.object(PROFILE, "profile_guest_ssh", return_value=b"") as guest_ssh,
+                  mock.patch.object(
+                      PROFILE.SYSTEM_ACCEPTANCE, "_guest_persistence_marker_command",
+                      side_effect=lambda operation, *_args:
+                      f"{operation} persistent guest disk marker")):
+                result = PROFILE.qualify_public_workspace_reassignment(
+                    primary, peer, workspace_a, workspace_b, denied, old_token,
+                    "disk-marker", "disk-value", {"PATH": "/usr/bin"})
+
+            self.assertEqual(result.workspace_path, workspace_b)
+            self.assertEqual((workspace_a / ".profile-host-fixture").read_text(), old_token)
+            self.assertEqual((workspace_b / ".profile-host-fixture").read_text(),
+                             "workspace-b-token")
+            self.assertEqual(readback.call_count, 1)
+            guest_commands = [call.args[1] for call in guest_ssh.call_args_list]
+            self.assertIn("verify persistent guest disk marker", guest_commands)
+            self.assertEqual(guest_commands.count("verify persistent guest disk marker"), 2)
+            self.assertEqual(guest_commands.count("remove persistent guest disk marker"), 1)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 5)
+            self.assertEqual(commands[0][3:5], ["up", "ci-profile"])
+            self.assertIn(str(denied), commands[0])
+            self.assertEqual(commands[1][3:5], ["down", "ci-profile"])
+            self.assertEqual(commands[2][3:5], ["up", "ci-profile"])
+            self.assertIn("--reassign", commands[2])
+            self.assertIn(str(workspace_b), commands[2])
+            self.assertEqual(commands[3][3:5], ["down", "ci-profile"])
+            self.assertEqual(commands[4][3:5], ["up", "ci-profile"])
+            self.assertNotIn("--dir", commands[4])
+
+
+class ProfileOnlyHostPreparationTests(unittest.TestCase):
+    def test_host_prerequisite_check_allows_state_parent_but_no_singleton_identity(self):
+        gid = 998
+        state_parent = pathlib.Path("/var/lib/little-mester-vm")
+        observed = []
+        state = {"mode": stat.S_IFDIR | 0o751, "uid": 0, "gid": gid,
+                 "nlink": 2, "size": 0, "device": 1, "inode": 2}
+
+        def lstat(path):
+            path = pathlib.Path(path)
+            observed.append(path)
+            return state if path == state_parent else None
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=lstat),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=gid)),
+              mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=KeyError("absent"))):
+            PROFILE.verify_profile_host_preparation()
+
+        self.assertIn(state_parent, observed)
+        self.assertIn(pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"), observed)
+        self.assertIn(pathlib.Path("/etc/systemd/system/little-mester-vm.service"), observed)
+
+    def test_host_prerequisite_check_rejects_unexpected_singleton_user_or_parent(self):
+        state_parent = pathlib.Path("/var/lib/little-mester-vm")
+        info = {"mode": stat.S_IFDIR | 0o750, "uid": 0, "gid": 998,
+                "nlink": 2, "size": 0, "device": 1, "inode": 2}
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                return_value=info),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=998)),
+              mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=KeyError("absent")),
+              self.assertRaisesRegex(RuntimeError, "state parent")):
+            PROFILE.verify_profile_host_preparation()
+
+        info["mode"] = stat.S_IFDIR | 0o751
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=lambda path: ({"mode": stat.S_IFDIR | 0o751,
+                                    "uid": 0, "gid": 998, "nlink": 2, "size": 0,
+                                    "device": 1, "inode": 2}
+                                    if pathlib.Path(path) == state_parent else None)),
+              mock.patch.object(PROFILE.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=998)),
+              mock.patch.object(PROFILE.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_name="lm-vm")),
+              self.assertRaisesRegex(RuntimeError, "singleton service account")):
+            PROFILE.verify_profile_host_preparation()
+
+
+class ProfileCleanupTests(unittest.TestCase):
+    @staticmethod
+    def instance():
+        return SimpleNamespace(
+            vm_unit="profile.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service",
+            workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"),
+            metrics_socket=pathlib.Path("/run/profile/metrics.sock"),
+            qmp_socket=pathlib.Path("/run/profile/qmp.sock"),
+            proxy_port_file=pathlib.Path("/run/profile/proxy/port"))
+
+    def test_missing_units_do_not_hide_residual_runtime_evidence(self):
+        instance = self.instance()
+        with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
+              mock.patch.object(
+                  PROFILE.SINGLETON_CI, "protected_path_lstat",
+                  side_effect=lambda path: ({"mode": stat.S_IFSOCK | 0o600}
+                                            if pathlib.Path(path) == instance.workspace_socket
+                                            else None))):
+            with self.assertRaisesRegex(RuntimeError, "runtime evidence remains"):
+                PROFILE.cleanup_profile(os.getuid(), "a" * 40)
+
+    def test_nonzero_profile_down_is_a_cleanup_failure(self):
+        instance = self.instance()
+        root = pathlib.Path("/etc/systemd/system")
+
+        def path_info(path):
+            if pathlib.Path(path).parent == root:
+                return {"mode": stat.S_IFREG | 0o644, "uid": 0, "gid": 0, "nlink": 1}
+            return None
+
+        with (mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=path_info),
+              mock.patch.object(
+                  PROFILE, "run",
+                  return_value=subprocess.CompletedProcess([], 7)) as run):
+            with self.assertRaisesRegex(RuntimeError, "profile down returned 7"):
+                PROFILE.cleanup_profile(os.getuid(), "a" * 40)
+        run.assert_called_once()
+
+    def test_profile_proc_exposure_is_qualified_by_actual_workspace_process(self):
+        source = pathlib.Path(PROFILE.__file__).read_text()
+        self.assertNotIn("verify_profile_proc_exposure", source)
+        self.assertIn("proc_exposure", source)
+        self.assertIn("profile_workspace_process_evidence", source)
+        self.assertIn("timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START", source)
+        self.assertEqual(
+            PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value,
+            "profile_workspace_unit_only_start")
+        self.assertIn("profile_workspace_socket_evidence", source)
+
+    def test_workspace_proc_assertion_requires_one_read_only_pid1_descriptor_view(self):
+        evidence = {
+            "descriptor_views": [{"pids": [1], "read_only": True}],
+        }
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(evidence), evidence)
+        for views in (None, [],
+                      [{"pids": [1], "read_only": True}] * 2,
+                      [{"pids": [1, 2], "read_only": True}],
+                      [{"pids": [], "read_only": True}],
+                      [{"pids": [1], "read_only": False}],
+                      [{"pids": [1]}]):
+            with self.subTest(descriptor_views=views):
+                with self.assertRaisesRegex(
+                        RuntimeError, "reveals other processes or is writable"):
+                    PROFILE.verify_profile_workspace_proc_exposure(
+                        {"descriptor_views": views})
+
+    def test_workspace_process_observation_script_compiles(self):
+        unit = ("ActiveState=active\nMainPID=123\n"
+                "ControlGroup=/system.slice/profile-workspace.service\n")
+        process = json.dumps({"main": {}, "virtiofsd": [], "workspace_identity": None}) + "\n"
+        with mock.patch.object(
+                PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                side_effect=[(0, unit, False), (0, process, False)]) as command:
+            PROFILE.profile_workspace_process_evidence(
+                SimpleNamespace(workspace_unit="profile-workspace.service"), "/tmp")
+        script_argv = command.call_args_list[1].args[0]
+        script = script_argv[script_argv.index("-c") + 1]
+        compile(script, "profile-workspace-process-observation", "exec")
+
+
+if __name__ == "__main__":
+    unittest.main()

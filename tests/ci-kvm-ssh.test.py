@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -21,26 +22,21 @@ class HostedKvmSshCallTests(unittest.TestCase):
         self.assertLess(helper_source, boot_call)
 
         with tempfile.TemporaryDirectory(prefix="ci-kvm-ssh-call-") as directory:
-            output_file = pathlib.Path(directory) / "ssh-argv"
             bounded_output = pathlib.Path(directory) / "bounded-output"
+            failed_output = pathlib.Path(directory) / "failed-output"
+            failed_status_file = pathlib.Path(directory) / "failed-status"
             bounded_argv = pathlib.Path(directory) / "bounded-ssh-argv"
             guard_log = pathlib.Path(directory) / "guards"
             fake_bin = pathlib.Path(directory) / "bin"
             fake_bin.mkdir()
-            fake_timeout = fake_bin / "timeout"
-            fake_timeout.write_text(
-                "#!/bin/sh\n"
-                "test \"$1\" = --signal=TERM && test \"$2\" = --kill-after=1 || exit 91\n"
-                "shift 2\n"
-                "test \"$1\" = 12 || exit 92\n"
-                "shift\n"
-                "exec \"$@\"\n"
-            )
-            fake_timeout.chmod(0o755)
             fake_ssh = fake_bin / "ssh"
             fake_ssh.write_text(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$BOUNDED_SSH_ARGV\"\n"
-                "printf '%s\\n' CONTROLLED_SSH_OUTPUT\n"
+                "#!/bin/sh\nif [ -n \"${BOUNDED_SSH_ARGV:-}\" ]; then "
+                "printf '%s\\n' \"$@\" > \"$BOUNDED_SSH_ARGV\"; fi\n"
+                "printf '%s\\n' 'Authorization: controlled-secret' >&2\n"
+                "printf '%s\\n' CONTROLLED_SSH_OUTPUT "
+                "KVM_PERSISTENCE_CREATE_AUTHENTICATED KVM_PERSISTENCE_CREATE=PASS\n"
+                "exit \"${FAKE_SSH_STATUS:-0}\"\n"
             )
             fake_ssh.chmod(0o755)
             script = f'''set -euo pipefail
@@ -54,33 +50,48 @@ fail() {{ printf 'unexpected fail: %s\\n' "$1" >&2; return 99; }}
 ssh_args=(-F /dev/null -T -i /tmp/pinned-key -p 42319
   -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/pinned-known-hosts
   -o GlobalKnownHostsFile=/dev/null)
-timeout() {{
-  [[ "$1 $2 $3 $4" == '--signal=TERM --kill-after=1 12 ssh' ]]
-  shift 3
-  [[ "$1" == ssh ]]
-  shift
-  printf '%s\\n' "$@" > {str(output_file)!r}
-}}
-ssh_guest 'cat /proc/sys/kernel/random/boot_id'
+PATH={str(fake_bin)!r}:$PATH ssh_guest 'cat /proc/sys/kernel/random/boot_id'
  : > {str(guard_log)!r}
 export BOUNDED_SSH_ARGV={str(bounded_argv)!r}
 PATH={str(fake_bin)!r}:$PATH ssh_guest 'bounded persistence proof' 12 {str(bounded_output)!r}
+export FAKE_SSH_STATUS=23
+if PATH={str(fake_bin)!r}:$PATH ssh_guest 'bounded persistence proof' 12 {str(failed_output)!r}; then
+  failed_status=0
+else
+  failed_status=$?
+fi
+printf '%s\\n' "$failed_status" > {str(failed_status_file)!r}
 '''
             result = subprocess.run(
                 ["bash", "-c", script], cwd=ROOT, capture_output=True,
                 text=True, timeout=5, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(guard_log.read_text().splitlines(), ["qemu", "overlay"])
-            self.assertEqual(
-                output_file.read_text().splitlines(),
-                ["-F", "/dev/null", "-T", "-i", "/tmp/pinned-key", "-p", "42319",
-                 "-o", "StrictHostKeyChecking=yes", "-o",
-                 "UserKnownHostsFile=/tmp/pinned-known-hosts", "-o",
-                 "GlobalKnownHostsFile=/dev/null", "cat /proc/sys/kernel/random/boot_id"],
-            )
-            self.assertEqual(guard_log.read_text().splitlines(), ["qemu", "overlay"])
-            self.assertEqual(bounded_output.read_text().strip(), "CONTROLLED_SSH_OUTPUT")
+            self.assertIn("CONTROLLED_SSH_OUTPUT", result.stdout)
+            self.assertEqual(guard_log.read_text().splitlines(),
+                             ["qemu", "overlay", "qemu", "overlay"])
+            protocol_output = bounded_output.read_text().splitlines()
+            self.assertEqual(protocol_output, [
+                "CONTROLLED_SSH_OUTPUT", "KVM_PERSISTENCE_CREATE_AUTHENTICATED",
+                "KVM_PERSISTENCE_CREATE=PASS",
+            ])
+            self.assertNotIn("KVM_PERSISTENCE_CREATE_AUTHENTICATED", result.stdout)
+            self.assertNotIn("controlled-secret",
+                             result.stdout + result.stderr + bounded_output.read_text())
+            classification = subprocess.run(
+                [sys.executable, str(ROOT / "tests/ci-kvm-readiness.py"), "--exit-status", "0",
+                 "--input", str(bounded_output)],
+                text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(classification.returncode, 0, classification.stderr)
+            self.assertEqual(classification.stdout.strip(), "persistence-create-pass")
+            self.assertEqual(failed_status_file.read_text().strip(), "23")
+            failed_classification = subprocess.run(
+                [sys.executable, str(ROOT / "tests/ci-kvm-readiness.py"), "--exit-status", "23",
+                 "--input", str(failed_output)],
+                text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(failed_classification.returncode, 0, failed_classification.stderr)
+            self.assertEqual(failed_classification.stdout.strip(),
+                             "persistence-create-command-failed")
             self.assertEqual(
                 bounded_argv.read_text().splitlines(),
                 ["-F", "/dev/null", "-T", "-i", "/tmp/pinned-key", "-p", "42319",

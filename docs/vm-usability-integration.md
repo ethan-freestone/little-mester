@@ -1,8 +1,9 @@
 # VM usability integration: shared profile and CLI contract
 
-**Status:** design baseline for tickets #66–#70; not implemented. The profile
-and CLI streams must use this contract or obtain an explicit reviewed change to
-it before implementing divergent behavior. The integration PR remains based on
+**Status:** design baseline for tickets #66–#70, with implementation now present
+in the profile-control and CLI paths. This document records contract intent; it
+does not establish hosted KVM qualification or owner acceptance. Any implementation
+divergence requires an explicit reviewed change to the contract. The integration PR remains based on
 `e10ebd76e1e362c7b6e95bdb631d12c22b2e2d7f` on
 `feat/vm-useability-tweaks`, targeting `feat/vm-approach-3`.
 
@@ -512,8 +513,10 @@ under `/run`. The fixed mutable layout is
 `/var/lib/little-mester-vm/profiles/<name>/client/{control_ed25519,control_ed25519.pub,known_hosts}`,
 the authoritative mapping `/etc/little-mester-vm/profiles/<name>/profile.json`,
 and runtime sockets/port files under `/run`; no other path is implicitly part
-of a profile. The per-profile state parent is root-owned mode `0711`; `vm/` is
-VM-service-owned mode `0700`, while `client/` is enrolled-owner-owned mode
+of a profile. The shared `/var/lib/little-mester-vm` parent is root-owned,
+grouped to `lm-vm`, mode `0751`; the added other-execute bit permits path search
+only, not directory listing. The per-profile state parent is root-owned mode
+`0711`; `vm/` is VM-service-owned mode `0700`, while `client/` is enrolled-owner-owned mode
 `0700`. The `/etc` profile directory and mapping are root-owned mode `0700` and
 `0600` respectively. Per-profile systemd units use distinct
 deterministic names and write allowlists; their `ExecStart` references that
@@ -529,36 +532,170 @@ private identity is exposed through virtiofs. The virtiofs socket is mode
 owner UID and grouped to the profile VM account's private primary
 group; the setgid bit gives the socket that group.
 
-Workspace sharing is the deliberate host-owner identity exception: it reads the
-owner's assigned workspace without recursively changing its ACLs, but it must
-not see any other host path or same-owner process. The unit runs `virtiofsd`
-inside an artifact-provided, root-owned, non-writable minimal `RootDirectory` that
-contains only the fixed daemon, its required libraries, `/dev/null`, and the
-minimal runtime files. Systemd bind-mounts exactly the canonical assigned
-workspace at `/workspace` and that profile's socket directory at `/run/profile`;
-no other host directory is visible. The workspace and private socket-directory
-binds are the only writable host binds; the minimal root image and every other
-path remain read-only or inaccessible. The socket directory is owned by the
-enrolled owner UID, grouped to the profile's private VM socket group, and
-setgid so the socket is created with the expected group. The service can create
-the socket there; the VM account can traverse/connect but cannot replace it. The
-workspace service inherits no host-owner supplementary groups; it needs none
-because it owns its socket directory.
-The unit uses the enrolled owner UID with the profile's private socket group as
-its primary GID (not the owner's login group or supplementary groups), only
-inside that minimal root;
-it uses `PrivatePIDs=yes`, `ProtectProc=invisible`,
-`ProcSubset=pid`, `PrivateTmp=yes`, `ProtectHome=yes`, `ProtectSystem=strict`,
-`NoNewPrivileges=yes`, an empty capability set, and `RestrictAddressFamilies=AF_UNIX`.
-The fixed `virtiofsd` invocation
-uses `--sandbox=namespace --no-announce-submounts`; guest symlinks/submounts
-cannot expose paths outside the assigned workspace. There is no supplementary
-owner group containing access to other host locations and no fallback to the
-host-root filesystem. Missing namespace/root-image prerequisites refuse start.
-Tests run attempts from inside the actual service and guest against another
-workspace, private disk/keys/config/socket/history, `/home`, `/etc`, `/var/lib`,
-and same-owner host processes; every attempt outside the assigned share must
-fail.
+Profile-only host enrollment must prepare the shared state parent before the
+first profile reservation: ensure the exact system group `lm-vm` exists with no
+unexpected supplementary members, then create `/var/lib/little-mester-vm` as
+root:`lm-vm` mode `0751` only when absent. This is shared directory substrate,
+not singleton installation: do not create the `lm-vm` user, singleton units,
+disk, seed, or credentials. An existing root-owned `lm-vm` parent at mode
+`0751` is validated and preserved; the exact legacy `0750` parent is upgraded
+to `0751` by the existing explicit state-directory migration. Symlinks,
+unexpected owner/group/mode, and other partial state refuse. The fixed-system
+installer may later enroll its service account and reuse this exact parent.
+Profile ancestry validation accepts this root-owned parent without requiring
+that the optional singleton account already exist; any legacy non-root-owned
+exception remains limited to its complete exact identity and mode.
+
+#### Phase 1 workspace access contract — qualification pending
+
+The supported target is **owner-owned workspace files**, including mode-`0600`
+files with a mapped owner secondary GID, guest-created owner-owned files, and
+normal unprivileged host-owner editing. The implemented shared bootstrap maps only
+the dedicated instance identity, the enrolled owner UID/primary GID, and a
+bounded, numerically ordered, deduplicated snapshot of the owner's supplementary
+GIDs (namespace GID `1001+`). Too many groups must refuse start, never silently
+truncate the snapshot or substitute a broad ID range.
+`system-vm-workspace.py::workspace_identity_maps` constructs and validates those
+exact singleton map payloads and is wired into the namespace bootstrap. This is
+implementation, not hosted qualification or evidence of end-to-end usability.
+
+Foreign-UID files accessible only through supplementary group membership and
+files with unmapped historical GIDs are **unsupported**. There is no membership
+sync, custom virtiofsd build, ownership/mode/ACL repair, or less-confined fallback
+for such files. A refused operation must remain refused. This is not a promise
+of exact ordinary-owner DAC equivalence: scoped namespace capabilities are part
+of the reviewed design. Group-only mode `0060` is not an owner-access fixture;
+ordinary file owners do not fall through to the group permission bits.
+
+The existing real guest acceptance path now requires read/write, rename/unlink,
+and SGID-directory create operations on owner-owned secondary-GID fixtures,
+checks unchanged host ownership/group/mode, performs a normal host-owner edit,
+and reads that edit again after restart. These are qualification requirements,
+**not evidence of a working launcher**. Qualification of the shared root bootstrap,
+two-service hosted confinement under normal host policy, and the
+full OpenCode/TUI stop/restart run are still pending. The legacy launch path
+described below must not be treated as qualifying this contract.
+The hosted profile workflow no longer disables AppArmor's unprivileged-userns
+restriction. It reports the runner policy unchanged; a profile startup refusal
+is a failure, not a reason to relax policy.
+The policy value is only an observation of that job's host: it does not prove
+that AppArmor denied a particular operation, and a passing default-VM job on a
+separate runner is not a same-host control. Profile startup failures now report
+the fixed bootstrap stage/syscall and errno, plus bounded namespace/map,
+capability, `NoNewPrivs`/seccomp, security-label, and redacted mount-summary
+evidence. The profile CI artifact requests at most 80 structured kernel journal
+records after the qualification cursor and emits only fixed event classes and
+validated operation/class/mask/numeric tokens; it never emits raw messages,
+profile labels, paths, command names, or other journal fields. If no qualification
+cursor is available, kernel-journal collection is skipped and marked unavailable
+rather than falling back to the boot journal. Raw global and profile-unit journal
+messages (including the log tail shown by `systemctl status`) are omitted from the
+diagnostic artifact. A separate workspace-unit probe is limited to that validated
+generated unit after the same qualification cursor and, when systemd exposes a
+valid `InvocationID`, to that invocation. If the ID is unavailable, the artifact
+labels the documented unit-plus-cursor fallback; without a cursor there is no
+journal query. The probe accepts only the workspace bootstrap's exact stage/syscall/
+errno message and emits a strict normalized summary of namespace IDs, selected
+numeric status/capability fields, maps, security-label class, and fixed mount-target
+labels. Raw JSON, messages, arbitrary unit/profile fields, and paths are never
+emitted. The systemd unit-property/configuration evidence and bounded failure-stage
+summary remain available. These summaries may help identify a plain namespace or
+mount error when no kernel audit event exists, but are diagnostic only, not hosted
+qualification evidence: rerun hosted KVM before considering any sandbox-policy
+change. Workspace security-label evidence is likewise reduced to
+`unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
+`unavailable`, without the original profile identity.
+
+AppArmor remains an optional host LSM policy, not a runtime package or policy
+dependency; installation does not add AppArmor packages, profiles, or host
+policy changes. Do not disable AppArmor or
+`kernel.apparmor_restrict_unprivileged_userns` to make profile startup pass.
+The profile workspace unit's `ProtectKernelTunables=yes` remains in place while
+the failing mount stage is unknown. Any bootstrap-specific relaxation must first
+be demonstrated by a one-setting hosted comparison and must retain the final
+child's private namespaces, minimal root without host `/sys`, fresh read-only
+procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
+No hardening directive or AppArmor policy is changed by this diagnostic update;
+the actual startup fix remains pending a hosted profile rerun.
+
+The required contract for changed and unchanged assignment starts is to stop all old consumers and require
+inactive units, `MainPID=0`, no pending jobs, and recursively empty cgroups before
+assignment publication or later socket cleanup/restart. This revokes only holders
+confined to the managed cgroups; it cannot revoke deliberately exported external
+FDs or namespace handles, which the replacement bootstrap must not export.
+
+The candidate still requires hosted qualification of shared pinned helper/root
+provenance, production owner enrollment in service-only CI, legacy immutable
+mapping/runtime compatibility, and default assignment revocation under the
+production service manager. Local tests now exercise the default stop/job/cgroup
+barrier and lifecycle-lock lifetime, but do not prove host or end-to-end behavior.
+Service-only checks are limited observations: they do not
+qualify revocation of a deliberate open-workspace-FD holder, SIGTERM-resistant
+descendant or stale connected client, do not inventory every process/thread,
+and namespace-inode comparisons alone do not prove network isolation. Full
+revocation qualification remains pending; no passing local static/unit test
+changes that status.
+
+#### Workspace socket ownership and publication (hosted qualification pending)
+
+Workspace sharing remains the deliberate host-owner identity exception: the
+service sees only its assigned workspace, not other host paths or same-owner
+processes. The profile unit starts a finite root bootstrap and executes the
+confined `virtiofsd` inside the signed minimal root; systemd binds the canonical
+workspace at `/workspace` and the profile runtime directory at `/run/profile`.
+The listener is created and published by the root bootstrap, not by a daemon
+with write access to the public socket directory. Both default and profile
+socket directories are root-owned, group-owned by `lm-vm-control`, and mode
+`0750`. This lets the enrolled owner traverse the directory while preventing
+that owner or a VM service from replacing the public socket entry. The default
+singleton workspace unit runs its trusted bootstrap as root with primary
+`Group=lm-vm-control`, so systemd creates the runtime directories with the
+required group; its effective acceptance and readiness policies require that
+exact group and empty `SupplementaryGroups`. Generated profile workspace units
+leave the primary group at root and their readiness policy requires the root
+group. These role-specific contracts are not interchangeable; other groups
+are not accepted as equivalent.
+
+Profile socket nodes are owner-UID/profile-VM-GID mode `0660`; the VM process
+runs as that owner and can connect to the socket, while the private group is
+retained as socket metadata. The singleton socket node is owner-UID/
+`lm-vm-control` mode `0660`; its fixed VM service has the matching supplementary
+group. In both cases the parent directory is not writable by the owner or VM.
+The workspace unit's `ExecStartPost`/readiness checks verify the daemon's
+identity, namespace and accept-loop evidence and the exact socket metadata
+without consuming the single-client listener.
+
+To avoid cross-mount `EXDEV` while retaining atomic no-replace publication, the
+bootstrap stages the listener in a private temporary child of the protected
+socket directory, prepares its owner/group/mode there, then publishes it with a
+hard link in that same directory. An existing public endpoint is never
+overwritten. Runtime-directory migration accepts only the exact known legacy
+metadata, changes ownership/mode on the same directory inode without discarding
+entries, and refuses unknown metadata. The workspace unit remains authoritative
+for its runtime directories, startup timeout, and `ExecStartPost`.
+
+These protections and local regression tests are not hosted qualification.
+Hosted KVM evidence must still exercise the installed unit, daemon confinement,
+socket access, and stop/cleanup behavior; no protected host has been changed by
+this source work.
+
+Hosted profile qualification must also use the public lifecycle to prove
+workspace reassignment, not only initial assignment or internal helper calls:
+start with workspace A, write and verify a guest marker, stop, explicitly
+reassign to workspace B, and verify the guest can read/write B but cannot see
+A's marker through the export. A later `up` without a workspace argument must
+retain B and the same guest disk state. A denied/active reassignment must leave
+the committed assignment and peer profile unchanged. The fixed default-instance
+acceptance remains a separate gate and must continue to pass its existing
+workspace service checks.
+
+The focused owner-acceptance operation can start only the workspace unit when
+all fixed VM services are stopped, verify its live runtime and socket, then stop
+it and prove the other services remained inactive. It requires explicit owner
+approval, never starts the VM or guest, and refuses mixed lifecycle state.
+Running services are verified without a restart. This supplies a narrowly
+scoped qualification path; actual hosted execution and owner acceptance remain
+pending.
 
 The fixed system VM remains available as the explicit transitional singleton
 route (`./lab vm system ...`); installing or selecting a profile never adopts,
@@ -809,48 +946,73 @@ recovery always requires all expected units to remain known and inactive. The
 readiness/status output identifies the exact unit/process preventing the
 operation.
 
-After a fresh exact TTY confirmation, reset atomically writes a versioned
-`resetting` journal and deletes only these fixed profile-owned leaves using
+After an exact TTY confirmation, reset atomically writes a versioned
+`resetting` journal and retires only these fixed profile-owned leaves using
 descriptor-relative no-follow checks: the leaves `vm/disk.qcow2`, `vm/seed.iso`,
 `vm/ssh_host_ed25519_key` and its `.pub`, plus `client/control_ed25519`,
 `client/control_ed25519.pub`, and
 `client/known_hosts` under the profile's fixed `/var/lib/little-mester-vm/profiles/<name>/`
 root. V1 stores no guest credentials, preferences or session snapshots outside
 the guest disk; they are removed with that disk. The implementation never
-walks or recursively deletes a workspace or caller-supplied path. Before each
-unlink it records the expected device/inode/type in the journal; missing leaves
-are an idempotent success, but a replaced inode, symlink, mount point, unknown
-child, or path escape stops recovery and retains the journal for inspection.
-Reset preserves the ready profile mapping/runtime pin, service accounts/units,
-and workspace assignment. A retry requires the same
-interactive confirmation, revalidates the full stopped predicate, then resumes
-from the last verified step. Other operations refuse while `resetting`.
+walks or recursively deletes a workspace or caller-supplied path. The reset
+journal retains the complete artifact identity record and moves each verified
+leaf into a private transaction directory using an atomic no-replace rename
+before unlinking it. A replaced inode, digest mismatch, symlink, unknown child,
+or path escape stops recovery and retains all remaining evidence. Reset preserves
+the profile mapping, runtime/base pins, service accounts/units, resources and
+workspace assignment, then commits `unprovisioned` with provisioning evidence
+cleared. A retry requires the same interactive confirmation, revalidates the
+fully stopped predicate, then resumes from the durable phase. Other operations
+refuse while `resetting`; `up` never provisions implicitly.
+
+An explicit `install` on that same profile reprovisions its retained identity:
+it uses the mapping's recorded runtime SHA, base, endpoint block, accounts,
+units, and workspace, creates new independent disk/seed/SSH artifacts in a
+transaction-owned private stage, journals their inode/digest evidence, then
+publishes them with no-replace moves before returning the mapping to `ready`.
+It cannot retarget the profile to the caller's current checkout SHA. An
+interrupted transaction resumes only from matching staged identities; a
+partially generated stage without published artifact evidence is preserved and
+refused for manual recovery.
 
 Remove similarly journals `removing`, retains the SHA reference and profile
-name reservation, and confirms the stopped predicate before mutation. It may
-remove a ready profile or recover an `installing` profile only when every
-present artifact exactly matches its journaled manager-owned identity and each
-absent artifact is expected absent at the durable install phase; unknown
-artifacts refuse and remain for inspection. Its
-durable phases are: (1) verify and unlink only the manager-generated unit files,
-then daemon-reload and verify the exact units are absent; (2) remove the fixed
-profile state/config/runtime directory entries with descriptor-relative
-no-follow traversal that rejects unknown entries and mount boundaries; (3)
-verify recorded system UID/GID, system-range IDs, primary/supplementary groups,
-nologin shell, empty home and account marker, then remove the generated user
-accounts and groups without deleting a home; (4) reacquire catalog then
-profile lock, revalidate the `removing` journal and absence of units/state/
-accounts, and unlink the mapping as the final commit. A crash after any phase
-restarts at that phase: already-absent manager-owned units/files/accounts are
-accepted only when the durable intent and recorded identity prove their removal
-or expected absence, while name reuse is
-blocked until the final mapping unlink. Any replacement/unmarked OS object stops
-recovery; it is never deleted or adopted. Retries require TTY reconfirmation and
-revalidate the journal-aware stopped predicate, including journal-proven absent
-units. Fault injection interrupts before/after every
-journal fsync, rename/unlink, daemon-reload, account/group removal and final
-commit; assertions prove no path under a workspace, another profile, or `/opt`
-can be reached by reset/remove.
+name reservation, and requires the exact TTY phrase `remove NAME` plus a
+fully-stopped, job-free profile before mutation. Ready and unprovisioned profiles
+are removable. An interrupted fresh install is removable only at its initial
+`preparing` phase when both state directories are empty and all generated unit,
+runtime, and workspace-configuration paths are absent. Other partial install
+states without per-artifact journal evidence refuse and remain for inspection;
+the remover never guesses ownership from a filename.
+
+Removal's durable phases are: (1) persist each exact generated unit/drop-in's
+device, inode, and digest in the protected removal journal; unlink only that
+recorded renderer-matching file after its per-file intent record, then
+daemon-reload and verify all four units are absent, job-free, and process-free;
+(2) remove only known profile runtime leaves and directories, rejecting unknown
+objects and mount boundaries; (3) move each exact provisioning artifact from
+the service-owned leaf into a private root-owned quarantine using descriptor-
+relative no-follow/no-replace rename, revalidate it, journal retirement, and
+unlink it; then remove only the empty `vm`, `client`, quarantine, and profile
+state directories; (4) validate each recorded system UID/GID, primary and
+supplementary group use, nologin shell, fixed home path, and exact GECOS manager
+marker, then remove the verified generated user accounts and groups without
+deleting a home; (5) reacquire catalog then profile lock, revalidate the
+`removing` journal and absence of units/state/accounts, and unlink the mapping
+as the final commit. An earlier blank GECOS is upgraded to the exact
+`little-mester-vm-profile-v1/OWNER_UID/NAME/ROLE` marker only after the
+protected mapping and complete OS/NSS identity match. The marker is
+slash-delimited because colon is a passwd-field separator. A crash after any
+phase resumes only when the journal intent and recorded identity prove that an
+already-absent unit/file/account was removed or was expected absent; name reuse
+is blocked until mapping unlink.
+Legacy blank GECOS passes that exact identity check only for `down` and removal
+preflight; all other profile loads require the exact owner-bound marker.
+Any replacement, unmarked nonempty account comment, foreign group membership,
+unknown object, or mount boundary stops recovery; it is never deleted or
+adopted. Retries require TTY reconfirmation and revalidate the journal-aware
+stopped predicate, including journal-proven absent units. Workspaces, installed
+SHA runtimes, shared base images, other profiles and the singleton remain outside
+the removal allowlist.
 
 ## Public command grammar
 
@@ -884,16 +1046,35 @@ The fixed `system` route, `profiles`, `installations`, `prune`, `bootstrap`,
 `prepare-dependencies` are separate top-level routes and reject `--profile`;
 only named-profile commands accept that selector.
 
-- `install` is the only profile operation dependent on checkout `HEAD`: it uses
-  only the committed tree at the full `HEAD` SHA (uncommitted working-tree
-  changes are not installed), creates or verifies/reuses the immutable install,
-  then atomically creates the selected profile's mapping. It never overwrites an
-   existing runtime. Repeating for the same managed profile/SHA is safe; a
-   different already-pinned SHA refuses. No `--sha` or `/opt` path is required
-   in ordinary use. It requires the common compatible helper installed by
-   `./lab vm bootstrap`; missing helper/enrollment names that prerequisite, not
-   a checkout sudo fallback. Legacy/unknown trees are preserved and not
-   auto-adopted.
+### Acceptance qualification boundary
+
+The named-profile CLI currently implements `install`, `up`, `down`, `status`,
+`ssh` and `tui`; it does not yet provide the full owner-side `verify`/`accept`
+workflow described by the broader command grammar above. Hosted named-profile
+KVM qualification exercises its real signed install, systemd workspace/VM
+startup, guest network/workspace/metrics, SSH/TUI, persistence and cleanup paths,
+but reuses only shared acceptance checks where their production contracts match.
+It is not equivalent to the singleton's complete owner-acceptance harness.
+Named-profile owner acceptance, including acceptance on a physical host, remains
+an explicit outstanding qualification item; passing hosted KVM must not be
+reported as closing that gap.
+Before named profiles receive final owner acceptance, extend the existing owner
+acceptance workflow to exercise the equivalent production-installed profile
+paths and shared acceptance contracts; a separate profile-only probe is not a
+substitute for that workflow.
+
+- A first `install` is the only profile operation dependent on checkout `HEAD`:
+  it uses only the committed tree at the full `HEAD` SHA (uncommitted
+  working-tree changes are not installed), creates or verifies/reuses the
+  immutable install, then creates the selected profile. For an existing profile
+  the owner runner obtains the SHA from the fixed helper's protected catalog;
+  repeating `install` is idempotent at that SHA, and after reset it explicitly
+  reprovisions at that SHA regardless of checkout branch. It never overwrites
+  an existing runtime or retargets a profile. No `--sha` or `/opt` path is
+  required in ordinary use. It requires the common compatible helper installed
+  by `./lab vm bootstrap`; missing helper/enrollment names that prerequisite,
+  not a checkout sudo fallback. Legacy/unknown trees are preserved and not
+  auto-adopted.
 - Runtime-executing profile operations use that profile's validated recorded
   SHA. Fixed-helper safety operations (`status`, `down`, `reset`, `remove`, and
   profile display) may operate from valid protected metadata if the runtime is
@@ -902,11 +1083,12 @@ only named-profile commands accept that selector.
   revision, but not protected paths, credentials or secret material.
 - `down` stops the selected profile and preserves all its persistent state.
   `reset` requires a stopped profile and exact interactive confirmation; it
-  deletes that profile's guest disk/seed and host/guest SSH identities. Guest
-  credentials, preferences and session state inside that disk are removed with
-  it. Reset preserves the profile mapping/runtime pin, service accounts/units
-  and workspace assignment. It leaves the profile stopped;
-  the next `up` provisions a fresh guest. `remove` also requires a stopped
+  deletes that profile's guest disk/seed and host/guest SSH identities, then
+  reports `unprovisioned`. Guest credentials, preferences and session state
+  inside that disk are removed with it. Reset preserves the profile mapping,
+  runtime/base pins, resource allocations, service accounts/units and workspace
+  assignment. It leaves the profile stopped; a later explicit `install`
+  reprovisions it, while `up` refuses without mutation. `remove` also requires a stopped
   profile and exact interactive confirmation; it removes only that profile's
   mapping, units, accounts, identities, assignment metadata, configuration and
   persistent disk/state. Neither command deletes or modifies workspace contents
@@ -946,12 +1128,19 @@ only named-profile commands accept that selector.
   Guest/user actions are delegated only to the exact
   `/opt/little-mester/v3/<SHA>/lib/vm/profile-runtime.py` entrypoint. No public
   profile operation imports executable modules from the checkout.
+- Pre-workspace-account schema-v2 mappings remain readable and manageable
+  (`list`, `show`, `status`, `down`, and confirmed `remove`) without rewriting
+  the mapping, changing its runtime pin, or resetting its guest state. Because
+  the required workspace service identity cannot be inferred safely, `up` and
+  workspace assignment/reassignment refuse these legacy mappings; no implicit
+  migration or identity allocation is attempted.
 - Profile SSH host ports are allocated from the managed profile range
   `22223–23222`, with the existing singleton port `22222` reserved. Allocation
   is serialized, recorded in the profile mapping and checked against existing
   listeners; a bind conflict refuses startup without silently reassigning.
-  Proxy and metrics endpoints use per-profile services and runtime port files;
-  QMP and virtiofs sockets use per-profile runtime directories. Profile unit
+  Proxy endpoints use per-profile services and runtime port files; metrics use
+  per-profile services, private Unix sockets, and separate histories. QMP and
+  virtiofs sockets use per-profile runtime directories. Profile unit
   names and system-account suffixes are manager-generated from the owner/profile
   identity, never accepted from CLI paths.
 - Profile account ownership is stable. VM/metrics and proxy processes use distinct

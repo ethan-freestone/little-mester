@@ -157,9 +157,10 @@ restart the currently running parent VM.
   browser handoff, callback, provider exchange, and credential persistence.
 - **Metrics:** reuse the repository's bounded schema/collector. The guest gets one fixed
   read-only host metrics endpoint over an explicit QEMU `guestfwd` mapping to a
-  host-loopback listener; only fixed GET paths and bounded JSON responses are accepted.
-  This is a new host→guest data channel and must be documented, loopback-only, absent
-  from generic proxy policy, and tested for rejection of arbitrary paths/methods/hosts.
+  mode-0600 Unix socket private to the VM service identity; only fixed GET paths and bounded
+  JSON responses are accepted. This host→guest data channel must stay behind restricted
+  `guestfwd`, create no host TCP listener, remain absent from generic proxy policy, and reject
+  arbitrary paths/methods/hosts.
   Every display labels source as host; missing sensors/channel render an explicit
   unavailable state, never guest metrics labelled as host.
 - **TUI exit:** preserve the custom confirmation policy. Exercise Ctrl+C, Esc, N, Y, Q,

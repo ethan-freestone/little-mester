@@ -2,6 +2,11 @@
 """Pure policy and argv regressions for the fixed system VM workspace export."""
 
 import importlib.util
+import contextlib
+import errno
+import fcntl
+import io
+import json
 import os
 import pathlib
 import socket
@@ -12,7 +17,6 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
-
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -27,6 +31,685 @@ def load(name, path):
 
 workspace = load("system_vm_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 qemu = load("parent_qemu_workspace", ROOT / "lib/vm/parent-qemu.py")
+
+
+class WorkspaceIdentityMapTests(unittest.TestCase):
+    def test_default_service_socket_requires_root_control_group_ownership(self):
+        socket_dir = pathlib.Path("/run/little-mester-vm-workspace")
+        socket_path = socket_dir / "virtiofs.sock"
+        control_gid = 440
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0,
+                                     st_gid=control_gid, st_nlink=1,
+                                     st_dev=1, st_ino=2)
+        endpoint = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=0,
+                                   st_gid=control_gid, st_nlink=1,
+                                   st_dev=1, st_ino=3)
+        metadata = {socket_dir: directory, socket_path: endpoint}
+        patches = (
+            mock.patch.object(workspace, "SOCKET_DIR", socket_dir),
+            mock.patch.object(workspace, "SOCKET", socket_path),
+            mock.patch.object(workspace, "ASSIGNMENT", pathlib.Path("/assignment")),
+            mock.patch.object(workspace, "assignment_owner_uid", return_value=1000),
+            mock.patch.object(workspace, "read_assignment"),
+            mock.patch.object(workspace.grp, "getgrnam",
+                              return_value=SimpleNamespace(gr_gid=control_gid)),
+            mock.patch.object(workspace.os, "lstat", side_effect=metadata.__getitem__),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            workspace.verify_service_socket()
+        metadata[socket_path] = SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660, st_uid=1000, st_gid=control_gid,
+            st_nlink=1, st_dev=1, st_ino=3)
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+                workspace.verify_service_socket()
+    def test_runtime_root_verification_does_not_require_owner_control_helper(self):
+        verify = mock.Mock()
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                return_value=loader) as source_loader,
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(verify=verify)),
+              mock.patch.object(workspace.subprocess, "run") as run):
+            for version in sorted(workspace.REVIEWED_VIRTIOFSD_VERSIONS):
+                with self.subTest(version=version):
+                    run.return_value = SimpleNamespace(returncode=0, stdout=version + "\n")
+                    workspace._verify_runtime_root()
+            self.assertEqual(source_loader.call_count, 2)
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(run.call_count, 2)
+            source_loader.assert_called_with(
+                "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
+
+    def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(verify=mock.Mock())),
+              mock.patch.object(workspace.subprocess, "run") as run):
+            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.10.2\n"),
+                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.11.0\n"),
+                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.10.0\n")):
+                with self.subTest(result=result), self.assertRaisesRegex(
+                        workspace.Refused, "reviewed virtiofsd"):
+                    run.return_value = result
+                    workspace._verify_runtime_root()
+
+    def test_listener_metadata_is_private_and_public_replacement_is_untouched(self):
+        with tempfile.TemporaryDirectory() as raw:
+            parent = pathlib.Path(raw)
+            control_gid = os.getgid()
+            target = parent / "public"
+            target.write_text("replacement evidence")
+            before = target.stat()
+            listener = mock.Mock()
+            def bind(path):
+                pathlib.Path(path).touch()
+            listener.bind.side_effect = bind
+            real_lstat = os.lstat
+            def lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == parent:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path).name == "socket":
+                    # _publish_listener verifies both the staged metadata after
+                    # normalization and the public inode before cleanup. The
+                    # mocked bind/chown/chmod need to expose the normalized stat.
+                    return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660,
+                                           st_nlink=1, st_uid=os.getuid(),
+                                           st_gid=control_gid, st_dev=1, st_ino=2)
+                return info
+            with mock.patch.object(workspace.grp, "getgrnam",
+                                   return_value=SimpleNamespace(gr_gid=control_gid)), \
+                    mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
+                    mock.patch.object(workspace.os, "chown") as chown, \
+                    mock.patch.object(workspace.os, "chmod") as chmod:
+                with self.assertRaises(FileExistsError):
+                    workspace._publish_listener(listener, target,
+                        socket_uid=os.getuid(), socket_gid=control_gid)
+                self.assertNotEqual(pathlib.Path(chown.call_args.args[0]), target)
+                self.assertNotEqual(pathlib.Path(chmod.call_args.args[0]), target)
+            self.assertEqual(target.read_text(), "replacement evidence")
+            self.assertEqual(target.stat().st_ino, before.st_ino)
+            self.assertEqual(target.stat().st_mode, before.st_mode)
+
+    def test_listener_stages_inside_the_protected_socket_mount_and_publishes_atomically(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-socket-mount-") as raw:
+            parent = pathlib.Path(raw)
+            target = parent / "virtiofs.sock"
+            control_gid = os.getgid()
+            actual_lstat = os.lstat
+
+            def protected_socket_directory(path, *args, **kwargs):
+                if pathlib.Path(path) == parent:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
+                return actual_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=control_gid)),
+                  mock.patch.object(workspace.os, "lstat",
+                                    side_effect=protected_socket_directory)):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    workspace._publish_listener(
+                        listener, target, socket_uid=os.getuid(), socket_gid=control_gid)
+                    info = actual_lstat(target)
+                    self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                    self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                                      info.st_nlink),
+                                     (os.getuid(), control_gid, 0o660, 1))
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.connect(str(target))
+                        accepted, _ = listener.accept()
+                        accepted.close()
+            self.assertEqual(list(parent.iterdir()), [target])
+
+    def maps(self, **overrides):
+        args = dict(service_uid=901, service_gid=902, owner_uid=1000, owner_gid=1000,
+                    supplementary_gids=[1000, 44, 27, 44])
+        return workspace.workspace_identity_maps(**(args | overrides))
+
+    def test_exact_deterministic_singleton_maps(self):
+        maps = self.maps()
+        self.assertEqual(maps.uid_map, "0 901 1\n1000 1000 1\n")
+        self.assertEqual(maps.gid_map, "0 902 1\n1000 1000 1\n1001 27 1\n1002 44 1\n")
+        self.assertEqual(maps, self.maps(supplementary_gids=[44, 1000, 27]))
+        for payload in (maps.uid_map, maps.gid_map):
+            rows = [tuple(map(int, row.split())) for row in payload.splitlines()]
+            self.assertTrue(all(count == 1 for _, _, count in rows))
+            self.assertEqual(len(rows), len({inside for inside, _, _ in rows}))
+            self.assertEqual(len(rows), len({outside for _, outside, _ in rows}))
+
+    def test_primary_is_deduplicated_and_not_required_in_nss_list(self):
+        self.assertEqual(self.maps(supplementary_gids=[]).gid_map,
+                         "0 902 1\n1000 1000 1\n")
+        self.assertEqual(self.maps(supplementary_gids=[1000, 1000]).gid_map,
+                         self.maps(supplementary_gids=[]).gid_map)
+
+    def test_service_identity_cannot_overlap_owner_or_owner_groups(self):
+        for overrides in (dict(service_uid=1000), dict(owner_uid=901),
+                          dict(owner_gid=902), dict(supplementary_gids=[902])):
+            with self.subTest(overrides=overrides), self.assertRaises(workspace.Refused):
+                self.maps(**overrides)
+
+    def test_invalid_or_root_service_and_owner_uids_refused(self):
+        for field in ("service_uid", "service_gid", "owner_uid"):
+            for value in (0, -1, True, "1000", 2**32 - 1):
+                with self.subTest(field=field, value=value), self.assertRaises(workspace.Refused):
+                    self.maps(**{field: value})
+        for field in ("service_uid", "service_gid"):
+            with self.assertRaises(workspace.Refused):
+                self.maps(**{field: 1001})
+
+    def test_gid_snapshot_rejects_malformed_ids_and_unbounded_iterables(self):
+        for gids in ([True], [-1], [2**32 - 1], ["27"], None, {27}, iter([27])):
+            with self.subTest(gids=gids), self.assertRaises(workspace.Refused):
+                self.maps(supplementary_gids=gids)
+        for gid in (-1, True, 2**32 - 1):
+            with self.assertRaises(workspace.Refused):
+                self.maps(owner_gid=gid)
+
+    def test_secondary_bound_is_exact_and_never_truncated(self):
+        gids = list(range(100, 100 + workspace.MAX_OWNER_SUPPLEMENTARY_GROUPS))
+        maps = self.maps(supplementary_gids=gids + [1000] + gids)
+        self.assertEqual(len(maps.gid_map.splitlines()), 2 + len(gids))
+        self.assertEqual(maps.gid_map.splitlines()[-1], f"1064 {gids[-1]} 1")
+        with self.assertRaisesRegex(workspace.Refused, "fixed bound"):
+            self.maps(supplementary_gids=gids + [800])
+        with self.assertRaisesRegex(workspace.Refused, "malformed"):
+            self.maps(supplementary_gids=[1000] * 65537)
+
+
+class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
+    def test_default_bootstrap_requires_exact_control_group_but_profiles_remain_root(self):
+        default_unit = "little-mester-vm-workspace.service"
+        profile_unit = "little-mester-vm-profile-012345abcdef-workspace.service"
+        self.assertTrue(workspace.workspace_unit_group_matches(
+            default_unit, "lm-vm-control"))
+        for group in ("", "root", "0", "lm-vm-workspace"):
+            with self.subTest(default_group=group):
+                self.assertFalse(workspace.workspace_unit_group_matches(default_unit, group))
+        for group in ("", "root", "0"):
+            with self.subTest(profile_group=group):
+                self.assertTrue(workspace.workspace_unit_group_matches(profile_unit, group))
+        self.assertFalse(workspace.workspace_unit_group_matches(
+            profile_unit, "lm-vm-control"))
+        self.assertFalse(workspace.workspace_unit_group_matches(
+            "little-mester-profile-dev-workspace.service", ""))
+
+    def test_readiness_enforces_group_contract_before_daemon_probe(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        invocation = "a" * 32
+        cases = (("lm-vm-control", "", "workspace daemon did not prove confinement"),
+                 ("root", "", "workspace unit has unsafe notify, identity, or privilege state"),
+                 ("lm-vm-control", "unexpected", "workspace unit has unsafe notify, identity, or privilege state"))
+        for group, supplementary, message in cases:
+            properties = "\n".join((
+                "Type=notify", "NotifyAccess=all", "ActiveState=activating",
+                "SubState=start-post", "MainPID=123456789", "ControlGroup=/system.slice/test",
+                f"InvocationID={invocation}", "User=", f"Group={group}",
+                f"SupplementaryGroups={supplementary}", "PrivateUsers=no",
+                "NoNewPrivileges=yes",
+                f"CapabilityBoundingSet={workspace.BOOTSTRAP_CAP_NAMES}",
+                "AmbientCapabilities="))
+
+            with self.subTest(group=group, supplementary=supplementary):
+                with (mock.patch.object(workspace.os, "geteuid", return_value=0),
+                      mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
+                      mock.patch.object(workspace, "_private_service_account", return_value=service),
+                      mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
+                      mock.patch.object(workspace, "workspace_identity_maps"),
+                      mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
+                          returncode=0, stdout=properties, stderr="")),
+                      mock.patch.object(workspace.time, "monotonic", side_effect=[0.0, 9.0]),
+                      self.assertRaisesRegex(workspace.Refused, message)):
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-workspace.service",
+                        service_name="lm-vm-workspace", owner_uid=1000, device=1, inode=2)
+
+
+class WorkspaceBootstrapParentTests(unittest.TestCase):
+    """All fork, socket, namespace, signal, map-write and FD operations are mocked."""
+
+    def setUp(self):
+        stack = self.enterContext(contextlib.ExitStack())
+        self.owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        self.service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        self.maps = workspace.workspace_identity_maps(
+            service_uid=901, service_gid=902, owner_uid=1000, owner_gid=1000,
+            supplementary_gids=[1000, 27])
+        self.text = {
+            "/proc/self/uid_map": "0 0 4294967295\n",
+            "/proc/self/gid_map": "0 0 4294967295\n",
+            "/proc/123/setgroups": "allow\n",
+            "/proc/234/status": "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nNSpid:\t234 1\n",
+            "/proc/234/uid_map": self.maps.uid_map,
+            "/proc/234/gid_map": self.maps.gid_map,
+            "/proc/self/cgroup": "0::/system.slice/test.service\n",
+            "/proc/234/cgroup": "0::/system.slice/test.service\n",
+        }
+        stack.enter_context(mock.patch.dict(workspace.os.environ, {"NOTIFY_SOCKET": "/test/notify"}))
+        stack.enter_context(mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                                             side_effect=lambda path, *a, **kw: self.text[str(path)]))
+        stack.enter_context(mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                             side_effect=lambda path: self.text[str(path)].encode("ascii")))
+        self.map_write = stack.enter_context(mock.patch.object(pathlib.Path, "write_text", autospec=True))
+        for name in ("_verify_runtime_root", "_require_unused_service_uid",
+                     "_require_bootstrap_only_cgroup", "verify_profile_share", "_publish_listener"):
+            stack.enter_context(mock.patch.object(workspace, name))
+        stack.enter_context(mock.patch.object(workspace, "_private_service_account", return_value=self.service))
+        stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=self.owner))
+        stack.enter_context(mock.patch.object(
+            workspace.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=55)))
+        stack.enter_context(mock.patch.object(workspace.os, "getgrouplist", return_value=[1000, 27]))
+        stack.enter_context(mock.patch.object(workspace.os, "getuid", return_value=0))
+        stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
+        stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)))
+        self.regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
+
+        def fstat(fd):
+            if fd == workspace.LISTENER_FD:
+                raise OSError(errno.EBADF, "unused test FD")
+            return self.regular
+
+        self.fstat = stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
+        self.listener = mock.Mock()
+        self.listener.fileno.return_value = 9
+        stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=self.listener))
+        for name in ("chown", "chmod", "dup2"):
+            stack.enter_context(mock.patch.object(workspace.os, name))
+        stack.enter_context(mock.patch.object(workspace.os, "pipe2", side_effect=[(10, 11), (12, 13), (14, 15)]))
+        self.fork = stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
+        self.close = stack.enter_context(mock.patch.object(workspace.os, "close"))
+        self.kill = stack.enter_context(mock.patch.object(workspace.os, "kill"))
+        stack.enter_context(mock.patch.object(workspace.os, "waitpid", return_value=(123, 0)))
+        stack.enter_context(mock.patch.object(workspace.os, "pidfd_open", return_value=80))
+        self.pidfd_kill = stack.enter_context(mock.patch.object(workspace.signal, "pidfd_send_signal"))
+        self.write = stack.enter_context(mock.patch.object(workspace.os, "write"))
+        stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
+        stack.enter_context(mock.patch.object(workspace.time, "monotonic", return_value=100.0))
+        self.select = stack.enter_context(mock.patch.object(
+            workspace.select, "select", side_effect=lambda fds, *a: ([] if fds == [80] else fds, [], [])))
+        self.receive = stack.enter_context(mock.patch.object(
+            workspace, "_pipe_line", side_effect=[b"U\n", b"234\n", b"R\n"]))
+        self.notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
+
+    def launch(self, **changes):
+        args = dict(shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
+                    owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
+                    device=8, inode=19, lock_fds=(3,), unit="test.service")
+        workspace.bootstrap_workspace(**(args | changes))
+
+    def test_parent_writes_exact_maps_and_hands_off_actual_host_pid(self):
+        self.launch()
+        self.assertEqual(self.map_write.call_args_list, [
+            mock.call(pathlib.Path("/proc/123/uid_map"), self.maps.uid_map, encoding="ascii"),
+            mock.call(pathlib.Path("/proc/123/gid_map"), self.maps.gid_map, encoding="ascii")])
+        self.assertEqual(self.write.call_args_list, [mock.call(13, b"M\n"), mock.call(13, b"E\n")])
+        self.notify.assert_called_once_with(234, "test.service", 112.0)
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_not_called()
+        for fd in (10, 11, 12, 13, 14, 15, 64, 80):
+            self.close.assert_any_call(fd)
+
+    def test_occupied_fixed_descriptor_is_never_overwritten_or_closed(self):
+        self.fstat.side_effect = None
+        self.fstat.return_value = self.regular
+        with self.assertRaisesRegex(workspace.Refused, "already occupied"):
+            self.launch()
+        self.fork.assert_not_called()
+        self.close.assert_not_called()
+
+    def test_wrong_pid_namespace_or_map_never_notifies(self):
+        for key, value in (("/proc/234/status", "Uid: 901 901 901 901\nNSpid: 234 2\n"),
+                           ("/proc/234/uid_map", "1000 1000 1\n")):
+            with self.subTest(key=key):
+                original = self.text[key]
+                self.text[key] = value
+                self.receive.side_effect = [b"U\n", b"234\n", b"R\n"]
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
+                with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
+                    self.launch()
+                self.notify.assert_not_called()
+                self.text[key] = original
+
+    def test_setgroups_deny_is_not_silently_accepted(self):
+        self.text["/proc/123/setgroups"] = "deny\n"
+        with self.assertRaisesRegex(workspace.Refused, "setgroups=allow"):
+            self.launch()
+        self.map_write.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_old_cgroup_holder_refuses_before_any_fork(self):
+        workspace._require_bootstrap_only_cgroup.side_effect = workspace.Refused("old holders")
+        with self.assertRaisesRegex(workspace.Refused, "old holders"):
+            self.launch()
+        self.fork.assert_not_called()
+
+    def test_reused_service_identity_refuses_before_any_fork(self):
+        workspace._require_unused_service_uid.side_effect = workspace.Refused("live process")
+        with self.assertRaisesRegex(workspace.Refused, "live process"):
+            self.launch()
+        self.fork.assert_not_called()
+
+    def test_failed_notify_ack_kills_pid1_through_pidfd(self):
+        self.notify.side_effect = workspace.Refused("ack timed out")
+        with self.assertRaisesRegex(workspace.Refused, "ack timed out"):
+            self.launch()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_unprivileged_or_nested_identity_context_never_forks(self):
+        workspace.os.geteuid.return_value = 1000
+        with self.assertRaisesRegex(workspace.Refused, "host root"):
+            self.launch()
+        workspace.os.geteuid.return_value = 0
+        self.text["/proc/self/uid_map"] = "0 1000 1\n"
+        with self.assertRaisesRegex(workspace.Refused, "host identity namespace"):
+            self.launch()
+        self.fork.assert_not_called()
+
+    def test_child_unshare_failures_log_the_exact_namespace_stage(self):
+        class ChildStopped(Exception):
+            pass
+
+        for failing_call, expected_step, expected_operation in (
+                (1, "unshare-user-namespace", "unshare(CLONE_NEWUSER)"),
+                (2, "unshare-mount-pid-network-namespaces",
+                 "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")):
+            with self.subTest(stage=expected_step):
+                self.fork.return_value = 0
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
+                self.receive.side_effect = [b"M\n"] if failing_call == 2 else []
+                calls = [0]
+
+                def unshare(_flags):
+                    calls[0] += 1
+                    return -1 if calls[0] == failing_call else 0
+
+                libc = SimpleNamespace(unshare=mock.Mock(side_effect=unshare))
+                state = {"namespaces": {"user": "100"}, "uid_map": ["0 901 1"]}
+                output = io.StringIO()
+                with (contextlib.redirect_stderr(output),
+                      mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+                      mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
+                      mock.patch.object(workspace, "_bootstrap_failure_state", return_value=state),
+                      mock.patch.object(workspace.os, "setgroups"),
+                      mock.patch.object(workspace.os, "setresgid"),
+                      mock.patch.object(workspace.os, "setresuid"),
+                      mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
+                    with self.assertRaises(ChildStopped):
+                        self.launch()
+
+                self.assertIn("stage=" + expected_step, output.getvalue())
+                self.assertIn("syscall=" + expected_operation, output.getvalue())
+                self.assertIn("errno=1 (EPERM)", output.getvalue())
+                self.assertIn("child_state={\"namespaces\"", output.getvalue())
+                self.assertEqual(libc.unshare.call_count, failing_call)
+
+    def test_diagnostic_probe_failure_does_not_replace_original_stage_and_errno(self):
+        class ChildStopped(Exception):
+            pass
+
+        self.fork.return_value = 0
+        self.receive.side_effect = []
+        diagnostic_error = "/sensitive/diagnostic/path"
+        libc = SimpleNamespace(unshare=mock.Mock(return_value=-1))
+        output = io.StringIO()
+        with (contextlib.redirect_stderr(output),
+              mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+              mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
+              mock.patch.object(workspace, "_bootstrap_failure_state",
+                                side_effect=RuntimeError(diagnostic_error)),
+              mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
+            with self.assertRaises(ChildStopped):
+                self.launch()
+
+        rendered = output.getvalue()
+        self.assertIn("stage=unshare-user-namespace", rendered)
+        self.assertIn("syscall=unshare(CLONE_NEWUSER)", rendered)
+        self.assertIn("errno=1 (EPERM)", rendered)
+        self.assertIn('child_state={"diagnostics":"unavailable"}', rendered)
+        self.assertNotIn(diagnostic_error, rendered)
+
+
+class WorkspaceBootstrapChildTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(proc_overrides=None, *, namespace_targets=None):
+        proc_files = {
+            "/proc/self/status": b"NoNewPrivs:\t1\nSeccomp:\t2\n",
+            "/proc/self/uid_map": b"0 901 1\n1000 1200 1\n",
+            "/proc/self/gid_map": b"0 902 1\n1000 1200 1\n",
+            "/proc/self/setgroups": b"allow\n",
+            "/proc/self/attr/current": b"unconfined\n",
+            "/proc/self/mountinfo": b"1 0 0:1 / / rw - rootfs rootfs rw\n",
+        }
+        proc_files.update(proc_overrides or {})
+        namespaces = namespace_targets or {
+            name: f"{name}:[{index}]" for index, name in enumerate(
+                ("user", "mnt", "pid", "net"), 100)}
+
+        def open_proc(path, *_args, **_kwargs):
+            value = proc_files[str(path)]
+            if isinstance(value, BaseException):
+                raise value
+            return io.BytesIO(value if isinstance(value, bytes) else value.encode("ascii"))
+
+        with (mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=open_proc),
+              mock.patch.object(workspace.os, "readlink",
+                                side_effect=lambda path: namespaces[path.name])):
+            return workspace._bootstrap_failure_state()
+
+    def test_failed_fixed_syscall_names_the_stage_and_errno(self):
+        libc = SimpleNamespace(mount=mock.Mock(return_value=-1))
+        with (mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
+              mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM)):
+            with self.assertRaisesRegex(
+                    workspace.Refused,
+                    r"stage=bind-assigned-workspace syscall=mount failed errno=1 \(EPERM\)"):
+                workspace._syscall("mount", bootstrap_step="bind-assigned-workspace")
+
+    def test_child_failure_snapshot_is_bounded_and_redacts_mount_sources(self):
+        mountinfo = (
+            "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n"
+            "2 1 8:1 / /workspace rw,nosuid - ext4 /private/host/workspace rw\n"
+            f"3 1 0:42 / {workspace.RUNTIME_ROOT}/proc ro,nosuid,nodev,noexec "
+            "- proc proc rw\n")
+        proc_files = {
+            "/proc/self/status": (
+                "Uid:\t0 0 0 0\nGid:\t902 902 902 902\nNSpid:\t234 1\n"
+                "CapEff:\t00000000a00425fb\nCapPrm:\t00000000a00425fb\n"
+                "CapBnd:\t00000000a00425fb\nCapInh:\t0000000000000000\n"
+                "CapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"),
+            "/proc/self/uid_map": "0 901 1\n1000 1200 1\n",
+            "/proc/self/gid_map": "0 902 1\n1000 1200 1\n1001 27 1\n",
+            "/proc/self/setgroups": "allow\n",
+            "/proc/self/attr/current": "unconfined (enforce)\n",
+            "/proc/self/mountinfo": mountinfo,
+        }
+
+        def open_proc(path, *_args, **_kwargs):
+            return io.BytesIO(proc_files[str(path)].encode("ascii"))
+
+        namespaces = {name: f"{name}:[{index}]" for index, name in enumerate(
+            ("user", "mnt", "pid", "net"), 100)}
+        with (mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=open_proc),
+              mock.patch.object(workspace.os, "readlink",
+                                side_effect=lambda path: namespaces[path.name])):
+            state = workspace._bootstrap_failure_state()
+
+        rendered = json.dumps(state, sort_keys=True)
+        self.assertLess(len(rendered.encode("ascii")), workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT)
+        self.assertEqual(state["namespaces"], {
+            "user": "100", "mnt": "101", "pid": "102", "net": "103"})
+        self.assertEqual(state["uid_map"], ["0 901 1", "1000 1200 1"])
+        self.assertEqual(state["gid_map"], ["0 902 1", "1000 1200 1", "1001 27 1"])
+        self.assertEqual(state["status"]["NoNewPrivs"], "1")
+        self.assertEqual(state["status"]["Seccomp"], "2")
+        self.assertEqual(state["security_label"], "unconfined")
+        self.assertIn("assigned_workspace", state["mounts"])
+        self.assertNotIn("/private/host/workspace", rendered)
+
+    def test_uid_and_gid_map_whitespace_is_normalized_before_validation(self):
+        state = self.snapshot({
+            "/proc/self/uid_map": b"  0\t901    1  \n 1000  1200\t1\n",
+            "/proc/self/gid_map": b" 0   902 1\n1000\t1200  1 \n 1001 27\t1\n",
+        })
+
+        self.assertEqual(state["uid_map"], ["0 901 1", "1000 1200 1"])
+        self.assertEqual(state["gid_map"], ["0 902 1", "1000 1200 1", "1001 27 1"])
+
+    def test_unknown_mount_filesystem_is_normalized_without_disclosure(self):
+        state = self.snapshot({
+            "/proc/self/mountinfo": (
+                "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n"
+                "2 1 8:1 / /workspace rw,nosuid - private-command "
+                "/private/host/workspace rw\n")})
+
+        assigned = state["mounts"]["assigned_workspace"][0]
+        self.assertEqual(assigned["filesystem"], "unknown")
+        self.assertNotIn("private-command", json.dumps(state, sort_keys=True))
+
+    def test_security_label_only_reports_fixed_classifications(self):
+        for label, expected in (
+                ("/home/owner/workspace/private-profile (enforce)", "confined-enforce"),
+                ("another_profile_name (complain)", "confined-complain")):
+            with self.subTest(label=label):
+                state = self.snapshot({"/proc/self/attr/current": label})
+                rendered = json.dumps(state, sort_keys=True)
+                self.assertEqual(state["security_label"], expected)
+                self.assertNotIn(label, rendered)
+                self.assertNotIn("another_profile_name", rendered)
+                self.assertNotIn("/home/owner/workspace", rendered)
+
+        unavailable = self.snapshot({
+            "/proc/self/attr/current": PermissionError(errno.EACCES, "denied")})
+        self.assertEqual(unavailable["security_label"], "unavailable")
+
+    def test_oversized_proc_file_is_bounded_and_aggregate_state_falls_back(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-proc-evidence-") as raw:
+            oversized_status = pathlib.Path(raw) / "status"
+            oversized_status.write_bytes(b"N" * (16 * 1024 + 1))
+            actual_open = pathlib.Path.open
+
+            def open_status(path, *args, **kwargs):
+                if str(path) == "/proc/self/status":
+                    return open(oversized_status, *args, **kwargs)
+                return actual_open(path, *args, **kwargs)
+
+            with (mock.patch.object(pathlib.Path, "open", autospec=True,
+                                    side_effect=open_status),
+                  mock.patch.object(workspace.os, "readlink",
+                                    side_effect=lambda path: f"{path.name}:[1]")):
+                state = workspace._bootstrap_failure_state()
+            self.assertEqual(state["status"], "OVERSIZED")
+
+        huge_namespace = {name: f"{name}:[{'7' * 1500}]"
+                          for name in ("user", "mnt", "pid", "net")}
+        state = self.snapshot(namespace_targets=huge_namespace)
+        self.assertEqual(state, {"diagnostics": "bounded-state-exceeded"})
+
+    def test_unavailable_and_malformed_proc_evidence_stays_classified(self):
+        unavailable = self.snapshot({
+            "/proc/self/status": PermissionError(errno.EACCES, "denied"),
+            "/proc/self/uid_map": OSError(errno.EIO, "unavailable"),
+        })
+        self.assertEqual(unavailable["status"], "EACCES")
+        self.assertEqual(unavailable["uid_map"], "EIO")
+
+        malformed = self.snapshot({
+            "/proc/self/status": b"Uid: private-user\nNoNewPrivs: invalid\n",
+            "/proc/self/uid_map": b"not a map /sensitive/path\n",
+            "/proc/self/attr/current": b"/sensitive/profile without a mode\n",
+        })
+        self.assertEqual(malformed["status"], {})
+        self.assertEqual(malformed["uid_map"], "invalid")
+        self.assertEqual(malformed["security_label"], "confined-unknown")
+        rendered = json.dumps(malformed, sort_keys=True)
+        self.assertNotIn("/sensitive", rendered)
+
+    def test_descriptor_closure_keeps_only_the_explicit_allowlist(self):
+        with (mock.patch.object(workspace.os, "listdir", return_value=["0", "1", "2", "3", "64", "99"]),
+              mock.patch.object(workspace.os, "close") as close):
+            workspace._close_except({0, 1, 2, 3, 64})
+        close.assert_called_once_with(99)
+
+    def test_setup_capabilities_dropped_before_exec_and_no_ambient_or_inherited_caps(self):
+        with (mock.patch.object(pathlib.Path, "read_text", return_value="40\n"),
+              mock.patch.object(workspace, "_syscall") as syscall):
+            workspace._exec_capabilities()
+        dropped = {call.args[2] for call in syscall.call_args_list if call.args[:2] == ("prctl", 24)}
+        self.assertEqual(dropped, set(range(41)) - workspace.EXEC_CAPS)
+        capset = next(call for call in syscall.call_args_list if call.args[0] == "capset")
+        data = capset.args[2]._obj
+        mask = data[0].effective | data[1].effective << 32
+        self.assertEqual(mask, sum(1 << cap for cap in workspace.EXEC_CAPS))
+        self.assertEqual(data[0].inheritable | data[1].inheritable, 0)
+        syscall.assert_any_call("prctl", 38, 1, 0, 0, 0,
+                                bootstrap_step="set-no-new-privileges")
+        self.assertNotIn(21, workspace.EXEC_CAPS)  # SYS_ADMIN never reaches exec
+
+    def test_pid1_mounts_fresh_readonly_proc_closes_handles_then_execs_only_pinned_daemon(self):
+        events = []
+        class ExecReached(Exception):
+            pass
+        with contextlib.ExitStack() as stack:
+            mount = stack.enter_context(mock.patch.object(
+                workspace, "_mount", side_effect=lambda *a, **_kw: events.append("mount")))
+            stack.enter_context(mock.patch.object(workspace.os, "stat", return_value=SimpleNamespace(st_dev=8, st_ino=19)))
+            stack.enter_context(mock.patch.object(workspace.os, "open", side_effect=[70, 71]))
+            stack.enter_context(mock.patch.object(workspace.os, "uname", return_value=SimpleNamespace(machine="x86_64")))
+            syscall = stack.enter_context(mock.patch.object(
+                workspace, "_syscall", side_effect=lambda *a, **_kw: events.append(a[0])))
+            for name in ("chroot", "chdir", "fchdir", "set_inheritable", "write", "close"):
+                stack.enter_context(mock.patch.object(workspace.os, name))
+            close = stack.enter_context(mock.patch.object(workspace, "_close_except", side_effect=lambda *a: events.append("close")))
+            stack.enter_context(mock.patch.object(workspace, "_exec_capabilities", side_effect=lambda: events.append("caps")))
+            stack.enter_context(mock.patch.object(workspace, "_pipe_line", return_value=b"E\n"))
+            execute = stack.enter_context(mock.patch.object(workspace.os, "execve", side_effect=ExecReached))
+            with self.assertRaises(ExecReached):
+                workspace._exec_workspace_pid1(
+                    shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                    lock_fds=(3, 4), ready_fd=11, release_fd=12, deadline=112.0)
+        self.assertEqual(events, ["mount", "mount", "mount", "syscall", "mount", "umount2", "close", "caps"])
+        self.assertEqual(mount.call_args_list, [
+            mock.call(str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096,
+                      bootstrap_step="bind-minimal-root"),
+            mock.call("proc", workspace.RUNTIME_ROOT / "proc", "proc", 15,
+                      bootstrap_step="mount-readonly-procfs"),
+            mock.call("/assigned", workspace.RUNTIME_ROOT / "workspace", None, 4096,
+                      bootstrap_step="bind-assigned-workspace"),
+            mock.call(None, pathlib.Path("."), None, 16384 | 524288,
+                      bootstrap_step="make-old-root-slave"),
+        ])
+        syscall.assert_any_call("syscall", 155, b".", b".",
+                                bootstrap_step="pivot-root",
+                                operation="pivot_root")
+        syscall.assert_any_call("umount2", b".", 2,
+                                bootstrap_step="detach-old-root",
+                                operation="umount2(MNT_DETACH)")
+        close.assert_called_once_with({0, 1, 2, 3, 4, 11, 12, workspace.LISTENER_FD})
+        execute.assert_called_once_with("/usr/bin/virtiofsd", workspace.build_virtiofsd_argv(),
+                                        {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+
+    def test_pipe_handshake_has_a_finite_deadline(self):
+        with (mock.patch.object(workspace.time, "monotonic", return_value=100.0),
+              mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace.os, "read") as read):
+            with self.assertRaisesRegex(workspace.Refused, "timed out"):
+                workspace._pipe_line(10, 101.0)
+        read.assert_not_called()
 
 
 class WorkspaceValidationTests(unittest.TestCase):
@@ -288,10 +971,11 @@ class WorkspaceValidationTests(unittest.TestCase):
                 mock.patch.object(workspace.subprocess, "run", side_effect=lambda args, **kwargs:
                                   SimpleNamespace(returncode=0, stdout="inactive\n")), \
                 mock.patch.object(workspace, "_mountpoints", return_value=()), \
-                mock.patch.object(workspace, "validate_workspace", return_value=assigned), \
-                mock.patch.object(workspace, "read_assignment",
-                                  side_effect=workspace.Refused("workspace assignment is missing or malformed")), \
-                mock.patch.object(workspace.os, "lstat", side_effect=lstat_as_root), \
+                 mock.patch.object(workspace, "validate_workspace", return_value=assigned), \
+                 mock.patch.object(workspace, "read_assignment",
+                                   side_effect=workspace.Refused("workspace assignment is missing or malformed")), \
+                 mock.patch.object(workspace, "_revoke_default_workspace_access", return_value=None), \
+                 mock.patch.object(workspace.os, "lstat", side_effect=lstat_as_root), \
                 mock.patch.object(workspace.os, "stat", side_effect=stat_as_root), \
                 mock.patch.object(workspace, "_atomic_root_file", side_effect=atomic_write) as write_file, \
                 mock.patch.object(workspace, "ASSIGNMENT", assignment_path), \
@@ -344,7 +1028,7 @@ class WorkspaceValidationTests(unittest.TestCase):
         def systemd_run(args, **kwargs):
             nonlocal systemd_calls
             systemd_calls += 1
-            if args[-1:] == ["daemon-reload"] and systemd_calls == 5:
+            if args[-1:] == ["daemon-reload"] and systemd_calls == 1:
                 raise subprocess.CalledProcessError(1, args)
             return SimpleNamespace(returncode=0, stdout="inactive\n")
 
@@ -356,9 +1040,10 @@ class WorkspaceValidationTests(unittest.TestCase):
                 mock.patch.object(workspace.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=55)), \
                 mock.patch.object(workspace.subprocess, "run", side_effect=systemd_run), \
                 mock.patch.object(workspace, "_mountpoints", return_value=()), \
-                mock.patch.object(workspace, "validate_workspace", return_value=assigned), \
-                mock.patch.object(workspace, "read_assignment", return_value=previous), \
-                mock.patch.object(workspace, "_atomic_root_file", side_effect=atomic_write), \
+                 mock.patch.object(workspace, "validate_workspace", return_value=assigned), \
+                 mock.patch.object(workspace, "read_assignment", return_value=previous), \
+                 mock.patch.object(workspace, "_revoke_default_workspace_access", return_value=None), \
+                 mock.patch.object(workspace, "_atomic_root_file", side_effect=atomic_write), \
                 mock.patch.object(workspace, "ASSIGNMENT", assignment_path), \
                 mock.patch.object(workspace, "DROPIN", dropin_path):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -369,16 +1054,251 @@ class WorkspaceValidationTests(unittest.TestCase):
         self.assertEqual(dropin_path.read_bytes(), old_dropin)
         self.assertEqual([payload for _path, payload in writes[-2:]],
                          [old_dropin, old_assignment])
-        self.assertEqual(systemd_calls, 6, "rollback must reload the restored unit files")
+        self.assertEqual(systemd_calls, 2, "rollback must reload the restored unit files")
+
+    def test_reassignment_holds_lifecycle_lock_through_publication_and_reload(self):
+        account = SimpleNamespace(pw_uid=1234, pw_gid=1234, pw_dir=str(self.home))
+        old_path = self.home / "old-project"
+        old_path.mkdir()
+        previous = workspace.Workspace(old_path, (3, 4), 1234)
+        assigned = workspace.Workspace(self.safe_project, (1, 2), 1234)
+        assignment_path = self.root / "workspace.json"
+        dropin_path = self.root / "20-workspace.conf"
+        lifecycle_path = self.root / "lifecycle.lock"
+        lifecycle_path.touch()
+        assignment_path.write_bytes(b"old assignment\n")
+        dropin_path.write_bytes(b"old drop-in\n")
+        fake_config_lock = os.open(os.devnull, os.O_RDONLY)
+        original_open, original_fstat, original_lstat = os.open, os.fstat, os.lstat
+        acquired_locks = []
+        writes = []
+
+        def open_lock(path, flags, *args, **kwargs):
+            if str(path) == "/run/little-mester-vm-workspace-config.lock":
+                return fake_config_lock
+            return original_open(path, flags, *args, **kwargs)
+
+        def fstat_as_root(fd):
+            if fd == fake_config_lock:
+                return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
+            return original_fstat(fd)
+
+        def lstat_as_root(path, *args, **kwargs):
+            if pathlib.Path(path) == dropin_path:
+                actual = original_lstat(path, *args, **kwargs)
+                return SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0,
+                                       st_gid=0, st_nlink=1, st_dev=actual.st_dev,
+                                       st_ino=actual.st_ino)
+            return original_lstat(path, *args, **kwargs)
+
+        def acquire_lifecycle_lock():
+            fd = original_open(lifecycle_path, os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired_locks.append(fd)
+            return fd
+
+        def assert_lifecycle_lock_held():
+            probe = original_open(lifecycle_path, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+        def atomic_write(path, payload, **_kwargs):
+            assert_lifecycle_lock_held()
+            pathlib.Path(path).write_bytes(payload)
+            writes.append(pathlib.Path(path))
+
+        def systemctl(argv, **_kwargs):
+            self.assertEqual(argv[-1], "daemon-reload")
+            assert_lifecycle_lock_held()
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with (mock.patch.object(workspace.os, "geteuid", return_value=0),
+              mock.patch.object(workspace.os, "open", side_effect=open_lock),
+              mock.patch.object(workspace.os, "fstat", side_effect=fstat_as_root),
+              mock.patch.object(workspace.os, "lstat", side_effect=lstat_as_root),
+              mock.patch.object(workspace.pwd, "getpwuid", return_value=account),
+              mock.patch.object(workspace.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=55)),
+              mock.patch.object(workspace.subprocess, "run", side_effect=systemctl),
+              mock.patch.object(workspace, "_mountpoints", return_value=()),
+              mock.patch.object(workspace, "validate_workspace", return_value=assigned),
+              mock.patch.object(workspace, "read_assignment", return_value=previous),
+              mock.patch.object(workspace, "_revoke_default_workspace_access",
+                                side_effect=acquire_lifecycle_lock) as revoke,
+              mock.patch.object(workspace, "_atomic_root_file", side_effect=atomic_write),
+              mock.patch.object(workspace, "ASSIGNMENT", assignment_path),
+              mock.patch.object(workspace, "DROPIN", dropin_path)):
+            result = workspace.configure(str(self.safe_project), self.repo, owner_uid=1234,
+                                         unsafe_recurse=False, reassign=True)
+
+        self.assertEqual(result, assigned)
+        revoke.assert_called_once_with()
+        self.assertEqual(writes, [assignment_path, dropin_path])
+        self.assertNotEqual(assignment_path.read_bytes(), b"old assignment\n")
+        self.assertNotEqual(dropin_path.read_bytes(), b"old drop-in\n")
+        probe = original_open(lifecycle_path, os.O_RDWR)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+
+
+class DefaultWorkspaceRevocationTests(unittest.TestCase):
+    def test_stop_barrier_verifies_all_consumers_and_returns_exclusive_lock(self):
+        with tempfile.TemporaryDirectory() as raw:
+            lock_path = pathlib.Path(raw) / "code-update.lock"
+            lock_path.touch()
+            events = []
+            state_counts = {}
+
+            def state_output(unit, *, active):
+                state = "active" if active else "inactive"
+                pid = "1234" if active else "0"
+                return (f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
+                        f"ControlGroup=/system.slice/{unit}\n")
+
+            def systemctl(argv, **_kwargs):
+                if argv[1] == "show":
+                    unit = argv[-1]
+                    count = state_counts.get(unit, 0)
+                    state_counts[unit] = count + 1
+                    events.append(("state", unit, count))
+                    return SimpleNamespace(returncode=0,
+                                           stdout=state_output(unit, active=count == 0))
+                if argv[1] == "stop":
+                    events.append(("stop", tuple(argv[2:])))
+                    return SimpleNamespace(returncode=0, stdout="")
+                self.fail(f"unexpected systemctl command: {argv}")
+
+            def take_lock(control_gid):
+                events.append(("lock", control_gid))
+                fd = os.open(lock_path, os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+
+            def check_cgroup(group, *, unit):
+                events.append(("cgroup", unit, group))
+
+            def check_jobs():
+                events.append(("jobs",))
+
+            with (mock.patch.object(workspace.subprocess, "run", side_effect=systemctl),
+                  mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=55)),
+                  mock.patch.object(workspace, "_take_default_reassignment_lock",
+                                    side_effect=take_lock),
+                  mock.patch.object(workspace, "_require_empty_default_cgroup",
+                                    side_effect=check_cgroup),
+                  mock.patch.object(workspace, "_require_no_default_unit_jobs",
+                                    side_effect=check_jobs)):
+                lifecycle_fd = workspace._revoke_default_workspace_access()
+
+            try:
+                events_kinds = [event[0] for event in events]
+                self.assertEqual(events_kinds[:5], ["state"] * 4 + ["stop"])
+                self.assertEqual(events_kinds[5], "lock")
+                self.assertEqual(events_kinds[-1], "jobs")
+                self.assertEqual(sum(kind == "state" for kind in events_kinds), 8)
+                self.assertEqual(sum(kind == "cgroup" for kind in events_kinds), 4)
+                stop_event = next(event for event in events if event[0] == "stop")
+                self.assertEqual(stop_event[1], workspace.DEFAULT_UNITS)
+                probe = os.open(lock_path, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+            finally:
+                os.close(lifecycle_fd)
+
+    def test_stop_barrier_refuses_a_consumer_that_remains_live(self):
+        with tempfile.TemporaryDirectory() as raw:
+            lock_path = pathlib.Path(raw) / "code-update.lock"
+            lock_path.touch()
+            calls = {}
+            original_open = os.open
+
+            def run(argv, **_kwargs):
+                if argv[1] == "stop":
+                    return SimpleNamespace(returncode=0, stdout="")
+                unit = argv[-1]
+                count = calls.get(unit, 0)
+                calls[unit] = count + 1
+                active = count == 0 or unit == workspace.DEFAULT_UNITS[-1]
+                return SimpleNamespace(returncode=0, stdout=(
+                    f"LoadState=loaded\nActiveState={'active' if active else 'inactive'}\n"
+                    f"MainPID={'1234' if active else '0'}\n"
+                    f"ControlGroup=/system.slice/{unit}\n"))
+
+            def take_lock(_gid):
+                fd = original_open(lock_path, os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+
+            with (mock.patch.object(workspace.subprocess, "run", side_effect=run),
+                  mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=55)),
+                  mock.patch.object(workspace, "_take_default_reassignment_lock",
+                                    side_effect=take_lock),
+                  mock.patch.object(workspace, "_require_empty_default_cgroup") as check_cgroup):
+                with self.assertRaisesRegex(workspace.Refused, "stop left a live consumer"):
+                    workspace._revoke_default_workspace_access()
+            self.assertEqual(check_cgroup.call_count, len(workspace.DEFAULT_UNITS) - 1)
+            probe = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+    def test_pending_default_systemd_job_blocks_reassignment(self):
+        with mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="17 little-mester-vm-workspace.service stop running\n")):
+            with self.assertRaisesRegex(workspace.Refused, "pending systemd job"):
+                workspace._require_no_default_unit_jobs()
+
+    def test_cgroup_must_be_empty_after_stop(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            path = root / "system.slice/little-mester-vm.service"
+            path.mkdir(parents=True)
+            with mock.patch.object(workspace, "CGROUP_ROOT", root), \
+                    mock.patch.object(workspace, "_cgroup_members", return_value={123}):
+                with self.assertRaisesRegex(workspace.Refused, "still has processes"):
+                    workspace._require_empty_default_cgroup(
+                        "/system.slice/little-mester-vm.service",
+                        unit="little-mester-vm.service")
+            with mock.patch.object(workspace, "CGROUP_ROOT", root), \
+                    mock.patch.object(workspace, "_cgroup_members", return_value=set()):
+                workspace._require_empty_default_cgroup(
+                    "/system.slice/little-mester-vm.service",
+                    unit="little-mester-vm.service")
 
 
 class QemuWorkspaceArgvTests(unittest.TestCase):
+    def open_system_fds(self, root):
+        disk, seed = root / "disk.qcow2", root / "seed.iso"
+        disk.write_bytes(b"disk")
+        seed.write_bytes(b"seed")
+        disk.chmod(0o600)
+        seed.chmod(0o640)
+        return (os.open(disk, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC),
+                os.open(seed, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC))
+
     def test_system_qemu_requires_exact_vhost_user_socket(self):
-        args = qemu.build_system_qemu_argv(
-            executable="/usr/bin/qemu-system-x86_64", disk_path="/var/lib/lm/disk.qcow2",
-            seed_iso="/var/lib/lm/seed.iso", ssh_port=22222, proxy_port=32128,
-            qmp_socket="/run/lm-vm/qmp.sock", vm_name="little-mester-system-vm",
-            virtiofs_socket="/run/lm-vm-workspace/virtiofs.sock")
+        with tempfile.TemporaryDirectory() as temporary:
+            fds = self.open_system_fds(pathlib.Path(temporary))
+            try:
+                args = qemu.build_system_qemu_argv(
+                    executable="/usr/bin/qemu-system-x86_64", disk_fd=fds[0],
+                    seed_fd=fds[1], seed_mode=0o640, ssh_port=22222,
+                    proxy_port=32128, qmp_socket="/run/lm-vm/qmp.sock",
+                    vm_name="little-mester-system-vm",
+                    virtiofs_socket="/run/lm-vm-workspace/virtiofs.sock")
+            finally:
+                for fd in fds:
+                    os.close(fd)
         self.assertIn("-chardev", args)
         self.assertIn("memory-backend-memfd,id=workspace-mem,size=4096M,share=on", args)
         index = args.index("-chardev")
@@ -389,12 +1309,18 @@ class QemuWorkspaceArgvTests(unittest.TestCase):
 
     def test_system_qemu_rejects_unsafe_socket_paths(self):
         for path in ("relative.sock", "/tmp/a,b.sock", "/tmp/a\nsock"):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                qemu.build_system_qemu_argv(
-                    executable="/usr/bin/qemu-system-x86_64", disk_path="/var/lib/lm/disk.qcow2",
-                    seed_iso="/var/lib/lm/seed.iso", ssh_port=22222, proxy_port=32128,
-                    qmp_socket="/run/lm-vm/qmp.sock", vm_name="little-mester-system-vm",
-                    virtiofs_socket=path)
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as temporary:
+                fds = self.open_system_fds(pathlib.Path(temporary))
+                try:
+                    with self.assertRaises(ValueError):
+                        qemu.build_system_qemu_argv(
+                            executable="/usr/bin/qemu-system-x86_64", disk_fd=fds[0],
+                            seed_fd=fds[1], seed_mode=0o640, ssh_port=22222,
+                            proxy_port=32128, qmp_socket="/run/lm-vm/qmp.sock",
+                            vm_name="little-mester-system-vm", virtiofs_socket=path)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
 
 
 class ServiceBoundaryTests(unittest.TestCase):
@@ -459,7 +1385,7 @@ class ServiceBoundaryTests(unittest.TestCase):
             diagnostic = workspace._workspace_bind_diagnostic(assigned, target, True)
         self.assertEqual(diagnostic["diagnosis"], "bind-target-identity-mismatch")
 
-    def test_post_start_normalizes_socket_metadata_as_owner_without_root_privileges(self):
+    def test_post_start_normalizes_socket_metadata_without_changing_runtime_directory(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime = pathlib.Path(temp)
             socket_path = runtime / "virtiofs.sock"
@@ -469,6 +1395,12 @@ class ServiceBoundaryTests(unittest.TestCase):
             runtime.chmod(0o750)
             owner_uid, control_gid = os.getuid(), os.getgid()
             owner = SimpleNamespace(pw_uid=owner_uid, pw_gid=control_gid)
+            real_lstat = os.lstat
+            def lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == runtime:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=control_gid)
+                return real_lstat(path, *args, **kwargs)
             with mock.patch.object(workspace, "SOCKET", socket_path), \
                     mock.patch.object(workspace, "SOCKET_DIR", runtime), \
                     mock.patch.object(workspace, "assignment_owner_uid", return_value=owner_uid), \
@@ -477,23 +1409,136 @@ class ServiceBoundaryTests(unittest.TestCase):
                     mock.patch.object(workspace.grp, "getgrnam",
                                       return_value=SimpleNamespace(gr_gid=control_gid)), \
                     mock.patch.object(workspace.os, "geteuid", return_value=owner_uid), \
-                    mock.patch.object(workspace.os, "chown", wraps=os.chown) as chown:
+                    mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
+                    mock.patch.object(workspace.os, "chown") as chown:
                 workspace.fix_socket_permissions()
-            chown.assert_called_once_with(runtime, owner_uid, control_gid,
-                                          follow_symlinks=False)
+            chown.assert_not_called()
             info = socket_path.lstat()
             self.assertTrue(stat.S_ISSOCK(info.st_mode))
             self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                              (owner_uid, control_gid, 0o660))
 
+    def test_default_runtime_directory_migrates_legacy_owner_in_place(self):
+        owner_uid, control_gid = os.getuid(), os.getgid()
+        with tempfile.TemporaryDirectory(prefix="default-workspace-runtime-migration-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o750)
+            runtime.chmod(0o750)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            before = os.lstat(runtime)
+            migration = {"complete": False}
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            def root_owned(info):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0,
+                                       st_gid=control_gid, st_dev=info.st_dev,
+                                       st_ino=info.st_ino, st_nlink=info.st_nlink)
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path) == runtime and migration["complete"]:
+                    return root_owned(info)
+                return info
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if ((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+                        and migration["complete"]):
+                    return root_owned(info)
+                return info
+
+            def chown(fd, uid, gid):
+                self.assertEqual((uid, gid), (0, control_gid))
+                migration["complete"] = True
+
+            with (mock.patch.object(workspace.os, "lstat", side_effect=lstat),
+                  mock.patch.object(workspace.os, "fstat", side_effect=fstat),
+                  mock.patch.object(workspace.os, "fchown", side_effect=chown) as chown_call,
+                  mock.patch.object(workspace.os, "fchmod", wraps=os.fchmod)):
+                workspace._protect_default_socket_directory(
+                    runtime, owner_uid=owner_uid, control_gid=control_gid)
+
+            chown_call.assert_called_once()
+            self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
+                             (before.st_dev, before.st_ino))
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o750)
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+
+    def test_default_runtime_directory_refuses_unknown_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="default-workspace-runtime-refusal-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            with mock.patch.object(workspace.os, "fchown") as chown:
+                with self.assertRaisesRegex(workspace.Refused, "unsafe metadata"):
+                    workspace._protect_default_socket_directory(
+                        runtime, owner_uid=os.getuid(), control_gid=os.getgid())
+            chown.assert_not_called()
+
+    def test_profile_socket_refusal_reports_socket_and_directory_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runtime = pathlib.Path(temp)
+            socket_path = runtime / "virtiofs.sock"
+            runtime.chmod(0o750)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(socket_path))
+            socket_path.chmod(0o600)
+
+            with mock.patch.object(workspace.grp, "getgrnam",
+                                   return_value=SimpleNamespace(gr_gid=os.getgid())):
+                with self.assertRaises(workspace.Refused) as caught:
+                    workspace.verify_profile_service_socket(
+                        runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+
+        message = str(caught.exception)
+        self.assertIn("observed", message)
+        self.assertIn("type=directory,mode=0750", message)
+        self.assertIn("type=socket,mode=0600", message)
+        self.assertIn(f"uid={os.geteuid()},gid={os.getegid()}", message)
+
+    def test_profile_socket_readiness_normalizes_virtiofsd_0700_socket(self):
+        with tempfile.TemporaryDirectory(prefix="profile-socket-normalize-") as temp:
+            runtime = pathlib.Path(temp)
+            socket_path = runtime / "virtiofs.sock"
+            runtime.chmod(0o750)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(socket_path))
+            socket_path.chmod(0o700)
+
+            actual_lstat = os.lstat
+            def protected_runtime_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == runtime:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                           st_uid=0, st_gid=os.getgid(),
+                                           st_nlink=2, st_size=0,
+                                           st_dev=runtime.stat().st_dev,
+                                           st_ino=runtime.stat().st_ino)
+                return actual_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(workspace.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=os.getgid())),
+                  mock.patch.object(workspace.os, "lstat",
+                                    side_effect=protected_runtime_lstat)):
+                with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
+                    workspace.verify_profile_service_socket(
+                        runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+                workspace.fix_profile_socket_permissions(
+                    runtime, socket_path, uid=os.geteuid(), gid=os.getegid())
+                workspace.verify_profile_service_socket(
+                    runtime, socket_path, owner_uid=os.geteuid(), vm_gid=os.getegid())
+
+            info = socket_path.lstat()
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o660)
+
     def test_virtiofsd_fixed_host_identity_mapping(self):
-        argv = workspace.build_virtiofsd_argv("/usr/libexec/virtiofsd", uid=1001, gid=1002)
-        self.assertIn("--uid-map=:1000:1001:1:", argv)
-        self.assertIn("--gid-map=:1000:1002:1:", argv)
-        self.assertEqual(argv[argv.index("--socket-group") + 1], "lm-vm-control")
+        argv = workspace.build_virtiofsd_argv()
+        self.assertEqual(argv[0], "/usr/bin/virtiofsd")
+        self.assertEqual(argv[argv.index("--fd") + 1], str(workspace.LISTENER_FD))
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "chroot")
         self.assertIn("--no-announce-submounts", argv)
-        with self.assertRaises(workspace.Refused):
-            workspace.build_virtiofsd_argv("/tmp/virtiofsd", uid=1001, gid=1002)
+        self.assertFalse(any(arg.startswith(("--uid-map", "--gid-map", "--socket-path",
+                                             "--socket-group")) for arg in argv))
 
     def test_nested_mounts_are_rejected_in_the_export_namespace(self):
         workspace.reject_nested_mounts((pathlib.Path("/"), workspace.SHARE_DIR))
@@ -513,13 +1558,15 @@ class ServiceBoundaryTests(unittest.TestCase):
         unit_path = ROOT / "systemd/little-mester-vm-workspace.service"
         self.assertTrue(unit_path.is_file())
         unit = unit_path.read_text()
-        self.assertIn("Type=exec", unit)
+        self.assertIn("Type=notify", unit)
+        self.assertIn("NotifyAccess=all", unit)
         self.assertNotIn("ExecStartPre=", unit)
-        self.assertIn("ExecStart=+/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@", unit)
+        self.assertIn("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@", unit)
         self.assertIn("code-update.lock", unit)
         helper = (ROOT / "lib/vm/system-vm-workspace.py").read_text()
-        self.assertIn('"--shared-dir", str(SHARE_DIR)', helper)
-        self.assertIn('"--sandbox", "namespace"', helper)
+        self.assertIn('def bootstrap_workspace(', helper)
+        self.assertIn('"--sandbox", "chroot"', helper)
+        self.assertNotIn('"--sandbox", "namespace"', helper)
         self.assertIn('"/usr/libexec/virtiofsd"', helper)
         self.assertIn("build_virtiofsd_argv", helper)
         self.assertIn("verify_service_workspace()", helper)
@@ -527,21 +1574,25 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("ProtectSystem=strict", unit)
         self.assertIn("ProtectHome=tmpfs", unit)
         self.assertNotIn("ProtectHome=yes", unit)
-        self.assertIn("NoNewPrivileges=no", unit)
+        self.assertIn("NoNewPrivileges=yes", unit)
+        self.assertIn("CapabilityBoundingSet=" + workspace.BOOTSTRAP_CAP_NAMES, unit)
         self.assertIn("NoExecPaths=/", unit)
         self.assertIn("ExecPaths=/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64", unit)
         for forced_nnp in ("PrivateDevices=", "ProtectKernelTunables=",
                            "ProtectKernelModules=", "RestrictSUIDSGID=",
                            "LockPersonality=", "RestrictAddressFamilies="):
             self.assertNotIn(forced_nnp, unit)
-        self.assertIn("RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share", unit)
+        self.assertIn(
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging", unit)
+        self.assertIn("TimeoutStartSec=45s", unit)
         self.assertIn("ReadWritePaths=/run/little-mester-vm-workspace-share", unit)
-        self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py socket-permissions", unit)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready", unit)
         self.assertNotIn("ExecStartPost=+", unit)
-        self.assertIn('"--socket-group", "lm-vm-control"', helper)
         self.assertIn("stat.S_IMODE(info.st_mode) != 0o660", helper)
         self.assertNotIn("os.chown(SOCKET,", helper)
-        self.assertIn("os.chown(SOCKET_DIR", helper)
+        self.assertIn("_protect_default_socket_directory(", helper)
+        self.assertIn("os.fchown(directory_fd", helper)
         self.assertIn("os.chmod(SOCKET, 0o660, follow_symlinks=False)", helper)
 
     def test_systemd_host_bind_target_is_created_runtime_path_not_guest_mountpoint(self):
@@ -551,11 +1602,13 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertNotIn(":/workspace\n", dropin)
         self.assertNotIn("/workspace", unit)
         self.assertIn("RuntimeDirectoryMode=0750", unit)
+        self.assertIn("Group=lm-vm-control", unit)
 
-    def test_metrics_endpoint_is_loopback_only_and_get_only(self):
+    def test_metrics_endpoint_uses_a_private_unix_socket_and_get_only(self):
         source = (ROOT / "lib/vm/system-vm-metrics.py").read_text()
-        self.assertIn('HOST = "127.0.0.1"', source)
-        self.assertIn("PORT = 32129", source)
+        self.assertIn('DEFAULT_SOCKET = pathlib.Path("/run/little-mester-vm-metrics/metrics.sock")', source)
+        self.assertIn("address_family = socket.AF_UNIX", source)
+        self.assertIn("stat.S_IMODE(info.st_mode) != 0o600", source)
         self.assertIn('parsed.path == "/metrics"', source)
         self.assertIn('parsed.path == "/history"', source)
         self.assertIn("def do_POST", source)
@@ -572,7 +1625,9 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn('"system-vm-metrics.py"',
                       (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn("code-update.lock", metrics)
-        self.assertIn("RestrictAddressFamilies=AF_INET", metrics)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX", metrics)
+        self.assertIn("RuntimeDirectoryMode=0700", metrics)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py metrics-ready", metrics)
         self.assertIn("ProtectSystem=strict", metrics)
         self.assertIn("DevicePolicy=closed", metrics)
         self.assertIn("DeviceAllow=/dev/nvidia0 rw", metrics)

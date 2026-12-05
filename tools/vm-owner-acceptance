@@ -10,6 +10,7 @@ stores a small secret-free report. It never performs automatic cleanup.
 from __future__ import annotations
 
 import argparse
+import ast
 import errno
 import fcntl
 import hashlib
@@ -24,16 +25,15 @@ import secrets
 import select
 import shlex
 import signal
-import struct
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
-import termios
 import tempfile
+import termios
 import time
 import uuid
-
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENTRY = pathlib.Path(__file__).resolve()
@@ -50,66 +50,71 @@ MAX_ARCHIVE_FILE = 4 * 1024 * 1024
 MAX_ARCHIVE_TOTAL = 16 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-(?:[A-Za-z0-9]{8}|[0-9a-f]{32})$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-INSTALL_FILES = {
-    "lab-vm": 0o755,
-    "tools/vm-owner-acceptance": 0o755,
-    "agent/opencode/plugins/little-mester-exit-confirm/package.json": 0o644,
-    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/package.json": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/tui.tsx": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.js": 0o644,
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts": 0o644,
-    "lib/vm/host-launcher.sh": 0o644,
-    "lib/vm/desktop-session-env.sh": 0o644,
-    "lib/vm/cloud-init.sh": 0o644,
-    "lib/vm/proxy.py": 0o644,
-    "lib/vm/bounded-log.py": 0o644,
-    "lib/vm/executable-policy.py": 0o644,
-    "lib/vm/browser-auth-session.py": 0o644,
-    "lib/vm/callback-listener.py": 0o644,
-    "lib/vm/virtiofs-socket.py": 0o644,
-    "lib/vm/guest-user-dirs.py": 0o644,
-    "lib/vm/parent-session-contract.py": 0o644,
-    "lib/vm/guest-compatibility.py": 0o644,
-    "lib/vm/code-update-transaction.py": 0o644,
-    "lib/vm/parent-state.py": 0o644,
-    "lib/vm/parent-launcher.py": 0o644,
-    "lib/vm/parent-gate.py": 0o644,
-    "lib/vm/parent-supervisor.py": 0o644,
-    "lib/vm/parent-qemu.py": 0o644,
-    "lib/vm/parent-provision.py": 0o644,
-    "lib/vm/system-vm.py": 0o644,
-    "lib/vm/system-vm-workspace.py": 0o644,
-    "lib/vm/system-vm-metrics.py": 0o644,
-    "lib/vm/parent-metrics.py": 0o644,
-    "lib/vm/parent-metrics-collect.py": 0o644,
-    "lib/vm/guest-opencode-preferences.py": 0o644,
-    "lib/vm/system-acceptance.py": 0o644,
-    "lib/vm/host-dependencies.py": 0o644,
-    "lib/vm/guest-bootstrap.py": 0o644,
-    "scripts/parent-readonly-safety-gate.py": 0o644,
-    "tools/vm-system-install": 0o755,
-    "systemd/little-mester-vm.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf": 0o644,
-    "systemd/little-mester-vm.service": 0o644,
-    "systemd/little-mester-vm-proxy.service": 0o644,
-    "systemd/little-mester-vm-workspace.service": 0o644,
-    "systemd/little-mester-vm-metrics.service": 0o644,
-    # Candidate source is public deployment policy; deployed sudoers remains 0440.
-    "sudoers/little-mester-vm": 0o444,
-}
-INSTALL_DIRS = {
-    "agent", "agent/opencode", "agent/opencode/plugins",
-    "agent/opencode/plugins/little-mester-exit-confirm", "lib", "lib/vm", "scripts", "tools",
-    "agent/opencode/plugins/host-metrics-tui",
-    "systemd", "sudoers",
-    "systemd/little-mester-vm.service.d", "systemd/little-mester-vm-proxy.service.d",
-    "systemd/little-mester-vm-workspace.service.d", "systemd/little-mester-vm-metrics.service.d",
-}
+def _profile_runtime_files_from_source(source_bytes: bytes | None = None) -> dict[str, int]:
+    """Read the protected consumer's literal inventory without executing candidate code."""
+    source = ROOT / "lib/vm/profile-control.py"
+    try:
+        payload = source.read_bytes() if source_bytes is None else source_bytes
+        tree = ast.parse(payload, filename=str(source))
+    except (OSError, SyntaxError, UnicodeError) as error:
+        raise RuntimeError("protected profile runtime inventory source is unavailable") from error
+    definitions = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            if any(isinstance(target, ast.Name)
+                   and target.id == "PROFILE_RUNTIME_FILES" for target in statement.targets):
+                definitions.append(statement.value)
+        elif (isinstance(statement, ast.AnnAssign)
+              and isinstance(statement.target, ast.Name)
+              and statement.target.id == "PROFILE_RUNTIME_FILES"):
+            definitions.append(statement.value)
+    if len(definitions) != 1:
+        raise RuntimeError("protected profile runtime inventory is not a unique literal")
+    try:
+        files = ast.literal_eval(definitions[0])
+    except (ValueError, TypeError, SyntaxError) as error:
+        raise RuntimeError("protected profile runtime inventory is not a literal mapping") from error
+    if type(files) is not dict or not files:
+        raise RuntimeError("protected profile runtime inventory has an invalid shape")
+    for relative, mode in files.items():
+        path = pathlib.PurePosixPath(relative) if isinstance(relative, str) else None
+        if (not isinstance(relative, str) or not relative.isascii()
+                or "\\" in relative or "\0" in relative
+                or path is None or not path.parts or path.is_absolute()
+                or str(path) != relative or ".." in path.parts
+                or mode not in (0o444, 0o644, 0o755)):
+            raise RuntimeError("protected profile runtime inventory contains an unsafe entry")
+    return files
+
+
+def _runtime_directories(files: dict[str, int]) -> set[str]:
+    return {
+        str(parent)
+        for relative in files
+        for parent in pathlib.PurePosixPath(relative).parents
+        if str(parent) != "."
+    }
+
+
+# The consumer's protected map is authoritative. Parse it as an AST literal so
+# owner-side archive construction never executes candidate checkout code.
+INSTALL_FILES = _profile_runtime_files_from_source()
+# The source archive contains only INSTALL_FILES; install_candidate generates
+# this authenticated inventory file after verifying and extracting those bytes.
+GENERATED_INSTALL_FILES = {"manifest.json": 0o444}
+INSTALL_RUNTIME_FILES = {**INSTALL_FILES, **GENERATED_INSTALL_FILES}
+INSTALL_STAGING_DIRECTORY = ".staging"
+INSTALL_COORDINATION_DIRECTORY = pathlib.Path("/run/little-mester-vm-control")
+INSTALL_MAINTENANCE_LOCK = INSTALL_COORDINATION_DIRECTORY / "maintenance.lock"
+
+
+def install_sha_lock(sha: str) -> pathlib.Path:
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError("runtime coordination lock requires a full commit SHA")
+    return INSTALL_COORDINATION_DIRECTORY / f"sha-{sha}.lock"
+
+
+INSTALL_DIRS = _runtime_directories(INSTALL_FILES)
 M1_ACCEPTED_SHA = "9a98f0c93ff65d38b181ecb9ab91df0633c1d280"
 PARENT_GUEST_ASSETS = (
     "lib/vm/guest-user-dirs.py",
@@ -191,11 +196,14 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
                     workspace_dir: str | None = None, unsafe_recurse: bool = False,
                     reassign: bool = False) -> int:
     """Dispatch fixed VM operations and the shared installed acceptance command."""
-    if operation in ("verify", "accept"):
-        if operation == "accept" and not approve_lifecycle:
+    if operation in ("verify", "accept", "workspace-accept"):
+        if operation in ("accept", "workspace-accept") and not approve_lifecycle:
             if not sys.stdin.isatty():
                 raise GateError("BLOCKED", "lifecycle acceptance requires --approve-system-vm-lifecycle")
-            print("Acceptance may stop and restart the fixed production VM, including if it is already running; success leaves it running.")
+            if operation == "workspace-accept":
+                print("Acceptance may start and stop only the fixed workspace service; it will not start the VM.")
+            else:
+                print("Acceptance may stop and restart the fixed production VM, including if it is already running; success leaves it running.")
             if input("Type ACCEPT SYSTEM VM LIFECYCLE: ") != "ACCEPT SYSTEM VM LIFECYCLE":
                 raise GateError("BLOCKED", "owner declined system VM lifecycle acceptance")
         module_path = root / "lib/vm/system-acceptance.py"
@@ -207,6 +215,8 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
         if operation == "verify":
             module.verify(root, progress=progress)
             return 0
+        if operation == "workspace-accept":
+            return module.accept_workspace(root, progress=progress)
         return module.accept(root, progress=progress)
     if operation not in ("up", "down", "status", "ssh", "auth", "tui"):
         raise GateError("BLOCKED", "unsupported fixed system VM operation")
@@ -232,6 +242,182 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
                             stdin=None if operation in ("ssh", "auth", "tui") else subprocess.DEVNULL,
                             env=env, check=False)
     return result.returncode
+
+
+PROFILE_CONTROL_ENTRY = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+
+
+def _installed_profile_pin(name: str) -> str | None:
+    """Resolve an existing profile's SHA from the fixed helper, never checkout state."""
+    request = {"schema_version": 1, "operation": "profiles-list"}
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    result = subprocess.run(
+        [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), check=False)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace")
+        detail = "".join(character if 0x20 <= ord(character) < 0x7f else " "
+                          for character in detail)
+        detail = " ".join(detail.split())[:512]
+        message = "could not read the protected profile catalog before install"
+        if detail:
+            message += f" (helper refusal: {detail})"
+        raise GateError("BLOCKED", message)
+    try:
+        catalog = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected profile catalog response is malformed") from error
+    if (not isinstance(catalog, dict) or set(catalog) != {"profiles"}
+            or not isinstance(catalog["profiles"], list)):
+        raise GateError("BLOCKED", "protected profile catalog response has an invalid shape")
+    matches = [row for row in catalog["profiles"]
+               if isinstance(row, dict) and row.get("name") == name]
+    if len(matches) > 1:
+        raise GateError("BLOCKED", "protected profile catalog contains duplicate profile identities")
+    if not matches:
+        return None
+    pinned = matches[0].get("runtime_sha")
+    if not isinstance(pinned, str) or not SHA_RE.fullmatch(pinned):
+        raise GateError("BLOCKED", "existing profile has no valid recorded runtime pin")
+    return pinned
+
+
+def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
+                  sha: str | None = None, prefix: pathlib.Path | None = None,
+                  workspace_dir: str | None = None, unsafe_recurse: bool = False,
+                  reassign: bool = False) -> int:
+    """Submit the bounded named-profile protocol to the signed fixed helper."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+        raise GateError("BLOCKED", "profile name is outside the fixed grammar")
+    reserved = {"system", "profiles", "installations", "prune", "bootstrap", "control",
+                "prepare-dependencies"}
+    if name in reserved:
+        raise GateError("BLOCKED", "profile name is reserved")
+    if operation == "install":
+        if repository is None or sha is None:
+            raise GateError("BLOCKED", "profile install requires a pinned candidate repository and SHA")
+        existing_sha = _installed_profile_pin(name)
+        if existing_sha is not None:
+            if prefix is not None:
+                raise GateError("BLOCKED", "--prefix applies only to a new profile runtime install")
+            # Reset/reprovision and idempotent install always dispatch the SHA
+            # already recorded by the fixed helper, regardless of checkout HEAD.
+            sha = existing_sha
+        else:
+            candidate_commit(repository, sha)
+            target = install_path(sha, prefix)
+            if target.exists() or target.is_symlink():
+                verify_install(repository, sha, prefix)
+            else:
+                install_candidate(repository, sha, prefix)
+        request = {"schema_version": 1, "operation": operation,
+                   "name": name, "runtime_sha": sha}
+    elif operation in ("up", "down", "status", "ssh", "tui", "reset", "remove"):
+        if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
+            raise GateError("BLOCKED", "workspace options are supported only with profile up")
+        request = {"schema_version": 1, "operation": operation, "name": name}
+        if workspace_dir is not None:
+            if repository is None:
+                raise GateError("BLOCKED", "profile workspace assignment requires the repository boundary")
+            candidate = pathlib.Path(os.path.expanduser(workspace_dir))
+            if not candidate.is_absolute():
+                candidate = pathlib.Path.cwd() / candidate
+            candidate = pathlib.Path(os.path.abspath(candidate))
+            request.update({
+                "workspace_path": str(candidate),
+                "repository": str(repository.resolve(strict=True)),
+                "unsafe_recurse": unsafe_recurse,
+                "reassign": reassign,
+            })
+        elif unsafe_recurse or reassign:
+            raise GateError("BLOCKED", "profile workspace flags require --profile-dir")
+    else:
+        raise GateError("BLOCKED", "unsupported named profile operation")
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    env = clean_env()
+    term = os.environ.get("TERM", "")
+    if (operation in ("ssh", "tui") and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term)
+            and subprocess.run(["/usr/bin/infocmp", "-1", term],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, check=False).returncode == 0):
+        env["TERM"] = term
+    result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)],
+                            input=payload, env=env, check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "signed named-profile control request was refused")
+    return result.returncode
+
+
+def owner_profiles(operation: str, name: str | None = None) -> int:
+    if operation not in ("list", "show") or (operation == "show") != (name is not None):
+        raise GateError("BLOCKED", "invalid named-profile catalog operation")
+    request = {"schema_version": 1,
+               "operation": "profiles-list" if operation == "list" else "profiles-show"}
+    if name is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+            raise GateError("BLOCKED", "profile name is outside the fixed grammar")
+        request["name"] = name
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=clean_env(), check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "could not read the protected profile catalog")
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected profile catalog response is malformed") from error
+    print(json.dumps(response, sort_keys=True, indent=2))
+    return 0
+
+
+def owner_runtime_operation(operation: str, *, dry_run: bool = False) -> int:
+    if operation not in ("installations", "prune") or (dry_run and operation != "prune"):
+        raise GateError("BLOCKED", "invalid runtime inventory/prune operation")
+    if operation == "prune" and not dry_run:
+        request_operation = "runtime-prune"
+    elif operation == "prune":
+        request_operation = "runtime-prune-dry-run"
+    else:
+        request_operation = "runtime-inventory"
+    payload = (json.dumps({"schema_version": 1, "operation": request_operation},
+                          sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    command = [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)]
+    if request_operation == "runtime-prune":
+        result = subprocess.run(command, input=payload, env=clean_env(), check=False)
+        if result.returncode:
+            raise GateError("BLOCKED", "protected runtime pruning was refused")
+        return 0
+    result = subprocess.run(command, input=payload, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=clean_env(), check=False)
+    if result.returncode:
+        raise GateError("BLOCKED", "protected runtime inventory was refused")
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected runtime inventory response is malformed") from error
+    if operation == "installations":
+        print("SHA                                      REFERENCE          INTEGRITY          LIVENESS  ALLOCATED BYTES  PROFILES")
+        for row in response.get("runtimes", []):
+            name = row.get("sha", row.get("name", "unknown"))
+            profiles = ",".join(row.get("profiles", [])) or "-"
+            size = row.get("allocated_bytes")
+            print(f"{name:<40} {row.get('reference_state', 'unknown'):<18} "
+                  f"{row.get('integrity', 'unknown'):<18} {row.get('liveness', 'unknown'):<9} "
+                  f"{size if size is not None else '-':>15}  {profiles}")
+            if row.get("reason"):
+                print(f"  reason: {row['reason']}")
+        if response.get("catalog_state") != "verified":
+            print(f"catalog: {response.get('catalog_state')} ({response.get('catalog_reason') or response.get('reason')})")
+    else:
+        candidates = response.get("candidates", [])
+        print("Eligible immutable runtimes:")
+        if not candidates:
+            print("  (none)")
+        for row in candidates:
+            print(f"  {row['sha']}  {row['allocated_bytes']} bytes")
+        print(f"Total reclaimable: {response.get('reclaimable_bytes', 0)} bytes")
+    return 0
 
 
 def protected_executable(repo: pathlib.Path, path: str) -> str:
@@ -262,6 +448,19 @@ def git(repo: pathlib.Path, *args: str, capture: bool = True) -> subprocess.Comp
         env={**clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
         check=False,
     )
+
+
+def _profile_runtime_files_from_git(repo: pathlib.Path, sha: str) -> dict[str, int]:
+    """Read the selected commit's protected-consumer policy as Git blob data."""
+    if not SHA_RE.fullmatch(sha):
+        raise GateError("BLOCKED", "runtime inventory requires a full commit SHA")
+    result = git(repo, "show", f"{sha}:lib/vm/profile-control.py")
+    if result.returncode:
+        raise GateError("BLOCKED", "pinned profile runtime inventory source is unavailable")
+    try:
+        return _profile_runtime_files_from_source(result.stdout)
+    except RuntimeError as error:
+        raise GateError("BLOCKED", "pinned profile runtime inventory is malformed") from error
 
 
 def candidate_commit(repo: pathlib.Path, sha: str) -> None:
@@ -426,12 +625,16 @@ def install_prefix(value: str) -> pathlib.Path:
     return pathlib.Path(value)
 
 
-def installer_manifest() -> str:
-    return json.dumps({"files": INSTALL_FILES, "directories": sorted(INSTALL_DIRS)}, sort_keys=True)
+def installer_manifest(files: dict[str, int] | None = None) -> str:
+    files = INSTALL_FILES if files is None else files
+    return json.dumps({"files": files,
+                       "directories": sorted(_runtime_directories(files))}, sort_keys=True)
 
 
-def archive_arguments(repo: pathlib.Path, sha: str, git_executable: str = GIT) -> list[str]:
-    return [git_executable, "-C", str(repo), "archive", "--format=tar", sha, *INSTALL_FILES]
+def archive_arguments(repo: pathlib.Path, sha: str, git_executable: str = GIT,
+                      *, files: dict[str, int] | None = None) -> list[str]:
+    files = _profile_runtime_files_from_git(repo, sha) if files is None else files
+    return [git_executable, "-C", str(repo), "archive", "--format=tar", sha, *files]
 
 
 def check_directory_chain(path: pathlib.Path, final_uid: int, final_mode: int) -> None:
@@ -516,37 +719,124 @@ def check_private_runtime_chain(
         check_private_directory(current, uid)
 
 
+def _install_metadata(info: os.stat_result) -> str:
+    """Render bounded, content-free metadata for an installation refusal."""
+    return (f"type={stat.filemode(info.st_mode)} uid={info.st_uid} gid={info.st_gid} "
+            f"mode={stat.S_IMODE(info.st_mode):04o} nlink={info.st_nlink}")
+
+
 def verify_install(repo: pathlib.Path, sha: str,
-                   prefix: pathlib.Path | None = None) -> pathlib.Path:
+                   prefix: pathlib.Path | None = None, *,
+                   files: dict[str, int] | None = None) -> pathlib.Path:
+    runtime_files = _profile_runtime_files_from_git(repo, sha) if files is None else files
+    directories = _runtime_directories(runtime_files)
     root = install_path(sha, prefix)
     check_directory_chain(root, 0, 0o755)
-    expected = set(INSTALL_FILES) | INSTALL_DIRS
+    expected = set(runtime_files) | set(GENERATED_INSTALL_FILES) | directories
     observed: set[str] = set()
-    for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    observed_directories: set[str] = set()
+    manifest_rows = []
+    for directory, dirs, file_names in os.walk(root, topdown=True, followlinks=False):
         parent = pathlib.Path(directory)
         for name in list(dirs):
             path = parent / name
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
             if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise GateError("BLOCKED", "installation contains a symlink or non-directory")
-            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
-                raise GateError("BLOCKED", "installation directory ownership or mode differs")
+                raise GateError(
+                    "BLOCKED", f"installation directory type differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] expected[type=directory]")
+            if info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
+                raise GateError(
+                    "BLOCKED", f"installation directory metadata differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] "
+                    "expected[type=directory uid=0 gid=0 mode=0755]")
+            if relative not in directories:
+                raise GateError(
+                    "BLOCKED", f"installation directory inventory differs: "
+                    f"path={str(path)!r} relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] "
+                    "expected[absent from exact directory inventory]")
             observed.add(relative)
-        for name in files:
+            observed_directories.add(relative)
+        for name in file_names:
             path = parent / name
             info = os.lstat(path)
             relative = path.relative_to(root).as_posix()
+            if relative in GENERATED_INSTALL_FILES:
+                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != GENERATED_INSTALL_FILES[relative]
+                        or info.st_nlink != 1):
+                    mode = GENERATED_INSTALL_FILES[relative]
+                    raise GateError(
+                        "BLOCKED", f"installation file metadata differs: path={str(path)!r} "
+                        f"relative={relative!r} "
+                        f"observed[{_install_metadata(info)}] "
+                        f"expected[type=regular uid=0 gid=0 mode={mode:04o} nlink=1]")
+                observed.add(relative)
+                continue
             if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise GateError("BLOCKED", "installation contains a symlink or non-regular file")
-            if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != INSTALL_FILES.get(relative):
-                raise GateError("BLOCKED", "installation file ownership or mode differs")
+                raise GateError(
+                    "BLOCKED", f"installation file type differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] expected[type=regular]")
+            if (info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != runtime_files.get(relative)):
+                expected_mode = runtime_files.get(relative)
+                expected_mode_text = (f"{expected_mode:04o}" if expected_mode is not None
+                                      else "not-allowlisted")
+                raise GateError(
+                    "BLOCKED", f"installation file metadata differs: path={str(path)!r} "
+                    f"relative={relative!r} "
+                    f"observed[{_install_metadata(info)}] "
+                    f"expected[type=regular uid=0 gid=0 mode={expected_mode_text} nlink=1]")
             source = git(repo, "show", f"{sha}:{relative}")
-            if source.returncode or _read_install_bytes(repo, path, relative) != source.stdout:
+            installed = _read_install_bytes(repo, path, relative)
+            if source.returncode or installed != source.stdout:
                 raise GateError("BLOCKED", "installed bytes do not match the pinned commit")
+            manifest_rows.append({"path": relative,
+                                  "git_mode": "100755" if runtime_files[relative] == 0o755
+                                  else "100644",
+                                  "sha256": hashlib.sha256(installed).hexdigest()})
             observed.add(relative)
+    missing_directories = sorted(directories - observed_directories)
+    if missing_directories:
+        details = "; ".join(
+            f"path={str(root / relative)!r} relative={relative!r} "
+            "observed[absent] expected[type=directory uid=0 gid=0 mode=0755]"
+            for relative in missing_directories)
+        raise GateError("BLOCKED", "installation directory inventory differs: " + details)
     if observed != expected:
         raise GateError("BLOCKED", "installation file set differs from the pinned runtime inventory")
+    manifest_path = root / "manifest.json"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise GateError("BLOCKED", "manager runtime manifest is missing or malformed") from error
+    expected_manifest = {
+        "schema_version": 1,
+        "commit_sha": sha,
+        "profile_runtime_api": 2,
+        "control_helper_api_min": 3,
+        "control_helper_api_max": 3,
+        "files": sorted(manifest_rows, key=lambda row: row["path"]),
+    }
+    try:
+        manifest_info = os.lstat(manifest_path)
+    except OSError as error:
+        raise GateError("BLOCKED", "manager runtime manifest is unavailable") from error
+    if (not stat.S_ISREG(manifest_info.st_mode) or stat.S_ISLNK(manifest_info.st_mode)
+            or manifest_info.st_uid != 0 or manifest_info.st_gid != 0
+            or stat.S_IMODE(manifest_info.st_mode) != 0o444 or manifest_info.st_nlink != 1
+            or manifest != expected_manifest
+            or manifest_bytes != (json.dumps(expected_manifest, sort_keys=True,
+                                              separators=(",", ":"), ensure_ascii=True)
+                                  + "\n").encode("ascii")):
+        raise GateError("BLOCKED", "manager runtime manifest differs from verified Git inventory")
     return root
 
 
@@ -572,7 +862,7 @@ def _read_install_bytes(repo: pathlib.Path, path: pathlib.Path, relative: str) -
         return result.stdout
 
 
-INSTALL_WORKER = r'''import json, os, pathlib, re, stat, sys, tarfile
+INSTALL_WORKER = r'''import ctypes, fcntl, hashlib, json, os, pathlib, re, stat, sys, tarfile
 
 sha = sys.argv[1]
 prefix_text = sys.argv[3]
@@ -581,9 +871,57 @@ if (not re.fullmatch(r"[0-9a-f]{40}", sha) or os.geteuid() != 0
         or not prefix.is_absolute() or str(prefix) != prefix_text
         or prefix == pathlib.PurePosixPath("/") or ".." in prefix.parts):
     raise SystemExit("REFUSED: invalid pinned install request")
+run_fd = os.open("/run", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+run_info = os.fstat(run_fd)
+if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    raise SystemExit("REFUSED: profile control runtime root is unsafe")
+try:
+    os.mkdir("little-mester-vm-control", 0o755, dir_fd=run_fd)
+    os.fsync(run_fd)
+except FileExistsError:
+    pass
+control_fd = os.open("little-mester-vm-control",
+                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=run_fd)
+control_info = os.fstat(control_fd)
+if (control_info.st_uid != 0 or control_info.st_gid != 0
+        or stat.S_IMODE(control_info.st_mode) != 0o755):
+    raise SystemExit("REFUSED: profile control lock directory is unsafe")
+
+def take_lock(name, mode, exclusive):
+    created = False
+    try:
+        lock_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_CLOEXEC, mode, dir_fd=control_fd)
+        created = True
+    except FileExistsError:
+        lock_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=control_fd)
+    lock_info = os.fstat(lock_fd)
+    if created:
+        os.fchown(lock_fd, 0, 0)
+        os.fchmod(lock_fd, mode)
+        os.fsync(lock_fd)
+        os.fsync(control_fd)
+        lock_info = os.fstat(lock_fd)
+    if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0
+            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode
+            or lock_info.st_nlink != 1 or lock_info.st_size != 0):
+        raise SystemExit("REFUSED: profile runtime coordination lock is unsafe")
+    try:
+        fcntl.flock(lock_fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                    | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("REFUSED: profile runtime coordination lock is busy")
+    return lock_fd
+
+maintenance_fd = take_lock("maintenance.lock", 0o600, False)
+sha_lock_fd = take_lock("sha-" + sha + ".lock", 0o644, True)
 parts = prefix.parts[1:] + ("v3",)
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 fd = os.open("/", flags)
+staging_fd = None
+target = None
 try:
     root = os.fstat(fd)
     if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -637,10 +975,21 @@ try:
         os.close(fd)
         fd = child
     try:
-        os.mkdir(sha, 0o755, dir_fd=fd)
-    except FileExistsError:
-        raise SystemExit("REFUSED: candidate installation already exists; refusing overwrite")
-    target = os.open(sha, flags, dir_fd=fd)
+        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.mkdir(".staging", 0o700, dir_fd=fd)
+        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
+    if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
+            or stage_info.st_uid != 0 or stage_info.st_gid != 0
+            or stat.S_IMODE(stage_info.st_mode) != 0o700):
+        raise SystemExit("REFUSED: runtime staging directory is unsafe")
+    staging_fd = os.open(".staging", flags, dir_fd=fd)
+    if (os.fstat(staging_fd).st_dev, os.fstat(staging_fd).st_ino) != (
+            stage_info.st_dev, stage_info.st_ino):
+        raise SystemExit("REFUSED: runtime staging directory changed while opening")
+    stage_name = sha + "-" + os.urandom(16).hex()
+    os.mkdir(stage_name, 0o755, dir_fd=staging_fd)
+    target = os.open(stage_name, flags, dir_fd=staging_fd)
     os.fchmod(target, 0o755)
     os.fchown(target, 0, 0)
     manifest = json.loads(sys.argv[2])
@@ -653,6 +1002,7 @@ try:
     if directories != required_directories:
         raise SystemExit("REFUSED: installer directory manifest does not match runtime files")
     observed = set()
+    file_rows = []
     total = 0
     archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
     for item in archive:
@@ -685,6 +1035,7 @@ try:
         source = archive.extractfile(item)
         if source is None:
             raise SystemExit("REFUSED: archive member could not be read")
+        digest = hashlib.sha256()
         with source, os.fdopen(output, "wb") as stream:
             remaining = item.size
             while remaining:
@@ -692,28 +1043,79 @@ try:
                 if not chunk:
                     raise SystemExit("REFUSED: archive member was truncated")
                 stream.write(chunk)
+                digest.update(chunk)
                 remaining -= len(chunk)
             stream.flush()
             os.fsync(stream.fileno())
             os.fchown(stream.fileno(), 0, 0)
             os.fchmod(stream.fileno(), expected[name])
+        file_rows.append({"path": name, "mode": expected[name], "size": item.size,
+                          "sha256": digest.hexdigest()})
         os.close(parent_fd)
         observed.add(name)
     if observed != set(expected) | directories:
         raise SystemExit("REFUSED: archive does not contain the exact runtime inventory")
+    manifest = {
+        "schema_version": 1,
+        "commit_sha": sha,
+        "profile_runtime_api": 2,
+        "control_helper_api_min": 3,
+        "control_helper_api_max": 3,
+        "files": sorted(({"path": row["path"],
+                           "git_mode": "100755" if row["mode"] == 0o755 else "100644",
+                           "sha256": row["sha256"]} for row in file_rows),
+                         key=lambda row: row["path"]),
+    }
+    manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=True) + "\n").encode("ascii")
+    manifest_fd = os.open("manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                          | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444, dir_fd=target)
+    try:
+        os.fchown(manifest_fd, 0, 0)
+        os.fchmod(manifest_fd, 0o444)
+        view = memoryview(manifest_bytes)
+        while view:
+            count = os.write(manifest_fd, view)
+            if count <= 0:
+                raise SystemExit("REFUSED: runtime manifest write made no progress")
+            view = view[count:]
+        os.fsync(manifest_fd)
+    finally:
+        os.close(manifest_fd)
     os.fsync(target)
     os.close(target)
+    target = None
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise SystemExit("REFUSED: atomic no-replace runtime publication is unavailable")
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    if renameat2(staging_fd, os.fsencode(stage_name), fd, os.fsencode(sha), 1) != 0:
+        raise SystemExit("REFUSED: runtime publication refused or raced")
+    os.fsync(staging_fd)
+    os.fsync(fd)
     print("PINNED_INSTALL_CREATED")
 finally:
+    if target is not None:
+        os.close(target)
+    if staging_fd is not None:
+        os.close(staging_fd)
     os.close(fd)
+    os.close(sha_lock_fd)
+    os.close(maintenance_fd)
+    os.close(control_fd)
+    os.close(run_fd)
 '''
 
 
 def install_candidate(repo: pathlib.Path, sha: str,
-                      prefix: pathlib.Path | None = None) -> pathlib.Path:
+                     prefix: pathlib.Path | None = None) -> pathlib.Path:
     target = install_path(sha, prefix)
     if target.exists() or target.is_symlink():
         raise GateError("BLOCKED", "candidate installation path already exists; preserving it")
+    files = _profile_runtime_files_from_git(repo, sha)
     sudo = protected_executable(repo, SUDO)
     # Let sudo authenticate on the controlling terminal before its stdin is
     # occupied by the immutable archive stream. The privileged worker itself
@@ -724,7 +1126,7 @@ def install_candidate(repo: pathlib.Path, sha: str,
     if authorization.returncode:
         raise GateError("BLOCKED", "privileged installation authorization was not granted")
     archive = subprocess.Popen(
-        archive_arguments(repo, sha, protected_executable(repo, GIT)),
+        archive_arguments(repo, sha, protected_executable(repo, GIT), files=files),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=None,
@@ -734,7 +1136,8 @@ def install_candidate(repo: pathlib.Path, sha: str,
     try:
         worker = subprocess.run(
             [sudo, "-n", PYTHON, "-I", "-c", INSTALL_WORKER, sha,
-             installer_manifest(), str(prefix if prefix is not None else INSTALL_PARENT.parent)],
+             installer_manifest(files),
+             str(prefix if prefix is not None else INSTALL_PARENT.parent)],
             stdin=archive.stdout,
             env=clean_env(),
             check=False,
@@ -748,7 +1151,7 @@ def install_candidate(repo: pathlib.Path, sha: str,
     archive_status = archive.wait()
     if worker.returncode or archive_status:
         raise GateError("FAIL", "protected installation failed; any partial target is preserved")
-    return verify_install(repo, sha, prefix)
+    return verify_install(repo, sha, prefix, files=files)
 
 
 def runtime_dir() -> pathlib.Path:
@@ -880,8 +1283,11 @@ def state_root() -> pathlib.Path:
     return path
 
 
-def installed_preflight(root: pathlib.Path, workspace: str | None) -> None:
+def installed_preflight(root: pathlib.Path, workspace: str | None, *,
+                        workspace_services_only: bool = False) -> None:
     command = [str(root / "lab-vm"), "preflight"]
+    if workspace_services_only:
+        command.append("--workspace-services-only")
     if workspace:
         command.extend(["--workspace", workspace])
     status = subprocess.run(command, stdin=subprocess.DEVNULL, env=clean_env(), check=False).returncode
@@ -1414,12 +1820,14 @@ def _post_failure_parent_evidence(root: pathlib.Path) -> dict:
 
 
 def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
-    if mode in ("system_vm_verify", "system_vm_accept"):
+    if mode in ("system_vm_verify", "system_vm_accept", "system_vm_workspace_accept"):
         gates = ["candidate", "deployed_candidate_verification"]
         if mode == "system_vm_accept":
             gates += ["preflight", "proxy_private_target_policy", "guest_readiness_ssh",
                       "network_boundaries", "host_metrics_transport", "direct_egress_blocked", "opencode_tui",
                       "same_disk_persistence", "final_vm_state"]
+        elif mode == "system_vm_workspace_accept":
+            gates.append("workspace_unit_qualification")
         return {
             "version": 1,
             "candidate_sha": sha,
@@ -1428,8 +1836,8 @@ def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
             "status": "IN_PROGRESS",
             "gates": {name: "NOT_RUN" for name in gates},
             "evidence": {"report": str(report_dir / "report.json"),
-                         **({"restoration_outcome": "NOT_REQUIRED"}
-                            if mode == "system_vm_accept" else {})},
+                          **({"restoration_outcome": "NOT_REQUIRED"}
+                             if mode == "system_vm_accept" else {})},
             "notes": [],
         }
     gates = [
@@ -2313,7 +2721,8 @@ def print_report(data: dict) -> None:
     print(f"Report: {data['evidence']['report']}")
     for name, status in data["gates"].items():
         print(f"{name}: {status}")
-    if data["mode"] in ("system_vm_verify", "system_vm_accept"):
+    if data["mode"] in ("system_vm_verify", "system_vm_accept",
+                         "system_vm_workspace_accept"):
         diagnostic = data.get("evidence", {}).get("failure_diagnostic")
         if isinstance(diagnostic, dict):
             print("system_vm_failure_diagnostic=" + json.dumps(diagnostic, sort_keys=True,
@@ -2367,8 +2776,23 @@ def parser() -> argparse.ArgumentParser:
     modes = p.add_mutually_exclusive_group()
     for name in ("preflight", "install", "storage-proof", "run", "verify-cleanup", "all", "parent-accept"):
         modes.add_argument(f"--{name}", action="store_true", dest=name.replace("-", "_"))
-    modes.add_argument("--system-vm", choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui"),
-                       help="verify read-only, explicitly accept the fixed VM lifecycle, or run one fixed operation")
+    modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
+                                                "up", "down", "status", "ssh", "auth", "tui"),
+                       help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
+    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset", "remove"),
+                    help="run the minimum signed named-profile lifecycle operation")
+    p.add_argument("--profile-name", help="validated named-profile selector")
+    p.add_argument("--profiles-operation", choices=("list", "show"),
+                   help="read the protected named-profile catalog")
+    p.add_argument("--runtime-operation", choices=("installations", "prune"),
+                   help="inspect or explicitly prune immutable runtime installations")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show runtime prune candidates without changing runtime files")
+    p.add_argument("--profile-dir", help="explicit workspace directory for a named profile up")
+    p.add_argument("--profile-unsafe-recurse", action="store_true",
+                   help="explicitly allow a named profile to share the repository")
+    p.add_argument("--profile-reassign", action="store_true",
+                   help="explicitly replace a stopped profile workspace assignment")
     p.add_argument("--prepare-dependencies", choices=("production", "acceptance", "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
     p.add_argument("--approve-system-vm-lifecycle", action="store_true",
@@ -2384,6 +2808,8 @@ def parser() -> argparse.ArgumentParser:
                    help="protected root-owned install prefix (default: /opt/little-mester)")
     p.add_argument("--repo", help="repository containing the exact candidate commit")
     p.add_argument("--workspace", help="existing owner-provisioned bounded filesystem root")
+    p.add_argument("--workspace-services-only", action="store_true",
+                   help="for --install, preflight workspace services without requiring VM/KVM execution")
     p.add_argument("--model", help="exact OpenAI model identifier (required for --parent-accept)")
     p.add_argument("--run-id", help="exact fresh VM run id for read-only cleanup verification")
     p.add_argument("--debug", action="store_true", help="stream bounded, sanitized guest provisioning progress during --run/--all")
@@ -2410,6 +2836,74 @@ def load_host_dependencies():
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept")
+    if args.workspace_services_only and not args.install:
+        parser().error("--workspace-services-only is valid only with --install")
+    if args.profiles_operation or args.runtime_operation or args.dry_run:
+        if (args.profile_operation or args.profile_dir
+                or args.profile_unsafe_recurse or args.profile_reassign
+                or args.system_vm or args.approve_system_vm_lifecycle
+                or args.workspace_dir or args.unsafe_recurse or args.reassign
+                or args.milestone or args.workspace or args.model or args.run_id or args.debug
+                or args.sha or args.repo or args.prefix is not None
+                or args.prepare_dependencies or any(getattr(args, name) for name in workflow_modes)):
+            parser().error("profile catalog/runtime operation cannot be combined with another mode")
+        if args.profiles_operation:
+            if args.runtime_operation or args.dry_run:
+                parser().error("profiles operation does not accept runtime options")
+            if (args.profiles_operation == "list") != (args.profile_name is None):
+                parser().error("profiles list takes no name; profiles show requires --profile-name")
+            try:
+                return owner_profiles(args.profiles_operation, args.profile_name)
+            except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                print(f"BLOCKED: profile catalog request was refused ({error})", file=sys.stderr)
+                return 3
+        if args.runtime_operation is None:
+            parser().error("--dry-run requires --runtime-operation prune")
+        if args.profile_name:
+            parser().error("runtime operation does not accept --profile-name")
+        if args.dry_run and args.runtime_operation != "prune":
+            parser().error("--dry-run is supported only for runtime prune")
+        try:
+            return owner_runtime_operation(args.runtime_operation, dry_run=args.dry_run)
+        except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            print(f"BLOCKED: runtime operation was refused ({error})", file=sys.stderr)
+            return 3
+    if (args.profile_operation or args.profile_name or args.profile_dir
+            or args.profile_unsafe_recurse or args.profile_reassign):
+        if (not args.profile_operation or not args.profile_name or args.system_vm
+                or args.approve_system_vm_lifecycle or args.workspace_dir
+                or args.unsafe_recurse or args.reassign
+                or args.milestone or args.workspace or args.model or args.run_id or args.debug
+                or any(getattr(args, name) for name in workflow_modes)
+                or args.prepare_dependencies):
+            parser().error("--profile-operation and --profile-name must be used together without another mode")
+        if args.profile_operation == "install":
+            if (not args.sha or not args.repo or args.profile_dir
+                    or args.profile_unsafe_recurse or args.profile_reassign):
+                parser().error("--profile-operation install requires --sha and --repo")
+        elif args.profile_operation == "up":
+            if args.sha or args.prefix is not None:
+                parser().error("profile up does not accept --sha or --prefix")
+            if ((args.profile_unsafe_recurse or args.profile_reassign)
+                    and not args.profile_dir):
+                parser().error("profile workspace flags require --profile-dir")
+            if args.profile_dir and not args.repo:
+                parser().error("profile up --profile-dir requires --repo")
+            if args.repo and not args.profile_dir:
+                parser().error("profile up --repo is valid only with --profile-dir")
+        elif (args.sha or args.repo or args.prefix is not None or args.profile_dir
+              or args.profile_unsafe_recurse or args.profile_reassign):
+            parser().error("profile lifecycle operations other than install/up do not accept path or SHA options")
+        try:
+            repo = pathlib.Path(args.repo).resolve(strict=True) if args.repo else None
+            return owner_profile(args.profile_operation, args.profile_name,
+                                 repository=repo, sha=args.sha, prefix=args.prefix,
+                                 workspace_dir=args.profile_dir,
+                                 unsafe_recurse=args.profile_unsafe_recurse,
+                                 reassign=args.profile_reassign)
+        except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            print(f"BLOCKED: named profile owner command refused ({error})", file=sys.stderr)
+            return 3
     if args.prepare_dependencies and (
             args.system_vm or args.approve_system_vm_lifecycle or args.sha or args.repo
             or args.workspace_dir or args.unsafe_recurse or args.reassign
@@ -2427,8 +2921,8 @@ def main(argv: list[str] | None = None) -> int:
             return 3
     if not args.sha:
         parser().error("--sha is required for acceptance and VM operations")
-    if args.approve_system_vm_lifecycle and args.system_vm != "accept":
-        parser().error("--approve-system-vm-lifecycle is valid only with --system-vm accept")
+    if args.approve_system_vm_lifecycle and args.system_vm not in ("accept", "workspace-accept"):
+        parser().error("--approve-system-vm-lifecycle is valid only with an acceptance operation")
     if (args.workspace_dir or args.unsafe_recurse or args.reassign) and args.system_vm != "up":
         parser().error("--dir, --unsafe-recurse, and --reassign are valid only with --system-vm up")
     if (args.unsafe_recurse or args.reassign) and not args.workspace_dir:
@@ -2436,7 +2930,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.system_vm:
         if not args.repo:
             parser().error("--system-vm requires --repo PATH for the candidate source repository")
-        if args.system_vm not in ("verify", "accept"):
+        if args.system_vm not in ("verify", "accept", "workspace-accept"):
             try:
                 if args.system_vm in ("up", "ssh", "auth", "tui"):
                     load_host_dependencies().ensure("production")
@@ -2452,7 +2946,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             repo = pathlib.Path(args.repo).resolve(strict=True)
             report_dir = new_report_dir()
-            mode = "system_vm_verify" if args.system_vm == "verify" else "system_vm_accept"
+            mode = {
+                "verify": "system_vm_verify",
+                "accept": "system_vm_accept",
+                "workspace-accept": "system_vm_workspace_accept",
+            }[args.system_vm]
             data = report_template(args.sha, mode, report_dir)
             save_report(report_dir, data)
         except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
@@ -2586,7 +3084,10 @@ def main(argv: list[str] | None = None) -> int:
             root = install_candidate(repo, args.sha, args.prefix)
             data["gates"]["install"] = "PASS"
             current_gate = "preflight"
-            installed_preflight(root, args.workspace)
+            if args.workspace_services_only:
+                installed_preflight(root, args.workspace, workspace_services_only=True)
+            else:
+                installed_preflight(root, args.workspace)
             data["gates"]["preflight"] = "PASS"
             if mode == "install":
                 data["status"] = "PASS"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import importlib.util
 import io
 import json
@@ -14,8 +15,11 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -37,6 +41,11 @@ SYSTEM_ACCEPTANCE_SPEC = importlib.util.spec_from_file_location(
 system_acceptance = importlib.util.module_from_spec(SYSTEM_ACCEPTANCE_SPEC)
 assert SYSTEM_ACCEPTANCE_SPEC.loader is not None
 SYSTEM_ACCEPTANCE_SPEC.loader.exec_module(system_acceptance)
+PROFILE_CI_PATH = ROOT / "tests/ci-kvm-profile.py"
+PROFILE_CI_SPEC = importlib.util.spec_from_file_location("ci_kvm_profile", PROFILE_CI_PATH)
+profile_ci = importlib.util.module_from_spec(PROFILE_CI_SPEC)
+assert PROFILE_CI_SPEC.loader is not None
+PROFILE_CI_SPEC.loader.exec_module(profile_ci)
 
 
 def workflow_job(workflow: str, name: str) -> str:
@@ -53,6 +62,36 @@ class HostedSystemUnitTests(unittest.TestCase):
     DIAGNOSTIC_GROUP = "lm-vm-control"
     GROUPADD_ARGV = ["/usr/bin/sudo", "-n", "/usr/sbin/groupadd",
                      "--system", DIAGNOSTIC_GROUP]
+
+    def test_private_metrics_failure_metadata_script_is_bounded_path_only_evidence(self):
+        compile(unit.METRICS_PATH_METADATA_SCRIPT,
+                "metrics-path-metadata-diagnostic", "exec")
+        with tempfile.TemporaryDirectory(prefix="metrics-path-diagnostic-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            path.write_text("not socket contents", encoding="ascii")
+            path.chmod(0o644)
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", unit.METRICS_PATH_METADATA_SCRIPT,
+                 str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            records = json.loads(result.stdout)
+            expected_paths = ["/"]
+            current = pathlib.Path("/")
+            for component in path.parts[1:]:
+                current /= component
+                expected_paths.append(str(current))
+            self.assertEqual([row["path"] for row in records], expected_paths)
+            self.assertEqual(records[-1], {
+                "path": str(path), "type": "-rw-r--r--", "uid": os.getuid(),
+                "gid": os.getgid(), "mode": "0644", "nlink": 1,
+            })
+            self.assertNotIn("not socket contents", result.stdout.decode())
+        self.assertEqual(unit.METRICS_SOCKET_PATH,
+                         "/run/little-mester-vm-metrics/metrics.sock")
+        source = pathlib.Path(unit.__file__).read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectory,RuntimeDirectoryMode,ReadWritePaths", source)
+        self.assertIn("production ExecStartPost remains the socket gate", source)
 
     @staticmethod
     def _group(name="lm-vm-control", gid=987):
@@ -289,11 +328,16 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_workflow_separates_production_acceptance_from_transient_guest_job(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("name: TypeScript build and tests", workflow_job(workflow, "node"))
+        self.assertIn("name: CLI and TUI tests", workflow_job(workflow, "bats"))
+        self.assertIn("name: VM unit and contract tests", workflow_job(workflow, "vm-unit-contract"))
         transient = workflow_job(workflow, "transient-qemu-integration")
         diagnostics = workflow_job(workflow, "systemd-namespace-diagnostics")
         production = workflow_job(workflow, "production-systemd-vm-acceptance")
-        self.assertIn("name: Transient QEMU guest integration", transient)
-        self.assertIn("name: Production systemd VM acceptance", production)
+        profile = workflow_job(workflow, "vm-profile-integration")
+        self.assertIn("name: VM guest integration tests", transient)
+        self.assertIn("name: VM default instance integration tests", production)
+        self.assertIn("name: VM profile integration tests", profile)
         self.assertIn("runs-on: ubuntu-24.04", production)
         self.assertIn("GITHUB_SHA", production)
         self.assertIn("tests/ci-kvm-system-unit.py", production)
@@ -301,7 +345,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 90", production)
         self.assertNotIn("runs-on: self-hosted", production)
         self.assertNotIn("tests/ci-kvm-system-unit.py", transient)
-        self.assertIn("name: Systemd namespace diagnostics", diagnostics)
+        self.assertIn("name: VM namespace diagnostics", diagnostics)
         self.assertIn("runs-on: ubuntu-24.04", diagnostics)
         self.assertIn("--namespace-diagnostics", diagnostics)
         self.assertIn("tests/ci-kvm-system-unit.py", diagnostics)
@@ -311,10 +355,37 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("Exercise exact pinned production systemd VM unit", production)
         self.assertIn("python3 tests/ci-kvm-system-unit.py --cleanup", production)
         self.assertEqual(production.count("if: always()"), 1)
+        self.assertNotIn("tests/ci-kvm-profile.py", production)
+        self.assertIn("tests/ci-kvm-profile.py", profile)
+        self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
+        self.assertIn("named-profile install, KVM boot, SSH, and shutdown", profile)
+        self.assertIn("Report ordinary runner user-namespace policy without changing it", profile)
+        self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
+        self.assertNotIn("sysctl -w", profile)
+        self.assertNotIn("steps.apparmor_userns", profile)
+        self.assertLess(profile.index("Report ordinary runner user-namespace policy"),
+                        profile.index("run: python3 tests/ci-kvm-profile.py"))
+        profile_harness = (ROOT / "tests/ci-kvm-profile.py").read_text()
+        self.assertIn("CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX", profile_harness)
+        self.assertIn('"--prefix", str(CI_INSTALL_PREFIX)', profile_harness)
+        self.assertIn("candidate = CI_INSTALL_PARENT / sha", profile_harness)
+        self.assertIn("str(candidate / \"tools/vm-system-install\")", profile_harness)
+        self.assertIn("SINGLETON_CI.protected_path_lstat", profile_harness)
+        self.assertIn("SINGLETON_CI.protected_file_bytes", profile_harness)
+        self.assertIn("SINGLETON_CI.verify_profile_control_assets(sha)", profile_harness)
+        self.assertIn("SINGLETON_CI.install_pinned_candidate(", profile_harness)
+        self.assertIn('command_runner=lambda argv, **options: run(', profile_harness)
+        self.assertIn("SINGLETON_CI.service_state(unit)", profile_harness)
+        self.assertIn("result = SINGLETON_CI.run(", profile_harness)
+        self.assertNotIn("def root_lstat", profile_harness)
+        self.assertNotIn("def root_read_file", profile_harness)
+        self.assertNotIn("CONTROL_SUDOERS.is_file()", profile_harness)
+        self.assertNotIn("CONTROL_HELPER.is_file()", profile_harness)
         self.assertEqual(transient.count("if: always()"), 1)
-        self.assertNotIn("needs:", transient + diagnostics + production)
+        self.assertNotIn("needs:", transient + diagnostics + production + profile)
         self.assertNotIn("steps.smoke_cleanup", production)
         self.assertIn("steps.host_dependencies.outcome == 'success'", production)
+        self.assertIn("steps.host_dependencies.outcome == 'success'", profile)
         self.assertIn("LM_CI_SOURCE_HEAD_SHA", production)
         self.assertIn("pr_merge_commit_second_parent", production)
         self.assertIn("LM_CI_PR_MERGE_PARENT_SHA", production)
@@ -322,6 +393,20 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("workflow_dispatch:", workflow)
         self.assertNotIn("labeled", workflow)
         self.assertNotIn("diagnostic-only", workflow)
+        triggers = workflow.split("\npermissions:", 1)[0]
+        self.assertIn("  push:\n    branches: [main]", triggers)
+        pull_request = triggers.split("  pull_request:\n", 1)[1]
+        self.assertIn("types: [opened, synchronize, reopened]", pull_request)
+        self.assertNotIn("branches:", pull_request)
+        workflow_dir = ROOT / ".github/workflows"
+        push_workflows = sorted(
+            path.name for path in workflow_dir.glob("*.yml")
+            if re.search(r"(?m)^  push:\s*$", path.read_text()))
+        self.assertEqual(push_workflows, ["ci.yml"])
+        job_names = re.findall(r"(?m)^    name: (.+)$", workflow)
+        self.assertEqual(len(job_names), len(set(job_names)))
+        self.assertIn("name: Code quality", workflow_job(workflow, "hygiene"))
+        self.assertIn("name: Ticket system validation", workflow_job(workflow, "ticket-store"))
         self.assertIn("run: python3 tests/ci-kvm-system-unit.py", production)
         self.assertIn("Install disposable-VM host dependencies", production)
         self.assertEqual(production.count("if: always()"), 1)
@@ -339,6 +424,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("concurrency:", transient)
         self.assertNotIn("concurrency:", diagnostics)
         self.assertNotIn("concurrency:", production)
+        self.assertNotIn("concurrency:", profile)
     def test_boot_readiness_has_nested_bounds_and_unchanged_strict_predicates(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
         boot = stage.split('if [[ "$requested_stage" == boot ]]; then', 1)[1].split(
@@ -447,28 +533,33 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_sudoers_preflight_uses_root_lstat_and_absence_is_the_only_allow(self):
         dest = unit.PROTECTED_PREFLIGHT_PATH
         command = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                   unit.PROTECTED_PREFLIGHT_CHECK, dest]
+                   unit.PROTECTED_LSTAT_SCRIPT, dest]
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
                 "GITHUB_SHA": "c" * 40, "RUNNER_TEMP": temp,
                 "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
         }), mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
-                returncode=1)) as run:
+                returncode=3, stdout="", stderr="")) as run:
             unit.fixed_name_preflight(paths=(dest,), users=(), groups=(),
                                       install_parent=pathlib.Path(temp) / "v3")
         run.assert_called_once_with(command, stdin=unit.subprocess.DEVNULL,
-                                    stdout=unit.subprocess.DEVNULL,
-                                    stderr=unit.subprocess.DEVNULL, timeout=5, check=False)
+                                    stdout=unit.subprocess.PIPE,
+                                    stderr=unit.subprocess.PIPE, text=True,
+                                    timeout=10, check=False)
 
         # lstat succeeds for any directory entry, including a symlink; status 0
         # must always preserve it rather than treating it as absent.
-        for code, message in ((0, "pre-existing fixed system VM path"),
-                              (2, "unable to safely inspect fixed system VM path"),
-                              (127, "unable to safely inspect fixed system VM path")):
+        present = {"mode": stat.S_IFREG | 0o644, "uid": 0, "gid": 0,
+                   "nlink": 1, "size": 1, "device": 1, "inode": 1}
+        for code, stdout, message in (
+                (0, json.dumps(present), "pre-existing fixed system VM path"),
+                (2, "", "unable to safely inspect fixed system VM path"),
+                (127, "", "unable to safely inspect fixed system VM path")):
             with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
                     "GITHUB_SHA": "c" * 40, "RUNNER_TEMP": temp,
                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
             }), mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
-                    returncode=code)), self.assertRaisesRegex(RuntimeError, message):
+                    returncode=code, stdout=stdout, stderr="")), \
+                    self.assertRaisesRegex(RuntimeError, message):
                 unit.fixed_name_preflight(paths=(dest,), users=(), groups=(),
                                           install_parent=pathlib.Path(temp) / "v3")
 
@@ -491,8 +582,96 @@ class HostedSystemUnitTests(unittest.TestCase):
             exists.assert_any_call(ordinary)
             is_symlink.assert_any_call(ordinary)
 
+    def test_shared_protected_path_helpers_use_bounded_fixed_root_probes(self):
+        path = pathlib.Path("/etc/sudoers.d/protected-test")
+        metadata = {"mode": stat.S_IFREG | 0o440, "uid": 0, "gid": 0,
+                    "nlink": 1, "size": 7, "device": 1, "inode": 2}
+        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(metadata), stderr="")) as run:
+            self.assertEqual(unit.protected_path_lstat(path), metadata)
+        run.assert_called_once_with(
+            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+             unit.PROTECTED_LSTAT_SCRIPT, str(path)],
+            stdin=unit.subprocess.DEVNULL, stdout=unit.subprocess.PIPE,
+            stderr=unit.subprocess.PIPE, text=True, timeout=10, check=False)
+
+        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout=b"raw\x00bytes", stderr=b"")) as run:
+            self.assertEqual(unit.protected_file_bytes(path, limit=32), b"raw\x00bytes")
+        command = run.call_args.args[0]
+        self.assertEqual(command[:6], ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                                       unit.PROTECTED_READ_SCRIPT])
+        self.assertEqual(command[-2:], [str(path), "32"])
+        self.assertIn("O_NOFOLLOW", unit.PROTECTED_READ_SCRIPT)
+        self.assertIn("O_NONBLOCK", unit.PROTECTED_READ_SCRIPT)
+        self.assertIn("info.st_nlink != 1", unit.PROTECTED_READ_SCRIPT)
+
+        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+                returncode=3, stdout="", stderr="")):
+            self.assertIsNone(unit.protected_path_lstat(path))
+        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+                returncode=1, stdout=b"", stderr=b"protected read refused")), \
+                self.assertRaisesRegex(RuntimeError, "privileged bounded read failed"):
+            unit.protected_file_bytes(path, limit=32)
+
+    def test_profile_control_install_reuses_exact_asset_and_sudoers_verification(self):
+        sha = "e" * 40
+        assets = unit.PROFILE_CONTROL_INSTALL_ASSETS
+        singleton_assets = unit.PINNED_INSTALL_ASSETS
+        self.assertEqual(
+            assets["/usr/libexec/little-mester-vm/profile-control-core.py"],
+            ("lib/vm/profile-control-core.py", 0o644))
+        self.assertNotIn("/usr/lib/little-mester-vm/profile-control-core.py", assets)
+        self.assertEqual(
+            singleton_assets["/usr/lib/little-mester-vm/profile-control-core.py"],
+            ("lib/vm/profile-control-core.py", 0o644))
+        payloads = {destination: f"pinned:{source}".encode()
+                    for destination, (source, _mode) in assets.items()}
+
+        def inspect(path):
+            mode = assets[str(path)][1]
+            return {"mode": stat.S_IFREG | mode, "uid": 0, "gid": 0,
+                    "nlink": 1, "size": len(payloads[str(path)]),
+                    "device": 1, "inode": 2}
+
+        with mock.patch.object(unit, "protected_path_lstat", side_effect=inspect) as lstat, \
+                mock.patch.object(unit, "protected_file_bytes",
+                                  side_effect=lambda path, *, limit: payloads[str(path)]) as read, \
+                mock.patch.object(unit, "git_object_bytes",
+                                  side_effect=lambda _sha, source: f"pinned:{source}".encode()) as git, \
+                mock.patch.object(unit, "verify_sudoers_file") as sudoers:
+            unit.verify_profile_control_assets(sha)
+        self.assertEqual(lstat.call_count, len(assets))
+        self.assertEqual(read.call_count, len(assets))
+        self.assertEqual(git.call_count, len(assets))
+        sudoers.assert_called_once_with("/etc/sudoers.d/little-mester-vm-profile-control")
+
+    def test_candidate_install_command_is_shared_and_timeout_is_parameterized(self):
+        sha = "f" * 40
+        expected = [str(unit.REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
+                    "--prefix", str(unit.CI_INSTALL_PREFIX), "--repo", str(unit.REPO)]
+        completed = SimpleNamespace(returncode=0)
+        runner = mock.Mock(return_value=completed)
+        self.assertIs(unit.install_pinned_candidate(sha, timeout=180,
+                                                   command_runner=runner), completed)
+        runner.assert_called_once_with(expected, timeout=180)
+        with self.assertRaisesRegex(RuntimeError, "full exact commit SHA"):
+            unit.install_pinned_candidate("not-a-sha", command_runner=runner)
+
+    def test_workspace_services_install_uses_preflight_scope_without_kvm(self):
+        sha = "e" * 40
+        expected = [str(unit.REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
+                    "--prefix", str(unit.CI_INSTALL_PREFIX), "--repo", str(unit.REPO),
+                    "--workspace-services-only"]
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0))
+        unit.install_pinned_candidate(sha, workspace_services_only=True,
+                                      command_runner=runner)
+        runner.assert_called_once_with(expected, timeout=120)
+
     def test_sudoers_bytes_use_only_the_fixed_read_only_sudo_cat(self):
-        payload = b"%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service\n"
+        payload = (b"%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop "
+                   b"little-mester-vm.service little-mester-vm-proxy.service "
+                   b"little-mester-vm-workspace.service little-mester-vm-metrics.service\n")
         with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout=payload)) as run:
             self.assertEqual(unit.installed_asset_bytes("/etc/sudoers.d/little-mester-vm"),
@@ -602,7 +781,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertIn('installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"', source)
         self.assertIn('"--system-vm", "accept", "--approve-system-vm-lifecycle"', source)
-        self.assertIn("invoke_shared_acceptance(sha)", source)
+        self.assertIn("invoke_shared_acceptance(sha, reporter=stage_timer)", source)
         self.assertNotIn('invoke_lab(installed_root, "up", 16 * 60 + 45)', source)
 
     def test_hosted_acceptance_has_no_getunit_diagnostic_only_route(self):
@@ -772,7 +951,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("expected_bind = WORKSPACE_MODULE._systemd_bind_path(workspace)", config_body)
         self.assertNotIn(":/workspace", config_body)
         self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                        main.index("invoke_shared_acceptance(sha)"))
+                        main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
         self.assertIn("/run/little-mester-vm-workspace-share", source)
 
     def test_hosted_acceptance_requires_real_workspace_exec_start_post_success(self):
@@ -781,10 +960,16 @@ class HostedSystemUnitTests(unittest.TestCase):
                          source.index("def disposable_workspace_path")]
         main = source[source.index("def main()") :]
         self.assertIn('"--property=ExecStartPost"', checker)
-        self.assertIn('"socket-permissions"', checker)
+        self.assertIn('r"^ExecStartPost=(.*)$"', checker)
+        self.assertIn("expected_post = shlex.split(matches[0])", checker)
+        self.assertNotIn("socket-permissions", checker)
         self.assertIn('"code=exited"', checker)
         self.assertIn('"production workspace ExecStartPost did not complete', checker)
-        self.assertLess(main.index("invoke_shared_acceptance(sha)"),
+        production_unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
+        self.assertIn(
+            "ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/"
+            "system-vm-workspace.py default-ready", production_unit)
+        self.assertLess(main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"),
                         main.index("verify_workspace_startup_post()"))
         self.assertLess(main.index("verify_workspace_startup_post()"),
                         main.index("verify_guest_cannot_read_escape()"))
@@ -793,7 +978,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
         self.assertIn("ProtectHome=tmpfs", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share", unit)
+        self.assertIn(
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging", unit)
+        self.assertIn("TimeoutStartSec=45s", unit)
         self.assertNotIn("ProtectHome=yes", unit)
         helper = (ROOT / "lib/vm/system-vm-workspace.py").read_text()
         self.assertIn('"destination_mount": target_mount', helper)
@@ -827,6 +1015,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("workspace_bind_checkpoint=", source)
         self.assertIn("workspace_bind_exception=", source)
         self.assertIn('"RuntimeDirectory,RuntimeDirectoryMode,RuntimeDirectoryPreserve,"', source)
+        self.assertIn('("Type=notify\\nNotifyAccess=all\\nGroup=lm-vm-control",', source)
         self.assertIn('"BindPaths,ReadWritePaths,ProtectHome,ProtectSystem,PrivateTmp,"', source)
         self.assertNotIn('outside = runtime / f"lm-vm-bind-control-', source)
         self.assertIn("stat.S_IMODE(info.st_mode) == 0o700", source)
@@ -847,7 +1036,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("run_workspace_bind_reproductions(workspace)", diagnostics_entry)
         self.assertNotIn("run_workspace_bind_reproductions", main)
         self.assertLess(main.index("configure_disposable_workspace(installed_root)"),
-                        main.index("invoke_shared_acceptance(sha)"))
+                         main.index("invoke_shared_acceptance(sha, reporter=stage_timer)"))
         matrix = source[source.index("def run_workspace_bind_reproductions"):
                         source.index("def run_production_dependency_reproduction")]
         self.assertIn("run_production_dependency_reproduction(workspace)", matrix)
@@ -866,7 +1055,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("unrelated_home_hidden", repro)
         self.assertIn('ExecStartPost=/usr/bin/true', repro)
         for directive in (
-            "Type=exec", "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share",
+            "Type=notify",
+            "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
+            "little-mester-vm-workspace-staging",
+            "TimeoutStartSec=45s",
             "ExecStartPost=", "NoExecPaths=/", "ExecPaths=/usr/bin /usr/lib",
             "PrivateTmp=yes", "ProtectHome=tmpfs", "ProtectSystem=strict",
             "ProtectControlGroups=yes", "ReadWritePaths=/run/little-mester-vm-workspace-share",
@@ -893,6 +1085,19 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("production_workspace_reproduction_config", repro)
         self.assertIn('"/usr/bin/systemctl", "cat"', repro)
         self.assertIn("merged_workspace_dropin_matches", repro)
+
+    def test_system_acceptance_reads_workspace_unit_contract_from_candidate(self):
+        template = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
+        self.assertEqual(system_acceptance._unit_directive_value(template, "RuntimeDirectory"),
+                         "little-mester-vm-workspace little-mester-vm-workspace-share "
+                         "little-mester-vm-workspace-staging")
+        self.assertEqual(system_acceptance._unit_directive_value(template, "TimeoutStartSec"),
+                         "45s")
+        self.assertEqual(shlex.split(system_acceptance._unit_directive_value(
+            template, "ExecStartPost"))[-1], "default-ready")
+        with self.assertRaisesRegex(system_acceptance.AcceptanceError, "no unique RuntimeDirectory"):
+            system_acceptance._unit_directive_value(
+                template + "RuntimeDirectory=foreign\n", "RuntimeDirectory")
 
     def test_namespace_classifier_requires_explicit_226_or_healthy_active_service(self):
         classify = unit.classify_namespace_reproduction
@@ -1246,6 +1451,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                          "/usr/bin/python3")
         self.assertEqual(unit.unit_executable_from_text(generated, "ExecStartPost"),
                          "/usr/bin/true")
+        self.assertIn("NoNewPrivileges=yes", generated)
         reproduction = SCRIPT.read_text()[SCRIPT.read_text().index(
             "def run_production_dependency_reproduction"):]
         self.assertIn("unit_executable_from_text(workspace_text, key)", reproduction)
@@ -1264,9 +1470,23 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("exact_destination_mountpoint", probe_code)
         self.assertIn("unrelated_home_hidden", probe_code)
         self.assertIn("service_identity_matches", probe_code)
+        self.assertNotIn("expected_group", probe_code)
+        self.assertNotIn("identity['groups']", probe_code)
         probe_gate = probe_code.split("valid = all(", 1)[1].split("if not valid:", 1)[0]
         self.assertNotIn("unrelated_home_hidden", probe_gate)
         self.assertIn("target_matches_prestart_source", SCRIPT.read_text())
+
+    def test_installed_workspace_unit_marker_contract_matches_current_template(self):
+        template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
+        owner = unit.pwd.getpwuid(os.getuid())
+        with mock.patch.object(unit, "git_object_bytes", return_value=template):
+            rendered = unit.expected_installed_bytes(
+                "a" * 40, "systemd/little-mester-vm-workspace.service")
+        self.assertEqual(template.count(b"@LM_VM_OWNER@"), 1)
+        self.assertEqual(template.count(b"@LM_VM_OWNER_GROUP@"), 0)
+        self.assertNotIn(b"@LM_VM_OWNER@", rendered)
+        self.assertEqual(rendered,
+                         template.replace(b"@LM_VM_OWNER@", owner.pw_name.encode("ascii")))
 
     def test_namespace_probe_mount_identity_uses_prestart_host_source_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1547,8 +1767,9 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_preserved_runtime_lifecycle_captures_healthy_identity_before_stop_and_restarts(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = pathlib.Path(temporary) / "runtime"
-            path.mkdir(mode=0o700)
+            paths = tuple(pathlib.Path(temporary) / f"runtime-{index}" for index in range(3))
+            for path in paths:
+                path.mkdir(mode=0o700)
             events = []
 
             def stop():
@@ -1559,12 +1780,12 @@ class HostedSystemUnitTests(unittest.TestCase):
                 return True
 
             result = unit.run_preserved_runtime_lifecycle(
-                (path,), first_start_healthy=True, stop=stop, restart=restart)
+                paths, first_start_healthy=True, stop=stop, restart=restart)
             self.assertEqual(events, ["stop", "start", "stop"])
             self.assertEqual(result, "EXERCISED")
             events.clear()
             self.assertEqual(unit.run_preserved_runtime_lifecycle(
-                (path,), first_start_healthy=False, stop=stop, restart=restart),
+                paths, first_start_healthy=False, stop=stop, restart=restart),
                 "NOT_EXERCISED")
             self.assertEqual(events, [])
 
@@ -1592,6 +1813,23 @@ class HostedSystemUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "identity"):
                     unit.run_preserved_runtime_lifecycle(
                         (path,), first_start_healthy=True, stop=stop, restart=restart)
+
+    def test_preserved_runtime_lifecycle_checks_the_third_workspace_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = tuple(pathlib.Path(temporary) / f"runtime-{index}" for index in range(3))
+            for path in paths:
+                path.mkdir(mode=0o700)
+
+            def replace_third():
+                replacement = pathlib.Path(temporary) / "replacement"
+                replacement.mkdir(mode=0o700)
+                paths[2].rmdir()
+                replacement.rename(paths[2])
+
+            with self.assertRaisesRegex(RuntimeError, "identity"):
+                unit.run_preserved_runtime_lifecycle(
+                    paths, first_start_healthy=True, stop=replace_third,
+                    restart=lambda: True)
 
     def test_preserved_restart_uses_a_fresh_distinct_journal_cursor(self):
         cursors = iter(("first-cursor", "restart-cursor"))
@@ -2041,6 +2279,8 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"lifetime_probe": "NOT_EXERCISED"', reproduction)
         self.assertIn('classification == "NOT_REPRODUCED"', reproduction)
         self.assertNotIn("reset_failed_and_verify((start_unit,))", reproduction)
+        self.assertIn("workspace_runtime_paths = runtime_paths[:3]", reproduction)
+        self.assertNotIn("runtime_paths[:2]", reproduction)
 
     def test_preserved_runtime_fixture_requires_expected_service_owner_group_and_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2068,6 +2308,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertEqual(unit.journal_after_cursor_command(cursor, "fresh.service"), [
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
             f"--after-cursor={cursor}", "-n", "40", "-u", "fresh.service",
+        ])
+        self.assertEqual(unit.journal_after_cursor_command(cursor), [
+            "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "-n", "40",
         ])
         self.assertNotIn("-u", unit.journal_cursor_command())
 
@@ -2147,7 +2391,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             'f"{root}/lab-vm system {operation}"',
             '"up", 16 * 60 + 45',
             '"down", 45',
-            'invoke_lab(root, "down", 60, check=False)',
+            'invoke_lab(root, "down", 60, check=False, reporter=reporter,',
             'same_disk=true',
             '"/usr/bin/systemctl", "kill", "--signal=SIGSTOP"',
             '"--kill-whom=main", UNIT',
@@ -2162,12 +2406,14 @@ class HostedSystemUnitTests(unittest.TestCase):
             'SendSIGKILL=yes',
             'production_unit_forced_stop=PASS',
             'production_unit_stopped=PASS',
-            'installed_asset_bytes(dest)',
+            'installed = installed_asset_bytes(destination)',
             '"--system-vm", "down"',
             'invoke_verified_cleanup(sha)',
         ):
             self.assertIn(required, source)
-        for required in ('b"restrict=on"', 'b"hostfwd=tcp:127.0.0.1:22222-:22"',
+        for required in ('b"restrict=on"', 'f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22"',
+                         'guestfwd=tcp:10.0.2.100:3128-cmd:socat',
+                         'guestfwd=tcp:10.0.2.100:19532-cmd:socat',
                          '1.1.1.1', 'child.expect(b"Ask anything"',
                          'child.sendcontrol("c")', 'same_disk_persistence:PASS',
                          '_proxy_policy_checks()', '_is_allowed_public_destination'):
@@ -2262,20 +2508,149 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_startup_diagnostic_sanitizer_redacts_multiline_credentials_and_keys(self):
         diagnostic = "\n".join((
+            "REFUSED: profile workspace unit has unsafe identity or privilege state before QEMU",
+            "PermissionError: [Errno 13] Permission denied while reading the profile map",
             "Authorization: Bearer bearer-secret-value",
+            "KVM_PERSISTENCE_CREATE_AUTHENTICATED",
             'password="two words containing a secret"',
             "token='first line\nsecond secret line'",
             ("-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-key-bytes\n"
              "-----END OPENSSH PRIVATE KEY-----"),
+            "ssh-ed25519 " + "A" * 48 + " profile-host-key",
             "sk-" + "x" * 32,
         ))
         sanitized = unit.sanitize_diagnostic_output(diagnostic)
         for secret in ("bearer-secret-value", "two words containing a secret",
-                       "second secret line", "private-key-bytes", "sk-" + "x" * 32):
+                       "second secret line", "private-key-bytes", "A" * 48,
+                       "sk-" + "x" * 32):
             self.assertNotIn(secret, sanitized)
+        self.assertNotIn("Authorization:", sanitized)
+        self.assertNotIn("KVM_PERSISTENCE_CREATE_AUTHENTICATED", sanitized)
+        self.assertIn("REFUSED: profile workspace unit has unsafe identity", sanitized)
+        self.assertIn("PermissionError: [Errno 13] Permission denied", sanitized)
         self.assertIn("[REDACTED PRIVATE KEY BLOCK]", sanitized)
         multibyte = unit.sanitize_diagnostic_output("界" * 20_000)
         self.assertLessEqual(len(multibyte.encode("utf-8")), unit.DIAGNOSTIC_OUTPUT_LIMIT)
+        self.assertLessEqual(
+            len(unit.STAGE_REPORTING.sanitize_output("too much", limit=3).encode("utf-8")), 3)
+
+    def test_shared_process_runner_streams_redacted_bounded_output(self):
+        script = (
+            "import sys; "
+            "print('safe-before'); "
+            "print('-----BEGIN OPENSSH PRIVATE KEY-----'); "
+            "print('private-key-material'); "
+            "print('-----END OPENSSH PRIVATE KEY-----'); "
+            "print('password=very-secret-value'); "
+            "print('private_key=\"multi-line-secret'); "
+            "print('continuation-secret\"'); "
+            "print('safe-after'); "
+            "print('tail-' + 'x' * 300)"
+        )
+        streamed = io.StringIO()
+        result = unit.STAGE_REPORTING.run_process(
+            [sys.executable, "-c", script], timeout=5, capture=True, stream=True,
+            output_limit=128, stream_limit=4096,
+            stdout_stream=streamed, stderr_stream=streamed)
+        rendered = streamed.getvalue()
+        self.assertIn("safe-before", rendered)
+        self.assertIn("safe-after", rendered)
+        self.assertIn("[REDACTED PRIVATE KEY BLOCK]", rendered)
+        for secret in ("private-key-material", "very-secret-value",
+                       "multi-line-secret", "continuation-secret"):
+            self.assertNotIn(secret, rendered)
+        self.assertLessEqual(len(result.stdout), 128)
+        self.assertTrue(result.output_truncated)
+
+    def test_shared_progress_is_observable_before_subprocess_exits(self):
+        progress_seen = threading.Event()
+
+        class ProgressStream(io.StringIO):
+            def flush(self):
+                if '"event":"PROGRESS"' in self.getvalue():
+                    progress_seen.set()
+                super().flush()
+
+        reporter_output = ProgressStream()
+        child_output = io.StringIO()
+        timer = unit.STAGE_REPORTING.StageTimer(stream=reporter_output)
+        outcome = []
+
+        def execute():
+            outcome.append(unit.STAGE_REPORTING.run_process(
+                [sys.executable, "-c",
+                 "import time; print('child-is-running', flush=True); time.sleep(2)"],
+                timeout=4, capture=False, stream=True, stdout_stream=child_output,
+                stderr_stream=child_output, reporter=timer,
+                stage=unit.Stage.GUEST_READINESS_SSH,
+                operation="live_progress_regression", progress_interval=0.05))
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        self.assertTrue(progress_seen.wait(1), "shared progress was not flushed while the child ran")
+        self.assertTrue(worker.is_alive(), "subprocess exited before progress became observable")
+        self.assertIn('"label":"guest_readiness_ssh"', reporter_output.getvalue())
+        worker.join(4)
+        self.assertFalse(worker.is_alive(), "shared subprocess runner did not reap the child")
+        self.assertEqual(len(outcome), 1)
+        self.assertIn("child-is-running", child_output.getvalue())
+
+    def test_shared_runner_timeout_kills_and_reaps_child(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            unit.STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=0.1, capture=True, kill_after=0.1)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_profile_failure_artifact_is_bounded_redacted_and_uses_fixed_diagnostics(self):
+        public_key = "ssh-ed25519 " + "A" * 48 + " profile-host-key"
+        private_key = ("-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                       "private-profile-key-material\n"
+                       "-----END OPENSSH PRIVATE KEY-----")
+        sensitive = f"{public_key}\n{private_key}\ntoken=profile-secret-value"
+        commands = []
+
+        def diagnostic(argv):
+            commands.append(list(argv))
+            if "--property=MainPID" in argv:
+                return 0, "4242\n", False
+            return 0, sensitive, False
+
+        instance = profile_ci.CONTROL._instance("ci-profile", os.getuid(), "a" * 40)
+        with tempfile.TemporaryDirectory(prefix="lm-profile-diag-") as temporary:
+            output = io.StringIO()
+            with (mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40,
+                                                "RUNNER_TEMP": temporary}),
+                  mock.patch.object(profile_ci.CONTROL, "_instance", return_value=instance),
+                  mock.patch.object(profile_ci.SINGLETON_CI, "bounded_diagnostic_command",
+                                    side_effect=diagnostic),
+                  contextlib.redirect_stdout(output)):
+                profile_ci.report_profile_startup_diagnostics()
+            artifact = pathlib.Path(temporary) / profile_ci.PROFILE_DIAGNOSTIC_NAME
+            payload = artifact.read_text(encoding="utf-8")
+            self.assertLessEqual(artifact.stat().st_size, profile_ci.PROFILE_DIAGNOSTIC_LIMIT)
+            self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+            for secret in ("A" * 48, "private-profile-key-material", "profile-secret-value"):
+                self.assertNotIn(secret, payload)
+            self.assertIn("[REDACTED SSH KEY]", payload)
+            self.assertIn("[REDACTED PRIVATE KEY BLOCK]", payload)
+            self.assertIn("named_profile_failure_diagnostics=BEGIN", output.getvalue())
+            self.assertTrue(commands)
+            self.assertTrue(all("env" not in argv for argv in commands))
+            self.assertIn("state=omitted reason=raw-system-journal-disabled", payload)
+            self.assertIn("state=unavailable reason=no-qualification-cursor", payload)
+            self.assertFalse(any("journalctl" in " ".join(argv) for argv in commands))
+            self.assertTrue(any("qmp-status" in argv for argv in commands))
+
+    def test_named_profile_command_adapter_streams_through_shared_runner(self):
+        result = subprocess.CompletedProcess(["/usr/bin/true"], 0, None, None)
+        result.output_truncated = False
+        with mock.patch.object(profile_ci.SINGLETON_CI, "run", return_value=result) as shared_run:
+            self.assertIs(profile_ci.run(["/usr/bin/true"], timeout=7), result)
+        self.assertEqual(shared_run.call_args.kwargs["timeout"], 7)
+        self.assertFalse(shared_run.call_args.kwargs["capture"])
+        self.assertTrue(shared_run.call_args.kwargs["stream"])
 
     def test_startup_diagnostic_command_caps_captured_output(self):
         code, output, truncated = unit.bounded_diagnostic_command([
@@ -2400,13 +2775,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
         rendered = system_acceptance.render_workspace_unit_template(
             template, owner="fixture-owner", owner_group="fixture-group")
-        self.assertEqual(rendered.count(b"fixture-owner"), 2)
-        self.assertEqual(rendered.count(b"fixture-group"), 1)
+        self.assertEqual(rendered.count(b"fixture-owner"), 1)
+        self.assertEqual(rendered.count(b"fixture-group"), 0)
         self.assertNotIn(b"@LM_VM_OWNER@", rendered)
         self.assertNotIn(b"@LM_VM_OWNER_GROUP@", rendered)
         for malformed in (template.replace(b"@LM_VM_OWNER@", b"", 1),
                           template + b"\n# @LM_VM_OWNER@\n",
-                          template.replace(b"@LM_VM_OWNER_GROUP@", b"", 1),
                           template + b"\n# @LM_VM_OWNER_GROUP@\n"):
             with self.subTest(malformed=malformed[-32:]), \
                     self.assertRaises(system_acceptance.AcceptanceError):
