@@ -49,6 +49,29 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "gid_map": ["0 1000 1"],
             "setgroups": "deny",
             "security_label": "unconfined",
+            "kernel_release": {"state": "available", "value": "6.8.0-fixture"},
+            "proc_mount_tree": {
+                "state": "available",
+                "selection_complete": True,
+                "matched_entries": 2,
+                "omitted_entries": 0,
+                "entries": [
+                    {
+                        "mount_id": "80", "parent_mount_id": "67", "device": "0:42",
+                        "location": "proc-root", "filesystem": "proc",
+                        "root_is_slash": True, "read_only": False, "nosuid": True,
+                        "nodev": True, "noexec": True, "super_read_only": False,
+                        "propagation": [],
+                    },
+                    {
+                        "mount_id": "81", "parent_mount_id": "80", "device": "0:42",
+                        "location": "proc-sys", "filesystem": "proc",
+                        "root_is_slash": False, "read_only": True, "nosuid": True,
+                        "nodev": True, "noexec": True, "super_read_only": False,
+                        "propagation": ["master"],
+                    },
+                ],
+            },
             "mounts": {
                 "namespace_root": [{
                     "mount_id": "40", "filesystem": "ext4", "read_only": False,
@@ -390,6 +413,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertIn('"pid":"4026532446"', diagnostic_text)
             self.assertIn('"net":"4026532447"', diagnostic_text)
             self.assertIn('"security_label":"unconfined"', diagnostic_text)
+            self.assertIn('"kernel_release":{"state":"available",'
+                          '"value":"6.8.0-fixture"}', diagnostic_text)
+            self.assertIn('"location":"proc-root"', diagnostic_text)
+            self.assertIn('"location":"proc-sys"', diagnostic_text)
+            self.assertIn('"parent_mount_id":"80"', diagnostic_text)
+            self.assertIn('"super_read_only":false', diagnostic_text)
             self.assertIn('"fresh_procfs_target":"not-mounted"', diagnostic_text)
             self.assertIn('"minimal_root":[{"filesystem":"tmpfs","mount_id":"41",'
                           '"propagation":[],"read_only":false}]', diagnostic_text)
@@ -583,6 +612,139 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
             too_many, self.WORKSPACE_UNIT, self.INVOCATION_ID),
             "state=unavailable reason=record-count-exceeded")
+
+    def test_workspace_journal_accepts_legacy_child_state_without_new_evidence(self):
+        legacy = self.workspace_child_state()
+        legacy.pop("kernel_release")
+        legacy.pop("proc_mount_tree")
+        record = self.workspace_failure_record()
+        record["MESSAGE"] = record["MESSAGE"].split("child_state=", 1)[0] + (
+            "child_state=" + json.dumps(legacy, separators=(",", ":")))
+
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("records=1 malformed=0", summary)
+        self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", summary)
+        self.assertNotIn("kernel_release", summary)
+        self.assertNotIn("proc_mount_tree", summary)
+
+    def test_workspace_journal_rejects_unsafe_extensions_without_losing_original_failure(self):
+        invalid_child_states = []
+        invalid_kernel = self.workspace_child_state()
+        invalid_kernel["kernel_release"] = {
+            "state": "available", "value": "6.8 /private/kernel-build"}
+        invalid_child_states.append(invalid_kernel)
+
+        inconsistent_tree = self.workspace_child_state()
+        inconsistent_tree["proc_mount_tree"]["matched_entries"] += 1
+        invalid_child_states.append(inconsistent_tree)
+
+        unknown_tree_field = self.workspace_child_state()
+        unknown_tree_field["proc_mount_tree"]["entries"][0]["source"] = "/private/source"
+        invalid_child_states.append(unknown_tree_field)
+
+        boolean_count = self.workspace_child_state()
+        boolean_count["proc_mount_tree"]["entries"] = \
+            boolean_count["proc_mount_tree"]["entries"][:1]
+        boolean_count["proc_mount_tree"]["matched_entries"] = True
+        invalid_child_states.append(boolean_count)
+
+        non_boolean_flag = self.workspace_child_state()
+        non_boolean_flag["proc_mount_tree"]["entries"][0]["read_only"] = 1
+        invalid_child_states.append(non_boolean_flag)
+
+        unknown_location = self.workspace_child_state()
+        unknown_location["proc_mount_tree"]["entries"][0]["location"] = "private-location"
+        invalid_child_states.append(unknown_location)
+
+        duplicate_mount_id = self.workspace_child_state()
+        duplicate_mount_id["proc_mount_tree"]["entries"][1]["mount_id"] = \
+            duplicate_mount_id["proc_mount_tree"]["entries"][0]["mount_id"]
+        invalid_child_states.append(duplicate_mount_id)
+
+        inconsistent_completeness = self.workspace_child_state()
+        inconsistent_completeness["proc_mount_tree"]["selection_complete"] = False
+        invalid_child_states.append(inconsistent_completeness)
+
+        for child_state in invalid_child_states:
+            record = self.workspace_failure_record()
+            record["MESSAGE"] = record["MESSAGE"].split("child_state=", 1)[0] + (
+                "child_state=" + json.dumps(child_state, separators=(",", ":")))
+            summary = PROFILE.summarize_workspace_unit_journal_output(
+                json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+            self.assertIn("records=1 malformed=1", summary)
+            self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", summary)
+            self.assertIn('child_state={"diagnostics":"unavailable"}', summary)
+            self.assertNotIn("/private", summary)
+
+        duplicate_child = self.workspace_child_state()
+        duplicate_json = json.dumps(duplicate_child, separators=(",", ":"))
+        duplicate_json = duplicate_json[:-1] + ',"kernel_release":{"state":"available",'
+        duplicate_json += '"value":"duplicate"}}'
+        record = self.workspace_failure_record()
+        record["MESSAGE"] = record["MESSAGE"].split("child_state=", 1)[0] + (
+            "child_state=" + duplicate_json)
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("records=1 malformed=1", summary)
+        self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", summary)
+        self.assertIn('child_state={"diagnostics":"unavailable"}', summary)
+        self.assertNotIn("duplicate", summary)
+
+    def test_kernel_release_schema_enforces_valid_boundary_values(self):
+        self.assertEqual(PROFILE._workspace_kernel_release({
+            "state": "available", "value": "x" * 128,
+        }), {"state": "available", "value": "x" * 128})
+        self.assertIsNone(PROFILE._workspace_kernel_release({
+            "state": "available", "value": "x" * 129,
+        }))
+        self.assertEqual(PROFILE._workspace_kernel_release({
+            "state": "unavailable", "reason": "read-failed",
+        }), {"state": "unavailable", "reason": "read-failed"})
+        self.assertIsNone(PROFILE._workspace_kernel_release({
+            "state": "unavailable", "reason": "/private/error",
+        }))
+
+    def test_workspace_journal_child_state_enforces_proc_tree_byte_and_shape_limits(self):
+        child_state = self.workspace_child_state()
+        template = child_state["proc_mount_tree"]["entries"][0]
+        entries = []
+        for index in range(PROFILE.WORKSPACE_PROC_TREE_MAX_ENTRIES):
+            entry = dict(template)
+            entry["mount_id"] = str(10000000000000000000 + index)
+            entry["parent_mount_id"] = "18446744073709551615"
+            entry["device"] = "18446744073709551615:18446744073709551615"
+            entries.append(entry)
+        tree = {
+            "state": "available", "selection_complete": True,
+            "matched_entries": len(entries), "omitted_entries": 0, "entries": entries,
+        }
+        self.assertGreater(
+            len(json.dumps(tree, separators=(",", ":")).encode("ascii")),
+            PROFILE.WORKSPACE_PROC_TREE_MAX_BYTES)
+        child_state["proc_mount_tree"] = tree
+        self.assertIsNone(PROFILE.normalize_workspace_child_state(child_state))
+
+        record = self.workspace_failure_record()
+        record["MESSAGE"] = record["MESSAGE"].split("child_state=", 1)[0] + (
+            "child_state=" + json.dumps(child_state, separators=(",", ":")))
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", summary)
+        self.assertIn('child_state={"diagnostics":"unavailable"}', summary)
+
+    def test_workspace_journal_child_state_enforces_aggregate_bound_without_extensions(self):
+        child_state = self.workspace_child_state()
+        child_state["uid_map"] = [
+            f"{4000000000 + index} {3000000000 + index} 1" for index in range(60)]
+        child_state["gid_map"] = list(child_state["uid_map"])
+
+        legacy = dict(child_state)
+        legacy.pop("kernel_release")
+        legacy.pop("proc_mount_tree")
+        self.assertIsNotNone(PROFILE.normalize_workspace_child_state(legacy))
+        self.assertIsNone(PROFILE.normalize_workspace_child_state(child_state))
 
     def test_workspace_journal_normalizes_unrecognized_filesystem_names(self):
         child_state = self.workspace_child_state()

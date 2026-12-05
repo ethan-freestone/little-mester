@@ -80,11 +80,15 @@ WORKSPACE_BOOTSTRAP_OPERATIONS = {
 }
 WORKSPACE_CHILD_ROOT_FIELDS = frozenset((
     "namespaces", "status", "uid_map", "gid_map", "setgroups",
-    "security_label", "mounts", "diagnostics",
+    "security_label", "mounts", "diagnostics", "kernel_release",
+    "proc_mount_tree",
 ))
-WORKSPACE_CHILD_STATE_FIELDS = frozenset((
+WORKSPACE_CHILD_BASE_STATE_FIELDS = frozenset((
     "namespaces", "status", "uid_map", "gid_map", "setgroups",
     "security_label", "mounts",
+))
+WORKSPACE_CHILD_STATE_FIELDS = WORKSPACE_CHILD_BASE_STATE_FIELDS | frozenset((
+    "kernel_release", "proc_mount_tree",
 ))
 WORKSPACE_NAMESPACE_NAMES = frozenset(("user", "mnt", "pid", "net"))
 WORKSPACE_STATUS_FIELDS = frozenset((
@@ -106,6 +110,19 @@ WORKSPACE_FILESYSTEMS = frozenset((
 WORKSPACE_MOUNT_PROPAGATION = frozenset((
     "shared", "master", "propagate_from", "unbindable",
 ))
+WORKSPACE_PROC_MOUNT_LOCATIONS = frozenset((
+    "proc-root", "proc-sys", "proc-sysrq-trigger", "proc-irq", "proc-bus",
+    "proc-fs", "other-proc-descendant",
+))
+WORKSPACE_PROC_TREE_UNAVAILABLE_REASONS = frozenset((
+    "read-failed", "oversized", "malformed", "budget-exceeded",
+))
+WORKSPACE_KERNEL_RELEASE_REASONS = frozenset(("read-failed", "invalid"))
+WORKSPACE_KERNEL_RELEASE_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}\Z")
+WORKSPACE_PROC_TREE_MAX_ENTRIES = 8
+WORKSPACE_PROC_TREE_MAX_MATCHED = 16384
+WORKSPACE_PROC_TREE_MAX_BYTES = 2048
+WORKSPACE_CHILD_STATE_MAX_BYTES = 4096
 WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = frozenset((
     "unavailable", "UNAVAILABLE", "invalid", "OVERSIZED",
     *errno.errorcode.values(),
@@ -1981,6 +1998,124 @@ def _workspace_mount_entries(value):
     return entries
 
 
+def _workspace_kernel_release(value):
+    if type(value) is not dict:
+        return None
+    state = value.get("state")
+    if state == "available":
+        if (set(value) != {"state", "value"}
+                or not isinstance(value["value"], str)
+                or WORKSPACE_KERNEL_RELEASE_RE.fullmatch(value["value"]) is None):
+            return None
+        return {"state": "available", "value": value["value"]}
+    if (state == "unavailable" and set(value) == {"state", "reason"}
+            and isinstance(value["reason"], str)
+            and value["reason"] in WORKSPACE_KERNEL_RELEASE_REASONS):
+        return {"state": "unavailable", "reason": value["reason"]}
+    return None
+
+
+def _workspace_proc_mount_tree(value):
+    if type(value) is not dict:
+        return None
+    state = value.get("state")
+    if state == "unavailable":
+        if (set(value) != {"state", "reason"}
+                or not isinstance(value["reason"], str)
+                or value["reason"] not in WORKSPACE_PROC_TREE_UNAVAILABLE_REASONS):
+            return None
+        return {"state": "unavailable", "reason": value["reason"]}
+    if state != "available" or set(value) != {
+            "state", "selection_complete", "matched_entries", "omitted_entries", "entries"}:
+        return None
+    if len(json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")) \
+            > WORKSPACE_PROC_TREE_MAX_BYTES:
+        return None
+
+    complete = value["selection_complete"]
+    matched = value["matched_entries"]
+    omitted = value["omitted_entries"]
+    raw_entries = value["entries"]
+    if (type(complete) is not bool or type(matched) is not int or type(omitted) is not int
+            or not 0 <= matched <= WORKSPACE_PROC_TREE_MAX_MATCHED
+            or not 0 <= omitted <= WORKSPACE_PROC_TREE_MAX_MATCHED
+            or type(raw_entries) is not list
+            or len(raw_entries) > WORKSPACE_PROC_TREE_MAX_ENTRIES
+            or matched != len(raw_entries) + omitted
+            or complete != (omitted == 0)):
+        return None
+
+    normalized_entries = []
+    seen_mount_ids = set()
+    required_fields = {
+        "mount_id", "parent_mount_id", "device", "location", "filesystem",
+        "root_is_slash", "read_only", "nosuid", "nodev", "noexec",
+        "super_read_only", "propagation",
+    }
+    for entry in raw_entries:
+        if type(entry) is not dict or set(entry) != required_fields:
+            return None
+        mount_id = entry["mount_id"]
+        parent_mount_id = entry["parent_mount_id"]
+        device = entry["device"]
+        if (not isinstance(mount_id, str)
+                or re.fullmatch(r"[0-9]{1,20}", mount_id) is None
+                or not isinstance(parent_mount_id, str)
+                or re.fullmatch(r"[0-9]{1,20}", parent_mount_id) is None):
+            return None
+        mount_number = int(mount_id)
+        parent_number = int(parent_mount_id)
+        if (mount_number == 0 or mount_number > 2**64 - 1
+                or parent_number > 2**64 - 1):
+            return None
+        normalized_mount_id = str(mount_number)
+        if normalized_mount_id in seen_mount_ids:
+            return None
+        seen_mount_ids.add(normalized_mount_id)
+
+        device_match = re.fullmatch(r"([0-9]{1,20}):([0-9]{1,20})", device) \
+            if isinstance(device, str) else None
+        if (device_match is None
+                or any(int(part) > 2**64 - 1 for part in device_match.groups())):
+            return None
+        filesystem = entry["filesystem"]
+        location = entry["location"]
+        propagation = entry["propagation"]
+        if (not isinstance(filesystem, str)
+                or (filesystem not in WORKSPACE_FILESYSTEMS and filesystem != "unknown")
+                or not isinstance(location, str)
+                or location not in WORKSPACE_PROC_MOUNT_LOCATIONS
+                or type(entry["root_is_slash"]) is not bool
+                or any(type(entry[name]) is not bool for name in (
+                    "read_only", "nosuid", "nodev", "noexec", "super_read_only"))
+                or type(propagation) is not list or len(propagation) > 4
+                or any(not isinstance(item, str) or item not in WORKSPACE_MOUNT_PROPAGATION
+                       for item in propagation)
+                or len(set(propagation)) != len(propagation)):
+            return None
+        normalized_entries.append({
+            "mount_id": normalized_mount_id,
+            "parent_mount_id": str(parent_number),
+            "device": ":".join(str(int(part)) for part in device_match.groups()),
+            "location": location,
+            "filesystem": filesystem,
+            "root_is_slash": entry["root_is_slash"],
+            "read_only": entry["read_only"],
+            "nosuid": entry["nosuid"],
+            "nodev": entry["nodev"],
+            "noexec": entry["noexec"],
+            "super_read_only": entry["super_read_only"],
+            "propagation": sorted(propagation),
+        })
+    return {
+        "state": "available",
+        "selection_complete": complete,
+        "matched_entries": matched,
+        "omitted_entries": omitted,
+        "entries": normalized_entries,
+    }
+
+
 def normalize_workspace_child_state(value) -> dict[str, object] | None:
     """Validate and project child diagnostics to a path-free allowlisted shape."""
     if type(value) is not dict or not set(value).issubset(WORKSPACE_CHILD_ROOT_FIELDS):
@@ -1990,7 +2125,8 @@ def normalize_workspace_child_state(value) -> dict[str, object] | None:
                 "unavailable", "bounded-state-exceeded"):
             return None
         return {"diagnostics": "unavailable"}
-    if set(value) != WORKSPACE_CHILD_STATE_FIELDS:
+    if (not WORKSPACE_CHILD_BASE_STATE_FIELDS.issubset(value)
+            or not set(value).issubset(WORKSPACE_CHILD_STATE_FIELDS)):
         return None
 
     normalized: dict[str, object] = {}
@@ -2073,6 +2209,22 @@ def normalize_workspace_child_state(value) -> dict[str, object] | None:
                 return None
             safe_mounts[target] = entries
         normalized["mounts"] = safe_mounts
+
+    if "kernel_release" in value:
+        kernel_release = _workspace_kernel_release(value["kernel_release"])
+        if kernel_release is None:
+            return None
+        normalized["kernel_release"] = kernel_release
+
+    if "proc_mount_tree" in value:
+        proc_mount_tree = _workspace_proc_mount_tree(value["proc_mount_tree"])
+        if proc_mount_tree is None:
+            return None
+        normalized["proc_mount_tree"] = proc_mount_tree
+
+    if len(json.dumps(normalized, separators=(",", ":"), ensure_ascii=True).encode("ascii")) \
+            > WORKSPACE_CHILD_STATE_MAX_BYTES:
+        return None
 
     return normalized or None
 

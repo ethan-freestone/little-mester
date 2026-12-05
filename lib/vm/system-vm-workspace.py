@@ -63,6 +63,10 @@ MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 LISTENER_FD = 64
 BOOTSTRAP_DIAGNOSTIC_LIMIT = 4096
+BOOTSTRAP_PROC_TREE_LIMIT = 2048
+BOOTSTRAP_PROC_TREE_ENTRIES = 8
+BOOTSTRAP_PROC_TREE_MAX_MATCHED = 16384
+BOOTSTRAP_KERNEL_RELEASE_LIMIT = 128
 # Filesystem types useful in bounded mount diagnostics. Anything else is
 # normalized so mountinfo cannot smuggle arbitrary text into failure logs.
 BOOTSTRAP_FILESYSTEMS = frozenset((
@@ -1161,6 +1165,170 @@ def _bounded_proc_text(path: pathlib.Path, limit: int) -> tuple[str | None, str 
     return payload.decode("ascii", "replace"), None
 
 
+def _bootstrap_kernel_release() -> dict[str, str]:
+    """Return only a bounded, low-sensitivity kernel release identifier."""
+    try:
+        release = os.uname().release
+    except (AttributeError, OSError, ValueError):
+        return {"state": "unavailable", "reason": "read-failed"}
+    if (not isinstance(release, str) or not 1 <= len(release) <= BOOTSTRAP_KERNEL_RELEASE_LIMIT
+            or re.fullmatch(r"[A-Za-z0-9._+-]+", release) is None):
+        return {"state": "unavailable", "reason": "invalid"}
+    return {"state": "available", "value": release}
+
+
+def _bootstrap_proc_mount_tree(mount_text: str | None,
+                               mount_error: str | None) -> dict[str, object]:
+    """Project only bounded mount metadata for /proc and its descendants."""
+    if mount_error:
+        reason = "oversized" if mount_error == "OVERSIZED" else "read-failed"
+        return {"state": "unavailable", "reason": reason}
+    if not isinstance(mount_text, str) or not mount_text:
+        return {"state": "unavailable", "reason": "malformed"}
+
+    fixed_locations = {
+        "/proc": ("proc-root", 0),
+        "/proc/sys": ("proc-sys", 1),
+        "/proc/sysrq-trigger": ("proc-sysrq-trigger", 2),
+        "/proc/irq": ("proc-irq", 3),
+        "/proc/bus": ("proc-bus", 4),
+        "/proc/fs": ("proc-fs", 5),
+    }
+    escape_re = re.compile(r"\\(040|011|012|134)")
+    invalid_escape_re = re.compile(r"\\(?!040|011|012|134)")
+
+    def unescape_mount_field(raw: str) -> str | None:
+        if invalid_escape_re.search(raw):
+            return None
+        if "\\" not in raw:
+            return raw
+        return escape_re.sub(lambda match: {
+            "040": " ", "011": "\t", "012": "\n", "134": "\\",
+        }[match.group(1)], raw)
+
+    def option_tokens(raw: str) -> list[str] | None:
+        tokens = raw.split(",")
+        # Option values and mount sources are opaque and never copied to output.
+        # In particular, procfs may replace non-ASCII bytes while decoding; that
+        # must not make an unrelated valid mount invalidate the /proc projection.
+        if not tokens or any(not token for token in tokens):
+            return None
+        return tokens
+
+    def parse_id(raw: str, *, nonzero: bool) -> str | None:
+        if re.fullmatch(r"[0-9]{1,20}", raw) is None:
+            return None
+        number = int(raw)
+        if number > 2**64 - 1 or (nonzero and number == 0):
+            return None
+        return str(number)
+
+    entries: list[tuple[int, int, dict[str, object]]] = []
+    seen_mount_ids: set[str] = set()
+    matched = 0
+    lines = mount_text.splitlines()
+    if not lines:
+        return {"state": "unavailable", "reason": "malformed"}
+
+    for line_index, line in enumerate(lines):
+        fields = line.split()
+        if len(fields) < 10:
+            return {"state": "unavailable", "reason": "malformed"}
+        # Only the first delimiter after the six mandatory pre-separator fields
+        # is structural. A mount source is opaque and may itself be exactly "-".
+        try:
+            separator = fields.index("-", 6)
+        except ValueError:
+            return {"state": "unavailable", "reason": "malformed"}
+        if separator < 6 or separator + 4 != len(fields):
+            return {"state": "unavailable", "reason": "malformed"}
+
+        mount_id = parse_id(fields[0], nonzero=True)
+        parent_mount_id = parse_id(fields[1], nonzero=False)
+        device_match = re.fullmatch(r"([0-9]{1,20}):([0-9]{1,20})", fields[2])
+        if (mount_id is None or parent_mount_id is None or device_match is None
+                or any(int(component) > 2**64 - 1 for component in device_match.groups())
+                or mount_id in seen_mount_ids):
+            return {"state": "unavailable", "reason": "malformed"}
+        seen_mount_ids.add(mount_id)
+
+        root = unescape_mount_field(fields[3])
+        mountpoint = unescape_mount_field(fields[4])
+        if (root is None or mountpoint is None or not root.startswith("/")
+                or not mountpoint.startswith("/")):
+            return {"state": "unavailable", "reason": "malformed"}
+
+        mount_options = option_tokens(fields[5])
+        super_options = option_tokens(fields[separator + 3])
+        filesystem = fields[separator + 1]
+        source = fields[separator + 2]
+        if mount_options is None or super_options is None or not filesystem or not source:
+            return {"state": "unavailable", "reason": "malformed"}
+
+        propagation: set[str] = set()
+        for optional in fields[6:separator]:
+            prefix, marker, value = optional.partition(":")
+            if prefix in ("shared", "master", "propagate_from"):
+                if (not marker or re.fullmatch(r"[0-9]{1,20}", value) is None
+                        or int(value) > 2**64 - 1):
+                    return {"state": "unavailable", "reason": "malformed"}
+                propagation.add(prefix)
+            elif optional == "unbindable":
+                propagation.add("unbindable")
+
+        location = fixed_locations.get(mountpoint)
+        if location is None and not mountpoint.startswith("/proc/"):
+            continue
+        if location is None:
+            location_name, priority = "other-proc-descendant", 6
+        else:
+            location_name, priority = location
+        matched += 1
+        if matched > BOOTSTRAP_PROC_TREE_MAX_MATCHED:
+            return {"state": "unavailable", "reason": "oversized"}
+        normalized_filesystem = (
+            filesystem if filesystem in BOOTSTRAP_FILESYSTEMS else "unknown")
+        entries.append((priority, line_index, {
+            "mount_id": mount_id,
+            "parent_mount_id": parent_mount_id,
+            "device": ":".join(str(int(part)) for part in device_match.groups()),
+            "location": location_name,
+            "filesystem": normalized_filesystem,
+            "root_is_slash": root == "/",
+            "read_only": "ro" in mount_options,
+            "nosuid": "nosuid" in mount_options,
+            "nodev": "nodev" in mount_options,
+            "noexec": "noexec" in mount_options,
+            "super_read_only": "ro" in super_options,
+            "propagation": sorted(propagation),
+        }))
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    retained = [entry for _priority, _line, entry in entries[:BOOTSTRAP_PROC_TREE_ENTRIES]]
+    omitted = matched - len(retained)
+
+    def tree_value() -> dict[str, object]:
+        return {
+            "state": "available",
+            "selection_complete": omitted == 0,
+            "matched_entries": matched,
+            "omitted_entries": omitted,
+            "entries": retained,
+        }
+
+    tree = tree_value()
+    while (retained and len(json.dumps(tree, separators=(",", ":"),
+                                     ensure_ascii=True).encode("ascii"))
+           > BOOTSTRAP_PROC_TREE_LIMIT):
+        retained.pop()
+        omitted = matched - len(retained)
+        tree = tree_value()
+    if len(json.dumps(tree, separators=(",", ":"), ensure_ascii=True).encode("ascii")) \
+            > BOOTSTRAP_PROC_TREE_LIMIT:
+        return {"state": "unavailable", "reason": "budget-exceeded"}
+    return tree
+
+
 def _bootstrap_failure_state() -> dict:
     """Return bounded namespace/security/mount evidence without host path disclosure."""
     state: dict[str, object] = {"namespaces": {}}
@@ -1274,7 +1442,24 @@ def _bootstrap_failure_state() -> dict:
             label: entries if entries else "not-mounted"
             for label, entries in found.items()
         }
+
+    # Keep this evidence on the existing failure-only path. If the legacy
+    # namespace snapshot is already close to its aggregate cap, omit optional
+    # additions rather than dropping or truncating existing evidence.
+    state["kernel_release"] = _bootstrap_kernel_release()
+    state["proc_mount_tree"] = _bootstrap_proc_mount_tree(mount_text, mount_error)
     encoded_length = len(json.dumps(state, separators=(",", ":")).encode("ascii", "replace"))
+    if encoded_length > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+        state["proc_mount_tree"] = {"state": "unavailable", "reason": "budget-exceeded"}
+        encoded_length = len(json.dumps(state, separators=(",", ":")).encode("ascii", "replace"))
+    if encoded_length > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+        # Keep the topology field's explicit unavailable classification before
+        # dropping the smaller, independently useful kernel release value.
+        state.pop("kernel_release", None)
+        encoded_length = len(json.dumps(state, separators=(",", ":")).encode("ascii", "replace"))
+    if encoded_length > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+        state.pop("proc_mount_tree", None)
+        encoded_length = len(json.dumps(state, separators=(",", ":")).encode("ascii", "replace"))
     if encoded_length > BOOTSTRAP_DIAGNOSTIC_LIMIT:
         return {"diagnostics": "bounded-state-exceeded"}
     return state

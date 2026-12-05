@@ -581,6 +581,187 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
         self.assertEqual(assigned["filesystem"], "unknown")
         self.assertNotIn("private-command", json.dumps(state, sort_keys=True))
 
+    def test_proc_mount_tree_retains_bounded_topology_and_redacts_mount_strings(self):
+        mountinfo = (
+            "1 0 0:1 / / rw,relatime - rootfs rootfs rw\n"
+            "10 1 0:42 / /proc rw,nosuid,nodev,noexec - proc proc rw,nosuid,nodev,noexec\n"
+            "11 10 0:42 /sys /proc/sys ro,nosuid,nodev,noexec - proc /proc/sys rw\n"
+            "12 11 0:42 / /proc/sysrq-trigger rw,nosuid,nodev,noexec "
+            "- proc proc rw\n"
+            "13 10 0:42 /private/root /proc/private-descendant rw "
+            "- private-fs /private/source rw,secret=/private/option\n")
+        proc_files = {
+            "/proc/self/status": "NoNewPrivs:\t1\nSeccomp:\t2\n",
+            "/proc/self/uid_map": "0 901 1\n",
+            "/proc/self/gid_map": "0 902 1\n",
+            "/proc/self/setgroups": "allow\n",
+            "/proc/self/attr/current": "unconfined\n",
+            "/proc/self/mountinfo": mountinfo,
+        }
+        namespaces = {name: f"{name}:[{index}]" for index, name in enumerate(
+            ("user", "mnt", "pid", "net"), 100)}
+
+        def open_proc(path, *_args, **_kwargs):
+            return io.BytesIO(proc_files[str(path)].encode("ascii"))
+
+        with (mock.patch.object(pathlib.Path, "open", autospec=True, side_effect=open_proc),
+              mock.patch.object(workspace.os, "readlink",
+                                side_effect=lambda path: namespaces[path.name]),
+              mock.patch.object(workspace.os, "uname",
+                                return_value=SimpleNamespace(release="6.8.0-test+1"))):
+            state = workspace._bootstrap_failure_state()
+
+        self.assertEqual(state["kernel_release"], {
+            "state": "available", "value": "6.8.0-test+1"})
+        tree = state["proc_mount_tree"]
+        self.assertEqual(tree["state"], "available")
+        self.assertTrue(tree["selection_complete"])
+        self.assertEqual(tree["matched_entries"], 4)
+        self.assertEqual(tree["omitted_entries"], 0)
+        entries = {entry["location"]: entry for entry in tree["entries"]}
+        self.assertEqual(entries["proc-root"]["parent_mount_id"], "1")
+        self.assertEqual(entries["proc-sys"]["parent_mount_id"], "10")
+        self.assertTrue(entries["proc-sys"]["read_only"])
+        self.assertFalse(entries["proc-sys"]["super_read_only"])
+        self.assertFalse(entries["proc-sys"]["root_is_slash"])
+        self.assertEqual(entries["other-proc-descendant"]["filesystem"], "unknown")
+        self.assertEqual(set(entries["proc-root"]), {
+            "mount_id", "parent_mount_id", "device", "location", "filesystem",
+            "root_is_slash", "read_only", "nosuid", "nodev", "noexec",
+            "super_read_only", "propagation",
+        })
+        rendered = json.dumps(state, sort_keys=True)
+        for private_value in ("/private/root", "/private/source", "/private/option",
+                              "private-descendant", "private-fs", "secret="):
+            self.assertNotIn(private_value, rendered)
+
+    def test_proc_mount_tree_classifies_unavailable_malformed_and_over_limit_input(self):
+        for text, error, reason in (
+                (None, "EACCES", "read-failed"),
+                (None, "OVERSIZED", "oversized"),
+                ("not mountinfo", None, "malformed"),
+                ("", None, "malformed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(workspace._bootstrap_proc_mount_tree(text, error), {
+                    "state": "unavailable", "reason": reason})
+
+        rows = ["1 0 0:1 / / rw - rootfs rootfs rw"]
+        rows.extend(
+            f"{index} 1 0:42 / /proc/tree-{index} ro,nosuid,nodev,noexec "
+            f"- proc proc rw" for index in range(2, 16))
+        rows.extend((
+            "20 1 0:42 /sys /proc/sys ro,nosuid,nodev,noexec - proc proc rw",
+            "21 1 0:42 / /proc rw,nosuid,nodev,noexec - proc proc rw",
+        ))
+        tree = workspace._bootstrap_proc_mount_tree("\n".join(rows), None)
+        self.assertEqual(tree["state"], "available")
+        self.assertEqual(tree["matched_entries"], 16)
+        self.assertEqual(tree["matched_entries"],
+                         len(tree["entries"]) + tree["omitted_entries"])
+        self.assertLessEqual(len(tree["entries"]), workspace.BOOTSTRAP_PROC_TREE_ENTRIES)
+        self.assertFalse(tree["selection_complete"])
+        self.assertLessEqual(
+            len(json.dumps(tree, separators=(",", ":")).encode("ascii")),
+            workspace.BOOTSTRAP_PROC_TREE_LIMIT)
+        self.assertEqual(tree["entries"][0]["location"], "proc-root")
+        self.assertEqual(tree["entries"][1]["location"], "proc-sys")
+
+    def test_unrelated_opaque_mount_fields_do_not_suppress_proc_tree_evidence(self):
+        mountinfo = (
+            "1 0 0:1 / / rw - rootfs rootfs rw\n"
+            "2 1 8:1 / /mnt rw,owner=private-option-\ufffd - ext4 - rw\n"
+            "3 1 0:42 / /proc rw - proc proc rw\n")
+        tree = workspace._bootstrap_proc_mount_tree(mountinfo, None)
+
+        self.assertEqual(tree["state"], "available")
+        self.assertTrue(tree["selection_complete"])
+        self.assertEqual([entry["location"] for entry in tree["entries"]], ["proc-root"])
+
+    def test_oversized_mountinfo_read_is_classified_without_partial_tree(self):
+        state = self.snapshot({
+            "/proc/self/mountinfo": b"x" * (256 * 1024 + 1),
+        })
+
+        self.assertEqual(state["proc_mount_tree"], {
+            "state": "unavailable", "reason": "oversized"})
+        self.assertEqual(state["mounts"], "OVERSIZED")
+
+    def test_escaped_proc_descendant_is_classified_without_emitting_its_name(self):
+        mountinfo = (
+            "1 0 0:1 / / rw - rootfs rootfs rw\n"
+            "2 1 0:42 / /proc/secret\\040leaf rw - proc /private/source rw\n")
+        tree = workspace._bootstrap_proc_mount_tree(mountinfo, None)
+        rendered = json.dumps(tree, sort_keys=True)
+
+        self.assertEqual(tree["state"], "available")
+        self.assertEqual(tree["entries"][0]["location"], "other-proc-descendant")
+        self.assertNotIn("secret", rendered)
+        self.assertNotIn("leaf", rendered)
+        self.assertNotIn("/private/source", rendered)
+
+    def test_kernel_release_invalid_or_unavailable_is_fixed_and_non_disclosing(self):
+        with mock.patch.object(workspace.os, "uname",
+                               return_value=SimpleNamespace(release="6.8 /private/build")):
+            invalid = workspace._bootstrap_kernel_release()
+        with mock.patch.object(workspace.os, "uname", side_effect=OSError("/private/error")):
+            unavailable = workspace._bootstrap_kernel_release()
+
+        self.assertEqual(invalid, {"state": "unavailable", "reason": "invalid"})
+        self.assertEqual(unavailable, {"state": "unavailable", "reason": "read-failed"})
+        self.assertNotIn("/private", json.dumps([invalid, unavailable]))
+
+    def test_kernel_release_accepts_its_full_bound_and_rejects_the_next_character(self):
+        with mock.patch.object(workspace.os, "uname",
+                               return_value=SimpleNamespace(release="x" * 128)):
+            boundary = workspace._bootstrap_kernel_release()
+        with mock.patch.object(workspace.os, "uname",
+                               return_value=SimpleNamespace(release="x" * 129)):
+            oversized = workspace._bootstrap_kernel_release()
+
+        self.assertEqual(boundary, {"state": "available", "value": "x" * 128})
+        self.assertEqual(oversized, {"state": "unavailable", "reason": "invalid"})
+
+    def test_aggregate_budget_preserves_legacy_snapshot_when_extensions_do_not_fit(self):
+        huge_namespace = {name: f"{name}:[{'7' * 850}]"
+                          for name in ("user", "mnt", "pid", "net")}
+        with mock.patch.object(workspace.os, "uname",
+                               return_value=SimpleNamespace(release="6.8.0-fixture")):
+            state = self.snapshot(namespace_targets=huge_namespace)
+        legacy = {key: value for key, value in state.items()
+                  if key not in ("kernel_release", "proc_mount_tree")}
+
+        self.assertEqual(legacy, {
+            "namespaces": {name: "7" * 850 for name in ("user", "mnt", "pid", "net")},
+            "status": {"NoNewPrivs": "1", "Seccomp": "2"},
+            "uid_map": ["0 901 1", "1000 1200 1"],
+            "gid_map": ["0 902 1", "1000 1200 1"],
+            "setgroups": "allow",
+            "security_label": "unconfined",
+            "mounts": {
+                "namespace_root": [{
+                    "mount_id": "1", "filesystem": "rootfs", "read_only": False,
+                    "propagation": [],
+                }],
+                "assigned_workspace": "not-mounted",
+                "profile_runtime": "not-mounted",
+                "default_workspace_bind": "not-mounted",
+                "default_socket_runtime": "not-mounted",
+                "minimal_root": "not-mounted",
+                "fresh_procfs_target": "not-mounted",
+                "workspace_bind_target": "not-mounted",
+            },
+        })
+        self.assertEqual(state["proc_mount_tree"], {
+            "state": "unavailable", "reason": "budget-exceeded"})
+        self.assertNotIn("kernel_release", state)
+        self.assertLessEqual(
+            len(json.dumps(state, separators=(",", ":")).encode("ascii")),
+            workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT)
+        self.assertLessEqual(
+            len(json.dumps(legacy, separators=(",", ":")).encode("ascii")),
+            workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT)
+        self.assertNotEqual(state, {"diagnostics": "bounded-state-exceeded"})
+
     def test_security_label_only_reports_fixed_classifications(self):
         for label, expected in (
                 ("/home/owner/workspace/private-profile (enforce)", "confined-enforce"),
