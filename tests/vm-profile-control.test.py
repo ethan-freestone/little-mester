@@ -31,6 +31,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXPECTED_BOOTSTRAP_CAP_NAMES = (
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
 
 
 def load(name: str, path: pathlib.Path):
@@ -1440,8 +1443,9 @@ server.close()
             proxy_uid=412, proxy_gid=413)
         policy = SimpleNamespace(
             Refused=RuntimeError,
-            BOOTSTRAP_CAP_NAMES=SYSTEM_WORKSPACE.BOOTSTRAP_CAP_NAMES,
-            build_virtiofsd_argv=SYSTEM_WORKSPACE.build_virtiofsd_argv)
+            BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES,
+            build_virtiofsd_argv=SYSTEM_WORKSPACE.build_virtiofsd_argv,
+            _systemd_bind_path=SYSTEM_WORKSPACE._systemd_bind_path)
         with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
             unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
         self.assertNotIn("RootDirectory=", unit)
@@ -1450,7 +1454,7 @@ server.close()
         self.assertNotIn("\nGroup=", unit)
         self.assertNotIn("SupplementaryGroups=", unit)
         self.assertIn("NoNewPrivileges=yes\n", unit)
-        self.assertIn("CapabilityBoundingSet=" + SYSTEM_WORKSPACE.BOOTSTRAP_CAP_NAMES + "\n", unit)
+        self.assertIn(f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}\n", unit)
         for retained_policy in (
                 "ProtectHome=yes", "ProtectSystem=strict", "ProtectKernelTunables=yes",
                 "ProtectKernelModules=yes", "ProtectControlGroups=yes",
@@ -1476,6 +1480,47 @@ server.close()
         self.assertEqual(unit.count("ExecStart="), 1)
         self.assertNotIn("/usr/bin/false", unit)
         self.assertNotIn("virtiofsd\n", unit)
+
+    def test_candidate_workspace_unit_has_distinct_explicit_recipe_and_identical_hardening(self):
+        instance = CONTROL._instance(
+            "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
+            proxy_uid=412, proxy_gid=413, workspace_path="/home/owner/workspace",
+            workspace_device=12, workspace_inode=34, workspace_mount_id=56)
+        policy = SimpleNamespace(
+            Refused=RuntimeError,
+            BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES,
+            build_virtiofsd_argv=SYSTEM_WORKSPACE.build_virtiofsd_argv,
+            _systemd_bind_path=SYSTEM_WORKSPACE._systemd_bind_path)
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            production = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
+            candidate = CONTROL._expected_candidate_workspace_unit_text(instance).decode("ascii")
+        candidate_unit = CONTROL.candidate_workspace_unit(instance)
+        self.assertEqual(candidate_unit,
+                         instance.workspace_unit.removesuffix("-workspace.service")
+                         + "-workspace-candidate.service")
+        self.assertIn(f"service workspace-candidate dev {candidate_unit}\n", candidate)
+        self.assertNotIn("service workspace dev\n", candidate)
+        self.assertIn(
+            f"service workspace-candidate-ready dev {candidate_unit}\n", candidate)
+        self.assertIn("BindPaths=/home/owner/workspace:/workspace", candidate)
+        self.assertIn(f"BindPaths={instance.workspace_runtime}:/run/profile", candidate)
+        candidate_stem = candidate_unit.removesuffix(".service")
+        production_stem = instance.workspace_unit.removesuffix(".service")
+        self.assertIn(
+            f"ReadWritePaths=/workspace /run/profile /run/{candidate_stem}-staging "
+            f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}\n", candidate)
+        self.assertIn("RuntimeDirectoryMode=0711\n", candidate)
+        self.assertIn("RuntimeDirectoryMode=0700\n", production)
+        self.assertEqual(candidate.count("RuntimeDirectoryMode="), 1)
+        self.assertNotIn(f"/run/{production_stem}-staging", candidate)
+        for policy_line in (
+                "NoNewPrivileges=yes", "CapabilityBoundingSet=" + EXPECTED_BOOTSTRAP_CAP_NAMES,
+                "ProtectHome=yes", "ProtectSystem=strict", "ProtectKernelTunables=yes",
+                "ProtectKernelModules=yes", "ProtectControlGroups=yes", "RestrictSUIDSGID=yes",
+                "LockPersonality=yes", "RestrictAddressFamilies=AF_UNIX",
+                "DevicePolicy=closed", "DeviceAllow=/dev/null r"):
+            self.assertEqual(production.count(policy_line + "\n"), 1)
+            self.assertEqual(candidate.count(policy_line + "\n"), 1)
 
     def test_workspace_socket_readiness_loads_pinned_policy_before_dropping_privileges(self):
         owner = pwd.getpwuid(os.getuid())
@@ -2357,6 +2402,83 @@ server.close()
         remove.assert_called_once_with(
             readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
         close.assert_called_once_with(73)
+
+
+class CandidateWorkspaceUnitPolicyTests(unittest.TestCase):
+    @staticmethod
+    def systemd_properties(values):
+        return subprocess.CompletedProcess(
+            [], 0, "".join(f"{key}={value}\n" for key, value in values.items()), "")
+
+    def fixture(self):
+        production_unit = "little-mester-vm-profile-0123456789ab-workspace.service"
+        instance = SimpleNamespace(kind="profile", workspace_unit=production_unit)
+        production_stem = production_unit.removesuffix(".service")
+        candidate_unit = CONTROL.candidate_workspace_unit(instance)
+        candidate_stem = candidate_unit.removesuffix(".service")
+        shared = {
+            "Type": "notify", "NotifyAccess": "all", "User": "", "Group": "",
+            "SupplementaryGroups": "", "PrivateUsers": "no",
+            "NoNewPrivileges": "yes",
+            "CapabilityBoundingSet": EXPECTED_BOOTSTRAP_CAP_NAMES,
+            "AmbientCapabilities": "", "ProtectKernelTunables": "yes",
+            "ProtectKernelModules": "yes", "ProtectControlGroups": "yes",
+            "ProtectHome": "yes", "ProtectSystem": "strict",
+            "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+            "RestrictAddressFamilies": "AF_UNIX", "DevicePolicy": "closed",
+            "DeviceAllow": "/dev/null r", "UMask": "0007",
+            "BindPaths": "/home/owner/workspace:/workspace /run/profile/runtime:/run/profile",
+            "RuntimeDirectoryMode": "0700",
+        }
+        production = dict(
+            shared, ReadWritePaths=(
+                f"/workspace /run/profile /run/{production_stem}-staging "
+                f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}"),
+            RuntimeDirectory=production_stem + "-staging")
+        candidate = dict(
+            shared, ReadWritePaths=(
+                f"/workspace /run/profile /run/{candidate_stem}-staging "
+                f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}"),
+            RuntimeDirectory=candidate_stem + "-staging", RuntimeDirectoryMode="0711")
+        return instance, candidate_unit, candidate, production
+
+    def test_candidate_effective_policy_preserves_production_staging_and_binds(self):
+        instance, candidate_unit, candidate, production = self.fixture()
+        policy = SimpleNamespace(BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES)
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL.subprocess, "run", side_effect=(
+                  self.systemd_properties(candidate), self.systemd_properties(production)))):
+            CONTROL._verify_candidate_workspace_unit_policy(candidate_unit, instance)
+
+    def test_candidate_effective_policy_rejects_production_staging_write_allowance(self):
+        instance, candidate_unit, candidate, production = self.fixture()
+        candidate["ReadWritePaths"] = production["ReadWritePaths"]
+        policy = SimpleNamespace(BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES)
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL.subprocess, "run", side_effect=(
+                  self.systemd_properties(candidate), self.systemd_properties(production))),
+              self.assertRaisesRegex(CONTROL.Refused, "staging policy differs")):
+            CONTROL._verify_candidate_workspace_unit_policy(candidate_unit, instance)
+
+    def test_candidate_effective_policy_rejects_any_runtime_mode_other_than_traversal_only(self):
+        instance, candidate_unit, candidate, production = self.fixture()
+        candidate["RuntimeDirectoryMode"] = "0700"
+        policy = SimpleNamespace(BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES)
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL.subprocess, "run", side_effect=(
+                  self.systemd_properties(candidate), self.systemd_properties(production))),
+              self.assertRaisesRegex(CONTROL.Refused, "staging policy differs")):
+            CONTROL._verify_candidate_workspace_unit_policy(candidate_unit, instance)
+
+    def test_candidate_effective_policy_rejects_changed_production_hardening(self):
+        instance, candidate_unit, candidate, production = self.fixture()
+        candidate["ProtectHome"] = "no"
+        policy = SimpleNamespace(BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES)
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL.subprocess, "run", side_effect=(
+                  self.systemd_properties(candidate), self.systemd_properties(production))),
+              self.assertRaisesRegex(CONTROL.Refused, "production hardening")):
+            CONTROL._verify_candidate_workspace_unit_policy(candidate_unit, instance)
 
 
 class ProfileResetTests(unittest.TestCase):

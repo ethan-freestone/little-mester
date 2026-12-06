@@ -7,9 +7,10 @@ after the fixed production installer has enrolled its unprivileged owner.
 
 from __future__ import annotations
 
-import hashlib
+import base64
 import errno
 import grp
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -56,8 +57,14 @@ WORKSPACE_JOURNAL_MAX_BYTES = 64 * 1024
 WORKSPACE_JOURNAL_MAX_RECORD_BYTES = 8192
 WORKSPACE_JOURNAL_TIMEOUT = 5
 WORKSPACE_JOURNAL_MAX_FAILURES = 4
+# Independently specified virtiofsd post-setup capability contract. Keep this
+# separate from the launcher constant so a policy drift fails hosted checks.
+EXPECTED_DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
+EXPECTED_BOOTSTRAP_CAPS = frozenset((
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP").split())
 PROFILE_WORKSPACE_UNIT_RE = re.compile(
-    r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service\Z")
+    r"little-mester-vm-profile-[0-9a-f]{12}-workspace(?:-candidate)?\.service\Z")
 SYSTEMD_INVOCATION_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
 WORKSPACE_FAILURE_MESSAGE_RE = re.compile(
     r"workspace namespace child refused: workspace bootstrap stage="
@@ -65,11 +72,14 @@ WORKSPACE_FAILURE_MESSAGE_RE = re.compile(
     r"errno=([0-9]{1,5}) \(([A-Z][A-Z0-9]{0,31})\); child_state=(\{.*\})\Z")
 WORKSPACE_BOOTSTRAP_OPERATIONS = {
     "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
+    "unshare-pid-mount-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWPID)",
+    "unshare-mount-network-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWNET)",
     "unshare-mount-pid-network-namespaces":
         "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
     "make-mount-tree-private": "mount",
     "bind-minimal-root": "mount",
     "mount-readonly-procfs": "mount",
+    "attach-prepared-proc": "mount",
     "bind-assigned-workspace": "mount",
     "pivot-root": "pivot_root",
     "make-old-root-slave": "mount",
@@ -1414,18 +1424,23 @@ def _profile_shutdown_progress(instance):
 
 
 def profile_workspace_process_evidence(
-        instance, workspace_path: pathlib.Path | str | None = None) -> dict[str, object]:
+        instance, workspace_path: pathlib.Path | str | None = None,
+        *, unit_name: str | None = None) -> dict[str, object]:
     """Read bounded effective-unit and live-process evidence for the workspace service."""
     properties = (
         "Type,NotifyAccess,ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
         "SupplementaryGroups,"
         "ProtectProc,ProcSubset,PrivateDevices,ProtectKernelTunables,NoNewPrivileges,"
-        "PrivateUsers,CapabilityBoundingSet,AmbientCapabilities,"
-        "TemporaryFileSystem,BindReadOnlyPaths,ExecStart"
+        "PrivateUsers,CapabilityBoundingSet,AmbientCapabilities,ProtectKernelModules,"
+        "ProtectControlGroups,ProtectHome,ProtectSystem,RestrictSUIDSGID,LockPersonality,"
+        "RestrictAddressFamilies,DevicePolicy,DeviceAllow,UMask,ReadWritePaths,BindPaths,"
+        "RuntimeDirectory,RuntimeDirectoryMode,"
+        "TemporaryFileSystem,BindReadOnlyPaths,ExecStart,ExecStartPost"
     )
+    unit_name = unit_name or instance.workspace_unit
     result = SINGLETON_CI.bounded_diagnostic_command(
         ["/usr/bin/systemctl", "show", "--no-pager",
-         f"--property={properties}", instance.workspace_unit])
+         f"--property={properties}", unit_name])
     return_code, output, truncated = result
     if return_code or truncated:
         detail = SINGLETON_CI.sanitize_diagnostic_output(output)[-1000:]
@@ -1443,7 +1458,7 @@ def profile_workspace_process_evidence(
             workspace_path = mapping.get("workspace", {}).get("path")
         except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
             workspace_path = None
-    script = r'''import errno,json,os,pathlib,sys
+    script = r'''import errno,fcntl,json,os,pathlib,sys
 pid=int(sys.argv[1]); group=sys.argv[2]; workspace=sys.argv[3]
 cg=pathlib.PurePosixPath(group)
 if not cg.is_absolute() or ".." in cg.parts: raise SystemExit("unsafe unit cgroup")
@@ -1471,9 +1486,16 @@ def record(number):
  limits=next(line.split()[3:5] for line in (proc/"limits").read_text().splitlines()
              if line.startswith("Max open files"))
  namespaces={name:os.readlink(proc/"ns"/name) for name in ("user","mnt","pid","net")}
+ pid_namespace_fd=os.open(proc/"ns"/"pid",os.O_RDONLY|os.O_CLOEXEC)
+ try:
+  owner_userns_fd=fcntl.ioctl(pid_namespace_fd,0xB701)
+  try: pid_namespace_owner_userns=os.readlink(f"/proc/self/fd/{owner_userns_fd}")
+  finally: os.close(owner_userns_fd)
+ finally: os.close(pid_namespace_fd)
  return {"pid":number,"effective_uid":uid[1],"effective_gid":gid[1],
           "root":os.readlink(proc/"root"),"root_device":info.st_dev,
-           "root_inode":info.st_ino,"argv":argv,"namespaces":namespaces,
+            "root_inode":info.st_ino,"argv":argv,"namespaces":namespaces,
+            "pid_namespace_owner_userns":pid_namespace_owner_userns,
            "uid_map":(proc/"uid_map").read_text().split(),
            "gid_map":(proc/"gid_map").read_text().split(),
            "supplementary_groups":status.get("Groups","").split(),
@@ -1493,7 +1515,8 @@ for daemon in daemons:
 workspace_id=None
 if workspace:
  info=os.stat(workspace); workspace_id=[info.st_dev,info.st_ino]
-print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace_id},
+print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace_id,
+ "host_userns":os.readlink("/proc/self/ns/user")},
  sort_keys=True,separators=(",",":")))'''
     process_result = SINGLETON_CI.bounded_diagnostic_command(
         ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
@@ -1557,9 +1580,41 @@ def profile_workspace_socket_evidence(instance) -> dict[str, object]:
     return evidence
 
 
+def verify_workspace_pid_namespace_owner(daemon: dict[str, object], host_userns: object,
+                                        order) -> None:
+    """Assert the recipe-specific PID-namespace owner without equating recipes."""
+    namespaces = daemon.get("namespaces", {})
+    owner = daemon.get("pid_namespace_owner_userns")
+    expected = WORKSPACE_POLICY.BOOTSTRAP_PID_NAMESPACE_OWNERS.get(order)
+    if expected is WORKSPACE_POLICY.PidNamespaceOwner.MAPPED_USER_NAMESPACE:
+        require(owner == namespaces.get("user"),
+                "PID namespace owner is not the mapped user namespace")
+        return
+    require(expected is WORKSPACE_POLICY.PidNamespaceOwner.INITIAL_USER_NAMESPACE
+            and owner == host_userns and owner != namespaces.get("user"),
+            "PID namespace owner does not match its reviewed recipe model")
+
+
+def report_workspace_order_production_baseline(*, succeeded: bool) -> None:
+    """Distinguish a proven production baseline from an unrun candidate path."""
+    if succeeded:
+        print("workspace_order_production=PASS pid_namespace_owner=mapped-userns",
+              flush=True)
+    else:
+        print("workspace_order_production=FAIL", flush=True)
+        print("workspace_order_candidate=NOT_EXERCISED "
+              "reason=production-baseline-failed", flush=True)
+
+
 def verify_profile_workspace_service(
-        instance, owner_uid: int, workspace_path: pathlib.Path) -> dict[str, object]:
-    evidence = profile_workspace_process_evidence(instance, workspace_path)
+        instance, owner_uid: int, workspace_path: pathlib.Path, *,
+        bootstrap_order=WORKSPACE_POLICY.BootstrapOrder.PRODUCTION,
+        unit_name: str | None = None) -> dict[str, object]:
+    if not isinstance(bootstrap_order, WORKSPACE_POLICY.BootstrapOrder):
+        bootstrap_order = WORKSPACE_POLICY.BootstrapOrder(bootstrap_order)
+    unit_name = unit_name or instance.workspace_unit
+    evidence = profile_workspace_process_evidence(
+        instance, workspace_path, unit_name=unit_name)
     unit = evidence["unit"]
     processes = evidence["process"]
     require(unit.get("User", "") in ("", "root", "0") and unit.get("Group", "") in ("", "root", "0")
@@ -1569,15 +1624,52 @@ def verify_profile_workspace_service(
     require(not unit.get("SupplementaryGroups", "").split() and not unit.get("RootDirectory", ""),
             "workspace unit retains a superseded owner/group/root-directory launcher")
     require(unit.get("ProtectKernelTunables") == "yes"
-            and unit.get("NoNewPrivileges") == "yes",
-            "effective workspace device/kernel privilege policy differs from the fixed unit")
+            and unit.get("ProtectKernelModules") == "yes"
+            and unit.get("ProtectControlGroups") == "yes"
+            and unit.get("ProtectHome") == "yes"
+            and unit.get("ProtectSystem") == "strict"
+            and unit.get("NoNewPrivileges") == "yes"
+            and unit.get("RestrictSUIDSGID") == "yes"
+            and unit.get("LockPersonality") == "yes"
+            and unit.get("RestrictAddressFamilies", "").split() == ["AF_UNIX"]
+            and unit.get("DevicePolicy") == "closed"
+            and unit.get("DeviceAllow", "").split() == ["/dev/null", "r"]
+            and unit.get("UMask") == "0007",
+            "workspace unit effective hardening differs from the fixed unit")
     require(unit.get("PrivateUsers") in ("no", "false")
             and set(unit.get("CapabilityBoundingSet", "").upper().split())
-            == set(WORKSPACE_POLICY.BOOTSTRAP_CAP_NAMES.split())
+            == EXPECTED_BOOTSTRAP_CAPS
             and not unit.get("AmbientCapabilities", "").split(),
             "workspace bootstrap capability/PrivateUsers policy differs from its renderer")
-    require("service workspace " in unit.get("ExecStart", "") and "virtiofsd" not in unit.get("ExecStart", ""),
-            "effective workspace invocation bypasses the shared bootstrap")
+    if bootstrap_order is WORKSPACE_POLICY.BootstrapOrder.PRODUCTION:
+        require("service workspace " in unit.get("ExecStart", "")
+                and "service workspace-socket-ready " in unit.get("ExecStartPost", ""),
+                "effective production workspace invocation bypasses its shared bootstrap")
+    else:
+        require("service workspace-candidate " in unit.get("ExecStart", "")
+                and "service workspace-candidate-ready " in unit.get("ExecStartPost", ""),
+                "effective candidate workspace invocation bypasses its fixed recipe")
+    require("virtiofsd" not in unit.get("ExecStart", ""),
+            "effective workspace unit bypasses the shared virtiofsd bootstrap")
+    actual_binds = set(unit.get("BindPaths", "").split())
+    expected_binds = {
+        f"{workspace_path}:/workspace:rbind",
+        f"{instance.workspace_runtime}:/run/profile:rbind",
+    }
+    require(actual_binds == expected_binds,
+            "effective workspace bind sources differ from the verified profile assignment")
+    runtime_directory = unit_name.removesuffix(".service") + "-staging"
+    expected_read_write_paths = {
+        "/workspace", "/run/profile", f"/run/{runtime_directory}",
+        str(CONTROL.CODE_LOCK), str(CONTROL.CONTROL_LOCK_ROOT),
+    }
+    expected_runtime_mode = (
+        "0711" if bootstrap_order is WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE
+        else "0700")
+    require(unit.get("RuntimeDirectory", "").split() == [runtime_directory]
+            and unit.get("RuntimeDirectoryMode") == expected_runtime_mode
+            and set(unit.get("ReadWritePaths", "").split()) == expected_read_write_paths,
+            "effective workspace staging/read-write policy differs from its fixed unit")
     workspace_identity = processes.get("workspace_identity")
     daemons = processes.get("virtiofsd", [])
     require(isinstance(workspace_identity, list) and len(workspace_identity) == 2,
@@ -1601,6 +1693,8 @@ def verify_profile_workspace_service(
             and all(value != os.readlink(f"/proc/self/ns/{name}")
                     for name, value in namespaces.items()),
             "live virtiofsd did not enter its user, mount, PID, and network namespaces")
+    verify_workspace_pid_namespace_owner(
+        daemon, processes.get("host_userns"), bootstrap_order)
     owner = pwd.getpwuid(owner_uid)
     maps = WORKSPACE_POLICY.workspace_identity_maps(
         service_uid=service.pw_uid, service_gid=service.pw_gid, owner_uid=owner_uid,
@@ -1611,7 +1705,9 @@ def verify_profile_workspace_service(
             and daemon.get("no_new_privs") is True,
             "live virtiofsd maps, supplementary groups, or no-new-privileges state differ from policy")
     caps = daemon.get("capabilities", {})
-    expected_caps = sum(1 << cap for cap in WORKSPACE_POLICY.DAEMON_CAPS)
+    require(WORKSPACE_POLICY.DAEMON_CAPS == EXPECTED_DAEMON_CAPS,
+            "launcher daemon capabilities differ from the independently specified contract")
+    expected_caps = sum(1 << cap for cap in EXPECTED_DAEMON_CAPS)
     require(caps.get("CapEff") == caps.get("CapPrm") == expected_caps
             and caps.get("CapAmb") == caps.get("CapInh") == 0
             and caps.get("CapBnd", -1) & ~expected_caps == 0 and daemon.get("seccomp") == "2",
@@ -1688,8 +1784,241 @@ with contextlib.ExitStack() as leases:
 '''
     run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-B", "-I", "-c", script,
          str(CONTROL_HELPER), instance.name, str(instance.owner_uid),
-          str(workspace), str(repository), "true" if reassign else "false"], timeout=120, capture_diagnostics=True,
-        diagnostic_stage="profile_workspace_unit_only_prepare")
+         str(workspace), str(repository), "true" if reassign else "false"], timeout=120, capture_diagnostics=True,
+         diagnostic_stage="profile_workspace_unit_only_prepare")
+
+
+def install_candidate_workspace_unit(instance) -> str:
+    """Install one disposable unit whose only delta is the explicit order recipe."""
+    unit = CONTROL.candidate_workspace_unit(instance)
+    path = pathlib.Path("/etc/systemd/system") / unit
+    assert_absent(path)
+    payload = CONTROL._expected_candidate_workspace_unit_text(instance)
+    installer = r'''import base64,os,pathlib,subprocess,sys
+path=pathlib.Path(sys.argv[1]); payload=base64.b64decode(sys.argv[2],validate=True)
+fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o644)
+try:
+ view=memoryview(payload)
+ while view:
+  count=os.write(fd,view)
+  if count<=0: raise OSError("unit write made no progress")
+  view=view[count:]
+ os.fchown(fd,0,0); os.fchmod(fd,0o644); os.fsync(fd)
+finally: os.close(fd)
+directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+try: os.fsync(directory)
+finally: os.close(directory)
+subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
+ stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+'''
+    encoded = base64.b64encode(payload).decode("ascii")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", installer,
+         str(path), encoded], timeout=20, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_unit_install")
+    return unit
+
+
+_CANDIDATE_CGROUP_CLEANUP_CHECK = r'''import importlib.machinery,importlib.util,pathlib,sys
+import json
+def check_candidate_cgroup(raw, *, module_path, mode="empty", expected=None,
+                           root_base=None, walk=None):
+ loader=importlib.machinery.SourceFileLoader("candidate_workspace_inventory",module_path)
+ spec=importlib.util.spec_from_loader(loader.name,loader)
+ if spec is None or spec.loader is None: raise SystemExit("workspace inventory helper unavailable")
+ module=importlib.util.module_from_spec(spec); sys.modules[loader.name]=module
+ spec.loader.exec_module(module)
+ options={"missing_ok":True}
+ identity_options={"missing_ok":True}
+ if root_base is not None: options["root_base"]=pathlib.Path(root_base)
+ if root_base is not None: identity_options["root_base"]=pathlib.Path(root_base)
+ if walk is not None: options["walk"]=walk
+ try:
+  if mode=="capture":
+   identity=module._cgroup_directory_identity(raw,**identity_options)
+   return {"identity":identity}
+  if mode=="verify":
+   current=module._cgroup_directory_identity(raw,**identity_options)
+   captured=expected.get("identity") if isinstance(expected,dict) else None
+   if captured is not None and (not isinstance(captured,list) or len(captured)!=2
+                                or any(type(value) is not int for value in captured)):
+    raise module.Refused("captured candidate cgroup identity is malformed")
+   if captured is None:
+    if current is not None: raise module.Refused("candidate cgroup appeared after capture")
+    return None
+   if current is None: return None
+   if list(current)!=captured: raise module.Refused("candidate cgroup identity changed")
+   members=module._cgroup_members(raw,**options)
+   if members: raise module.Refused("candidate cgroup still has processes")
+   if module._cgroup_directory_identity(raw,**identity_options)!=current:
+    raise module.Refused("candidate cgroup identity changed during verification")
+   return None
+  members=module._cgroup_members(raw,**options)
+ except module.Refused as error: raise SystemExit(str(error)) from error
+ if members: raise SystemExit("candidate cgroup still has processes")
+ return None
+if __name__=="__main__":
+ if len(sys.argv)!=5: raise SystemExit("invalid candidate cgroup cleanup input")
+ result=check_candidate_cgroup(sys.argv[3],module_path=sys.argv[1],mode=sys.argv[2],
+                               expected=json.loads(sys.argv[4]))
+ if sys.argv[2]=="capture": print(json.dumps(result,sort_keys=True,separators=(",",":")))
+'''
+
+
+def cleanup_candidate_workspace_unit(instance) -> None:
+    """Stop the candidate, prove its cgroup empty, and remove only our exact unit."""
+    unit = CONTROL.candidate_workspace_unit(instance)
+    path = pathlib.Path("/etc/systemd/system") / unit
+    info = SINGLETON_CI.protected_path_lstat(path)
+    if info is None:
+        return
+    require(stat.S_ISREG(info["mode"]) and info["uid"] == 0 and info["gid"] == 0
+            and stat.S_IMODE(info["mode"]) == 0o644 and info["nlink"] == 1,
+            "preserving candidate workspace unit with unsafe metadata")
+    mapping_path = CONTROL.MAPPING_ROOT / instance.name / "profile.json"
+    mapping_info = SINGLETON_CI.protected_path_lstat(mapping_path)
+    require(mapping_info is not None and stat.S_ISREG(mapping_info["mode"])
+            and mapping_info["uid"] == 0 and mapping_info["gid"] == 0
+            and stat.S_IMODE(mapping_info["mode"]) == 0o600
+            and mapping_info["nlink"] == 1,
+            "preserving candidate workspace unit because its protected mapping is unavailable")
+    core = CONTROL._core()
+    try:
+        mapping = json.loads(SINGLETON_CI.protected_file_bytes(
+            mapping_path, limit=1024 * 1024))
+        mapped_instance = core.instance_from_mapping(
+            mapping, expected_name=instance.name, expected_owner_uid=instance.owner_uid,
+            require_ready=True)
+    except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError,
+            core.Refused) as error:
+        raise RuntimeError(
+            "preserving candidate workspace unit because its protected mapping is invalid") from error
+    assignment = mapping.get("workspace") if isinstance(mapping, dict) else None
+    require(mapping.get("runtime", {}).get("sha") == instance.runtime_sha
+            and isinstance(assignment, dict)
+            and isinstance(mapped_instance.workspace_path, str)
+            and type(mapped_instance.workspace_device) is int
+            and type(mapped_instance.workspace_inode) is int,
+            "preserving candidate workspace unit because its protected assignment is unavailable")
+    expected = CONTROL._expected_candidate_workspace_unit_text(mapped_instance)
+    require(SINGLETON_CI.protected_file_bytes(path, limit=64 * 1024) == expected,
+            "preserving changed candidate workspace unit evidence")
+    expected_group = "/system.slice/" + unit
+    control_group = run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
+         "--property=ControlGroup", "--value", unit],
+        timeout=15, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_cgroup_capture").stdout.strip()
+    require(control_group in ("", expected_group),
+            "preserving candidate workspace unit with an unexpected cgroup path")
+    captured_group = control_group or expected_group
+    capture = run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+         _CANDIDATE_CGROUP_CLEANUP_CHECK,
+         str(REPO / "lib/vm/system-vm-workspace.py"), "capture", captured_group, "{}"],
+        timeout=15, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_cgroup_identity_capture")
+    try:
+        captured_identity = json.loads(capture.stdout)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("could not capture candidate cgroup identity") from error
+    require(isinstance(captured_identity, dict)
+            and set(captured_identity) == {"identity"}
+            and (captured_identity["identity"] is None
+                 or (isinstance(captured_identity["identity"], list)
+                     and len(captured_identity["identity"]) == 2
+                     and all(type(value) is int for value in captured_identity["identity"])
+                     and captured_identity["identity"][0] >= 0
+                     and captured_identity["identity"][1] > 0)),
+            "candidate cgroup identity capture is malformed")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", unit],
+        timeout=45, check=False, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_cleanup")
+    state = SINGLETON_CI.service_state(unit)
+    require(state.get("ActiveState") in ("inactive", "failed")
+            and state.get("MainPID") == "0",
+            "candidate workspace unit did not stop before cleanup")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+         _CANDIDATE_CGROUP_CLEANUP_CHECK,
+         str(REPO / "lib/vm/system-vm-workspace.py"), "verify", captured_group,
+         json.dumps(captured_identity, sort_keys=True, separators=(",", ":"))],
+        timeout=15, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_cgroup_cleanup")
+    remover = r'''import base64,os,pathlib,subprocess,sys
+path=pathlib.Path(sys.argv[1]); expected=base64.b64decode(sys.argv[2],validate=True)
+info=os.lstat(path)
+if not (path.is_file() and not path.is_symlink() and info.st_uid==0 and info.st_gid==0
+        and info.st_nlink==1 and (info.st_mode&0o777)==0o644):
+ raise SystemExit("preserving changed candidate unit metadata")
+fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+try:
+ opened=os.fstat(fd)
+ if (opened.st_dev,opened.st_ino)!=(info.st_dev,info.st_ino): raise SystemExit("candidate unit changed")
+ content=os.read(fd,65537)
+finally: os.close(fd)
+if content!=expected: raise SystemExit("preserving changed candidate unit contents")
+current=os.lstat(path)
+if (current.st_dev,current.st_ino)!=(info.st_dev,info.st_ino): raise SystemExit("candidate unit changed")
+os.unlink(path)
+directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+try: os.fsync(directory)
+finally: os.close(directory)
+subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
+ stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+'''
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", remover,
+         str(path), base64.b64encode(expected).decode("ascii")],
+        timeout=20, capture_diagnostics=True,
+        diagnostic_stage="profile_workspace_candidate_unit_remove")
+
+
+def qualify_candidate_workspace_order(instance, owner_uid: int,
+                                      workspace: pathlib.Path, sha: str) -> None:
+    """Compare production and candidate order on the same disposable hosted profile."""
+    global PROFILE_QUALIFICATION_PHASE
+    require(instance.runtime_sha == sha,
+            "candidate-order qualification profile differs from the verified source SHA")
+    candidate_unit = CONTROL.candidate_workspace_unit(instance)
+    candidate_path = pathlib.Path("/etc/systemd/system") / candidate_unit
+    assert_absent(candidate_path)
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_stop_production"
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.workspace_unit],
+        timeout=45, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    state = SINGLETON_CI.service_state(instance.workspace_unit)
+    require(state.get("ActiveState") in ("inactive", "failed") and state.get("MainPID") == "0",
+            "production workspace unit did not stop before candidate-order coverage")
+    prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+
+    unit = install_candidate_workspace_unit(instance)
+    try:
+        PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_start"
+        try:
+            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", unit],
+                timeout=75, capture_diagnostics=True,
+                diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+            evidence = verify_profile_workspace_service(
+                instance, owner_uid, workspace,
+                bootstrap_order=WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
+                unit_name=unit)
+        except BaseException:
+            print("workspace_order_candidate=FAIL", flush=True)
+            raise
+        print("workspace_order_candidate_effective_unit=" + json.dumps(
+            evidence["unit"], sort_keys=True, separators=(",", ":")), flush=True)
+        print("workspace_order_candidate_process=" + json.dumps(
+            evidence["process"], sort_keys=True, separators=(",", ":")), flush=True)
+        require(SINGLETON_CI.service_state(instance.workspace_unit).get("MainPID") == "0",
+                "candidate-order qualification unexpectedly restarted production workspace")
+        print("workspace_order_candidate=PASS pid_namespace_owner=initial-userns "
+              "differs_from_production=true production_pid_namespace_owner=mapped-userns "
+              "production_equivalence=false", flush=True)
+    finally:
+        PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_cleanup"
+        # The cleanup helper must capture the candidate cgroup identity before
+        # the first stop. Stopping or preparing first can let systemd replace
+        # the cgroup and erase evidence of an identity swap.
+        cleanup_candidate_workspace_unit(instance)
+        prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
 
 
 def append_last_command_diagnostics(lines: list[str]) -> None:
@@ -2417,6 +2746,11 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
     else:
         try:
             instance = CONTROL._instance(PROFILE_NAME, os.getuid(), os.environ["GITHUB_SHA"])
+            candidate_order_diagnostic = PROFILE_QUALIFICATION_PHASE.startswith(
+                "profile_workspace_candidate_order")
+            diagnostic_workspace_unit = (
+                CONTROL.candidate_workspace_unit(instance)
+                if candidate_order_diagnostic else instance.workspace_unit)
             properties = (
                 "Id,InvocationID,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
@@ -2434,13 +2768,13 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             workspace_invocation_id = None
             property_command = ["/usr/bin/systemctl", "show", "--no-pager",
                                 f"--property={properties}", instance.vm_unit,
-                                instance.proxy_unit, instance.workspace_unit,
+                                instance.proxy_unit, diagnostic_workspace_unit,
                                 instance.metrics_unit]
             try:
                 return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(
                     property_command)
                 workspace_invocation_id = workspace_unit_invocation_id_from_properties(
-                    output, instance.workspace_unit, returncode=return_code,
+                    output, diagnostic_workspace_unit, returncode=return_code,
                     truncated=truncated)
                 output = redact_workspace_identity_properties(output)
                 output = SINGLETON_CI.sanitize_diagnostic_output(output)
@@ -2454,12 +2788,12 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             # Emit the extracted, allowlisted bootstrap failure before verbose
             # unit properties and configuration, without printing it a second time.
             append_workspace_unit_journal_diagnostic(
-                lines, instance.workspace_unit, workspace_invocation_id)
+                lines, diagnostic_workspace_unit, workspace_invocation_id)
             lines.extend(property_lines)
 
             commands = (
                 ("profile-loaded-unit-files", ["/usr/bin/systemctl", "cat", "--no-pager",
-                 instance.workspace_unit]),
+                 diagnostic_workspace_unit]),
                 ("profile-virtiofs-root-manifest", ["/usr/bin/sudo", "-n", "/usr/bin/cat",
                  "/usr/lib/little-mester-vm/virtiofs-root/manifest.json"]),
                 ("ssh-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.ssh_port}"]),
@@ -2485,7 +2819,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             append_kernel_journal_diagnostic(lines)
 
             try:
-                evidence = profile_workspace_process_evidence(instance)
+                evidence = profile_workspace_process_evidence(
+                    instance, unit_name=diagnostic_workspace_unit)
                 lines.append("--- profile-workspace-process-evidence ---")
                 lines.append(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -2629,7 +2964,8 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
           "failed_restart=true reassignment=true cleanup=true", flush=True)
 
 
-def qualification(*, service_only: bool = False) -> None:
+def qualification(*, service_only: bool = False,
+                  candidate_order_only: bool = False) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     if not service_only:
         assert_kvm()
@@ -2650,6 +2986,7 @@ def qualification(*, service_only: bool = False) -> None:
         pathlib.Path("/etc/systemd/system") / instance.vm_unit,
         pathlib.Path("/etc/systemd/system") / instance.proxy_unit,
         pathlib.Path("/etc/systemd/system") / instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / CONTROL.candidate_workspace_unit(instance),
         pathlib.Path("/etc/systemd/system") / instance.metrics_unit,
         instance.workspace_dropin,
         pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_PEER_NAME,
@@ -2710,14 +3047,26 @@ def qualification(*, service_only: bool = False) -> None:
     # Run the entire remaining qualification (including Python GID fixtures) in
     # that real owner credential context, not just individual owner commands.
     preserve_environment = "GITHUB_SHA,RUNNER_TEMP"
+    enrolled_mode = _enrolled_qualification_mode(
+        service_only=service_only, candidate_order_only=candidate_order_only)
     run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
          f"--preserve-env={preserve_environment}",
          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-         *( ["--enrolled-workspace-services"] if service_only else ["--enrolled-profile"] )],
+         *enrolled_mode],
         timeout=1800)
 
 
-def qualification_enrolled(*, service_only: bool = False) -> None:
+def _enrolled_qualification_mode(*, service_only: bool,
+                                 candidate_order_only: bool) -> list[str]:
+    if candidate_order_only:
+        if not service_only:
+            raise ValueError("candidate workspace-order coverage requires service-only mode")
+        return ["--enrolled-workspace-order-candidate-only"]
+    return ["--enrolled-workspace-services"] if service_only else ["--enrolled-profile"]
+
+
+def qualification_enrolled(*, service_only: bool = False,
+                            candidate_order_only: bool = False) -> None:
     global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     sha = os.environ["GITHUB_SHA"]
     owner_uid = os.getuid()
@@ -2839,16 +3188,27 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 and qemu_before.get("MainPID") == "0",
                 "named profile QEMU was active before workspace-only qualification")
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value
-        timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
-                  ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
-                   instance.workspace_unit], timeout=60, capture_diagnostics=True)
-        standalone_evidence = verify_profile_workspace_service(instance, owner_uid, workspace)
+        try:
+            timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
+                      ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
+                       instance.workspace_unit], timeout=60, capture_diagnostics=True)
+            standalone_evidence = verify_profile_workspace_service(
+                instance, owner_uid, workspace)
+        except BaseException:
+            if candidate_order_only:
+                report_workspace_order_production_baseline(succeeded=False)
+            raise
+        if candidate_order_only:
+            report_workspace_order_production_baseline(succeeded=True)
         print("profile_workspace_unit_only_process=" + json.dumps(
             standalone_evidence["process"], sort_keys=True, separators=(",", ":")), flush=True)
         print("profile_workspace_unit_only_socket=" + json.dumps(
             standalone_evidence["socket_metadata"], sort_keys=True,
              separators=(",", ":")), flush=True)
         if service_only:
+            if candidate_order_only:
+                qualify_candidate_workspace_order(instance, owner_uid, workspace, sha)
+                return
             qualify_workspace_services_only(instance, workspace, sha, env)
             PROFILE_STARTED = False
             return
@@ -3109,6 +3469,12 @@ def main() -> int:
             cleanup_timer = STAGE_REPORTING.StageTimer()
             for name in PROFILE_QUALIFICATION_NAMES:
                 try:
+                    cleanup_candidate_workspace_unit(
+                        CONTROL._instance(name, os.getuid(), sha))
+                except BaseException as error:  # noqa: BLE001 - retain all cleanup outcomes
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    failures.append(f"{name}-candidate:{type(error).__name__}:{detail}")
+                try:
                     with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
                         cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
                 except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
@@ -3122,16 +3488,26 @@ def main() -> int:
             print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
             return 1
-    enrolled = sys.argv[1:] in (["--enrolled-profile"], ["--enrolled-workspace-services"])
-    service_only = sys.argv[1:] in (["--workspace-services-only"], ["--enrolled-workspace-services"])
+    enrolled_modes = (
+        ["--enrolled-profile"], ["--enrolled-workspace-services"],
+        ["--enrolled-workspace-order-candidate-only"])
+    candidate_order_only = sys.argv[1:] in (
+        ["--workspace-order-candidate-only"],
+        ["--enrolled-workspace-order-candidate-only"])
+    enrolled = sys.argv[1:] in enrolled_modes
+    service_only = (sys.argv[1:] in (
+        ["--workspace-services-only"], ["--enrolled-workspace-services"])
+        or candidate_order_only)
     if sys.argv[1:] and not (service_only or enrolled):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
     try:
         if enrolled:
-            qualification_enrolled(service_only=service_only)
+            qualification_enrolled(
+                service_only=service_only, candidate_order_only=candidate_order_only)
         elif service_only:
-            qualification(service_only=True)
+            qualification(service_only=True,
+                          candidate_order_only=candidate_order_only)
         else:
             qualification()
         return 0
@@ -3149,6 +3525,13 @@ def main() -> int:
         if PROFILE_STARTED:
             cleanup_timer = STAGE_REPORTING.StageTimer()
             for name in PROFILE_QUALIFICATION_NAMES:
+                try:
+                    cleanup_candidate_workspace_unit(
+                        CONTROL._instance(name, os.getuid(), sha))
+                except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
+                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                    print(f"profile_candidate_cleanup=FAIL name={name} "
+                          f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
                 try:
                     with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
                         cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)

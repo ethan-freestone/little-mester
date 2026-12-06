@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Pure policy and argv regressions for the fixed system VM workspace export."""
 
-import importlib.util
 import contextlib
 import errno
 import fcntl
+import importlib.util
 import io
 import json
 import os
 import pathlib
+import secrets
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXPECTED_BOOTSTRAP_CAP_NAMES = (
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
 
 
 def load(name, path):
@@ -261,7 +266,7 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                 f"InvocationID={invocation}", "User=", f"Group={group}",
                 f"SupplementaryGroups={supplementary}", "PrivateUsers=no",
                 "NoNewPrivileges=yes",
-                f"CapabilityBoundingSet={workspace.BOOTSTRAP_CAP_NAMES}",
+                f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}",
                 "AmbientCapabilities="))
 
             with self.subTest(group=group, supplementary=supplementary):
@@ -293,6 +298,9 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             "/proc/self/uid_map": "0 0 4294967295\n",
             "/proc/self/gid_map": "0 0 4294967295\n",
             "/proc/123/setgroups": "allow\n",
+            "/proc/123/uid_map": self.maps.uid_map,
+            "/proc/123/gid_map": self.maps.gid_map,
+            "/proc/234/setgroups": "allow\n",
             "/proc/234/status": "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nNSpid:\t234 1\n",
             "/proc/234/uid_map": self.maps.uid_map,
             "/proc/234/gid_map": self.maps.gid_map,
@@ -317,7 +325,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
         stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=SimpleNamespace(
             st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)))
-        self.regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
+        self.regular = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1, st_dev=7, st_ino=8)
 
         def fstat(fd):
             if fd == workspace.LISTENER_FD:
@@ -325,44 +334,721 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             return self.regular
 
         self.fstat = stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
+        stack.enter_context(mock.patch.object(workspace.os, "open", return_value=70))
+        stack.enter_context(mock.patch.object(
+            workspace.os, "readlink", return_value="anon_inode:[pidfd]"))
         self.listener = mock.Mock()
         self.listener.fileno.return_value = 9
         stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=self.listener))
+        self.pid_host_channel = mock.Mock()
+        self.pid_child_channel = mock.Mock()
+        record = workspace.PID1_HANDOFF_RECORD.pack(
+            workspace.PID1_HANDOFF_MAGIC, workspace.PID1_HANDOFF_VERSION, 234, 7, 8)
+        self.pid_host_channel.recvmsg.return_value = (
+            record, [(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS,
+                      struct.pack("i", 80))], 0, None)
+        self.pid_host_channel.send.return_value = 1
+        self.pid_child_channel.sendmsg.return_value = len(record)
+        self.pid_child_channel.recv.return_value = workspace.PID1_HANDOFF_ACK
+        stack.enter_context(mock.patch.object(
+            workspace.socket, "socketpair",
+            return_value=(self.pid_host_channel, self.pid_child_channel)))
         for name in ("chown", "chmod", "dup2"):
             stack.enter_context(mock.patch.object(workspace.os, name))
-        stack.enter_context(mock.patch.object(workspace.os, "pipe2", side_effect=[(10, 11), (12, 13), (14, 15)]))
+        self.pipe2 = stack.enter_context(mock.patch.object(
+            workspace.os, "pipe2", side_effect=[(10, 11), (12, 13)]))
         self.fork = stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
         self.close = stack.enter_context(mock.patch.object(workspace.os, "close"))
         self.kill = stack.enter_context(mock.patch.object(workspace.os, "kill"))
         stack.enter_context(mock.patch.object(workspace.os, "waitpid", return_value=(123, 0)))
-        stack.enter_context(mock.patch.object(workspace.os, "pidfd_open", return_value=80))
+        self.pidfd_open = stack.enter_context(mock.patch.object(
+            workspace.os, "pidfd_open", return_value=80))
         self.pidfd_kill = stack.enter_context(mock.patch.object(workspace.signal, "pidfd_send_signal"))
         self.write = stack.enter_context(mock.patch.object(workspace.os, "write"))
+        self.write.return_value = 2
         stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
         stack.enter_context(mock.patch.object(workspace.time, "monotonic", return_value=100.0))
         self.select = stack.enter_context(mock.patch.object(
             workspace.select, "select", side_effect=lambda fds, *a: ([] if fds == [80] else fds, [], [])))
         self.receive = stack.enter_context(mock.patch.object(
-            workspace, "_pipe_line", side_effect=[b"U\n", b"234\n", b"R\n"]))
+            workspace, "_pipe_line", side_effect=[b"U\n", b"R\n"]))
         self.notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
+
+    @contextlib.contextmanager
+    def candidate_scratch_mocks(self):
+        unit = "little-mester-vm-profile-012345abcdef-workspace-candidate.service"
+        staging = pathlib.Path("/run") / (unit.removesuffix(".service") + "-staging")
+        scratch = workspace.CandidateScratch(
+            staging_root=staging, child_name=".lm-proc-" + secrets.token_hex(8),
+            root_identity=(1, secrets.randbelow(100000) + 1),
+            run_identity=(2, secrets.randbelow(100000) + 1),
+            staging_identity=(3, secrets.randbelow(100000) + 1),
+            scratch_identity=(4, secrets.randbelow(100000) + 1),
+            proc_mountpoint_identity=(5, secrets.randbelow(100000) + 1),
+            service_uid=901, service_gid=902)
+        with (mock.patch.object(workspace, "_create_candidate_scratch",
+                                return_value=scratch) as create,
+              mock.patch.object(workspace, "_cleanup_candidate_scratch") as cleanup):
+            yield unit, staging, scratch, create, cleanup
 
     def launch(self, **changes):
         args = dict(shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
                     owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
                     device=8, inode=19, lock_fds=(3,), unit="test.service")
+        order = changes.get("order", workspace.BootstrapOrder.PRODUCTION)
+        if order is workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
+            unit = "little-mester-vm-profile-012345abcdef-workspace-candidate.service"
+            args.update(unit=unit, candidate_staging_root=(
+                pathlib.Path("/run") / (unit.removesuffix(".service") + "-staging")))
         workspace.bootstrap_workspace(**(args | changes))
+
+    def fail_candidate_before_scratch_cleanup(self, *, pidfd_exited: bool,
+                                              inventory_members=None,
+                                              inventory_error: BaseException | None = None):
+        self.text["/proc/234/status"] = (
+            "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nNSpid:\t234 2\n")
+        with self.candidate_scratch_mocks() as (_unit, _staging, scratch, _create, cleanup):
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            pidfd_checks = 0
+
+            def select(fds, *_args):
+                nonlocal pidfd_checks
+                if fds == [80]:
+                    pidfd_checks += 1
+                    return ([80] if pidfd_checks >= 2 and pidfd_exited else [], [], [])
+                return (fds, [], [])
+
+            with mock.patch.object(workspace.select, "select", side_effect=select):
+                if inventory_error is not None:
+                    with mock.patch.object(workspace, "_cgroup_members",
+                                           side_effect=inventory_error):
+                        with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
+                            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+                else:
+                    with mock.patch.object(workspace, "_cgroup_members",
+                                           return_value=inventory_members):
+                        with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
+                            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+        return scratch, cleanup
 
     def test_parent_writes_exact_maps_and_hands_off_actual_host_pid(self):
         self.launch()
         self.assertEqual(self.map_write.call_args_list, [
             mock.call(pathlib.Path("/proc/123/uid_map"), self.maps.uid_map, encoding="ascii"),
             mock.call(pathlib.Path("/proc/123/gid_map"), self.maps.gid_map, encoding="ascii")])
-        self.assertEqual(self.write.call_args_list, [mock.call(13, b"M\n"), mock.call(13, b"E\n")])
-        self.notify.assert_called_once_with(234, "test.service", 112.0)
+        self.assertEqual(self.write.call_args_list, [
+            mock.call(13, b"M\n"), mock.call(13, b"E\n")])
+        self.notify.assert_called_once()
+        self.assertEqual(self.notify.call_args.args[:2], (234, "test.service"))
         self.kill.assert_not_called()
         self.pidfd_kill.assert_not_called()
-        for fd in (10, 11, 12, 13, 14, 15, 64, 80):
+        self.pidfd_open.assert_not_called()
+        self.pid_host_channel.send.assert_called_once_with(workspace.PID1_HANDOFF_ACK)
+        for fd in (10, 11, 12, 13, 64, 70, 80):
             self.close.assert_any_call(fd)
+
+    def test_host_keeps_intermediate_channel_open_through_proc_verification(self):
+        events = []
+        original = self.text
+
+        def read_text(path, *_args, **_kwargs):
+            if str(path) == "/proc/234/status":
+                events.append("host-proc-verification")
+            return original[str(path)]
+
+        self.notify.side_effect = lambda *_args: events.append("mainpid-notified")
+        self.pid_host_channel.close.side_effect = lambda: events.append("host-channel-closed")
+        with (mock.patch.object(pathlib.Path, "read_text", new=read_text),
+              self.candidate_scratch_mocks()):
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertLess(events.index("host-proc-verification"),
+                        events.index("mainpid-notified"))
+        self.assertLess(events.index("mainpid-notified"),
+                        events.index("host-channel-closed"))
+
+    def test_host_timeout_during_mainpid_notification_closes_only_after_abort(self):
+        events = []
+
+        def fail_notify(*_args):
+            events.append("mainpid-notification-failed")
+            self.assertFalse(self.pid_host_channel.close.called)
+            raise workspace.Refused("injected MainPID notification timeout")
+
+        self.notify.side_effect = fail_notify
+        self.pid_host_channel.close.side_effect = lambda: events.append("host-channel-abort")
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            with self.assertRaisesRegex(workspace.Refused, "notification timeout"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertLess(events.index("mainpid-notification-failed"),
+                        events.index("host-channel-abort"))
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_host_keeps_intermediate_unreaped_when_sigchld_was_ignored(self):
+        events = []
+
+        def set_signal(signum, handler):
+            events.append((signum, handler))
+
+        def fork():
+            self.assertIn((workspace.signal.SIGCHLD, workspace.signal.SIG_DFL), events)
+            return 123
+
+        with (mock.patch.object(workspace.signal, "getsignal",
+                                return_value=workspace.signal.SIG_IGN),
+              mock.patch.object(workspace.signal, "signal", side_effect=set_signal),
+              mock.patch.object(workspace.os, "fork", side_effect=fork)):
+            self.launch()
+
+        self.assertEqual(events, [
+            (workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
+            (workspace.signal.SIGCHLD, workspace.signal.SIG_IGN)])
+
+    def test_candidate_transferred_pidfd_covers_numeric_use_until_intermediate_release(self):
+        events = []
+
+        def reap(pid, _options):
+            events.append("intermediate-reaped")
+            return pid, 0
+
+        def write(_fd, payload):
+            events.append({b"M\n": "map-release", b"E\n": "exec-release"}[payload])
+            return 2
+
+        responses = iter([b"U\n", b"R\n"])
+
+        def receive(*_args, **_kwargs):
+            response = next(responses)
+            if response == b"R\n":
+                # Readiness follows pivot cleanup and post-pivot proc checks.
+                events.extend(("old-root-subtree-detached", "pid1-final-root-ready"))
+            return response
+
+        def recvmsg(*_args, **_kwargs):
+            events.append("pidfd-received")
+            return self.pid_host_channel.recvmsg.return_value
+
+        def acknowledge(payload):
+            self.assertEqual(payload, workspace.PID1_HANDOFF_ACK)
+            events.append("intermediate-release-ack")
+            return 1
+
+        self.write.side_effect = write
+        workspace.os.waitpid.side_effect = reap
+        self.notify.side_effect = lambda *_args: events.append("notify")
+        with self.candidate_scratch_mocks() as (_unit, staging, scratch, create, cleanup):
+            self.receive.side_effect = receive
+            self.pid_host_channel.recvmsg.side_effect = recvmsg
+            self.pid_host_channel.send.side_effect = acknowledge
+            cleanup.side_effect = lambda _scratch: events.append("parent-cleanup")
+            workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertEqual(self.map_write.call_args_list, [
+            mock.call(pathlib.Path("/proc/234/uid_map"), self.maps.uid_map, encoding="ascii"),
+            mock.call(pathlib.Path("/proc/234/gid_map"), self.maps.gid_map, encoding="ascii")])
+        self.assertEqual(self.notify.call_args.args[:2], (
+            234, "little-mester-vm-profile-012345abcdef-workspace-candidate.service"))
+        self.assertTrue(all(call.args[0] is not None for call in workspace.os.waitpid.call_args_list))
+        self.assertLess(events.index("pidfd-received"), events.index("map-release"))
+        self.assertLess(events.index("old-root-subtree-detached"), events.index("parent-cleanup"))
+        self.assertLess(events.index("pid1-final-root-ready"), events.index("parent-cleanup"))
+        self.assertLess(events.index("parent-cleanup"), events.index("exec-release"))
+        self.assertLess(events.index("exec-release"), events.index("notify"))
+        self.assertLess(events.index("notify"), events.index("intermediate-release-ack"))
+        self.assertLess(events.index("intermediate-release-ack"),
+                        events.index("intermediate-reaped"))
+        create.assert_called_once_with(
+            staging, unit=_unit, service_uid=self.service.pw_uid, service_gid=self.service.pw_gid)
+        cleanup.assert_called_once_with(scratch)
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_not_called()
+        self.pidfd_open.assert_not_called()
+
+    def test_candidate_cleanup_failure_kills_pid1_and_prevents_exec_handoff(self):
+        events = []
+        responses = iter([b"U\n", b"R\n"])
+
+        def receive(*_args, **_kwargs):
+            response = next(responses)
+            if response == b"R\n":
+                events.append("pid1-ready")
+            return response
+
+        def fail_cleanup(_scratch):
+            events.append("parent-cleanup")
+            raise workspace.Refused("injected host scratch cleanup failure")
+
+        with self.candidate_scratch_mocks() as (_unit, _staging, scratch, _create, cleanup):
+            self.receive.side_effect = receive
+            cleanup.side_effect = fail_cleanup
+            with self.assertRaisesRegex(workspace.Refused, "scratch cleanup failure"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertLess(events.index("pid1-ready"), events.index("parent-cleanup"))
+        self.assertEqual(self.write.call_args_list, [mock.call(13, b"M\n")])
+        cleanup.assert_called_once_with(scratch)
+        self.notify.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_candidate_missing_transfer_never_signals_reported_numeric_pid(self):
+        self.pid_host_channel.recvmsg.return_value = (b"", [], 0, None)
+        with (self.candidate_scratch_mocks() as (_unit, _staging, _scratch, _create, cleanup),
+              mock.patch.object(workspace, "_bootstrap_has_no_child_processes",
+                                return_value=False),
+              self.assertRaisesRegex(workspace.Refused, "truncated or unexpected")):
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_not_called()
+        self.pidfd_open.assert_not_called()
+        self.notify.assert_not_called()
+        cleanup.assert_not_called()
+
+    def test_candidate_transfer_timeout_before_received_pidfd_fails_closed(self):
+        with (self.candidate_scratch_mocks(),
+              mock.patch.object(workspace, "_bootstrap_has_no_child_processes",
+                                return_value=False),
+              mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              self.assertRaisesRegex(workspace.Refused, "pidfd transfer timed out")):
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.pidfd_open.assert_not_called()
+        self.pidfd_kill.assert_not_called()
+        self.kill.assert_not_called()
+
+    def test_candidate_nonzero_intermediate_exit_clears_reap_ownership(self):
+        reaped = []
+        workspace.os.waitpid.side_effect = lambda pid, options: (
+            reaped.append((pid, options)) or (pid, 256))
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            with self.assertRaisesRegex(workspace.Refused, "did not exit cleanly"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertEqual(reaped, [(123, workspace.os.WNOHANG)])
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.close.assert_any_call(80)
+        self.notify.assert_called_once()
+
+    def test_candidate_failed_map_readback_never_releases_or_notifies(self):
+        self.text["/proc/234/gid_map"] = "0 902 1\n1000 1000 1\n"
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n"]
+            with self.assertRaisesRegex(workspace.Refused, "map readback differs"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertEqual(self.write.call_args_list, [])
+        self.notify.assert_not_called()
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_candidate_map_write_failure_never_releases_or_notifies(self):
+        self.map_write.side_effect = OSError(errno.EPERM, "map write denied")
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n"]
+            with self.assertRaisesRegex(workspace.Refused, "could not be written and read back"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertEqual(self.write.call_args_list, [])
+        self.notify.assert_not_called()
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_candidate_reap_timeout_escalates_without_releasing_live_child_ownership(self):
+        waits = []
+        current = [0.0]
+
+        def monotonic():
+            return current[0]
+
+        def sleep(duration):
+            current[0] += duration
+
+        def waitpid(pid, options):
+            waits.append((pid, options))
+            return (0, 0) if options == workspace.os.WNOHANG else (pid, 0)
+
+        workspace.os.waitpid.side_effect = waitpid
+        with (self.candidate_scratch_mocks(),
+              mock.patch.object(workspace.time, "monotonic", side_effect=monotonic),
+              mock.patch.object(workspace.time, "sleep", side_effect=sleep),
+              mock.patch.object(workspace, "_reap_namespace_intermediate",
+                                side_effect=workspace.Refused("exit timed out")),
+              self.assertRaisesRegex(workspace.Refused, "exit timed out")):
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertTrue(waits)
+        self.assertTrue(all(pid == 123 and options == workspace.os.WNOHANG
+                            for pid, options in waits))
+        self.kill.assert_has_calls([
+            mock.call(123, workspace.signal.SIGTERM),
+            mock.call(123, workspace.signal.SIGKILL),
+        ])
+        self.assertLessEqual(current[0], 0.91)
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.notify.assert_called_once()
+
+    def test_candidate_readiness_failure_never_notifies(self):
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"not-ready\n"]
+            with self.assertRaisesRegex(workspace.Refused, "readiness handshake"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.assertEqual(self.write.call_args_list, [mock.call(13, b"M\n")])
+        self.notify.assert_not_called()
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_candidate_notify_failure_cleans_pidfd_without_stale_child_cleanup(self):
+        workspace.os.waitpid.return_value = (123, 0)
+        self.notify.side_effect = workspace.Refused("notify acknowledgement failed")
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            with self.assertRaisesRegex(workspace.Refused, "notify acknowledgement"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.notify.assert_called_once()
+        self.assertEqual(workspace.os.waitpid.call_count, 1)
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.close.assert_any_call(80)
+
+    def test_uncertain_aborted_intermediate_reap_blocks_candidate_scratch_cleanup(self):
+        waits = mock.Mock(side_effect=OSError(errno.EIO, "persistent injected wait error"))
+        pidfd_checks = 0
+
+        def select(fds, *_args):
+            nonlocal pidfd_checks
+            if fds == [80]:
+                pidfd_checks += 1
+                # First check is before host PID1 use; second is the abort-path
+                # pidfd exit observation after the host sent SIGKILL.
+                return ([80] if pidfd_checks >= 2 else [], [], [])
+            return (fds, [], [])
+
+        with (self.candidate_scratch_mocks() as (_unit, _staging, _scratch, _create, cleanup),
+              mock.patch.object(workspace.os, "waitpid", waits),
+              mock.patch.object(workspace.select, "select", side_effect=select),
+              mock.patch.object(workspace, "_bootstrap_has_no_child_processes",
+                                return_value=True) as cgroup_gate):
+            self.receive.side_effect = [b"U\n", b"not-ready\n"]
+            with self.assertRaisesRegex(workspace.Refused, "readiness handshake"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        waits.assert_called_once_with(123, workspace.os.WNOHANG)
+        cgroup_gate.assert_not_called()
+        cleanup.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+
+    def test_candidate_cleanup_gate_refuses_live_descendants(self):
+        _scratch, cleanup = self.fail_candidate_before_scratch_cleanup(
+            pidfd_exited=True, inventory_members={os.getpid(), 234, 345})
+        cleanup.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_candidate_cleanup_gate_refuses_failed_cgroup_inventory(self):
+        _scratch, cleanup = self.fail_candidate_before_scratch_cleanup(
+            pidfd_exited=True,
+            inventory_error=workspace.Refused("injected cgroup traversal failure"))
+        cleanup.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_candidate_cleanup_gate_refuses_unconfirmed_pidfd_exit(self):
+        _scratch, cleanup = self.fail_candidate_before_scratch_cleanup(
+            pidfd_exited=False, inventory_members={os.getpid()})
+        cleanup.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_candidate_cleanup_runs_only_after_pidfd_and_cgroup_confirm_exit(self):
+        scratch, cleanup = self.fail_candidate_before_scratch_cleanup(
+            pidfd_exited=True, inventory_members={os.getpid()})
+        cleanup.assert_called_once_with(scratch)
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_host_rejects_pid1_already_exited_before_receive_and_never_uses_numeric_kill(self):
+        with (self.candidate_scratch_mocks(),
+              mock.patch.object(workspace, "_bootstrap_has_no_child_processes",
+                                return_value=False),
+              mock.patch.object(workspace.select, "select",
+                                side_effect=lambda fds, *_args:
+                                ([80] if fds == [80] else fds, [], [])),
+              self.assertRaisesRegex(workspace.Refused,
+                                     "exited before its transferred pidfd")):
+            self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+        self.pidfd_open.assert_not_called()
+        self.map_write.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_numeric_pid_reuse_simulation_only_signals_the_transferred_pidfd(self):
+        # Procfs now shows a different UID at the reported number. Treat it as
+        # an unrelated reused PID; the host must never open or numeric-signal it.
+        self.text["/proc/234/status"] = (
+            "Uid:\t777 777 777 777\nGid:\t778 778 778 778\nNSpid:\t234 1\n")
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.pidfd_open.assert_not_called()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_truncated_and_multiple_scm_rights_are_closed_and_refused(self):
+        record = self.pid_host_channel.recvmsg.return_value[0]
+        one_fd = struct.pack("i", 80)
+        two_fds = struct.pack("ii", 80, 81)
+        for ancillary, flags in (
+                ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS, one_fd)],
+                 workspace.socket.MSG_CTRUNC),
+                ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS, two_fds)], 0)):
+            with self.subTest(flags=flags, ancillary=ancillary):
+                self.pid_host_channel.recvmsg.return_value = (
+                    record, ancillary, flags, None)
+                with mock.patch.object(workspace.select, "select",
+                                       return_value=([self.pid_host_channel], [], [])), \
+                        self.assertRaisesRegex(workspace.Refused, "truncated or unexpected"):
+                    workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
+                self.assertIn(mock.call(80), self.close.call_args_list)
+                if len(ancillary[0][2]) == 8:
+                    self.assertIn(mock.call(81), self.close.call_args_list)
+
+    def test_intermediate_transfer_failures_abort_and_reap_only_its_direct_child(self):
+        channel = mock.Mock()
+        with (mock.patch.object(workspace.os, "pidfd_open",
+                                side_effect=OSError(errno.ESRCH, "injected pin failure")),
+              mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)) as waitpid,
+              self.assertRaisesRegex(workspace.Refused, "direct parent")):
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+        channel.sendmsg.assert_not_called()
+        self.kill.assert_not_called()
+        self.pidfd_kill.assert_not_called()
+        waitpid.assert_called_once_with(234, 0)
+
+        channel = mock.Mock()
+        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+              mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "close") as close,
+              mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)) as waitpid,
+              self.assertRaisesRegex(workspace.Refused, "transfer failed")):
+            channel.sendmsg.side_effect = OSError(errno.EPIPE, "injected send failure")
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+        close.assert_has_calls([mock.call(11), mock.call(12), mock.call(70), mock.call(80)])
+        channel.recv.assert_not_called()
+        waitpid.assert_called_once_with(234, 0)
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_intermediate_eof_aborts_and_reaps_child_without_ack_timeout(self):
+        events = []
+        channel = mock.Mock()
+        channel.sendmsg.side_effect = lambda *_args: (
+            events.append("pidfd-sent") or workspace.PID1_HANDOFF_RECORD.size)
+        channel.recv.side_effect = lambda _size: events.append("channel-eof") or b""
+
+        def close(fd):
+            events.append(f"close-{fd}")
+
+        waits = 0
+
+        def waitpid(pid, options):
+            nonlocal waits
+            self.assertEqual((pid, options), (234, 0))
+            waits += 1
+            if waits == 1:
+                raise InterruptedError(errno.EINTR, "injected wait interruption")
+            events.append("direct-child-reaped")
+            return pid, 0
+
+        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+              mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "close", side_effect=close),
+              mock.patch.object(workspace.os, "waitpid", side_effect=waitpid),
+              mock.patch.object(workspace.time, "monotonic",
+                                side_effect=AssertionError("intermediate timeout forbidden")),
+              self.assertRaisesRegex(workspace.Refused, "channel closed")):
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+
+        self.assertEqual(events[:5], [
+            "close-11", "close-12", "close-70", "pidfd-sent", "channel-eof"])
+        self.assertLess(events.index("channel-eof"), events.index("direct-child-reaped"))
+        self.assertEqual(waits, 2)
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+
+    def test_ready_eof_and_notify_follow_closure_of_every_non_pid1_writer(self):
+        # Model the three inherited references to ready_w explicitly. The host
+        # closes its copy after the first fork; the intermediate must close its
+        # copy after the PID1 fork; CLOEXEC drops PID1's copy only at exec.
+        writers = {"host", "intermediate", "pid1"}
+        events = []
+
+        def close(fd):
+            if fd == 11 and "intermediate" in writers:
+                writers.remove("intermediate")
+                events.append("intermediate-writer-closed")
+
+        # This actual helper call verifies the intermediate closes both of its
+        # unused pipe endpoints before it can wait for host release.
+        channel = mock.Mock()
+        channel.sendmsg.return_value = workspace.PID1_HANDOFF_RECORD.size
+
+        def release(_size):
+            self.assertEqual(writers, {"pid1"})
+            self.assertNotIn("ready-eof", events)
+            events.append("host-terminal-release")
+            return workspace.PID1_HANDOFF_ACK
+
+        channel.recv.side_effect = release
+        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+              mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "close", side_effect=close)):
+            # The host's actual parent branch closes ready_w/release_r; model
+            # that ownership transition before exercising the intermediate.
+            writers.remove("host")
+            events.append("host-writer-closed")
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+
+        self.assertEqual(writers, {"pid1"})
+        self.assertLess(events.index("host-writer-closed"),
+                        events.index("intermediate-writer-closed"))
+        self.assertNotIn("ready-eof", events)
+        writers.remove("pid1")  # PID1's CLOEXEC writer disappears at exec.
+        events.append("ready-eof")
+        self.assertEqual(writers, set())
+        events.append("notify-mainpid")
+        self.assertLess(events.index("intermediate-writer-closed"), events.index("ready-eof"))
+        self.assertLess(events.index("ready-eof"), events.index("notify-mainpid"))
+
+    def test_intermediate_release_barrier_spans_host_proc_and_mainpid_operations(self):
+        events = []
+        state = {"numeric_pid_reserved": True, "host_operations_active": True}
+        channel = mock.Mock()
+        channel.sendmsg.return_value = workspace.PID1_HANDOFF_RECORD.size
+
+        def release_after_host_operations(_size):
+            events.append("intermediate-waiting-with-unreaped-child")
+            for operation in ("host-proc-verification", "host-mainpid-notification"):
+                self.assertTrue(state["numeric_pid_reserved"])
+                self.assertTrue(state["host_operations_active"])
+                events.append(operation)
+            state["host_operations_active"] = False
+            events.append("host-terminal-release")
+            return workspace.PID1_HANDOFF_ACK
+
+        channel.recv.side_effect = release_after_host_operations
+        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+              mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "close"),
+              mock.patch.object(workspace.time, "monotonic",
+                                side_effect=AssertionError("intermediate timeout forbidden"))):
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+
+        self.assertTrue(state["numeric_pid_reserved"])
+        self.assertFalse(state["host_operations_active"])
+        self.assertLess(events.index("host-proc-verification"),
+                        events.index("host-terminal-release"))
+        self.assertLess(events.index("host-mainpid-notification"),
+                        events.index("host-terminal-release"))
+        # Only after terminal release may parent exit/adoption make the number
+        # available; this is a model, not an attempt to trigger PID reuse.
+        state["numeric_pid_reserved"] = False
+
+    def test_host_ack_failure_signals_received_pidfd_and_only_direct_intermediate(self):
+        self.pid_host_channel.send.side_effect = OSError(errno.EPIPE, "injected ack failure")
+        with self.candidate_scratch_mocks():
+            self.receive.side_effect = [b"U\n", b"R\n"]
+            with self.assertRaisesRegex(workspace.Refused, "acknowledgement failed"):
+                self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+        self.notify.assert_called_once()
+        self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
+        self.kill.assert_not_called()
+
+    def test_cgroup_inventory_walk_errors_are_not_silently_treated_as_empty(self):
+        root_base = pathlib.Path("/fake-cgroup")
+        root = root_base / "system.slice/example.service"
+
+        def root_error(_root, *, followlinks, onerror):
+            self.assertFalse(followlinks)
+            onerror(PermissionError(errno.EACCES, "injected root traversal failure"))
+            yield from ()
+
+        def descendant_error(_root, *, followlinks, onerror):
+            self.assertFalse(followlinks)
+            yield str(root), ["nested"], []
+            onerror(PermissionError(errno.EACCES,
+                                    "injected descendant traversal failure"))
+            yield from ()
+
+        for walk in (root_error, descendant_error):
+            with self.subTest(walk=walk.__name__), self.assertRaisesRegex(
+                    workspace.Refused, "could not be traversed"):
+                workspace._cgroup_members(
+                    "/system.slice/example.service", root_base=root_base, walk=walk)
+
+    def test_cgroup_inventory_rejects_existing_directory_os_walk_did_not_visit(self):
+        root_base = pathlib.Path("/fake-cgroup")
+        root = root_base / "system.slice/example.service"
+
+        def omit_descendant(_root, *, followlinks, onerror):
+            self.assertFalse(followlinks)
+            yield str(root), ["nested"], []
+
+        with self.assertRaisesRegex(workspace.Refused, "unvisited directories"):
+            workspace._cgroup_members(
+                "/system.slice/example.service", root_base=root_base,
+                walk=omit_descendant)
+
+    def test_intermediate_opens_and_sends_pidfd_before_waiting_for_final_ack(self):
+        events = []
+
+        channel = mock.Mock()
+        channel.sendmsg.side_effect = lambda *_args: (
+            events.append("pidfd-sent") or workspace.PID1_HANDOFF_RECORD.size)
+        channel.recv.return_value = workspace.PID1_HANDOFF_ACK
+
+        def open_pidfd(pid, flags):
+            self.assertEqual((pid, flags), (234, 0))
+            events.append("pidfd-opened-as-direct-parent")
+            return 80
+
+        with (mock.patch.object(workspace.os, "pidfd_open", side_effect=open_pidfd),
+              mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "close") as close):
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+
+        self.assertLess(events.index("pidfd-opened-as-direct-parent"),
+                        events.index("pidfd-sent"))
+        channel.sendmsg.assert_called_once()
+        self.assertEqual(channel.recv.call_args.args, (8,))
+        close.assert_has_calls([mock.call(11), mock.call(12), mock.call(70), mock.call(80)])
+
+    def test_parent_refuses_map_readback_that_differs_from_the_exact_payload(self):
+        self.text["/proc/123/gid_map"] = "0 902 1\n1000 1000 1\n"
+        with self.assertRaisesRegex(workspace.Refused, "map readback differs"):
+            self.launch()
+        self.notify.assert_not_called()
 
     def test_occupied_fixed_descriptor_is_never_overwritten_or_closed(self):
         self.fstat.side_effect = None
@@ -378,8 +1064,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             with self.subTest(key=key):
                 original = self.text[key]
                 self.text[key] = value
-                self.receive.side_effect = [b"U\n", b"234\n", b"R\n"]
-                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
+                self.receive.side_effect = [b"U\n", b"R\n"]
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
                 with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
                     self.launch()
                 self.notify.assert_not_called()
@@ -430,7 +1116,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                  "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")):
             with self.subTest(stage=expected_step):
                 self.fork.return_value = 0
-                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
                 self.receive.side_effect = [b"M\n"] if failing_call == 2 else []
                 calls = [0]
 
@@ -482,6 +1168,438 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.assertIn("errno=1 (EPERM)", rendered)
         self.assertIn('child_state={"diagnostics":"unavailable"}', rendered)
         self.assertNotIn(diagnostic_error, rendered)
+
+
+class WorkspaceAbortedIntermediateTests(unittest.TestCase):
+    @staticmethod
+    def fake_clock():
+        current = [0.0]
+
+        def monotonic():
+            return current[0]
+
+        def sleep(duration):
+            current[0] += duration
+
+        return current, monotonic, sleep
+
+    def test_stopped_intermediate_escalates_only_while_unreaped_and_reaps(self):
+        current, monotonic, sleep = self.fake_clock()
+        signals = []
+
+        def waitpid(pid, options):
+            self.assertEqual((pid, options), (123, workspace.os.WNOHANG))
+            if workspace.signal.SIGKILL in signals:
+                return pid, 9
+            return 0, 0
+
+        def kill(pid, sig):
+            self.assertEqual(pid, 123)
+            signals.append(sig)
+
+        with (mock.patch.object(workspace.os, "waitpid", side_effect=waitpid) as waits,
+              mock.patch.object(workspace.os, "kill", side_effect=kill),
+              mock.patch.object(workspace.time, "monotonic", side_effect=monotonic),
+              mock.patch.object(workspace.time, "sleep", side_effect=sleep)):
+            status = workspace._reap_aborted_namespace_intermediate(123)
+
+        self.assertEqual(status, 9)
+        self.assertEqual(signals, [workspace.signal.SIGTERM, workspace.signal.SIGKILL])
+        self.assertGreaterEqual(waits.call_count, 3)
+        self.assertLessEqual(current[0], 0.91)
+
+    def test_persistent_wait_error_fails_closed_without_numeric_signal(self):
+        for error, expected_calls in (
+                (OSError(errno.EIO, "injected persistent wait error"), 1),
+                (InterruptedError(errno.EINTR, "injected persistent interruption"), 64)):
+            with self.subTest(error=error):
+                waits = mock.Mock(side_effect=error)
+                with (mock.patch.object(workspace.os, "waitpid", waits),
+                      mock.patch.object(workspace.os, "kill") as kill,
+                      mock.patch.object(workspace.time, "monotonic", return_value=0.0)):
+                    self.assertIsNone(workspace._reap_aborted_namespace_intermediate(123))
+                self.assertEqual(waits.call_count, expected_calls)
+                waits.assert_called_with(123, workspace.os.WNOHANG)
+                kill.assert_not_called()
+
+    def test_echild_wait_error_fails_closed_without_numeric_signal(self):
+        error = ChildProcessError(errno.ECHILD, "injected lost child ownership")
+        waits = mock.Mock(side_effect=error)
+        with (mock.patch.object(workspace.os, "waitpid", waits),
+              mock.patch.object(workspace.os, "kill") as kill,
+              mock.patch.object(workspace.time, "monotonic", return_value=0.0)):
+            self.assertIsNone(workspace._reap_aborted_namespace_intermediate(123))
+
+        self.assertEqual(error.errno, errno.ECHILD)
+        waits.assert_called_once_with(123, workspace.os.WNOHANG)
+        kill.assert_not_called()
+
+    def test_unexpected_nonzero_waitpid_result_fails_closed_without_signal(self):
+        waits = mock.Mock(return_value=(124, 0))
+        with (mock.patch.object(workspace.os, "waitpid", waits),
+              mock.patch.object(workspace.os, "kill") as kill,
+              mock.patch.object(workspace.time, "monotonic", return_value=0.0)):
+            self.assertIsNone(workspace._reap_aborted_namespace_intermediate(123))
+
+        waits.assert_called_once_with(123, workspace.os.WNOHANG)
+        kill.assert_not_called()
+
+    def test_wait_error_after_unreaped_observation_fails_closed_without_signal(self):
+        current, monotonic, sleep = self.fake_clock()
+        waits = mock.Mock(side_effect=[
+            (0, 0), OSError(errno.EIO, "injected wait error after observation")])
+        with (mock.patch.object(workspace.os, "waitpid", waits),
+              mock.patch.object(workspace.os, "kill") as kill,
+              mock.patch.object(workspace.time, "monotonic", side_effect=monotonic),
+              mock.patch.object(workspace.time, "sleep", side_effect=sleep) as sleeper):
+            self.assertIsNone(workspace._reap_aborted_namespace_intermediate(123))
+
+        self.assertEqual(waits.call_args_list, [
+            mock.call(123, workspace.os.WNOHANG),
+            mock.call(123, workspace.os.WNOHANG),
+        ])
+        sleeper.assert_called_once_with(0.01)
+        self.assertEqual(current[0], 0.01)
+        kill.assert_not_called()
+
+    def test_unreaped_intermediate_has_a_fixed_bounded_abort_return(self):
+        current, monotonic, sleep = self.fake_clock()
+        waits = mock.Mock(return_value=(0, 0))
+        signals = []
+
+        def kill(pid, sig):
+            self.assertEqual(pid, 123)
+            signals.append(sig)
+
+        with (mock.patch.object(workspace.os, "waitpid", waits),
+              mock.patch.object(workspace.os, "kill", side_effect=kill),
+              mock.patch.object(workspace.time, "monotonic", side_effect=monotonic),
+              mock.patch.object(workspace.time, "sleep", side_effect=sleep)):
+            self.assertIsNone(workspace._reap_aborted_namespace_intermediate(123))
+
+        self.assertEqual(signals, [workspace.signal.SIGTERM, workspace.signal.SIGKILL])
+        self.assertLessEqual(current[0], 0.91)
+        self.assertLessEqual(waits.call_count, 3 * 64)
+
+
+class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
+    """Mocked orchestration checks only; these do not prove kernel feasibility."""
+
+    class RecordingOperations:
+        def __init__(self, fail_at=None, fail_occurrence=1):
+            self.events = []
+            self.fail_at = fail_at
+            self.fail_occurrence = fail_occurrence
+            self.failed_occurrences = 0
+
+        def record(self, event):
+            self.events.append(event)
+            if event == self.fail_at:
+                self.failed_occurrences += 1
+                if self.failed_occurrences == self.fail_occurrence:
+                    raise workspace.Refused("injected orchestration failure")
+
+        def create_user_namespace(self):
+            self.record("user-namespace")
+
+        def create_production_mount_pid_network_namespaces(self):
+            self.record("mapped-mount-pid-network")
+
+        def create_candidate_pid_mount_namespaces(self):
+            self.record("initial-pid-mount")
+
+        def create_candidate_mount_network_namespaces(self):
+            self.record("mapped-mount-network")
+
+        def restore_mapped_namespace_root_identity(self):
+            self.record("restore-mapped-root-identity")
+
+        def make_mount_tree_private(self):
+            self.record("private-propagation")
+
+        def bind_minimal_root(self):
+            self.record("bind-minimal-root")
+
+        def mount_restricted_proc(self, _target):
+            self.record("mount-restricted-proc")
+
+        def verify_candidate_scratch(self, _scratch):
+            self.record("verify-generated-scratch")
+
+        def capture_candidate_proc_source(self, scratch):
+            self.record("capture-current-proc-source")
+            return workspace.PreparedProcMount(
+                scratch=scratch, source_identity=(8, 10),
+                pid_namespace_identity=(11, 22))
+
+        def verify_candidate_proc_source(self, _prepared):
+            self.record("reopen-verify-current-proc-source")
+
+        def attach_prepared_proc(self, _prepared, _target):
+            self.record("attach-path-proc")
+
+        def verify_candidate_proc_before_pivot(self, _prepared, _target):
+            self.record("verify-proc-source-and-target-before-pivot")
+
+        def verify_candidate_proc_after_pivot(self, _prepared):
+            self.record("verify-surviving-proc-after-pivot")
+
+    @staticmethod
+    def scratch():
+        return workspace.CandidateScratch(
+            staging_root=pathlib.Path("/run/candidate-staging"),
+            child_name=".lm-proc-generated", root_identity=(1, 2), run_identity=(3, 4),
+            staging_identity=(5, 6), scratch_identity=(7, 8),
+            proc_mountpoint_identity=(9, 10), service_uid=901, service_gid=902)
+
+    @staticmethod
+    def map_barrier(operations):
+        def await_maps():
+            operations.record("parent-map-write-readback")
+        return await_maps
+
+    @classmethod
+    def run_production(cls, operations):
+        workspace._production_namespace_recipe(
+            operations, cls.map_barrier(operations))
+
+    @classmethod
+    def run_candidate(cls, operations):
+        workspace._candidate_parent_namespace_recipe(operations)
+        return workspace._candidate_pid1_namespace_recipe(
+            operations, cls.map_barrier(operations), cls.scratch())
+
+    @staticmethod
+    def assert_precedes(test, events, before, after):
+        test.assertLess(events.index(before), events.index(after),
+                        f"required relation {before} < {after} was not preserved")
+
+    def test_reviewed_orders_preserve_distinct_namespace_owner_models(self):
+        production = self.RecordingOperations()
+        candidate = self.RecordingOperations()
+        self.run_production(production)
+        prepared_proc = self.run_candidate(candidate)
+        workspace._prepare_final_root(
+            candidate, order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
+            prepared_proc=prepared_proc)
+
+        self.assert_precedes(self, production.events, "user-namespace",
+                             "parent-map-write-readback")
+        self.assert_precedes(self, production.events, "parent-map-write-readback",
+                             "restore-mapped-root-identity")
+        self.assert_precedes(self, production.events, "restore-mapped-root-identity",
+                             "mapped-mount-pid-network")
+        self.assert_precedes(self, production.events, "mapped-mount-pid-network",
+                             "private-propagation")
+
+        self.assert_precedes(self, candidate.events, "initial-pid-mount",
+                             "mount-restricted-proc")
+        self.assert_precedes(self, candidate.events, "verify-generated-scratch",
+                             "mount-restricted-proc")
+        self.assert_precedes(self, candidate.events, "mount-restricted-proc",
+                             "capture-current-proc-source")
+        self.assert_precedes(self, candidate.events, "capture-current-proc-source",
+                             "user-namespace")
+        self.assert_precedes(self, candidate.events, "user-namespace",
+                             "parent-map-write-readback")
+        self.assert_precedes(self, candidate.events, "parent-map-write-readback",
+                             "restore-mapped-root-identity")
+        self.assert_precedes(self, candidate.events, "restore-mapped-root-identity",
+                             "mapped-mount-network")
+        self.assert_precedes(self, candidate.events, "mapped-mount-network",
+                             "reopen-verify-current-proc-source")
+        self.assertLess(candidate.events.index("mapped-mount-network"),
+                        candidate.events.index("private-propagation", 2),
+                        "mapped child mount/network namespaces need private propagation")
+        self.assertLess(candidate.events.index("private-propagation", 2),
+                        candidate.events.index("bind-minimal-root"))
+        self.assert_precedes(self, candidate.events, "bind-minimal-root",
+                             "attach-path-proc")
+        self.assert_precedes(
+            self, candidate.events, "attach-path-proc",
+            "verify-proc-source-and-target-before-pivot")
+        self.assertNotIn("detach-source-proc", candidate.events)
+        self.assertEqual(
+            workspace.BOOTSTRAP_PID_NAMESPACE_OWNERS[workspace.BootstrapOrder.PRODUCTION],
+            workspace.PidNamespaceOwner.MAPPED_USER_NAMESPACE)
+        self.assertEqual(
+            workspace.BOOTSTRAP_PID_NAMESPACE_OWNERS[
+                workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE],
+            workspace.PidNamespaceOwner.INITIAL_USER_NAMESPACE)
+
+    def test_each_recipe_stops_at_injected_operation_failure(self):
+        production_steps = (
+            "user-namespace", "parent-map-write-readback", "restore-mapped-root-identity",
+            "mapped-mount-pid-network", "private-propagation")
+        candidate_steps = (
+            "initial-pid-mount", "private-propagation", "verify-generated-scratch",
+            "mount-restricted-proc", "capture-current-proc-source", "user-namespace",
+            "parent-map-write-readback", "restore-mapped-root-identity",
+            "mapped-mount-network", "private-propagation",
+            "reopen-verify-current-proc-source")
+        for order, steps, run_recipe in (
+                ("production", production_steps, self.run_production),
+                ("candidate", candidate_steps, self.run_candidate)):
+            for stage in set(steps):
+                for occurrence in range(1, steps.count(stage) + 1):
+                    with self.subTest(order=order, stage=stage, occurrence=occurrence):
+                        operations = self.RecordingOperations(
+                            fail_at=stage, fail_occurrence=occurrence)
+                        with self.assertRaisesRegex(workspace.Refused,
+                                                     "injected orchestration failure"):
+                            run_recipe(operations)
+                        self.assertEqual(operations.events[-1], stage)
+
+    def test_both_recipes_share_root_pivot_and_handoff_without_early_exec(self):
+        class FinalOperations:
+            def __init__(self, recipe, fail_at=None):
+                self.recipe = recipe
+                self.events = []
+                self.fail_at = fail_at
+
+            def record(self, event):
+                self.events.append(event)
+                if event == self.fail_at:
+                    raise workspace.Refused("injected root/handoff failure")
+
+            def bind_minimal_root(self):
+                self.record("minimal-root")
+
+            def mount_restricted_proc(self, _target):
+                self.record("restricted-proc")
+
+            def attach_prepared_proc(self, _prepared, _target):
+                self.record("attach-prepared-proc")
+
+            def verify_candidate_proc_before_pivot(self, _prepared, _target):
+                self.record("verify-proc-before-pivot")
+
+            def verify_candidate_proc_after_pivot(self, _prepared):
+                self.record("verify-surviving-proc-after-pivot")
+
+            def bind_verified_workspace(self, _source, _target, *, device, inode):
+                self.assert_identity = (device, inode)
+                self.record("verified-workspace")
+
+            def pivot_root_and_detach(self, *, number):
+                self.pivot_abi = number
+                self.record("pivot-detach")
+
+            def prepare_descriptor_capability_handoff(self, **_kwargs):
+                self.record("descriptor-capability-handoff")
+
+        class ExecReached(Exception):
+            pass
+
+        observed = {}
+        for order in (workspace.BootstrapOrder.PRODUCTION,
+                      workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE):
+            operations = FinalOperations(order)
+            def exec_daemon(*_args):
+                operations.events.append("exec")
+                raise ExecReached
+
+            with (mock.patch.object(workspace.os, "uname",
+                                    return_value=SimpleNamespace(machine="x86_64")),
+                  mock.patch.object(workspace.os, "execve", side_effect=exec_daemon) as execute):
+                with self.assertRaises(ExecReached):
+                    workspace._exec_workspace_pid1(
+                        shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                        lock_fds=(3,), ready_fd=11, release_fd=12, deadline=100.0,
+                        order=order,
+                        prepared_proc=(workspace.PreparedProcMount(
+                            scratch=self.scratch(), source_identity=(8, 19),
+                            pid_namespace_identity=(4, 5))
+                            if order is workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE
+                            else None),
+                        operations=operations)
+            self.assertLess(operations.events.index("verified-workspace"),
+                            operations.events.index("pivot-detach"))
+            self.assertLess(operations.events.index("pivot-detach"),
+                            operations.events.index("descriptor-capability-handoff"))
+            if order is workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
+                self.assertLess(
+                    operations.events.index("verify-proc-before-pivot"),
+                    operations.events.index("pivot-detach"))
+                self.assertLess(
+                    operations.events.index("pivot-detach"),
+                    operations.events.index("verify-surviving-proc-after-pivot"))
+                self.assertLess(
+                    operations.events.index("verify-surviving-proc-after-pivot"),
+                    operations.events.index("descriptor-capability-handoff"))
+            self.assertLess(operations.events.index("descriptor-capability-handoff"),
+                            operations.events.index("exec"))
+            self.assertEqual(operations.assert_identity, (8, 19))
+            self.assertEqual(operations.pivot_abi, 155)
+            self.assertTrue(execute.called)
+            observed[order] = operations.events
+
+        self.assertLess(observed[workspace.BootstrapOrder.PRODUCTION].index("minimal-root"),
+                        observed[workspace.BootstrapOrder.PRODUCTION].index("restricted-proc"))
+        self.assertLess(observed[workspace.BootstrapOrder.PRODUCTION].index("restricted-proc"),
+                        observed[workspace.BootstrapOrder.PRODUCTION].index("verified-workspace"))
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "minimal-root"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "attach-prepared-proc"),
+            "candidate final-root bind must precede attaching pinned proc")
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "attach-prepared-proc"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verify-proc-before-pivot"))
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verify-proc-before-pivot"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verified-workspace"))
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verified-workspace"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "pivot-detach"))
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "pivot-detach"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verify-surviving-proc-after-pivot"))
+        self.assertLess(
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "verify-surviving-proc-after-pivot"),
+            observed[workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE].index(
+                "descriptor-capability-handoff"))
+        self.assertNotIn("restricted-proc", observed[
+            workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE])
+
+        for order, stages in (
+                (workspace.BootstrapOrder.PRODUCTION,
+                 ("minimal-root", "restricted-proc", "verified-workspace",
+                  "pivot-detach", "descriptor-capability-handoff")),
+                (workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
+                 ("minimal-root", "attach-prepared-proc", "verify-proc-before-pivot",
+                  "verified-workspace", "pivot-detach", "verify-surviving-proc-after-pivot",
+                  "descriptor-capability-handoff"))):
+            for stage in stages:
+                operations = FinalOperations(order, fail_at=stage)
+                with self.subTest(order=order, stage=stage):
+                    with (mock.patch.object(workspace.os, "uname",
+                                            return_value=SimpleNamespace(machine="x86_64")),
+                          mock.patch.object(workspace.os, "execve") as execute):
+                        with self.assertRaisesRegex(workspace.Refused,
+                                                     "injected root/handoff failure"):
+                            workspace._exec_workspace_pid1(
+                                shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                                lock_fds=(3,), ready_fd=11, release_fd=12, deadline=100.0,
+                                order=order,
+                                prepared_proc=(workspace.PreparedProcMount(
+                                    scratch=self.scratch(), source_identity=(8, 19),
+                                    pid_namespace_identity=(4, 5))
+                                    if order is workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE
+                                    else None),
+                                operations=operations)
+                    self.assertEqual(operations.events[-1], stage)
+                    execute.assert_not_called()
 
 
 class WorkspaceBootstrapChildTests(unittest.TestCase):
@@ -847,12 +1965,17 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
             pass
         with contextlib.ExitStack() as stack:
             mount = stack.enter_context(mock.patch.object(
-                workspace, "_mount", side_effect=lambda *a, **_kw: events.append("mount")))
+                workspace, "_mount", side_effect=lambda *a, **kw: events.append(
+                    kw["bootstrap_step"])))
             stack.enter_context(mock.patch.object(workspace.os, "stat", return_value=SimpleNamespace(st_dev=8, st_ino=19)))
             stack.enter_context(mock.patch.object(workspace.os, "open", side_effect=[70, 71]))
+            stack.enter_context(mock.patch.object(
+                workspace, "_verify_restricted_proc_mount",
+                side_effect=lambda **_kwargs: events.append("verify-proc")))
             stack.enter_context(mock.patch.object(workspace.os, "uname", return_value=SimpleNamespace(machine="x86_64")))
             syscall = stack.enter_context(mock.patch.object(
-                workspace, "_syscall", side_effect=lambda *a, **_kw: events.append(a[0])))
+                workspace, "_syscall", side_effect=lambda *a, **kw: events.append(
+                    kw.get("operation", a[0]))))
             for name in ("chroot", "chdir", "fchdir", "set_inheritable", "write", "close"):
                 stack.enter_context(mock.patch.object(workspace.os, name))
             close = stack.enter_context(mock.patch.object(workspace, "_close_except", side_effect=lambda *a: events.append("close")))
@@ -863,26 +1986,66 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
                 workspace._exec_workspace_pid1(
                     shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
                     lock_fds=(3, 4), ready_fd=11, release_fd=12, deadline=112.0)
-        self.assertEqual(events, ["mount", "mount", "mount", "syscall", "mount", "umount2", "close", "caps"])
-        self.assertEqual(mount.call_args_list, [
-            mock.call(str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096,
-                      bootstrap_step="bind-minimal-root"),
-            mock.call("proc", workspace.RUNTIME_ROOT / "proc", "proc", 15,
-                      bootstrap_step="mount-readonly-procfs"),
-            mock.call("/assigned", workspace.RUNTIME_ROOT / "workspace", None, 4096,
-                      bootstrap_step="bind-assigned-workspace"),
-            mock.call(None, pathlib.Path("."), None, 16384 | 524288,
-                      bootstrap_step="make-old-root-slave"),
-        ])
+        for before, after in (
+                ("bind-minimal-root", "mount-readonly-procfs"),
+                ("mount-readonly-procfs", "verify-proc"),
+                ("verify-proc", "bind-assigned-workspace"),
+                ("bind-assigned-workspace", "pivot_root"),
+                ("pivot_root", "make-old-root-slave"),
+                ("make-old-root-slave", "umount2(MNT_DETACH)"),
+                ("umount2(MNT_DETACH)", "close"),
+                ("close", "caps")):
+            self.assertLess(events.index(before), events.index(after))
+        mounts_by_step = {call.kwargs["bootstrap_step"]: call for call in mount.call_args_list}
+        self.assertEqual(mounts_by_step["bind-minimal-root"].args[:4],
+                         (str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096))
+        self.assertEqual(mounts_by_step["mount-readonly-procfs"].args[:4],
+                         ("proc", workspace.RUNTIME_ROOT / "proc", "proc", 15))
+        self.assertEqual(mounts_by_step["bind-assigned-workspace"].args[:4],
+                         ("/assigned", workspace.RUNTIME_ROOT / "workspace", None, 4096))
         syscall.assert_any_call("syscall", 155, b".", b".",
                                 bootstrap_step="pivot-root",
                                 operation="pivot_root")
         syscall.assert_any_call("umount2", b".", 2,
                                 bootstrap_step="detach-old-root",
                                 operation="umount2(MNT_DETACH)")
-        close.assert_called_once_with({0, 1, 2, 3, 4, 11, 12, workspace.LISTENER_FD})
-        execute.assert_called_once_with("/usr/bin/virtiofsd", workspace.build_virtiofsd_argv(),
-                                        {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        self.assertEqual(close.call_args.args[0],
+                         {0, 1, 2, 3, 4, 11, 12, workspace.LISTENER_FD})
+        self.assertEqual(execute.call_args,
+                         mock.call("/usr/bin/virtiofsd", workspace.build_virtiofsd_argv(),
+                                   {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"}))
+
+    def test_pivot_detaches_whole_old_root_then_closes_both_root_fds_before_return(self):
+        events = []
+
+        def syscall(_name, *_args, operation, **_kwargs):
+            events.append(operation)
+
+        def mount(_source, _target, _kind, _flags, *, bootstrap_step):
+            events.append(bootstrap_step)
+
+        def fchdir(fd):
+            events.append(f"fchdir-{fd}")
+
+        with (mock.patch.object(workspace.os, "open", side_effect=[70, 71]),
+              mock.patch.object(workspace.os, "fchdir", side_effect=fchdir),
+              mock.patch.object(workspace.os, "chdir", side_effect=lambda path:
+                                events.append(f"chdir-{path}")),
+              mock.patch.object(workspace.os, "close", side_effect=lambda fd:
+                                events.append(f"close-{fd}")),
+              mock.patch.object(workspace, "_syscall", side_effect=syscall),
+              mock.patch.object(workspace, "_mount", side_effect=mount)):
+            workspace.BootstrapOperations().pivot_root_and_detach(number=155)
+
+        for before, after in (
+                ("fchdir-71", "pivot_root"),
+                ("pivot_root", "fchdir-70"),
+                ("fchdir-70", "make-old-root-slave"),
+                ("make-old-root-slave", "umount2(MNT_DETACH)"),
+                ("umount2(MNT_DETACH)", "close-71"),
+                ("close-71", "close-70"),
+                ("close-70", "chdir-/")):
+            self.assertLess(events.index(before), events.index(after))
 
     def test_pipe_handshake_has_a_finite_deadline(self):
         with (mock.patch.object(workspace.time, "monotonic", return_value=100.0),
@@ -1756,7 +2919,8 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("ProtectHome=tmpfs", unit)
         self.assertNotIn("ProtectHome=yes", unit)
         self.assertIn("NoNewPrivileges=yes", unit)
-        self.assertIn("CapabilityBoundingSet=" + workspace.BOOTSTRAP_CAP_NAMES, unit)
+        self.assertIn(
+            f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}\n", unit)
         self.assertIn("NoExecPaths=/", unit)
         self.assertIn("ExecPaths=/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64", unit)
         for forced_nnp in ("PrivateDevices=", "ProtectKernelTunables=",

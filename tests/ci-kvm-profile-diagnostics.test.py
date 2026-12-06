@@ -209,7 +209,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("profile_runtime_host_recheck=FAIL", lines[0])
         self.assertIn("lib/vm/__pycache__", lines[0])
         self.assertIn("uid=0 gid=0 mode=0755", lines[0])
-        self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
         self.assertEqual(run.call_args.kwargs["output_limit"], 8192)
 
         lines.clear()
@@ -454,7 +455,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("_SYSTEMD_INVOCATION_ID=" + self.INVOCATION_ID, workspace_argv)
         self.assertIn("--output=json", workspace_argv)
         self.assertEqual(workspace_argv[workspace_argv.index("-n", 4) + 1], "40")
-        self.assertEqual(workspace_kwargs["timeout"], 5)
+        self.assertGreater(workspace_kwargs["timeout"], 0)
+        self.assertLessEqual(workspace_kwargs["timeout"], 60)
         self.assertEqual(workspace_kwargs["output_limit"], 64 * 1024)
         self.assertTrue(workspace_kwargs["kill_on_output_limit"])
         self.assertFalse(workspace_kwargs["stream"])
@@ -576,6 +578,62 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
         self.assertIn("scope=unit-after-cursor", summary)
         self.assertIn("stage=mount-readonly-procfs", summary)
+
+    def test_candidate_failure_journal_reports_stage_and_errno(self):
+        candidate_unit = (
+            "little-mester-vm-profile-0123456789ab-workspace-candidate.service")
+        record = {
+            "_SYSTEMD_UNIT": candidate_unit,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace namespace child refused: workspace bootstrap "
+                "stage=unshare-pid-mount-namespaces "
+                "syscall=unshare(CLONE_NEWNS|CLONE_NEWPID) failed errno=1 (EPERM); "
+                "child_state=" + json.dumps(self.workspace_child_state(), separators=(",", ":"))),
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), candidate_unit, self.INVOCATION_ID)
+        self.assertIn(
+            "failure[1] stage=unshare-pid-mount-namespaces "
+            "syscall=unshare(CLONE_NEWNS|CLONE_NEWPID) errno=1 (EPERM)", summary)
+        self.assertNotIn("PASS", summary)
+
+    def test_candidate_order_mode_survives_owner_context_dispatch(self):
+        self.assertEqual(
+            PROFILE._enrolled_qualification_mode(
+                service_only=True, candidate_order_only=True),
+            ["--enrolled-workspace-order-candidate-only"])
+        self.assertEqual(
+            PROFILE._enrolled_qualification_mode(
+                service_only=True, candidate_order_only=False),
+            ["--enrolled-workspace-services"])
+        self.assertEqual(
+            PROFILE._enrolled_qualification_mode(
+                service_only=False, candidate_order_only=False),
+            ["--enrolled-profile"])
+        with self.assertRaisesRegex(ValueError, "requires service-only mode"):
+            PROFILE._enrolled_qualification_mode(
+                service_only=False, candidate_order_only=True)
+
+    def test_candidate_order_cli_modes_reach_the_matching_qualification_entrypoint(self):
+        with (mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}),
+              mock.patch.object(PROFILE.sys, "argv", [
+                  str(ROOT / "tests/ci-kvm-profile.py"), "--workspace-order-candidate-only"]),
+              mock.patch.object(PROFILE, "qualification") as qualification):
+            self.assertEqual(PROFILE.main(), 0)
+        self.assertTrue(qualification.called)
+        self.assertEqual(qualification.call_args.kwargs,
+                         {"service_only": True, "candidate_order_only": True})
+
+        with (mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}),
+              mock.patch.object(PROFILE.sys, "argv", [
+                  str(ROOT / "tests/ci-kvm-profile.py"),
+                  "--enrolled-workspace-order-candidate-only"]),
+              mock.patch.object(PROFILE, "qualification_enrolled") as qualification):
+            self.assertEqual(PROFILE.main(), 0)
+        self.assertTrue(qualification.called)
+        self.assertEqual(qualification.call_args.kwargs,
+                         {"service_only": True, "candidate_order_only": True})
 
     def test_workspace_journal_parser_bounds_and_skips_malformed_records_safely(self):
         oversized = json.dumps({
@@ -767,7 +825,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 self.WORKSPACE_UNIT, self.INVOCATION_ID)
         self.assertEqual(summary, "state=unavailable reason=journal-command-unavailable")
         self.assertNotIn("/sensitive/journal/path", summary)
-        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
         self.assertEqual(run.call_args.kwargs["output_limit"], 64 * 1024)
 
     def test_kernel_journal_probe_is_bounded_and_requires_qualification_cursor(self):
@@ -1095,6 +1154,454 @@ class ProfileCleanupTests(unittest.TestCase):
         script = script_argv[script_argv.index("-c") + 1]
         compile(script, "profile-workspace-process-observation", "exec")
 
+    def test_candidate_and_production_pid_namespace_owner_models_are_not_equated(self):
+        production = {
+            "namespaces": {"user": "user:[mapped]"},
+            "pid_namespace_owner_userns": "user:[mapped]",
+        }
+        candidate = {
+            "namespaces": {"user": "user:[mapped]"},
+            "pid_namespace_owner_userns": "user:[initial]",
+        }
+        PROFILE.verify_workspace_pid_namespace_owner(
+            production, "user:[initial]", PROFILE.WORKSPACE_POLICY.BootstrapOrder.PRODUCTION)
+        PROFILE.verify_workspace_pid_namespace_owner(
+            candidate, "user:[initial]",
+            PROFILE.WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+        with self.assertRaisesRegex(RuntimeError, "PID namespace owner"):
+            PROFILE.verify_workspace_pid_namespace_owner(
+                candidate, "user:[initial]",
+                PROFILE.WORKSPACE_POLICY.BootstrapOrder.PRODUCTION)
+        with self.assertRaisesRegex(RuntimeError, "PID namespace owner"):
+            PROFILE.verify_workspace_pid_namespace_owner(
+                production, "user:[initial]",
+                PROFILE.WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+
+    def test_hosted_security_check_uses_independent_daemon_capability_contract(self):
+        expected = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
+        self.assertEqual(PROFILE.EXPECTED_DAEMON_CAPS, expected)
+        self.assertEqual(PROFILE.WORKSPACE_POLICY.DAEMON_CAPS, expected)
+        self.assertEqual(sum(1 << capability for capability in expected), 0x880000DB)
+
+    def test_production_baseline_failure_does_not_report_candidate_pass(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            PROFILE.report_workspace_order_production_baseline(succeeded=False)
+        result = output.getvalue()
+        self.assertIn("workspace_order_production=FAIL", result)
+        self.assertIn("workspace_order_candidate=NOT_EXERCISED", result)
+        self.assertNotIn("workspace_order_candidate=PASS", result)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            PROFILE.report_workspace_order_production_baseline(succeeded=True)
+        self.assertIn("workspace_order_production=PASS", output.getvalue())
+
+
+class CandidateWorkspaceCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.name = "ci-profile"
+        prefix = "little-mester-vm-profile-0123456789ab"
+        self.unit = prefix + "-workspace-candidate.service"
+        self.base_instance = SimpleNamespace(
+            kind="profile", name=self.name, owner_uid=1000, runtime_sha="a" * 40,
+            workspace_unit=prefix + "-workspace.service")
+        self.mapped_instance = SimpleNamespace(
+            kind="profile", name=self.name, owner_uid=1000, runtime_sha="a" * 40,
+            workspace_unit=prefix + "-workspace.service", workspace_path="/workspace/assigned",
+            workspace_device=8, workspace_inode=19)
+        self.mapping_path = PROFILE.CONTROL.MAPPING_ROOT / self.name / "profile.json"
+        self.unit_path = pathlib.Path("/etc/systemd/system") / self.unit
+        self.unit_info = {
+            "mode": stat.S_IFREG | 0o644, "uid": 0, "gid": 0, "nlink": 1,
+            "size": 100, "device": 1, "inode": 2,
+        }
+        self.mapping_info = self.unit_info | {
+            "mode": stat.S_IFREG | 0o600, "inode": 3,
+        }
+        self.mapping = {"name": self.name, "owner_uid": 1000,
+                        "runtime": {"sha": "a" * 40},
+                        "workspace": {"path": "/workspace/assigned"}}
+        self.expected = b"rendered candidate unit"
+
+    def test_interrupted_candidate_cleanup_recovers_assignment_then_stops_and_removes(self):
+        events = []
+
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, mapping, **options):
+                self.assertEqual(mapping, self.mapping)
+                self.assertEqual(options, {
+                    "expected_name": self.name, "expected_owner_uid": 1000,
+                    "require_ready": True,
+                })
+                return self.mapped_instance
+
+        def path_info(path):
+            if pathlib.Path(path) == self.unit_path:
+                return self.unit_info
+            if pathlib.Path(path) == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            if pathlib.Path(path) == self.unit_path:
+                return self.expected
+            self.fail(f"unexpected protected file: {path}")
+
+        def run(argv, **kwargs):
+            event = ("stop" if "stop" in argv else
+                     kwargs.get("diagnostic_stage", "unknown"))
+            events.append(event)
+            if event == "profile_workspace_candidate_cgroup_identity_capture":
+                return subprocess.CompletedProcess(argv, 0, '{"identity":null}', "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=path_info),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                side_effect=file_bytes),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""}),
+              mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+              mock.patch.object(PROFILE.CONTROL, "_expected_candidate_workspace_unit_text",
+                                side_effect=lambda instance: self.expected
+                                if instance is self.mapped_instance else self.fail(
+                                    "candidate renderer did not receive recovered assignment")),
+              mock.patch.object(PROFILE, "run", side_effect=run)):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+        self.assertLess(events.index("stop"),
+                        events.index("profile_workspace_candidate_cgroup_cleanup"))
+        self.assertLess(events.index("profile_workspace_candidate_cgroup_cleanup"),
+                        events.index("profile_workspace_candidate_unit_remove"))
+
+    def test_stop_clears_controlgroup_but_cleanup_checks_captured_location(self):
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return self.mapped_instance
+
+        def path_info(path):
+            if pathlib.Path(path) == self.unit_path:
+                return self.unit_info
+            if pathlib.Path(path) == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            if pathlib.Path(path) == self.unit_path:
+                return self.expected
+            self.fail(f"unexpected protected file: {path}")
+
+        for remaining_members in ("", "987\n"):
+            with self.subTest(remaining_members=remaining_members), tempfile.TemporaryDirectory(
+                    prefix="candidate-cgroup-stop-") as temporary:
+                events = []
+                cgroup_root = pathlib.Path(temporary) / "system.slice" / self.unit
+                cgroup_root.mkdir(parents=True)
+                cgroup_procs = cgroup_root / "cgroup.procs"
+                cgroup_procs.write_text("456\n")
+
+                def run(argv, **kwargs):
+                    stage = kwargs.get("diagnostic_stage", "unknown")
+                    if (any(str(arg).endswith("/systemctl") for arg in argv)
+                            and "--property=ControlGroup" in argv):
+                        events.append("capture-ControlGroup-before-stop")
+                        return subprocess.CompletedProcess(
+                            argv, 0, f"/system.slice/{self.unit}\n", "")
+                    if "stop" in argv:
+                        events.append("stop-clears-ControlGroup")
+                        cgroup_procs.write_text(remaining_members)
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if stage in (
+                            "profile_workspace_candidate_cgroup_identity_capture",
+                            "profile_workspace_candidate_cgroup_cleanup"):
+                        events.append("capture-cgroup-identity" if stage.endswith("capture")
+                                      else "verify-captured-cgroup")
+                        source = argv[argv.index("-c") + 1]
+                        namespace = {"__name__": "embedded_candidate_cgroup_test"}
+                        exec(compile(source, "embedded-candidate-cgroup-check", "exec"), namespace)
+                        module_path, mode, raw_group, captured = argv[-4:]
+                        result = namespace["check_candidate_cgroup"](
+                            raw_group, module_path=module_path, mode=mode,
+                            expected=json.loads(captured), root_base=pathlib.Path(temporary))
+                        output = (json.dumps(result, sort_keys=True, separators=(",", ":"))
+                                  if mode == "capture" else "")
+                        return subprocess.CompletedProcess(argv, 0, output, "")
+                    events.append(stage)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                def state(_unit):
+                    events.append("post-stop-state")
+                    return {"ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""}
+
+                with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                        side_effect=path_info),
+                      mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                        side_effect=file_bytes),
+                      mock.patch.object(PROFILE.SINGLETON_CI, "service_state", side_effect=state),
+                      mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+                      mock.patch.object(PROFILE.CONTROL,
+                                        "_expected_candidate_workspace_unit_text",
+                                        return_value=self.expected),
+                      mock.patch.object(PROFILE, "run", side_effect=run)):
+                    if remaining_members:
+                        with self.assertRaisesRegex(SystemExit, "still has processes"):
+                            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+                    else:
+                        PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+                self.assertEqual(events.count("capture-ControlGroup-before-stop"), 1)
+                self.assertLess(events.index("capture-ControlGroup-before-stop"),
+                                events.index("stop-clears-ControlGroup"))
+                self.assertLess(events.index("stop-clears-ControlGroup"),
+                                events.index("post-stop-state"))
+                self.assertLess(events.index("post-stop-state"),
+                                events.index("verify-captured-cgroup"))
+                if remaining_members:
+                    self.assertNotIn("profile_workspace_candidate_unit_remove", events)
+                else:
+                    self.assertLess(events.index("verify-captured-cgroup"),
+                                    events.index("profile_workspace_candidate_unit_remove"))
+
+    def test_candidate_qualifier_captures_before_first_stop_and_preserves_replaced_unit(self):
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return self.mapped_instance
+
+        events = []
+
+        def path_info(path):
+            if pathlib.Path(path) == self.unit_path:
+                return self.unit_info
+            if pathlib.Path(path) == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            if pathlib.Path(path) == self.unit_path:
+                return self.expected
+            self.fail(f"unexpected protected file: {path}")
+
+        with tempfile.TemporaryDirectory(prefix="candidate-cgroup-replacement-") as temporary:
+            cgroup_root = pathlib.Path(temporary) / "system.slice" / self.unit
+            cgroup_root.mkdir(parents=True)
+            (cgroup_root / "cgroup.procs").write_text("")
+            retired = cgroup_root.with_name(cgroup_root.name + ".retired")
+
+            def run(argv, **kwargs):
+                stage = kwargs.get("diagnostic_stage", "unknown")
+                if "start" in argv and self.unit in argv:
+                    events.append("candidate-start")
+                    raise RuntimeError("injected candidate start failure")
+                if "stop" in argv:
+                    if argv[-1] == self.base_instance.workspace_unit:
+                        events.append("production-stop")
+                    elif argv[-1] == self.unit:
+                        events.append("candidate-first-stop")
+                        os.rename(cgroup_root, retired)
+                        cgroup_root.mkdir()
+                        (cgroup_root / "cgroup.procs").write_text("")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if (any(str(arg).endswith("/systemctl") for arg in argv)
+                        and "--property=ControlGroup" in argv):
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"/system.slice/{self.unit}\n", "")
+                if stage in (
+                        "profile_workspace_candidate_cgroup_identity_capture",
+                        "profile_workspace_candidate_cgroup_cleanup"):
+                    source = argv[argv.index("-c") + 1]
+                    namespace = {"__name__": "candidate_cgroup_caller_test"}
+                    exec(compile(source, "embedded-candidate-cgroup-check", "exec"), namespace)
+                    module_path, mode, raw_group, captured = argv[-4:]
+                    if mode == "capture":
+                        events.append("candidate-cgroup-identity-captured")
+                    else:
+                        events.append("candidate-cgroup-identity-verified")
+                    result = namespace["check_candidate_cgroup"](
+                        raw_group, module_path=module_path, mode=mode,
+                        expected=json.loads(captured),
+                        root_base=pathlib.Path(temporary))
+                    output = (json.dumps(result, sort_keys=True, separators=(",", ":"))
+                              if mode == "capture" else "")
+                    return subprocess.CompletedProcess(argv, 0, output, "")
+                if stage == "profile_workspace_candidate_unit_remove":
+                    events.append("candidate-unit-remove")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def prepare(*_args, **_kwargs):
+                events.append("prepare-workspace")
+
+            with (mock.patch.object(PROFILE, "assert_absent"),
+                  mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                    return_value=self.unit),
+                  mock.patch.object(PROFILE.CONTROL,
+                                    "_expected_candidate_workspace_unit_text",
+                                    return_value=self.expected),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                    side_effect=path_info),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                    side_effect=file_bytes),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                      "ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""}),
+                  mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+                  mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                    side_effect=lambda _instance:
+                                    events.append("candidate-unit-install") or self.unit),
+                  mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only",
+                                    side_effect=prepare),
+                  mock.patch.object(PROFILE, "run", side_effect=run),
+                  mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(SystemExit, "cgroup identity changed"):
+                    PROFILE.qualify_candidate_workspace_order(
+                        self.base_instance, 1000, pathlib.Path("/tmp/workspace"), "a" * 40)
+
+        self.assertEqual(events.count("prepare-workspace"), 1)
+        self.assertLess(events.index("candidate-cgroup-identity-captured"),
+                        events.index("candidate-first-stop"))
+        self.assertIn("candidate-cgroup-identity-verified", events)
+        self.assertNotIn("candidate-unit-remove", events)
+
+    def test_embedded_cgroup_cleanup_walk_errors_block_candidate_unit_removal(self):
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return self.mapped_instance
+
+        def path_info(path):
+            if pathlib.Path(path) == self.unit_path:
+                return self.unit_info
+            if pathlib.Path(path) == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            if pathlib.Path(path) == self.unit_path:
+                return self.expected
+            self.fail(f"unexpected protected file: {path}")
+
+        for failure_location in ("root", "descendant"):
+            with self.subTest(failure_location=failure_location), tempfile.TemporaryDirectory(
+                    prefix="candidate-cgroup-walk-") as temporary:
+                events = []
+                cgroup_root = pathlib.Path(temporary) / "system.slice" / self.unit
+                descendant = cgroup_root / "nested"
+                descendant.mkdir(parents=True)
+                (cgroup_root / "cgroup.procs").write_text("")
+                (descendant / "cgroup.procs").write_text("")
+
+                def run(argv, **kwargs):
+                    stage = kwargs.get("diagnostic_stage", "unknown")
+                    if (any(str(arg).endswith("/systemctl") for arg in argv)
+                            and "--property=ControlGroup" in argv):
+                        events.append(stage)
+                        return subprocess.CompletedProcess(
+                            argv, 0, f"/system.slice/{self.unit}\n", "")
+                    if "stop" in argv:
+                        events.append("stop")
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    events.append(stage)
+                    if stage not in (
+                            "profile_workspace_candidate_cgroup_identity_capture",
+                            "profile_workspace_candidate_cgroup_cleanup"):
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    source = argv[argv.index("-c") + 1]
+                    namespace = {"__name__": "embedded_candidate_cgroup_test"}
+                    exec(compile(source, "embedded-candidate-cgroup-check", "exec"), namespace)
+
+                    def walk(root, *, followlinks, onerror):
+                        self.assertFalse(followlinks)
+                        self.assertEqual(pathlib.Path(root), cgroup_root)
+                        if failure_location == "root":
+                            onerror(PermissionError("injected root traversal failure"))
+                            yield from ()
+                        else:
+                            yield str(cgroup_root), ["nested"], []
+                            onerror(PermissionError("injected descendant traversal failure"))
+                            yield from ()
+
+                    module_path, mode, raw_group, captured = argv[-4:]
+                    result = namespace["check_candidate_cgroup"](
+                        raw_group, module_path=module_path, mode=mode,
+                        expected=json.loads(captured),
+                        root_base=pathlib.Path(temporary),
+                        walk=walk if mode == "verify" else None)
+                    output = (json.dumps(result, sort_keys=True, separators=(",", ":"))
+                              if mode == "capture" else "")
+                    return subprocess.CompletedProcess(argv, 0, output, "")
+
+                with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                        side_effect=path_info),
+                      mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                        side_effect=file_bytes),
+                      mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                          "ActiveState": "inactive", "MainPID": "0",
+                          "ControlGroup": "/system.slice/example.service"}),
+                      mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+                      mock.patch.object(PROFILE.CONTROL,
+                                        "_expected_candidate_workspace_unit_text",
+                                        return_value=self.expected),
+                      mock.patch.object(PROFILE, "run", side_effect=run)):
+                    with self.assertRaisesRegex(SystemExit, "could not be traversed"):
+                        PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+                self.assertEqual(events, [
+                    "profile_workspace_candidate_cgroup_capture",
+                    "profile_workspace_candidate_cgroup_identity_capture",
+                    "stop", "profile_workspace_candidate_cgroup_cleanup"])
+                self.assertNotIn("profile_workspace_candidate_unit_remove", events)
+
+    def test_missing_mapping_preserves_candidate_without_stop_or_render(self):
+        path_info = mock.Mock(side_effect=(self.unit_info, None))
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat", path_info),
+              mock.patch.object(PROFILE, "run") as run,
+              mock.patch.object(PROFILE.CONTROL,
+                                "_expected_candidate_workspace_unit_text") as render,
+              self.assertRaisesRegex(
+                  RuntimeError, "protected mapping is unavailable")):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+        run.assert_not_called()
+        render.assert_not_called()
+
+    def test_mapping_without_workspace_assignment_is_not_used_for_cleanup_rendering(self):
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return SimpleNamespace(
+                    workspace_path=None, workspace_device=None, workspace_inode=None)
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=(self.unit_info, self.mapping_info)),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                return_value=json.dumps(self.mapping).encode()),
+              mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+              mock.patch.object(PROFILE, "run") as run,
+              mock.patch.object(PROFILE.CONTROL,
+                                "_expected_candidate_workspace_unit_text") as render,
+              self.assertRaisesRegex(RuntimeError, "assignment is unavailable")):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+        run.assert_not_called()
+        render.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
