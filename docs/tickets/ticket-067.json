@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-04T00:17:38.593Z",
+  "updated_at": "2026-12-05T18:32:07.807Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -128,7 +128,10 @@
       "Installed default-unit acceptance regression: require the workspace bootstrap's exact Group=lm-vm-control while preserving root User, empty SupplementaryGroups, existing hardening, runtime-directory ownership and socket metadata; prove unexpected groups still fail closed.",
       "Clean profile-only host regression: signed profile-control install and public profile install must work with no singleton units or lm-vm service account; create/reuse only the exact root-owned /var/lib/little-mester-vm state parent contract and keep profile state separate. Refuse symlink, foreign owner/group, writable, or unexpected pre-existing state.",
       "Protected ancestry diagnostics regression: unavailable ancestry reports the exact failed component and errno while retaining fail-closed behavior; root-owned shared state parent works without requiring the fixed singleton account, and valid legacy fixed-state ancestry remains supported.",
-      "Hosted public workspace switch: profile A is assigned workspace A, started, writes a persistent guest marker, stops, explicitly reassigns to workspace B, and restarts; guest reads/writes B, cannot see A's marker through the export, and subsequent up without --dir retains B. Repeat with a same-SHA peer profile and prove the peer remains live/isolated."
+      "Hosted public workspace switch: profile A is assigned workspace A, started, writes a persistent guest marker, stops, explicitly reassigns to workspace B, and restarts; guest reads/writes B, cannot see A's marker through the export, and subsequent up without --dir retains B. Repeat with a same-SHA peer profile and prove the peer remains live/isolated.",
+      "Policy-preserving workspace bootstrap follow-up: first prove target procfs/PID namespace and private-mount topology with unchanged ProtectKernelTunables, AppArmor, userns, NNP and capability bounds; assert proc masks, no host mount propagation, pivot/detach, exact workspace identity and capability drop before daemon. Preserve exact stage evidence; do not mark later daemon/guest stages passed without hosted lifecycle acceptance.",
+      "Sol-reviewed implementation plan and exact candidate review for the workspace procfs bootstrap adjustment; use a separate broker/unprivileged virtiofsd spike (new ticket) for Option 2 rather than implementing that alternative here.",
+      "Only after separate owner authorization: run the exact dedicated systemd notify probe on a disposable KVM host; verify exact effective unit hardening/AppArmor/syscall policy and capability bound, exact root-owned RuntimeDirectory and narrow writable mount, kernel/systemd package provenance, complete bounded mount/namespace/pivot/capability/cleanup evidence. Do not change production bootstrap until this evidence is reviewed."
     ],
     "created": [
       "tests/vm-profile-control-core.test.py",
@@ -136,7 +139,9 @@
       "tests/vm-owner-acceptance.test.py",
       "tests/vm-parent-safety-gate.test.py",
       "tests/vm-system-workspace.test.py::WorkspaceUnitGroupPolicyTests — exact lm-vm-control group required for the singleton workspace readiness unit; generated profile workspace units retain root-group policy.",
-      "tests/vm-profile-control.test.py::ProfileStateParentTests — profile-only shared state-parent creation, no singleton account, and fail-closed ancestry metadata/errno behavior."
+      "tests/vm-profile-control.test.py::ProfileStateParentTests — profile-only shared state-parent creation, no singleton account, and fail-closed ancestry metadata/errno behavior.",
+      "tests/vm-workspace-namespace-feasibility-probe.py — standalone opt-in disposable-systemd feasibility probe; production launcher unchanged; privileged mode NOT RUN.",
+      "tests/vm-workspace-namespace-feasibility-probe.test.py — unprivileged behavioral tests for candidate protocol, identity maps, mount parsing/re-anchoring, descriptor/SCM_RIGHTS safety, result/reap and cleanup refusals."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -173,7 +178,9 @@
       "KVM device readable/writable locally; no host-mutating KVM qualification or hosted CI result claimed.",
       "scripts/validate --serial — PASS after Sol review fixes, including supplementary-group readiness enforcement (2026-12-03).",
       "Sol code review (GPT-6.1 Sol) of the exact uncommitted working-tree candidate against 89ce201 — no blockers after requested fixes; source review only, not hosted KVM or owner acceptance (2026-12-03).",
-      "Implementation candidate locally committed as 47d37e6b86cd66b3c833635d72d9c72cba09e1a0 on feat/vm-profiles; not pushed from the VM. Hosted CI and owner live acceptance remain pending."
+      "Implementation candidate locally committed as 47d37e6b86cd66b3c833635d72d9c72cba09e1a0 on feat/vm-profiles; not pushed from the VM. Hosted CI and owner live acceptance remain pending.",
+      "Luna max implementation; Sol Medium review loop closed with conditional PASS for probe artifact only. Review covers source and tests; not kernel feasibility or production approval.",
+      "Final local verification: python3 tests/vm-workspace-namespace-feasibility-probe.test.py — 51 passed; python3 tests/vm-system-workspace.test.py — 81 passed; Ruff on both new probe files — passed; py_compile of both probe files and workspace suite — passed. No privileged probe, hosted CI, production-policy change or live-service operation."
     ]
   },
   "models_used": [],
