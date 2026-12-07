@@ -1,0 +1,47 @@
+{
+  "id": 71,
+  "file_path": "/workspace/docs/tickets/ticket-071.json",
+  "number": 71,
+  "area": "vm-profiles",
+  "type": "spike",
+  "status": "draft",
+  "title": "Spike: brokered unprivileged virtiofsd for named profiles",
+  "objective": "Assess whether a short-lived privileged broker can prepare the exact per-profile workspace view and launch virtiofsd as an unprivileged service without custom CAP_SYS_ADMIN namespace bootstrap, while preserving the workspace, ownership, process-isolation, and host-protection contract in #67/#66. Design/security spike only; no production implementation or policy relaxation.",
+  "created_at": "2026-12-05T14:55:46.689Z",
+  "updated_at": "2026-12-05T14:55:46.689Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Compare a broker plus systemd-managed per-profile unprivileged virtiofsd service against the current bootstrap, including workspace identity/UID-GID mapping, exact-path confinement, PID/process isolation, socket ownership, lifecycle/recovery, and supported systemd/kernel constraints.",
+      "status": "pending"
+    },
+    {
+      "id": "A2",
+      "text": "Define a threat model proving the exporter sees only the assigned workspace and its socket, cannot access other profiles or host home/processes, and retains ProtectKernelTunables, AppArmor, NNP and capability restrictions; identify any unproven or weaker boundary explicitly.",
+      "status": "pending"
+    },
+    {
+      "id": "A3",
+      "text": "Prototype only in an isolated disposable environment if source/design review shows it is needed; no host deployment, policy exception, hosted experiment, or profile runtime changes without separate owner authorization.",
+      "status": "pending"
+    },
+    {
+      "id": "A4",
+      "text": "Record migration scope, compatibility risks, targeted tests and a go/no-go recommendation linked to #67/#66; do not alter the selected workspace transport or owner contract in this spike.",
+      "status": "pending"
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Source/design review of systemd-created exact workspace bind and per-profile service isolation.",
+      "Analyze dedicated service identity access without chmod/ACL widening; evaluate idmapped-bind requirements and supported kernel range.",
+      "Only if justified and separately authorized: disposable proof of virtiofsd socket/read-write workspace behavior, cross-profile denial, host-home/process denial, and cleanup.",
+      "Sol-reviewed design findings and explicit go/no-go recommendation; no implementation acceptance."
+    ],
+    "created": [],
+    "cases": [
+      "Scope is alternative architecture investigation only; current approved implementation remains policy-preserving proc/bootstrap path."
+    ]
+  },
+  "models_used": []
+}

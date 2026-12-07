@@ -414,7 +414,13 @@
       "file_path": "ticket-070.json",
       "status": "active",
       "area": "developer-experience"
+    },
+    {
+      "number": 71,
+      "file_path": "ticket-071.json",
+      "status": "draft",
+      "area": "vm-profiles"
     }
   ],
-  "updated_at": "2026-12-03T22:16:38.452Z"
+  "updated_at": "2026-12-05T18:32:07.812Z"
 }
