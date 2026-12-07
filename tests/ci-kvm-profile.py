@@ -71,28 +71,6 @@ EXPECTED_BOOTSTRAP_CAPS = frozenset((
 PROFILE_WORKSPACE_UNIT_RE = re.compile(
     r"little-mester-vm-profile-[0-9a-f]{12}-workspace(?:-candidate)?\.service\Z")
 SYSTEMD_INVOCATION_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
-WORKSPACE_FAILURE_MESSAGE_RE = re.compile(
-    r"workspace namespace child refused: workspace bootstrap stage="
-    r"([a-z][a-z0-9-]{0,63}) syscall=([A-Za-z0-9_()|]+) failed "
-    r"errno=([0-9]{1,5}) \(([A-Z][A-Z0-9]{0,31})\); child_state=(\{.*\})\Z")
-WORKSPACE_BOOTSTRAP_OPERATIONS = {
-    "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
-    "unshare-pid-mount-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWPID)",
-    "unshare-mount-network-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWNET)",
-    "unshare-mount-pid-network-namespaces":
-        "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
-    "make-mount-tree-private": "mount",
-    "bind-minimal-root": "mount",
-    "mount-readonly-procfs": "mount",
-    "attach-prepared-proc": "mount",
-    "bind-assigned-workspace": "mount",
-    "pivot-root": "pivot_root",
-    "make-old-root-slave": "mount",
-    "detach-old-root": "umount2(MNT_DETACH)",
-    "drop-capability-bounding-set": "prctl",
-    "set-exec-capabilities": "capset",
-    "set-no-new-privileges": "prctl",
-}
 WORKSPACE_CHILD_ROOT_FIELDS = frozenset((
     "namespaces", "status", "uid_map", "gid_map", "setgroups",
     "security_label", "mounts", "diagnostics", "kernel_release",
@@ -138,10 +116,6 @@ WORKSPACE_PROC_TREE_MAX_ENTRIES = 8
 WORKSPACE_PROC_TREE_MAX_MATCHED = 16384
 WORKSPACE_PROC_TREE_MAX_BYTES = 2048
 WORKSPACE_CHILD_STATE_MAX_BYTES = 4096
-WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = frozenset((
-    "unavailable", "UNAVAILABLE", "invalid", "OVERSIZED",
-    *errno.errorcode.values(),
-))
 KERNEL_AUDIT_FIELD_RE = re.compile(
     r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{0,31})='
     r'("([^"\\\r\n]{0,128})"|([A-Za-z0-9_.:+-]{1,128}))')
@@ -174,6 +148,7 @@ def load_module(name: str, path: pathlib.Path):
 
 CONTROL = load_module("ci_profile_control", REPO / "lib/vm/profile-control.py")
 WORKSPACE_POLICY = load_module("ci_profile_workspace", REPO / "lib/vm/system-vm-workspace.py")
+WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_ERROR_TOKENS
 PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-install")
 OWNER_ACCEPTANCE = load_module(
     "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
@@ -3557,7 +3532,8 @@ def workspace_unit_journal_diagnostic_command(
                      or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None))):
         return None
     command = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-               f"--after-cursor={cursor}", "-n", str(WORKSPACE_JOURNAL_LIMIT),
+               f"--after-cursor={cursor}",
+               f"--grep={WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP}",
                "-u", workspace_unit, "--output=json"]
     if invocation_id is not None:
         command.append(f"_SYSTEMD_INVOCATION_ID={invocation_id}")
@@ -3832,7 +3808,10 @@ def normalize_workspace_child_state(value) -> dict[str, object] | None:
             for name, raw_value in status.items():
                 if not isinstance(raw_value, str) or len(raw_value) > 128:
                     return None
-                if name in ("Uid", "Gid", "NSpid"):
+                if name == "NSpid":
+                    safe_value = (_workspace_numeric_tokens(
+                        raw_value, maximum=2**32 - 1, count=4) and "redacted")
+                elif name in ("Uid", "Gid"):
                     safe_value = _workspace_numeric_tokens(
                         raw_value, maximum=2**32 - 1, count=4)
                 elif name.startswith("Cap"):
@@ -3902,61 +3881,42 @@ def normalize_workspace_child_state(value) -> dict[str, object] | None:
     return normalized or None
 
 
-def _safe_workspace_bootstrap_record(
-        value, workspace_unit: str, invocation_id: str | None
-        ) -> tuple[dict[str, object] | None, bool]:
-    """Return a normalized failure and whether the record was malformed."""
+def _safe_workspace_diagnostic_record(
+        value, workspace_unit: str, invocation_id: str | None, *,
+        record_bytes: int) -> tuple[dict[str, object] | None, bool, bool]:
+    """Return one shared-contract diagnostic, malformed state, and recognition."""
     if type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit:
-        return None, True
+        return None, False, False
     if invocation_id is not None:
         observed_invocation = value.get("_SYSTEMD_INVOCATION_ID")
         if (not isinstance(observed_invocation, str)
                 or observed_invocation.lower() != invocation_id.lower()):
-            return None, True
+            return None, False, False
     message = value.get("MESSAGE")
     if not isinstance(message, str):
-        return None, True
-    if len(message.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES:
-        return None, True
-    match = WORKSPACE_FAILURE_MESSAGE_RE.fullmatch(message)
-    if match is None:
-        return None, True
-    stage, operation, raw_errno, error_name, child_json = match.groups()
-    if stage not in WORKSPACE_BOOTSTRAP_OPERATIONS or operation != WORKSPACE_BOOTSTRAP_OPERATIONS[stage]:
-        return None, True
-    numeric_errno = int(raw_errno)
-    expected_error = errno.errorcode.get(numeric_errno, "UNKNOWN")
-    if not 1 <= numeric_errno <= 4095 or error_name != expected_error:
-        return None, True
-    try:
-        child_value = json.loads(
-            child_json, object_pairs_hook=_workspace_json_object_without_duplicates,
-            parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("invalid JSON number")))
-        child_state = normalize_workspace_child_state(child_value)
-    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
-        child_state = None
-    malformed_child = child_state is None
-    return ({
-        "stage": stage,
-        "syscall": operation,
-        "errno": numeric_errno,
-        "error": error_name,
-        "child_state": child_state or {"diagnostics": "unavailable"},
-    }, malformed_child)
+        return None, False, False
+    diagnostic, recognized = WORKSPACE_POLICY.decode_workspace_diagnostic(message)
+    if not recognized:
+        return None, False, False
+    if (diagnostic is None or record_bytes > WORKSPACE_JOURNAL_MAX_RECORD_BYTES
+            or len(message.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+        return None, True, True
+    result = dict(diagnostic)
+    malformed = False
+    if "child_state" in result:
+        child_state = normalize_workspace_child_state(result["child_state"])
+        malformed = child_state is None
+        result["child_state"] = child_state or {"diagnostics": "unavailable"}
+    return result, malformed, True
 
 
 def summarize_workspace_unit_journal_output(
         output: str, workspace_unit: str, invocation_id: str | None, *,
-        returncode: int = 0, truncated: bool = False) -> str:
+        returncode: int = 0, truncated: bool = False,
+        command_timed_out: bool = False) -> str:
     """Render only expected workspace bootstrap failures, never journal text."""
-    if returncode != 0:
-        return "state=unavailable reason=journal-command-failed"
-    if truncated:
-        return "state=unavailable reason=output-truncated"
     if not isinstance(output, str):
         return "state=unavailable reason=invalid-output"
-    if len(output.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_BYTES:
-        return "state=unavailable reason=output-oversized"
     if (not isinstance(workspace_unit, str)
             or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
         return "state=unavailable reason=invalid-generated-unit"
@@ -3965,41 +3925,114 @@ def summarize_workspace_unit_journal_output(
                  or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None)):
         return "state=unavailable reason=invalid-invocation-id"
 
-    records = output.splitlines()
+    # Bound encoding work even for callers other than run_process(), whose
+    # output_limit is also fixed. The retained bytes are a chronological prefix.
+    candidate = output[:WORKSPACE_JOURNAL_MAX_BYTES + 1]
+    candidate_bytes = candidate.encode("utf-8", "replace")
+    byte_limited = (len(output) > len(candidate)
+                    or len(candidate_bytes) > WORKSPACE_JOURNAL_MAX_BYTES)
+    bounded_output = candidate_bytes[:WORKSPACE_JOURNAL_MAX_BYTES].decode(
+        "utf-8", "ignore")
+    capture_may_end_mid_record = truncated or byte_limited
+    records = bounded_output.splitlines()
+    omitted_records = 0
+    has_unterminated_tail = bool(bounded_output) and not bounded_output.endswith(("\n", "\r"))
+    if capture_may_end_mid_record and has_unterminated_tail and records:
+        # A truncated JSON line is not a record. Keep a syntactically complete
+        # final object when the capture happened to end exactly at its boundary.
+        try:
+            json.loads(records[-1])
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+            records.pop()
+            omitted_records += 1
+
+    partial_reasons = []
+    if truncated:
+        partial_reasons.append("output-truncated")
+    if command_timed_out:
+        partial_reasons.append("journal-command-timeout")
+    if byte_limited:
+        partial_reasons.append("output-oversized")
     if len(records) > WORKSPACE_JOURNAL_LIMIT:
-        return "state=unavailable reason=record-count-exceeded"
+        omitted_records += len(records) - WORKSPACE_JOURNAL_LIMIT
+        records = records[:WORKSPACE_JOURNAL_LIMIT]
+        partial_reasons.append("record-count-exceeded")
+
+    if returncode != 0:
+        captured_record = False
+        for record in records:
+            try:
+                captured = json.loads(record)
+            except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+                continue
+            if type(captured) is dict:
+                captured_record = True
+                break
+        if not captured_record:
+            return "state=unavailable reason=journal-command-failed"
+        partial_reasons.append("journal-command-failed")
+
     failures: list[dict[str, object]] = []
     malformed = 0
+    ignored = 0
     for record in records:
         if not record:
-            continue
-        if len(record.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES:
-            malformed += 1
             continue
         try:
             value = json.loads(
                 record, object_pairs_hook=_workspace_json_object_without_duplicates,
                 parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("invalid JSON number")))
-            failure, is_malformed = _safe_workspace_bootstrap_record(
-                value, workspace_unit, invocation_id)
         except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
-            failure, is_malformed = None, True
+            malformed += 1
+            continue
+        failure, is_malformed, recognized = _safe_workspace_diagnostic_record(
+            value, workspace_unit, invocation_id,
+            record_bytes=len(record.encode("utf-8", "replace")))
+        if not recognized:
+            ignored += 1
+            continue
         if is_malformed:
             malformed += 1
         if failure is not None:
             failures.append(failure)
 
     scope = "current-invocation" if invocation_id is not None else "unit-after-cursor"
-    lines = [f"state=available scope={scope} records={len(failures)} malformed={malformed}",
+    if partial_reasons:
+        header = (f"state=partial scope={scope} records={len(failures)} "
+                  f"malformed={malformed} ignored={ignored} "
+                  f"partial_reason={'+'.join(partial_reasons)} "
+                  f"omitted_records={omitted_records}")
+        if truncated or byte_limited or returncode != 0:
+            header += " omitted_records_unknown=true"
+    else:
+        header = (f"state=available scope={scope} records={len(failures)} "
+                  f"malformed={malformed} ignored={ignored}")
+    lines = [header,
              "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change"]
-    for index, failure in enumerate(failures[:WORKSPACE_JOURNAL_MAX_FAILURES], start=1):
-        lines.append(
-            f"failure[{index}] stage={failure['stage']} syscall={failure['syscall']} "
-            f"errno={failure['errno']} ({failure['error']})")
-        lines.append("child_state=" + json.dumps(
-            failure["child_state"], sort_keys=True, separators=(",", ":")))
-    if len(failures) > WORKSPACE_JOURNAL_MAX_FAILURES:
-        lines.append(f"additional_failures_omitted={len(failures) - WORKSPACE_JOURNAL_MAX_FAILURES}")
+    primary = [failure for failure in failures
+               if WORKSPACE_POLICY.workspace_diagnostic_is_primary(failure)]
+    cleanup = [failure for failure in failures if failure not in primary]
+    ordered = primary + cleanup
+    same_invocation_primary = invocation_id is not None and bool(primary)
+    for index, failure in enumerate(ordered[:WORKSPACE_JOURNAL_MAX_FAILURES], start=1):
+        errno_value = failure["errno"]
+        errno_text = errno_value if errno_value is not None else "none"
+        rendered = (
+            f"failure[{index}] kind={failure['kind']} stage={failure['stage']} "
+            f"errno={errno_text} ({failure['error']})")
+        if "syscall" in failure:
+            rendered = rendered.replace(
+                f"errno={errno_text}",
+                f"syscall={failure['syscall']} errno={errno_text}")
+        if failure["kind"] == "pid1-handoff" and failure["stage"] == "release-eof":
+            relation = "downstream" if same_invocation_primary else "cause-unknown"
+            rendered += f" relation={relation}"
+        lines.append(rendered)
+        if "child_state" in failure:
+            lines.append("child_state=" + json.dumps(
+                failure["child_state"], sort_keys=True, separators=(",", ":")))
+    if len(ordered) > WORKSPACE_JOURNAL_MAX_FAILURES:
+        lines.append(f"additional_failures_omitted={len(ordered) - WORKSPACE_JOURNAL_MAX_FAILURES}")
     return "\n".join(lines)
 
 
@@ -4022,7 +4055,7 @@ def workspace_unit_journal_diagnostic_summary(
         result = STAGE_REPORTING.run_process(
             command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
             output_limit=WORKSPACE_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
-            merge_stderr=True)
+            merge_stderr=True, preserve_capture_prefix=True)
         raw_output = result.stdout or b""
         if isinstance(raw_output, bytes):
             raw_output = raw_output.decode("utf-8", "replace")
@@ -4030,6 +4063,18 @@ def workspace_unit_journal_diagnostic_summary(
             raw_output, workspace_unit, invocation_id,
             returncode=result.returncode,
             truncated=bool(getattr(result, "output_truncated", False)))
+    except subprocess.TimeoutExpired as error:
+        # The shared runner bounds and reaps the process, and attaches any
+        # captured prefix to TimeoutExpired.output. Parse only complete bounded
+        # journal records; the summary never echoes raw command output.
+        raw_output = error.output or error.stdout or b""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        if not isinstance(raw_output, str):
+            raw_output = ""
+        return summarize_workspace_unit_journal_output(
+            raw_output, workspace_unit, invocation_id,
+            truncated=True, command_timed_out=True)
     except Exception:
         # Optional journal evidence must never expose command output or paths.
         return "state=unavailable reason=journal-command-unavailable"

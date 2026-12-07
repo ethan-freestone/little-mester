@@ -290,6 +290,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 operation: str | None = None, progress_interval: float = 0,
                 kill_after: float = 0, new_session: bool = True,
                 preserve_stdout: bool = False,
+                preserve_capture_prefix: bool = False,
                 progress: Callable[[float], Mapping[str, object] | None] | None = None
                 ) -> subprocess.CompletedProcess:
     """Run a child with live, redacted output and bounded capture when requested."""
@@ -303,6 +304,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or not math.isfinite(progress_interval)
             or progress_interval < 0 or progress_interval > 3600
             or type(preserve_stdout) is not bool
+            or type(preserve_capture_prefix) is not bool
             or (preserve_stdout and (merge_stderr or not stream))):
         raise ValueError("subprocess bounds or argv are invalid")
     if stage is not None and not isinstance(stage, Stage):
@@ -396,7 +398,10 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
         buffer.extend(chunk)
         if len(buffer) > output_limit:
             output_truncated[name] = True
-            del buffer[:-output_limit]
+            if preserve_capture_prefix:
+                del buffer[output_limit:]
+            else:
+                del buffer[:-output_limit]
             if kill_on_output_limit:
                 exceeded_output_limit = True
                 terminate_group()

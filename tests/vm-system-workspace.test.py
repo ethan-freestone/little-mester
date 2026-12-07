@@ -40,6 +40,15 @@ workspace = load("system_vm_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 qemu = load("parent_qemu_workspace", ROOT / "lib/vm/parent-qemu.py")
 
 
+def workspace_diagnostics(output):
+    records = []
+    for line in output.splitlines():
+        record, recognized = workspace.decode_workspace_diagnostic(line)
+        if recognized and record is not None:
+            records.append(record)
+    return records
+
+
 class WorkspaceIdentityMapTests(unittest.TestCase):
     def test_default_service_socket_requires_root_control_group_ownership(self):
         socket_dir = pathlib.Path("/run/little-mester-vm-workspace")
@@ -336,9 +345,19 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             return self.regular
 
         self.fstat = stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
-        stack.enter_context(mock.patch.object(workspace.os, "open", return_value=70))
+        def open_fd(path, *_args, **_kwargs):
+            return 72 if str(path).startswith("/proc/self/fdinfo/") else 70
+
+        stack.enter_context(mock.patch.object(workspace.os, "open", side_effect=open_fd))
+        def readlink(path):
+            if str(path).endswith("/80"):
+                return "anon_inode:[pidfd]"
+            if str(path).endswith("/81"):
+                return "pid:[8]"
+            return "pid:[8]"
+
         stack.enter_context(mock.patch.object(
-            workspace.os, "readlink", return_value="anon_inode:[pidfd]"))
+            workspace.os, "readlink", side_effect=readlink))
         self.listener = mock.Mock()
         self.listener.fileno.return_value = 9
         stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=self.listener))
@@ -348,7 +367,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             workspace.PID1_HANDOFF_MAGIC, workspace.PID1_HANDOFF_VERSION, 234, 7, 8)
         self.pid_host_channel.recvmsg.return_value = (
             record, [(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS,
-                      struct.pack("i", 80))], 0, None)
+                      struct.pack("ii", 80, 81))], 0, None)
         self.pid_host_channel.send.return_value = 1
         self.pid_child_channel.sendmsg.return_value = len(record)
         self.pid_child_channel.recv.return_value = workspace.PID1_HANDOFF_ACK
@@ -368,7 +387,12 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.pidfd_kill = stack.enter_context(mock.patch.object(workspace.signal, "pidfd_send_signal"))
         self.write = stack.enter_context(mock.patch.object(workspace.os, "write"))
         self.write.return_value = 2
-        stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
+        def read_fd(fd, _size):
+            return b"Pid:\t234\n" if fd == 72 else b""
+
+        stack.enter_context(mock.patch.object(workspace.os, "read", side_effect=read_fd))
+        stack.enter_context(mock.patch.object(
+            workspace.fcntl, "ioctl", return_value=workspace.PID_NAMESPACE_NSTYPE))
         stack.enter_context(mock.patch.object(workspace.time, "monotonic", return_value=100.0))
         self.select = stack.enter_context(mock.patch.object(
             workspace.select, "select", side_effect=lambda fds, *a: ([] if fds == [80] else fds, [], [])))
@@ -392,6 +416,14 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                                 return_value=scratch) as create,
               mock.patch.object(workspace, "_cleanup_candidate_scratch") as cleanup):
             yield unit, staging, scratch, create, cleanup
+
+    @contextlib.contextmanager
+    def sender_namespace_mocks(self):
+        with (mock.patch.object(workspace, "_pid_namespace_identity_for_children",
+                                return_value=(7, 8)),
+              mock.patch.object(workspace, "_open_pid_namespace_for_pid",
+                                return_value=(71, (7, 8)))):
+            yield
 
     def launch(self, **changes):
         args = dict(shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
@@ -446,7 +478,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.pidfd_kill.assert_not_called()
         self.pidfd_open.assert_not_called()
         self.pid_host_channel.send.assert_called_once_with(workspace.PID1_HANDOFF_ACK)
-        for fd in (10, 11, 12, 13, 14, 15, 64, 70, 80):
+        for fd in (10, 11, 12, 13, 14, 15, 64, 72, 80, 81):
             self.close.assert_any_call(fd)
 
     def test_host_keeps_intermediate_channel_open_through_proc_verification(self):
@@ -798,6 +830,22 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.map_write.assert_not_called()
         self.notify.assert_not_called()
 
+    def test_transferred_namespace_identity_failure_closes_both_received_descriptors(self):
+        def mismatch(fd):
+            if fd == workspace.LISTENER_FD:
+                raise OSError(errno.EBADF, "unused test FD")
+            if fd == 81:
+                return SimpleNamespace(st_dev=9, st_ino=10)
+            return self.regular
+
+        self.fstat.side_effect = mismatch
+        with self.assertRaisesRegex(workspace.Refused, "differs from its record"):
+            self.launch()
+
+        self.close.assert_any_call(80)
+        self.close.assert_any_call(81)
+        self.notify.assert_not_called()
+
     def test_numeric_pid_reuse_simulation_only_signals_the_transferred_pidfd(self):
         # Procfs now shows a different UID at the reported number. Treat it as
         # an unrelated reused PID; the host must never open or numeric-signal it.
@@ -813,14 +861,14 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.notify.assert_not_called()
 
-    def test_truncated_and_multiple_scm_rights_are_closed_and_refused(self):
+    def test_truncated_and_extra_scm_rights_are_closed_and_refused(self):
         record = self.pid_host_channel.recvmsg.return_value[0]
         one_fd = struct.pack("i", 80)
-        two_fds = struct.pack("ii", 80, 81)
+        three_fds = struct.pack("iii", 80, 81, 82)
         for ancillary, flags in (
                 ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS, one_fd)],
                  workspace.socket.MSG_CTRUNC),
-                ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS, two_fds)], 0)):
+                ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS, three_fds)], 0)):
             with self.subTest(flags=flags, ancillary=ancillary):
                 self.pid_host_channel.recvmsg.return_value = (
                     record, ancillary, flags, None)
@@ -829,8 +877,29 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                         self.assertRaisesRegex(workspace.Refused, "truncated or unexpected"):
                     workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
                 self.assertIn(mock.call(80), self.close.call_args_list)
-                if len(ancillary[0][2]) == 8:
+                if len(ancillary[0][2]) == 12:
                     self.assertIn(mock.call(81), self.close.call_args_list)
+                    self.assertIn(mock.call(82), self.close.call_args_list)
+
+    def test_wrong_descriptor_order_and_wrong_namespace_type_close_both_fds(self):
+        record = self.pid_host_channel.recvmsg.return_value[0]
+        for descriptors, links in (
+                ((81, 80), {80: "anon_inode:[pidfd]", 81: "pid:[8]"}),
+                ((80, 81), {80: "anon_inode:[pidfd]", 81: "mnt:[8]"})):
+            with self.subTest(descriptors=descriptors), \
+                    mock.patch.object(workspace.os, "readlink",
+                                       side_effect=lambda path, links=links:
+                                       links[int(str(path).rsplit("/", 1)[1])]):
+                self.close.reset_mock()
+                self.pid_host_channel.recvmsg.return_value = (
+                    record, [(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS,
+                              struct.pack("ii", *descriptors))], 0, None)
+                with mock.patch.object(workspace.select, "select",
+                                       return_value=([self.pid_host_channel], [], [])), \
+                        self.assertRaises(workspace.Refused):
+                    workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
+                self.assertIn(mock.call(80), self.close.call_args_list)
+                self.assertIn(mock.call(81), self.close.call_args_list)
 
     def test_empty_peer_eof_is_distinct_from_empty_malformed_transfer(self):
         with (mock.patch.object(workspace.select, "select",
@@ -841,7 +910,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
 
         for ancillary, flags in (
                 ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS,
-                   struct.pack("i", 80))], 0),
+                   struct.pack("ii", 80, 81))], 0),
                 ([], workspace.socket.MSG_CTRUNC)):
             with self.subTest(ancillary=ancillary, flags=flags):
                 self.close.reset_mock()
@@ -851,7 +920,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                       self.assertRaisesRegex(workspace.Refused, "truncated or unexpected")):
                     workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
                 if ancillary:
-                    self.close.assert_called_once_with(80)
+                    self.close.assert_has_calls([mock.call(80), mock.call(81)])
 
     def test_expected_pid_namespace_handle_is_opened_fstatted_and_closed(self):
         close = mock.Mock()
@@ -872,7 +941,10 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 workspace._pid_namespace_identity_for_children()
         self.assertEqual(raised.exception.stage, "namespace-open")
         self.assertEqual(raised.exception.failure_errno, errno.EACCES)
-        self.assertIn("stage=namespace-open errno=13 errno_name=EACCES", diagnostics.getvalue())
+        self.assertEqual(workspace_diagnostics(diagnostics.getvalue()), [{
+            "kind": "pid1-handoff", "stage": "namespace-open",
+            "errno": errno.EACCES, "error": "EACCES",
+        }])
 
         with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
             with (mock.patch.object(workspace.os, "open", return_value=70),
@@ -884,7 +956,10 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.assertEqual(raised.exception.stage, "namespace-fstat")
         self.assertEqual(raised.exception.failure_errno, errno.EBADF)
         close.assert_called_once_with(70)
-        self.assertIn("stage=namespace-fstat errno=9 errno_name=EBADF", diagnostics.getvalue())
+        self.assertEqual(workspace_diagnostics(diagnostics.getvalue()), [{
+            "kind": "pid1-handoff", "stage": "namespace-fstat",
+            "errno": errno.EBADF, "error": "EBADF",
+        }])
 
     def test_expected_pid_namespace_handle_close_error_preserves_evidence_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
@@ -896,14 +971,60 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                   self.assertRaisesRegex(workspace.Refused, "cannot be inspected") as raised):
                 workspace._pid_namespace_identity_for_children()
         self.assertEqual(raised.exception.stage, "namespace-fstat")
-        self.assertIn("stage=namespace-close errno=5 errno_name=EIO", diagnostics.getvalue())
+        self.assertIn({
+            "kind": "pid1-handoff", "stage": "namespace-close",
+            "errno": errno.EIO, "error": "EIO",
+        }, workspace_diagnostics(diagnostics.getvalue()))
 
-    def test_host_checks_actual_child_namespace_against_expected_record(self):
+    def test_host_checks_transferred_namespace_fd_identity_and_type(self):
         with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
-              mock.patch.object(workspace, "_pid_namespace_identity_for_pid",
-                                return_value=(9, 10)),
-              self.assertRaisesRegex(workspace.Refused, "differs from its pidfd record")):
-            workspace._verify_received_pid1(234, 80, (7, 8))
+              mock.patch.object(workspace, "_pidfd_info_reported_pid", return_value=234),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "readlink", return_value="pid:[8]"),
+              mock.patch.object(workspace.fcntl, "ioctl",
+                                return_value=workspace.PID_NAMESPACE_NSTYPE),
+              self.assertRaisesRegex(workspace.Refused, "differs from its record")):
+            workspace._verify_received_pid1(234, 80, 81, (9, 10))
+
+        with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace, "_pidfd_info_reported_pid", return_value=234),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "readlink", return_value="pid:[8]"),
+              mock.patch.object(workspace.fcntl, "ioctl", return_value=workspace.PID_NAMESPACE_NSTYPE + 1),
+              self.assertRaisesRegex(workspace.Refused, "wrong namespace type")):
+            workspace._verify_received_pid1(234, 80, 81, (7, 8))
+
+    def test_host_rejects_pidfd_for_different_pid_and_bounds_fdinfo(self):
+        with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace, "_pidfd_info_reported_pid", return_value=235),
+              self.assertRaisesRegex(workspace.Refused, "different reported PID")):
+            workspace._verify_received_pid1(234, 80, 81, (7, 8))
+
+        with (mock.patch.object(workspace.os, "open", return_value=70),
+              mock.patch.object(workspace.os, "read",
+                                return_value=b"x" * (workspace.PID1_HANDOFF_FDINFO_LIMIT + 1)),
+              mock.patch.object(workspace.os, "close") as close,
+              self.assertRaisesRegex(workspace.Refused, "exceeds its fixed bound")):
+            workspace._pidfd_info_reported_pid(80)
+        close.assert_called_once_with(70)
+
+    def test_host_allows_unavailable_ns_get_nstype_only_after_pid_fd_checks(self):
+        with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace, "_pidfd_info_reported_pid", return_value=234),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "readlink", return_value="pid:[8]"),
+              mock.patch.object(workspace.fcntl, "ioctl",
+                                side_effect=OSError(errno.ENOTTY, "unsupported ioctl"))):
+            self.assertIsNone(workspace._verify_received_pid1(234, 80, 81, (7, 8)))
+
+        with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace, "_pidfd_info_reported_pid", return_value=234),
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace.os, "readlink", return_value="pid:[8]"),
+              mock.patch.object(workspace.fcntl, "ioctl",
+                                side_effect=OSError(errno.EBADF, "bad descriptor")),
+              self.assertRaisesRegex(workspace.Refused, "type cannot be verified")):
+            workspace._verify_received_pid1(234, 80, 81, (7, 8))
 
     def test_sender_failure_diagnostic_contains_only_bounded_stage_and_errno(self):
         channel = mock.Mock()
@@ -914,7 +1035,9 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                   self.assertRaisesRegex(workspace.Refused, "could not be pinned")):
                 workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
         output = diagnostics.getvalue()
-        self.assertIn("stage=pidfd-open errno=3 errno_name=ESRCH", output)
+        self.assertIn({"kind": "pid1-handoff", "stage": "pidfd-open",
+                       "errno": errno.ESRCH, "error": "ESRCH"},
+                      workspace_diagnostics(output))
         self.assertNotIn("sensitive detail", output)
         channel.sendmsg.assert_not_called()
 
@@ -929,7 +1052,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 else:
                     channel.sendmsg.return_value = workspace.PID1_HANDOFF_RECORD.size
                     channel.recv.side_effect = channel_error
-                with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+                with (self.sender_namespace_mocks(),
+                      mock.patch.object(workspace.os, "pidfd_open", return_value=80),
                       mock.patch.object(workspace.os, "close"),
                       mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)),
                       self.assertRaises(workspace.Refused)):
@@ -937,8 +1061,9 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             diagnostic = output.getvalue()
             expected_errno = errno.EPIPE if stage == "send" else errno.EAGAIN
             expected_name = "EPIPE" if stage == "send" else "EAGAIN"
-            self.assertIn(f"stage={stage} errno={expected_errno} errno_name={expected_name}",
-                          diagnostic)
+            self.assertIn({"kind": "pid1-handoff", "stage": stage,
+                           "errno": expected_errno, "error": expected_name},
+                          workspace_diagnostics(diagnostic))
             self.assertNotIn("detail", diagnostic)
 
     def test_sender_preserves_original_failure_when_direct_child_reap_cleanup_fails(self):
@@ -951,8 +1076,12 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                   self.assertRaisesRegex(workspace.Refused, "could not be pinned")):
                 workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
         output = diagnostics.getvalue()
-        self.assertIn("stage=pidfd-open errno=3 errno_name=ESRCH", output)
-        self.assertIn("stage=abort-reap errno=10 errno_name=ECHILD", output)
+        self.assertIn({"kind": "pid1-handoff", "stage": "pidfd-open",
+                       "errno": errno.ESRCH, "error": "ESRCH"},
+                      workspace_diagnostics(output))
+        self.assertIn({"kind": "pid1-handoff", "stage": "abort-reap",
+                       "errno": errno.ECHILD, "error": "ECHILD"},
+                      workspace_diagnostics(output))
         self.assertNotIn("pin detail", output)
         self.assertNotIn("reap detail", output)
 
@@ -969,7 +1098,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         waitpid.assert_called_once_with(234, 0)
 
         channel = mock.Mock()
-        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+        with (self.sender_namespace_mocks(),
+              mock.patch.object(workspace.os, "pidfd_open", return_value=80),
               mock.patch.object(workspace.os, "open", return_value=70),
               mock.patch.object(workspace.os, "fstat", return_value=self.regular),
               mock.patch.object(workspace.os, "close") as close,
@@ -978,8 +1108,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             channel.sendmsg.side_effect = OSError(errno.EPIPE, "injected send failure")
             workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
         close.assert_has_calls([
-            mock.call(11), mock.call(12), mock.call(14), mock.call(70),
-            mock.call(15), mock.call(80)])
+            mock.call(11), mock.call(12), mock.call(14), mock.call(15),
+            mock.call(80), mock.call(71)])
         channel.recv.assert_not_called()
         waitpid.assert_called_once_with(234, 0)
         self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
@@ -1005,7 +1135,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             events.append("direct-child-reaped")
             return pid, 0
 
-        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+        with (self.sender_namespace_mocks(),
+              mock.patch.object(workspace.os, "pidfd_open", return_value=80),
               mock.patch.object(workspace.os, "open", return_value=70),
               mock.patch.object(workspace.os, "fstat", return_value=self.regular),
               mock.patch.object(workspace.os, "close", side_effect=close),
@@ -1045,7 +1176,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             return workspace.PID1_HANDOFF_ACK
 
         channel.recv.side_effect = release
-        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+        with (self.sender_namespace_mocks(),
+              mock.patch.object(workspace.os, "pidfd_open", return_value=80),
               mock.patch.object(workspace.os, "open", return_value=70),
               mock.patch.object(workspace.os, "fstat", return_value=self.regular),
               mock.patch.object(workspace.os, "close", side_effect=close)):
@@ -1083,7 +1215,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             return workspace.PID1_HANDOFF_ACK
 
         channel.recv.side_effect = release_after_host_operations
-        with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+        with (self.sender_namespace_mocks(),
+              mock.patch.object(workspace.os, "pidfd_open", return_value=80),
               mock.patch.object(workspace.os, "open", return_value=70),
               mock.patch.object(workspace.os, "fstat", return_value=self.regular),
               mock.patch.object(workspace.os, "close"),
@@ -1147,7 +1280,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 "/system.slice/example.service", root_base=root_base,
                 walk=omit_descendant)
 
-    def test_intermediate_opens_and_sends_pidfd_before_waiting_for_final_ack(self):
+    def test_intermediate_opens_and_sends_both_fds_before_continue_and_final_ack(self):
         events = []
 
         channel = mock.Mock()
@@ -1160,19 +1293,33 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             events.append("pidfd-opened-as-direct-parent")
             return 80
 
+        def open_namespace(pid):
+            self.assertEqual(pid, 234)
+            events.append("namespace-opened-while-pid1-blocked")
+            return 71, (7, 8)
+
+        self.write.side_effect = lambda _fd, _data: (
+            events.append("pid1-continue-released") or 2)
         with (mock.patch.object(workspace.os, "pidfd_open", side_effect=open_pidfd),
-              mock.patch.object(workspace.os, "open", return_value=70),
-              mock.patch.object(workspace.os, "fstat", return_value=self.regular),
+              mock.patch.object(workspace, "_open_pid_namespace_for_pid",
+                                side_effect=open_namespace),
+              mock.patch.object(workspace, "_pid_namespace_identity_for_children",
+                                return_value=(7, 8)),
               mock.patch.object(workspace.os, "close") as close):
             workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
 
         self.assertLess(events.index("pidfd-opened-as-direct-parent"),
                         events.index("pidfd-sent"))
+        self.assertLess(events.index("namespace-opened-while-pid1-blocked"),
+                        events.index("pid1-continue-released"))
+        self.assertLess(events.index("pid1-continue-released"), events.index("pidfd-sent"))
         channel.sendmsg.assert_called_once()
+        ancillary = channel.sendmsg.call_args.args[1]
+        self.assertEqual(struct.unpack("ii", ancillary[0][2]), (80, 71))
         self.assertEqual(channel.recv.call_args.args, (8,))
         close.assert_has_calls([
-            mock.call(11), mock.call(12), mock.call(14), mock.call(70),
-            mock.call(15), mock.call(80)])
+            mock.call(11), mock.call(12), mock.call(14), mock.call(15),
+            mock.call(80), mock.call(71)])
 
     def test_parent_refuses_map_readback_that_differs_from_the_exact_payload(self):
         self.text["/proc/123/gid_map"] = "0 902 1\n1000 1000 1\n"
@@ -1255,12 +1402,10 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                     return -1 if calls[0] == failing_call else 0
 
                 libc = SimpleNamespace(unshare=mock.Mock(side_effect=unshare))
-                state = {"namespaces": {"user": "100"}, "uid_map": ["0 901 1"]}
                 output = io.StringIO()
                 with (contextlib.redirect_stderr(output),
                       mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
                       mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
-                      mock.patch.object(workspace, "_bootstrap_failure_state", return_value=state),
                       mock.patch.object(workspace.os, "setgroups"),
                       mock.patch.object(workspace.os, "setresgid"),
                       mock.patch.object(workspace.os, "setresuid"),
@@ -1268,10 +1413,12 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                     with self.assertRaises(ChildStopped):
                         self.launch()
 
-                self.assertIn("stage=" + expected_step, output.getvalue())
-                self.assertIn("syscall=" + expected_operation, output.getvalue())
-                self.assertIn("errno=1 (EPERM)", output.getvalue())
-                self.assertIn("child_state={\"namespaces\"", output.getvalue())
+                self.assertEqual(workspace_diagnostics(output.getvalue()), [{
+                    "kind": "bootstrap", "stage": expected_step,
+                    "syscall": expected_operation, "errno": errno.EPERM,
+                    "error": "EPERM",
+                }])
+                self.assertNotIn("child_state", output.getvalue())
                 self.assertEqual(libc.unshare.call_count, failing_call)
 
     def test_diagnostic_probe_failure_does_not_replace_original_stage_and_errno(self):
@@ -1286,18 +1433,29 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         with (contextlib.redirect_stderr(output),
               mock.patch.object(workspace.ctypes, "CDLL", return_value=libc),
               mock.patch.object(workspace.ctypes, "get_errno", return_value=errno.EPERM),
-              mock.patch.object(workspace, "_bootstrap_failure_state",
-                                side_effect=RuntimeError(diagnostic_error)),
               mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
             with self.assertRaises(ChildStopped):
                 self.launch()
 
         rendered = output.getvalue()
-        self.assertIn("stage=unshare-user-namespace", rendered)
-        self.assertIn("syscall=unshare(CLONE_NEWUSER)", rendered)
-        self.assertIn("errno=1 (EPERM)", rendered)
-        self.assertIn('child_state={"diagnostics":"unavailable"}', rendered)
+        self.assertEqual(workspace_diagnostics(rendered), [{
+            "kind": "bootstrap", "stage": "unshare-user-namespace",
+            "syscall": "unshare(CLONE_NEWUSER)", "errno": errno.EPERM,
+            "error": "EPERM",
+        }])
         self.assertNotIn(diagnostic_error, rendered)
+
+    def test_unclassified_bootstrap_error_emits_no_exception_text_or_payload(self):
+        private_text = "/sensitive/path and pid=781239"
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            workspace._report_workspace_bootstrap_failure(RuntimeError(private_text))
+        self.assertEqual(workspace_diagnostics(output.getvalue()), [{
+            "kind": "bootstrap", "stage": "bootstrap-refused",
+            "syscall": "unknown", "errno": None, "error": "none",
+        }])
+        self.assertNotIn(private_text, output.getvalue())
+        self.assertNotIn("781239", output.getvalue())
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "pidfd transport is Linux-only")
@@ -1322,23 +1480,25 @@ except OSError as error:
   print("PIDFD_UNAVAILABLE errno=ENOSYS",flush=True); raise SystemExit(77)
  raise
 namespace_fd=os.open("/proc/self/ns/pid",os.O_RDONLY|os.O_CLOEXEC)
-try:
- info=os.fstat(namespace_fd)
-finally:
- os.close(namespace_fd)
-record=struct.pack("!4sBIQQ",b"LMWP",1,os.getpid(),info.st_dev,info.st_ino)
+info=os.fstat(namespace_fd)
+record=struct.pack("!4sBIQQ",b"LMWP",2,os.getpid(),info.st_dev,info.st_ino)
 channel=socket.socket(fileno=fd)
 try:
- sent=channel.sendmsg([record],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack("i",pidfd))])
- if sent!=len(record): raise SystemExit("short test handoff send")
- os.close(pidfd)
- channel.settimeout(3.0)
- if channel.recv(8)!=b"A": raise SystemExit("test handoff acknowledgement missing")
+  sent=channel.sendmsg([record],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack("ii",pidfd,namespace_fd))])
+  if sent!=len(record): raise SystemExit("short test handoff send")
+  os.close(pidfd)
+  os.close(namespace_fd)
+  channel.settimeout(3.0)
+  if channel.recv(8)!=b"A": raise SystemExit("test handoff acknowledgement missing")
 finally:
- channel.close()
+  channel.close()
+  for owned in (pidfd,namespace_fd):
+   try: os.close(owned)
+   except OSError: pass
 '''
         process = None
         received_pidfd = None
+        received_namespace_fd = None
         output = b""
         error_output = b""
         try:
@@ -1348,8 +1508,8 @@ finally:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
             child.close()
             try:
-                pid, received_pidfd, identity = workspace._receive_pid1_pidfd(
-                    parent, workspace.time.monotonic() + 4.0)
+                pid, received_pidfd, received_namespace_fd, identity = \
+                    workspace._receive_pid1_pidfd(parent, workspace.time.monotonic() + 4.0)
             except workspace.Refused as receive_error:
                 output, error_output = process.communicate(timeout=7)
                 if (process.returncode == 77
@@ -1359,8 +1519,10 @@ finally:
                 self.fail(f"unexpected kernel pidfd transport refusal: {receive_error}; "
                           f"child={process.returncode} stderr={error_output!r}")
             self.assertEqual(pid, process.pid)
-            self.assertEqual(identity, workspace._pid_namespace_identity_for_pid(pid))
-            workspace._verify_received_pid1(pid, received_pidfd, identity)
+            actual = os.fstat(received_namespace_fd)
+            self.assertEqual(identity, (actual.st_dev, actual.st_ino))
+            workspace._verify_received_pid1(
+                pid, received_pidfd, received_namespace_fd, identity)
             workspace._ack_pid1_pidfd_transfer(parent)
             output, error_output = process.communicate(timeout=7)
             self.assertEqual(process.returncode, 0, error_output.decode("utf-8", "replace"))
@@ -1370,6 +1532,8 @@ finally:
             child.close()
             if received_pidfd is not None:
                 os.close(received_pidfd)
+            if received_namespace_fd is not None:
+                os.close(received_namespace_fd)
             if process is not None and process.poll() is None:
                 # Closing the seqpacket endpoint tells the bounded child to exit;
                 # its own alarm is the final cleanup backstop, not a PID signal.
@@ -1382,8 +1546,12 @@ finally:
 class WorkspacePidNamespaceLookupDiagnosticTests(unittest.TestCase):
     def assert_safe_lookup_failure(self, output, *, stage, number, name, pid, private_text):
         rendered = output.getvalue()
-        self.assertIn(f"workspace_pid_namespace_lookup_failure stage={stage}", rendered)
-        self.assertIn(f"errno={number} errno_name={name}", rendered)
+        diagnostic, recognized = workspace.decode_workspace_diagnostic(rendered.strip())
+        self.assertTrue(recognized)
+        self.assertEqual(diagnostic, {
+            "kind": "namespace-lookup", "stage": stage,
+            "errno": number, "error": name,
+        })
         self.assertLess(len(rendered), 256)
         self.assertNotIn(str(pid), rendered)
         self.assertNotIn(private_text, rendered)
@@ -1397,7 +1565,7 @@ class WorkspacePidNamespaceLookupDiagnosticTests(unittest.TestCase):
         with (mock.patch.object(workspace.os, "open", side_effect=injected),
               contextlib.redirect_stderr(output)):
             with self.assertRaises(workspace.Refused) as raised:
-                workspace._pid_namespace_identity_for_pid(pid)
+                workspace._open_pid_namespace_for_pid(pid)
 
         self.assertEqual(str(raised.exception),
                          "workspace PID1 namespace evidence is unavailable")
@@ -1416,7 +1584,7 @@ class WorkspacePidNamespaceLookupDiagnosticTests(unittest.TestCase):
               mock.patch.object(workspace.os, "close") as close,
               contextlib.redirect_stderr(output)):
             with self.assertRaises(workspace.Refused) as raised:
-                workspace._pid_namespace_identity_for_pid(pid)
+                workspace._open_pid_namespace_for_pid(pid)
 
         self.assertEqual(str(raised.exception),
                          "workspace PID1 namespace evidence is unavailable")
@@ -1698,6 +1866,11 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             events.append("pid-for-children-captured")
             return (7, 8)
 
+        def open_namespace(pid):
+            self.assertEqual(pid, 234)
+            events.append("pid-namespace-fd-opened")
+            return 81, (7, 8)
+
         def write(fd, payload):
             self.assertEqual((fd, payload), (15, b"C\n"))
             events.append("pid1-continue-released")
@@ -1709,6 +1882,8 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                                 events.append(("pidfd-open", pid)) or 80),
               mock.patch.object(workspace, "_pid_namespace_identity_for_children",
                                 side_effect=capture_namespace),
+              mock.patch.object(workspace, "_open_pid_namespace_for_pid",
+                                side_effect=open_namespace),
               mock.patch.object(workspace.os, "write", side_effect=write),
               mock.patch.object(workspace.os, "close"),
               mock.patch.object(workspace.signal, "pidfd_send_signal"),
@@ -1721,6 +1896,8 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
         self.assertEqual(pipe_ownership, [])
         self.assertLess(events.index("pid1-fork"), events.index("pid-for-children-captured"))
         self.assertLess(events.index("pid-for-children-captured"),
+                        events.index("pid-namespace-fd-opened"))
+        self.assertLess(events.index("pid-namespace-fd-opened"),
                         events.index("pid1-continue-released"))
         self.assertLess(events.index("pid1-continue-released"),
                         events.index("pidfd-record-sent"))

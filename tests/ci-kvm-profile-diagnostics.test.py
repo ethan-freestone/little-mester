@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -27,6 +28,128 @@ if SPEC is None or SPEC.loader is None:
 PROFILE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PROFILE
 SPEC.loader.exec_module(PROFILE)
+CHECKER_SPEC = importlib.util.spec_from_file_location(
+    "workspace_diagnostic_contract_checker",
+    ROOT / "scripts/check-workspace-diagnostic-contract.py")
+if CHECKER_SPEC is None or CHECKER_SPEC.loader is None:
+    raise RuntimeError("could not load workspace diagnostic contract checker")
+WORKSPACE_CHECKER = importlib.util.module_from_spec(CHECKER_SPEC)
+sys.modules[CHECKER_SPEC.name] = WORKSPACE_CHECKER
+CHECKER_SPEC.loader.exec_module(WORKSPACE_CHECKER)
+
+
+class WorkspaceDiagnosticContractTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="lm-workspace-diagnostic-contract-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = pathlib.Path(self.temporary.name)
+        for directory in ("lib/vm", "tests", "scripts", "tools"):
+            (self.root / directory).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "lib/vm/system-vm-workspace.py",
+                     self.root / "lib/vm/system-vm-workspace.py")
+        shutil.copy2(ROOT / "tests/ci-kvm-profile.py",
+                     self.root / "tests/ci-kvm-profile.py")
+
+    def test_unrelated_diagnostic_is_accepted_but_raw_contract_bypass_is_rejected(self):
+        unrelated = self.root / "lib/vm/unrelated-diagnostic.py"
+        unrelated.write_text(
+            'def report():\n    print("unrelated_diagnostic stage=example")\n',
+            encoding="utf-8")
+        self.assertEqual(WORKSPACE_CHECKER.check_repository(self.root), [])
+
+        unrelated.write_text(
+            'def report(stage):\n'
+            '    print(f"workspace_diagnostic_v1 {stage}")\n',
+            encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any(
+            "raw workspace diagnostic prefix bypasses the contract" in item
+            for item in diagnostics), diagnostics)
+
+        unrelated.write_text(
+            "WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES = frozenset()\n", encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any("duplicate workspace diagnostic registry" in item
+                            for item in diagnostics), diagnostics)
+
+        unrelated.write_text(
+            "import re\n"
+            "WORKSPACE_DIAGNOSTIC_MESSAGE_RE = re.compile(r'workspace_diagnostic_v1 ')\n",
+            encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any("duplicate workspace diagnostic parser regex" in item
+                            for item in diagnostics), diagnostics)
+
+    def test_contract_module_raw_emitter_is_rejected_and_parser_receiver_is_not_fixed(self):
+        contract = self.root / "lib/vm/system-vm-workspace.py"
+        original_contract = contract.read_text(encoding="utf-8")
+        contract.write_text(
+            original_contract
+            + '\n\ndef _review_added_raw_emitter():\n'
+              '    print(WORKSPACE_DIAGNOSTIC_PREFIX + "{}")\n',
+            encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any(
+            "raw workspace diagnostic prefix bypasses the contract" in item
+            for item in diagnostics), diagnostics)
+        contract.write_text(original_contract, encoding="utf-8")
+
+        contract.write_text(
+            original_contract + "\nWORKSPACE_DIAGNOSTIC_HANDOFF_STAGES = frozenset()\n",
+            encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any("duplicate workspace diagnostic registry" in item
+                            for item in diagnostics), diagnostics)
+        contract.write_text(original_contract, encoding="utf-8")
+
+        parser = self.root / "tests/ci-kvm-profile.py"
+        original_parser = parser.read_text(encoding="utf-8")
+        parser.write_text(original_parser.replace(
+            "WORKSPACE_POLICY.decode_workspace_diagnostic(message)",
+            "renamed_codec.decode_workspace_diagnostic(message)"), encoding="utf-8")
+        self.assertEqual(WORKSPACE_CHECKER.check_repository(self.root), [])
+
+        parser.write_text(original_parser.replace(
+            "WORKSPACE_POLICY.decode_workspace_diagnostic(message)",
+            "WORKSPACE_POLICY.decode(message)"), encoding="utf-8")
+        diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+        self.assertTrue(any(
+            "journal record parser must call the shared diagnostic decoder" in item
+            for item in diagnostics), diagnostics)
+
+    def test_checker_tracks_prefix_and_emitter_aliases_in_contract_module(self):
+        contract = self.root / "lib/vm/system-vm-workspace.py"
+        original = contract.read_text(encoding="utf-8")
+        bypasses = (
+            (
+                "module prefix alias visible in a producer",
+                ("\nRAW_PREFIX = WORKSPACE_DIAGNOSTIC_PREFIX\n"
+                 "def _review_added_raw_emitter():\n"
+                 "    print(RAW_PREFIX + '{}')\n"),
+            ),
+            (
+                "module-attribute prefix alias",
+                ("\nimport codec as codec_alias\n"
+                 "def _review_added_raw_emitter():\n"
+                 "    print(codec_alias.WORKSPACE_DIAGNOSTIC_PREFIX + '{}')\n"),
+            ),
+            (
+                "aliased print emitter",
+                ("\ndef _review_added_raw_emitter():\n"
+                 "    raw_prefix = WORKSPACE_DIAGNOSTIC_PREFIX\n"
+                 "    emit = print\n"
+                 "    emit(raw_prefix + '{}')\n"),
+            ),
+        )
+        for label, bypass in bypasses:
+            with self.subTest(bypass=label):
+                contract.write_text(original + bypass, encoding="utf-8")
+                diagnostics = WORKSPACE_CHECKER.check_repository(self.root)
+                self.assertTrue(any(
+                    "raw workspace diagnostic prefix bypasses the contract" in item
+                    for item in diagnostics), diagnostics)
+        contract.write_text(original, encoding="utf-8")
+        self.assertEqual(WORKSPACE_CHECKER.check_repository(self.root), [])
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
@@ -450,11 +573,15 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(workspace_argv[:4], [
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
         self.assertIn("--after-cursor=cursor-test", workspace_argv)
+        self.assertIn(
+            "--grep=" + PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP,
+            workspace_argv)
+        self.assertNotIn("-n", workspace_argv[4:])
         self.assertEqual(workspace_argv[workspace_argv.index("-u") + 1],
                          instance.workspace_unit)
         self.assertIn("_SYSTEMD_INVOCATION_ID=" + self.INVOCATION_ID, workspace_argv)
         self.assertIn("--output=json", workspace_argv)
-        self.assertEqual(workspace_argv[workspace_argv.index("-n", 4) + 1], "40")
+        self.assertNotIn("-n", workspace_argv[4:])
         self.assertGreater(workspace_kwargs["timeout"], 0)
         self.assertLessEqual(workspace_kwargs["timeout"], 60)
         self.assertEqual(workspace_kwargs["output_limit"], 64 * 1024)
@@ -572,12 +699,230 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             command = PROFILE.workspace_unit_journal_diagnostic_command(self.WORKSPACE_UNIT, None)
         self.assertIsNotNone(command)
         self.assertIn("--after-cursor=cursor-test", command)
+        self.assertIn(
+            "--grep=" + PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP,
+            command)
+        self.assertNotIn("-n", command[4:])
         self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
         self.assertNotIn("_SYSTEMD_INVOCATION_ID", " ".join(command))
         summary = PROFILE.summarize_workspace_unit_journal_output(
             json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
         self.assertIn("scope=unit-after-cursor", summary)
         self.assertIn("stage=mount-readonly-procfs", summary)
+
+    def test_workspace_diagnostic_contract_reports_hosted_root_and_causal_release(self):
+        namespace_failure = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid_namespace_lookup_failure stage=namespace-open "
+                "errno=13 errno_name=EACCES"),
+        }
+        release_eof = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid1_handoff_failure stage=release-eof "
+                "errno=none errno_name=none"),
+        }
+        expected = (
+            "state=available scope=current-invocation records=2 malformed=0 ignored=0\n"
+            "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change\n"
+            "failure[1] kind=namespace-lookup stage=namespace-open errno=13 (EACCES)\n"
+            "failure[2] kind=pid1-handoff stage=release-eof errno=none (none) "
+            "relation=downstream")
+
+        forward = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in
+                     (namespace_failure, release_eof)),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        reversed_order = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in
+                     (release_eof, namespace_failure)),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertEqual(forward, expected)
+        self.assertEqual(reversed_order, expected)
+
+    def test_standalone_release_eof_is_cause_unknown_and_unrelated_records_are_ignored(self):
+        release_eof = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid1_handoff_failure stage=release-eof "
+                "errno=none errno_name=none"),
+        }
+        standalone = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(release_eof), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("stage=release-eof errno=none (none) relation=cause-unknown", standalone)
+
+        unrelated = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "ordinary service progress, not a workspace diagnostic",
+        }
+        wrong_unit = {
+            "_SYSTEMD_UNIT": "unrelated.service",
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": release_eof["MESSAGE"],
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in (unrelated, wrong_unit)),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("records=0 malformed=0 ignored=2", summary)
+        self.assertNotIn("malformed=1", summary)
+
+    def test_primary_sorts_ahead_of_cleanup_under_render_cap(self):
+        records = [{
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid1_handoff_failure stage=release-eof "
+                "errno=none errno_name=none"),
+        } for _ in range(PROFILE.WORKSPACE_JOURNAL_MAX_FAILURES)]
+        records.append({
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid_namespace_lookup_failure stage=namespace-open "
+                "errno=13 errno_name=EACCES"),
+        })
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("failure[1] kind=namespace-lookup stage=namespace-open errno=13 (EACCES)",
+                      summary)
+        self.assertIn("additional_failures_omitted=1", summary)
+
+    def test_truncated_chronological_prefix_preserves_complete_primary(self):
+        primary = self.workspace_failure_record()
+        partial_json = '{"_SYSTEMD_UNIT":"' + self.WORKSPACE_UNIT + '","MESSAGE":"secret'
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(primary) + "\n" + partial_json,
+            self.WORKSPACE_UNIT, self.INVOCATION_ID, truncated=True)
+
+        self.assertIn("state=partial", summary)
+        self.assertIn("partial_reason=output-truncated", summary)
+        self.assertIn("stage=mount-readonly-procfs", summary)
+        self.assertNotIn("secret", summary)
+        self.assertNotIn("_SYSTEMD_UNIT", summary)
+        self.assertIn("omitted_records=1", summary)
+
+    def test_primary_in_prefix_survives_more_than_record_cap_of_trailing_chatter(self):
+        records = [self.workspace_failure_record()]
+        records.extend({
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "ordinary trailing service chatter",
+        } for _ in range(PROFILE.WORKSPACE_JOURNAL_LIMIT + 5))
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("state=partial", summary)
+        self.assertIn("partial_reason=record-count-exceeded", summary)
+        self.assertIn("omitted_records=6", summary)
+        self.assertIn("stage=mount-readonly-procfs", summary)
+
+    def test_byte_and_record_caps_keep_earliest_primary_and_mark_partial(self):
+        primary = self.workspace_failure_record()
+        huge_tail = "\n".join(
+            json.dumps({
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "MESSAGE": "x" * 7000,
+            }) for _ in range(10))
+        byte_capped = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(primary) + "\n" + huge_tail,
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("state=partial", byte_capped)
+        self.assertIn("partial_reason=output-oversized", byte_capped)
+        self.assertIn("stage=mount-readonly-procfs", byte_capped)
+
+        records = [primary] + [{
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "ordinary trailing service chatter",
+        } for _ in range(PROFILE.WORKSPACE_JOURNAL_LIMIT + 5)]
+        record_capped = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("state=partial", record_capped)
+        self.assertIn("partial_reason=record-count-exceeded", record_capped)
+        self.assertIn("omitted_records=6", record_capped)
+        self.assertIn("stage=mount-readonly-procfs", record_capped)
+
+    def test_nonzero_journal_result_reports_captured_records_only_as_partial(self):
+        record = self.workspace_failure_record()
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID, returncode=1)
+        self.assertIn("state=partial", summary)
+        self.assertIn("partial_reason=journal-command-failed", summary)
+        self.assertIn("stage=mount-readonly-procfs", summary)
+        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
+            "permission denied", self.WORKSPACE_UNIT, self.INVOCATION_ID, returncode=1),
+            "state=unavailable reason=journal-command-failed")
+
+    def test_real_journal_acquisition_keeps_primary_at_output_cap(self):
+        primary = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid_namespace_lookup_failure stage=namespace-open "
+                "errno=13 errno_name=EACCES"),
+        }
+        cleanup = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid1_handoff_failure stage=release-eof "
+                "errno=none errno_name=none"),
+        }
+        primary_line = json.dumps(primary, separators=(",", ":")) + "\n"
+        cleanup_line = json.dumps(cleanup, separators=(",", ":")) + "\n"
+        script = (
+            "import sys; "
+            f"sys.stdout.write({primary_line!r}); "
+            f"sys.stdout.write({cleanup_line!r} * 2000); "
+            "sys.stdout.flush()")
+        with mock.patch.object(
+                PROFILE, "workspace_unit_journal_diagnostic_command",
+                return_value=[sys.executable, "-c", script]):
+            summary = PROFILE.workspace_unit_journal_diagnostic_summary(
+                self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("state=partial", summary)
+        self.assertIn("partial_reason=output-truncated", summary)
+        self.assertIn(
+            "failure[1] kind=namespace-lookup stage=namespace-open errno=13 (EACCES)",
+            summary)
+        self.assertIn("stage=release-eof errno=none (none) relation=downstream", summary)
+
+    def test_journal_timeout_summarizes_captured_primary_as_partial(self):
+        primary = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": (
+                "workspace_pid_namespace_lookup_failure stage=namespace-open "
+                "errno=13 errno_name=EACCES"),
+        }
+        line = json.dumps(primary, separators=(",", ":")) + "\n"
+        script = (
+            "import sys,time; "
+            f"sys.stdout.write({line!r}); "
+            "sys.stdout.flush(); time.sleep(30)")
+        with (mock.patch.object(
+                  PROFILE, "workspace_unit_journal_diagnostic_command",
+                  return_value=[sys.executable, "-c", script]),
+              mock.patch.object(PROFILE, "WORKSPACE_JOURNAL_TIMEOUT", 1)):
+            summary = PROFILE.workspace_unit_journal_diagnostic_summary(
+                self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("state=partial", summary)
+        self.assertIn("partial_reason=output-truncated+journal-command-timeout", summary)
+        self.assertIn(
+            "failure[1] kind=namespace-lookup stage=namespace-open errno=13 (EACCES)",
+            summary)
+        self.assertNotIn("workspace_pid_namespace_lookup_failure", summary)
 
     def test_candidate_failure_journal_reports_stage_and_errno(self):
         candidate_unit = (
@@ -594,7 +939,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         summary = PROFILE.summarize_workspace_unit_journal_output(
             json.dumps(record), candidate_unit, self.INVOCATION_ID)
         self.assertIn(
-            "failure[1] stage=unshare-pid-mount-namespaces "
+            "failure[1] kind=bootstrap stage=unshare-pid-mount-namespaces "
             "syscall=unshare(CLONE_NEWNS|CLONE_NEWPID) errno=1 (EPERM)", summary)
         self.assertNotIn("PASS", summary)
 
@@ -697,19 +1042,24 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         ))
         summary = PROFILE.summarize_workspace_unit_journal_output(
             payload, self.WORKSPACE_UNIT, self.INVOCATION_ID)
-        self.assertIn("records=2 malformed=4", summary)
+        self.assertIn("records=2 malformed=3 ignored=1", summary)
         self.assertIn("stage=mount-readonly-procfs", summary)
         self.assertIn('"diagnostics":"unavailable"', summary)
+        self.assertNotIn("4164", summary)
+        self.assertNotIn('"NSpid"', summary)
         self.assertNotIn("/sensitive/path", summary)
         self.assertNotIn("private-operation", summary)
-        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
+        oversized_summary = PROFILE.summarize_workspace_unit_journal_output(
             "x" * (PROFILE.WORKSPACE_JOURNAL_MAX_BYTES + 1),
-            self.WORKSPACE_UNIT, self.INVOCATION_ID),
-            "state=unavailable reason=output-oversized")
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("state=partial", oversized_summary)
+        self.assertIn("partial_reason=output-oversized", oversized_summary)
         too_many = "\n".join("{}" for _ in range(PROFILE.WORKSPACE_JOURNAL_LIMIT + 1))
-        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
-            too_many, self.WORKSPACE_UNIT, self.INVOCATION_ID),
-            "state=unavailable reason=record-count-exceeded")
+        too_many_summary = PROFILE.summarize_workspace_unit_journal_output(
+            too_many, self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertIn("state=partial", too_many_summary)
+        self.assertIn("partial_reason=record-count-exceeded", too_many_summary)
+        self.assertIn("omitted_records=1", too_many_summary)
 
     def test_workspace_journal_accepts_legacy_child_state_without_new_evidence(self):
         legacy = self.workspace_child_state()

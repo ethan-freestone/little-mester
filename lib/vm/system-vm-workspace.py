@@ -71,9 +71,259 @@ BOOTSTRAP_PROC_TREE_MAX_MATCHED = 16384
 BOOTSTRAP_KERNEL_RELEASE_LIMIT = 128
 PID1_HANDOFF_RECORD = struct.Struct("!4sBIQQ")
 PID1_HANDOFF_MAGIC = b"LMWP"
-PID1_HANDOFF_VERSION = 1
+PID1_HANDOFF_VERSION = 2
 PID1_HANDOFF_ACK = b"A"
 PID1_HANDOFF_MAX_RIGHTS = 8
+PID1_HANDOFF_FDINFO_LIMIT = 4096
+PID_NAMESPACE_NSTYPE = 0x20000000
+NS_GET_NSTYPE = (0xB7 << 8) | 0x3
+WORKSPACE_DIAGNOSTIC_PREFIX = "workspace_diagnostic_v1 "
+# journalctl applies this to MESSAGE, keeping unrelated unit chatter from
+# consuming the bounded chronological capture used by the hosted diagnostics.
+WORKSPACE_DIAGNOSTIC_JOURNAL_GREP = (
+    r"^(workspace_diagnostic_v1 |workspace_pid_namespace_lookup_failure |"
+    r"workspace_pid1_handoff_failure |workspace namespace child refused:)"
+)
+WORKSPACE_DIAGNOSTIC_VERSION = 1
+WORKSPACE_DIAGNOSTIC_MAX_BYTES = 8192
+WORKSPACE_DIAGNOSTIC_ERRNO_MAX = 4095
+WORKSPACE_DIAGNOSTIC_ERRNO_NAMES = frozenset(errno.errorcode.values())
+WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = frozenset((
+    "unavailable", "UNAVAILABLE", "invalid", "OVERSIZED",
+    *WORKSPACE_DIAGNOSTIC_ERRNO_NAMES,
+))
+WORKSPACE_DIAGNOSTIC_LOOKUP_STAGES = frozenset(("namespace-open", "namespace-fstat"))
+WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES = frozenset((
+    "close-endpoints", "identity", "pidfd-open", "namespace-open", "namespace-fstat",
+    "namespace-identity",
+    "namespace-close", "continue-pid1", "continue-close", "record", "send",
+    "release", "release-eof", "release-record", "abort-pidfd-signal",
+    "abort-reap", "pidfd-close", "unknown",
+))
+WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
+    "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
+    "unshare-pid-mount-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWPID)",
+    "unshare-mount-network-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWNET)",
+    "unshare-mount-pid-network-namespaces":
+        "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
+    "make-mount-tree-private": "mount",
+    "bind-minimal-root": "mount",
+    "mount-readonly-procfs": "mount",
+    "attach-prepared-proc": "mount",
+    "bind-assigned-workspace": "mount",
+    "pivot-root": "pivot_root",
+    "make-old-root-slave": "mount",
+    "detach-old-root": "umount2(MNT_DETACH)",
+    "drop-capability-bounding-set": "prctl",
+    "set-exec-capabilities": "capset",
+    "set-no-new-privileges": "prctl",
+    "bootstrap-refused": "unknown",
+}
+WORKSPACE_DIAGNOSTIC_CLEANUP_STAGES = frozenset((
+    "release-eof", "abort-pidfd-signal", "abort-reap", "pidfd-close",
+    "namespace-close", "continue-close",
+))
+WORKSPACE_DIAGNOSTIC_LEGACY_LOOKUP_RE = re.compile(
+    r"workspace_pid_namespace_lookup_failure stage=([a-z][a-z0-9-]{0,63}) "
+    r"errno=(none|[0-9]{1,5}) errno_name=(none|[A-Z][A-Z0-9]{0,31})\Z")
+WORKSPACE_DIAGNOSTIC_LEGACY_HANDOFF_RE = re.compile(
+    r"workspace_pid1_handoff_failure stage=([a-z][a-z0-9-]{0,63}) "
+    r"errno=(none|[0-9]{1,5}) errno_name=(none|[A-Z][A-Z0-9]{0,31})\Z")
+WORKSPACE_DIAGNOSTIC_LEGACY_BOOTSTRAP_RE = re.compile(
+    r"workspace namespace child refused: workspace bootstrap stage="
+    r"([a-z][a-z0-9-]{0,63}) syscall=([A-Za-z0-9_()|]+) failed "
+    r"errno=([0-9]{1,5}) \(([A-Z][A-Z0-9]{0,31})\); child_state=(\{.*\})\Z")
+
+
+def normalize_workspace_diagnostic_errno(value: object) -> tuple[int | None, str]:
+    """Normalize errno once for every workspace diagnostic producer and reader."""
+    if type(value) is not int or not 0 < value <= WORKSPACE_DIAGNOSTIC_ERRNO_MAX:
+        return None, "none"
+    return value, errno.errorcode.get(value, "UNKNOWN")
+
+
+def encode_workspace_diagnostic(kind: str, stage: str,
+                                error_number: object = None) -> str:
+    """Encode only registered, bounded, non-sensitive workspace failure facts."""
+    if type(kind) is not str:
+        kind = ""
+    if type(stage) is not str:
+        stage = ""
+    if kind == "namespace-lookup":
+        if stage not in WORKSPACE_DIAGNOSTIC_LOOKUP_STAGES:
+            stage = "namespace-open"
+        operation = None
+    elif kind == "pid1-handoff":
+        if stage not in WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES:
+            stage = "unknown"
+        operation = None
+    elif kind == "bootstrap":
+        if stage not in WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS:
+            stage = "bootstrap-refused"
+        operation = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS[stage]
+    else:
+        kind, stage, operation = "pid1-handoff", "unknown", None
+
+    number, name = normalize_workspace_diagnostic_errno(error_number)
+    record: dict[str, object] = {
+        "version": WORKSPACE_DIAGNOSTIC_VERSION,
+        "kind": kind,
+        "stage": stage,
+        "errno": number,
+        "error": name,
+    }
+    if operation is not None:
+        record["syscall"] = operation
+    message = WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if len(message.encode("ascii")) > WORKSPACE_DIAGNOSTIC_MAX_BYTES:
+        raise ValueError("workspace diagnostic exceeds its fixed bound")
+    return message
+
+
+def _workspace_diagnostic_object_without_duplicates(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate workspace diagnostic key")
+        value[key] = item
+    return value
+
+
+def _workspace_diagnostic_json(message: str) -> object:
+    return json.loads(
+        message, object_pairs_hook=_workspace_diagnostic_object_without_duplicates,
+        parse_constant=lambda _value: (_ for _ in ()).throw(
+            ValueError("invalid workspace diagnostic number")))
+
+
+def _workspace_diagnostic_redact_legacy_pid(value: dict) -> dict:
+    """Drop NSpid from the retired bootstrap payload before it leaves decoding."""
+    status = value.get("status")
+    if type(status) is dict and "NSpid" in status:
+        value = dict(value)
+        value["status"] = {key: item for key, item in status.items() if key != "NSpid"}
+    return value
+
+
+def _workspace_diagnostic_errno_fields(number: object, name: object) -> tuple[int | None, str] | None:
+    if number is None:
+        return (None, "none") if name == "none" else None
+    if type(number) is not int:
+        return None
+    normalized = normalize_workspace_diagnostic_errno(number)
+    return normalized if normalized == (number, name) else None
+
+
+def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | None, bool]:
+    """Decode current diagnostics and narrowly recognized journal-era messages.
+
+    The boolean says whether the input claimed a registered diagnostic format;
+    unrelated journal messages are not malformed diagnostics.
+    """
+    if not isinstance(message, str):
+        return None, False
+    prefixes = (
+        WORKSPACE_DIAGNOSTIC_PREFIX,
+        "workspace_pid_namespace_lookup_failure ",
+        "workspace_pid1_handoff_failure ",
+        "workspace namespace child refused:",
+    )
+    recognized = message.startswith(prefixes)
+    if not recognized:
+        return None, False
+    if len(message.encode("utf-8", "replace")) > WORKSPACE_DIAGNOSTIC_MAX_BYTES:
+        return None, True
+
+    if message.startswith(WORKSPACE_DIAGNOSTIC_PREFIX):
+        try:
+            value = _workspace_diagnostic_json(message[len(WORKSPACE_DIAGNOSTIC_PREFIX):])
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+            return None, True
+        if type(value) is not dict or value.get("version") != WORKSPACE_DIAGNOSTIC_VERSION \
+                or type(value.get("version")) is not int:
+            return None, True
+        kind, stage = value.get("kind"), value.get("stage")
+        if type(kind) is not str or type(stage) is not str:
+            return None, True
+        if kind == "namespace-lookup":
+            allowed, expected = WORKSPACE_DIAGNOSTIC_LOOKUP_STAGES, {"version", "kind", "stage", "errno", "error"}
+            operation = None
+        elif kind == "pid1-handoff":
+            allowed, expected = WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES, {"version", "kind", "stage", "errno", "error"}
+            operation = None
+        elif kind == "bootstrap":
+            allowed = frozenset(WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS)
+            expected = {"version", "kind", "stage", "errno", "error", "syscall"}
+            operation = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS.get(stage)
+        else:
+            return None, True
+        fields = _workspace_diagnostic_errno_fields(value.get("errno"), value.get("error"))
+        if (set(value) != expected or stage not in allowed or fields is None
+                or (operation is not None and value.get("syscall") != operation)):
+            return None, True
+        result: dict[str, object] = {
+            "kind": kind, "stage": stage, "errno": fields[0], "error": fields[1],
+        }
+        if operation is not None:
+            result["syscall"] = operation
+        return result, True
+
+    lookup = WORKSPACE_DIAGNOSTIC_LEGACY_LOOKUP_RE.fullmatch(message)
+    if lookup is not None:
+        stage, raw_number, name = lookup.groups()
+        if stage not in WORKSPACE_DIAGNOSTIC_LOOKUP_STAGES:
+            return None, True
+        number: object = None if raw_number == "none" else int(raw_number)
+        fields = _workspace_diagnostic_errno_fields(number, name)
+        if fields is None:
+            return None, True
+        return {"kind": "namespace-lookup", "stage": stage,
+                "errno": fields[0], "error": fields[1]}, True
+
+    handoff = WORKSPACE_DIAGNOSTIC_LEGACY_HANDOFF_RE.fullmatch(message)
+    if handoff is not None:
+        stage, raw_number, name = handoff.groups()
+        if stage not in WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES:
+            return None, True
+        number = None if raw_number == "none" else int(raw_number)
+        fields = _workspace_diagnostic_errno_fields(number, name)
+        if fields is None:
+            return None, True
+        return {"kind": "pid1-handoff", "stage": stage,
+                "errno": fields[0], "error": fields[1]}, True
+
+    bootstrap = WORKSPACE_DIAGNOSTIC_LEGACY_BOOTSTRAP_RE.fullmatch(message)
+    if bootstrap is None:
+        return None, True
+    stage, operation, raw_number, name, child_json = bootstrap.groups()
+    number = int(raw_number)
+    fields = _workspace_diagnostic_errno_fields(number, name)
+    expected_operation = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS.get(stage)
+    if (stage == "bootstrap-refused" or fields is None
+            or expected_operation is None or operation != expected_operation):
+        return None, True
+    try:
+        child_state = _workspace_diagnostic_json(child_json)
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        child_state = None
+    if type(child_state) is not dict:
+        child_state = None
+    else:
+        child_state = _workspace_diagnostic_redact_legacy_pid(child_state)
+    return {
+        "kind": "bootstrap", "stage": stage, "syscall": operation,
+        "errno": fields[0], "error": fields[1], "child_state": child_state,
+    }, True
+
+
+def workspace_diagnostic_is_primary(record: dict[str, object]) -> bool:
+    """Return whether an event is an initiating failure rather than cleanup."""
+    kind = record.get("kind")
+    stage = record.get("stage")
+    if kind in {"namespace-lookup", "bootstrap"}:
+        return True
+    return kind == "pid1-handoff" and stage not in WORKSPACE_DIAGNOSTIC_CLEANUP_STAGES
 # Filesystem types useful in bounded mount diagnostics. Anything else is
 # normalized so mountinfo cannot smuggle arbitrary text into failure logs.
 BOOTSTRAP_FILESYSTEMS = frozenset((
@@ -1205,16 +1455,28 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
             raise Refused("published workspace listener cleanup did not verify")
 
 
+class _WorkspaceBootstrapFailure(Refused):
+    """A fixed bootstrap-stage failure carrying only registered safe facts."""
+
+    def __init__(self, message: str, *, stage: str, operation: str, error_number: int):
+        super().__init__(message)
+        self.stage = stage
+        self.operation = operation
+        self.failure_errno = error_number
+
+
 def _syscall(name: str, *args, bootstrap_step: str,
             operation: str | None = None) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if getattr(libc, name)(*args) != 0:
         error = ctypes.get_errno()
         label = operation or name
-        error_name = errno.errorcode.get(error, "UNKNOWN")
-        raise Refused(
+        normalized_errno, error_name = normalize_workspace_diagnostic_errno(error)
+        error_text = str(normalized_errno) if normalized_errno is not None else "none"
+        raise _WorkspaceBootstrapFailure(
             f"workspace bootstrap stage={bootstrap_step} syscall={label} failed "
-            f"errno={error} ({error_name})")
+            f"errno={error_text} ({error_name})", stage=bootstrap_step,
+            operation=label, error_number=error)
 
 
 def _mount(source: str | None, target: pathlib.Path, kind: str | None, flags: int,
@@ -2506,41 +2768,41 @@ def _reap_aborted_namespace_intermediate(intermediate_pid: int) -> int | None:
     return None
 
 
-def _pid_namespace_identity_for_pid(pid: int) -> tuple[int, int]:
-    """Read bounded kernel identity evidence for the reported PID1."""
-    fd = -1
+def _open_pid_namespace_for_pid(pid: int) -> tuple[int, tuple[int, int]]:
+    """Open and identify a child PID namespace from its direct-parent context."""
+    if type(pid) is not int or not 1 <= pid <= 0x7fffffff:
+        raise Refused("workspace PID1 identity is outside its fixed bound")
     try:
-        try:
-            fd = os.open(f"/proc/{pid}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
-        except OSError as error:
-            _report_pid_namespace_lookup_failure("namespace-open", error)
-            raise Refused("workspace PID1 namespace evidence is unavailable") from error
+        fd = os.open(f"/proc/{pid}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as error:
+        _report_pid_namespace_lookup_failure("namespace-open", error)
+        raise Refused("workspace PID1 namespace evidence is unavailable") from error
+    try:
         try:
             info = os.fstat(fd)
         except OSError as error:
             _report_pid_namespace_lookup_failure("namespace-fstat", error)
             raise Refused("workspace PID1 namespace evidence is unavailable") from error
-        if info.st_ino <= 0 or info.st_dev < 0:
+        if (type(info.st_ino) is not int or type(info.st_dev) is not int
+                or info.st_ino <= 0 or info.st_dev < 0
+                or info.st_dev > 0xffffffffffffffff
+                or info.st_ino > 0xffffffffffffffff):
             raise Refused("workspace PID1 namespace evidence is invalid")
-        return info.st_dev, info.st_ino
-    finally:
-        if fd >= 0:
+        return fd, (info.st_dev, info.st_ino)
+    except BaseException:
+        try:
             os.close(fd)
+        except OSError as cleanup_error:
+            _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
+        raise
 
 
 def _report_pid_namespace_lookup_failure(stage: str, error: OSError) -> None:
-    """Report only fixed-stage errno metadata for host namespace lookup failures."""
-    if stage not in {"namespace-open", "namespace-fstat"}:
-        stage = "unknown"
-    number = error.errno
-    if type(number) is not int or not 0 <= number <= 0x7fffffff:
-        number = None
-    name = errno.errorcode.get(number, "UNKNOWN") if number is not None else "none"
-    number_text = str(number) if number is not None else "none"
+    """Report only fixed-stage errno metadata for PID namespace lookup failures."""
     try:
-        print(f"workspace_pid_namespace_lookup_failure stage={stage} "
-              f"errno={number_text} errno_name={name}", file=sys.stderr, flush=True)
-    except (OSError, ValueError):
+        print(encode_workspace_diagnostic("namespace-lookup", stage, error.errno),
+              file=sys.stderr, flush=True)
+    except (OSError, TypeError, ValueError):
         # Diagnostics must not replace the fixed refusal.
         pass
 
@@ -2570,23 +2832,38 @@ def _report_pid1_handoff_failure(error: BaseException, *, stage: str | None = No
         number = getattr(error, "errno", None)
         if type(number) is not int or not 0 <= number <= 0x7fffffff:
             number = None
-    if re.fullmatch(r"[a-z0-9-]{1,40}", failure_stage) is None:
-        failure_stage = "unknown"
-    name = errno.errorcode.get(number, "UNKNOWN") if number is not None else "none"
-    number_text = str(number) if number is not None else "none"
     try:
-        print(f"workspace_pid1_handoff_failure stage={failure_stage} "
-              f"errno={number_text} errno_name={name}", file=sys.stderr, flush=True)
-    except OSError:
+        print(encode_workspace_diagnostic("pid1-handoff", failure_stage, number),
+              file=sys.stderr, flush=True)
+    except (OSError, TypeError, ValueError):
         # Diagnostics must never replace the original refusal.
+        pass
+
+
+def _report_workspace_bootstrap_failure(error: BaseException) -> None:
+    """Emit only the central contract's registered bootstrap failure facts."""
+    if isinstance(error, _WorkspaceBootstrapFailure):
+        expected_operation = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS.get(error.stage)
+        if expected_operation == error.operation:
+            stage, number = error.stage, error.failure_errno
+        else:
+            stage, number = "bootstrap-refused", None
+    else:
+        stage, number = "bootstrap-refused", None
+    try:
+        print(encode_workspace_diagnostic("bootstrap", stage, number),
+              file=sys.stderr, flush=True)
+    except (OSError, TypeError, ValueError):
+        # Diagnostics must not replace the fixed refusal.
         pass
 
 
 def _pid_namespace_identity_for_children() -> tuple[int, int]:
     """Identify the namespace the intermediate's next fork will enter.
 
-    This is expected-target evidence only. The host still verifies the actual
-    child independently through /proc/<pid>/ns/pid after receiving its pidfd.
+    The direct intermediate later compares this expected identity to the
+    blocked child's opened namespace fd. The host verifies that transferred
+    kernel object independently; it never reopens a numeric child path.
     """
     fd = -1
     try:
@@ -2632,7 +2909,7 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
                                       ready_writer: int, release_reader: int,
                                       continue_reader: int,
                                       continue_writer: int) -> None:
-    """Transfer PID1's pidfd and retain direct-parent ownership to host release.
+    """Transfer PID1's pidfd and namespace fd to the host before terminal release.
 
     The intermediate is the only non-PID1 process that inherited the readiness
     writer after the second fork. Close its writer and the unused release/continue
@@ -2645,6 +2922,7 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
     reaping this still-owned direct child.
     """
     pidfd = None
+    namespace_fd = None
     released = False
     continue_open = True
     stage = "close-endpoints"
@@ -2684,6 +2962,12 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
                 "workspace expected PID namespace identity is invalid",
                 stage="namespace-identity")
         device, inode = expected_namespace_identity
+        stage = "namespace-open"
+        namespace_fd, actual_namespace_identity = _open_pid_namespace_for_pid(pid)
+        if actual_namespace_identity != expected_namespace_identity:
+            raise _Pid1HandoffFailure(
+                "workspace PID1 namespace differs from its expected identity",
+                stage="namespace-identity")
         stage = "continue-pid1"
         try:
             continued = os.write(continue_writer, b"C\n")
@@ -2705,7 +2989,8 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
         try:
             payload = PID1_HANDOFF_RECORD.pack(
                 PID1_HANDOFF_MAGIC, PID1_HANDOFF_VERSION, pid, device, inode)
-            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))]
+            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                          struct.pack("ii", pidfd, namespace_fd))]
             stage = "send"
             sent = channel.sendmsg([payload], ancillary)
         except OSError as error:
@@ -2775,15 +3060,30 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
                 os.close(pidfd)
             except OSError as cleanup_error:
                 _report_pid1_handoff_failure(cleanup_error, stage="pidfd-close")
+        if namespace_fd is not None:
+            try:
+                os.close(namespace_fd)
+            except OSError as cleanup_error:
+                _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
         raise
-    if pidfd is not None:
+    close_failure = None
+    for owned_fd, close_stage, refusal in (
+            (pidfd, "pidfd-close", "workspace PID1 pidfd could not be closed"),
+            (namespace_fd, "namespace-close",
+             "workspace PID1 namespace handle could not be closed")):
+        if owned_fd is None:
+            continue
         try:
-            os.close(pidfd)
+            os.close(owned_fd)
         except OSError as error:
-            failure = _Pid1HandoffFailure(
-                "workspace PID1 pidfd could not be closed", stage="pidfd-close", cause=error)
-            _report_pid1_handoff_failure(failure)
-            raise failure from error
+            failure = _Pid1HandoffFailure(refusal, stage=close_stage, cause=error)
+            if close_failure is None:
+                close_failure = failure
+            else:
+                _report_pid1_handoff_failure(failure)
+    if close_failure is not None:
+        _report_pid1_handoff_failure(close_failure)
+        raise close_failure
 
 
 def _forget_pipe_endpoint(pipes: list[int], fd: int) -> None:
@@ -2834,8 +3134,10 @@ def _await_pid1_continue(reader: int, deadline: float) -> None:
         raise Refused("workspace PID1 continue barrier is malformed")
 
 
-def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, int, tuple[int, int]]:
-    """Receive and validate one fixed PID1 record and exactly one SCM_RIGHTS pidfd."""
+def _receive_pid1_pidfd(
+        channel: socket.socket, deadline: float
+        ) -> tuple[int, int, int, tuple[int, int]]:
+    """Receive one fixed record and its ordered pidfd/PID-namespace descriptors."""
     remaining = deadline - time.monotonic()
     if remaining <= 0 or not select.select([channel], [], [], max(0, remaining))[0]:
         raise Refused("workspace PID1 pidfd transfer timed out")
@@ -2864,7 +3166,7 @@ def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, i
             malformed_control = True
 
     def close_received() -> None:
-        for fd in received_fds:
+        for fd in dict.fromkeys(received_fds):
             try:
                 os.close(fd)
             except OSError:
@@ -2872,7 +3174,7 @@ def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, i
 
     if not payload and not ancillary and not malformed_control:
         raise Refused("workspace PID1 peer closed before the handoff record")
-    if (malformed_control or valid_rights_messages != 1 or len(received_fds) != 1
+    if (malformed_control or valid_rights_messages != 1 or len(received_fds) != 2
             or len(payload) != PID1_HANDOFF_RECORD.size):
         close_received()
         raise Refused("workspace PID1 pidfd transfer has truncated or unexpected ancillary data")
@@ -2883,22 +3185,81 @@ def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, i
             raise Refused("workspace PID1 pidfd transfer record is malformed")
         if os.readlink(f"/proc/self/fd/{received_fds[0]}") != "anon_inode:[pidfd]":
             raise Refused("workspace PID1 transfer descriptor is not a pidfd")
+        namespace_link = os.readlink(f"/proc/self/fd/{received_fds[1]}")
+        if re.fullmatch(r"pid:\[[0-9]{1,20}\]", namespace_link) is None:
+            raise Refused("workspace PID1 transfer descriptor is not a PID namespace")
     except (OSError, struct.error) as error:
         close_received()
         raise Refused("workspace PID1 pidfd transfer descriptor is invalid") from error
     except Refused:
         close_received()
         raise
-    return pid, received_fds[0], (device, inode)
+    return pid, received_fds[0], received_fds[1], (device, inode)
 
 
-def _verify_received_pid1(pid: int, pidfd: int,
+def _pidfd_info_reported_pid(pidfd: int) -> int:
+    """Read the pidfd's bounded kernel association from this process's fdinfo."""
+    info_fd = -1
+    try:
+        info_fd = os.open(
+            f"/proc/self/fdinfo/{pidfd}",
+            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0))
+        contents = os.read(info_fd, PID1_HANDOFF_FDINFO_LIMIT + 1)
+        if len(contents) > PID1_HANDOFF_FDINFO_LIMIT:
+            raise Refused("workspace PID1 pidfd information exceeds its fixed bound")
+        try:
+            lines = contents.decode("ascii").splitlines()
+        except UnicodeDecodeError as error:
+            raise Refused("workspace PID1 pidfd information is malformed") from error
+        pid_fields = [line.partition(":")[2].strip()
+                      for line in lines if line.startswith("Pid:")]
+        if len(pid_fields) != 1 or re.fullmatch(r"[0-9]{1,10}", pid_fields[0]) is None:
+            raise Refused("workspace PID1 pidfd association is unavailable")
+        reported_pid = int(pid_fields[0])
+        if not 1 <= reported_pid <= 0x7fffffff:
+            raise Refused("workspace PID1 pidfd association is invalid")
+        return reported_pid
+    except Refused:
+        raise
+    except OSError as error:
+        raise Refused("workspace PID1 pidfd association cannot be verified") from error
+    finally:
+        if info_fd >= 0:
+            try:
+                os.close(info_fd)
+            except OSError as error:
+                raise Refused("workspace PID1 pidfd information cannot be closed") from error
+
+
+def _verify_received_pid1(pid: int, pidfd: int, namespace_fd: int,
                           namespace_identity: tuple[int, int]) -> None:
-    """Reject an already-dead target and bind procfs evidence to the record."""
+    """Verify liveness, kernel PID association, and the transferred namespace fd."""
     if select.select([pidfd], [], [], 0)[0]:
         raise Refused("workspace PID1 exited before its transferred pidfd was received")
-    if _pid_namespace_identity_for_pid(pid) != namespace_identity:
-        raise Refused("workspace PID1 namespace evidence differs from its pidfd record")
+    if _pidfd_info_reported_pid(pidfd) != pid:
+        raise Refused("workspace PID1 pidfd is associated with a different reported PID")
+    if (type(namespace_identity) is not tuple or len(namespace_identity) != 2
+            or any(type(value) is not int or not 0 <= value <= 0xffffffffffffffff
+                   for value in namespace_identity)
+            or namespace_identity[1] <= 0):
+        raise Refused("workspace PID1 namespace record is invalid")
+    try:
+        namespace_info = os.fstat(namespace_fd)
+        namespace_link = os.readlink(f"/proc/self/fd/{namespace_fd}")
+    except OSError as error:
+        raise Refused("workspace PID1 namespace descriptor cannot be inspected") from error
+    if (namespace_info.st_dev, namespace_info.st_ino) != namespace_identity:
+        raise Refused("workspace PID1 namespace descriptor differs from its record")
+    if namespace_link != f"pid:[{namespace_identity[1]}]":
+        raise Refused("workspace PID1 namespace descriptor is not the recorded PID namespace")
+    try:
+        namespace_type = fcntl.ioctl(namespace_fd, NS_GET_NSTYPE)
+    except OSError as error:
+        if error.errno != errno.ENOTTY:
+            raise Refused("workspace PID1 namespace type cannot be verified") from error
+    else:
+        if type(namespace_type) is not int or namespace_type != PID_NAMESPACE_NSTYPE:
+            raise Refused("workspace PID1 namespace descriptor has the wrong namespace type")
 
 
 def _ack_pid1_pidfd_transfer(channel: socket.socket) -> None:
@@ -2971,6 +3332,7 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
     pid_child_channel: socket.socket | None = None
     child = None
     pidfd = None
+    pid_namespace_fd = None
     daemon_pid: int | None = None
     pid_namespace_identity: tuple[int, int] | None = None
     handed_off = False
@@ -3063,15 +3425,8 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
             except BaseException as error:
                 if isinstance(error, _Pid1HandoffFailure):
                     _report_pid1_handoff_failure(error)
-                try:
-                    child_state = json.dumps(
-                        _bootstrap_failure_state(), sort_keys=True, separators=(",", ":"))
-                    if len(child_state.encode("ascii", "replace")) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
-                        child_state = '{"diagnostics":"bounded-state-exceeded"}'
-                except BaseException:
-                    child_state = '{"diagnostics":"unavailable"}'
-                print(f"workspace namespace child refused: {error}; child_state={child_state}",
-                      file=sys.stderr, flush=True)
+                else:
+                    _report_workspace_bootstrap_failure(error)
                 os._exit(1)
         if pid_child_channel is not None:
             pid_child_channel.close()
@@ -3086,9 +3441,10 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
         else:
             if pid_host_channel is None:
                 raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-            daemon_pid, pidfd, pid_namespace_identity = _receive_pid1_pidfd(
-                pid_host_channel, deadline)
-            _verify_received_pid1(daemon_pid, pidfd, pid_namespace_identity)
+            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity = \
+                _receive_pid1_pidfd(pid_host_channel, deadline)
+            _verify_received_pid1(
+                daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
             map_pid = daemon_pid
             if _pipe_line(ready_r, deadline) != b"U\n":
                 raise Refused("workspace user namespace handshake is malformed")
@@ -3098,9 +3454,10 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
         if order is BootstrapOrder.PRODUCTION:
             if pid_host_channel is None:
                 raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-            daemon_pid, pidfd, pid_namespace_identity = _receive_pid1_pidfd(
-                pid_host_channel, deadline)
-            _verify_received_pid1(daemon_pid, pidfd, pid_namespace_identity)
+            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity = \
+                _receive_pid1_pidfd(pid_host_channel, deadline)
+            _verify_received_pid1(
+                daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
         if _pipe_line(ready_r, deadline) != b"R\n":
             raise Refused("workspace PID1 readiness handshake is malformed")
         assert daemon_pid is not None
@@ -3115,7 +3472,9 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
             raise Refused("workspace handoff did not identify the mapped PID1 in this cgroup")
         if pidfd is None:
             raise Refused("workspace PID1 lost its pinned process identity")
-        _verify_received_pid1(daemon_pid, pidfd, pid_namespace_identity)
+        assert pid_namespace_fd is not None
+        _verify_received_pid1(
+            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
         if candidate_scratch is not None:
             # R means PID1 detached the whole old-root subtree, verified the
             # surviving proc mount, and completed final-root setup. This host-
@@ -3148,6 +3507,7 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
             os.close(fd)
         if owns_listener_fd:
             os.close(LISTENER_FD)
+        descriptor_close_failed = False
         if pidfd is not None:
             if not handed_off:
                 try:
@@ -3165,7 +3525,15 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                             select.select([pidfd], [], [], 2.0)[0])
                     except OSError:
                         candidate_pid1_exited = False
-            os.close(pidfd)
+            try:
+                os.close(pidfd)
+            except OSError:
+                descriptor_close_failed = True
+        if pid_namespace_fd is not None:
+            try:
+                os.close(pid_namespace_fd)
+            except OSError:
+                descriptor_close_failed = True
         # Closing this host endpoint is the terminal abort signal. It must
         # happen only after procfs/MainPID operations (and any pidfd-only
         # cleanup) have stopped, so the intermediate's child cannot be reaped
@@ -3196,6 +3564,8 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                                  and (pidfd is None or candidate_pid1_exited))
             if children_gone:
                 _cleanup_candidate_scratch(candidate_scratch)
+        if descriptor_close_failed:
+            raise Refused("workspace transferred descriptor cleanup failed")
 
 
 def _accept_loop_log(unit: str, invocation_id: str, pid: int) -> bool:

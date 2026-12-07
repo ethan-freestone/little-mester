@@ -140,6 +140,14 @@ def main() -> int:
         diagnostics.append(stage_contract.stdout.rstrip())
     else:
         print(stage_contract.stdout.rstrip())
+    workspace_diagnostics = subprocess.run(
+        [sys.executable, "-I", str(ROOT / "scripts/check-workspace-diagnostic-contract.py")],
+        cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        check=False)
+    if workspace_diagnostics.returncode:
+        diagnostics.append(workspace_diagnostics.stdout.rstrip())
+    else:
+        print(workspace_diagnostics.stdout.rstrip())
     checks = (
         ([mypy, "--check-untyped-defs", "--no-incremental", *MYPY_CHECK_UNTYPED_SCOPE],
          "mypy check_untyped_defs"),
