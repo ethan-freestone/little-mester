@@ -13,7 +13,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACT = pathlib.Path("lib/vm/system-vm-workspace.py")
 CI_PARSER = pathlib.Path("tests/ci-kvm-profile.py")
 PRODUCERS = frozenset((
-    "_report_pid_namespace_lookup_failure",
     "_report_pid1_handoff_failure",
     "_report_workspace_bootstrap_failure",
 ))
@@ -270,9 +269,10 @@ def check_repository(root: pathlib.Path) -> list[str]:
                 f"{CONTRACT}: producer {producer} must use encode_workspace_diagnostic")
 
     sender = _function(contract_tree, "_send_pid1_pidfd_and_wait_for_ack")
-    if sender is None or not _has_call(sender, "_open_pid_namespace_for_pid"):
+    if sender is None or not _has_call(sender, "_open_pid_namespace_for_children") \
+            or _has_call(sender, "_open_pid_namespace_for_pid"):
         diagnostics.append(
-            f"{CONTRACT}: direct intermediate must open the blocked PID1 namespace")
+            f"{CONTRACT}: direct intermediate must transfer its pid_for_children namespace fd")
     verifier = _function(contract_tree, "_verify_received_pid1")
     if verifier is None or _has_call(verifier, "_open_pid_namespace_for_pid") \
             or _has_call(verifier, "_pid_namespace_identity_for_pid"):

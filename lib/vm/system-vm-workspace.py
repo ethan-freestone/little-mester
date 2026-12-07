@@ -2768,45 +2768,6 @@ def _reap_aborted_namespace_intermediate(intermediate_pid: int) -> int | None:
     return None
 
 
-def _open_pid_namespace_for_pid(pid: int) -> tuple[int, tuple[int, int]]:
-    """Open and identify a child PID namespace from its direct-parent context."""
-    if type(pid) is not int or not 1 <= pid <= 0x7fffffff:
-        raise Refused("workspace PID1 identity is outside its fixed bound")
-    try:
-        fd = os.open(f"/proc/{pid}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
-    except OSError as error:
-        _report_pid_namespace_lookup_failure("namespace-open", error)
-        raise Refused("workspace PID1 namespace evidence is unavailable") from error
-    try:
-        try:
-            info = os.fstat(fd)
-        except OSError as error:
-            _report_pid_namespace_lookup_failure("namespace-fstat", error)
-            raise Refused("workspace PID1 namespace evidence is unavailable") from error
-        if (type(info.st_ino) is not int or type(info.st_dev) is not int
-                or info.st_ino <= 0 or info.st_dev < 0
-                or info.st_dev > 0xffffffffffffffff
-                or info.st_ino > 0xffffffffffffffff):
-            raise Refused("workspace PID1 namespace evidence is invalid")
-        return fd, (info.st_dev, info.st_ino)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError as cleanup_error:
-            _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
-        raise
-
-
-def _report_pid_namespace_lookup_failure(stage: str, error: OSError) -> None:
-    """Report only fixed-stage errno metadata for PID namespace lookup failures."""
-    try:
-        print(encode_workspace_diagnostic("namespace-lookup", stage, error.errno),
-              file=sys.stderr, flush=True)
-    except (OSError, TypeError, ValueError):
-        # Diagnostics must not replace the fixed refusal.
-        pass
-
-
 class _Pid1HandoffFailure(Refused):
     """A fixed-stage, errno-only failure from the private PID1 handoff."""
 
@@ -2858,12 +2819,13 @@ def _report_workspace_bootstrap_failure(error: BaseException) -> None:
         pass
 
 
-def _pid_namespace_identity_for_children() -> tuple[int, int]:
-    """Identify the namespace the intermediate's next fork will enter.
+def _open_pid_namespace_for_children() -> tuple[int, tuple[int, int]]:
+    """Open and identify the namespace selected for the direct PID1 fork.
 
-    The direct intermediate later compares this expected identity to the
-    blocked child's opened namespace fd. The host verifies that transferred
-    kernel object independently; it never reopens a numeric child path.
+    Linux fork semantics place the direct child in this namespace. The host
+    verifies the transferred kernel object independently; it never reopens a
+    numeric child path. On success, ownership of the returned fd transfers to
+    the caller.
     """
     fd = -1
     try:
@@ -2887,6 +2849,7 @@ def _pid_namespace_identity_for_children() -> tuple[int, int]:
                 "workspace expected PID namespace identity is invalid",
                 stage="namespace-identity")
         identity = (info.st_dev, info.st_ino)
+        return fd, identity
     except BaseException as evidence_error:
         if isinstance(evidence_error, _Pid1HandoffFailure):
             _report_pid1_handoff_failure(evidence_error)
@@ -2896,13 +2859,6 @@ def _pid_namespace_identity_for_children() -> tuple[int, int]:
             except OSError as cleanup_error:
                 _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
         raise
-    try:
-        os.close(fd)
-    except OSError as error:
-        raise _Pid1HandoffFailure(
-            "workspace expected PID namespace handle cannot be closed",
-            stage="namespace-close", cause=error) from error
-    return identity
 
 
 def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
@@ -2952,7 +2908,7 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
                 "workspace PID1 could not be pinned by its direct parent",
                 stage=stage, cause=error) from error
         stage = "namespace-identity"
-        expected_namespace_identity = _pid_namespace_identity_for_children()
+        namespace_fd, expected_namespace_identity = _open_pid_namespace_for_children()
         if (type(expected_namespace_identity) is not tuple
                 or len(expected_namespace_identity) != 2
                 or any(type(value) is not int or not 0 <= value <= 0xffffffffffffffff
@@ -2962,12 +2918,6 @@ def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
                 "workspace expected PID namespace identity is invalid",
                 stage="namespace-identity")
         device, inode = expected_namespace_identity
-        stage = "namespace-open"
-        namespace_fd, actual_namespace_identity = _open_pid_namespace_for_pid(pid)
-        if actual_namespace_identity != expected_namespace_identity:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 namespace differs from its expected identity",
-                stage="namespace-identity")
         stage = "continue-pid1"
         try:
             continued = os.write(continue_writer, b"C\n")

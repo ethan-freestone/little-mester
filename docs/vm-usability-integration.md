@@ -618,6 +618,32 @@ procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
 No hardening directive or AppArmor policy is changed by this diagnostic update;
 the actual startup fix remains pending a hosted profile rerun.
 
+#### PID-namespace handoff correction — exact-SHA review and hosted qualification pending
+
+Hosted run `47875928624` reported the initiating workspace-bootstrap failure as
+`namespace-open` / `EACCES` while opening `/proc/<pid>/ns/pid`; the subsequent
+handoff EOF and bootstrap refusal are downstream. The bootstrap had already
+opened `/proc/self/ns/pid_for_children` and recorded its device/inode, but closed
+that descriptor before opening the per-PID namespace path. Sol Medium approved
+the narrow design to retain and transfer that already-open namespace descriptor
+with the existing pidfd, relying on the direct fork after `CLONE_NEWPID` to place
+PID1 in the parent's `pid_for_children` namespace. The approved change now retains
+and transfers that FD; the local regression suites pass, but exact-SHA review and
+hosted KVM qualification remain pending.
+
+The change preserves the direct-fork relationship and PID1 continue
+barrier; pidfd-to-PID association; namespace-FD identity, link and type checks;
+exact user/group map readback; mapped PID1 status and cgroup checks; repeated
+host-side descriptor verification; systemd MainPID handoff; terminal ACK; and
+per-process descriptor ownership/cleanup. It must not add a numeric-PID fallback,
+weaken a check, change the production recipe/default, or combine the separately
+gated candidate-order recipe with production. No host capability, AppArmor setting,
+systemd policy, or other sandbox control changes. Even if implemented and locally
+reviewed, this does not establish hosted startup, guest readiness, workspace I/O,
+candidate-order behavior, or owner acceptance; hosted KVM qualification must be
+rerun under unchanged policy, with candidate-order tested only after production
+workspace startup succeeds.
+
 The required contract for changed and unchanged assignment starts is to stop all old consumers and require
 inactive units, `MainPID=0`, no pending jobs, and recursively empty cgroups before
 assignment publication or later socket cleanup/restart. This revokes only holders
