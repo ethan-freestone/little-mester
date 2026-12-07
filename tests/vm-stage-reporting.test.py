@@ -82,6 +82,89 @@ class StageReferenceContractTests(unittest.TestCase):
         self.assertIn("must use a registered Stage member", result.stdout)
         self.assertIn("invalid stage reference not_registered", result.stdout)
 
+    def test_unrelated_stage_keywords_are_not_stage_reporting(self):
+        source = """
+class _Pid1HandoffFailure(Exception):
+    def __init__(self, message, *, stage):
+        pass
+
+def _report_pid1_handoff_failure(error, *, stage=None):
+    pass
+
+def helper(*, stage):
+    pass
+
+def handoff(error, diagnostic_stage):
+    _Pid1HandoffFailure("refused", stage="namespace-open")
+    _report_pid1_handoff_failure(error, stage=diagnostic_stage)
+    helper(stage=Stage.NOT_REGISTERED)
+"""
+        diagnostics = CHECKER.validate_python_source(
+            pathlib.Path("synthetic.py"), source, {"KNOWN"})
+
+        self.assertEqual(diagnostics, [])
+
+    def test_stage_keyword_contract_is_scoped_to_reporting_apis(self):
+        invalid_calls = (
+            "run_process(command, stage='not-a-stage')",
+            "STAGE_REPORTING.run_process(command, stage='not-a-stage')",
+            "run(command, stage=untyped_value)",
+            "SINGLETON_CI.run(command, stage=Stage.NOT_REGISTERED)",
+            "invoke_lab(command, stage='not-a-stage')",
+            "lab.invoke_lab(command, stage='not-a-stage')",
+        )
+        for call in invalid_calls:
+            with self.subTest(call=call):
+                diagnostics = CHECKER.validate_python_source(
+                    pathlib.Path("synthetic.py"), call, {"KNOWN"})
+                self.assertTrue(diagnostics)
+                self.assertTrue(any("invalid stage argument" in item
+                                    for item in diagnostics), diagnostics)
+                expected_reason = (
+                    "Stage.NOT_REGISTERED is not registered"
+                    if "Stage.NOT_REGISTERED" in call
+                    else "must use a registered Stage member")
+                self.assertTrue(any(expected_reason in item for item in diagnostics),
+                                diagnostics)
+
+        invalid_member = CHECKER.validate_python_source(
+            pathlib.Path("synthetic.py"),
+            "run_process(command, stage=Stage.NOT_REGISTERED)", {"KNOWN"})
+        self.assertTrue(any("Stage.NOT_REGISTERED is not registered" in item
+                            for item in invalid_member), invalid_member)
+
+    def test_valid_stage_keywords_and_existing_positional_contracts(self):
+        valid_source = """
+def run(argv, *, stage: Stage | None = None):
+    pass
+
+def wrapper(chosen: Stage, enabled):
+    run([], stage=chosen)
+    run([], stage=Stage.KNOWN if enabled else None)
+    run_process([], stage=Stage.KNOWN)
+    STAGE_REPORTING.run_process([], stage=None)
+    SINGLETON_CI.run([], stage=Stage.KNOWN)
+    invoke_lab([], stage=Stage.KNOWN if enabled else None)
+"""
+        self.assertEqual(CHECKER.validate_python_source(
+            pathlib.Path("synthetic.py"), valid_source, {"KNOWN"}), [])
+
+        invalid_positional = """
+timer.timed_stage(Stage.NOT_REGISTERED)
+timer.progress('not-a-stage')
+timed_run('not-a-stage')
+_timed_ci_stage('not-a-stage')
+"""
+        diagnostics = CHECKER.validate_python_source(
+            pathlib.Path("synthetic.py"), invalid_positional, {"KNOWN"})
+        rendered = "\n".join(diagnostics)
+        for description in ("timed_stage argument", "progress argument",
+                            "timed_run argument", "_timed_ci_stage argument"):
+            with self.subTest(description=description):
+                self.assertIn(f"invalid {description}", rendered)
+        self.assertIn("Stage.NOT_REGISTERED is not registered", rendered)
+        self.assertIn("must use a registered Stage member", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

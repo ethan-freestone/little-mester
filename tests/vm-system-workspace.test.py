@@ -1379,6 +1379,53 @@ finally:
                     self.fail("kernel transport subprocess exceeded its bounded lifetime")
 
 
+class WorkspacePidNamespaceLookupDiagnosticTests(unittest.TestCase):
+    def assert_safe_lookup_failure(self, output, *, stage, number, name, pid, private_text):
+        rendered = output.getvalue()
+        self.assertIn(f"workspace_pid_namespace_lookup_failure stage={stage}", rendered)
+        self.assertIn(f"errno={number} errno_name={name}", rendered)
+        self.assertLess(len(rendered), 256)
+        self.assertNotIn(str(pid), rendered)
+        self.assertNotIn(private_text, rendered)
+        self.assertNotIn("/proc/", rendered)
+
+    def test_open_error_reports_only_fixed_stage_and_errno_and_preserves_refusal(self):
+        pid = 781239
+        private_text = "injected private namespace path detail"
+        injected = OSError(errno.EACCES, private_text)
+        output = io.StringIO()
+        with (mock.patch.object(workspace.os, "open", side_effect=injected),
+              contextlib.redirect_stderr(output)):
+            with self.assertRaises(workspace.Refused) as raised:
+                workspace._pid_namespace_identity_for_pid(pid)
+
+        self.assertEqual(str(raised.exception),
+                         "workspace PID1 namespace evidence is unavailable")
+        self.assertIs(raised.exception.__cause__, injected)
+        self.assert_safe_lookup_failure(output, stage="namespace-open", number=errno.EACCES,
+                                        name="EACCES", pid=pid, private_text=private_text)
+
+    def test_fstat_error_reports_only_fixed_stage_and_errno_and_closes_descriptor(self):
+        pid = 781240
+        descriptor = 47
+        private_text = "injected private namespace identity detail"
+        injected = OSError(errno.EIO, private_text)
+        output = io.StringIO()
+        with (mock.patch.object(workspace.os, "open", return_value=descriptor),
+              mock.patch.object(workspace.os, "fstat", side_effect=injected),
+              mock.patch.object(workspace.os, "close") as close,
+              contextlib.redirect_stderr(output)):
+            with self.assertRaises(workspace.Refused) as raised:
+                workspace._pid_namespace_identity_for_pid(pid)
+
+        self.assertEqual(str(raised.exception),
+                         "workspace PID1 namespace evidence is unavailable")
+        self.assertIs(raised.exception.__cause__, injected)
+        close.assert_called_once_with(descriptor)
+        self.assert_safe_lookup_failure(output, stage="namespace-fstat", number=errno.EIO,
+                                        name="EIO", pid=pid, private_text=private_text)
+
+
 class WorkspaceAbortedIntermediateTests(unittest.TestCase):
     @staticmethod
     def fake_clock():

@@ -2510,16 +2510,39 @@ def _pid_namespace_identity_for_pid(pid: int) -> tuple[int, int]:
     """Read bounded kernel identity evidence for the reported PID1."""
     fd = -1
     try:
-        fd = os.open(f"/proc/{pid}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
-        info = os.fstat(fd)
+        try:
+            fd = os.open(f"/proc/{pid}/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
+        except OSError as error:
+            _report_pid_namespace_lookup_failure("namespace-open", error)
+            raise Refused("workspace PID1 namespace evidence is unavailable") from error
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            _report_pid_namespace_lookup_failure("namespace-fstat", error)
+            raise Refused("workspace PID1 namespace evidence is unavailable") from error
         if info.st_ino <= 0 or info.st_dev < 0:
             raise Refused("workspace PID1 namespace evidence is invalid")
         return info.st_dev, info.st_ino
-    except OSError as error:
-        raise Refused("workspace PID1 namespace evidence is unavailable") from error
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _report_pid_namespace_lookup_failure(stage: str, error: OSError) -> None:
+    """Report only fixed-stage errno metadata for host namespace lookup failures."""
+    if stage not in {"namespace-open", "namespace-fstat"}:
+        stage = "unknown"
+    number = error.errno
+    if type(number) is not int or not 0 <= number <= 0x7fffffff:
+        number = None
+    name = errno.errorcode.get(number, "UNKNOWN") if number is not None else "none"
+    number_text = str(number) if number is not None else "none"
+    try:
+        print(f"workspace_pid_namespace_lookup_failure stage={stage} "
+              f"errno={number_text} errno_name={name}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Diagnostics must not replace the fixed refusal.
+        pass
 
 
 class _Pid1HandoffFailure(Refused):

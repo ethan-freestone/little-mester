@@ -13,6 +13,7 @@ import pty
 import pwd
 import select
 import signal
+import shlex
 import shutil
 import socket
 import stat
@@ -302,9 +303,11 @@ class SupervisorHandoffTests(unittest.TestCase):
                     server.wait(timeout=2)
 
     def test_production_ssh_plan_works_with_openssh_descriptor_closing(self):
+        ssh = shutil.which("ssh")
         sshd = shutil.which("sshd")
         keygen = shutil.which("ssh-keygen")
-        if not sshd or not keygen:
+        if (not ssh or not sshd or not keygen
+                or not pathlib.Path("/usr/bin/ssh").is_file()):
             self.skipTest("local OpenSSH tools unavailable")
         root = pathlib.Path(self.temp.name) / "production-ssh-fd"
         root.mkdir(mode=0o700)
@@ -312,6 +315,15 @@ class SupervisorHandoffTests(unittest.TestCase):
         for key in (control_key, host_key, substitute_key):
             subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+        force_script = root / "force-readiness-command.py"
+        force_script.write_text(
+            "import os, sys\n"
+            f"if os.environ.get('SSH_ORIGINAL_COMMAND') != {parent_state.PARENT_READY_COMMAND!r}:\n"
+            "    raise SystemExit(1)\n"
+            "sys.stderr.write('LM_PARENT_READINESS_FIXTURE_OK\\n')\n",
+            encoding="utf-8")
+        force_script.chmod(0o600)
 
         # Populate the same protected parent files validated by parent_ssh_plan().
         assets = {
@@ -349,31 +361,74 @@ class SupervisorHandoffTests(unittest.TestCase):
         authorized_keys.write_bytes(assets["id_vm_control.pub"])
         authorized_keys.chmod(0o600)
         config = root / "sshd_config"
-        config.write_text(
-            f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\n"
-            f"PidFile {root / 'sshd.pid'}\nAuthorizedKeysFile {authorized_keys}\n"
-            "StrictModes no\nUsePAM no\nPasswordAuthentication no\n"
-            "KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
-            f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}\n"
-            f"AllowUsers {pwd.getpwuid(os.getuid()).pw_name}\nUseDNS no\nLogLevel QUIET\n")
-        config.chmod(0o600)
-        if subprocess.run([sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=5, check=False).returncode:
+        username = pwd.getpwuid(os.getuid()).pw_name
+        force_command = (f"{shlex.quote(sys.executable)} -I "
+                         f"{shlex.quote(str(force_script))}")
+
+        def write_config(server_host_key, *, force_readiness):
+            lines = [
+                f"Port {port}", "ListenAddress 127.0.0.1", f"HostKey {server_host_key}",
+                f"PidFile {root / 'sshd.pid'}", f"AuthorizedKeysFile {authorized_keys}",
+                "StrictModes no", "UsePAM no", "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no", "PubkeyAuthentication yes",
+                "AuthenticationMethods publickey",
+                f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}",
+                f"AllowUsers {username}", "UseDNS no", "LogLevel QUIET",
+            ]
+            if force_readiness:
+                lines.append(f"ForceCommand {force_command}")
+            config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            config.chmod(0o600)
+
+        write_config(host_key, force_readiness=True)
+        checked = subprocess.run([sshd, "-t", "-f", str(config)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=5, check=False)
+        if checked.returncode:
             self.skipTest("local sshd cannot validate isolated test configuration")
-        server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+
+        server = None
         supervisor = None
-        try:
+
+        def stop_server():
+            nonlocal server
+            if server is None:
+                return
+            try:
+                os.killpg(server.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(server.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                server.wait(timeout=3)
+            server = None
+
+        def start_server(server_host_key, *, force_readiness):
+            nonlocal server
+            stop_server()
+            write_config(server_host_key, force_readiness=force_readiness)
+            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, close_fds=True,
+                                      start_new_session=True)
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
+            while time.monotonic() < deadline:
+                if server.poll() is not None:
+                    self.fail(f"isolated test sshd exited during startup ({server.returncode})")
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
+                        return
                 except OSError:
                     time.sleep(0.02)
-            else:
-                self.skipTest("isolated test sshd did not become ready")
+            self.fail("isolated test sshd did not become ready")
+
+        try:
+            start_server(host_key, force_readiness=True)
             fd = parent_state._open_directory_chain(create=False, home_override=self.home)
             try:
                 parent_supervisor._write_ssh_connection(
@@ -413,57 +468,42 @@ class SupervisorHandoffTests(unittest.TestCase):
                     remote_command=parent_state.PARENT_READY_COMMAND, tty=False)
             try:
                 # The local sshd account is the test runner; production remains mester.
-                argv[argv.index("mester@127.0.0.1")] = (
-                    f"{pwd.getpwuid(os.getuid()).pw_name}@127.0.0.1")
+                argv[argv.index("mester@127.0.0.1")] = f"{username}@127.0.0.1"
+                self.assertEqual(argv[-1], parent_state.PARENT_READY_COMMAND)
                 # Use the production argv and retained descriptor lifetime, not normal paths.
                 result = parent_supervisor._run_bounded_ssh_attempt(argv, descriptors, timeout_seconds=5)
-                # 43 is the fixture's expected guest-side missing-launcher check;
-                # reaching it proves the pinned SSH handshake and authentication passed.
-                self.assertEqual(result[0], 43, result[1].decode("utf-8", "replace"))
+                self.assertEqual(result[0], 0, result[1].decode("utf-8", "replace"))
                 self.assertFalse(result[2])
+                self.assertIn(b"LM_PARENT_READINESS_FIXTURE_OK", result[1])
 
-                # Keep the trusted parent pin unchanged and substitute the endpoint key.
-                server.terminate()
-                server.wait(timeout=2)
-                config.write_text(config.read_text().replace(f"HostKey {host_key}\n",
-                                                              f"HostKey {substitute_key}\n"))
-                server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, close_fds=True,
-                                          start_new_session=True)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and server.poll() is None:
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                            break
-                    except OSError:
-                        time.sleep(0.02)
-                else:
-                    self.fail("substituted test sshd did not become ready")
-                rejected = parent_supervisor._run_bounded_ssh_attempt(argv, descriptors, timeout_seconds=5)
-                self.assertEqual(rejected[0], 255)
-                self.assertIn(b"Host key verification failed", rejected[1])
+                # The trusted host is unchanged, but the server authorizes a different client key.
+                authorized_keys.write_bytes(substitute_key.with_suffix(".pub").read_bytes())
+                authorized_keys.chmod(0o600)
+                auth_rejected = parent_supervisor._run_bounded_ssh_attempt(
+                    argv, descriptors, timeout_seconds=5)
+                self.assertEqual(auth_rejected[0], 255)
+                self.assertFalse(auth_rejected[2])
+                self.assertIn(b"Permission denied", auth_rejected[1])
+                self.assertIn(b"publickey", auth_rejected[1])
+                self.assertNotIn(b"LM_PARENT_READINESS_FIXTURE_OK", auth_rejected[1])
+                authorized_keys.write_bytes(assets["id_vm_control.pub"])
+                authorized_keys.chmod(0o600)
+
+                # Keep the authorized client key and substitute only the pinned server key.
+                start_server(substitute_key, force_readiness=True)
+                host_rejected = parent_supervisor._run_bounded_ssh_attempt(
+                    argv, descriptors, timeout_seconds=5)
+                self.assertEqual(host_rejected[0], 255)
+                self.assertFalse(host_rejected[2])
+                self.assertIn(b"Host key verification failed", host_rejected[1])
+                self.assertNotIn(b"LM_PARENT_READINESS_FIXTURE_OK", host_rejected[1])
+
+                # Restore both sides of authenticated transport and remove the fixture
+                # command before testing the real interactive shell round-trip.
+                start_server(host_key, force_readiness=False)
             finally:
                 for descriptor in descriptors:
                     os.close(descriptor)
-
-            server.terminate()
-            server.wait(timeout=2)
-            config.write_text(config.read_text().replace(f"HostKey {substitute_key}\n",
-                                                          f"HostKey {host_key}\n"))
-            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, close_fds=True,
-                                      start_new_session=True)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    time.sleep(0.02)
-            else:
-                self.fail("restored test sshd did not become ready")
 
             # Exercise a complete shell command round-trip over the exact production
             # pinned SSH plan/runner under a real controlling PTY.  The command text
@@ -579,29 +619,13 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
             with self.assertRaises(ProcessLookupError):
                 os.kill(ssh_pid, 0)
 
-            server.terminate()
-            server.wait(timeout=2)
-            config.write_text(config.read_text().replace(f"HostKey {host_key}\n",
-                                                          f"HostKey {substitute_key}\n"))
-            server = subprocess.Popen([sshd, "-D", "-e", "-f", str(config)],
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, close_fds=True,
-                                      start_new_session=True)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and server.poll() is None:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                        break
-                except OSError:
-                    time.sleep(0.02)
-            else:
-                self.fail("substituted interactive test sshd did not become ready")
+            start_server(substitute_key, force_readiness=False)
             with mock.patch.object(parent_state, "_recorded_process_status", return_value="MATCH"):
                 untrusted_interactive, untrusted_fds = parent_state.parent_ssh_plan(
                     home=self.home, attach_opencode=True)
             try:
                 untrusted_interactive[untrusted_interactive.index("mester@127.0.0.1")] = (
-                    f"{pwd.getpwuid(os.getuid()).pw_name}@127.0.0.1")
+                    f"{username}@127.0.0.1")
                 self.assertEqual(parent_state._run_interactive_ssh(untrusted_interactive), 255)
             finally:
                 for descriptor in untrusted_fds:
@@ -609,13 +633,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
         finally:
             if supervisor is not None:
                 self.cleanup_test_supervisor(supervisor)
-            if server.poll() is None:
-                server.terminate()
-                try:
-                    server.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait(timeout=2)
+            stop_server()
 
     def test_lab_vm_worker_uses_separate_script_fd_and_preserves_terminal_stdin(self):
         sudo = shutil.which("sudo")

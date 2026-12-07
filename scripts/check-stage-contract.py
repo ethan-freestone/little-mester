@@ -16,6 +16,7 @@ SHELL_STAGE_ARRAY = re.compile(r"\bstage_refs\s*=\s*\((.*?)\)", re.DOTALL)
 SHELL_STAGE_ASSIGNMENT = re.compile(r"\bstage_report_ref\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\b")
 SHELL_DIRECT_STAGE = re.compile(r"--stage(?:=|\s+)([A-Z][A-Z0-9_]*)\b")
 SHELL_REFERENCE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+STAGE_KEYWORD_APIS = frozenset({"run_process", "run", "invoke_lab"})
 
 
 def registered_stage_references(root: pathlib.Path) -> set[str]:
@@ -91,8 +92,9 @@ def validate_python_source(relative: pathlib.Path, source: str,
             candidates.append((node.args[0], f"{method} argument"))
         elif function in {"timed_run", "_timed_ci_stage"} and node.args:
             candidates.append((node.args[0], f"{function} argument"))
-        candidates.extend((keyword.value, "stage argument")
-                          for keyword in node.keywords if keyword.arg == "stage")
+        if method in STAGE_KEYWORD_APIS or function in STAGE_KEYWORD_APIS:
+            candidates.extend((keyword.value, "stage argument")
+                              for keyword in node.keywords if keyword.arg == "stage")
         for expression, description in candidates:
             error = _expression_error(expression, refs, parents)
             if error:
