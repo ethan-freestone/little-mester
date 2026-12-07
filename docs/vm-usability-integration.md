@@ -618,7 +618,7 @@ procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
 No hardening directive or AppArmor policy is changed by this diagnostic update;
 the actual startup fix remains pending a hosted profile rerun.
 
-#### PID-namespace handoff correction — exact-SHA review and hosted qualification pending
+#### PID-namespace handoff correction — hosted qualification pending
 
 Hosted run `47875928624` reported the initiating workspace-bootstrap failure as
 `namespace-open` / `EACCES` while opening `/proc/<pid>/ns/pid`; the subsequent
@@ -628,8 +628,10 @@ that descriptor before opening the per-PID namespace path. Sol Medium approved
 the narrow design to retain and transfer that already-open namespace descriptor
 with the existing pidfd, relying on the direct fork after `CLONE_NEWPID` to place
 PID1 in the parent's `pid_for_children` namespace. The approved change now retains
-and transfers that FD; the local regression suites pass, but exact-SHA review and
-hosted KVM qualification remain pending.
+and transfers that FD. Sol Medium reviewed exact commit
+`dc306c4187e7e02af9fd0627b05723fee8947019` and approved it with no source
+blockers. That review and the local regression suites do not establish kernel
+namespace membership or hosted startup; hosted KVM qualification remains pending.
 
 The change preserves the direct-fork relationship and PID1 continue
 barrier; pidfd-to-PID association; namespace-FD identity, link and type checks;
