@@ -229,6 +229,23 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         }
 
     @classmethod
+    def current_workspace_failure_record(cls, child_state=None):
+        diagnostic = {
+            "version": PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_VERSION,
+            "kind": "bootstrap", "stage": "mount-readonly-procfs",
+            "errno": 1, "error": "EPERM", "syscall": "mount",
+            "child_state": (cls.workspace_child_state()
+                            if child_state is None else child_state),
+        }
+        message = (PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_PREFIX
+                   + json.dumps(diagnostic, separators=(",", ":")))
+        return {
+            "_SYSTEMD_UNIT": cls.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": cls.INVOCATION_ID,
+            "MESSAGE": message,
+        }
+
+    @classmethod
     def workspace_journal_output(cls):
         failure = cls.workspace_failure_record()
         decoys = [
@@ -1076,6 +1093,20 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", summary)
         self.assertNotIn("kernel_release", summary)
         self.assertNotIn("proc_mount_tree", summary)
+        self.assertNotIn("NSpid", summary)
+
+    def test_current_workspace_diagnostic_normalizes_state_without_nspid(self):
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(self.current_workspace_failure_record()),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("records=1 malformed=0", summary)
+        self.assertIn(
+            "failure[1] kind=bootstrap stage=mount-readonly-procfs "
+            "syscall=mount errno=1 (EPERM)", summary)
+        self.assertIn('"uid_map":["0 1000 1"]', summary)
+        self.assertNotIn("NSpid", summary)
+        self.assertNotIn("4164", summary)
 
     def test_workspace_journal_rejects_unsafe_extensions_without_losing_original_failure(self):
         invalid_child_states = []

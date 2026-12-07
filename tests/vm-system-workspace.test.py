@@ -1416,6 +1416,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                       mock.patch.object(workspace.os, "setgroups"),
                       mock.patch.object(workspace.os, "setresgid"),
                       mock.patch.object(workspace.os, "setresuid"),
+                      mock.patch.object(workspace, "_bootstrap_failure_state") as collect_state,
                       mock.patch.object(workspace.os, "_exit", side_effect=ChildStopped)):
                     with self.assertRaises(ChildStopped):
                         self.launch()
@@ -1427,6 +1428,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 }])
                 self.assertNotIn("child_state", output.getvalue())
                 self.assertEqual(libc.unshare.call_count, failing_call)
+                collect_state.assert_not_called()
 
     def test_diagnostic_probe_failure_does_not_replace_original_stage_and_errno(self):
         class ChildStopped(Exception):
@@ -1455,7 +1457,8 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
     def test_unclassified_bootstrap_error_emits_no_exception_text_or_payload(self):
         private_text = "/sensitive/path and pid=781239"
         output = io.StringIO()
-        with contextlib.redirect_stderr(output):
+        with (contextlib.redirect_stderr(output),
+              mock.patch.object(workspace, "_bootstrap_failure_state") as collect_state):
             workspace._report_workspace_bootstrap_failure(RuntimeError(private_text))
         self.assertEqual(workspace_diagnostics(output.getvalue()), [{
             "kind": "bootstrap", "stage": "bootstrap-refused",
@@ -1463,6 +1466,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         }])
         self.assertNotIn(private_text, output.getvalue())
         self.assertNotIn("781239", output.getvalue())
+        collect_state.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "pidfd transport is Linux-only")
@@ -2310,6 +2314,118 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
         self.assertEqual(state["security_label"], "unconfined")
         self.assertIn("assigned_workspace", state["mounts"])
         self.assertNotIn("/private/host/workspace", rendered)
+
+    def test_only_readonly_proc_mount_failure_emits_supplemental_state(self):
+        state = self.snapshot({
+            "/proc/self/status": "NSpid:\t234 1\nNoNewPrivs:\t1\nSeccomp:\t2\n",
+            "/proc/self/mountinfo": (
+                "1 0 0:1 / / rw - rootfs rootfs rw\n"
+                "2 1 8:1 / /workspace rw - ext4 /private/host/workspace rw\n"),
+        })
+        failure = workspace._WorkspaceBootstrapFailure(
+            "private exception text", stage="mount-readonly-procfs",
+            operation="mount", error_number=errno.EPERM)
+        output = io.StringIO()
+        with (contextlib.redirect_stderr(output),
+              mock.patch.object(workspace, "_bootstrap_failure_state", return_value=state)):
+            workspace._report_workspace_bootstrap_failure(failure)
+
+        rendered = output.getvalue()
+        records = workspace_diagnostics(rendered)
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["stage"], records[0]["syscall"],
+                          records[0]["errno"]), ("mount-readonly-procfs", "mount", errno.EPERM))
+        self.assertIn("child_state", records[0])
+        self.assertNotIn("NSpid", rendered)
+        self.assertNotIn("234", rendered)
+        self.assertNotIn("/private/host/workspace", rendered)
+        self.assertNotIn("private exception text", rendered)
+
+    def test_supplemental_state_failure_keeps_original_mount_eperm_record(self):
+        failure = workspace._WorkspaceBootstrapFailure(
+            "private exception text", stage="mount-readonly-procfs",
+            operation="mount", error_number=errno.EPERM)
+        oversized = {"diagnostics": "x" * (workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT + 1)}
+        for label, result in (
+                ("unavailable", None),
+                ("raising", RuntimeError("/private/supplemental/error")),
+                ("base-exception", KeyboardInterrupt("/private/supplemental/interrupted")),
+                ("oversized", oversized)):
+            with self.subTest(supplement=label):
+                output = io.StringIO()
+                with (contextlib.redirect_stderr(output),
+                      mock.patch.object(workspace, "_bootstrap_failure_state",
+                                        side_effect=result if isinstance(result, BaseException)
+                                        else None, return_value=result)):
+                    workspace._report_workspace_bootstrap_failure(failure)
+
+                rendered = output.getvalue()
+                self.assertEqual(workspace_diagnostics(rendered), [{
+                    "kind": "bootstrap", "stage": "mount-readonly-procfs",
+                    "syscall": "mount", "errno": errno.EPERM, "error": "EPERM",
+                }])
+                self.assertNotIn("child_state", rendered)
+                self.assertNotIn("/private/supplemental/error", rendered)
+                self.assertLessEqual(
+                    len(rendered.strip().encode("ascii")),
+                    workspace.WORKSPACE_DIAGNOSTIC_MAX_BYTES)
+
+    def test_current_diagnostic_child_state_schema_and_bounds_are_strict(self):
+        state = {"diagnostics": "unavailable"}
+        valid = workspace.encode_workspace_diagnostic(
+            "bootstrap", "mount-readonly-procfs", errno.EPERM, child_state=state)
+        decoded, recognized = workspace.decode_workspace_diagnostic(valid)
+        self.assertTrue(recognized)
+        self.assertEqual(decoded["child_state"], state)
+        self.assertLessEqual(
+            len(valid.encode("ascii")), workspace.WORKSPACE_DIAGNOSTIC_MAX_BYTES)
+
+        state_prefix = '{"diagnostics":"'
+        state_suffix = '"}'
+        exact_state = {"diagnostics": "x" * (
+            workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT - len(state_prefix) - len(state_suffix))}
+        self.assertEqual(len(json.dumps(
+            exact_state, separators=(",", ":"), ensure_ascii=True).encode("ascii")),
+            workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT)
+        exact = workspace.encode_workspace_diagnostic(
+            "bootstrap", "mount-readonly-procfs", errno.EPERM, child_state=exact_state)
+        self.assertLessEqual(len(exact.encode("ascii")), workspace.WORKSPACE_DIAGNOSTIC_MAX_BYTES)
+        with self.assertRaises(ValueError):
+            workspace.encode_workspace_diagnostic(
+                "bootstrap", "mount-readonly-procfs", errno.EPERM,
+                child_state={"diagnostics": "x" * (
+                    workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT - len(state_prefix)
+                    - len(state_suffix) + 1)})
+
+        for raw in (
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION, "kind": "bootstrap",
+                 "stage": "unshare-user-namespace", "errno": errno.EPERM,
+                 "error": "EPERM", "syscall": "unshare(CLONE_NEWUSER)",
+                 "child_state": state},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION, "kind": "bootstrap",
+                 "stage": "mount-readonly-procfs", "errno": errno.EPERM,
+                 "error": "EPERM", "syscall": "mount", "child_state": []},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION, "kind": "bootstrap",
+                 "stage": "mount-readonly-procfs", "errno": errno.EPERM,
+                 "error": "EPERM", "syscall": "mount", "extra": True},
+        ):
+            message = workspace.WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
+                raw, separators=(",", ":"), ensure_ascii=True)
+            self.assertEqual(workspace.decode_workspace_diagnostic(message), (None, True))
+
+        over_record = workspace.WORKSPACE_DIAGNOSTIC_PREFIX + " " * (
+            workspace.WORKSPACE_DIAGNOSTIC_MAX_BYTES)
+        self.assertEqual(workspace.decode_workspace_diagnostic(over_record), (None, True))
+
+    def test_legacy_bootstrap_diagnostic_still_decodes_with_pid_redacted(self):
+        legacy_state = {"status": {"NSpid": "234 1", "NoNewPrivs": "1"}}
+        message = (
+            "workspace namespace child refused: workspace bootstrap "
+            "stage=mount-readonly-procfs syscall=mount failed errno=1 (EPERM); "
+            "child_state=" + json.dumps(legacy_state, separators=(",", ":")))
+        decoded, recognized = workspace.decode_workspace_diagnostic(message)
+        self.assertTrue(recognized)
+        self.assertEqual(decoded["child_state"], {"status": {"NoNewPrivs": "1"}})
 
     def test_uid_and_gid_map_whitespace_is_normalized_before_validation(self):
         state = self.snapshot({

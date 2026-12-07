@@ -143,7 +143,8 @@ def normalize_workspace_diagnostic_errno(value: object) -> tuple[int | None, str
 
 
 def encode_workspace_diagnostic(kind: str, stage: str,
-                                error_number: object = None) -> str:
+                                error_number: object = None, *,
+                                child_state: dict | None = None) -> str:
     """Encode only registered, bounded, non-sensitive workspace failure facts."""
     if type(kind) is not str:
         kind = ""
@@ -174,6 +175,20 @@ def encode_workspace_diagnostic(kind: str, stage: str,
     }
     if operation is not None:
         record["syscall"] = operation
+    if child_state is not None:
+        if kind != "bootstrap" or stage != "mount-readonly-procfs" \
+                or type(child_state) is not dict:
+            raise ValueError("child state is not valid for this workspace diagnostic")
+        child_state = _workspace_diagnostic_without_nspid(child_state)
+        try:
+            state_bytes = json.dumps(
+                child_state, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("ascii")
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("workspace child state cannot be encoded") from None
+        if len(state_bytes) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+            raise ValueError("workspace child state exceeds its fixed bound")
+        record["child_state"] = child_state
     message = WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
         record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     if len(message.encode("ascii")) > WORKSPACE_DIAGNOSTIC_MAX_BYTES:
@@ -197,8 +212,8 @@ def _workspace_diagnostic_json(message: str) -> object:
             ValueError("invalid workspace diagnostic number")))
 
 
-def _workspace_diagnostic_redact_legacy_pid(value: dict) -> dict:
-    """Drop NSpid from the retired bootstrap payload before it leaves decoding."""
+def _workspace_diagnostic_without_nspid(value: dict) -> dict:
+    """Drop NSpid before bootstrap child state is emitted or leaves decoding."""
     status = value.get("status")
     if type(status) is dict and "NSpid" in status:
         value = dict(value)
@@ -259,14 +274,35 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
         else:
             return None, True
         fields = _workspace_diagnostic_errno_fields(value.get("errno"), value.get("error"))
-        if (set(value) != expected or stage not in allowed or fields is None
+        has_child_state = "child_state" in value
+        expected_keys = expected
+        if has_child_state:
+            if kind != "bootstrap" or stage != "mount-readonly-procfs":
+                return None, True
+            expected_keys = expected | {"child_state"}
+        if (set(value) != expected_keys or stage not in allowed or fields is None
                 or (operation is not None and value.get("syscall") != operation)):
             return None, True
+        child_state = None
+        if has_child_state:
+            child_state = value.get("child_state")
+            if type(child_state) is not dict:
+                return None, True
+            try:
+                child_state_bytes = json.dumps(
+                    child_state, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=True).encode("ascii")
+            except (TypeError, ValueError, RecursionError):
+                return None, True
+            if len(child_state_bytes) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
+                return None, True
         result: dict[str, object] = {
             "kind": kind, "stage": stage, "errno": fields[0], "error": fields[1],
         }
         if operation is not None:
             result["syscall"] = operation
+        if has_child_state:
+            result["child_state"] = _workspace_diagnostic_without_nspid(child_state)
         return result, True
 
     lookup = WORKSPACE_DIAGNOSTIC_LEGACY_LOOKUP_RE.fullmatch(message)
@@ -310,7 +346,7 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
     if type(child_state) is not dict:
         child_state = None
     else:
-        child_state = _workspace_diagnostic_redact_legacy_pid(child_state)
+        child_state = _workspace_diagnostic_without_nspid(child_state)
     return {
         "kind": "bootstrap", "stage": stage, "syscall": operation,
         "errno": fields[0], "error": fields[1], "child_state": child_state,
@@ -2811,9 +2847,20 @@ def _report_workspace_bootstrap_failure(error: BaseException) -> None:
             stage, number = "bootstrap-refused", None
     else:
         stage, number = "bootstrap-refused", None
+    message = encode_workspace_diagnostic("bootstrap", stage, number)
+    if (isinstance(error, _WorkspaceBootstrapFailure)
+            and stage == "mount-readonly-procfs"
+            and error.operation == "mount"):
+        try:
+            child_state = _bootstrap_failure_state()
+            if type(child_state) is dict:
+                message = encode_workspace_diagnostic(
+                    "bootstrap", stage, number, child_state=child_state)
+        except BaseException:
+            # Supplemental evidence must not replace the registered mount failure.
+            pass
     try:
-        print(encode_workspace_diagnostic("bootstrap", stage, number),
-              file=sys.stderr, flush=True)
+        print(message, file=sys.stderr, flush=True)
     except (OSError, TypeError, ValueError):
         # Diagnostics must not replace the fixed refusal.
         pass

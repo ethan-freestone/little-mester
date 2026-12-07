@@ -618,6 +618,24 @@ procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
 No hardening directive or AppArmor policy is changed by this diagnostic update;
 the actual startup fix remains pending a hosted profile rerun.
 
+#### Read-only procfs startup failure — diagnostic-only follow-up (2026-12-07)
+
+Hosted run `47884270870` reported profile workspace startup failing at
+`mount-readonly-procfs` / `mount` with `EPERM`; the later `release-eof` is
+downstream. The default singleton's full KVM lifecycle passed, and host policy
+was unchanged. The cause of the profile mount denial is unknown; this evidence
+does not attribute it to systemd, AppArmor, or any other setting. Candidate
+ordering was not exercised.
+
+The diagnostic-only follow-up attaches the existing bounded, sanitized
+child-state context solely to this registered initiating mount failure, while
+preserving its stage/syscall/errno if collecting or encoding supplemental context
+fails. Focused local workspace and profile-diagnostic tests and the diagnostic
+contract checker pass. This is not an EPERM fix or causal attribution. No policy,
+namespace recipe, lifecycle, or candidate-order behavior changes. Hosted rerun
+requires owner authorization and remains pending, as do production workspace
+startup, guest/workspace acceptance, and the separate candidate-order gate.
+
 #### PID-namespace handoff correction — hosted qualification pending
 
 Hosted run `47875928624` reported the initiating workspace-bootstrap failure as

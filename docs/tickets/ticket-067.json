@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-07T17:49:47.801Z",
+  "updated_at": "2026-12-07T18:57:37.282Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -224,6 +224,21 @@
       "timestamp": "2026-12-07T17:49:47.801Z",
       "author": "cli",
       "body": "2026-12-07 implementation/review follow-up: commit dc306c4187e7e02af9fd0627b05723fee8947019 retains and transfers the already-open /proc/self/ns/pid_for_children FD with the pidfd; protocol v2 and receiver/map/cgroup/MainPID/ACK checks remain. Sol Medium exact-SHA source review verdict APPROVE, no source blockers. Review notes namespace membership relies on the approved direct-fork Linux semantics and is not proven by mocked tests. Focused local suites pass. Hosted KVM qualification under unchanged policy, candidate-order qualification, and owner acceptance remain pending. No push or guarded probe."
+    },
+    {
+      "timestamp": "2026-12-07T18:30:26.271Z",
+      "author": "cli",
+      "body": "2026-12-07 hosted follow-up: run 47884270870 used source HEAD ac81b2aab87d3d73a23e6cefc774686dc8809c11 (PR merge candidate 257804a65d86bf48529d7d0be46ef1c7b36dc17a). Default singleton KVM lifecycle passed through workspace readiness, SSH, persistence/restart, forced-stop recovery and cleanup under unchanged AppArmor userns restriction=1. Named-profile install/provisioning passed but workspace bootstrap failed at mount-readonly-procfs, syscall=mount, errno=EPERM; previous namespace-open EACCES did not recur. Candidate-order was not exercised because production workspace prerequisite failed. No AppArmor audit records; no causal attribution or policy change. Starting read-only investigation and Sol Medium design review for this new failure; do not run guarded feasibility probe."
+    },
+    {
+      "timestamp": "2026-12-07T18:45:18.761Z",
+      "author": "cli",
+      "body": "2026-12-07 design review: Sol Medium APPROVE for a diagnostic-only follow-up to run 47884270870. Attach existing bounded, sanitized bootstrap context only to the initiating mount-readonly-procfs/mount failure; preserve original stage/syscall/errno if context capture or encoding fails; keep strict decoding, CI normalization and privacy/bounds checks. No root-cause claim, policy/mount/namespace change, guarded probe, hosted rerun or push. Implementation and local verification pending; hosted profile rerun requires owner authorization."
+    },
+    {
+      "timestamp": "2026-12-07T18:57:37.282Z",
+      "author": "cli",
+      "body": "2026-12-07 implementation follow-up: the approved diagnostic-only change now attaches the bounded sanitized child state only to mount-readonly-procfs/mount failures, redacts NSpid, strictly bounds/decodes the field, and preserves the original failure if supplemental collection/encoding fails. Focused local checks pass: workspace 143, profile diagnostics 83, diagnostic-contract checker. Exact-SHA Sol source review, hosted profile rerun, candidate-order and remaining named-profile acceptance remain pending; hosted work needs owner authorization. No policy change, guarded probe, VM run or push."
     }
   ]
 }
