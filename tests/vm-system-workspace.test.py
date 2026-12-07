@@ -10,12 +10,14 @@ import json
 import os
 import pathlib
 import secrets
+import signal
 import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -356,7 +358,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         for name in ("chown", "chmod", "dup2"):
             stack.enter_context(mock.patch.object(workspace.os, name))
         self.pipe2 = stack.enter_context(mock.patch.object(
-            workspace.os, "pipe2", side_effect=[(10, 11), (12, 13)]))
+            workspace.os, "pipe2", side_effect=[(10, 11), (12, 13), (14, 15)]))
         self.fork = stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
         self.close = stack.enter_context(mock.patch.object(workspace.os, "close"))
         self.kill = stack.enter_context(mock.patch.object(workspace.os, "kill"))
@@ -444,7 +446,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.pidfd_kill.assert_not_called()
         self.pidfd_open.assert_not_called()
         self.pid_host_channel.send.assert_called_once_with(workspace.PID1_HANDOFF_ACK)
-        for fd in (10, 11, 12, 13, 64, 70, 80):
+        for fd in (10, 11, 12, 13, 14, 15, 64, 70, 80):
             self.close.assert_any_call(fd)
 
     def test_host_keeps_intermediate_channel_open_through_proc_verification(self):
@@ -545,7 +547,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             self.pid_host_channel.recvmsg.side_effect = recvmsg
             self.pid_host_channel.send.side_effect = acknowledge
             cleanup.side_effect = lambda _scratch: events.append("parent-cleanup")
-            workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
+            workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
             self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
 
         self.assertEqual(self.map_write.call_args_list, [
@@ -601,7 +603,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         with (self.candidate_scratch_mocks() as (_unit, _staging, _scratch, _create, cleanup),
               mock.patch.object(workspace, "_bootstrap_has_no_child_processes",
                                 return_value=False),
-              self.assertRaisesRegex(workspace.Refused, "truncated or unexpected")):
+              self.assertRaisesRegex(workspace.Refused, "peer closed before the handoff")):
             self.launch(order=workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
 
         self.kill.assert_not_called()
@@ -830,13 +832,137 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 if len(ancillary[0][2]) == 8:
                     self.assertIn(mock.call(81), self.close.call_args_list)
 
+    def test_empty_peer_eof_is_distinct_from_empty_malformed_transfer(self):
+        with (mock.patch.object(workspace.select, "select",
+                                return_value=([self.pid_host_channel], [], [])),
+              self.assertRaisesRegex(workspace.Refused, "peer closed before the handoff")):
+            self.pid_host_channel.recvmsg.return_value = (b"", [], 0, None)
+            workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
+
+        for ancillary, flags in (
+                ([(workspace.socket.SOL_SOCKET, workspace.socket.SCM_RIGHTS,
+                   struct.pack("i", 80))], 0),
+                ([], workspace.socket.MSG_CTRUNC)):
+            with self.subTest(ancillary=ancillary, flags=flags):
+                self.close.reset_mock()
+                self.pid_host_channel.recvmsg.return_value = (b"", ancillary, flags, None)
+                with (mock.patch.object(workspace.select, "select",
+                                        return_value=([self.pid_host_channel], [], [])),
+                      self.assertRaisesRegex(workspace.Refused, "truncated or unexpected")):
+                    workspace._receive_pid1_pidfd(self.pid_host_channel, 101.0)
+                if ancillary:
+                    self.close.assert_called_once_with(80)
+
+    def test_expected_pid_namespace_handle_is_opened_fstatted_and_closed(self):
+        close = mock.Mock()
+        with (mock.patch.object(workspace.os, "open", return_value=70) as open_fd,
+              mock.patch.object(workspace.os, "fstat", return_value=self.regular) as fstat,
+              mock.patch.object(workspace.os, "close", close)):
+            self.assertEqual(workspace._pid_namespace_identity_for_children(), (7, 8))
+        open_fd.assert_called_once_with(
+            "/proc/self/ns/pid_for_children", os.O_RDONLY | os.O_CLOEXEC)
+        fstat.assert_called_once_with(70)
+        close.assert_called_once_with(70)
+
+    def test_expected_pid_namespace_handle_failures_report_stage_and_errno(self):
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with (mock.patch.object(workspace.os, "open",
+                                    side_effect=OSError(errno.EACCES, "private path")),
+                  self.assertRaisesRegex(workspace.Refused, "handle is unavailable") as raised):
+                workspace._pid_namespace_identity_for_children()
+        self.assertEqual(raised.exception.stage, "namespace-open")
+        self.assertEqual(raised.exception.failure_errno, errno.EACCES)
+        self.assertIn("stage=namespace-open errno=13 errno_name=EACCES", diagnostics.getvalue())
+
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with (mock.patch.object(workspace.os, "open", return_value=70),
+                  mock.patch.object(workspace.os, "fstat",
+                                    side_effect=OSError(errno.EBADF, "bad handle")),
+                  mock.patch.object(workspace.os, "close") as close,
+                  self.assertRaisesRegex(workspace.Refused, "cannot be inspected") as raised):
+                workspace._pid_namespace_identity_for_children()
+        self.assertEqual(raised.exception.stage, "namespace-fstat")
+        self.assertEqual(raised.exception.failure_errno, errno.EBADF)
+        close.assert_called_once_with(70)
+        self.assertIn("stage=namespace-fstat errno=9 errno_name=EBADF", diagnostics.getvalue())
+
+    def test_expected_pid_namespace_handle_close_error_preserves_evidence_error(self):
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with (mock.patch.object(workspace.os, "open", return_value=70),
+                  mock.patch.object(workspace.os, "fstat",
+                                    side_effect=OSError(errno.EBADF, "bad handle")),
+                  mock.patch.object(workspace.os, "close",
+                                    side_effect=OSError(errno.EIO, "close failure")),
+                  self.assertRaisesRegex(workspace.Refused, "cannot be inspected") as raised):
+                workspace._pid_namespace_identity_for_children()
+        self.assertEqual(raised.exception.stage, "namespace-fstat")
+        self.assertIn("stage=namespace-close errno=5 errno_name=EIO", diagnostics.getvalue())
+
+    def test_host_checks_actual_child_namespace_against_expected_record(self):
+        with (mock.patch.object(workspace.select, "select", return_value=([], [], [])),
+              mock.patch.object(workspace, "_pid_namespace_identity_for_pid",
+                                return_value=(9, 10)),
+              self.assertRaisesRegex(workspace.Refused, "differs from its pidfd record")):
+            workspace._verify_received_pid1(234, 80, (7, 8))
+
+    def test_sender_failure_diagnostic_contains_only_bounded_stage_and_errno(self):
+        channel = mock.Mock()
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with (mock.patch.object(workspace.os, "pidfd_open",
+                                    side_effect=OSError(errno.ESRCH, "sensitive detail")),
+                  mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)),
+                  self.assertRaisesRegex(workspace.Refused, "could not be pinned")):
+                workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
+        output = diagnostics.getvalue()
+        self.assertIn("stage=pidfd-open errno=3 errno_name=ESRCH", output)
+        self.assertNotIn("sensitive detail", output)
+        channel.sendmsg.assert_not_called()
+
+    def test_sender_send_and_release_errors_have_distinct_errno_stages(self):
+        for stage, channel_error in (
+                ("send", OSError(errno.EPIPE, "send detail")),
+                ("release", OSError(errno.EAGAIN, "release detail"))):
+            with self.subTest(stage=stage), contextlib.redirect_stderr(io.StringIO()) as output:
+                channel = mock.Mock()
+                if stage == "send":
+                    channel.sendmsg.side_effect = channel_error
+                else:
+                    channel.sendmsg.return_value = workspace.PID1_HANDOFF_RECORD.size
+                    channel.recv.side_effect = channel_error
+                with (mock.patch.object(workspace.os, "pidfd_open", return_value=80),
+                      mock.patch.object(workspace.os, "close"),
+                      mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)),
+                      self.assertRaises(workspace.Refused)):
+                    workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
+            diagnostic = output.getvalue()
+            expected_errno = errno.EPIPE if stage == "send" else errno.EAGAIN
+            expected_name = "EPIPE" if stage == "send" else "EAGAIN"
+            self.assertIn(f"stage={stage} errno={expected_errno} errno_name={expected_name}",
+                          diagnostic)
+            self.assertNotIn("detail", diagnostic)
+
+    def test_sender_preserves_original_failure_when_direct_child_reap_cleanup_fails(self):
+        channel = mock.Mock()
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with (mock.patch.object(workspace.os, "pidfd_open",
+                                    side_effect=OSError(errno.ESRCH, "pin detail")),
+                  mock.patch.object(workspace.os, "waitpid",
+                                    side_effect=ChildProcessError(errno.ECHILD, "reap detail")),
+                  self.assertRaisesRegex(workspace.Refused, "could not be pinned")):
+                workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
+        output = diagnostics.getvalue()
+        self.assertIn("stage=pidfd-open errno=3 errno_name=ESRCH", output)
+        self.assertIn("stage=abort-reap errno=10 errno_name=ECHILD", output)
+        self.assertNotIn("pin detail", output)
+        self.assertNotIn("reap detail", output)
+
     def test_intermediate_transfer_failures_abort_and_reap_only_its_direct_child(self):
         channel = mock.Mock()
         with (mock.patch.object(workspace.os, "pidfd_open",
                                 side_effect=OSError(errno.ESRCH, "injected pin failure")),
               mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)) as waitpid,
-              self.assertRaisesRegex(workspace.Refused, "direct parent")):
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+              self.assertRaisesRegex(workspace.Refused, "could not be pinned")):
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
         channel.sendmsg.assert_not_called()
         self.kill.assert_not_called()
         self.pidfd_kill.assert_not_called()
@@ -850,8 +976,10 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
               mock.patch.object(workspace.os, "waitpid", return_value=(234, 0)) as waitpid,
               self.assertRaisesRegex(workspace.Refused, "transfer failed")):
             channel.sendmsg.side_effect = OSError(errno.EPIPE, "injected send failure")
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
-        close.assert_has_calls([mock.call(11), mock.call(12), mock.call(70), mock.call(80)])
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
+        close.assert_has_calls([
+            mock.call(11), mock.call(12), mock.call(14), mock.call(70),
+            mock.call(15), mock.call(80)])
         channel.recv.assert_not_called()
         waitpid.assert_called_once_with(234, 0)
         self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
@@ -885,10 +1013,10 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
               mock.patch.object(workspace.time, "monotonic",
                                 side_effect=AssertionError("intermediate timeout forbidden")),
               self.assertRaisesRegex(workspace.Refused, "channel closed")):
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
 
-        self.assertEqual(events[:5], [
-            "close-11", "close-12", "close-70", "pidfd-sent", "channel-eof"])
+        self.assertLess(events.index("close-14"), events.index("pidfd-sent"))
+        self.assertLess(events.index("close-15"), events.index("pidfd-sent"))
         self.assertLess(events.index("channel-eof"), events.index("direct-child-reaped"))
         self.assertEqual(waits, 2)
         self.pidfd_kill.assert_called_once_with(80, workspace.signal.SIGKILL)
@@ -925,7 +1053,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             # that ownership transition before exercising the intermediate.
             writers.remove("host")
             events.append("host-writer-closed")
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
 
         self.assertEqual(writers, {"pid1"})
         self.assertLess(events.index("host-writer-closed"),
@@ -961,7 +1089,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
               mock.patch.object(workspace.os, "close"),
               mock.patch.object(workspace.time, "monotonic",
                                 side_effect=AssertionError("intermediate timeout forbidden"))):
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
 
         self.assertTrue(state["numeric_pid_reserved"])
         self.assertFalse(state["host_operations_active"])
@@ -1036,13 +1164,15 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
               mock.patch.object(workspace.os, "open", return_value=70),
               mock.patch.object(workspace.os, "fstat", return_value=self.regular),
               mock.patch.object(workspace.os, "close") as close):
-            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12)
+            workspace._send_pid1_pidfd_and_wait_for_ack(234, channel, 11, 12, 14, 15)
 
         self.assertLess(events.index("pidfd-opened-as-direct-parent"),
                         events.index("pidfd-sent"))
         channel.sendmsg.assert_called_once()
         self.assertEqual(channel.recv.call_args.args, (8,))
-        close.assert_has_calls([mock.call(11), mock.call(12), mock.call(70), mock.call(80)])
+        close.assert_has_calls([
+            mock.call(11), mock.call(12), mock.call(14), mock.call(70),
+            mock.call(15), mock.call(80)])
 
     def test_parent_refuses_map_readback_that_differs_from_the_exact_payload(self):
         self.text["/proc/123/gid_map"] = "0 902 1\n1000 1000 1\n"
@@ -1065,7 +1195,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                 original = self.text[key]
                 self.text[key] = value
                 self.receive.side_effect = [b"U\n", b"R\n"]
-                workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
                 with self.assertRaisesRegex(workspace.Refused, "mapped PID1"):
                     self.launch()
                 self.notify.assert_not_called()
@@ -1116,7 +1246,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
                  "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")):
             with self.subTest(stage=expected_step):
                 self.fork.return_value = 0
-                workspace.os.pipe2.side_effect = [(10, 11), (12, 13)]
+                workspace.os.pipe2.side_effect = [(10, 11), (12, 13), (14, 15)]
                 self.receive.side_effect = [b"M\n"] if failing_call == 2 else []
                 calls = [0]
 
@@ -1168,6 +1298,85 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
         self.assertIn("errno=1 (EPERM)", rendered)
         self.assertIn('child_state={"diagnostics":"unavailable"}', rendered)
         self.assertNotIn(diagnostic_error, rendered)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "pidfd transport is Linux-only")
+class WorkspacePidfdKernelTransportTests(unittest.TestCase):
+    """Unprivileged kernel SCM_RIGHTS transport only, not namespace feasibility."""
+
+    def test_direct_subprocess_transfers_live_pidfd_over_seqpacket(self):
+        if (not hasattr(os, "pidfd_open") or not hasattr(socket, "SOCK_SEQPACKET")
+                or not hasattr(socket, "SCM_RIGHTS")):
+            self.skipTest("pidfd or SOCK_SEQPACKET/SCM_RIGHTS API is unavailable")
+        flags = socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
+        parent, child = socket.socketpair(socket.AF_UNIX, flags)
+        script = r'''import errno,os,signal,socket,struct,sys
+fd=int(sys.argv[1])
+signal.alarm(6)
+if not hasattr(os,"pidfd_open"):
+ print("PIDFD_UNAVAILABLE api",flush=True); raise SystemExit(77)
+try:
+ pidfd=os.pidfd_open(os.getpid(),0)
+except OSError as error:
+ if error.errno==errno.ENOSYS:
+  print("PIDFD_UNAVAILABLE errno=ENOSYS",flush=True); raise SystemExit(77)
+ raise
+namespace_fd=os.open("/proc/self/ns/pid",os.O_RDONLY|os.O_CLOEXEC)
+try:
+ info=os.fstat(namespace_fd)
+finally:
+ os.close(namespace_fd)
+record=struct.pack("!4sBIQQ",b"LMWP",1,os.getpid(),info.st_dev,info.st_ino)
+channel=socket.socket(fileno=fd)
+try:
+ sent=channel.sendmsg([record],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack("i",pidfd))])
+ if sent!=len(record): raise SystemExit("short test handoff send")
+ os.close(pidfd)
+ channel.settimeout(3.0)
+ if channel.recv(8)!=b"A": raise SystemExit("test handoff acknowledgement missing")
+finally:
+ channel.close()
+'''
+        process = None
+        received_pidfd = None
+        output = b""
+        error_output = b""
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(child.fileno())],
+                pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+            child.close()
+            try:
+                pid, received_pidfd, identity = workspace._receive_pid1_pidfd(
+                    parent, workspace.time.monotonic() + 4.0)
+            except workspace.Refused as receive_error:
+                output, error_output = process.communicate(timeout=7)
+                if (process.returncode == 77
+                        and output in (b"PIDFD_UNAVAILABLE api\n",
+                                       b"PIDFD_UNAVAILABLE errno=ENOSYS\n")):
+                    self.skipTest("kernel pidfd_open syscall is unavailable")
+                self.fail(f"unexpected kernel pidfd transport refusal: {receive_error}; "
+                          f"child={process.returncode} stderr={error_output!r}")
+            self.assertEqual(pid, process.pid)
+            self.assertEqual(identity, workspace._pid_namespace_identity_for_pid(pid))
+            workspace._verify_received_pid1(pid, received_pidfd, identity)
+            workspace._ack_pid1_pidfd_transfer(parent)
+            output, error_output = process.communicate(timeout=7)
+            self.assertEqual(process.returncode, 0, error_output.decode("utf-8", "replace"))
+            self.assertEqual(output, b"")
+        finally:
+            parent.close()
+            child.close()
+            if received_pidfd is not None:
+                os.close(received_pidfd)
+            if process is not None and process.poll() is None:
+                # Closing the seqpacket endpoint tells the bounded child to exit;
+                # its own alarm is the final cleanup backstop, not a PID signal.
+                try:
+                    process.communicate(timeout=7)
+                except subprocess.TimeoutExpired:
+                    self.fail("kernel transport subprocess exceeded its bounded lifetime")
 
 
 class WorkspaceAbortedIntermediateTests(unittest.TestCase):
@@ -1426,6 +1635,258 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             workspace.BOOTSTRAP_PID_NAMESPACE_OWNERS[
                 workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE],
             workspace.PidNamespaceOwner.INITIAL_USER_NAMESPACE)
+
+    def test_pid_namespace_identity_is_captured_after_fork_before_continue_and_transfer(self):
+        events = []
+        channel = mock.Mock()
+        channel.sendmsg.side_effect = lambda *_args: (
+            events.append("pidfd-record-sent") or workspace.PID1_HANDOFF_RECORD.size)
+        channel.recv.return_value = workspace.PID1_HANDOFF_ACK
+
+        def fork():
+            events.append("pid1-fork")
+            return 234
+
+        def capture_namespace():
+            events.append("pid-for-children-captured")
+            return (7, 8)
+
+        def write(fd, payload):
+            self.assertEqual((fd, payload), (15, b"C\n"))
+            events.append("pid1-continue-released")
+            return 2
+
+        with (mock.patch.object(workspace.os, "fork", side_effect=fork),
+              mock.patch.object(workspace.os, "pidfd_open",
+                                side_effect=lambda pid, _flags:
+                                events.append(("pidfd-open", pid)) or 80),
+              mock.patch.object(workspace, "_pid_namespace_identity_for_children",
+                                side_effect=capture_namespace),
+              mock.patch.object(workspace.os, "write", side_effect=write),
+              mock.patch.object(workspace.os, "close"),
+              mock.patch.object(workspace.signal, "pidfd_send_signal"),
+              mock.patch.object(workspace.os, "waitpid")):
+            pipe_ownership = [14, 15]
+            pid = workspace._fork_pid1_and_handoff(
+                channel, 11, 12, 14, 15, 101.0, pipe_ownership)
+
+        self.assertEqual(pid, 234)
+        self.assertEqual(pipe_ownership, [])
+        self.assertLess(events.index("pid1-fork"), events.index("pid-for-children-captured"))
+        self.assertLess(events.index("pid-for-children-captured"),
+                        events.index("pid1-continue-released"))
+        self.assertLess(events.index("pid1-continue-released"),
+                        events.index("pidfd-record-sent"))
+
+    def test_postfork_namespace_lookup_failure_kills_pinned_child_and_reaps_directly(self):
+        events = []
+        channel = mock.Mock()
+
+        def waitpid(pid, options):
+            events.append(("direct-child-reaped", pid, options))
+            return pid, 0
+
+        with (mock.patch.object(workspace.os, "fork",
+                                side_effect=lambda: events.append("pid1-fork") or 234),
+              mock.patch.object(workspace.os, "pidfd_open",
+                                side_effect=lambda pid, _flags:
+                                events.append(("pidfd-open", pid)) or 80),
+              mock.patch.object(workspace, "_pid_namespace_identity_for_children",
+                                side_effect=workspace.Refused("injected postfork lookup failure")),
+              mock.patch.object(workspace.os, "write") as write,
+              mock.patch.object(workspace.os, "close"),
+              mock.patch.object(workspace.signal, "pidfd_send_signal",
+                                side_effect=lambda fd, sig:
+                                events.append(("pidfd-kill", fd, sig))),
+              mock.patch.object(workspace.os, "waitpid", side_effect=waitpid),
+              mock.patch.object(workspace.os, "kill") as numeric_kill,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(workspace.Refused, "injected postfork")):
+            pipe_ownership = [14, 15]
+            workspace._fork_pid1_and_handoff(
+                channel, 11, 12, 14, 15, 101.0, pipe_ownership)
+
+        self.assertLess(events.index("pid1-fork"), events.index(("pidfd-open", 234)))
+        self.assertLess(events.index(("pidfd-open", 234)),
+                        events.index(("pidfd-kill", 80, workspace.signal.SIGKILL)))
+        self.assertLess(events.index(("pidfd-kill", 80, workspace.signal.SIGKILL)),
+                        events.index(("direct-child-reaped", 234, 0)))
+        write.assert_not_called()
+        channel.sendmsg.assert_not_called()
+        numeric_kill.assert_not_called()
+
+    def test_pid1_continue_barrier_blocks_until_parent_writes_explicit_release(self):
+        reader, writer = os.pipe2(os.O_CLOEXEC)
+        waiting = threading.Event()
+        continued = threading.Event()
+        failures = []
+
+        def await_continue():
+            waiting.set()
+            try:
+                workspace._await_pid1_continue(reader, workspace.time.monotonic() + 2.0)
+            except BaseException as error:
+                failures.append(error)
+            else:
+                continued.set()
+
+        child = threading.Thread(target=await_continue)
+        try:
+            child.start()
+            self.assertTrue(waiting.wait(1.0))
+            self.assertFalse(continued.wait(0.05))
+            self.assertEqual(os.write(writer, b"C\n"), 2)
+            child.join(2.0)
+            self.assertFalse(child.is_alive())
+            self.assertEqual(failures, [])
+            self.assertTrue(continued.is_set())
+        finally:
+            os.close(writer)
+            if child.is_alive():
+                child.join(2.0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fork/pipe regression is Linux-only")
+    def test_continue_reader_is_inherited_across_second_fork_and_writer_copies_reach_eof(self):
+        watchdog = 10.0
+
+        def reap(pid):
+            while True:
+                try:
+                    return os.waitpid(pid, 0)
+                except InterruptedError:
+                    continue
+
+        def terminate_and_reap(pid):
+            # This is an exact direct child which remains unreaped, so its PID
+            # cannot have been recycled between the timeout and this signal.
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return reap(pid)
+
+        def wait_bounded(pid, timeout):
+            deadline = workspace.time.monotonic() + timeout
+            while True:
+                try:
+                    waited, status = os.waitpid(pid, os.WNOHANG)
+                except InterruptedError:
+                    continue
+                if waited == pid:
+                    return status
+                remaining = deadline - workspace.time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("forked child exceeded its independent deadline")
+                workspace.select.select([], [], [], min(remaining, 0.01))
+
+        def wait_for_event(fd, expected):
+            deadline = workspace.time.monotonic() + watchdog
+            while True:
+                remaining = deadline - workspace.time.monotonic()
+                if remaining <= 0 or not workspace.select.select(
+                        [fd], [], [], remaining)[0]:
+                    raise TimeoutError("forked child synchronization watchdog expired")
+                event = os.read(fd, len(expected))
+                if event != expected:
+                    raise AssertionError("forked child sent an unexpected synchronization event")
+                return
+
+        for leaked_writer in (False, True):
+            with self.subTest(leaked_writer=leaked_writer):
+                reader, writer = os.pipe2(os.O_CLOEXEC)
+                event_reader, event_writer = os.pipe2(os.O_CLOEXEC)
+                ownership = [reader, writer]
+                intermediate = None
+                intermediate_reaped = False
+
+                def send_continue(pid, _channel, _ready_writer, _release_reader,
+                                  continue_reader, continue_writer):
+                    child_reaped = False
+                    writer_open = True
+                    try:
+                        os.close(continue_reader)
+                        if os.write(continue_writer, b"C\n") != 2:
+                            raise AssertionError("parent continue write was incomplete")
+                        if not leaked_writer:
+                            os.close(continue_writer)
+                            writer_open = False
+                        else:
+                            # Keep the writer open until PID1 has consumed the
+                            # continue record and confirmed EOF is not yet ready.
+                            wait_for_event(event_reader, b"R\n")
+                            os.close(continue_writer)
+                            writer_open = False
+                        status = wait_bounded(pid, watchdog)
+                        child_reaped = True
+                        if not os.WIFEXITED(status):
+                            raise AssertionError("forked PID1 did not exit normally")
+                        if os.WEXITSTATUS(status) != 0:
+                            raise AssertionError("forked PID1 did not complete the pipe check")
+                    finally:
+                        if writer_open:
+                            os.close(continue_writer)
+                        if not child_reaped:
+                            terminate_and_reap(pid)
+
+                def await_continue_and_eof(child_reader, _deadline):
+                    data = bytearray()
+                    try:
+                        while not data.endswith(b"\n"):
+                            block = os.read(child_reader, 1)
+                            if not block:
+                                break
+                            data.extend(block)
+                        if data != b"C\n":
+                            raise AssertionError("inherited reader missed the continue record")
+                        if leaked_writer:
+                            if workspace.select.select([child_reader], [], [], 0)[0]:
+                                raise AssertionError(
+                                    "intentionally leaked writer did not prevent pipe EOF")
+                            if os.write(event_writer, b"R\n") != 2:
+                                raise AssertionError("pipe synchronization event was incomplete")
+                        eof = os.read(child_reader, 1)
+                    finally:
+                        os.close(child_reader)
+                    if eof != b"":
+                        raise AssertionError("inherited reader did not receive writer EOF")
+
+                try:
+                    with (mock.patch.object(workspace, "_send_pid1_pidfd_and_wait_for_ack",
+                                            side_effect=send_continue),
+                          mock.patch.object(workspace, "_await_pid1_continue",
+                                            side_effect=await_continue_and_eof)):
+                        intermediate = os.fork()
+                        if intermediate == 0:
+                            try:
+                                pid1 = workspace._fork_pid1_and_handoff(
+                                    mock.Mock(), 11, 12, reader, writer,
+                                    workspace.time.monotonic() + 3.0, ownership)
+                                os._exit(0 if pid1 >= 0 else 4)
+                            except BaseException:
+                                os._exit(5)
+
+                        os.close(reader)
+                        reader = -1
+                        os.close(writer)
+                        writer = -1
+                        os.close(event_reader)
+                        event_reader = -1
+                        os.close(event_writer)
+                        event_writer = -1
+                        status = wait_bounded(intermediate, watchdog + 5.0)
+                        intermediate_reaped = True
+                        self.assertTrue(os.WIFEXITED(status))
+                        self.assertEqual(os.WEXITSTATUS(status), 0)
+                finally:
+                    for fd in (reader, writer, event_reader, event_writer):
+                        if fd >= 0:
+                            os.close(fd)
+                    if intermediate is not None and not intermediate_reaped:
+                        try:
+                            terminate_and_reap(intermediate)
+                        except ChildProcessError:
+                            # A bounded wait may have already killed and reaped it.
+                            pass
 
     def test_each_recipe_stops_at_injected_operation_failure(self):
         production_steps = (

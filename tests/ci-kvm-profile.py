@@ -45,7 +45,12 @@ PROFILE_QUALIFICATION_PHASE = "preflight"
 PROFILE_LAST_COMMAND: list[str] | None = None
 PROFILE_LAST_COMMAND_STAGE: str | None = None
 PROFILE_LAST_COMMAND_RESULT: dict[str, object] | None = None
+PROFILE_LAST_COMMAND_SEQUENCE = 0
+PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE = 0
+PROFILE_QUALIFICATION_ATTEMPT_UNIT: str | None = None
+PROFILE_QUALIFICATION_DIAGNOSTIC_UNIT: str | None = None
 PROFILE_JOURNAL_CURSOR: str | None = None
+CANDIDATE_UNIT_OWNERS: dict[str, dict[str, object]] = {}
 PROFILE_DIAGNOSTIC_NAME = "little-mester-profile-failure-diagnostics.txt"
 PROFILE_DIAGNOSTIC_LIMIT = 64 * 1024
 KERNEL_JOURNAL_LIMIT = 80
@@ -186,7 +191,9 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
         progress_interval: float = 0, progress=None,
         capture_diagnostics: bool = False) -> subprocess.CompletedProcess:
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
+    global PROFILE_LAST_COMMAND_SEQUENCE
     global PROFILE_QUALIFICATION_PHASE
+    PROFILE_LAST_COMMAND_SEQUENCE += 1
     PROFILE_LAST_COMMAND = list(argv)
     PROFILE_LAST_COMMAND_STAGE = stage.value if stage is not None else diagnostic_stage
     PROFILE_LAST_COMMAND_RESULT = None
@@ -238,6 +245,115 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+def begin_profile_qualification_attempt(unit: str | None, phase: str, *,
+                                        diagnostic_unit: str | None = None) -> None:
+    """Separate each attempt's command evidence from earlier qualification work."""
+    global PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE
+    global PROFILE_QUALIFICATION_ATTEMPT_UNIT, PROFILE_QUALIFICATION_DIAGNOSTIC_UNIT
+    global PROFILE_QUALIFICATION_PHASE
+    PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE = PROFILE_LAST_COMMAND_SEQUENCE
+    PROFILE_QUALIFICATION_ATTEMPT_UNIT = unit
+    PROFILE_QUALIFICATION_DIAGNOSTIC_UNIT = unit if diagnostic_unit is None else diagnostic_unit
+    PROFILE_QUALIFICATION_PHASE = phase
+
+
+def _diagnostic_text(value: object, *, limit: int) -> str:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    safe = SINGLETON_CI.sanitize_diagnostic_output(str(value or ""))
+    return safe.replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def capture_qualification_failure_snapshot(label: str, error: BaseException, *,
+                                           unit: str | None = None) -> dict[str, object]:
+    """Copy bounded, sanitized attempt evidence before cleanup can replace it."""
+    command_recorded = (
+        PROFILE_LAST_COMMAND is not None
+        and PROFILE_LAST_COMMAND_SEQUENCE > PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE)
+    argv = None
+    stage = None
+    result_metadata = None
+    stdout = stderr = None
+    if command_recorded:
+        argv = [
+            _diagnostic_text(argument, limit=8192)
+            for argument in PROFILE_LAST_COMMAND or ()
+        ]
+        stage = _diagnostic_text(PROFILE_LAST_COMMAND_STAGE, limit=256) or None
+        result = PROFILE_LAST_COMMAND_RESULT or {}
+        result_metadata = {
+            key: result[key] for key in ("returncode", "timeout", "truncated")
+            if key in result and (result[key] is None or type(result[key]) in (int, float, bool))
+        }
+        stdout_value = result.get("stdout")
+        stderr_value = result.get("stderr")
+        stdout = (_diagnostic_text(stdout_value, limit=8000) or "[empty]"
+                  if isinstance(stdout_value, (str, bytes)) else None)
+        stderr = (_diagnostic_text(stderr_value, limit=8000) or "[empty]"
+                  if isinstance(stderr_value, (str, bytes)) else None)
+    selected_unit = unit if unit is not None else PROFILE_QUALIFICATION_DIAGNOSTIC_UNIT
+    if not isinstance(selected_unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(selected_unit) is None:
+        selected_unit = "unavailable"
+    return {
+        "label": _diagnostic_text(label, limit=64),
+        "phase": _diagnostic_text(PROFILE_QUALIFICATION_PHASE, limit=256) or "unavailable",
+        "unit": selected_unit,
+        "failure_type": type(error).__name__,
+        "failure_message": _diagnostic_text(error, limit=512) or "[empty]",
+        "command_recorded": command_recorded,
+        "argv": argv,
+        "stage": stage,
+        "result": result_metadata,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def _attach_qualification_failure_snapshots(error: BaseException,
+                                            snapshots: list[dict[str, object]]) -> None:
+    try:
+        existing = getattr(error, "_profile_qualification_failure_snapshots", ())
+        combined = []
+        seen = set()
+        for snapshot in (*snapshots, *existing):
+            if id(snapshot) not in seen:
+                seen.add(id(snapshot))
+                combined.append(snapshot)
+        setattr(error, "_profile_qualification_failure_snapshots", combined)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _qualification_failure_snapshots(error: BaseException | None) -> list[dict[str, object]]:
+    """Collect snapshots from an exception chain without duplicating entries."""
+    snapshots: list[dict[str, object]] = []
+    seen_errors: set[int] = set()
+    seen_snapshots: set[int] = set()
+    current = error
+    while current is not None and id(current) not in seen_errors:
+        seen_errors.add(id(current))
+        attached = getattr(current, "_profile_qualification_failure_snapshots", ())
+        if isinstance(attached, (list, tuple)):
+            for snapshot in attached:
+                if isinstance(snapshot, dict) and id(snapshot) not in seen_snapshots:
+                    seen_snapshots.add(id(snapshot))
+                    snapshots.append(snapshot)
+        current = current.__cause__ or current.__context__
+    return snapshots
+
+
+def _qualification_failure_outcomes(error: BaseException | None) -> list[str]:
+    current = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        outcomes = getattr(current, "_profile_qualification_outcomes", None)
+        if isinstance(outcomes, (list, tuple)) and all(isinstance(item, str) for item in outcomes):
+            return list(outcomes)
+        current = current.__cause__ or current.__context__
+    return []
 
 
 def timed_run(label: Stage, argv: list[str], *, timeout: int,
@@ -846,9 +962,10 @@ def verify_profile_runtime_checkpoint(stage: str, sha: str) -> pathlib.Path:
     return runtime
 
 
-def append_profile_runtime_host_recheck(lines: list[str]) -> None:
+def append_profile_runtime_host_recheck(lines: list[str], *, phase: str | None = None) -> None:
     """Record the host-visible tree after workspace prestart refusal, if any."""
-    if PROFILE_QUALIFICATION_PHASE not in {
+    selected_phase = PROFILE_QUALIFICATION_PHASE if phase is None else phase
+    if selected_phase not in {
             Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value,
             Stage.PROFILE_VM_START_READINESS.value}:
         return
@@ -1595,15 +1712,257 @@ def verify_workspace_pid_namespace_owner(daemon: dict[str, object], host_userns:
             "PID namespace owner does not match its reviewed recipe model")
 
 
-def report_workspace_order_production_baseline(*, succeeded: bool) -> None:
-    """Distinguish a proven production baseline from an unrun candidate path."""
+def report_workspace_order_production_baseline(*, succeeded: bool,
+                                                error: BaseException | None = None) -> None:
+    """Report only production evidence; candidate qualification is independent."""
     if succeeded:
         print("workspace_order_production=PASS pid_namespace_owner=mapped-userns",
               flush=True)
+        return
+    detail = "unavailable"
+    if error is not None:
+        sanitized = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:300]
+        detail = json.dumps({"type": type(error).__name__, "detail": sanitized},
+                            sort_keys=True, separators=(",", ":"))
+    print(f"workspace_order_production=FAIL error={detail}", flush=True)
+
+
+def run_workspace_order_attempts(production_attempt, candidate_attempt, *,
+                                 production_cleanup=None) -> None:
+    """Run candidate independently, retaining either attempt's failure evidence."""
+    production_error = None
+    production_snapshot = None
+    outcomes = []
+    begin_profile_qualification_attempt(None, "profile_workspace_production_attempt")
+    try:
+        production_attempt()
+    except BaseException as error:
+        production_error = error
+        production_snapshot = capture_qualification_failure_snapshot(
+            "production", error)
+        _attach_qualification_failure_snapshots(error, [production_snapshot])
+        outcomes.append("workspace_order_production=FAIL")
+        report_workspace_order_production_baseline(succeeded=False, error=error)
+        if not isinstance(error, Exception):
+            outcomes.append("workspace_order_candidate=NOT_EXERCISED reason=production-interrupted")
+            cleanup_error = None
+            cleanup_snapshot = None
+            if production_cleanup is not None:
+                try:
+                    production_cleanup()
+                except BaseException as cleanup_failure:
+                    cleanup_error = cleanup_failure
+                    cleanup_snapshot = capture_qualification_failure_snapshot(
+                        "cleanup", cleanup_failure)
+                    outcomes.append("workspace_order_production_cleanup=FAIL")
+                else:
+                    outcomes.append("workspace_order_production_cleanup=PASS")
+            snapshots = [production_snapshot]
+            if cleanup_snapshot is not None:
+                snapshots.append(cleanup_snapshot)
+            _attach_qualification_failure_snapshots(error, snapshots)
+            try:
+                setattr(error, "_profile_qualification_outcomes", outcomes)
+            except (AttributeError, TypeError):
+                pass
+            raise error
     else:
-        print("workspace_order_production=FAIL", flush=True)
-        print("workspace_order_candidate=NOT_EXERCISED "
-              "reason=production-baseline-failed", flush=True)
+        outcomes.append("workspace_order_production=PASS")
+        report_workspace_order_production_baseline(succeeded=True)
+
+    candidate_error = None
+    candidate_snapshots = []
+    begin_profile_qualification_attempt(
+        None, "profile_workspace_candidate_order_attempt")
+    try:
+        candidate_attempt()
+    except BaseException as error:
+        candidate_error = error
+        candidate_snapshots = _qualification_failure_snapshots(error)
+        if not candidate_snapshots:
+            candidate_snapshots.append(capture_qualification_failure_snapshot(
+                "candidate", error))
+        outcomes.append("workspace_order_candidate=FAIL")
+        cleanup_result = next((snapshot.get("cleanup_result")
+                               for snapshot in reversed(candidate_snapshots)
+                               if isinstance(snapshot.get("cleanup_result"), str)), None)
+        if cleanup_result in ("PASS", "FAIL"):
+            outcomes.append(f"workspace_order_candidate_cleanup={cleanup_result}")
+        if not isinstance(error, Exception) and production_cleanup is not None:
+            try:
+                production_cleanup()
+            except BaseException as cleanup_failure:
+                cleanup_snapshot = capture_qualification_failure_snapshot(
+                    "cleanup", cleanup_failure)
+                candidate_snapshots.append(cleanup_snapshot)
+                outcomes.append("workspace_order_production_cleanup=FAIL")
+            else:
+                outcomes.append("workspace_order_production_cleanup=PASS")
+        _attach_qualification_failure_snapshots(error, candidate_snapshots)
+    else:
+        outcomes.extend(("workspace_order_candidate=PASS", "workspace_order_candidate_cleanup=PASS"))
+
+    failures = []
+    for label, error in (("production", production_error), ("candidate", candidate_error)):
+        if error is None:
+            continue
+        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+        failures.append(f"{label}={type(error).__name__}:{detail}")
+    if failures:
+        snapshots = ([production_snapshot] if production_snapshot is not None else [])
+        snapshots.extend(candidate_snapshots)
+        cancellation = next((error for error in (candidate_error,)
+                             if error is not None and not isinstance(error, Exception)), None)
+        if cancellation is not None:
+            _attach_qualification_failure_snapshots(cancellation, snapshots)
+            try:
+                setattr(cancellation, "_profile_qualification_outcomes", outcomes)
+            except (AttributeError, TypeError):
+                pass
+            raise cancellation
+        failure = RuntimeError("workspace-order qualification failed: " + "; ".join(failures))
+        _attach_qualification_failure_snapshots(failure, snapshots)
+        try:
+            setattr(failure, "_profile_qualification_outcomes", outcomes)
+        except (AttributeError, TypeError):
+            pass
+        raise failure from (production_error or candidate_error)
+
+
+def _workspace_assignment_snapshot(instance) -> tuple[str, tuple[int, int]]:
+    """Capture the protected ready mapping and its exact assigned workspace record."""
+    mapping_path = CONTROL.MAPPING_ROOT / instance.name / "profile.json"
+    info = SINGLETON_CI.protected_path_lstat(mapping_path)
+    require(info is not None and stat.S_ISREG(info["mode"])
+            and info["uid"] == 0 and info["gid"] == 0
+            and stat.S_IMODE(info["mode"]) == 0o600 and info["nlink"] == 1
+            and type(info.get("device")) is int and type(info.get("inode")) is int,
+            "candidate-order protected profile mapping is unavailable or unsafe")
+    try:
+        mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+    except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise RuntimeError("candidate-order protected profile mapping is malformed") from error
+    assignment = mapping.get("workspace") if isinstance(mapping, dict) else None
+    runtime = mapping.get("runtime") if isinstance(mapping, dict) else None
+    require(isinstance(mapping, dict) and mapping.get("state") == "ready"
+            and isinstance(runtime, dict) and runtime.get("sha") == instance.runtime_sha
+            and isinstance(assignment, dict)
+            and assignment.get("path") == instance.workspace_path
+            and assignment.get("device") == instance.workspace_device
+            and assignment.get("inode") == instance.workspace_inode
+            and type(assignment.get("device")) is int
+            and type(assignment.get("inode")) is int,
+            "candidate-order protected workspace assignment differs from the verified profile")
+    return (json.dumps(assignment, sort_keys=True, separators=(",", ":")),
+            (info["device"], info["inode"]))
+
+
+def _require_workspace_assignment_snapshot(instance,
+                                           expected: tuple[str, tuple[int, int]]) -> None:
+    require(_workspace_assignment_snapshot(instance) == expected,
+            "candidate-order protected workspace assignment changed during qualification")
+
+
+def _capture_workspace_unit_cgroup(unit: str, *, phase: str) -> tuple[str, dict[str, object]]:
+    """Capture one exact service cgroup identity before stopping that service."""
+    expected_group = "/system.slice/" + unit
+    result = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
+                  "--property=ControlGroup", "--value", unit],
+                 timeout=15, capture_diagnostics=True,
+                 diagnostic_stage=phase + "_cgroup_capture")
+    control_group = result.stdout.strip()
+    require(control_group in ("", expected_group),
+            "preserving workspace service with an unexpected cgroup path")
+    captured_group = control_group or expected_group
+    capture = run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                   _CANDIDATE_CGROUP_CLEANUP_CHECK,
+                   str(REPO / "lib/vm/system-vm-workspace.py"), "capture", captured_group, "{}"],
+                  timeout=15, capture_diagnostics=True,
+                  diagnostic_stage=phase + "_cgroup_identity_capture")
+    try:
+        identity = json.loads(capture.stdout)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("workspace service cgroup identity capture is malformed") from error
+    require(isinstance(identity, dict) and set(identity) == {"identity"}
+            and (identity["identity"] is None
+                 or (isinstance(identity["identity"], list)
+                     and len(identity["identity"]) == 2
+                     and all(type(value) is int for value in identity["identity"])
+                     and identity["identity"][0] >= 0 and identity["identity"][1] > 0)),
+            "workspace service cgroup identity capture is invalid")
+    return captured_group, identity
+
+
+def _verify_workspace_unit_cgroup(*, phase: str, group: str,
+                                  identity: dict[str, object]) -> None:
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+         _CANDIDATE_CGROUP_CLEANUP_CHECK,
+         str(REPO / "lib/vm/system-vm-workspace.py"), "verify", group,
+         json.dumps(identity, sort_keys=True, separators=(",", ":"))],
+        timeout=15, capture_diagnostics=True,
+        diagnostic_stage=phase + "_cgroup_identity_verify")
+
+
+def _require_qemu_stopped(instance) -> None:
+    state = SINGLETON_CI.service_state(instance.vm_unit)
+    require(state.get("ActiveState") in ("inactive", "failed")
+            and state.get("MainPID") == "0",
+            "candidate-order isolation requires QEMU to remain stopped")
+
+
+def cleanup_interrupted_production_workspace(instance) -> None:
+    """Boundedly stop and verify production after cancellation before candidate work."""
+    global PROFILE_QUALIFICATION_PHASE
+    phase = "profile_workspace_production_interruption_cleanup"
+    begin_profile_qualification_attempt(
+        instance.workspace_unit, phase, diagnostic_unit=instance.workspace_unit)
+    _require_qemu_stopped(instance)
+    group, identity = _capture_workspace_unit_cgroup(instance.workspace_unit, phase=phase)
+    PROFILE_QUALIFICATION_PHASE = phase + "_stop"
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.workspace_unit],
+        timeout=45, check=False, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    state = SINGLETON_CI.service_state(instance.workspace_unit)
+    require(state.get("ActiveState") in ("inactive", "failed")
+            and state.get("MainPID") == "0",
+            "production workspace unit did not stop after qualification interruption")
+    _verify_workspace_unit_cgroup(phase=phase, group=group, identity=identity)
+    _require_qemu_stopped(instance)
+
+
+def _prepare_candidate_order_isolation(instance, workspace: pathlib.Path,
+                                       assignment_snapshot) -> None:
+    """Revoke production holders and prove the shared export is safe to reuse."""
+    global PROFILE_QUALIFICATION_PHASE
+    phase = "profile_workspace_candidate_order_production"
+    _require_qemu_stopped(instance)
+    _require_workspace_assignment_snapshot(instance, assignment_snapshot)
+    group, identity = _capture_workspace_unit_cgroup(instance.workspace_unit, phase=phase)
+    PROFILE_QUALIFICATION_PHASE = phase + "_stop"
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.workspace_unit],
+        timeout=45, check=False, capture_diagnostics=True,
+        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+    state = SINGLETON_CI.service_state(instance.workspace_unit)
+    require(state.get("ActiveState") in ("inactive", "failed")
+            and state.get("MainPID") == "0",
+            "production workspace unit did not stop before candidate-order coverage")
+    _verify_workspace_unit_cgroup(phase=phase, group=group, identity=identity)
+    _require_qemu_stopped(instance)
+
+    # The installed control path independently checks every profile consumer,
+    # pending jobs, cgroup descendants and bound ports before stale socket
+    # cleanup. Re-prepare the same mapping; never assign or remove unknown data.
+    PROFILE_QUALIFICATION_PHASE = phase + "_holders"
+    prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+    _require_workspace_assignment_snapshot(instance, assignment_snapshot)
+    _require_qemu_stopped(instance)
+    final_state = SINGLETON_CI.service_state(instance.workspace_unit)
+    require(final_state.get("ActiveState") in ("inactive", "failed")
+            and final_state.get("MainPID") == "0",
+            "production workspace restarted while establishing candidate isolation")
+    for path in (instance.workspace_socket, pathlib.Path(str(instance.workspace_socket) + ".pid")):
+        require(SINGLETON_CI.protected_path_lstat(path) is None,
+                f"candidate-order isolation left workspace socket evidence: {path.name}")
 
 
 def verify_profile_workspace_service(
@@ -1788,33 +2147,772 @@ with contextlib.ExitStack() as leases:
          diagnostic_stage="profile_workspace_unit_only_prepare")
 
 
+_CANDIDATE_UNIT_INSTALLER = r'''import base64,hashlib,json,os,pathlib,re,secrets,stat,sys
+STAGE_SUFFIX=".install-stage"
+UNIT_TEMP="unit.tmp"
+RECEIPT_TEMP_RE=re.compile(r"receipt\.[0-9a-f]{32}\.tmp\Z")
+def install_candidate_unit(path,payload,*,owner_uid=0,owner_gid=0,
+                           receipt_uid=None,receipt_gid=None,failure_hook=None):
+ path=pathlib.Path(path); payload=bytes(payload); name=path.name
+ if receipt_uid is None: receipt_uid=owner_uid
+ if receipt_gid is None: receipt_gid=owner_gid
+ if not re.fullmatch(r"[A-Za-z0-9_.@:-]{1,180}",name):
+  raise ValueError("candidate unit basename is invalid")
+ parent=-1; stage=-1; unit_fd=-1; receipt_fd=-1
+ stage_name="."+name+STAGE_SUFFIX; receipt_name="."+name+".owner"
+ receipt_temp=None; unit_identity=None; receipt_identity=None
+ expected_hash=hashlib.sha256(payload).hexdigest()
+ def failpoint(stage_name):
+  if failure_hook is not None: failure_hook(stage_name)
+ def stat_at(directory,entry):
+  try: return os.stat(entry,dir_fd=directory,follow_symlinks=False)
+  except FileNotFoundError: return None
+ def safe_directory(info,uid,gid,mode):
+  return (stat.S_ISDIR(info.st_mode) and info.st_uid==uid and info.st_gid==gid
+          and stat.S_IMODE(info.st_mode)==mode and info.st_nlink==2)
+ def read_all(fd,limit):
+  result=bytearray()
+  while len(result)<=limit:
+   block=os.read(fd,min(4096,limit+1-len(result)))
+   if not block: break
+   result.extend(block)
+  return bytes(result)
+ def write_all(fd,data,stage_name,chunk_size):
+  view=memoryview(data)
+  while view:
+   failpoint(stage_name)
+   count=os.write(fd,view[:chunk_size])
+   if count<=0: raise OSError("candidate unit write made no progress")
+   view=view[count:]
+   os.fsync(fd)
+   failpoint(stage_name+"-after-write")
+ def verify_file(directory,entry,identity,content,uid,gid,mode,links):
+  info=stat_at(directory,entry)
+  if (info is None or (info.st_dev,info.st_ino)!=identity
+      or not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_gid!=gid
+      or stat.S_IMODE(info.st_mode)!=mode or info.st_nlink!=links
+      or info.st_size!=len(content)):
+   raise OSError("candidate unit staged artifact metadata differs")
+  fd=os.open(entry,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=directory)
+  try:
+   opened=os.fstat(fd); data=read_all(fd,len(content))
+   if ((opened.st_dev,opened.st_ino)!=identity or opened.st_uid!=uid
+       or opened.st_gid!=gid or stat.S_IMODE(opened.st_mode)!=mode
+       or opened.st_nlink!=links or opened.st_size!=len(content) or data!=content):
+    raise OSError("candidate unit staged artifact readback differs")
+  finally: os.close(fd)
+  current=stat_at(directory,entry)
+  if (current is None or (current.st_dev,current.st_ino)!=identity
+      or current.st_uid!=uid or current.st_gid!=gid
+      or stat.S_IMODE(current.st_mode)!=mode or current.st_nlink!=links
+      or current.st_size!=len(content)):
+   raise OSError("candidate unit staged artifact changed during validation")
+  return info
+ def cleanup_owned_stage(receipt_bytes):
+  nonlocal stage
+  # Deliberately no rollback: on failure the next always-run cleanup validates
+  # the deterministic private stage and recovers only these exact hard links.
+  final_unit=stat_at(parent,name); staged_unit=stat_at(stage,UNIT_TEMP)
+  if (final_unit is None or staged_unit is None
+      or (final_unit.st_dev,final_unit.st_ino)!=unit_identity
+      or (staged_unit.st_dev,staged_unit.st_ino)!=unit_identity
+      or final_unit.st_nlink!=2 or staged_unit.st_nlink!=2):
+   raise OSError("candidate unit links changed before stage cleanup")
+  verify_file(stage,UNIT_TEMP,unit_identity,payload,owner_uid,owner_gid,0o644,2)
+  os.unlink(UNIT_TEMP,dir_fd=stage)
+  os.fsync(stage); os.fsync(parent)
+  failpoint("stage-cleanup-after-unit-temp")
+  final_receipt=stat_at(parent,receipt_name); staged_receipt=stat_at(stage,receipt_temp)
+  if (final_receipt is None or staged_receipt is None
+      or (final_receipt.st_dev,final_receipt.st_ino)!=receipt_identity
+      or (staged_receipt.st_dev,staged_receipt.st_ino)!=receipt_identity
+      or final_receipt.st_nlink!=2 or staged_receipt.st_nlink!=2):
+   raise OSError("candidate receipt links changed before stage cleanup")
+  verify_file(stage,receipt_temp,receipt_identity,receipt_bytes,receipt_uid,receipt_gid,0o600,2)
+  os.unlink(receipt_temp,dir_fd=stage)
+  os.fsync(stage); os.fsync(parent)
+  failpoint("stage-cleanup-after-receipt-temp")
+  if os.listdir(stage): raise OSError("candidate unit private stage is not empty")
+  failpoint("stage-cleanup")
+  stage_info=os.fstat(stage); path_info=stat_at(parent,stage_name)
+  if (path_info is None or (path_info.st_dev,path_info.st_ino)
+      !=(stage_info.st_dev,stage_info.st_ino) or not safe_directory(path_info,owner_uid,owner_gid,0o700)):
+   raise OSError("candidate unit private stage changed before removal")
+  stage_fd=stage; stage=-1; os.close(stage_fd)
+  os.rmdir(stage_name,dir_fd=parent); os.fsync(parent)
+  failpoint("stage-removed")
+ try:
+  parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+  parent_info=os.fstat(parent)
+  if (not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid!=owner_uid
+      or parent_info.st_gid!=owner_gid or stat.S_IMODE(parent_info.st_mode)&0o022):
+   raise PermissionError("candidate unit parent is not a protected directory")
+  if any(stat_at(parent,entry) is not None for entry in (name,receipt_name,stage_name)):
+   raise FileExistsError("candidate unit, receipt, or private stage already exists")
+  old_umask=os.umask(0)
+  try: os.mkdir(stage_name,0o700,dir_fd=parent)
+  finally: os.umask(old_umask)
+  stage=os.open(stage_name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,
+                dir_fd=parent)
+  stage_info=os.fstat(stage); path_info=stat_at(parent,stage_name)
+  if (not safe_directory(stage_info,owner_uid,owner_gid,0o700)
+      or (stage_info.st_dev,stage_info.st_ino)!=(path_info.st_dev,path_info.st_ino)
+      or stage_info.st_dev!=parent_info.st_dev):
+   raise PermissionError("candidate unit private stage metadata differs")
+  os.fsync(parent)
+  failpoint("stage-created")
+  unit_fd=os.open(UNIT_TEMP,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                  0o600,dir_fd=stage)
+  unit_info=os.fstat(unit_fd); unit_identity=(unit_info.st_dev,unit_info.st_ino)
+  if (not stat.S_ISREG(unit_info.st_mode) or unit_info.st_uid!=owner_uid
+      or unit_info.st_gid!=owner_gid or stat.S_IMODE(unit_info.st_mode)!=0o600
+      or unit_info.st_nlink!=1 or unit_info.st_size!=0):
+   raise OSError("candidate unit temporary metadata differs")
+  os.fsync(stage)
+  failpoint("unit-temp-created")
+  write_all(unit_fd,payload,"unit-write",4096)
+  os.fchown(unit_fd,owner_uid,owner_gid); os.fchmod(unit_fd,0o644)
+  os.fsync(unit_fd)
+  os.lseek(unit_fd,0,os.SEEK_SET)
+  if read_all(unit_fd,len(payload))!=payload:
+   raise OSError("candidate unit temporary readback differs")
+  unit_info=os.fstat(unit_fd)
+  if (not stat.S_ISREG(unit_info.st_mode) or unit_info.st_uid!=owner_uid
+      or unit_info.st_gid!=owner_gid or stat.S_IMODE(unit_info.st_mode)!=0o644
+      or unit_info.st_nlink!=1 or unit_info.st_size!=len(payload)
+      or (unit_info.st_dev,unit_info.st_ino)!=unit_identity):
+   raise OSError("candidate unit temporary metadata differs")
+  os.fsync(stage)
+  failpoint("unit-temp-fsynced")
+  os.close(unit_fd); unit_fd=-1
+  os.link(UNIT_TEMP,name,src_dir_fd=stage,dst_dir_fd=parent,follow_symlinks=False)
+  verify_file(stage,UNIT_TEMP,unit_identity,payload,owner_uid,owner_gid,0o644,2)
+  verify_file(parent,name,unit_identity,payload,owner_uid,owner_gid,0o644,2)
+  os.fsync(stage); os.fsync(parent)
+  failpoint("unit-final-linked")
+  receipt_temp="receipt."+secrets.token_hex(16)+".tmp"
+  receipt_fd=os.open(receipt_temp,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                     0o600,dir_fd=stage)
+  receipt_info=os.fstat(receipt_fd); receipt_identity=(receipt_info.st_dev,receipt_info.st_ino)
+  if (not stat.S_ISREG(receipt_info.st_mode) or receipt_info.st_uid!=receipt_uid
+      or receipt_info.st_gid!=receipt_gid or stat.S_IMODE(receipt_info.st_mode)!=0o600
+      or receipt_info.st_nlink!=1 or receipt_info.st_size!=0):
+   raise OSError("candidate receipt temporary metadata differs")
+  record={"version":2,"unit":name,"device":unit_identity[0],"inode":unit_identity[1],
+          "sha256":expected_hash}
+  receipt_bytes=(json.dumps(record,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
+  os.fsync(stage)
+  failpoint("receipt-temp-created")
+  write_all(receipt_fd,receipt_bytes,"receipt-write",32)
+  os.fchown(receipt_fd,receipt_uid,receipt_gid); os.fchmod(receipt_fd,0o600)
+  os.fsync(receipt_fd)
+  os.lseek(receipt_fd,0,os.SEEK_SET)
+  if read_all(receipt_fd,len(receipt_bytes))!=receipt_bytes:
+   raise OSError("candidate ownership receipt readback differs")
+  receipt_info=os.fstat(receipt_fd)
+  if (not stat.S_ISREG(receipt_info.st_mode) or receipt_info.st_uid!=receipt_uid
+      or receipt_info.st_gid!=receipt_gid or stat.S_IMODE(receipt_info.st_mode)!=0o600
+      or receipt_info.st_nlink!=1 or receipt_info.st_size!=len(receipt_bytes)
+      or (receipt_info.st_dev,receipt_info.st_ino)!=receipt_identity):
+   raise OSError("candidate ownership receipt metadata differs")
+  os.fsync(stage)
+  failpoint("receipt-temp-fsynced")
+  os.close(receipt_fd); receipt_fd=-1
+  os.link(receipt_temp,receipt_name,src_dir_fd=stage,dst_dir_fd=parent,follow_symlinks=False)
+  verify_file(stage,receipt_temp,receipt_identity,receipt_bytes,receipt_uid,receipt_gid,0o600,2)
+  verify_file(parent,receipt_name,receipt_identity,receipt_bytes,receipt_uid,receipt_gid,0o600,2)
+  os.fsync(stage); os.fsync(parent)
+  failpoint("receipt-final-linked")
+  owner=record|{"receipt_device":receipt_identity[0],"receipt_inode":receipt_identity[1]}
+  cleanup_owned_stage(receipt_bytes)
+  return owner
+ finally:
+  for fd in (unit_fd,receipt_fd,stage,parent):
+   if fd>=0:
+    try: os.close(fd)
+    except OSError: pass
+if __name__=="__main__":
+ path=pathlib.Path(sys.argv[1]); payload=base64.b64decode(sys.argv[2],validate=True)
+ print(json.dumps(install_candidate_unit(path,payload),sort_keys=True,separators=(",",":")),flush=True)
+'''
+
+
+_CANDIDATE_UNIT_REMOVER = r'''import base64,hashlib,json,os,pathlib,re,stat,subprocess,sys
+STAGE_SUFFIX=".install-stage"
+UNIT_TEMP="unit.tmp"
+RECEIPT_TEMP_RE=re.compile(r"receipt\.[0-9a-f]{32}\.tmp\Z")
+RELOAD_MARKER="reload.required"
+RELOAD_MARKER_TEMP="reload.required.tmp"
+
+def recover_reload_marker(path,*,owner_uid=os.geteuid(),owner_gid=os.getegid()):
+ path=pathlib.Path(path); name=path.name
+ stage_name="."+name+STAGE_SUFFIX; receipt_name="."+name+".owner"
+ parent=-1; stage=-1
+ def stat_at(directory,entry):
+  try: return os.stat(entry,dir_fd=directory,follow_symlinks=False)
+  except FileNotFoundError: return None
+ def safe_parent(info):
+  return (stat.S_ISDIR(info.st_mode) and info.st_uid==owner_uid and info.st_gid==owner_gid
+          and not (stat.S_IMODE(info.st_mode)&0o022))
+ def safe_stage(info):
+  return (stat.S_ISDIR(info.st_mode) and info.st_uid==owner_uid and info.st_gid==owner_gid
+          and stat.S_IMODE(info.st_mode)==0o700 and info.st_nlink==2)
+ def read_marker(directory,entry,*,identity=None,links):
+  info=stat_at(directory,entry)
+  if info is None: return None,None
+  if (not stat.S_ISREG(info.st_mode) or info.st_uid!=owner_uid or info.st_gid!=owner_gid
+      or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink not in links
+      or info.st_size>4096 or (identity is not None
+       and (info.st_dev,info.st_ino)!=identity)):
+   raise SystemExit("preserving changed candidate reload marker metadata")
+  fd=os.open(entry,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=directory)
+  try:
+   opened=os.fstat(fd); content=bytearray()
+   while len(content)<=4096:
+    block=os.read(fd,min(1024,4097-len(content)))
+    if not block: break
+    content.extend(block)
+   raw=bytes(content)
+   if ((opened.st_dev,opened.st_ino)!=(info.st_dev,info.st_ino)
+       or opened.st_uid!=owner_uid or opened.st_gid!=owner_gid
+       or stat.S_IMODE(opened.st_mode)!=0o600 or opened.st_nlink!=info.st_nlink
+       or opened.st_size!=info.st_size or len(raw)!=opened.st_size):
+    raise SystemExit("candidate reload marker changed during validation")
+  finally: os.close(fd)
+  current=stat_at(directory,entry)
+  if (current is None or (current.st_dev,current.st_ino)!=(info.st_dev,info.st_ino)
+      or current.st_uid!=owner_uid or current.st_gid!=owner_gid
+      or stat.S_IMODE(current.st_mode)!=0o600 or current.st_nlink!=info.st_nlink
+      or current.st_size!=info.st_size):
+   raise SystemExit("candidate reload marker changed during validation")
+  expected=(json.dumps({"version":1,"action":"daemon-reload","unit":name},
+                       sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
+  if raw!=expected:
+   raise SystemExit("candidate reload marker identity or contents are malformed")
+  return info,raw
+ try:
+  parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+  if not safe_parent(os.fstat(parent)):
+   raise SystemExit("candidate unit parent directory is not protected")
+  stage_info=stat_at(parent,stage_name)
+  if stage_info is None: return False
+  if not safe_stage(stage_info):
+   raise SystemExit("preserving changed candidate workspace private stage")
+  stage=os.open(stage_name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,
+                dir_fd=parent)
+  opened_stage=os.fstat(stage)
+  if ((opened_stage.st_dev,opened_stage.st_ino)!=(stage_info.st_dev,stage_info.st_ino)
+      or not safe_stage(opened_stage) or opened_stage.st_dev!=os.fstat(parent).st_dev):
+   raise SystemExit("candidate unit private stage identity changed")
+  entries=set(os.listdir(stage))
+  marker_info,marker_data=read_marker(stage,RELOAD_MARKER,links=(1,2))
+  if marker_info is None: return False
+  receipt_temps=[entry for entry in entries if RECEIPT_TEMP_RE.fullmatch(entry)]
+  if (any(entry not in (UNIT_TEMP,RELOAD_MARKER,RELOAD_MARKER_TEMP)
+          and not RECEIPT_TEMP_RE.fullmatch(entry) for entry in entries)
+      or len(receipt_temps)>1):
+   raise SystemExit("preserving unknown candidate reload recovery stage entry")
+  temp_info,temp_data=read_marker(stage,RELOAD_MARKER_TEMP,
+                                  identity=(marker_info.st_dev,marker_info.st_ino),links=(2,))
+  if temp_info is None:
+   if marker_info.st_nlink!=1:
+    raise SystemExit("preserving unexpected candidate reload recovery stage")
+  else:
+   if marker_info.st_nlink!=2 or temp_data!=marker_data:
+    raise SystemExit("preserving changed candidate reload marker link")
+  if (stat_at(parent,name) is not None or stat_at(parent,receipt_name) is not None
+      or UNIT_TEMP in entries or receipt_temps):
+   return False
+  if temp_info is not None:
+   current=stat_at(stage,RELOAD_MARKER_TEMP)
+   if (current is None or (current.st_dev,current.st_ino)!=(temp_info.st_dev,temp_info.st_ino)
+       or current.st_nlink!=2):
+    raise SystemExit("candidate reload marker temporary link changed")
+   os.unlink(RELOAD_MARKER_TEMP,dir_fd=stage); os.fsync(stage)
+  marker_info,marker_data=read_marker(stage,RELOAD_MARKER,links=(1,))
+  if marker_info is None or set(os.listdir(stage))!={RELOAD_MARKER}:
+   raise SystemExit("candidate reload marker disappeared before retry")
+  subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
+   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+  current_stage=stat_at(parent,stage_name); opened=os.fstat(stage)
+  if (current_stage is None or (current_stage.st_dev,current_stage.st_ino)
+      !=(opened.st_dev,opened.st_ino) or not safe_stage(current_stage)):
+   raise SystemExit("candidate reload recovery stage changed after daemon-reload")
+  current_marker,current_data=read_marker(stage,RELOAD_MARKER,
+                                         identity=(marker_info.st_dev,marker_info.st_ino),links=(1,))
+  if current_marker is None or current_data!=marker_data:
+   raise SystemExit("candidate reload marker changed after daemon-reload")
+  os.unlink(RELOAD_MARKER,dir_fd=stage); os.fsync(stage)
+  if os.listdir(stage):
+   raise SystemExit("preserving unexpected candidate reload recovery stage contents")
+  os.close(stage); stage=-1
+  os.rmdir(stage_name,dir_fd=parent); os.fsync(parent)
+  return True
+ finally:
+  for fd in (stage,parent):
+   if fd>=0:
+    try: os.close(fd)
+    except OSError: pass
+
+def remove_candidate_unit(path,payload,owner,receipt_identity,*,owner_uid=os.geteuid(),
+                          owner_gid=os.getegid(),
+                          receipt_uid=os.geteuid(),receipt_gid=os.getegid(),recovery_only=False):
+ path=pathlib.Path(path); payload=bytes(payload); name=path.name
+ stage_name="."+name+STAGE_SUFFIX; receipt_name="."+name+".owner"
+ if type(owner) is not dict: raise SystemExit("candidate unit owner record is malformed")
+ owner_record={key:owner.get(key) for key in ("version","unit","device","inode","sha256")}
+ owner_present=bool(owner)
+ parent=-1; stage=-1
+ def stat_at(directory,entry):
+  try: return os.stat(entry,dir_fd=directory,follow_symlinks=False)
+  except FileNotFoundError: return None
+ def safe_parent(info):
+  return (stat.S_ISDIR(info.st_mode) and info.st_uid==owner_uid and info.st_gid==owner_gid
+          and not (stat.S_IMODE(info.st_mode)&0o022))
+ def safe_stage(info):
+  return (stat.S_ISDIR(info.st_mode) and info.st_uid==owner_uid and info.st_gid==owner_gid
+          and stat.S_IMODE(info.st_mode)==0o700 and info.st_nlink==2)
+ def read_fd(fd,limit):
+  result=bytearray()
+  while len(result)<=limit:
+   block=os.read(fd,min(4096,limit+1-len(result)))
+   if not block: break
+   result.extend(block)
+  return bytes(result)
+ def read_entry(directory,entry,*,identity=None,uid,gid,modes,links,size_limit):
+  info=stat_at(directory,entry)
+  if info is None: return None,None
+  if (not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_gid!=gid
+      or stat.S_IMODE(info.st_mode) not in modes or info.st_nlink not in links
+      or info.st_size>size_limit or (identity is not None
+       and (info.st_dev,info.st_ino)!=identity)):
+   raise SystemExit("preserving changed candidate unit artifact metadata")
+  ident=(info.st_dev,info.st_ino)
+  fd=os.open(entry,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=directory)
+  try:
+   opened=os.fstat(fd); data=read_fd(fd,size_limit)
+   if ((opened.st_dev,opened.st_ino)!=ident or opened.st_uid!=uid or opened.st_gid!=gid
+       or stat.S_IMODE(opened.st_mode) not in modes or opened.st_nlink!=info.st_nlink
+       or opened.st_size!=info.st_size or len(data)!=opened.st_size):
+    raise SystemExit("preserving changed candidate unit artifact during read")
+  finally: os.close(fd)
+  current=stat_at(directory,entry)
+  if (current is None or (current.st_dev,current.st_ino)!=ident
+      or current.st_uid!=uid or current.st_gid!=gid or current.st_nlink!=info.st_nlink
+      or current.st_size!=info.st_size or stat.S_IMODE(current.st_mode)!=stat.S_IMODE(info.st_mode)):
+   raise SystemExit("candidate unit artifact changed during validation")
+  return info,data
+ def canonical_record(record):
+  return (json.dumps(record,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
+ reload_bytes=canonical_record({"version":1,"action":"daemon-reload","unit":name})
+ def parse_record(raw):
+  try: record=json.loads(raw)
+  except (TypeError,ValueError,json.JSONDecodeError):
+   raise SystemExit("candidate unit ownership receipt is malformed")
+  if (not isinstance(record,dict) or set(record)!={"version","unit","device","inode","sha256"}
+      or type(record.get("version")) is not int or record["version"]!=2
+      or record.get("unit")!=name or type(record.get("device")) is not int
+      or record["device"]<0 or type(record.get("inode")) is not int
+      or record["inode"]<=0 or record.get("sha256")!=hashlib.sha256(payload).hexdigest()
+      or raw!=canonical_record(record)):
+   raise SystemExit("candidate unit ownership receipt is malformed")
+  return record
+ def unlink_exact(directory,entry,expected_identity,expected_content,uid,gid,mode,links):
+  info,data=read_entry(directory,entry,identity=expected_identity,uid=uid,gid=gid,
+                       modes=(mode,),links=links,size_limit=len(expected_content))
+  if info is None or data!=expected_content:
+   raise SystemExit("preserving changed candidate unit artifact contents")
+  current=stat_at(directory,entry)
+  if (current is None or (current.st_dev,current.st_ino)!=expected_identity
+      or current.st_uid!=uid or current.st_gid!=gid or stat.S_IMODE(current.st_mode)!=mode
+      or current.st_nlink not in links or current.st_size!=len(expected_content)):
+   raise SystemExit("preserving replaced candidate unit artifact")
+  os.unlink(entry,dir_fd=directory)
+ def remove_receipt_temp_partial(entry,identity,expected_record_bytes):
+  info,data=read_entry(stage,entry,identity=identity,uid=receipt_uid,gid=receipt_gid,
+                       modes=(0o600,),links=(1,),size_limit=len(expected_record_bytes))
+  if info is None or not expected_record_bytes.startswith(data):
+   raise SystemExit("preserving changed partial candidate receipt")
+  current=stat_at(stage,entry)
+  if (current is None or (current.st_dev,current.st_ino)!=identity
+      or current.st_uid!=receipt_uid or current.st_gid!=receipt_gid
+      or stat.S_IMODE(current.st_mode)!=0o600 or current.st_nlink!=1
+      or current.st_size!=len(data)):
+   raise SystemExit("preserving replaced partial candidate receipt")
+  os.unlink(entry,dir_fd=stage); os.fsync(stage)
+ def validate_reload_file(entry,identity=None,links=(1,)):
+  info,data=read_entry(stage,entry,identity=identity,uid=owner_uid,gid=owner_gid,
+                       modes=(0o600,),links=links,size_limit=len(reload_bytes))
+  if info is None or data!=reload_bytes:
+   raise SystemExit("preserving changed candidate reload marker contents")
+  return info
+ def ensure_reload_marker():
+  nonlocal stage
+  if stage<0:
+   old_umask=os.umask(0)
+   try: os.mkdir(stage_name,0o700,dir_fd=parent)
+   finally: os.umask(old_umask)
+   os.fsync(parent)
+   stage=os.open(stage_name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,
+                 dir_fd=parent)
+   created=os.fstat(stage); current=stat_at(parent,stage_name)
+   if (not safe_stage(created) or created.st_dev!=os.fstat(parent).st_dev
+       or current is None or (current.st_dev,current.st_ino)!=(created.st_dev,created.st_ino)):
+    raise SystemExit("candidate unit private stage metadata differs")
+  marker=stat_at(stage,RELOAD_MARKER); temporary=stat_at(stage,RELOAD_MARKER_TEMP)
+  if marker is not None:
+   marker=validate_reload_file(RELOAD_MARKER,
+                               (marker.st_dev,marker.st_ino),links=(1,2))
+   if temporary is not None:
+    temp=validate_reload_file(RELOAD_MARKER_TEMP,
+                              (marker.st_dev,marker.st_ino),links=(2,))
+    if marker.st_nlink!=2 or temp.st_nlink!=2:
+     raise SystemExit("candidate reload marker hard-link identity differs")
+    os.unlink(RELOAD_MARKER_TEMP,dir_fd=stage); os.fsync(stage)
+   elif marker.st_nlink!=1:
+    raise SystemExit("candidate reload marker link count differs")
+   return validate_reload_file(RELOAD_MARKER,
+                               (marker.st_dev,marker.st_ino),links=(1,))
+  if temporary is not None:
+   temp,temp_data=read_entry(stage,RELOAD_MARKER_TEMP,uid=owner_uid,gid=owner_gid,
+                             modes=(0o600,),links=(1,),size_limit=len(reload_bytes))
+   if not reload_bytes.startswith(temp_data):
+    raise SystemExit("preserving changed partial candidate reload marker")
+   if temp_data==reload_bytes:
+    os.link(RELOAD_MARKER_TEMP,RELOAD_MARKER,src_dir_fd=stage,dst_dir_fd=stage,
+            follow_symlinks=False)
+    os.fsync(stage)
+    linked=validate_reload_file(RELOAD_MARKER,
+                                (temp.st_dev,temp.st_ino),links=(2,))
+    validate_reload_file(RELOAD_MARKER_TEMP,
+                         (temp.st_dev,temp.st_ino),links=(2,))
+    os.unlink(RELOAD_MARKER_TEMP,dir_fd=stage); os.fsync(stage)
+    return validate_reload_file(RELOAD_MARKER,
+                                (linked.st_dev,linked.st_ino),links=(1,))
+   current=stat_at(stage,RELOAD_MARKER_TEMP)
+   if (current is None or (current.st_dev,current.st_ino)!=(temp.st_dev,temp.st_ino)
+       or current.st_nlink!=1 or current.st_size!=len(temp_data)):
+    raise SystemExit("candidate partial reload marker changed before cleanup")
+   os.unlink(RELOAD_MARKER_TEMP,dir_fd=stage); os.fsync(stage)
+  fd=os.open(RELOAD_MARKER_TEMP,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+             0o600,dir_fd=stage)
+  try:
+   os.fchown(fd,owner_uid,owner_gid); os.fchmod(fd,0o600)
+   view=memoryview(reload_bytes)
+   while view:
+    count=os.write(fd,view)
+    if count<=0: raise OSError("candidate reload marker write made no progress")
+    view=view[count:]
+   os.fsync(fd)
+  finally: os.close(fd)
+  os.fsync(stage)
+  temp=validate_reload_file(RELOAD_MARKER_TEMP,links=(1,))
+  os.link(RELOAD_MARKER_TEMP,RELOAD_MARKER,src_dir_fd=stage,dst_dir_fd=stage,
+          follow_symlinks=False)
+  os.fsync(stage)
+  marker=validate_reload_file(RELOAD_MARKER,(temp.st_dev,temp.st_ino),links=(2,))
+  validate_reload_file(RELOAD_MARKER_TEMP,(temp.st_dev,temp.st_ino),links=(2,))
+  os.unlink(RELOAD_MARKER_TEMP,dir_fd=stage); os.fsync(stage)
+  return validate_reload_file(RELOAD_MARKER,(marker.st_dev,marker.st_ino),links=(1,))
+ try:
+  if recovery_only:
+   return recover_reload_marker(path,owner_uid=owner_uid,owner_gid=owner_gid)
+  parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+  if not safe_parent(os.fstat(parent)):
+   raise SystemExit("candidate unit parent directory is not protected")
+  stage_info=stat_at(parent,stage_name); unit_info=stat_at(parent,name)
+  receipt_info=stat_at(parent,receipt_name)
+  if stage_info is None and unit_info is None and receipt_info is None: return
+  if stage_info is not None:
+   if not safe_stage(stage_info): raise SystemExit("preserving changed candidate unit private stage")
+   stage=os.open(stage_name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,
+                 dir_fd=parent)
+   opened_stage=os.fstat(stage)
+   if ((opened_stage.st_dev,opened_stage.st_ino)!=(stage_info.st_dev,stage_info.st_ino)
+       or not safe_stage(opened_stage) or opened_stage.st_dev!=os.fstat(parent).st_dev):
+    raise SystemExit("candidate unit private stage identity changed")
+   entries=os.listdir(stage)
+   receipt_temps=[entry for entry in entries if RECEIPT_TEMP_RE.fullmatch(entry)]
+   if (any(entry not in (UNIT_TEMP,RELOAD_MARKER,RELOAD_MARKER_TEMP)
+           and not RECEIPT_TEMP_RE.fullmatch(entry) for entry in entries)
+       or len(receipt_temps)>1):
+    raise SystemExit("preserving unknown candidate unit private-stage entry")
+   receipt_temp=receipt_temps[0] if receipt_temps else None
+  else:
+   receipt_temp=None
+  final_unit=None; final_unit_data=None; staged_unit=None; staged_unit_data=None
+  if unit_info is not None:
+   final_unit,final_unit_data=read_entry(parent,name,uid=owner_uid,gid=owner_gid,
+                                         modes=(0o644,),links=(1,2),size_limit=len(payload))
+   if final_unit_data!=payload:
+    raise SystemExit("preserving changed candidate unit contents")
+  if stage>=0 and UNIT_TEMP in os.listdir(stage):
+   staged_unit,staged_unit_data=read_entry(stage,UNIT_TEMP,uid=owner_uid,gid=owner_gid,
+                                           modes=(0o600,0o644),links=(1,2),size_limit=len(payload))
+   if (not payload.startswith(staged_unit_data)
+       or (stat.S_IMODE(staged_unit.st_mode)==0o644 and staged_unit_data!=payload)
+       or (staged_unit.st_nlink==2 and staged_unit_data!=payload)):
+    raise SystemExit("preserving changed candidate unit temporary contents")
+  if final_unit is not None and staged_unit is not None:
+   unit_id=(final_unit.st_dev,final_unit.st_ino)
+   if ((staged_unit.st_dev,staged_unit.st_ino)!=unit_id
+       or final_unit.st_nlink!=2 or staged_unit.st_nlink!=2):
+    raise SystemExit("preserving candidate unit with changed hard-link identity")
+  elif final_unit is not None:
+   unit_id=(final_unit.st_dev,final_unit.st_ino)
+   if final_unit.st_nlink!=1: raise SystemExit("candidate unit link count is unexpected")
+  elif staged_unit is not None:
+   unit_id=(staged_unit.st_dev,staged_unit.st_ino)
+   if staged_unit.st_nlink!=1: raise SystemExit("candidate unit temporary link count is unexpected")
+  else: unit_id=None
+
+  if receipt_info is not None:
+   final_receipt,final_receipt_data=read_entry(
+    parent,receipt_name,uid=receipt_uid,gid=receipt_gid,modes=(0o600,),links=(1,2),size_limit=4096)
+   parsed_final=parse_record(final_receipt_data)
+  else:
+   final_receipt=final_receipt_data=parsed_final=None
+  if receipt_temp is not None:
+   staged_receipt,staged_receipt_data=read_entry(
+    stage,receipt_temp,uid=receipt_uid,gid=receipt_gid,modes=(0o600,),links=(1,2),size_limit=4096)
+  else:
+   staged_receipt=staged_receipt_data=None
+  parsed_temp=None
+  if staged_receipt_data is not None and staged_receipt_data:
+   try:
+    maybe=json.loads(staged_receipt_data)
+    if isinstance(maybe,dict) and canonical_record(maybe)==staged_receipt_data:
+     parsed_temp=parse_record(staged_receipt_data)
+   except (ValueError,TypeError,json.JSONDecodeError,SystemExit):
+    if staged_receipt.st_nlink==2:
+     raise SystemExit("candidate linked receipt is malformed")
+  parsed=parsed_final or parsed_temp
+  if unit_id is not None:
+   record={"version":2,"unit":name,"device":unit_id[0],"inode":unit_id[1],
+           "sha256":hashlib.sha256(payload).hexdigest()}
+   expected_record_bytes=canonical_record(record)
+   if parsed is not None and parsed!=record:
+    raise SystemExit("candidate receipt does not identify its staged unit")
+  elif parsed is not None:
+   record=parsed; unit_id=(record["device"],record["inode"])
+   expected_record_bytes=canonical_record(record)
+  else:
+   record=None; expected_record_bytes=None
+  if staged_receipt_data is not None:
+   if expected_record_bytes is None:
+    raise SystemExit("preserving candidate receipt without unit identity evidence")
+   if not expected_record_bytes.startswith(staged_receipt_data):
+    raise SystemExit("preserving changed candidate receipt temporary contents")
+   if staged_receipt.st_nlink==2 and staged_receipt_data!=expected_record_bytes:
+    raise SystemExit("candidate linked receipt is incomplete")
+  if final_receipt is not None:
+   if record is None or final_receipt_data!=expected_record_bytes:
+    raise SystemExit("preserving changed candidate ownership receipt contents")
+   receipt_id=(final_receipt.st_dev,final_receipt.st_ino)
+   if final_receipt.st_nlink==2:
+    if (staged_receipt is None or (staged_receipt.st_dev,staged_receipt.st_ino)!=receipt_id
+        or staged_receipt.st_nlink!=2):
+     raise SystemExit("candidate receipt hard-link identity differs")
+   elif staged_receipt is not None:
+    raise SystemExit("candidate receipt link count is inconsistent")
+  elif staged_receipt is not None and staged_receipt.st_nlink!=1:
+   raise SystemExit("candidate staged receipt link count is unexpected")
+  if owner_present:
+   if (set(owner)!={"version","unit","device","inode","sha256","receipt_device","receipt_inode"}
+       or owner_record!=record or type(receipt_identity) is not tuple or len(receipt_identity)!=2
+       or final_receipt is None
+       or receipt_identity!=(final_receipt.st_dev,final_receipt.st_ino)
+       or type(owner.get("receipt_device")) is not int or type(owner.get("receipt_inode")) is not int
+       or (owner["receipt_device"],owner["receipt_inode"])!=receipt_identity):
+    raise SystemExit("candidate ownership receipt identity differs")
+  elif final_receipt is not None:
+   raise SystemExit("candidate final receipt has no validated owner record")
+  elif receipt_identity is not None:
+   raise SystemExit("candidate receipt identity was supplied without a receipt")
+  if unit_info is not None and record is None:
+   raise SystemExit("preserving candidate unit without a safe ownership record")
+  if stage<0 and unit_info is not None and final_receipt is None:
+   raise SystemExit("preserving candidate unit without private stage or receipt")
+  if stage>=0 and final_unit is not None and staged_unit is None and final_receipt is None:
+   raise SystemExit("preserving candidate unit whose recovery link is missing")
+  if unit_id is not None and record is not None and unit_id!=(record["device"],record["inode"]):
+   raise SystemExit("candidate unit inode identity differs from ownership record")
+
+  # Remove incomplete receipt first while unit inode evidence remains. A full
+  # receipt stays until both unit links are gone, making every crash state recoverable.
+  ensure_reload_marker()
+  if (staged_receipt is not None and final_receipt is None
+      and staged_receipt_data!=expected_record_bytes):
+   if unit_id is None: raise SystemExit("preserving partial receipt without unit evidence")
+   remove_receipt_temp_partial(receipt_temp,(staged_receipt.st_dev,staged_receipt.st_ino),
+                               expected_record_bytes)
+   staged_receipt=None; staged_receipt_data=None
+  if final_unit is not None:
+   unlink_exact(parent,name,(final_unit.st_dev,final_unit.st_ino),payload,
+                owner_uid,owner_gid,0o644,(final_unit.st_nlink,))
+   os.fsync(parent)
+  if staged_unit is not None:
+   current_links=staged_unit.st_nlink-(1 if final_unit is not None else 0)
+   unlink_exact(stage,UNIT_TEMP,(staged_unit.st_dev,staged_unit.st_ino),staged_unit_data,
+                owner_uid,owner_gid,stat.S_IMODE(staged_unit.st_mode),(current_links,))
+   os.fsync(stage)
+  if final_receipt is not None:
+   if staged_receipt is not None and final_receipt.st_nlink==2:
+    unlink_exact(parent,receipt_name,(final_receipt.st_dev,final_receipt.st_ino),
+                 expected_record_bytes,receipt_uid,receipt_gid,0o600,(2,))
+   else:
+    unlink_exact(parent,receipt_name,(final_receipt.st_dev,final_receipt.st_ino),
+                 expected_record_bytes,receipt_uid,receipt_gid,0o600,(1,))
+   os.fsync(parent)
+  if staged_receipt is not None and stat_at(stage,receipt_temp) is not None:
+   current_links=staged_receipt.st_nlink-(1 if final_receipt is not None else 0)
+   unlink_exact(stage,receipt_temp,(staged_receipt.st_dev,staged_receipt.st_ino),
+                expected_record_bytes,receipt_uid,receipt_gid,0o600,(current_links,))
+   os.fsync(stage)
+  if stat_at(parent,name) is not None or stat_at(parent,receipt_name) is not None:
+   raise SystemExit("candidate unit artifacts remain after exact cleanup")
+  marker=validate_reload_file(RELOAD_MARKER,links=(1,))
+  if set(os.listdir(stage))!={RELOAD_MARKER}:
+   raise SystemExit("preserving unknown candidate unit stage contents")
+  os.fsync(stage); os.fsync(parent)
+  subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
+   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+  current=stat_at(parent,stage_name); opened=os.fstat(stage)
+  if (current is None or (current.st_dev,current.st_ino)!=(opened.st_dev,opened.st_ino)
+      or not safe_stage(current)):
+   raise SystemExit("candidate unit private stage changed after daemon-reload")
+  validate_reload_file(RELOAD_MARKER,(marker.st_dev,marker.st_ino),links=(1,))
+  os.unlink(RELOAD_MARKER,dir_fd=stage); os.fsync(stage)
+  if os.listdir(stage): raise SystemExit("preserving unknown candidate unit stage contents")
+  os.close(stage); stage=-1
+  os.rmdir(stage_name,dir_fd=parent); os.fsync(parent)
+ finally:
+  for fd in (stage,parent):
+   if fd>=0:
+    try: os.close(fd)
+    except OSError: pass
+if __name__=="__main__":
+ path=pathlib.Path(sys.argv[1]); payload=base64.b64decode(sys.argv[2],validate=True)
+ owner=json.loads(base64.b64decode(sys.argv[3],validate=True))
+ receipt_values=(int(sys.argv[4]),int(sys.argv[5]))
+ receipt_identity=None if receipt_values==(-1,-1) else receipt_values
+ recovery_only=len(sys.argv)>6 and sys.argv[6]=="recover"
+ if len(sys.argv)>6 and sys.argv[6] not in ("recover",):
+  raise SystemExit("candidate unit remover action is invalid")
+ recovered=remove_candidate_unit(path,payload,owner,receipt_identity,
+                                 recovery_only=recovery_only)
+ if recovery_only: print("RECOVERED" if recovered else "NO_RECOVERY",flush=True)
+'''
+
+
+_CANDIDATE_UNIT_VERIFY = r'''import base64,os,pathlib,stat,sys
+path=pathlib.Path(sys.argv[1]); expected=base64.b64decode(sys.argv[2],validate=True)
+device,inode=int(sys.argv[3]),int(sys.argv[4])
+owner_uid,owner_gid=int(sys.argv[5]),int(sys.argv[6])
+directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+try:
+ info=os.stat(path.name,dir_fd=directory,follow_symlinks=False)
+ if (not stat.S_ISREG(info.st_mode) or info.st_uid!=owner_uid or info.st_gid!=owner_gid
+     or stat.S_IMODE(info.st_mode)!=0o644 or info.st_nlink not in (1,2)
+     or (info.st_dev,info.st_ino)!=(device,inode) or info.st_size!=len(expected)):
+  raise SystemExit("preserving changed candidate unit metadata")
+ fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=directory)
+ try:
+  opened=os.fstat(fd)
+  if ((opened.st_dev,opened.st_ino)!=(device,inode) or opened.st_uid!=owner_uid
+      or opened.st_gid!=owner_gid or stat.S_IMODE(opened.st_mode)!=0o644
+      or opened.st_nlink!=info.st_nlink or opened.st_size!=len(expected)
+      or os.read(fd,len(expected)+1)!=expected):
+   raise SystemExit("preserving changed candidate unit contents")
+ finally: os.close(fd)
+ current=os.stat(path.name,dir_fd=directory,follow_symlinks=False)
+ if ((current.st_dev,current.st_ino)!=(device,inode) or current.st_uid!=owner_uid
+     or current.st_gid!=owner_gid or stat.S_IMODE(current.st_mode)!=0o644
+     or current.st_nlink!=info.st_nlink or current.st_size!=len(expected)):
+  raise SystemExit("candidate unit changed during validation")
+finally: os.close(directory)
+'''
+
+
+def _candidate_unit_receipt_name(unit: str) -> str:
+    return "." + unit + ".owner"
+
+
+def _candidate_unit_stage_name(unit: str) -> str:
+    return "." + unit + ".install-stage"
+
+
+def _parse_candidate_unit_owner(raw: bytes, *, unit: str) -> dict[str, object]:
+    try:
+        record = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("candidate workspace unit ownership receipt is malformed") from error
+    expected = {"version", "unit", "device", "inode", "sha256"}
+    if (not isinstance(record, dict) or set(record) != expected
+            or type(record.get("version")) is not int or record["version"] != 2
+            or record.get("unit") != unit
+            or type(record.get("device")) is not int or record["device"] < 0
+            or type(record.get("inode")) is not int or record["inode"] <= 0
+            or not isinstance(record.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None
+            or raw != (json.dumps(record, sort_keys=True, separators=(",", ":"))
+                       + "\n").encode("ascii")):
+        raise RuntimeError("candidate workspace unit ownership receipt is malformed")
+    return record
+
+
+def _remember_candidate_unit_owner(unit: str, raw: str | bytes | None) -> None:
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "strict")
+    if not isinstance(raw, bytes):
+        return
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return
+    expected = {"version", "unit", "device", "inode", "sha256",
+                "receipt_device", "receipt_inode"}
+    if (isinstance(parsed, dict) and set(parsed) == expected
+            and parsed.get("unit") == unit and parsed.get("version") == 2
+            and type(parsed.get("device")) is int and parsed["device"] >= 0
+            and type(parsed.get("inode")) is int and parsed["inode"] > 0
+            and type(parsed.get("receipt_device")) is int
+            and parsed["receipt_device"] >= 0
+            and type(parsed.get("receipt_inode")) is int
+            and parsed["receipt_inode"] > 0
+            and isinstance(parsed.get("sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", parsed["sha256"]) is not None):
+        CANDIDATE_UNIT_OWNERS[unit] = parsed
+
+
 def install_candidate_workspace_unit(instance) -> str:
-    """Install one disposable unit whose only delta is the explicit order recipe."""
+    """Atomically publish one fully validated disposable unit without replacement."""
     unit = CONTROL.candidate_workspace_unit(instance)
     path = pathlib.Path("/etc/systemd/system") / unit
+    receipt_path = path.with_name(_candidate_unit_receipt_name(unit))
+    stage_path = path.with_name(_candidate_unit_stage_name(unit))
     assert_absent(path)
+    assert_absent(receipt_path)
+    assert_absent(stage_path)
     payload = CONTROL._expected_candidate_workspace_unit_text(instance)
-    installer = r'''import base64,os,pathlib,subprocess,sys
-path=pathlib.Path(sys.argv[1]); payload=base64.b64decode(sys.argv[2],validate=True)
-fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o644)
-try:
- view=memoryview(payload)
- while view:
-  count=os.write(fd,view)
-  if count<=0: raise OSError("unit write made no progress")
-  view=view[count:]
- os.fchown(fd,0,0); os.fchmod(fd,0o644); os.fsync(fd)
-finally: os.close(fd)
-directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-try: os.fsync(directory)
-finally: os.close(directory)
-subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
- stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
-'''
     encoded = base64.b64encode(payload).decode("ascii")
-    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", installer,
-         str(path), encoded], timeout=20, capture_diagnostics=True,
-        diagnostic_stage="profile_workspace_candidate_unit_install")
+    argv = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+            _CANDIDATE_UNIT_INSTALLER, str(path), encoded]
+    try:
+        result = run(argv, timeout=20, check=False, capture_diagnostics=True,
+                     diagnostic_stage="profile_workspace_candidate_unit_install")
+    except BaseException:
+        command_result = PROFILE_LAST_COMMAND_RESULT or {}
+        _remember_candidate_unit_owner(unit, command_result.get("stdout"))
+        raise
+    _remember_candidate_unit_owner(unit, result.stdout)
+    if result.returncode:
+        raise RuntimeError("candidate workspace unit atomic installation failed")
+    owner = CANDIDATE_UNIT_OWNERS.get(unit)
+    require(owner is not None,
+            "candidate workspace unit installer omitted its inode ownership record")
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=10,
+        capture_diagnostics=True, diagnostic_stage="profile_workspace_candidate_unit_reload")
     return unit
 
 
@@ -1865,15 +2963,60 @@ if __name__=="__main__":
 
 
 def cleanup_candidate_workspace_unit(instance) -> None:
-    """Stop the candidate, prove its cgroup empty, and remove only our exact unit."""
+    """Retry a validated reload marker, then remove only receipt- or stage-proven files."""
     unit = CONTROL.candidate_workspace_unit(instance)
     path = pathlib.Path("/etc/systemd/system") / unit
     info = SINGLETON_CI.protected_path_lstat(path)
-    if info is None:
+    receipt_path = path.with_name(_candidate_unit_receipt_name(unit))
+    receipt_info = SINGLETON_CI.protected_path_lstat(receipt_path)
+    stage_path = path.with_name(_candidate_unit_stage_name(unit))
+    stage_info = SINGLETON_CI.protected_path_lstat(stage_path)
+    if info is None and receipt_info is None and stage_info is not None:
+        recovery = run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+             _CANDIDATE_UNIT_REMOVER, str(path), base64.b64encode(b"").decode("ascii"),
+             base64.b64encode(b"{}").decode("ascii"), "-1", "-1", "recover"],
+            timeout=20, check=False, capture_diagnostics=True,
+            diagnostic_stage="profile_workspace_candidate_unit_reload_recovery")
+        require(recovery.returncode == 0,
+                "candidate daemon-reload recovery marker could not be safely retried")
+        recovery_status = recovery.stdout
+        if isinstance(recovery_status, bytes):
+            recovery_status = recovery_status.decode("ascii", "strict")
+        if recovery_status.strip() == "RECOVERED":
+            CANDIDATE_UNIT_OWNERS.pop(unit, None)
+            return
+        require(recovery_status.strip() in ("", "NO_RECOVERY"),
+                "candidate daemon-reload recovery returned an unexpected status")
+    if info is None and receipt_info is None and stage_info is None:
+        CANDIDATE_UNIT_OWNERS.pop(unit, None)
         return
-    require(stat.S_ISREG(info["mode"]) and info["uid"] == 0 and info["gid"] == 0
-            and stat.S_IMODE(info["mode"]) == 0o644 and info["nlink"] == 1,
-            "preserving candidate workspace unit with unsafe metadata")
+    if stage_info is not None:
+        require(stat.S_ISDIR(stage_info["mode"]) and stage_info["uid"] == 0
+                and stage_info["gid"] == 0
+                and stat.S_IMODE(stage_info["mode"]) == 0o700
+                and stage_info["nlink"] == 2,
+                "preserving changed candidate workspace private stage")
+    if receipt_info is not None:
+        require(stat.S_ISREG(receipt_info["mode"])
+                and receipt_info["uid"] == 0 and receipt_info["gid"] == 0
+                and stat.S_IMODE(receipt_info["mode"]) == 0o600
+                and receipt_info["nlink"] in (1, 2)
+                and type(receipt_info.get("device")) is int
+                and type(receipt_info.get("inode")) is int and receipt_info["inode"] > 0,
+                "preserving changed candidate workspace ownership receipt")
+        receipt_bytes = SINGLETON_CI.protected_file_bytes(receipt_path, limit=4096)
+        owner = _parse_candidate_unit_owner(receipt_bytes, unit=unit)
+    else:
+        owner = {}
+    memory_owner = CANDIDATE_UNIT_OWNERS.get(unit)
+    if memory_owner is not None:
+        require(receipt_info is not None
+                and (memory_owner.get("receipt_device"), memory_owner.get("receipt_inode"))
+                == (receipt_info.get("device"), receipt_info.get("inode"))
+                and all(memory_owner.get(key) == owner.get(key)
+                        for key in ("version", "unit", "device", "inode", "sha256")),
+                "preserving changed candidate workspace unit ownership evidence")
     mapping_path = CONTROL.MAPPING_ROOT / instance.name / "profile.json"
     mapping_info = SINGLETON_CI.protected_path_lstat(mapping_path)
     require(mapping_info is not None and stat.S_ISREG(mapping_info["mode"])
@@ -1900,17 +3043,42 @@ def cleanup_candidate_workspace_unit(instance) -> None:
             and type(mapped_instance.workspace_inode) is int,
             "preserving candidate workspace unit because its protected assignment is unavailable")
     expected = CONTROL._expected_candidate_workspace_unit_text(mapped_instance)
-    require(SINGLETON_CI.protected_file_bytes(path, limit=64 * 1024) == expected,
-            "preserving changed candidate workspace unit evidence")
+    if owner:
+        require(owner["sha256"] == hashlib.sha256(expected).hexdigest(),
+                "preserving candidate workspace unit whose ownership receipt content differs")
+    elif info is not None:
+        require(stage_info is not None,
+                "preserving candidate workspace unit without receipt or recovery stage")
+    if info is not None:
+        require(stat.S_ISREG(info["mode"]) and info["uid"] == 0 and info["gid"] == 0
+                and stat.S_IMODE(info["mode"]) == 0o644 and info["nlink"] in (1, 2)
+                and (not owner or (info.get("device"), info.get("inode"))
+                     == (owner["device"], owner["inode"])),
+                "preserving changed candidate workspace unit inode or metadata")
+        if info["nlink"] == 1:
+            require(owner,
+                    "preserving candidate unit without an ownership receipt")
+            require(SINGLETON_CI.protected_file_bytes(path, limit=64 * 1024) == expected,
+                    "preserving changed candidate workspace unit evidence")
+        else:
+            run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                 _CANDIDATE_UNIT_VERIFY, str(path),
+                 base64.b64encode(expected).decode("ascii"),
+                 str(info["device"]), str(info["inode"]), "0", "0"],
+                timeout=10, capture_diagnostics=True,
+                diagnostic_stage="profile_workspace_candidate_unit_verify")
     expected_group = "/system.slice/" + unit
-    control_group = run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
-         "--property=ControlGroup", "--value", unit],
-        timeout=15, capture_diagnostics=True,
-        diagnostic_stage="profile_workspace_candidate_cgroup_capture").stdout.strip()
-    require(control_group in ("", expected_group),
-            "preserving candidate workspace unit with an unexpected cgroup path")
-    captured_group = control_group or expected_group
+    if info is None:
+        captured_group = expected_group
+    else:
+        control_group = run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
+             "--property=ControlGroup", "--value", unit],
+            timeout=15, capture_diagnostics=True,
+            diagnostic_stage="profile_workspace_candidate_cgroup_capture").stdout.strip()
+        require(control_group in ("", expected_group),
+                "preserving candidate workspace unit with an unexpected cgroup path")
+        captured_group = control_group or expected_group
     capture = run(
         ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
          _CANDIDATE_CGROUP_CLEANUP_CHECK,
@@ -1930,95 +3098,197 @@ def cleanup_candidate_workspace_unit(instance) -> None:
                      and captured_identity["identity"][0] >= 0
                      and captured_identity["identity"][1] > 0)),
             "candidate cgroup identity capture is malformed")
-    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", unit],
-        timeout=45, check=False, capture_diagnostics=True,
-        diagnostic_stage="profile_workspace_candidate_cleanup")
-    state = SINGLETON_CI.service_state(unit)
-    require(state.get("ActiveState") in ("inactive", "failed")
-            and state.get("MainPID") == "0",
-            "candidate workspace unit did not stop before cleanup")
+    state = SINGLETON_CI.service_state(unit) if info is None else None
+    if info is None and state.get("LoadState") == "not-found":
+        require(state.get("ActiveState") in ("inactive", "failed")
+                and state.get("MainPID") == "0",
+                "uninstalled candidate workspace unit still has an active process")
+    else:
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", unit],
+            timeout=45, check=False, capture_diagnostics=True,
+            diagnostic_stage="profile_workspace_candidate_cleanup")
+        state = SINGLETON_CI.service_state(unit)
+        require(state.get("ActiveState") in ("inactive", "failed")
+                and state.get("MainPID") == "0",
+                "candidate workspace unit did not stop before cleanup")
     run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
          _CANDIDATE_CGROUP_CLEANUP_CHECK,
          str(REPO / "lib/vm/system-vm-workspace.py"), "verify", captured_group,
          json.dumps(captured_identity, sort_keys=True, separators=(",", ":"))],
         timeout=15, capture_diagnostics=True,
         diagnostic_stage="profile_workspace_candidate_cgroup_cleanup")
-    remover = r'''import base64,os,pathlib,subprocess,sys
-path=pathlib.Path(sys.argv[1]); expected=base64.b64decode(sys.argv[2],validate=True)
-info=os.lstat(path)
-if not (path.is_file() and not path.is_symlink() and info.st_uid==0 and info.st_gid==0
-        and info.st_nlink==1 and (info.st_mode&0o777)==0o644):
- raise SystemExit("preserving changed candidate unit metadata")
-fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-try:
- opened=os.fstat(fd)
- if (opened.st_dev,opened.st_ino)!=(info.st_dev,info.st_ino): raise SystemExit("candidate unit changed")
- content=os.read(fd,65537)
-finally: os.close(fd)
-if content!=expected: raise SystemExit("preserving changed candidate unit contents")
-current=os.lstat(path)
-if (current.st_dev,current.st_ino)!=(info.st_dev,info.st_ino): raise SystemExit("candidate unit changed")
-os.unlink(path)
-directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
-try: os.fsync(directory)
-finally: os.close(directory)
-subprocess.run(["/usr/bin/systemctl","daemon-reload"],check=True,
- stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
-'''
-    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", remover,
-         str(path), base64.b64encode(expected).decode("ascii")],
+    run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+         _CANDIDATE_UNIT_REMOVER, str(path), base64.b64encode(expected).decode("ascii"),
+         base64.b64encode(json.dumps(
+             owner | ({"receipt_device": receipt_info["device"],
+                      "receipt_inode": receipt_info["inode"]} if receipt_info is not None else {}),
+             sort_keys=True,
+                                      separators=(",", ":")).encode("ascii")).decode("ascii"),
+         str(receipt_info["device"] if receipt_info is not None else -1),
+         str(receipt_info["inode"] if receipt_info is not None else -1)],
         timeout=20, capture_diagnostics=True,
         diagnostic_stage="profile_workspace_candidate_unit_remove")
+    CANDIDATE_UNIT_OWNERS.pop(unit, None)
 
 
 def qualify_candidate_workspace_order(instance, owner_uid: int,
-                                      workspace: pathlib.Path, sha: str) -> None:
-    """Compare production and candidate order on the same disposable hosted profile."""
+                                      workspace: pathlib.Path, sha: str,
+                                      assignment_snapshot=None,
+                                      assignment_snapshot_error: Exception | None = None) -> None:
+    """Attempt the separate candidate only after production isolation is proven."""
     global PROFILE_QUALIFICATION_PHASE
+    candidate_unit = CONTROL.candidate_workspace_unit(instance)
+    begin_profile_qualification_attempt(
+        candidate_unit, "profile_workspace_candidate_order_production_isolation",
+        diagnostic_unit=instance.workspace_unit)
     require(instance.runtime_sha == sha,
             "candidate-order qualification profile differs from the verified source SHA")
-    candidate_unit = CONTROL.candidate_workspace_unit(instance)
     candidate_path = pathlib.Path("/etc/systemd/system") / candidate_unit
-    assert_absent(candidate_path)
-    PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_stop_production"
-    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", instance.workspace_unit],
-        timeout=45, capture_diagnostics=True,
-        diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
-    state = SINGLETON_CI.service_state(instance.workspace_unit)
-    require(state.get("ActiveState") in ("inactive", "failed") and state.get("MainPID") == "0",
-            "production workspace unit did not stop before candidate-order coverage")
-    prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
-
-    unit = install_candidate_workspace_unit(instance)
+    candidate_receipt_path = candidate_path.with_name(
+        _candidate_unit_receipt_name(candidate_unit))
+    candidate_stage_path = candidate_path.with_name(
+        _candidate_unit_stage_name(candidate_unit))
     try:
-        PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_start"
-        try:
-            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", unit],
-                timeout=75, capture_diagnostics=True,
-                diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
-            evidence = verify_profile_workspace_service(
-                instance, owner_uid, workspace,
-                bootstrap_order=WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
-                unit_name=unit)
-        except BaseException:
-            print("workspace_order_candidate=FAIL", flush=True)
+        if assignment_snapshot_error is not None:
+            raise RuntimeError("protected workspace assignment snapshot was unavailable") \
+                from assignment_snapshot_error
+        if assignment_snapshot is None:
+            assignment_snapshot = _workspace_assignment_snapshot(instance)
+        assert_absent(candidate_path)
+        assert_absent(candidate_receipt_path)
+        assert_absent(candidate_stage_path)
+        _prepare_candidate_order_isolation(
+            instance, workspace, assignment_snapshot)
+    except BaseException as error:
+        snapshot = capture_qualification_failure_snapshot(
+            "candidate", error)
+        snapshot["cleanup_result"] = "not-attempted"
+        _attach_qualification_failure_snapshots(error, [snapshot])
+        if not isinstance(error, Exception):
             raise
+        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:300]
+        print("workspace_order_candidate=NOT_EXERCISED "
+              f"reason=isolation-prerequisites-failed error={type(error).__name__}:"
+              f"{detail}", flush=True)
+        failure = RuntimeError("workspace-order candidate was not exercised because isolation "
+                               "prerequisites were not proven")
+        _attach_qualification_failure_snapshots(failure, [snapshot])
+        raise failure from error
+
+    install_attempted = False
+    candidate_error = None
+    candidate_snapshot = None
+    cleanup_error = None
+    cleanup_snapshot = None
+    evidence = None
+    try:
+        # Mark ownership before calling the installer: it may publish the exact
+        # unit and fail during daemon-reload or command completion.
+        install_attempted = True
+        begin_profile_qualification_attempt(
+            candidate_unit, "profile_workspace_candidate_order_install")
+        unit = install_candidate_workspace_unit(instance)
+        require(unit == candidate_unit,
+                "candidate installer returned a different protected unit identity")
+        PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_start"
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", unit],
+            timeout=75, capture_diagnostics=True,
+            diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
+        evidence = verify_profile_workspace_service(
+            instance, owner_uid, workspace,
+            bootstrap_order=WORKSPACE_POLICY.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
+            unit_name=unit)
+        production_state = SINGLETON_CI.service_state(instance.workspace_unit)
+        require(production_state.get("ActiveState") in ("inactive", "failed")
+                and production_state.get("MainPID") == "0",
+                "candidate-order qualification unexpectedly restarted production workspace")
+        _require_qemu_stopped(instance)
+        _require_workspace_assignment_snapshot(instance, assignment_snapshot)
+    except BaseException as error:
+        candidate_error = error
+        candidate_snapshot = capture_qualification_failure_snapshot(
+            "candidate", error)
+        candidate_snapshot["cleanup_result"] = (
+            "pending" if install_attempted else "not-attempted")
+        _attach_qualification_failure_snapshots(error, [candidate_snapshot])
+    finally:
+        if install_attempted:
+            begin_profile_qualification_attempt(
+                candidate_unit, "profile_workspace_candidate_order_cleanup")
+            # The cleanup helper captures candidate cgroup identity before its
+            # first stop and removes only the exact rendered unit.
+            try:
+                cleanup_candidate_workspace_unit(instance)
+                assert_absent(candidate_path)
+                # Reuse the installed control path to prove no holders/jobs or
+                # stale listener evidence survived candidate teardown.
+                begin_profile_qualification_attempt(
+                    candidate_unit,
+                    "profile_workspace_candidate_order_production_cleanup",
+                    diagnostic_unit=instance.workspace_unit)
+                prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+                _require_workspace_assignment_snapshot(instance, assignment_snapshot)
+                _require_qemu_stopped(instance)
+                state = SINGLETON_CI.service_state(instance.workspace_unit)
+                require(state.get("ActiveState") in ("inactive", "failed")
+                        and state.get("MainPID") == "0",
+                        "production workspace restarted during candidate cleanup")
+                for path in (instance.workspace_socket,
+                             pathlib.Path(str(instance.workspace_socket) + ".pid")):
+                    require(SINGLETON_CI.protected_path_lstat(path) is None,
+                            f"candidate cleanup left workspace socket evidence: {path.name}")
+            except BaseException as error:
+                cleanup_error = error
+                cleanup_snapshot = capture_qualification_failure_snapshot(
+                    "cleanup", error)
+                _attach_qualification_failure_snapshots(error, [cleanup_snapshot])
+
+    if candidate_snapshot is not None:
+        candidate_snapshot["cleanup_result"] = "FAIL" if cleanup_error is not None else "PASS"
+    if cleanup_error is not None and candidate_snapshot is None:
+        cleanup_snapshot["cleanup_result"] = "FAIL"
+
+    if evidence is not None:
         print("workspace_order_candidate_effective_unit=" + json.dumps(
             evidence["unit"], sort_keys=True, separators=(",", ":")), flush=True)
         print("workspace_order_candidate_process=" + json.dumps(
             evidence["process"], sort_keys=True, separators=(",", ":")), flush=True)
-        require(SINGLETON_CI.service_state(instance.workspace_unit).get("MainPID") == "0",
-                "candidate-order qualification unexpectedly restarted production workspace")
+        print("workspace_order_candidate_verification=PASS", flush=True)
+    if candidate_error is not None:
+        detail = SINGLETON_CI.sanitize_diagnostic_output(str(candidate_error))[:300]
+        print(f"workspace_order_candidate=FAIL error={type(candidate_error).__name__}:"
+              f"{detail}", flush=True)
+    if cleanup_error is None and install_attempted:
+        print("workspace_order_candidate_cleanup=PASS", flush=True)
+    elif cleanup_error is not None:
+        detail = SINGLETON_CI.sanitize_diagnostic_output(str(cleanup_error))[:300]
+        print(f"workspace_order_candidate_cleanup=FAIL error={type(cleanup_error).__name__}:"
+              f"{detail}", flush=True)
+
+    if candidate_error is None and evidence is not None and cleanup_error is None \
+            and install_attempted:
         print("workspace_order_candidate=PASS pid_namespace_owner=initial-userns "
               "differs_from_production=true production_pid_namespace_owner=mapped-userns "
               "production_equivalence=false", flush=True)
-    finally:
-        PROFILE_QUALIFICATION_PHASE = "profile_workspace_candidate_order_cleanup"
-        # The cleanup helper must capture the candidate cgroup identity before
-        # the first stop. Stopping or preparing first can let systemd replace
-        # the cgroup and erase evidence of an identity swap.
-        cleanup_candidate_workspace_unit(instance)
-        prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+    failures = []
+    for label, error in (("candidate", candidate_error), ("cleanup", cleanup_error)):
+        if error is not None:
+            detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+            failures.append(f"{label}={type(error).__name__}:{detail}")
+    if failures:
+        cancellation = next((error for error in (candidate_error, cleanup_error)
+                             if error is not None and not isinstance(error, Exception)), None)
+        snapshots = []
+        if candidate_snapshot is not None:
+            snapshots.append(candidate_snapshot)
+        if cleanup_snapshot is not None:
+            snapshots.append(cleanup_snapshot)
+        if cancellation is not None:
+            _attach_qualification_failure_snapshots(cancellation, snapshots)
+            raise cancellation
+        failure = RuntimeError("workspace-order candidate attempt failed: " + "; ".join(failures))
+        _attach_qualification_failure_snapshots(failure, snapshots)
+        raise failure from (candidate_error or cleanup_error)
 
 
 def append_last_command_diagnostics(lines: list[str]) -> None:
@@ -2045,6 +3315,80 @@ def append_last_command_diagnostics(lines: list[str]) -> None:
                     lines.append(f"last_command_{stream}_end")
                 else:
                     lines.append(f"last_command_{stream}=[streamed to Actions log; not captured]")
+
+
+def append_qualification_failure_diagnostics(
+        lines: list[str], snapshots: list[dict[str, object]], outcomes: list[str]) -> None:
+    """Render each attempt's captured failure state, not later cleanup state."""
+    for outcome in outcomes:
+        lines.append(_diagnostic_text(outcome, limit=256))
+    for index, snapshot in enumerate(snapshots, 1):
+        label = _diagnostic_text(snapshot.get("label"), limit=64) or "unknown"
+        phase = _diagnostic_text(snapshot.get("phase"), limit=256) or "unavailable"
+        unit = snapshot.get("unit")
+        if not isinstance(unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(unit) is None:
+            unit = "unavailable"
+        lines.append(f"--- qualification-failure[{index}] attempt={label} "
+                     f"phase={phase} unit={unit} ---")
+        lines.append(f"failure_type={_diagnostic_text(snapshot.get('failure_type'), limit=128)}")
+        lines.append("failure_message=" + _diagnostic_text(
+            snapshot.get("failure_message"), limit=512))
+        lines.append(f"failure_unit_selected={unit} failure_phase_selected={phase}")
+        argv = snapshot.get("argv")
+        if isinstance(argv, list) and all(isinstance(argument, str) for argument in argv):
+            lines.append("failure_command_argv=" + SINGLETON_CI.sanitize_diagnostic_output(
+                json.dumps(argv, separators=(",", ":"))))
+            lines.append(f"failure_command_stage={_diagnostic_text(snapshot.get('stage'), limit=256)}")
+        else:
+            lines.append("failure_command=not-recorded-for-attempt")
+        result = snapshot.get("result")
+        if isinstance(result, dict):
+            lines.append("failure_command_result=" + json.dumps(
+                result, sort_keys=True, separators=(",", ":")))
+        else:
+            lines.append("failure_command_result=unavailable")
+        for stream in ("stdout", "stderr"):
+            value = snapshot.get(stream)
+            if isinstance(value, str):
+                lines.append(f"failure_command_{stream}_begin")
+                lines.append(_diagnostic_text(value, limit=8000) or "[empty]")
+                lines.append(f"failure_command_{stream}_end")
+            else:
+                lines.append(f"failure_command_{stream}=not-captured")
+        cleanup_result = snapshot.get("cleanup_result")
+        if isinstance(cleanup_result, str):
+            lines.append(f"candidate_cleanup_result={_diagnostic_text(cleanup_result, limit=32)}")
+
+
+def append_qualification_failure_unit_diagnostics(
+        lines: list[str], snapshots: list[dict[str, object]], properties: str) -> None:
+    """Collect unit properties and scoped journal evidence for every failed attempt."""
+    for index, snapshot in enumerate(snapshots, 1):
+        unit = snapshot.get("unit")
+        if not isinstance(unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(unit) is None:
+            continue
+        label = _diagnostic_text(snapshot.get("label"), limit=64) or "unknown"
+        phase = _diagnostic_text(snapshot.get("phase"), limit=256) or "unavailable"
+        lines.append(f"--- qualification-failure-unit[{index}] attempt={label} "
+                     f"phase={phase} unit={unit} ---")
+        command = ["/usr/bin/systemctl", "show", "--no-pager", f"--property={properties}", unit]
+        invocation_id = None
+        try:
+            return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(command)
+            invocation_id = workspace_unit_invocation_id_from_properties(
+                output, unit, returncode=return_code, truncated=truncated)
+            output = SINGLETON_CI.sanitize_diagnostic_output(
+                redact_workspace_identity_properties(output))
+            suffix = " truncated=true" if truncated else ""
+            lines.append(f"--- failure-unit-properties attempt={label} "
+                         f"exit={return_code}{suffix} ---")
+            lines.append(output[-8000:] if output else "[no output]")
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            lines.append(f"--- failure-unit-properties attempt={label} "
+                         f"unavailable={type(error).__name__} ---")
+        lines.append(f"--- failure-unit-bootstrap-diagnostic attempt={label} "
+                     f"phase={phase} unit={unit} ---")
+        lines.extend(workspace_unit_journal_diagnostic_summary(unit, invocation_id).splitlines())
 
 
 def append_pre_profile_diagnostics(lines: list[str]) -> None:
@@ -2722,10 +4066,18 @@ def _append_captured_command_diagnostic(lines: list[str], label: str,
 
 def report_profile_startup_diagnostics(failure: BaseException | None = None) -> None:
     """Capture fixed, bounded, redacted profile evidence before cleanup."""
+    failure_snapshots = _qualification_failure_snapshots(failure)
+    failure_outcomes = _qualification_failure_outcomes(failure)
+    selected_failure = failure_snapshots[-1] if failure_snapshots else None
+    diagnostic_phase = (
+        selected_failure.get("phase")
+        if selected_failure is not None else PROFILE_QUALIFICATION_PHASE)
+    if not isinstance(diagnostic_phase, str):
+        diagnostic_phase = PROFILE_QUALIFICATION_PHASE
     lines: list[str] = [
         "named_profile_failure_diagnostics=BEGIN",
         f"profile_started={'true' if PROFILE_STARTED else 'false'}",
-        f"qualification_phase={PROFILE_QUALIFICATION_PHASE}",
+        f"qualification_phase={_diagnostic_text(diagnostic_phase, limit=256)}",
     ]
     try:
         groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
@@ -2738,7 +4090,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         message = message.replace("\r", " ").replace("\n", " ")[:512]
         lines.append(f"failure_type={type(failure).__name__}")
         lines.append(f"failure_message={message or '[empty]'}")
-    append_profile_runtime_host_recheck(lines)
+    append_profile_runtime_host_recheck(lines, phase=diagnostic_phase)
+    append_qualification_failure_diagnostics(lines, failure_snapshots, failure_outcomes)
     append_last_command_diagnostics(lines)
     if not PROFILE_STARTED and failure is not None:
         lines.append("profile_startup_evidence=profile-not-started")
@@ -2746,11 +4099,27 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
     else:
         try:
             instance = CONTROL._instance(PROFILE_NAME, os.getuid(), os.environ["GITHUB_SHA"])
-            candidate_order_diagnostic = PROFILE_QUALIFICATION_PHASE.startswith(
-                "profile_workspace_candidate_order")
-            diagnostic_workspace_unit = (
-                CONTROL.candidate_workspace_unit(instance)
-                if candidate_order_diagnostic else instance.workspace_unit)
+            selected_failure_unit = (
+                selected_failure.get("unit") if selected_failure is not None else None)
+            candidate_order_diagnostic = (
+                isinstance(selected_failure_unit, str)
+                and selected_failure_unit != instance.workspace_unit
+            ) or diagnostic_phase in {
+                "profile_workspace_candidate_order_install",
+                "profile_workspace_candidate_order_start",
+                "profile_workspace_candidate_order_cleanup",
+            } or diagnostic_phase.startswith((
+                "profile_workspace_candidate_cgroup_",
+                "profile_workspace_candidate_cleanup",
+                "profile_workspace_candidate_unit_",
+            ))
+            if (isinstance(selected_failure_unit, str)
+                    and PROFILE_WORKSPACE_UNIT_RE.fullmatch(selected_failure_unit) is not None):
+                diagnostic_workspace_unit = selected_failure_unit
+            elif candidate_order_diagnostic:
+                diagnostic_workspace_unit = CONTROL.candidate_workspace_unit(instance)
+            else:
+                diagnostic_workspace_unit = instance.workspace_unit
             properties = (
                 "Id,InvocationID,LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
                 "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
@@ -2765,6 +4134,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "ProtectProc,ProcSubset,"
                 "DevicePolicy,DeviceAllow,RestrictAddressFamilies"
             )
+            append_qualification_failure_unit_diagnostics(
+                lines, failure_snapshots, properties)
             workspace_invocation_id = None
             property_command = ["/usr/bin/systemctl", "show", "--no-pager",
                                 f"--property={properties}", instance.vm_unit,
@@ -3188,26 +4559,45 @@ def qualification_enrolled(*, service_only: bool = False,
                 and qemu_before.get("MainPID") == "0",
                 "named profile QEMU was active before workspace-only qualification")
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value
-        try:
+        def production_workspace_attempt() -> None:
+            nonlocal standalone_evidence
+            begin_profile_qualification_attempt(
+                instance.workspace_unit, Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value)
             timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
                       ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
                        instance.workspace_unit], timeout=60, capture_diagnostics=True)
             standalone_evidence = verify_profile_workspace_service(
                 instance, owner_uid, workspace)
-        except BaseException:
-            if candidate_order_only:
-                report_workspace_order_production_baseline(succeeded=False)
-            raise
+            print("profile_workspace_unit_only_process=" + json.dumps(
+                standalone_evidence["process"], sort_keys=True,
+                separators=(",", ":")), flush=True)
+            print("profile_workspace_unit_only_socket=" + json.dumps(
+                standalone_evidence["socket_metadata"], sort_keys=True,
+                separators=(",", ":")), flush=True)
+
+        standalone_evidence = None
         if candidate_order_only:
-            report_workspace_order_production_baseline(succeeded=True)
-        print("profile_workspace_unit_only_process=" + json.dumps(
-            standalone_evidence["process"], sort_keys=True, separators=(",", ":")), flush=True)
-        print("profile_workspace_unit_only_socket=" + json.dumps(
-            standalone_evidence["socket_metadata"], sort_keys=True,
-             separators=(",", ":")), flush=True)
+            assignment_snapshot = None
+            assignment_snapshot_error = None
+            try:
+                assignment_snapshot = _workspace_assignment_snapshot(instance)
+            except Exception as error:
+                assignment_snapshot_error = error
+
+            def candidate_workspace_attempt() -> None:
+                qualify_candidate_workspace_order(
+                    instance, owner_uid, workspace, sha,
+                    assignment_snapshot=assignment_snapshot,
+                    assignment_snapshot_error=assignment_snapshot_error)
+
+            run_workspace_order_attempts(
+                production_attempt=production_workspace_attempt,
+                candidate_attempt=candidate_workspace_attempt,
+                production_cleanup=lambda: cleanup_interrupted_production_workspace(instance))
+        else:
+            production_workspace_attempt()
         if service_only:
             if candidate_order_only:
-                qualify_candidate_workspace_order(instance, owner_uid, workspace, sha)
                 return
             qualify_workspace_services_only(instance, workspace, sha, env)
             PROFILE_STARTED = False

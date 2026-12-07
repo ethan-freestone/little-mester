@@ -598,6 +598,46 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "syscall=unshare(CLONE_NEWNS|CLONE_NEWPID) errno=1 (EPERM)", summary)
         self.assertNotIn("PASS", summary)
 
+    def test_qualification_diagnostics_select_each_snapshot_unit_and_phase(self):
+        candidate_unit = (
+            "little-mester-vm-profile-0123456789ab-workspace-candidate.service")
+        snapshots = [
+            {"label": "production", "phase": "profile_workspace_unit_only_start",
+             "unit": self.WORKSPACE_UNIT},
+            {"label": "candidate", "phase": "profile_workspace_candidate_order_start",
+             "unit": candidate_unit},
+        ]
+        commands = []
+        journals = []
+
+        def capture(argv):
+            commands.append(argv)
+            unit = argv[-1]
+            return 0, f"Id={unit}\nInvocationID={self.INVOCATION_ID}\nActiveState=failed\n", False
+
+        def journal(unit, invocation_id):
+            journals.append((unit, invocation_id))
+            return f"selected-unit={unit} selected-invocation={invocation_id}"
+
+        lines = []
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                side_effect=capture),
+              mock.patch.object(PROFILE, "workspace_unit_journal_diagnostic_summary",
+                                side_effect=journal)):
+            PROFILE.append_qualification_failure_unit_diagnostics(
+                lines, snapshots, "Id,InvocationID,ActiveState")
+
+        self.assertEqual([command[-1] for command in commands],
+                         [self.WORKSPACE_UNIT, candidate_unit])
+        self.assertEqual(journals, [
+            (self.WORKSPACE_UNIT, self.INVOCATION_ID),
+            (candidate_unit, self.INVOCATION_ID),
+        ])
+        rendered = "\n".join(lines)
+        self.assertIn(f"phase=profile_workspace_unit_only_start unit={self.WORKSPACE_UNIT}", rendered)
+        self.assertIn(f"phase=profile_workspace_candidate_order_start unit={candidate_unit}", rendered)
+        self.assertNotIn("InvocationID=", rendered)
+
     def test_candidate_order_mode_survives_owner_context_dispatch(self):
         self.assertEqual(
             PROFILE._enrolled_qualification_mode(
@@ -1183,18 +1223,46 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertEqual(PROFILE.WORKSPACE_POLICY.DAEMON_CAPS, expected)
         self.assertEqual(sum(1 << capability for capability in expected), 0x880000DB)
 
-    def test_production_baseline_failure_does_not_report_candidate_pass(self):
+    def test_production_baseline_report_does_not_predict_candidate_outcome(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            PROFILE.report_workspace_order_production_baseline(succeeded=False)
+            PROFILE.report_workspace_order_production_baseline(
+                succeeded=False, error=RuntimeError("injected production failure"))
         result = output.getvalue()
         self.assertIn("workspace_order_production=FAIL", result)
-        self.assertIn("workspace_order_candidate=NOT_EXERCISED", result)
-        self.assertNotIn("workspace_order_candidate=PASS", result)
+        self.assertNotIn("workspace_order_candidate=", result)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             PROFILE.report_workspace_order_production_baseline(succeeded=True)
+        self.assertIn("workspace_order_production=PASS", output.getvalue())
+
+    def test_candidate_attempt_runs_after_production_failure_and_job_still_fails(self):
+        output = io.StringIO()
+        candidate_attempt = mock.Mock(side_effect=lambda: print(
+            "workspace_order_candidate=PASS pid_namespace_owner=initial-userns "
+            "production_equivalence=false", flush=True))
+        with (contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError, "production=RuntimeError")):
+            PROFILE.run_workspace_order_attempts(
+                production_attempt=mock.Mock(side_effect=RuntimeError("production refused")),
+                candidate_attempt=candidate_attempt)
+
+        candidate_attempt.assert_called_once_with()
+        result = output.getvalue()
+        self.assertIn("workspace_order_production=FAIL", result)
+        self.assertIn("workspace_order_candidate=PASS", result)
+        self.assertIn("production_equivalence=false", result)
+
+    def test_candidate_failure_does_not_overwrite_production_pass_evidence(self):
+        output = io.StringIO()
+        candidate_attempt = mock.Mock(side_effect=RuntimeError("candidate refused"))
+        with (contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError, "candidate=RuntimeError")):
+            PROFILE.run_workspace_order_attempts(
+                production_attempt=mock.Mock(), candidate_attempt=candidate_attempt)
+
+        candidate_attempt.assert_called_once_with()
         self.assertIn("workspace_order_production=PASS", output.getvalue())
 
 
@@ -1212,6 +1280,8 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
             workspace_device=8, workspace_inode=19)
         self.mapping_path = PROFILE.CONTROL.MAPPING_ROOT / self.name / "profile.json"
         self.unit_path = pathlib.Path("/etc/systemd/system") / self.unit
+        self.stage_path = self.unit_path.with_name(
+            PROFILE._candidate_unit_stage_name(self.unit))
         self.unit_info = {
             "mode": stat.S_IFREG | 0o644, "uid": 0, "gid": 0, "nlink": 1,
             "size": 100, "device": 1, "inode": 2,
@@ -1223,6 +1293,53 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                         "runtime": {"sha": "a" * 40},
                         "workspace": {"path": "/workspace/assigned"}}
         self.expected = b"rendered candidate unit"
+        self.receipt_path = self.unit_path.with_name(
+            PROFILE._candidate_unit_receipt_name(self.unit))
+        self.owner_record = {
+            "version": 2, "unit": self.unit,
+            "device": 1, "inode": 2,
+            "sha256": PROFILE.hashlib.sha256(self.expected).hexdigest(),
+        }
+        self.receipt_bytes = (json.dumps(
+            self.owner_record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.receipt_info = self.unit_info | {
+            "mode": stat.S_IFREG | 0o600, "inode": 4, "size": len(self.receipt_bytes),
+        }
+        self.stage_info = self.unit_info | {
+            "mode": stat.S_IFDIR | 0o700, "inode": 5, "nlink": 2, "size": 4096,
+        }
+        PROFILE.CANDIDATE_UNIT_OWNERS.pop(self.unit, None)
+
+    def test_marker_only_cleanup_retries_reload_before_mapping_or_unit_cleanup(self):
+        stage_info = self.stage_info
+        expected_calls = []
+
+        def path_info(path):
+            path = pathlib.Path(path)
+            if path in (self.unit_path, self.receipt_path):
+                return None
+            if path == self.stage_path:
+                return stage_info
+            self.fail(f"marker-only recovery must not inspect unrelated path: {path}")
+
+        def run(argv, **kwargs):
+            self.assertEqual(kwargs.get("diagnostic_stage"),
+                             "profile_workspace_candidate_unit_reload_recovery")
+            self.assertEqual(argv[-1], "recover")
+            expected_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "RECOVERED\n", "")
+
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=path_info),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state") as service_state,
+              mock.patch.object(PROFILE, "run", side_effect=run)):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+        self.assertEqual(len(expected_calls), 1)
+        service_state.assert_not_called()
+        self.assertNotIn(self.unit, PROFILE.CANDIDATE_UNIT_OWNERS)
 
     def test_interrupted_candidate_cleanup_recovers_assignment_then_stops_and_removes(self):
         events = []
@@ -1241,6 +1358,10 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
         def path_info(path):
             if pathlib.Path(path) == self.unit_path:
                 return self.unit_info
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_info
+            if pathlib.Path(path) == self.stage_path:
+                return None
             if pathlib.Path(path) == self.mapping_path:
                 return self.mapping_info
             self.fail(f"unexpected protected path: {path}")
@@ -1251,6 +1372,8 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 return json.dumps(self.mapping).encode()
             if pathlib.Path(path) == self.unit_path:
                 return self.expected
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
             self.fail(f"unexpected protected file: {path}")
 
         def run(argv, **kwargs):
@@ -1280,6 +1403,109 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
         self.assertLess(events.index("profile_workspace_candidate_cgroup_cleanup"),
                         events.index("profile_workspace_candidate_unit_remove"))
 
+    def test_cleanup_discovers_stage_without_final_unit_receipt_or_memory_owner(self):
+        events = []
+
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return self.mapped_instance
+
+        def path_info(path):
+            path = pathlib.Path(path)
+            if path in (self.unit_path, self.receipt_path):
+                return None
+            if path == self.stage_path:
+                return self.stage_info
+            if path == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            self.fail(f"unexpected protected file: {path}")
+
+        def run(argv, **kwargs):
+            stage = kwargs.get("diagnostic_stage")
+            events.append(stage)
+            if stage == "profile_workspace_candidate_cgroup_identity_capture":
+                return subprocess.CompletedProcess(argv, 0, '{"identity":null}', "")
+            if stage == "profile_workspace_candidate_unit_remove":
+                owner = json.loads(PROFILE.base64.b64decode(argv[-3]))
+                self.assertEqual(owner, {})
+                self.assertEqual(argv[-2:], ["-1", "-1"])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=path_info),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                side_effect=file_bytes),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+              mock.patch.object(PROFILE.CONTROL, "_expected_candidate_workspace_unit_text",
+                                return_value=self.expected),
+              mock.patch.object(PROFILE, "run", side_effect=run)):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+        self.assertIn("profile_workspace_candidate_unit_remove", events)
+        self.assertNotIn("profile_workspace_candidate_cleanup", events)
+
+    def test_retry_removes_unit_already_missing_but_retains_exact_final_receipt(self):
+        events = []
+
+        class Core:
+            Refused = ValueError
+
+            def instance_from_mapping(_self, _mapping, **_options):
+                return self.mapped_instance
+
+        def path_info(path):
+            path = pathlib.Path(path)
+            if path == self.unit_path:
+                return None
+            if path == self.receipt_path:
+                return self.receipt_info
+            if path == self.stage_path:
+                return None
+            if path == self.mapping_path:
+                return self.mapping_info
+            self.fail(f"unexpected protected path: {path}")
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
+            if pathlib.Path(path) == self.mapping_path:
+                return json.dumps(self.mapping).encode()
+            self.fail(f"unexpected protected file: {path}")
+
+        def run(argv, **kwargs):
+            stage = kwargs.get("diagnostic_stage", "unknown")
+            events.append(stage)
+            if stage == "profile_workspace_candidate_cgroup_identity_capture":
+                return subprocess.CompletedProcess(argv, 0, '{"identity":null}', "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=path_info),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                side_effect=file_bytes),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+              mock.patch.object(PROFILE.CONTROL, "_expected_candidate_workspace_unit_text",
+                                return_value=self.expected),
+              mock.patch.object(PROFILE, "run", side_effect=run)):
+            PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
+
+        self.assertNotIn("profile_workspace_candidate_cleanup", events)
+        self.assertLess(events.index("profile_workspace_candidate_cgroup_identity_capture"),
+                        events.index("profile_workspace_candidate_unit_remove"))
+
     def test_stop_clears_controlgroup_but_cleanup_checks_captured_location(self):
         class Core:
             Refused = ValueError
@@ -1290,6 +1516,10 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
         def path_info(path):
             if pathlib.Path(path) == self.unit_path:
                 return self.unit_info
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_info
+            if pathlib.Path(path) == self.stage_path:
+                return None
             if pathlib.Path(path) == self.mapping_path:
                 return self.mapping_info
             self.fail(f"unexpected protected path: {path}")
@@ -1300,6 +1530,8 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 return json.dumps(self.mapping).encode()
             if pathlib.Path(path) == self.unit_path:
                 return self.expected
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
             self.fail(f"unexpected protected file: {path}")
 
         for remaining_members in ("", "987\n"):
@@ -1385,6 +1617,10 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
         def path_info(path):
             if pathlib.Path(path) == self.unit_path:
                 return self.unit_info
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_info
+            if pathlib.Path(path) == self.stage_path:
+                return None
             if pathlib.Path(path) == self.mapping_path:
                 return self.mapping_info
             self.fail(f"unexpected protected path: {path}")
@@ -1395,6 +1631,8 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 return json.dumps(self.mapping).encode()
             if pathlib.Path(path) == self.unit_path:
                 return self.expected
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
             self.fail(f"unexpected protected file: {path}")
 
         with tempfile.TemporaryDirectory(prefix="candidate-cgroup-replacement-") as temporary:
@@ -1459,6 +1697,11 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                   mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
                       "ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""}),
                   mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
+                  mock.patch.object(PROFILE, "_prepare_candidate_order_isolation",
+                                    side_effect=lambda *_args:
+                                    events.append("safe-isolation-proven")),
+                  mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+                  mock.patch.object(PROFILE, "_require_qemu_stopped"),
                   mock.patch.object(PROFILE, "install_candidate_workspace_unit",
                                     side_effect=lambda _instance:
                                     events.append("candidate-unit-install") or self.unit),
@@ -1469,9 +1712,10 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                   contextlib.redirect_stdout(io.StringIO())):
                 with self.assertRaisesRegex(SystemExit, "cgroup identity changed"):
                     PROFILE.qualify_candidate_workspace_order(
-                        self.base_instance, 1000, pathlib.Path("/tmp/workspace"), "a" * 40)
+                        self.base_instance, 1000, pathlib.Path("/tmp/workspace"), "a" * 40,
+                        assignment_snapshot=("assignment", (1, 2)))
 
-        self.assertEqual(events.count("prepare-workspace"), 1)
+        self.assertIn("safe-isolation-proven", events)
         self.assertLess(events.index("candidate-cgroup-identity-captured"),
                         events.index("candidate-first-stop"))
         self.assertIn("candidate-cgroup-identity-verified", events)
@@ -1487,6 +1731,10 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
         def path_info(path):
             if pathlib.Path(path) == self.unit_path:
                 return self.unit_info
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_info
+            if pathlib.Path(path) == self.stage_path:
+                return None
             if pathlib.Path(path) == self.mapping_path:
                 return self.mapping_info
             self.fail(f"unexpected protected path: {path}")
@@ -1497,6 +1745,8 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 return json.dumps(self.mapping).encode()
             if pathlib.Path(path) == self.unit_path:
                 return self.expected
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
             self.fail(f"unexpected protected file: {path}")
 
         for failure_location in ("root", "descendant"):
@@ -1571,8 +1821,17 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 self.assertNotIn("profile_workspace_candidate_unit_remove", events)
 
     def test_missing_mapping_preserves_candidate_without_stop_or_render(self):
-        path_info = mock.Mock(side_effect=(self.unit_info, None))
+        path_info = mock.Mock(side_effect=(self.unit_info, self.receipt_info, None, None))
+
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
+            self.fail(f"unexpected protected file: {path}")
+
         with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat", path_info),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                side_effect=file_bytes),
               mock.patch.object(PROFILE, "run") as run,
               mock.patch.object(PROFILE.CONTROL,
                                 "_expected_candidate_workspace_unit_text") as render,
@@ -1590,10 +1849,17 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
                 return SimpleNamespace(
                     workspace_path=None, workspace_device=None, workspace_inode=None)
 
+        def file_bytes(path, *, limit):
+            self.assertGreater(limit, 0)
+            if pathlib.Path(path) == self.receipt_path:
+                return self.receipt_bytes
+            return json.dumps(self.mapping).encode()
+
         with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
-                                side_effect=(self.unit_info, self.mapping_info)),
+                                side_effect=(self.unit_info, self.receipt_info, None,
+                                             self.mapping_info)),
               mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
-                                return_value=json.dumps(self.mapping).encode()),
+                                side_effect=file_bytes),
               mock.patch.object(PROFILE.CONTROL, "_core", return_value=Core()),
               mock.patch.object(PROFILE, "run") as run,
               mock.patch.object(PROFILE.CONTROL,
@@ -1602,6 +1868,828 @@ class CandidateWorkspaceCleanupTests(unittest.TestCase):
             PROFILE.cleanup_candidate_workspace_unit(self.base_instance)
         run.assert_not_called()
         render.assert_not_called()
+
+
+class CandidateWorkspaceInstallTransactionTests(unittest.TestCase):
+    UNIT = "little-mester-vm-profile-0123456789ab-workspace-candidate.service"
+    PAYLOAD = b"[Unit]\nDescription=atomic test workspace unit\n"
+
+    @staticmethod
+    def helpers(source, name):
+        namespace = {"__name__": name}
+        exec(compile(source, name, "exec"), namespace)
+        return namespace
+
+    def install(self, directory, *, payload=None, failure_hook=None, write_chunk=None):
+        namespace = self.helpers(PROFILE._CANDIDATE_UNIT_INSTALLER,
+                                 "candidate_unit_installer_test")
+        path = pathlib.Path(directory) / self.UNIT
+        kwargs = {"owner_uid": os.getuid(), "owner_gid": os.getgid(),
+                  "failure_hook": failure_hook}
+        if write_chunk is None:
+            return namespace["install_candidate_unit"](
+                path, self.PAYLOAD if payload is None else payload, **kwargs)
+        original_write = PROFILE.os.write
+
+        def chunked_write(fd, value):
+            return original_write(fd, value[:write_chunk])
+
+        with mock.patch.object(PROFILE.os, "write", side_effect=chunked_write):
+            return namespace["install_candidate_unit"](
+                path, self.PAYLOAD if payload is None else payload, **kwargs)
+
+    def remove(self, path, payload, owner):
+        namespace = self.helpers(PROFILE._CANDIDATE_UNIT_REMOVER,
+                                 "candidate_unit_remover_test")
+        owner = owner or {}
+        receipt_identity = ((owner["receipt_device"], owner["receipt_inode"])
+                            if owner else None)
+        with mock.patch.object(PROFILE.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, "", "")):
+            namespace["remove_candidate_unit"](
+                path, payload, owner, receipt_identity,
+                owner_uid=os.getuid(), owner_gid=os.getgid(),
+                receipt_uid=os.getuid(), receipt_gid=os.getgid())
+
+    def crash_install(self, path, payload, boundary):
+        source = PROFILE._CANDIDATE_UNIT_INSTALLER
+        runner = (
+            "import base64,os,sys\n"
+            f"source={source!r}\n"
+            "namespace={'__name__':'candidate_unit_crash_installer'}\n"
+            "exec(compile(source,'candidate-unit-crash-installer','exec'),namespace)\n"
+            "def stop(stage):\n"
+            " if stage==sys.argv[5]: os._exit(86)\n"
+            "namespace['install_candidate_unit'](sys.argv[1],"
+            "base64.b64decode(sys.argv[2],validate=True),"
+            "owner_uid=int(sys.argv[3]),owner_gid=int(sys.argv[4]),failure_hook=stop)\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(path),
+             PROFILE.base64.b64encode(payload).decode("ascii"),
+             str(os.getuid()), str(os.getgid()), boundary],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+
+    def recover_in_new_process(self, path, payload):
+        receipt = path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT))
+        owner = {}
+        receipt_identity = None
+        if receipt.exists():
+            owner = PROFILE._parse_candidate_unit_owner(receipt.read_bytes(), unit=self.UNIT)
+            info = receipt.stat()
+            receipt_identity = (info.st_dev, info.st_ino)
+            owner = owner | {"receipt_device": info.st_dev, "receipt_inode": info.st_ino}
+        source = PROFILE._CANDIDATE_UNIT_REMOVER
+        runner = (
+            "import base64,subprocess,sys\n"
+            f"source={source!r}\n"
+            "namespace={'__name__':'candidate_unit_crash_recovery'}\n"
+            "exec(compile(source,'candidate-unit-crash-recovery','exec'),namespace)\n"
+            "namespace['subprocess'].run=lambda argv,**kwargs: "
+            "subprocess.CompletedProcess(argv,0,'','')\n"
+            "namespace['remove_candidate_unit'](sys.argv[1],"
+            "base64.b64decode(sys.argv[2],validate=True),"
+            "__import__('json').loads(sys.argv[3]),"
+            "None if sys.argv[4]=='-' else tuple(map(int,sys.argv[4].split(','))),"
+            "owner_uid=int(sys.argv[5]),owner_gid=int(sys.argv[6]),"
+            "receipt_uid=int(sys.argv[5]),receipt_gid=int(sys.argv[6]))\n"
+        )
+        identity_arg = ("-" if receipt_identity is None else
+                        f"{receipt_identity[0]},{receipt_identity[1]}")
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(path),
+             PROFILE.base64.b64encode(payload).decode("ascii"),
+             json.dumps(owner, sort_keys=True, separators=(",", ":")), identity_arg,
+             str(os.getuid()), str(os.getgid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+
+    def run_remove_with_reload_outcome(self, path, payload, owner, outcome):
+        receipt_identity = (owner["receipt_device"], owner["receipt_inode"])
+        runner = (
+            "import base64,json,os,subprocess,sys\n"
+            f"source={PROFILE._CANDIDATE_UNIT_REMOVER!r}\n"
+            "namespace={'__name__':'candidate_unit_reload_failure'}\n"
+            "exec(compile(source,'candidate-unit-reload-failure','exec'),namespace)\n"
+            "mode=sys.argv[7]\n"
+            "def injected(argv,**kwargs):\n"
+            " if mode=='interrupt': os._exit(86)\n"
+            " raise subprocess.CalledProcessError(1,argv)\n"
+            "namespace['subprocess'].run=injected\n"
+            "namespace['remove_candidate_unit'](sys.argv[1],"
+            "base64.b64decode(sys.argv[2],validate=True),json.loads(sys.argv[3]),"
+            "tuple(map(int,sys.argv[4].split(','))),owner_uid=int(sys.argv[5]),"
+            "owner_gid=int(sys.argv[6]),receipt_uid=int(sys.argv[5]),"
+            "receipt_gid=int(sys.argv[6]))\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(path),
+             PROFILE.base64.b64encode(payload).decode("ascii"),
+             json.dumps(owner, sort_keys=True, separators=(",", ":")),
+             f"{receipt_identity[0]},{receipt_identity[1]}",
+             str(os.getuid()), str(os.getgid()), outcome],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+
+    def recover_reload_in_new_process(self, path):
+        runner = (
+            "import json,subprocess,sys\n"
+            f"source={PROFILE._CANDIDATE_UNIT_REMOVER!r}\n"
+            "namespace={'__name__':'candidate_unit_reload_retry'}\n"
+            "exec(compile(source,'candidate-unit-reload-retry','exec'),namespace)\n"
+            "calls=[]\n"
+            "def reload(argv,**kwargs):\n"
+            " calls.append(argv)\n"
+            " return subprocess.CompletedProcess(argv,0,'','')\n"
+            "namespace['subprocess'].run=reload\n"
+            "recovered=namespace['recover_reload_marker'](sys.argv[1],"
+            "owner_uid=int(sys.argv[2]),owner_gid=int(sys.argv[3]))\n"
+            "print(json.dumps({'recovered':recovered,'calls':calls},sort_keys=True))\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(path), str(os.getuid()), str(os.getgid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+
+    def run_remover_entrypoint(self, path, payload, owner, *, action=None,
+                               fail_reload=False):
+        """Execute the exact embedded source as __main__, stubbing only systemctl."""
+        runner = r'''import json,os,subprocess,sys
+calls=[]
+def intercepted(argv,**kwargs):
+ calls.append({"argv":argv,"check":kwargs.get("check")})
+ if os.environ.get("CANDIDATE_TEST_RELOAD_FAIL")=="1":
+  raise subprocess.CalledProcessError(1,argv)
+ return subprocess.CompletedProcess(argv,0,"","\n")
+subprocess.run=intercepted
+''' + PROFILE._CANDIDATE_UNIT_REMOVER + r'''
+print("ENTRYPOINT_CALLS="+json.dumps(calls,sort_keys=True,separators=(",",":")))
+'''
+        arguments = [
+            str(path), PROFILE.base64.b64encode(payload).decode("ascii"),
+            PROFILE.base64.b64encode(json.dumps(
+                owner, sort_keys=True, separators=(",", ":")).encode("ascii")).decode("ascii"),
+            str(owner["receipt_device"]), str(owner["receipt_inode"]),
+        ]
+        if action is not None:
+            arguments.append(action)
+        environment = os.environ.copy()
+        environment["CANDIDATE_TEST_RELOAD_FAIL"] = "1" if fail_reload else "0"
+        return subprocess.run(
+            [sys.executable, "-I", "-c", runner, *arguments], env=environment,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False)
+
+    @staticmethod
+    def entrypoint_calls(result):
+        lines = result.stdout.decode("utf-8", "replace").splitlines()
+        record = next(line for line in lines if line.startswith("ENTRYPOINT_CALLS="))
+        return json.loads(record.removeprefix("ENTRYPOINT_CALLS="))
+
+    def test_actual_remover_entrypoint_reloads_and_retries_marker_only_state(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-entrypoint-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            owner = self.install(path.parent)
+            payload = self.PAYLOAD
+            removed = self.run_remover_entrypoint(path, payload, owner)
+            self.assertEqual(removed.returncode, 0, removed.stderr.decode("utf-8", "replace"))
+            self.assertEqual(self.entrypoint_calls(removed)[0]["argv"],
+                             ["/usr/bin/systemctl", "daemon-reload"])
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT)).exists())
+            self.assertFalse(path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT)).exists())
+
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-entrypoint-retry-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            owner = self.install(path.parent)
+            failed_reload = self.run_remover_entrypoint(
+                path, self.PAYLOAD, owner, fail_reload=True)
+            self.assertNotEqual(failed_reload.returncode, 0)
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT)).exists())
+            stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+            self.assertEqual(sorted(item.name for item in stage.iterdir()), ["reload.required"])
+
+            recovered = self.run_remover_entrypoint(
+                path, self.PAYLOAD, owner, action="recover")
+            self.assertEqual(recovered.returncode, 0, recovered.stderr.decode("utf-8", "replace"))
+            self.assertIn(b"RECOVERED\n", recovered.stdout)
+            self.assertEqual(self.entrypoint_calls(recovered)[0]["argv"],
+                             ["/usr/bin/systemctl", "daemon-reload"])
+            self.assertFalse(stage.exists())
+
+    def test_abrupt_interruption_at_every_publication_boundary_is_recovered_next_run(self):
+        boundaries = (
+            "stage-created", "unit-temp-created", "unit-write-after-write",
+            "unit-temp-fsynced", "unit-final-linked", "receipt-temp-created",
+            "receipt-write-after-write", "receipt-temp-fsynced", "receipt-final-linked",
+            "stage-cleanup", "stage-cleanup-after-unit-temp",
+            "stage-cleanup-after-receipt-temp", "stage-removed",
+        )
+        payload = b"u" * 8192
+        for boundary in boundaries:
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory(
+                    prefix="candidate-unit-crash-") as directory:
+                path = pathlib.Path(directory) / self.UNIT
+                unrelated = pathlib.Path(directory) / "unrelated"
+                unrelated.write_bytes(b"keep")
+                crashed = self.crash_install(path, payload, boundary)
+                self.assertEqual(crashed.returncode, 86, crashed.stderr.decode("utf-8", "replace"))
+                stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+                self.assertTrue(stage.exists() or path.exists(), boundary)
+                recovered = self.recover_in_new_process(path, payload)
+                self.assertEqual(recovered.returncode, 0,
+                                 recovered.stderr.decode("utf-8", "replace"))
+                self.assertFalse(path.exists(), boundary)
+                self.assertFalse(path.with_name(
+                    PROFILE._candidate_unit_receipt_name(self.UNIT)).exists(), boundary)
+                self.assertFalse(stage.exists(), boundary)
+                self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    def test_recovery_refuses_unknown_stage_entries_without_removing_known_artifacts(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-unknown-stage-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            payload = b"u" * 8192
+            crashed = self.crash_install(path, payload, "unit-final-linked")
+            self.assertEqual(crashed.returncode, 86)
+            stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+            unknown = stage / "unrecognized"
+            unknown.write_bytes(b"keep")
+
+            refused = self.recover_in_new_process(path, payload)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertTrue(path.exists())
+            self.assertTrue(stage.exists())
+            self.assertEqual(unknown.read_bytes(), b"keep")
+            self.assertEqual(path.read_bytes(), payload)
+
+            unknown.unlink()
+            recovered = self.recover_in_new_process(path, payload)
+            self.assertEqual(recovered.returncode, 0,
+                             recovered.stderr.decode("utf-8", "replace"))
+            self.assertFalse(path.exists())
+            self.assertFalse(stage.exists())
+
+    def test_recovery_preserves_changed_partial_unit_and_receipt_temps(self):
+        for boundary, artifact in (
+                ("unit-write-after-write", "unit.tmp"),
+                ("receipt-write-after-write", "receipt.")):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory(
+                    prefix="candidate-unit-changed-temp-") as directory:
+                path = pathlib.Path(directory) / self.UNIT
+                payload = b"u" * 8192
+                crashed = self.crash_install(path, payload, boundary)
+                self.assertEqual(crashed.returncode, 86)
+                stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+                target = stage / artifact if artifact == "unit.tmp" else next(
+                    stage.glob("receipt.*.tmp"))
+                changed = bytearray(target.read_bytes())
+                changed[0] = ord("X")
+                target.write_bytes(changed)
+
+                refused = self.recover_in_new_process(path, payload)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(target.read_bytes(), bytes(changed))
+                self.assertTrue(stage.exists())
+                if boundary == "receipt-write-after-write":
+                    self.assertEqual(path.read_bytes(), payload)
+                else:
+                    self.assertFalse(path.exists())
+
+    def test_preexisting_final_is_never_replaced_or_removed(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-no-replace-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            path.write_bytes(b"unrelated existing unit")
+            original = path.stat()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(FileExistsError):
+                self.install(directory)
+            current = path.stat()
+            self.assertEqual(path.read_bytes(), b"unrelated existing unit")
+            self.assertEqual((current.st_dev, current.st_ino),
+                             (original.st_dev, original.st_ino))
+            self.assertEqual(list(pathlib.Path(directory).iterdir()), [path])
+
+    def test_preexisting_receipt_is_never_replaced_or_removed(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-receipt-no-replace-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            receipt = path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT))
+            receipt.write_bytes(b"unrelated receipt")
+            original = receipt.stat()
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(FileExistsError):
+                self.install(directory)
+            current = receipt.stat()
+            self.assertEqual(receipt.read_bytes(), b"unrelated receipt")
+            self.assertEqual((current.st_dev, current.st_ino),
+                             (original.st_dev, original.st_ino))
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_name(
+                PROFILE._candidate_unit_stage_name(self.UNIT)).exists())
+
+    def test_successful_publish_is_complete_and_cleanup_uses_recorded_inode(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-publish-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            with contextlib.redirect_stdout(io.StringIO()):
+                owner = self.install(directory)
+            info = path.stat()
+            receipt = path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT))
+            self.assertEqual(path.read_bytes(), self.PAYLOAD)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o644)
+            self.assertEqual((info.st_dev, info.st_ino), (owner["device"], owner["inode"]))
+            self.assertEqual(info.st_nlink, 1)
+            self.assertTrue(receipt.is_file())
+
+            self.remove(path, self.PAYLOAD, owner)
+            self.assertFalse(path.exists())
+            self.assertFalse(receipt.exists())
+            self.assertFalse(path.with_name(
+                PROFILE._candidate_unit_stage_name(self.UNIT)).exists())
+
+    def test_interruption_immediately_before_daemon_reload_recovers_in_fresh_process(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-reload-interrupt-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            owner = self.install(directory)
+            stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+            receipt = path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT))
+
+            interrupted = self.run_remove_with_reload_outcome(
+                path, self.PAYLOAD, owner, "interrupt")
+            self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+            self.assertFalse(path.exists())
+            self.assertFalse(receipt.exists())
+            self.assertEqual({entry.name for entry in stage.iterdir()}, {"reload.required"})
+
+            recovered = self.recover_reload_in_new_process(path)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr.decode("utf-8", "replace"))
+            result = json.loads(recovered.stdout)
+            self.assertTrue(result["recovered"])
+            self.assertEqual(result["calls"], [["/usr/bin/systemctl", "daemon-reload"]])
+            self.assertFalse(stage.exists())
+
+    def test_daemon_reload_failure_keeps_marker_until_fresh_retry_succeeds(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-reload-failure-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            owner = self.install(directory)
+            stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+
+            failed = self.run_remove_with_reload_outcome(
+                path, self.PAYLOAD, owner, "failure")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse(path.exists())
+            self.assertTrue(stage.is_dir())
+            self.assertEqual({entry.name for entry in stage.iterdir()}, {"reload.required"})
+
+            recovered = self.recover_reload_in_new_process(path)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr.decode("utf-8", "replace"))
+            self.assertTrue(json.loads(recovered.stdout)["recovered"])
+            self.assertFalse(stage.exists())
+
+    def test_untrusted_reload_marker_cannot_trigger_retry_or_other_artifact_deletion(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-untrusted-marker-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            owner = self.install(directory)
+            receipt = path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT))
+            stage = path.with_name(PROFILE._candidate_unit_stage_name(self.UNIT))
+            stage.mkdir(mode=0o700)
+            marker = stage / "reload.required"
+            marker.write_text('{"action":"delete","unit":"foreign"}\n')
+            marker.chmod(0o600)
+            original = marker.read_bytes()
+
+            with self.assertRaisesRegex(SystemExit, "reload marker"):
+                self.remove(path, self.PAYLOAD, owner)
+            self.assertEqual(path.read_bytes(), self.PAYLOAD)
+            self.assertTrue(receipt.is_file())
+            self.assertEqual(marker.read_bytes(), original)
+
+            recovered = self.recover_reload_in_new_process(path)
+            self.assertNotEqual(recovered.returncode, 0)
+            self.assertTrue(stage.exists())
+            self.assertTrue(path.exists())
+            self.assertTrue(receipt.exists())
+            self.assertEqual(marker.read_bytes(), original)
+
+    def test_shared_inode_validation_accepts_exact_temporary_link_and_rejects_changed_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-shared-link-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            with contextlib.redirect_stdout(io.StringIO()):
+                owner = self.install(directory)
+            temporary_link = path.with_name(".candidate-unit-test-extra-link")
+            os.link(path, temporary_link)
+
+            def verify():
+                namespace = {"__name__": "candidate_unit_verify_test"}
+                argv = ["-c", str(path), PROFILE.base64.b64encode(self.PAYLOAD).decode("ascii"),
+                        str(owner["device"]), str(owner["inode"]),
+                        str(os.getuid()), str(os.getgid())]
+                with mock.patch.object(PROFILE.sys, "argv", argv):
+                    exec(compile(PROFILE._CANDIDATE_UNIT_VERIFY,
+                                 "candidate-unit-verify-test", "exec"), namespace)
+
+            verify()
+            path.write_bytes(b"X" * len(self.PAYLOAD))
+            with self.assertRaisesRegex(SystemExit, "changed candidate unit contents"):
+                verify()
+
+    def test_cleanup_refuses_same_inode_with_changed_final_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="candidate-unit-changed-") as directory:
+            path = pathlib.Path(directory) / self.UNIT
+            with contextlib.redirect_stdout(io.StringIO()):
+                owner = self.install(directory)
+            path.write_bytes(b"X" * len(self.PAYLOAD))
+            with self.assertRaisesRegex(SystemExit, "changed candidate unit contents"):
+                self.remove(path, self.PAYLOAD, owner)
+            self.assertEqual(path.read_bytes(), b"X" * len(self.PAYLOAD))
+            self.assertTrue(path.with_name(PROFILE._candidate_unit_receipt_name(self.UNIT)).exists())
+
+
+class CandidateWorkspaceOrderAttemptTests(unittest.TestCase):
+    def setUp(self):
+        self.unit = "little-mester-vm-profile-0123456789ab-workspace-candidate.service"
+        self.instance = SimpleNamespace(
+            name="ci-profile", runtime_sha="a" * 40,
+            workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+            vm_unit="little-mester-vm-profile-0123456789ab-vm.service",
+            workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"))
+        self.workspace = pathlib.Path("/tmp/candidate-order-workspace")
+        self.assignment = ("{\"path\":\"/tmp/candidate-order-workspace\"}", (4, 9))
+
+    def test_candidate_isolation_captures_cgroup_before_stop_and_checks_after(self):
+        events = []
+
+        def run(argv, **_kwargs):
+            if "stop" in argv:
+                events.append("production-stop")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def state(unit):
+            events.append("state:" + unit)
+            return {"ActiveState": "inactive", "MainPID": "0"}
+
+        with (mock.patch.object(PROFILE, "_require_qemu_stopped",
+                                side_effect=lambda _instance: events.append("qemu-stopped")),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot",
+                                side_effect=lambda *_args: events.append("assignment-intact")),
+              mock.patch.object(PROFILE, "_capture_workspace_unit_cgroup",
+                                side_effect=lambda _unit, **_kwargs:
+                                events.append("cgroup-captured") or
+                                ("/system.slice/workspace.service", {"identity": [1, 2]})),
+              mock.patch.object(PROFILE, "_verify_workspace_unit_cgroup",
+                                side_effect=lambda *_args, **_kwargs:
+                                events.append("cgroup-verified")),
+              mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only",
+                                side_effect=lambda *_args: events.append("holders-verified")),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", side_effect=state),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                side_effect=lambda _path: events.append("socket-absent") or None),
+              mock.patch.object(PROFILE, "run", side_effect=run),
+              mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test")):
+            PROFILE._prepare_candidate_order_isolation(
+                self.instance, self.workspace, self.assignment)
+
+        self.assertLess(events.index("cgroup-captured"), events.index("production-stop"))
+        self.assertLess(events.index("production-stop"), events.index("cgroup-verified"))
+        self.assertLess(events.index("cgroup-verified"), events.index("holders-verified"))
+        self.assertLess(events.index("holders-verified"), events.index("socket-absent"))
+        self.assertGreaterEqual(events.count("qemu-stopped"), 3)
+
+    def test_failed_isolation_prerequisite_marks_candidate_not_exercised(self):
+        output = io.StringIO()
+        install = mock.Mock()
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation",
+                                side_effect=RuntimeError("cgroup still has descendants")),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit", install),
+              contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError, "not exercised")):
+            PROFILE.qualify_candidate_workspace_order(
+                self.instance, 1000, self.workspace, "a" * 40,
+                assignment_snapshot=self.assignment)
+
+        install.assert_not_called()
+        self.assertIn("workspace_order_candidate=NOT_EXERCISED", output.getvalue())
+        self.assertIn("reason=isolation-prerequisites-failed", output.getvalue())
+
+    def test_production_isolation_failure_snapshot_targets_production_unit(self):
+        install = mock.Mock()
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_require_qemu_stopped"),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+              mock.patch.object(PROFILE, "_capture_workspace_unit_cgroup",
+                                side_effect=RuntimeError("injected production cgroup failure")),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit", install),
+              self.assertRaisesRegex(RuntimeError, "not exercised") as raised):
+            PROFILE.qualify_candidate_workspace_order(
+                self.instance, 1000, self.workspace, "a" * 40,
+                assignment_snapshot=self.assignment)
+
+        install.assert_not_called()
+        snapshots = PROFILE._qualification_failure_snapshots(raised.exception)
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]["label"], "candidate")
+        self.assertEqual(snapshots[0]["unit"], self.instance.workspace_unit)
+        self.assertIn("production", snapshots[0]["phase"])
+
+    def test_candidate_start_interruption_is_snapshotted_and_cleanup_is_attempted(self):
+        cleanup = mock.Mock()
+        cancellation = KeyboardInterrupt("injected candidate start interruption")
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "run", side_effect=cancellation),
+              mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit", cleanup),
+              mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only"),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+              mock.patch.object(PROFILE, "_require_qemu_stopped"),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat", return_value=None),
+              self.assertRaises(KeyboardInterrupt) as raised):
+            PROFILE.run_workspace_order_attempts(
+                production_attempt=mock.Mock(),
+                candidate_attempt=lambda: PROFILE.qualify_candidate_workspace_order(
+                    self.instance, 1000, self.workspace, "a" * 40,
+                    assignment_snapshot=self.assignment))
+
+        self.assertIs(raised.exception, cancellation)
+        cleanup.assert_called_once_with(self.instance)
+        snapshots = PROFILE._qualification_failure_snapshots(raised.exception)
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]["failure_type"], "KeyboardInterrupt")
+        self.assertEqual(snapshots[0]["unit"], self.unit)
+        self.assertEqual(snapshots[0]["phase"], "profile_workspace_candidate_order_start")
+        with tempfile.TemporaryDirectory(prefix="profile-candidate-interruption-artifact-") as temporary:
+            with (mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}),
+                  mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                  mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"),
+                  mock.patch.object(PROFILE, "append_pre_profile_diagnostics")):
+                PROFILE.report_profile_startup_diagnostics(raised.exception)
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            contents = artifact.read_text(encoding="utf-8")
+        self.assertIn("failure_type=KeyboardInterrupt", contents)
+        self.assertIn(f"failure_unit_selected={self.unit}", contents)
+        self.assertIn("failure_phase_selected=profile_workspace_candidate_order_start", contents)
+
+    def test_cleanup_interruption_preserves_production_and_candidate_failure_snapshots(self):
+        cleanup_interruption = KeyboardInterrupt("injected cleanup interruption")
+        cleanup = mock.Mock(side_effect=cleanup_interruption)
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "run", side_effect=RuntimeError(
+                  "injected candidate start failure")),
+              mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit", cleanup),
+              mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test"),
+              self.assertRaises(KeyboardInterrupt) as raised):
+            PROFILE.run_workspace_order_attempts(
+                production_attempt=mock.Mock(side_effect=RuntimeError(
+                    "injected production failure")),
+                candidate_attempt=lambda: PROFILE.qualify_candidate_workspace_order(
+                    self.instance, 1000, self.workspace, "a" * 40,
+                    assignment_snapshot=self.assignment))
+
+        self.assertIs(raised.exception, cleanup_interruption)
+        cleanup.assert_called_once_with(self.instance)
+        snapshots = PROFILE._qualification_failure_snapshots(raised.exception)
+        self.assertEqual([snapshot["label"] for snapshot in snapshots],
+                         ["production", "candidate", "cleanup"])
+        self.assertIn("injected production failure", snapshots[0]["failure_message"])
+        self.assertIn("injected candidate start failure", snapshots[1]["failure_message"])
+        self.assertEqual(snapshots[2]["failure_type"], "KeyboardInterrupt")
+
+    def test_production_interruption_cleans_up_without_starting_candidate(self):
+        production_unit = self.instance.workspace_unit
+        cancellation = KeyboardInterrupt("injected production interruption")
+        candidate = mock.Mock()
+        cleanup_failure = RuntimeError("injected bounded cleanup failure")
+
+        def production_attempt():
+            PROFILE.begin_profile_qualification_attempt(
+                production_unit, "profile_workspace_unit_only_start")
+            raise cancellation
+
+        def cleanup_attempt():
+            PROFILE.begin_profile_qualification_attempt(
+                production_unit, "profile_workspace_production_interruption_cleanup")
+            raise cleanup_failure
+
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            PROFILE.run_workspace_order_attempts(
+                production_attempt, candidate, production_cleanup=cleanup_attempt)
+
+        self.assertIs(raised.exception, cancellation)
+        candidate.assert_not_called()
+        snapshots = PROFILE._qualification_failure_snapshots(raised.exception)
+        self.assertEqual([snapshot["label"] for snapshot in snapshots],
+                         ["production", "cleanup"])
+        self.assertEqual([snapshot["unit"] for snapshot in snapshots],
+                         [production_unit, production_unit])
+        self.assertEqual(snapshots[0]["failure_type"], "KeyboardInterrupt")
+        self.assertIn("bounded cleanup failure", snapshots[1]["failure_message"])
+
+    def test_partial_candidate_install_is_under_unconditional_cleanup_ownership(self):
+        output = io.StringIO()
+        install = mock.Mock(side_effect=RuntimeError("installer failed after publish"))
+        cleanup = mock.Mock()
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit", install),
+              mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit", cleanup),
+              mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only"),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+              mock.patch.object(PROFILE, "_require_qemu_stopped"),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat", return_value=None),
+              mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test"),
+              contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError, "candidate=RuntimeError")):
+            PROFILE.qualify_candidate_workspace_order(
+                self.instance, 1000, self.workspace, "a" * 40,
+                assignment_snapshot=self.assignment)
+
+        install.assert_called_once_with(self.instance)
+        cleanup.assert_called_once_with(self.instance)
+        self.assertIn("workspace_order_candidate=FAIL", output.getvalue())
+        self.assertIn("workspace_order_candidate_cleanup=PASS", output.getvalue())
+
+    def test_candidate_cleanup_failure_keeps_verification_separate_and_withholds_pass(self):
+        output = io.StringIO()
+        evidence = {"unit": {"ActiveState": "active"}, "process": {"pid": 123}}
+        cleanup = mock.Mock(side_effect=RuntimeError("candidate cgroup did not empty"))
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit", cleanup),
+              mock.patch.object(PROFILE, "run", return_value=subprocess.CompletedProcess(
+                  [], 0, "", "")),
+              mock.patch.object(PROFILE, "verify_profile_workspace_service",
+                                return_value=evidence),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+              mock.patch.object(PROFILE, "_require_qemu_stopped"),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test"),
+              contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError, "cleanup=RuntimeError")):
+            PROFILE.qualify_candidate_workspace_order(
+                self.instance, 1000, self.workspace, "a" * 40,
+                assignment_snapshot=self.assignment)
+
+        result = output.getvalue()
+        self.assertIn("workspace_order_candidate_verification=PASS", result)
+        self.assertIn("workspace_order_candidate_cleanup=FAIL", result)
+        self.assertNotIn("workspace_order_candidate=PASS", result)
+
+    def test_candidate_and_cleanup_errors_are_reported_separately_without_pass(self):
+        output = io.StringIO()
+        cleanup = mock.Mock(side_effect=RuntimeError("cleanup refused"))
+        with (mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "assert_absent"),
+              mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+              mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                return_value=self.unit),
+              mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit", cleanup),
+              mock.patch.object(PROFILE, "run", return_value=subprocess.CompletedProcess(
+                  [], 0, "", "")),
+              mock.patch.object(PROFILE, "verify_profile_workspace_service",
+                                side_effect=RuntimeError("candidate verification refused")),
+              mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only"),
+              mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+              mock.patch.object(PROFILE, "_require_qemu_stopped"),
+              mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                  "ActiveState": "inactive", "MainPID": "0"}),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat", return_value=None),
+              mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "test"),
+              contextlib.redirect_stdout(output),
+              self.assertRaisesRegex(RuntimeError,
+                                     "candidate=RuntimeError:.*cleanup=RuntimeError")):
+            PROFILE.qualify_candidate_workspace_order(
+                self.instance, 1000, self.workspace, "a" * 40,
+                assignment_snapshot=self.assignment)
+
+        result = output.getvalue()
+        self.assertIn("workspace_order_candidate=FAIL", result)
+        self.assertIn("candidate verification refused", result)
+        self.assertIn("workspace_order_candidate_cleanup=FAIL", result)
+        self.assertIn("cleanup refused", result)
+        self.assertNotIn("workspace_order_candidate=PASS", result)
+
+    def test_failure_artifact_keeps_production_and_candidate_attempts_after_cleanup(self):
+        production_unit = self.instance.workspace_unit
+        artifact_output = io.StringIO()
+
+        def stage_process(argv, **_kwargs):
+            unit = argv[-1]
+            if "start" in argv and unit == production_unit:
+                result = subprocess.CompletedProcess(
+                    argv, 11, "production captured stdout", "production captured stderr")
+            elif "start" in argv and unit == self.unit:
+                result = subprocess.CompletedProcess(
+                    argv, 22, "candidate captured stdout", "candidate captured stderr")
+            else:
+                result = subprocess.CompletedProcess(argv, 0, "cleanup completed", "")
+            result.output_truncated = False
+            return result
+
+        def production_attempt():
+            PROFILE.begin_profile_qualification_attempt(
+                production_unit, PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value)
+            PROFILE.run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
+                         production_unit], check=True, capture_diagnostics=True,
+                        diagnostic_stage=PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value)
+
+        def successful_cleanup(_instance):
+            PROFILE.run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", self.unit],
+                        check=False, capture_diagnostics=True,
+                        diagnostic_stage="profile_workspace_candidate_order_cleanup")
+
+        def successful_prepare(*_args, **_kwargs):
+            PROFILE.run(["/usr/bin/systemctl", "show", "--no-pager", production_unit],
+                        check=False, capture_diagnostics=True,
+                        diagnostic_stage="profile_workspace_unit_only_prepare")
+
+        with tempfile.TemporaryDirectory(prefix="profile-attempt-failure-artifact-") as temporary:
+            environment = {"GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}
+            patchers = (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None),
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None),
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", None),
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", None),
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=stage_process),
+                mock.patch.object(PROFILE.CONTROL, "candidate_workspace_unit",
+                                  return_value=self.unit),
+                mock.patch.object(PROFILE, "assert_absent"),
+                mock.patch.object(PROFILE, "_prepare_candidate_order_isolation"),
+                mock.patch.object(PROFILE, "install_candidate_workspace_unit",
+                                  return_value=self.unit),
+                mock.patch.object(PROFILE, "cleanup_candidate_workspace_unit",
+                                  side_effect=successful_cleanup),
+                mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only",
+                                  side_effect=successful_prepare),
+                mock.patch.object(PROFILE, "_require_workspace_assignment_snapshot"),
+                mock.patch.object(PROFILE, "_require_qemu_stopped"),
+                mock.patch.object(PROFILE.SINGLETON_CI, "service_state", return_value={
+                    "ActiveState": "inactive", "MainPID": "0"}),
+                mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                  return_value=None),
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"),
+                mock.patch.object(PROFILE, "append_pre_profile_diagnostics"),
+                contextlib.redirect_stdout(artifact_output),
+            )
+            with contextlib.ExitStack() as stack:
+                for patcher in patchers:
+                    stack.enter_context(patcher)
+                with self.assertRaisesRegex(RuntimeError, "production=.*candidate=") as raised:
+                    PROFILE.run_workspace_order_attempts(
+                        production_attempt=production_attempt,
+                        candidate_attempt=lambda: PROFILE.qualify_candidate_workspace_order(
+                            self.instance, 1000, self.workspace, "a" * 40,
+                            assignment_snapshot=self.assignment))
+                PROFILE.report_profile_startup_diagnostics(raised.exception)
+                artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+                contents = artifact.read_text(encoding="utf-8")
+
+        self.assertIn(f"failure_unit_selected={production_unit}", contents)
+        self.assertIn(f"failure_unit_selected={self.unit}", contents)
+        self.assertIn("failure_command_stage=profile_workspace_unit_only_start", contents)
+        self.assertIn("failure_command_stage=profile_workspace_candidate_order_start", contents)
+        self.assertIn(json.dumps(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
+                                  production_unit], separators=(",", ":")), contents)
+        self.assertIn(json.dumps(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
+                                  self.unit], separators=(",", ":")), contents)
+        self.assertIn('failure_command_result={"returncode":11,"truncated":false}', contents)
+        self.assertIn('failure_command_result={"returncode":22,"truncated":false}', contents)
+        self.assertIn("production captured stdout", contents)
+        self.assertIn("production captured stderr", contents)
+        self.assertIn("candidate captured stdout", contents)
+        self.assertIn("candidate captured stderr", contents)
+        self.assertIn("workspace_order_candidate_cleanup=PASS", contents)
+        self.assertIn("candidate_cleanup_result=PASS", contents)
+        self.assertIn("qualification_phase=profile_workspace_candidate_order_start", contents)
+        self.assertIn("profile_workspace_unit_only_prepare", contents)
+        self.assertIn("cleanup completed", contents)
+
 
 if __name__ == "__main__":
     unittest.main()

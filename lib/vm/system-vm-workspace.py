@@ -2522,81 +2522,293 @@ def _pid_namespace_identity_for_pid(pid: int) -> tuple[int, int]:
             os.close(fd)
 
 
+class _Pid1HandoffFailure(Refused):
+    """A fixed-stage, errno-only failure from the private PID1 handoff."""
+
+    def __init__(self, message: str, *, stage: str, cause: BaseException | None = None):
+        super().__init__(message)
+        self.stage = stage
+        cause_errno = getattr(cause, "errno", None)
+        self.failure_errno = (cause_errno if type(cause_errno) is int
+                              and 0 <= cause_errno <= 0x7fffffff else None)
+        self.reported = False
+
+
+def _report_pid1_handoff_failure(error: BaseException, *, stage: str | None = None) -> None:
+    """Emit a bounded diagnostic without forwarding OS text or peer-controlled data."""
+    if isinstance(error, _Pid1HandoffFailure):
+        if error.reported:
+            return
+        failure_stage = error.stage
+        number = error.failure_errno
+        error.reported = True
+    else:
+        failure_stage = stage or "cleanup"
+        number = getattr(error, "errno", None)
+        if type(number) is not int or not 0 <= number <= 0x7fffffff:
+            number = None
+    if re.fullmatch(r"[a-z0-9-]{1,40}", failure_stage) is None:
+        failure_stage = "unknown"
+    name = errno.errorcode.get(number, "UNKNOWN") if number is not None else "none"
+    number_text = str(number) if number is not None else "none"
+    try:
+        print(f"workspace_pid1_handoff_failure stage={failure_stage} "
+              f"errno={number_text} errno_name={name}", file=sys.stderr, flush=True)
+    except OSError:
+        # Diagnostics must never replace the original refusal.
+        pass
+
+
+def _pid_namespace_identity_for_children() -> tuple[int, int]:
+    """Identify the namespace the intermediate's next fork will enter.
+
+    This is expected-target evidence only. The host still verifies the actual
+    child independently through /proc/<pid>/ns/pid after receiving its pidfd.
+    """
+    fd = -1
+    try:
+        try:
+            fd = os.open("/proc/self/ns/pid_for_children", os.O_RDONLY | os.O_CLOEXEC)
+        except OSError as error:
+            raise _Pid1HandoffFailure(
+                "workspace expected PID namespace handle is unavailable",
+                stage="namespace-open", cause=error) from error
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise _Pid1HandoffFailure(
+                "workspace expected PID namespace handle cannot be inspected",
+                stage="namespace-fstat", cause=error) from error
+        if type(info.st_dev) is not int or type(info.st_ino) is not int \
+                or info.st_ino <= 0 or info.st_dev < 0 \
+                or info.st_dev > 0xffffffffffffffff \
+                or info.st_ino > 0xffffffffffffffff:
+            raise _Pid1HandoffFailure(
+                "workspace expected PID namespace identity is invalid",
+                stage="namespace-identity")
+        identity = (info.st_dev, info.st_ino)
+    except BaseException as evidence_error:
+        if isinstance(evidence_error, _Pid1HandoffFailure):
+            _report_pid1_handoff_failure(evidence_error)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError as cleanup_error:
+                _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
+        raise
+    try:
+        os.close(fd)
+    except OSError as error:
+        raise _Pid1HandoffFailure(
+            "workspace expected PID namespace handle cannot be closed",
+            stage="namespace-close", cause=error) from error
+    return identity
+
+
 def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
-                                      ready_writer: int, release_reader: int) -> None:
+                                      ready_writer: int, release_reader: int,
+                                      continue_reader: int,
+                                      continue_writer: int) -> None:
     """Transfer PID1's pidfd and retain direct-parent ownership to host release.
 
     The intermediate is the only non-PID1 process that inherited the readiness
-    writer after the second fork. Close it (and the unused release reader)
-    before waiting so PID1 exec can produce readiness EOF. There is deliberately
-    no timeout: the unreaped direct child keeps its numeric PID reserved until
+    writer after the second fork. Close its writer and the unused release/continue
+    readers before waiting so PID1 exec can produce readiness EOF. PID1 remains blocked
+    on its continue pipe until this direct parent has pinned it and captured the
+    post-fork pid_for_children identity. There is deliberately no timeout on the
+    host release: the unreaped direct child keeps its numeric PID reserved until
     the host has finished every numeric PID operation and sends the terminal
     release. EOF, malformed release, and channel errors abort by killing and
     reaping this still-owned direct child.
     """
-    if type(pid) is not int or not 1 <= pid <= 0x7fffffff:
-        raise Refused("workspace PID1 identity is outside its fixed bound")
     pidfd = None
     released = False
+    continue_open = True
+    stage = "close-endpoints"
     try:
-        for fd in (ready_writer, release_reader):
-            os.close(fd)
+        endpoint_failure = None
+        for fd in (ready_writer, release_reader, continue_reader):
+            try:
+                os.close(fd)
+            except OSError as error:
+                failure = _Pid1HandoffFailure(
+                    "workspace PID1 intermediate endpoints could not be closed",
+                    stage=stage, cause=error)
+                if endpoint_failure is None:
+                    endpoint_failure = failure
+                else:
+                    _report_pid1_handoff_failure(failure)
+        if endpoint_failure is not None:
+            raise endpoint_failure
+        if type(pid) is not int or not 1 <= pid <= 0x7fffffff:
+            raise _Pid1HandoffFailure(
+                "workspace PID1 identity is outside its fixed bound", stage="identity")
+        stage = "pidfd-open"
         try:
             pidfd = os.pidfd_open(pid, 0)
         except (AttributeError, OSError) as error:
-            raise Refused("workspace PID1 could not be pinned by its direct parent") from error
-        device, inode = _pid_namespace_identity_for_pid(pid)
+            raise _Pid1HandoffFailure(
+                "workspace PID1 could not be pinned by its direct parent",
+                stage=stage, cause=error) from error
+        stage = "namespace-identity"
+        expected_namespace_identity = _pid_namespace_identity_for_children()
+        if (type(expected_namespace_identity) is not tuple
+                or len(expected_namespace_identity) != 2
+                or any(type(value) is not int or not 0 <= value <= 0xffffffffffffffff
+                       for value in expected_namespace_identity)
+                or expected_namespace_identity[1] <= 0):
+            raise _Pid1HandoffFailure(
+                "workspace expected PID namespace identity is invalid",
+                stage="namespace-identity")
+        device, inode = expected_namespace_identity
+        stage = "continue-pid1"
+        try:
+            continued = os.write(continue_writer, b"C\n")
+        except OSError as error:
+            raise _Pid1HandoffFailure(
+                "workspace PID1 continue barrier could not be released",
+                stage=stage, cause=error) from error
+        if continued != 2:
+            raise _Pid1HandoffFailure(
+                "workspace PID1 continue barrier release was incomplete", stage=stage)
+        try:
+            continue_open = False
+            os.close(continue_writer)
+        except OSError as error:
+            raise _Pid1HandoffFailure(
+                "workspace PID1 continue barrier could not be closed",
+                stage="continue-close", cause=error) from error
+        stage = "record"
         try:
             payload = PID1_HANDOFF_RECORD.pack(
                 PID1_HANDOFF_MAGIC, PID1_HANDOFF_VERSION, pid, device, inode)
             ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))]
+            stage = "send"
             sent = channel.sendmsg([payload], ancillary)
         except OSError as error:
-            raise Refused("workspace PID1 pidfd transfer failed") from error
+            raise _Pid1HandoffFailure(
+                "workspace PID1 pidfd transfer failed", stage=stage, cause=error) from error
         if sent != len(payload):
-            raise Refused("workspace PID1 pidfd transfer was incomplete")
+            raise _Pid1HandoffFailure(
+                "workspace PID1 pidfd transfer was incomplete", stage="send")
+        stage = "release"
         while True:
             try:
                 acknowledgement = channel.recv(8)
                 break
             except InterruptedError:
                 continue
+            except OSError as error:
+                raise _Pid1HandoffFailure(
+                    "workspace PID1 terminal release could not be received",
+                    stage=stage, cause=error) from error
         if not acknowledgement:
-            raise Refused("workspace PID1 host channel closed before terminal release")
+            raise _Pid1HandoffFailure(
+                "workspace PID1 host channel closed before terminal release",
+                stage="release-eof")
         if acknowledgement != PID1_HANDOFF_ACK:
-            raise Refused("workspace PID1 terminal release is malformed")
+            raise _Pid1HandoffFailure(
+                "workspace PID1 terminal release is malformed", stage="release-record")
         released = True
-    except BaseException as error:
+    except BaseException as original_error:
+        diagnostic = (original_error if isinstance(original_error, _Pid1HandoffFailure) else
+                      _Pid1HandoffFailure(
+                          "workspace PID1 handoff failed", stage=stage, cause=original_error))
+        _report_pid1_handoff_failure(diagnostic)
         if not released:
-            try:
-                if pidfd is not None:
-                    try:
-                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                    except (ProcessLookupError, AttributeError, OSError):
-                        # Never fall back to a numeric PID1 signal. Keep the
-                        # child unreaped while it observes the host's closed
-                        # release pipe or exits naturally.
-                        pass
-                while True:
-                    try:
-                        waited, _status = os.waitpid(pid, 0)
-                    except InterruptedError:
-                        continue
-                    except ChildProcessError:
-                        raise Refused(
-                            "workspace PID1 direct-child reap ownership was lost")
-                    except OSError:
-                        time.sleep(0.01)
-                        continue
-                    if waited == pid:
-                        break
-            except BaseException as cleanup_error:
-                raise Refused("workspace PID1 abort cleanup failed in its direct parent") \
-                    from cleanup_error
-        raise error
-    finally:
+            if continue_open:
+                continue_open = False
+                try:
+                    os.close(continue_writer)
+                except OSError as cleanup_error:
+                    _report_pid1_handoff_failure(cleanup_error, stage="continue-close")
+            if pidfd is not None:
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                except (ProcessLookupError, AttributeError, OSError) as cleanup_error:
+                    # Never fall back to a numeric PID1 signal. Keep the child
+                    # unreaped while it observes host EOF or exits naturally.
+                    _report_pid1_handoff_failure(cleanup_error, stage="abort-pidfd-signal")
+            if type(pid) is int and 1 <= pid <= 0x7fffffff:
+                try:
+                    while True:
+                        try:
+                            waited, _status = os.waitpid(pid, 0)
+                        except InterruptedError:
+                            continue
+                        except ChildProcessError as error:
+                            raise _Pid1HandoffFailure(
+                                "workspace PID1 direct-child reap ownership was lost",
+                                stage="abort-reap", cause=error) from error
+                        except OSError:
+                            time.sleep(0.01)
+                            continue
+                        if waited == pid:
+                            break
+                except BaseException as cleanup_error:
+                    _report_pid1_handoff_failure(cleanup_error, stage="abort-reap")
         if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError as cleanup_error:
+                _report_pid1_handoff_failure(cleanup_error, stage="pidfd-close")
+        raise
+    if pidfd is not None:
+        try:
             os.close(pidfd)
+        except OSError as error:
+            failure = _Pid1HandoffFailure(
+                "workspace PID1 pidfd could not be closed", stage="pidfd-close", cause=error)
+            _report_pid1_handoff_failure(failure)
+            raise failure from error
+
+
+def _forget_pipe_endpoint(pipes: list[int], fd: int) -> None:
+    """Remove one transferred/closed descriptor from this process's cleanup set."""
+    try:
+        pipes.remove(fd)
+    except ValueError as error:
+        raise RuntimeError("workspace pipe endpoint ownership was already transferred") from error
+
+
+def _fork_pid1_and_handoff(channel: socket.socket, ready_writer: int,
+                           release_reader: int, continue_reader: int,
+                           continue_writer: int, deadline: float,
+                           pipes: list[int]) -> int:
+    """Fork PID1 with split continue-pipe ownership across the second fork."""
+    pid = os.fork()
+    if pid:
+        # The intermediate is the only parent-side owner of these endpoints.
+        # The sender closes the reader before waiting, and the writer only after
+        # continue or abort. Remove both from generic cleanup before transferring
+        # ownership so an error cannot cause a second close.
+        _forget_pipe_endpoint(pipes, continue_reader)
+        _forget_pipe_endpoint(pipes, continue_writer)
+        _send_pid1_pidfd_and_wait_for_ack(
+            pid, channel, ready_writer, release_reader,
+            continue_reader, continue_writer)
+    else:
+        # PID1 must not retain a writer: after its parent writes continue and
+        # closes its writer, the pipe must deliver EOF rather than remain open.
+        _forget_pipe_endpoint(pipes, continue_writer)
+        os.close(continue_writer)
+        # _await_pid1_continue owns and closes this reader on every outcome.
+        _forget_pipe_endpoint(pipes, continue_reader)
+        _await_pid1_continue(continue_reader, deadline)
+    return pid
+
+
+def _await_pid1_continue(reader: int, deadline: float) -> None:
+    """Keep PID1 stopped at the fork boundary until its parent records evidence."""
+    try:
+        response = _pipe_line(reader, deadline)
+    finally:
+        try:
+            os.close(reader)
+        except OSError:
+            pass
+    if response != b"C\n":
+        raise Refused("workspace PID1 continue barrier is malformed")
 
 
 def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, int, tuple[int, int]]:
@@ -2635,6 +2847,8 @@ def _receive_pid1_pidfd(channel: socket.socket, deadline: float) -> tuple[int, i
             except OSError:
                 pass
 
+    if not payload and not ancillary and not malformed_control:
+        raise Refused("workspace PID1 peer closed before the handoff record")
     if (malformed_control or valid_rights_messages != 1 or len(received_fds) != 1
             or len(payload) != PID1_HANDOFF_RECORD.size):
         close_received()
@@ -2761,8 +2975,11 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
         owns_listener_fd = True
         listener.close()
         ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
+        pipes.extend((ready_r, ready_w))
         release_r, release_w = os.pipe2(os.O_CLOEXEC)
-        pipes.extend((ready_r, ready_w, release_r, release_w))
+        pipes.extend((release_r, release_w))
+        continue_r, continue_w = os.pipe2(os.O_CLOEXEC)
+        pipes.extend((continue_r, continue_w))
         pid_host_channel, pid_child_channel = socket.socketpair(
             socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
         if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
@@ -2792,18 +3009,20 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
 
                 if order is BootstrapOrder.PRODUCTION:
                     _production_namespace_recipe(operations, await_parent_maps)
-                else:
+                elif order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
                     _candidate_parent_namespace_recipe(operations)
+                else:
+                    raise Refused("workspace PID namespace recipe is not reviewed")
                 previous_sigchld = signal.getsignal(signal.SIGCHLD)
                 # PID1 must remain an unreaped direct child until its pidfd has
                 # been transferred and the host explicitly releases us.
                 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                pid1 = os.fork()
+                if pid_child_channel is None:
+                    raise Refused("workspace PID1 pidfd transfer channel is unavailable")
+                pid1 = _fork_pid1_and_handoff(
+                    pid_child_channel, ready_w, release_r, continue_r,
+                    continue_w, deadline, pipes)
                 if pid1:
-                    if pid_child_channel is None:
-                        raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-                    _send_pid1_pidfd_and_wait_for_ack(
-                        pid1, pid_child_channel, ready_w, release_r)
                     os._exit(0)
                 if pid_child_channel is not None:
                     pid_child_channel.close()
@@ -2819,6 +3038,8 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                     order=order, prepared_proc=prepared_proc,
                     operations=operations)
             except BaseException as error:
+                if isinstance(error, _Pid1HandoffFailure):
+                    _report_pid1_handoff_failure(error)
                 try:
                     child_state = json.dumps(
                         _bootstrap_failure_state(), sort_keys=True, separators=(",", ":"))
@@ -2832,9 +3053,9 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
         if pid_child_channel is not None:
             pid_child_channel.close()
             pid_child_channel = None
-        for fd in (ready_w, release_r):
+        for fd in (ready_w, release_r, continue_r, continue_w):
+            _forget_pipe_endpoint(pipes, fd)
             os.close(fd)
-            pipes.remove(fd)
         if order is BootstrapOrder.PRODUCTION:
             if _pipe_line(ready_r, deadline) != b"U\n":
                 raise Refused("workspace user namespace handshake is malformed")

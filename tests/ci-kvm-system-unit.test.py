@@ -346,6 +346,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("tests/ci-kvm-profile.py --cleanup", candidate_order)
         self.assertIn("if: always()", candidate_order)
         self.assertNotIn("vm-workspace-namespace-feasibility-probe.py", candidate_order)
+        self.assertNotIn("vm-workspace-namespace-feasibility-probe.py", workflow)
         self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", candidate_order)
         self.assertNotIn("sysctl -w", candidate_order)
         self.assertNotIn("expected failure", candidate_order.lower())
@@ -387,6 +388,29 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("SINGLETON_CI.install_pinned_candidate(", profile_harness)
         self.assertIn('command_runner=lambda argv, **options: run(', profile_harness)
         self.assertIn("SINGLETON_CI.service_state(unit)", profile_harness)
+        self.assertIn("run_workspace_order_attempts(", profile_harness)
+        self.assertIn("workspace_order_candidate=NOT_EXERCISED", profile_harness)
+        self.assertIn("production_equivalence=false", profile_harness)
+        self.assertIn("pid_namespace_owner=initial-userns", profile_harness)
+        self.assertIn("_capture_workspace_unit_cgroup", profile_harness)
+        self.assertIn("_verify_workspace_unit_cgroup", profile_harness)
+        candidate_remover = profile_harness[
+            profile_harness.index("_CANDIDATE_UNIT_REMOVER ="):
+            profile_harness.index("_CANDIDATE_UNIT_VERIFY =")]
+        self.assertIn('RELOAD_MARKER="reload.required"', candidate_remover)
+        self.assertIn("def recover_reload_marker", candidate_remover)
+        self.assertIn('diagnostic_stage="profile_workspace_candidate_unit_reload_recovery"',
+                      profile_harness)
+        removal_transaction = candidate_remover[
+            candidate_remover.index("# Remove incomplete receipt"):]
+        marker_create = removal_transaction.index("ensure_reload_marker()")
+        unit_unlink = removal_transaction.index('unlink_exact(parent,name')
+        daemon_reload = removal_transaction.index(
+            'subprocess.run(["/usr/bin/systemctl","daemon-reload"]')
+        marker_remove = removal_transaction.index('os.unlink(RELOAD_MARKER,dir_fd=stage)')
+        self.assertLess(marker_create, unit_unlink)
+        self.assertLess(unit_unlink, daemon_reload)
+        self.assertLess(daemon_reload, marker_remove)
         self.assertIn("result = SINGLETON_CI.run(", profile_harness)
         self.assertNotIn("def root_lstat", profile_harness)
         self.assertNotIn("def root_read_file", profile_harness)
