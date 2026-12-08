@@ -22,7 +22,7 @@ class RuntimeRootTests(unittest.TestCase):
                         for path in ("/dev", "/etc", "/proc", "/run", "/tmp", "/usr",
                                      "/usr/bin", "/workspace", "/run/profile")]
         self.payloads = {verifier.RECIPE: (SOURCE / "lib/vm/profile-virtiofs-root.json").read_bytes()}
-        for path in ("/usr/bin/virtiofsd", "/usr/bin/newuidmap", "/usr/bin/newgidmap"):
+        for path in ("/usr/bin/virtiofsd",):
             payload = path.encode()
             self.payloads[verifier.ROOT / path[1:]] = payload
             self.entries.append({"path": path, "type": "file", "mode": 0o555,
@@ -30,11 +30,22 @@ class RuntimeRootTests(unittest.TestCase):
         self.entries.append({"path": "/dev/null", "type": "character-device", "mode": 0o666,
                              "major": 1, "minor": 3})
 
-    def verify(self):
-        manifest = {"schema_version": 1, "recipe_sha256": verifier.RECIPE_SHA256,
-                    "entries": self.entries}
-        self.payloads[verifier.ROOT / "manifest.json"] = json.dumps(manifest).encode()
-        rows = {verifier.ROOT / row["path"][1:]: row for row in self.entries}
+    def verify(self, *, legacy=False):
+        recipe_sha256 = (verifier.LEGACY_RECIPE_SHA256 if legacy
+                         else verifier.RECIPE_SHA256)
+        entries = list(self.entries)
+        payloads = dict(self.payloads)
+        if legacy:
+            for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"):
+                payload = path.encode()
+                payloads[verifier.ROOT / path[1:]] = payload
+                entries.append({"path": path, "type": "file", "mode": 0o555,
+                                "size": len(payload),
+                                "sha256": hashlib.sha256(payload).hexdigest()})
+        manifest = {"schema_version": 1, "recipe_sha256": recipe_sha256,
+                    "entries": entries}
+        payloads[verifier.ROOT / "manifest.json"] = json.dumps(manifest).encode()
+        rows = {verifier.ROOT / row["path"][1:]: row for row in entries}
         def info(path):
             row = rows.get(pathlib.Path(path), {"type": "directory", "mode": 0o555})
             kind = {"directory": stat.S_IFDIR, "file": stat.S_IFREG,
@@ -46,13 +57,16 @@ class RuntimeRootTests(unittest.TestCase):
             directories, files = tree.setdefault(path.parent, ([], []))
             (directories if row["type"] == "directory" else files).append(path.name)
         walk = [(str(path), dirs, files) for path, (dirs, files) in tree.items()]
-        with (mock.patch.object(verifier, "_read", side_effect=lambda path, *_: self.payloads[path]),
+        with (mock.patch.object(verifier, "_read", side_effect=lambda path, *_: payloads[path]),
               mock.patch.object(verifier.os, "lstat", side_effect=info),
               mock.patch.object(verifier.os, "walk", return_value=walk)):
             verifier.verify()
 
     def test_fresh_shared_root_needs_no_owner_helper(self):
         self.verify()
+
+    def test_legacy_helper_containing_root_remains_verifiable(self):
+        self.verify(legacy=True)
 
     def test_modified_recipe_or_file_and_missing_paths_are_refused(self):
         recipe = self.payloads[verifier.RECIPE]

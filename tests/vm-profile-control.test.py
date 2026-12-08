@@ -2303,6 +2303,7 @@ server.close()
         runtime_sha = "a" * 40
         mapping = {"workspace": {"path": "/tmp/workspace"},
                    "runtime": {"sha": runtime_sha, "manifest_sha256": "b" * 64},
+                   "base": {"source_sha256": CONTROL._core().APPROVED_BASE_IMAGE_SHA256},
                    "provisioning": {"artifacts": {"disk": {"inode": 7}}}}
         instance = SimpleNamespace(
             name="dev", runtime_sha="a" * 40, vm_unit="profile-vm.service",
@@ -2311,9 +2312,10 @@ server.close()
             workspace_device=1, workspace_inode=2)
 
         @contextlib.contextmanager
-        def verified_provisioner(selected, *, expected_manifest_sha256):
+        def verified_provisioner(selected, *, expected_manifest_sha256, base_sha256=None):
             self.assertIs(selected, instance)
             self.assertEqual(expected_manifest_sha256, "b" * 64)
+            self.assertEqual(base_sha256, CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
             yield SimpleNamespace()
 
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
@@ -2335,7 +2337,8 @@ server.close()
         take_lock.assert_called_once_with()
         take_sha.assert_called_once_with(runtime_sha, exclusive=False, create=False)
         provision_context.assert_called_once_with(
-            instance, expected_manifest_sha256="b" * 64)
+            instance, expected_manifest_sha256="b" * 64,
+            base_sha256=CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
         for fd in (lock_fd, sha_lock_fd, maintenance_fd):
             with self.assertRaises(OSError):
                 os.fstat(fd)
@@ -3402,10 +3405,14 @@ class ProfileProvisionerContextTests(unittest.TestCase):
                          side_effect: pathlib.Path | None = None) -> bytes:
         core = CONTROL._core()
         image_sha = core.APPROVED_BASE_IMAGE_SHA256 if base_sha is None else base_sha
+        base = core.APPROVED_BASE_IMAGES.get(image_sha)
+        image_url = core.APPROVED_BASE_IMAGE_URL if base is None else base["url"]
+        virtual_size = (core.APPROVED_BASE_VIRTUAL_SIZE if base is None
+                        else base["virtual_size"])
         lines = [
-            f"IMAGE_URL = {core.APPROVED_BASE_IMAGE_URL!r}",
+            f"IMAGE_URL = {image_url!r}",
             f"IMAGE_SHA256 = {image_sha!r}",
-            f"PROFILE_BASE_VIRTUAL_SIZE = {core.APPROVED_BASE_VIRTUAL_SIZE}",
+            f"PROFILE_BASE_VIRTUAL_SIZE = {virtual_size}",
             f"TEST_RUNTIME = {tag!r}",
         ]
         if side_effect is not None:
@@ -3526,6 +3533,22 @@ class ProfileProvisionerContextTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(locked_fds[0])
         self.assertNotEqual(other_sha, selected_sha)
+
+    def test_existing_noble_runtime_can_still_provision_its_recorded_base(self):
+        core = CONTROL._core()
+        legacy_sha, legacy = next(iter(core.LEGACY_BASE_IMAGES.items()))
+        sha = "e" * 40
+        runtime, manifest_sha = self.write_runtime(
+            sha, self.provision_source("legacy-noble", base_sha=legacy_sha))
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with self.runtime_patches(runtime):
+            with CONTROL._provision(
+                    instance, expected_manifest_sha256=manifest_sha,
+                    base_sha256=legacy_sha) as provision:
+                self.assertEqual(provision.IMAGE_SHA256, legacy_sha)
+                self.assertEqual(provision.IMAGE_URL, legacy["url"])
+                self.assertEqual(provision.PROFILE_BASE_VIRTUAL_SIZE,
+                                 legacy["virtual_size"])
 
     def test_real_shared_and_exclusive_sha_lock_lifecycle_and_cleanup(self):
         sha = "9" * 40
@@ -4025,7 +4048,8 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
             vm_uid=self.vm_uid, vm_gid=self.vm_gid,
             proxy_uid=self.proxy_uid, proxy_gid=self.proxy_gid,
             base_source_sha256=self.core.APPROVED_BASE_IMAGE_SHA256,
-            base_manifest_sha256="b" * 64, ssh_port=22223)
+            base_manifest_sha256=self.core.APPROVED_BASE_IMAGES[
+                self.core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"], ssh_port=22223)
         instance.state_root.mkdir(mode=0o711)
         os.chmod(instance.state_root, 0o711)
         instance.vm_state.mkdir(mode=0o700)
@@ -4085,7 +4109,8 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
                         "helper_api": self.core.HELPER_API_VERSION,
                         "runtime_api": self.core.RUNTIME_API_VERSION},
             "base": {"source_sha256": self.core.APPROVED_BASE_IMAGE_SHA256,
-                     "manifest_sha256": "b" * 64},
+                     "manifest_sha256": self.core.APPROVED_BASE_IMAGES[
+                         self.core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"]},
             "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
             "accounts": {
                 "vm": {"name": instance.vm_user, "uid": self.vm_uid, "gid": self.vm_gid},
@@ -5424,8 +5449,7 @@ class SignedBundleTests(unittest.TestCase):
         parsed = INSTALLER._profile_virtiofs_recipe(recipe)
         self.assertEqual(parsed["root_directory"], str(CONTROL.PROFILE_VIRTIOFS_ROOT))
         self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
-        self.assertEqual(parsed["namespace_helpers"],
-                         ["/usr/bin/newuidmap", "/usr/bin/newgidmap"])
+        self.assertNotIn("namespace_helpers", parsed)
         with self.assertRaises(RuntimeError):
             INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
 

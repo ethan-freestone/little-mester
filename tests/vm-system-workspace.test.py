@@ -97,9 +97,9 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                 with self.subTest(version=version):
                     run.return_value = SimpleNamespace(returncode=0, stdout=version + "\n")
                     workspace._verify_runtime_root()
-            self.assertEqual(source_loader.call_count, 2)
-            self.assertEqual(verify.call_count, 2)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(source_loader.call_count, 1)
+            self.assertEqual(verify.call_count, 1)
+            self.assertEqual(run.call_count, 1)
             source_loader.assert_called_with(
                 "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
 
@@ -112,9 +112,9 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
               mock.patch.object(workspace.importlib.util, "module_from_spec",
                                 return_value=SimpleNamespace(verify=mock.Mock())),
               mock.patch.object(workspace.subprocess, "run") as run):
-            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.10.2\n"),
-                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.11.0\n"),
-                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.10.0\n")):
+            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.13.1\n"),
+                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.14.0\n"),
+                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.13.2\n")):
                 with self.subTest(result=result), self.assertRaisesRegex(
                         workspace.Refused, "reviewed virtiofsd"):
                     run.return_value = result
@@ -244,6 +244,135 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             self.maps(supplementary_gids=gids + [800])
         with self.assertRaisesRegex(workspace.Refused, "malformed"):
             self.maps(supplementary_gids=[1000] * 65537)
+
+    def test_parent_map_writer_checks_setgroups_and_exact_readback(self):
+        maps = self.maps()
+        observed = {
+            "/proc/123/setgroups": "allow\n",
+            "/proc/123/uid_map": maps.uid_map,
+            "/proc/123/gid_map": maps.gid_map,
+        }
+
+        def read_text(path, *args, **kwargs):
+            return observed[str(path)]
+
+        with (mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                                side_effect=read_text),
+              mock.patch.object(pathlib.Path, "write_text", autospec=True) as write_text):
+            workspace._write_and_verify_namespace_maps(pathlib.Path("/proc/123"), maps)
+        self.assertEqual(write_text.call_args_list, [
+            mock.call(pathlib.Path("/proc/123/uid_map"), maps.uid_map, encoding="ascii"),
+            mock.call(pathlib.Path("/proc/123/gid_map"), maps.gid_map, encoding="ascii"),
+        ])
+
+        observed["/proc/123/setgroups"] = "deny\n"
+        with mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                               side_effect=read_text):
+            with self.assertRaisesRegex(workspace.Refused, "setgroups=allow"):
+                workspace._write_and_verify_namespace_maps(pathlib.Path("/proc/123"), maps)
+
+
+class NativeVirtiofsAdapterTests(unittest.TestCase):
+    def test_production_and_candidate_dispatch_share_only_their_intended_paths(self):
+        args = dict(
+            shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
+            owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
+            device=8, inode=19, lock_fds=(3,), unit="test.service")
+        with (mock.patch.object(workspace, "_bootstrap_workspace_native") as native,
+              mock.patch.object(workspace, "_bootstrap_workspace_custom_diagnostic") as diagnostic):
+            workspace.bootstrap_workspace(**args)
+            native.assert_called_once_with(**args)
+            diagnostic.assert_not_called()
+
+            native.reset_mock()
+            diagnostic.reset_mock()
+            staging = pathlib.Path("/run/test-staging")
+            workspace.bootstrap_workspace(
+                **(args | {"order": workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE,
+                           "candidate_staging_root": staging,
+                           "unit": "little-mester-vm-profile-012345abcdef-workspace-candidate.service"}))
+            native.assert_not_called()
+            self.assertEqual(diagnostic.call_count, 1)
+            self.assertIs(diagnostic.call_args.kwargs["order"],
+                          workspace.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
+            self.assertEqual(diagnostic.call_args.kwargs["candidate_staging_root"], staging)
+
+    def test_production_native_start_writes_maps_then_exec_verifies_and_hands_off(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        maps = workspace.WorkspaceIdentityMaps(
+            uid_map="0 901 1\n1000 1000 1\n",
+            gid_map="0 902 1\n1000 1000 1\n1001 27 1\n")
+        regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)
+        listener = mock.Mock()
+        listener.fileno.return_value = 9
+        real_read_text = pathlib.Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if str(path) in ("/proc/self/uid_map", "/proc/self/gid_map"):
+                return "0 0 4294967295\n"
+            return real_read_text(path, *args, **kwargs)
+
+        def fstat(fd):
+            if fd == workspace.LISTENER_FD:
+                raise OSError(errno.EBADF, "listener fd is unused")
+            return regular
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(workspace.os.environ,
+                                                {"NOTIFY_SOCKET": "/run/test-notify"}))
+            stack.enter_context(mock.patch.object(workspace.os, "getuid", return_value=0))
+            stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                                                  side_effect=read_text))
+            stack.enter_context(mock.patch.object(workspace, "_private_service_account",
+                                                  return_value=service))
+            stack.enter_context(mock.patch.object(workspace, "_require_unused_service_uid"))
+            stack.enter_context(mock.patch.object(workspace, "_require_bootstrap_only_cgroup"))
+            stack.enter_context(mock.patch.object(workspace, "workspace_identity_maps",
+                                                  return_value=maps))
+            stack.enter_context(mock.patch.object(workspace.os, "getgrouplist",
+                                                  return_value=[1000, 27]))
+            stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=owner))
+            stack.enter_context(mock.patch.object(workspace, "verify_profile_share"))
+            stack.enter_context(mock.patch.object(workspace, "_verify_runtime_root"))
+            stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=directory))
+            stack.enter_context(mock.patch.object(workspace.grp, "getgrnam",
+                                                  return_value=SimpleNamespace(gr_gid=55)))
+            stack.enter_context(mock.patch.object(workspace, "_publish_listener"))
+            stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=listener))
+            stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
+            stack.enter_context(mock.patch.object(workspace.os, "dup2"))
+            stack.enter_context(mock.patch.object(workspace.os, "pipe2",
+                                                  side_effect=[(10, 11), (12, 13), (14, 15)]))
+            stack.enter_context(mock.patch.object(workspace.signal, "getsignal",
+                                                  return_value=workspace.signal.SIG_DFL))
+            signal_change = stack.enter_context(mock.patch.object(workspace.signal, "signal"))
+            stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
+            stack.enter_context(mock.patch.object(workspace.os, "close"))
+            stack.enter_context(mock.patch.object(workspace.os, "write", return_value=2))
+            stack.enter_context(mock.patch.object(workspace, "_pipe_line", return_value=b"U\n"))
+            write_maps = stack.enter_context(
+                mock.patch.object(workspace, "_write_and_verify_namespace_maps"))
+            stack.enter_context(mock.patch.object(workspace.select, "select",
+                                                  return_value=([14], [], [])))
+            stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
+            verify = stack.enter_context(
+                mock.patch.object(workspace, "_verify_native_adapter_process"))
+            notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
+
+            workspace._bootstrap_workspace_native(
+                shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
+                owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
+                device=8, inode=19, lock_fds=(3,), unit="test.service")
+
+        write_maps.assert_called_once_with(pathlib.Path("/proc/123"), maps)
+        verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (123, "test.service"))
+        self.assertIn(mock.call(workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
+                      signal_change.call_args_list)
 
 
 class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
@@ -432,7 +561,7 @@ class WorkspaceBootstrapParentTests(unittest.TestCase):
             unit = "little-mester-vm-profile-012345abcdef-workspace-candidate.service"
             args.update(unit=unit, candidate_staging_root=(
                 pathlib.Path("/run") / (unit.removesuffix(".service") + "-staging")))
-        workspace.bootstrap_workspace(**(args | changes))
+        workspace._bootstrap_workspace_custom_diagnostic(**(args | changes))
 
     def fail_candidate_before_scratch_cleanup(self, *, pidfd_exited: bool,
                                               inventory_members=None,
@@ -2760,8 +2889,8 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
         self.assertEqual(close.call_args.args[0],
                          {0, 1, 2, 3, 4, 11, 12, workspace.LISTENER_FD})
         self.assertEqual(execute.call_args,
-                         mock.call("/usr/bin/virtiofsd", workspace.build_virtiofsd_argv(),
-                                   {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"}))
+                          mock.call("/usr/bin/virtiofsd", workspace._build_diagnostic_chroot_argv(),
+                                    {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"}))
 
     def test_pivot_detaches_whole_old_root_then_closes_both_root_fds_before_return(self):
         events = []
@@ -3627,7 +3756,7 @@ class ServiceBoundaryTests(unittest.TestCase):
         argv = workspace.build_virtiofsd_argv()
         self.assertEqual(argv[0], "/usr/bin/virtiofsd")
         self.assertEqual(argv[argv.index("--fd") + 1], str(workspace.LISTENER_FD))
-        self.assertEqual(argv[argv.index("--sandbox") + 1], "chroot")
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "namespace")
         self.assertIn("--no-announce-submounts", argv)
         self.assertFalse(any(arg.startswith(("--uid-map", "--gid-map", "--socket-path",
                                              "--socket-group")) for arg in argv))
@@ -3657,8 +3786,8 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("code-update.lock", unit)
         helper = (ROOT / "lib/vm/system-vm-workspace.py").read_text()
         self.assertIn('def bootstrap_workspace(', helper)
-        self.assertIn('"--sandbox", "chroot"', helper)
-        self.assertNotIn('"--sandbox", "namespace"', helper)
+        self.assertIn('"--sandbox", "namespace"', helper)
+        self.assertIn('"--sandbox", "chroot"', helper)  # diagnostic-only candidate recipe
         self.assertIn('"/usr/libexec/virtiofsd"', helper)
         self.assertIn("build_virtiofsd_argv", helper)
         self.assertIn("verify_service_workspace()", helper)

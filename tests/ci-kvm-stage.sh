@@ -49,8 +49,8 @@ workflow_sha="${GITHUB_SHA:-$source_sha}"
 state_args=(--run-dir "$state_dir" --run-id "$LM_CI_RUN_ID" --attempt "$run_attempt"
   --source-sha "$source_sha" --workflow-sha "$workflow_sha")
 
-readonly image_url='https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img'
-readonly image_sha256='04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94'
+readonly image_url='https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img'
+readonly image_sha256='28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d'
 readonly guest_disk_gib=24
 readonly guest_disk_bytes=$((guest_disk_gib * 1024 * 1024 * 1024))
 
@@ -473,7 +473,7 @@ with socket.socket() as listener:
     print(listener.getsockname()[1])
 PY
 )"
-  image="$tmp/noble.img"
+  image="$tmp/resolute.img"
   seed="$tmp/seed.iso"
   overlay="$tmp/guest.qcow2"
   key="$tmp/id_ed25519"

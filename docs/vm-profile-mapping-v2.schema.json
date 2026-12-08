@@ -89,14 +89,41 @@
       "type": "object"
     },
     "base": {
-      "additionalProperties": false,
-      "properties": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "manifest_sha256": {
+                "const": "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc"
+              },
+              "source_sha256": {
+                "const": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+              }
+            }
+          },
+          {
+            "properties": {
+              "manifest_sha256": {
+                "const": "67bb4b2bf4653317bb193e0996c19c6e36b84bda7a4b385a82697fe07884bad0"
+              },
+              "source_sha256": {
+                "const": "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
+              }
+            }
+          }
+        ],
+        "properties": {
         "manifest_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
-          "type": "string"
+          "enum": [
+            "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc",
+            "67bb4b2bf4653317bb193e0996c19c6e36b84bda7a4b385a82697fe07884bad0"
+          ]
         },
         "source_sha256": {
-          "const": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+          "enum": [
+            "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+            "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
+          ]
         }
       },
       "required": [

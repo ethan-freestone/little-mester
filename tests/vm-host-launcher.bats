@@ -539,9 +539,9 @@ assert 'stop_oauth_harness' in text and 'ci_launch_tracked oauth_pid' in text
 assert 'terminate_oauth_bridge_groups' in text and 'bridge-process.json' in pathlib.Path(sys.argv[1]).with_name('ci-qemu-oauth-bridge.py').read_text()
 assert 'oauth_cleanup_unproved' in text and 'oauth_evidence_is_clear' in text
 assert 'process_state' in text and "printf '?'" in text
-assert 'runs-on: ubuntu-24.04' in job
-assert 'runs-on: ubuntu-24.04' in production_job
-assert 'runs-on: ubuntu-24.04' in profile_job
+assert 'runs-on: ubuntu-26.04' in job
+assert 'runs-on: ubuntu-26.04' in production_job
+assert 'runs-on: ubuntu-26.04' in profile_job
 assert 'contents: read' in workflow_text
 assert 'cancel-in-progress: true' in workflow_text
 assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in job

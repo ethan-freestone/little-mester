@@ -14,8 +14,8 @@ import subprocess
 import importlib.util
 
 
-IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"
-IMAGE_SHA256 = "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+IMAGE_URL = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img"
+IMAGE_SHA256 = "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
 MAX_DOWNLOAD_SECONDS = 300
 PROFILE_OVERLAY_NAME = "disk.qcow2"
 PROFILE_OVERLAY_SIZE = 64 * 1024**3
@@ -108,7 +108,7 @@ def validate_profile_overlay_info(data: object, *, expected_base: str) -> int:
 
 
 def validate_profile_base_info(data: object) -> int:
-    """Require the exact qcow2 features observed for the pinned Noble base."""
+    """Require the exact qcow2 features observed for the pinned Resolute base."""
     format_specific = data.get("format-specific") if isinstance(data, dict) else None
     format_data = format_specific.get("data") if isinstance(format_specific, dict) else None
     if not isinstance(format_data, dict):

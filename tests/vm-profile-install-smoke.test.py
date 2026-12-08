@@ -524,7 +524,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             "state": "ready", "owner_uid": owner_uid,
             "runtime": {"sha": self.sha, "manifest_sha256": consumer_digest},
             "base": {
-                "source_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+                "source_sha256": helper._core().APPROVED_BASE_IMAGE_SHA256,
                 "manifest_sha256": helper.PROFILE_BASE_MANIFEST,
             },
             "workspace": {"path": "/workspace", "device": 1, "inode": 1},
@@ -894,7 +894,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
               mock.patch.object(core.grp, "getgrnam",
                                 return_value=SimpleNamespace(gr_gid=987))):
             self.assertEqual(core.mapping_schema()["properties"]["base"]["properties"]
-                             ["source_sha256"]["const"], core.APPROVED_BASE_IMAGE_SHA256)
+                             ["source_sha256"]["enum"], sorted(core.APPROVED_BASE_IMAGES))
             core.atomic_write_mapping(mapping_path, mapping)
             loaded, mapped_instance = core.load_mapping(
                 "smoke", expected_owner_uid=1000, require_ready=True)

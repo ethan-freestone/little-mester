@@ -35,7 +35,8 @@ def ready_mapping() -> dict:
         name="dev", owner_uid=1000, runtime_sha="a" * 40,
         vm_uid=400, vm_gid=401, proxy_uid=402, proxy_gid=403,
         base_source_sha256=core.APPROVED_BASE_IMAGE_SHA256,
-        base_manifest_sha256="b" * 64, ssh_port=22223)
+        base_manifest_sha256=core.APPROVED_BASE_IMAGES[
+            core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"], ssh_port=22223)
     identity = {"device": 1, "inode": 101}
     digest_identity = {**identity, "sha256": "c" * 64}
     return {
@@ -45,7 +46,8 @@ def ready_mapping() -> dict:
                     "helper_api": core.HELPER_API_VERSION,
                     "runtime_api": core.RUNTIME_API_VERSION},
         "base": {"source_sha256": core.APPROVED_BASE_IMAGE_SHA256,
-                 "manifest_sha256": "b" * 64},
+                 "manifest_sha256": core.APPROVED_BASE_IMAGES[
+                     core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"]},
         "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
         "accounts": {
             "vm": {"name": instance.vm_user, "uid": 400, "gid": 401},
@@ -161,6 +163,7 @@ class ProfileMappingTests(unittest.TestCase):
     def test_rejects_unapproved_base_port_identity_and_resource_changes(self):
         mutations = (
             lambda m: m["base"].update(source_sha256="e" * 64),
+            lambda m: m["base"].update(manifest_sha256="e" * 64),
             lambda m: m["resources"].update(ssh_port=22224),
             lambda m: m["resources"].update(memory_mib=True),
             lambda m: m["accounts"]["vm"].update(name="arbitrary"),
@@ -173,6 +176,27 @@ class ProfileMappingTests(unittest.TestCase):
             mutate(candidate)
             with self.subTest(candidate=candidate), self.assertRaises(core.Refused):
                 core.instance_from_mapping(candidate)
+
+    def test_legacy_noble_base_remains_readable_without_migration(self):
+        mapping = ready_mapping()
+        legacy_sha, legacy = next(iter(core.LEGACY_BASE_IMAGES.items()))
+        mapping["base"] = {
+            "source_sha256": legacy_sha,
+            "manifest_sha256": legacy["manifest_sha256"],
+        }
+        unchanged = copy.deepcopy(mapping)
+        self.assertEqual(core.validate_mapping(mapping), mapping)
+        instance = core.instance_from_mapping(mapping)
+        self.assertEqual(instance.base_path,
+                         pathlib.Path("/var/lib/little-mester-vm/bases")
+                         / legacy_sha / "base.qcow2")
+        self.assertEqual(mapping, unchanged, "legacy metadata must not be migrated on read")
+        pairs = core.mapping_schema()["properties"]["base"]["oneOf"]
+        self.assertEqual(
+            {(pair["properties"]["source_sha256"]["const"],
+              pair["properties"]["manifest_sha256"]["const"]) for pair in pairs},
+            {(source_sha, base["manifest_sha256"])
+             for source_sha, base in core.APPROVED_BASE_IMAGES.items()})
 
     def test_state_transaction_and_provisioning_evidence_must_cohere(self):
         cases = []

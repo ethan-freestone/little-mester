@@ -130,13 +130,14 @@ distinct from mapping state `ready`.
 
 ## 3. Shared immutable approved base
 
-There is one approved source for this increment; do not substitute `latest`,
-another revision, digest, architecture, or image:
+New installs use this approved source; do not substitute `latest`, another
+revision, digest, architecture, or image. Existing profiles remain pinned to
+their previously approved Noble base and are not migrated:
 
 ```text
-Ubuntu 24.04 Noble amd64
-https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
-SHA-256 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+Ubuntu 26.04 Resolute amd64 (release 2026-11-29)
+https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img
+SHA-256 28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d
 ```
 
 This reuses the singleton's pinned-byte digest policy. It does not claim
@@ -154,7 +155,9 @@ The minimal store is:
 | Lock | `/run/little-mester-vm-control/base-<source-sha256>.lock` | Root-only single-link regular lock; acquired after shared maintenance lock. |
 
 The profile mapping records its base reference before any overlay is created.
-The manifest and image are verified on reuse. A missing, malformed, replaced,
+The parser requires the source SHA and published-manifest digest to be one of
+the two fixed immutable pairs (legacy Noble or new Resolute); they cannot be
+mixed. The manifest and image are verified on reuse. A missing, malformed, replaced,
 or digest-mismatched published base causes refusal; it is never overwritten,
 repaired, or deleted in place. Base preparation is narrowly scoped to this
 approved image and is not a general image manager. Published bases, including

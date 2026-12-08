@@ -347,7 +347,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("name: VM default instance integration tests", production)
         self.assertIn("name: VM profile integration tests", profile)
         self.assertIn("name: VM workspace candidate-order integration", candidate_order)
-        self.assertIn("runs-on: ubuntu-24.04", candidate_order)
+        self.assertIn("runs-on: ubuntu-26.04", candidate_order)
         self.assertIn("GITHUB_SHA", candidate_order)
         self.assertIn("tests/ci-kvm-profile.py --workspace-order-candidate-only", candidate_order)
         self.assertIn("tests/ci-kvm-profile.py --cleanup", candidate_order)
@@ -357,7 +357,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", candidate_order)
         self.assertNotIn("sysctl -w", candidate_order)
         self.assertNotIn("expected failure", candidate_order.lower())
-        self.assertIn("runs-on: ubuntu-24.04", production)
+        self.assertIn("runs-on: ubuntu-26.04", production)
         self.assertIn("GITHUB_SHA", production)
         self.assertIn("tests/ci-kvm-system-unit.py", production)
         self.assertIn("timeout-minutes: 45", production)
@@ -365,7 +365,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("runs-on: self-hosted", production)
         self.assertNotIn("tests/ci-kvm-system-unit.py", transient)
         self.assertIn("name: VM namespace diagnostics", diagnostics)
-        self.assertIn("runs-on: ubuntu-24.04", diagnostics)
+        self.assertIn("runs-on: ubuntu-26.04", diagnostics)
         self.assertIn("--namespace-diagnostics", diagnostics)
         self.assertIn("tests/ci-kvm-system-unit.py", diagnostics)
         self.assertNotIn("/dev/kvm", diagnostics)
@@ -509,7 +509,7 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_temporary_procfs_abc_is_pr_branch_scoped_before_production_startup(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         workspace = workflow_job(workflow, "vm-workspace-services")
-        self.assertIn("name: VM workspace production services\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60",
+        self.assertIn("name: VM workspace production services\n    runs-on: ubuntu-26.04\n    timeout-minutes: 60",
                       workflow)
         diagnostic = "Run temporary procfs A/B/C diagnostic"
         cleanup = "Stop temporary procfs A/B/C diagnostic units"

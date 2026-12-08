@@ -22,7 +22,7 @@ jobs:
   # ── 1. TypeScript / Node ─────────────────────────────────────────
   node:
     name: TypeScript build and tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
   # ── 2. Bats — lab script, TUI JSX guard, exit-confirm static ────
   bats:
     name: CLI and TUI tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +54,7 @@ jobs:
   # ── 3. VM unit & contract tests ──────────────────────────────────
   vm-unit-contract:
     name: VM unit and contract tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -74,7 +74,7 @@ jobs:
   # ── 4. Transient hosted QEMU guest integration; no TCG fallback ───
   transient-qemu-integration:
     name: VM guest integration tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       LM_CI_RUN_ID: ${{ github.run_id }}
@@ -110,7 +110,7 @@ jobs:
           fi
       - name: Report runner architecture, identity, and initial KVM device state
         run: |
-          printf 'runner_label=ubuntu-24.04\narchitecture=%s\n' "$(uname -m)"
+          printf 'runner_label=ubuntu-26.04\narchitecture=%s\n' "$(uname -m)"
           id
           if [[ -e /dev/kvm || -L /dev/kvm ]]; then
             stat -c 'path=%n type=%F mode=%a owner=%U group=%G' -- /dev/kvm
@@ -169,7 +169,7 @@ jobs:
   # ── 5. Exploratory systemd namespace controls on a separate runner ──
   systemd-namespace-diagnostics:
     name: VM namespace diagnostics
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -183,7 +183,7 @@ jobs:
   # ── 6. Exact installed production acceptance on its own hosted KVM runner ──
   production-systemd-vm-acceptance:
     name: VM default instance integration tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       LM_CI_RUN_ID: ${{ github.run_id }}
@@ -214,7 +214,7 @@ jobs:
           fi
       - name: Report runner architecture, identity, and initial KVM device state
         run: |
-          printf 'runner_label=ubuntu-24.04\narchitecture=%s\n' "$(uname -m)"
+          printf 'runner_label=ubuntu-26.04\narchitecture=%s\n' "$(uname -m)"
           id
           if [[ -e /dev/kvm || -L /dev/kvm ]]; then
             stat -c 'path=%n type=%F mode=%a owner=%U group=%G' -- /dev/kvm
@@ -259,7 +259,7 @@ jobs:
   # Actual workspace services qualify independently of KVM availability.
   vm-workspace-services:
     name: VM workspace production services
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -331,7 +331,7 @@ jobs:
   # candidate order through the shared launcher primitives.
   vm-workspace-order-candidate:
     name: VM workspace candidate-order integration
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -382,7 +382,7 @@ jobs:
   # ── 7. Exact named-profile production acceptance on its own hosted KVM runner ──
   vm-profile-integration:
     name: VM profile integration tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -410,7 +410,7 @@ jobs:
           fi
       - name: Report runner architecture, identity, and initial KVM device state
         run: |
-          printf 'runner_label=ubuntu-24.04\narchitecture=%s\n' "$(uname -m)"
+          printf 'runner_label=ubuntu-26.04\narchitecture=%s\n' "$(uname -m)"
           id
           if [[ -e /dev/kvm || -L /dev/kvm ]]; then
             stat -c 'path=%n type=%F mode=%a owner=%U group=%G' -- /dev/kvm
@@ -470,7 +470,7 @@ jobs:
   # ── 8. Hygiene — ShellCheck and shared Python validation ────────
   hygiene:
     name: Code quality
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
@@ -481,7 +481,7 @@ jobs:
   # ── 9. Ticket store ─────────────────────────────────────────────
   ticket-store:
     name: Ticket system validation
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4

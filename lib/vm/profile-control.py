@@ -49,12 +49,24 @@ CODE_MARKER = CONFIG / "code-update.in-progress"
 OWNER_RECORD = CONFIG / "profile-control-owner.json"
 MAX_REQUEST = 12 * 1024
 QMP_STOP_SECONDS = 18.0
-PROFILE_BASE_MANIFEST = hashlib.sha256(
+LEGACY_PROFILE_BASE_MANIFEST = hashlib.sha256(
     b"little-mester-approved-noble-base-v1\0"
     b"https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
     b"ubuntu-24.04-server-cloudimg-amd64.img\0"
     b"04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94\0"
     b"3758096384\0qcow2\0read-only\n").hexdigest()
+PROFILE_BASE_MANIFEST = hashlib.sha256(
+    b"little-mester-approved-resolute-base-v1\0"
+    b"https://cloud-images.ubuntu.com/releases/resolute/release-20261129/"
+    b"ubuntu-26.04-server-cloudimg-amd64.img\0"
+    b"28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d\0"
+    b"3758096384\0qcow2\0read-only\n").hexdigest()
+PROFILE_BASE_MANIFESTS = {
+    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94":
+        LEGACY_PROFILE_BASE_MANIFEST,
+    "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d":
+        PROFILE_BASE_MANIFEST,
+}
 PROFILE_CGROUP_OVERHEAD_MIB = 1024
 PROFILE_HOST_RESERVE_BYTES = 2048 * 1024 * 1024
 PROFILE_CONTROL_API = 3
@@ -140,7 +152,7 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
+    "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
 
 
 class Refused(RuntimeError):
@@ -241,13 +253,17 @@ def _runtime_module_source(instance, relative: str,
         os.close(fd)
 
 
-def _validate_provisioner_base_declaration(source: bytes, path: pathlib.Path) -> None:
+def _validate_provisioner_base_declaration(source: bytes, path: pathlib.Path,
+                                           base_sha256: str) -> None:
     """Check the provisioner's literal base contract before executing its code."""
     core = _core()
+    base = core.APPROVED_BASE_IMAGES.get(base_sha256)
+    if base is None:
+        raise Refused("profile selects an unapproved base image")
     expected = {
-        "IMAGE_URL": core.APPROVED_BASE_IMAGE_URL,
-        "IMAGE_SHA256": core._approved_base_digest(),
-        "PROFILE_BASE_VIRTUAL_SIZE": core.APPROVED_BASE_VIRTUAL_SIZE,
+        "IMAGE_URL": base["url"],
+        "IMAGE_SHA256": base_sha256,
+        "PROFILE_BASE_VIRTUAL_SIZE": base["virtual_size"],
     }
     try:
         tree = ast.parse(source, filename=str(path), mode="exec")
@@ -278,10 +294,11 @@ def _validate_provisioner_base_declaration(source: bytes, path: pathlib.Path) ->
         raise Refused("selected profile provisioner base contract differs from signed policy")
 
 
-def _load_profile_provisioner(instance, expected_manifest_sha256: str):
+def _load_profile_provisioner(instance, expected_manifest_sha256: str,
+                              base_sha256: str):
     path, source = _runtime_module_source(
         instance, "lib/vm/parent-provision.py", expected_manifest_sha256)
-    _validate_provisioner_base_declaration(source, path)
+    _validate_provisioner_base_declaration(source, path, base_sha256)
     name = f"profile_control_provision_runtime_{instance.runtime_sha}"
     module = sys.modules.get(name)
     if module is not None:
@@ -300,17 +317,20 @@ def _load_profile_provisioner(instance, expected_manifest_sha256: str):
             sys.modules.pop(name, None)
             raise Refused("selected profile provisioner could not be loaded") from error
     core = _core()
-    if (getattr(module, "IMAGE_URL", None) != core.APPROVED_BASE_IMAGE_URL
-            or getattr(module, "IMAGE_SHA256", None) != core._approved_base_digest()
+    base = core.APPROVED_BASE_IMAGES.get(base_sha256)
+    if (base is None
+            or getattr(module, "IMAGE_URL", None) != base["url"]
+            or getattr(module, "IMAGE_SHA256", None) != base_sha256
             or type(getattr(module, "PROFILE_BASE_VIRTUAL_SIZE", None)) is not int
-            or module.PROFILE_BASE_VIRTUAL_SIZE != core.APPROVED_BASE_VIRTUAL_SIZE):
+            or module.PROFILE_BASE_VIRTUAL_SIZE != base["virtual_size"]):
         sys.modules.pop(name, None)
         raise Refused("selected profile provisioner base contract differs from signed policy")
     return module
 
 
 @contextlib.contextmanager
-def _provision(instance, *, expected_manifest_sha256: str):
+def _provision(instance, *, expected_manifest_sha256: str,
+               base_sha256: str | None = None):
     """Lease and load only the provisioner selected by a profile's recorded SHA."""
     if (getattr(instance, "kind", None) != "profile"
             or not isinstance(getattr(instance, "runtime_sha", None), str)
@@ -323,7 +343,10 @@ def _provision(instance, *, expected_manifest_sha256: str):
         manifest_sha256 = _runtime_manifest(instance.runtime_sha)
         if manifest_sha256 != expected_manifest_sha256:
             raise Refused("pinned profile runtime no longer matches its recorded manifest")
-        provision = _load_profile_provisioner(instance, manifest_sha256)
+        if base_sha256 is None:
+            base_sha256 = _core()._approved_base_digest()
+        provision = _load_profile_provisioner(
+            instance, manifest_sha256, base_sha256)
         yield provision
     finally:
         os.close(sha_fd)
@@ -1849,7 +1872,7 @@ def _ensure_base(instance, provision) -> dict[str, int | str]:
             timeout=310, check=False)
         os.fsync(part_fd)
         if result.returncode:
-            raise Refused("approved Noble base download failed; partial evidence retained")
+            raise Refused("approved Resolute base download failed; partial evidence retained")
     finally:
         os.close(part_fd)
     verify_fd = os.open(partial, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1858,17 +1881,17 @@ def _ensure_base(instance, provision) -> dict[str, int | str]:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                 or _sha256_fd(verify_fd) != provision.IMAGE_SHA256):
-            raise Refused("approved Noble base download has an unsafe identity or digest")
+            raise Refused("approved Resolute base download has an unsafe identity or digest")
         result = subprocess.run(
             ["/usr/bin/qemu-img", "info", "--output=json", "-f", "qcow2", str(partial)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=30, check=False)
         if result.returncode:
-            raise Refused("qemu-img could not verify the approved Noble base")
+            raise Refused("qemu-img could not verify the approved Resolute base")
         try:
             provision.validate_profile_base_info(json.loads(result.stdout))
         except (UnicodeError, json.JSONDecodeError, TypeError) as error:
-            raise Refused("approved Noble base metadata is malformed") from error
+            raise Refused("approved Resolute base metadata is malformed") from error
         os.fchmod(verify_fd, 0o444)
         os.fchown(verify_fd, 0, 0)
         os.fsync(verify_fd)
@@ -2773,14 +2796,16 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
             elif current["state"] == "unprovisioned":
                 with _provision(
                         instance,
-                        expected_manifest_sha256=current["runtime"]["manifest_sha256"]) as provision:
+                        expected_manifest_sha256=current["runtime"]["manifest_sha256"],
+                        base_sha256=current["base"]["source_sha256"]) as provision:
                     _start_profile_reprovision(core, current, instance, provision)
             elif (current["state"] == "installing"
                   and current["transaction"]["operation"] == "install"
                   and current["transaction"]["mode"] == "reprovision"):
                 with _provision(
                         instance,
-                        expected_manifest_sha256=current["runtime"]["manifest_sha256"]) as provision:
+                        expected_manifest_sha256=current["runtime"]["manifest_sha256"],
+                        base_sha256=current["base"]["source_sha256"]) as provision:
                     _resume_profile_reprovision(current, instance, provision)
             else:
                 raise Refused("preserving an incomplete or foreign profile lifecycle transaction")
@@ -2951,8 +2976,9 @@ def _load_profile(name: str, *, owner_uid: int | None = None,
             _verify_profile_accounts(mapping, allow_blank_marker=True)
         else:
             _verify_profile_accounts(mapping)
-    if (mapping["base"]["source_sha256"] != _core()._approved_base_digest()
-            or mapping["base"]["manifest_sha256"] != PROFILE_BASE_MANIFEST):
+    expected_base_manifest = PROFILE_BASE_MANIFESTS.get(mapping["base"]["source_sha256"])
+    if (expected_base_manifest is None
+            or mapping["base"]["manifest_sha256"] != expected_base_manifest):
         raise Refused("profile mapping does not identify the fixed approved-base manifest")
     if verify_runtime:
         sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
@@ -3226,7 +3252,8 @@ def _service_qemu(name: str) -> None:
             raise Refused("pinned profile runtime no longer matches its installed manifest")
         with _provision(
                 instance,
-                expected_manifest_sha256=mapping["runtime"]["manifest_sha256"]):
+                expected_manifest_sha256=mapping["runtime"]["manifest_sha256"],
+                base_sha256=mapping["base"]["source_sha256"]):
             _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
             _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
             _verify_unit_bytes(instance.workspace_unit,

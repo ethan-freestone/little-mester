@@ -273,7 +273,7 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
 PROFILE_CONTROL_CORE = pathlib.Path("/usr/libexec/little-mester-vm/profile-control-core.py")
 PROFILE_INSTANCE_POLICY = pathlib.Path("/usr/libexec/little-mester-vm/vm-instance.py")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
-    "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f")
+    "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/runtime-root.py":
@@ -316,7 +316,6 @@ def _profile_virtiofs_recipe(payload: bytes) -> dict:
             "/usr/bin/virtiofsd", "/usr/libexec/virtiofsd",
             "/usr/lib/qemu/virtiofsd", "/usr/lib/virtiofsd",
         ],
-        "namespace_helpers": ["/usr/bin/newuidmap", "/usr/bin/newgidmap"],
         "dependency_resolver": "/usr/bin/ldd",
         "required_directories": [
             "/dev", "/etc", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
@@ -472,20 +471,6 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
         refuse("no protected host virtiofsd executable is available")
     resolver = pathlib.Path(recipe["dependency_resolver"])
     dependencies = _profile_virtiofs_dependencies(executable, resolver)
-    namespace_helpers = []
-    for helper_text in recipe["namespace_helpers"]:
-        helper = pathlib.Path(helper_text)
-        try:
-            helper_info = os.lstat(helper)
-        except OSError as error:
-            raise RuntimeError("virtiofs namespace ID-mapping helper is unavailable") from error
-        if (not stat.S_ISREG(helper_info.st_mode) or helper_info.st_uid != 0
-                or helper_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                or not os.access(helper, os.X_OK)):
-            refuse("virtiofs namespace ID-mapping helper is not protected and executable")
-        _safe_virtiofs_source(helper)
-        namespace_helpers.append((helper, helper, True))
-        dependencies.extend(_profile_virtiofs_dependencies(helper, resolver))
     dependencies = sorted(set(dependencies), key=str)
     stage = parent / f".virtiofs-root.{transaction_id}.tmp"
     if stage.exists() or stage.is_symlink():
@@ -507,7 +492,6 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
     entries: dict[str, dict] = {}
     directory_paths = {pathlib.Path(value) for value in recipe["required_directories"]}
     source_files = [(executable, pathlib.Path(recipe["daemon_destination"]), True)]
-    source_files.extend(namespace_helpers)
     source_files.extend((path, path, False) for path in dependencies)
     try:
         for source, destination_path, is_executable in source_files:

@@ -4465,7 +4465,7 @@ def qualification(*, service_only: bool = False,
         pathlib.Path("/etc/systemd/system") / peer_instance.workspace_unit,
         pathlib.Path("/etc/systemd/system") / peer_instance.metrics_unit,
         peer_instance.workspace_dropin,
-        pathlib.Path("/var/lib/little-mester-vm/bases") / "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+        pathlib.Path("/var/lib/little-mester-vm/bases") / "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d",
     )
     for path in paths:
         assert_absent(path)

@@ -159,7 +159,7 @@ def init(args: argparse.Namespace) -> int:
         "deadline_monotonic": time.monotonic() + args.overall_seconds,
         "overall_seconds": args.overall_seconds, "stage_results": {},
         "qemu_mode": "stopped",
-        "image": str(work / "noble.img"), "seed": str(work / "seed.iso"),
+        "image": str(work / "resolute.img"), "seed": str(work / "seed.iso"),
         "overlay": str(work / "guest.qcow2"), "serial_log": str(work / "serial.log"),
         "private_key": str(work / "id_ed25519"), "known_hosts": str(work / "known_hosts"),
     }

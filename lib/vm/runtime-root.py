@@ -6,7 +6,8 @@ import pathlib
 import re
 import stat
 
-RECIPE_SHA256 = "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f"
+RECIPE_SHA256 = "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97"
+LEGACY_RECIPE_SHA256 = "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f"
 ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 RECIPE = ROOT.parent / "profile-virtiofs-root.json"
 
@@ -61,7 +62,8 @@ def verify(root=ROOT, recipe=RECIPE):
     if (type(manifest) is not dict
             or set(manifest) != {"schema_version", "recipe_sha256", "entries"}
             or type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != 1 or manifest["recipe_sha256"] != RECIPE_SHA256
+            or manifest["schema_version"] != 1
+            or manifest["recipe_sha256"] not in (RECIPE_SHA256, LEGACY_RECIPE_SHA256)
             or type(manifest["entries"]) is not list):
         raise RuntimeError("invalid minimal-root manifest")
     expected = {}
@@ -78,9 +80,15 @@ def verify(root=ROOT, recipe=RECIPE):
                 or fields.get(row["type"]) != set(row) or type(row.get("mode")) is not int):
             raise RuntimeError("invalid minimal-root manifest entry")
         expected[row["path"]] = row
-    for path in ("/usr/bin/virtiofsd", "/usr/bin/newuidmap", "/usr/bin/newgidmap"):
+    required_executables = ["/usr/bin/virtiofsd"]
+    if manifest["recipe_sha256"] == LEGACY_RECIPE_SHA256:
+        required_executables.extend(("/usr/bin/newuidmap", "/usr/bin/newgidmap"))
+    for path in required_executables:
         if expected.get(path, {}).get("type") != "file" or expected[path]["mode"] != 0o555:
             raise RuntimeError("minimal-root executable is missing")
+    if (manifest["recipe_sha256"] == RECIPE_SHA256
+            and any(path in expected for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))):
+        raise RuntimeError("new minimal root must not include namespace mapping helpers")
     for path in ("/dev", "/etc", "/proc", "/run", "/tmp", "/usr", "/usr/bin",
                  "/workspace", "/run/profile"):
         if expected.get(path) != {"path": path, "type": "directory", "mode": 0o555}:

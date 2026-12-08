@@ -217,7 +217,7 @@ def _preflight(context: tuple[str, str]) -> bool:
         print("PROC_ABC overall=PRECHECK_FAILED reason=systemd-tools", flush=True)
         return False
     first_line = version.splitlines()[0] if version.splitlines() else "unknown"
-    print(f"PROC_ABC runner=ubuntu-24.04 kernel={os.uname().release} systemd={first_line} "
+    print(f"PROC_ABC runner=ubuntu-26.04 kernel={os.uname().release} systemd={first_line} "
           "service_identity=default-root scope=reduced-diagnostic "
           "production_equivalence=false exact_errno=captured", flush=True)
     for case in CASES:

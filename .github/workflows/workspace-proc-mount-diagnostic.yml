@@ -27,7 +27,7 @@ jobs:
   workspace-proc-mount-diagnostic:
     name: Owner-authorized workspace proc-mount A/B
     if: ${{ inputs.authorize_disposable_vm == 'yes' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: workspace-proc-mount-diagnostic
     timeout-minutes: 360
     env:

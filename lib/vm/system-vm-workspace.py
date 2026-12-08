@@ -369,12 +369,11 @@ BOOTSTRAP_FILESYSTEMS = frozenset((
     "overlay", "proc", "ramfs", "rootfs", "securityfs", "squashfs",
     "sysfs", "tmpfs", "tracefs", "udf", "vfat", "virtiofs", "xfs",
 ))
-# virtiofsd 1.10.0/1.10.1 main.rs::drop_capabilities(), with inode handles disabled.
+# virtiofsd 1.13.2 main.rs capability policy, with inode handles disabled.
 DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
-# 1.10.1 changes fallback behavior when user-namespace metadata is unavailable.
-# This launcher requires readable namespace maps and setgroups=allow, then
-# clears supplementary groups before exec; Noble's 1.10.0 package follows that path.
-REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.10.0", "virtiofsd 1.10.1"))
+# The adapter pre-creates only the identity user namespace; native virtiofsd
+# 1.13.2 owns its remaining namespace, proc, pivot, seccomp, and cap setup.
+REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2",))
 # Needed only until the daemon's chroot/capng initialization has completed.
 EXEC_CAPS = DAEMON_CAPS | {8, 18}  # SETPCAP, SYS_CHROOT
 BOOTSTRAP_CAP_NAMES = (
@@ -1439,7 +1438,14 @@ def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str
 
 
 def build_virtiofsd_argv() -> list[str]:
-    """Only the bootstrap may launch the protected, already mapped daemon."""
+    """Use upstream namespace confinement after the exact identity map exists."""
+    return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
+            "--shared-dir", "/workspace", "--sandbox", "namespace",
+            "--no-announce-submounts", "--inode-file-handles=never"]
+
+
+def _build_diagnostic_chroot_argv() -> list[str]:
+    """Legacy candidate-only command for the retired proc-mount diagnostic."""
     return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
             "--shared-dir", "/workspace", "--sandbox", "chroot",
             "--no-announce-submounts", "--inode-file-handles=never"]
@@ -2639,12 +2645,12 @@ def _verify_runtime_root() -> None:
         module.verify()
     except (OSError, ValueError, RuntimeError) as error:
         raise Refused(str(error)) from error
-    executable = RUNTIME_ROOT / "usr/bin/virtiofsd"
+    executable = pathlib.Path("/usr/bin/virtiofsd")
     result = subprocess.run([str(executable), "--version"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, timeout=5, check=False)
     if result.returncode or result.stdout.strip() not in REVIEWED_VIRTIOFSD_VERSIONS:
-        raise Refused("workspace runtime requires reviewed virtiofsd 1.10.0 or 1.10.1")
+        raise Refused("workspace runtime requires the reviewed virtiofsd 1.13.2 interface")
 
 
 def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
@@ -2705,7 +2711,7 @@ def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
     operations.prepare_descriptor_capability_handoff(
         lock_fds=lock_fds, ready_fd=ready_fd, release_fd=release_fd, deadline=deadline)
     # ready_fd is CLOEXEC: EOF tells the host parent exec occurred.
-    os.execve("/usr/bin/virtiofsd", build_virtiofsd_argv(),
+    os.execve("/usr/bin/virtiofsd", _build_diagnostic_chroot_argv(),
               {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
     raise Refused("workspace daemon exec returned unexpectedly")
 
@@ -3268,7 +3274,8 @@ def _ack_pid1_pidfd_transfer(channel: socket.socket) -> None:
         raise Refused("workspace PID1 pidfd transfer acknowledgement was incomplete")
 
 
-def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
+def _bootstrap_workspace_custom_diagnostic(
+                        *, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                         owner_uid: int, socket_uid: int, socket_gid: int, service_name: str,
                         device: int, inode: int, lock_fds: tuple[int, ...], unit: str,
                         order: BootstrapOrder = BootstrapOrder.PRODUCTION,
@@ -3565,6 +3572,235 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
             raise Refused("workspace transferred descriptor cleanup failed")
 
 
+def _unshare_identity_user_namespace() -> None:
+    """Create only the user namespace whose exact maps the host parent writes."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(ctypes.c_int(0x10000000)) != 0:  # CLONE_NEWUSER
+        error = ctypes.get_errno()
+        raise OSError(error, "unshare(CLONE_NEWUSER) failed")
+
+
+def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
+                                   maps: WorkspaceIdentityMaps,
+                                   lock_fds: tuple[int, ...]) -> None:
+    """Verify the exec'd upstream parent before transferring systemd MainPID."""
+    proc = pathlib.Path("/proc") / str(pid)
+    try:
+        argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
+        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+                      if ":" in line)
+        environment = (proc / "environ").read_bytes()
+        cgroup = (proc / "cgroup").read_bytes()
+        uid_map = (proc / "uid_map").read_text().split()
+        gid_map = (proc / "gid_map").read_text().split()
+        setgroups = (proc / "setgroups").read_text().strip()
+        user_namespace = os.stat(proc / "ns/user")
+        listener_info = os.stat(proc / "fd" / str(LISTENER_FD))
+        inherited_locks = [os.stat(proc / "fd" / str(fd)) for fd in lock_fds]
+    except OSError as error:
+        raise Refused("native virtiofsd identity process is unavailable after exec") from error
+    current_cgroup = pathlib.Path("/proc/self/cgroup").read_bytes()
+    expected_listener = os.fstat(LISTENER_FD)
+    expected_locks = [os.fstat(fd) for fd in lock_fds]
+    if (argv != build_virtiofsd_argv()
+            or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
+            or status.get("Gid", "").split() != [str(service.pw_gid)] * 4
+            or status.get("Groups", "").split()
+            or b"NOTIFY_SOCKET=" in environment
+            or uid_map != maps.uid_map.split() or gid_map != maps.gid_map.split()
+            or setgroups != "allow" or cgroup != current_cgroup
+            or user_namespace.st_ino == os.stat("/proc/self/ns/user").st_ino
+            or (listener_info.st_dev, listener_info.st_ino)
+            != (expected_listener.st_dev, expected_listener.st_ino)
+            or any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
+                   for actual, expected in zip(inherited_locks, expected_locks))):
+        raise Refused("native virtiofsd did not inherit the exact mapped identity and lifecycle")
+
+
+def _abort_native_adapter_child(pid: int) -> None:
+    """Bound cleanup of the direct, still-unreaped adapter child."""
+    result = _reap_aborted_namespace_intermediate(pid)
+    if result is None:
+        raise Refused("native virtiofsd adapter child could not be reaped safely")
+
+
+def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
+                                owner_uid: int, socket_uid: int, socket_gid: int,
+                                service_name: str, device: int, inode: int,
+                                lock_fds: tuple[int, ...], unit: str) -> None:
+    """Parent-write the identity map, then let upstream own namespace confinement."""
+    if os.geteuid() != 0 or os.getuid() != 0:
+        raise Refused("workspace identity adapter must run as host root")
+    if (pathlib.Path("/proc/self/uid_map").read_text().split()
+            != ["0", "0", "4294967295"]
+            or pathlib.Path("/proc/self/gid_map").read_text().split()
+            != ["0", "0", "4294967295"]):
+        raise Refused("workspace identity adapter must begin in the host identity namespace")
+    if not os.environ.get("NOTIFY_SOCKET", "").startswith(("/", "@")):
+        raise Refused("workspace identity adapter requires its systemd notify socket")
+    if re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
+        raise Refused("workspace identity adapter unit identity is invalid")
+    if (type(lock_fds) is not tuple or not lock_fds or len(lock_fds) > 3
+            or len(set(lock_fds)) != len(lock_fds)
+            or any(type(fd) is not int or fd < 3 or fd == LISTENER_FD for fd in lock_fds)):
+        raise Refused("workspace lifecycle descriptor allowlist is invalid")
+    for fd in lock_fds:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+            raise Refused("workspace lifecycle descriptor is not a protected regular lock")
+
+    owner = pwd.getpwuid(owner_uid)
+    service = _private_service_account(service_name, owner_uid)
+    _require_unused_service_uid(service.pw_uid)
+    _require_bootstrap_only_cgroup()
+    maps = workspace_identity_maps(
+        service_uid=service.pw_uid, service_gid=service.pw_gid,
+        owner_uid=owner_uid, owner_gid=owner.pw_gid,
+        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
+    verify_profile_share(shared_dir, device=device, inode=inode)
+    _verify_runtime_root()
+
+    try:
+        directory = os.lstat(socket_dir)
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    except (OSError, KeyError) as error:
+        raise Refused("workspace listener directory identity is unavailable") from error
+    if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
+            or directory.st_uid != 0 or directory.st_gid != control_gid
+            or stat.S_IMODE(directory.st_mode) != 0o750):
+        raise Refused("workspace listener directory differs from its protected identity")
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pipes: list[int] = []
+    owns_listener_fd = False
+    child: int | None = None
+    handed_off = False
+    previous_sigchld = None
+    deadline = time.monotonic() + 12.0
+    try:
+        path = socket_dir / "virtiofs.sock"
+        _publish_listener(listener, path, socket_uid=socket_uid, socket_gid=socket_gid)
+        try:
+            os.fstat(LISTENER_FD)
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+        else:
+            raise Refused("workspace fixed listener descriptor is already occupied")
+        os.dup2(listener.fileno(), LISTENER_FD, inheritable=True)
+        owns_listener_fd = True
+        listener.close()
+
+        ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
+        release_r, release_w = os.pipe2(os.O_CLOEXEC)
+        exec_r, exec_w = os.pipe2(os.O_CLOEXEC)
+        pipes.extend((ready_r, ready_w, release_r, release_w, exec_r, exec_w))
+        previous_sigchld = signal.getsignal(signal.SIGCHLD)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        child = os.fork()
+        if child == 0:
+            try:
+                for fd in (ready_r, release_w, exec_r):
+                    os.close(fd)
+                try:
+                    os.setgroups([])
+                    _unshare_identity_user_namespace()
+                except BaseException:
+                    os.write(ready_w, b"X\n")
+                    os._exit(127)
+                os.write(ready_w, b"U\n")
+                os.close(ready_w)
+                if _pipe_line(release_r, deadline) != b"M\n":
+                    os.write(exec_w, b"E")
+                    os._exit(127)
+                os.close(release_r)
+                if ((pathlib.Path("/proc/self/uid_map").read_text().split()
+                     != maps.uid_map.split())
+                        or (pathlib.Path("/proc/self/gid_map").read_text().split()
+                            != maps.gid_map.split())
+                        or pathlib.Path("/proc/self/setgroups").read_text().strip() != "allow"):
+                    os.write(exec_w, b"E")
+                    os._exit(127)
+                os.setresgid(0, 0, 0)
+                os.setresuid(0, 0, 0)
+                if (os.geteuid() != 0 or os.getegid() != 0 or os.getgroups()
+                        or not os.get_inheritable(LISTENER_FD)):
+                    os.write(exec_w, b"E")
+                    os._exit(127)
+                for fd in lock_fds:
+                    os.set_inheritable(fd, True)
+                _close_except({0, 1, 2, LISTENER_FD, exec_w, *lock_fds})
+                argv = build_virtiofsd_argv()
+                os.execve(argv[0], argv, {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+            except BaseException:
+                try:
+                    os.write(exec_w, b"E")
+                except OSError:
+                    pass
+                os._exit(127)
+
+        for fd in (ready_w, release_r, exec_w):
+            os.close(fd)
+            pipes.remove(fd)
+        if _pipe_line(ready_r, deadline) != b"U\n":
+            raise Refused("workspace identity user namespace could not be created")
+        _write_and_verify_namespace_maps(pathlib.Path("/proc") / str(child), maps)
+        os.write(release_w, b"M\n")
+        os.close(release_w)
+        pipes.remove(release_w)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([exec_r], [], [], remaining)[0]:
+            raise Refused("native virtiofsd exec exceeded its fixed startup deadline")
+        if os.read(exec_r, 1):
+            raise Refused("native virtiofsd failed before completing exec")
+        _verify_native_adapter_process(
+            child, service=service, maps=maps, lock_fds=lock_fds)
+        _notify_mainpid(child, unit, deadline)
+        handed_off = True
+    finally:
+        listener.close()
+        for fd in pipes:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if owns_listener_fd:
+            try:
+                os.close(LISTENER_FD)
+            except OSError:
+                pass
+        if child is not None and not handed_off:
+            _abort_native_adapter_child(child)
+        if previous_sigchld is not None:
+            signal.signal(signal.SIGCHLD, previous_sigchld)
+
+
+def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
+                        owner_uid: int, socket_uid: int, socket_gid: int,
+                        service_name: str, device: int, inode: int,
+                        lock_fds: tuple[int, ...], unit: str,
+                        order: BootstrapOrder = BootstrapOrder.PRODUCTION,
+                        candidate_staging_root: pathlib.Path | None = None) -> None:
+    """Use native virtiofsd for production; keep the old recipe diagnostic-only."""
+    if not isinstance(order, BootstrapOrder):
+        try:
+            order = BootstrapOrder(order)
+        except (TypeError, ValueError) as error:
+            raise Refused("workspace bootstrap order is invalid") from error
+    if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
+        return _bootstrap_workspace_custom_diagnostic(
+            shared_dir=shared_dir, socket_dir=socket_dir, owner_uid=owner_uid,
+            socket_uid=socket_uid, socket_gid=socket_gid, service_name=service_name,
+            device=device, inode=inode, lock_fds=lock_fds, unit=unit,
+            order=order, candidate_staging_root=candidate_staging_root)
+    if candidate_staging_root is not None:
+        raise Refused("native workspace adapter cannot receive diagnostic staging")
+    return _bootstrap_workspace_native(
+        shared_dir=shared_dir, socket_dir=socket_dir, owner_uid=owner_uid,
+        socket_uid=socket_uid, socket_gid=socket_gid, service_name=service_name,
+        device=device, inode=inode, lock_fds=lock_fds, unit=unit)
+
+
 def _accept_loop_log(unit: str, invocation_id: str, pid: int) -> bool:
     if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
         raise Refused("workspace invocation identity is unavailable")
@@ -3599,6 +3835,147 @@ def workspace_unit_group_matches(unit: str, group: str) -> bool:
     return False
 
 
+def _proc_parent_pid(proc: pathlib.Path) -> int:
+    try:
+        raw = (proc / "stat").read_text()
+        end = raw.rfind(")")
+        fields = raw[end + 1:].split() if end >= 0 else []
+        if len(fields) < 2 or not fields[1].isdecimal():
+            raise ValueError
+        return int(fields[1])
+    except (OSError, ValueError) as error:
+        raise Refused("native virtiofsd process ancestry is unavailable") from error
+
+
+def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
+                            device: int, inode: int) -> None:
+    """Prove upstream's confined worker and promote it to the systemd MainPID."""
+    if os.geteuid() != 0 or re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
+        raise Refused("workspace readiness requires its fixed root service entrypoint")
+    owner = pwd.getpwuid(owner_uid)
+    service = _private_service_account(service_name, owner_uid)
+    maps = workspace_identity_maps(
+        service_uid=service.pw_uid, service_gid=service.pw_gid,
+        owner_uid=owner_uid, owner_gid=owner.pw_gid,
+        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
+    properties = (
+        "Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
+        "InvocationID", "User", "Group", "SupplementaryGroups", "PrivateUsers",
+        "NoNewPrivileges", "CapabilityBoundingSet", "AmbientCapabilities")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager",
+         *(f"--property={key}" for key in properties), unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=5, check=False)
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "all"
+            or (state.get("ActiveState"), state.get("SubState")) not in
+            (("active", "running"), ("activating", "start-post"))
+            or state.get("User", "") not in ("", "root", "0")
+            or not workspace_unit_group_matches(unit, state.get("Group", ""))
+            or state.get("SupplementaryGroups", "").split()
+            or state.get("PrivateUsers") not in ("no", "false")
+            or state.get("NoNewPrivileges") != "yes"
+            or state.get("AmbientCapabilities", "")
+            or set(state.get("CapabilityBoundingSet", "").upper().split())
+            != set(BOOTSTRAP_CAP_NAMES.split())
+            or re.fullmatch(r"[1-9][0-9]{0,9}", state.get("MainPID", "")) is None
+            or re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is None
+            or not state.get("ControlGroup", "").startswith("/")):
+        raise Refused("workspace unit has unsafe notify, identity, or privilege state")
+
+    main_pid = int(state["MainPID"])
+    control_group = state["ControlGroup"]
+    expected_cgroup = f"0::{control_group}"
+    expected_argv = build_virtiofsd_argv()
+    expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        try:
+            members = _cgroup_members(control_group)
+            workers = []
+            for pid in members:
+                proc = pathlib.Path("/proc") / str(pid)
+                argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
+                if argv != expected_argv:
+                    continue
+                status = dict(line.split(":", 1)
+                              for line in (proc / "status").read_text().splitlines()
+                              if ":" in line)
+                environment = (proc / "environ").read_bytes()
+                root = os.stat(proc / "root")
+                if ((root.st_dev, root.st_ino) != (device, inode)
+                        or status.get("NSpid", "").split()[-1:] != ["1"]
+                        or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
+                        or status.get("Gid", "").split() != [str(service.pw_gid)] * 4
+                        or b"NOTIFY_SOCKET=" in environment
+                        or status.get("Groups", "").split()
+                        or status.get("NoNewPrivs", "").strip() != "1"
+                        or status.get("Seccomp", "").strip() != "2"
+                        or any(int(status[key].strip(), 16) != expected_caps
+                               for key in ("CapEff", "CapPrm"))
+                        or any(int(status[key].strip(), 16) != 0
+                               for key in ("CapInh", "CapAmb"))
+                        or int(status["CapBnd"].strip(), 16) & ~expected_caps
+                        or (proc / "uid_map").read_text().split() != maps.uid_map.split()
+                        or (proc / "gid_map").read_text().split() != maps.gid_map.split()
+                        or (proc / "setgroups").read_text().strip() != "allow"
+                        or (proc / "cgroup").read_text().strip() != expected_cgroup
+                        or not all(os.stat(proc / "ns" / ns).st_ino
+                                    != os.stat(pathlib.Path("/proc/self/ns") / ns).st_ino
+                                    for ns in ("user", "mnt", "pid", "net"))):
+                    continue
+                pid_owner = pid_namespace_owner_identity(proc / "ns/pid")
+                userns = os.stat(proc / "ns/user")
+                if pid_owner != (userns.st_dev, userns.st_ino):
+                    continue
+                if not _accept_loop_log(unit, state["InvocationID"], pid):
+                    continue
+                workers.append(pid)
+
+            if len(workers) == 1:
+                worker_pid = workers[0]
+                worker_proc = pathlib.Path("/proc") / str(worker_pid)
+                parent_pid = _proc_parent_pid(worker_proc)
+                parent_proc = pathlib.Path("/proc") / str(parent_pid)
+                parent_argv = [os.fsdecode(arg) for arg in
+                               (parent_proc / "cmdline").read_bytes().split(b"\0") if arg]
+                parent_status = dict(line.split(":", 1)
+                                     for line in (parent_proc / "status").read_text().splitlines()
+                                     if ":" in line)
+                parent_env = (parent_proc / "environ").read_bytes()
+                parent_root = os.stat(parent_proc / "root")
+                parent_userns = os.stat(parent_proc / "ns/user")
+                if (parent_argv != expected_argv
+                        or parent_status.get("Uid", "").split() != [str(service.pw_uid)] * 4
+                        or parent_status.get("Gid", "").split() != [str(service.pw_gid)] * 4
+                        or parent_status.get("Groups", "").split()
+                        or b"NOTIFY_SOCKET=" in parent_env
+                        or (parent_proc / "uid_map").read_text().split() != maps.uid_map.split()
+                        or (parent_proc / "gid_map").read_text().split() != maps.gid_map.split()
+                        or (parent_proc / "setgroups").read_text().strip() != "allow"
+                        or (parent_proc / "cgroup").read_text().strip() != expected_cgroup
+                        or (parent_userns.st_dev, parent_userns.st_ino)
+                        != (userns.st_dev, userns.st_ino)
+                        or (parent_root.st_dev, parent_root.st_ino) == (device, inode)
+                        or parent_pid not in members
+                        or not members <= {parent_pid, worker_pid, os.getpid()}
+                        or main_pid not in (parent_pid, worker_pid)):
+                    raise Refused("native virtiofsd parent/worker lifecycle differs from policy")
+                if main_pid != worker_pid:
+                    if ((state["ActiveState"], state["SubState"]) != ("activating", "start-post")
+                            or not os.environ.get("NOTIFY_SOCKET")):
+                        raise Refused("confined virtiofsd worker is not the active systemd MainPID")
+                    _notify_mainpid(worker_pid, unit, time.monotonic() + 3.0)
+                return
+        except Refused:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.05)
+    raise Refused("workspace daemon did not prove confinement or native accept-loop readiness")
+
+
 def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     device: int, inode: int,
                     order: BootstrapOrder = BootstrapOrder.PRODUCTION) -> None:
@@ -3614,6 +3991,10 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
             order = BootstrapOrder(order)
         except (TypeError, ValueError) as error:
             raise Refused("workspace readiness order is not a reviewed recipe") from error
+    if order is BootstrapOrder.PRODUCTION:
+        return _native_workspace_ready(
+            unit=unit, service_name=service_name, owner_uid=owner_uid,
+            device=device, inode=inode)
     owner = pwd.getpwuid(owner_uid)
     service = _private_service_account(service_name, owner_uid)
     maps = workspace_identity_maps(
@@ -3646,6 +4027,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     pid = int(state["MainPID"])
     proc = pathlib.Path("/proc") / str(pid)
     expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
+    expected_argv = _build_diagnostic_chroot_argv()
     deadline = time.monotonic() + 8.0
     while True:
         try:
@@ -3657,7 +4039,7 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
             namespaces = all(os.stat(proc / "ns" / ns).st_ino
                              != os.stat(pathlib.Path("/proc/self/ns") / ns).st_ino
                              for ns in ("user", "mnt", "pid", "net"))
-            if (argv == build_virtiofsd_argv() and (root.st_dev, root.st_ino) == (device, inode)
+            if (argv == expected_argv and (root.st_dev, root.st_ino) == (device, inode)
                     and namespaces and status.get("NSpid", "").split()[-1:] == ["1"]
                     and status.get("Uid", "").split() == [str(service.pw_uid)] * 4
                     and status.get("Gid", "").split() == [str(service.pw_gid)] * 4

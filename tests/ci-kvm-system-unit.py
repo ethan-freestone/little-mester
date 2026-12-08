@@ -393,7 +393,7 @@ def hosted_runner_guard() -> None:
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "runner is not GitHub-hosted; refusing system installation")
     require(os.environ.get("RUNNER_OS") == "Linux" and os.environ.get("RUNNER_ARCH") == "X64",
-            "runner is not the ubuntu-24.04 Linux x64 hosted KVM job")
+            "runner is not the ubuntu-26.04 Linux x64 hosted KVM job")
     require(os.environ.get("GITHUB_WORKSPACE") == str(REPO),
             "checkout path differs from this script's repository")
     sha = os.environ.get("GITHUB_SHA", "")
@@ -3191,7 +3191,7 @@ def main() -> int:
                     "unexpected PR merge-parent evidence for a non-PR event")
         print(f"evidence_scope=production_systemd_unit candidate_sha={sha} "
               f"workflow_sha={sha} source_head_sha={source_sha} "
-              f"pr_merge_commit_second_parent={merge_parent} event={event} runner=ubuntu-24.04-kvm")
+              f"pr_merge_commit_second_parent={merge_parent} event={event} runner=ubuntu-26.04-kvm")
         # owner-acceptance's private report root requires the standard per-user
         # runtime directory. Create only this ephemeral runner-owned directory
         # when absent; reject any existing path that is not the exact safe form.

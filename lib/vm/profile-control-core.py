@@ -22,12 +22,32 @@ HELPER_API_VERSION = 3
 MAPPING_PATH_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 APPROVED_BASE_IMAGE_URL = (
-    "https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
-    "ubuntu-24.04-server-cloudimg-amd64.img")
+    "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/"
+    "ubuntu-26.04-server-cloudimg-amd64.img")
 APPROVED_BASE_IMAGE_SHA256 = (
-    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94")
+    "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d")
 APPROVED_BASE_VIRTUAL_SIZE = 3_758_096_384
 APPROVED_BASE_FORMAT = "qcow2"
+# Keep the prior immutable base readable for already-installed profiles. New
+# installs use Resolute; no existing overlay or pinned runtime is migrated.
+LEGACY_BASE_IMAGES = {
+    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94": {
+        "url": "https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
+        "ubuntu-24.04-server-cloudimg-amd64.img",
+        "virtual_size": 3_758_096_384,
+        "format": "qcow2",
+        "manifest_sha256": "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc",
+    },
+}
+APPROVED_BASE_IMAGES = {
+    **LEGACY_BASE_IMAGES,
+    APPROVED_BASE_IMAGE_SHA256: {
+        "url": APPROVED_BASE_IMAGE_URL,
+        "virtual_size": APPROVED_BASE_VIRTUAL_SIZE,
+        "format": APPROVED_BASE_FORMAT,
+        "manifest_sha256": "67bb4b2bf4653317bb193e0996c19c6e36b84bda7a4b385a82697fe07884bad0",
+    },
+}
 PROFILE_OVERLAY_SIZE = 64 * 1024**3
 PROFILE_QCOW_MAGIC = 0x514649FB
 PROFILE_QCOW_BACKING_FORMAT = 0xE2792ACA
@@ -92,6 +112,20 @@ def mapping_schema() -> dict:
         }, ("disk", "seed", "host_private", "host_public", "client_private",
             "client_public", "known_hosts")),
     }, ("generation", "artifacts"))
+    approved_bases = _object({
+        "source_sha256": {"enum": sorted(APPROVED_BASE_IMAGES)},
+        "manifest_sha256": {
+            "enum": sorted({base["manifest_sha256"]
+                            for base in APPROVED_BASE_IMAGES.values()}),
+        },
+    }, ("source_sha256", "manifest_sha256"))
+    approved_bases["oneOf"] = [
+        {"properties": {
+            "source_sha256": {"const": source_sha256},
+            "manifest_sha256": {"const": base["manifest_sha256"]},
+        }}
+        for source_sha256, base in sorted(APPROVED_BASE_IMAGES.items())
+    ]
     transaction_common = {
         "schema_version": {"const": 2},
         "transaction_id": {"type": "string", "pattern": UUID},
@@ -157,10 +191,7 @@ def mapping_schema() -> dict:
                 "helper_api": {"const": HELPER_API_VERSION},
                 "runtime_api": {"const": RUNTIME_API_VERSION},
             }, ("sha", "manifest_sha256", "helper_api", "runtime_api")),
-            "base": _object({
-                "source_sha256": {"const": _approved_base_digest()},
-                "manifest_sha256": {"type": "string", "pattern": SHA256},
-            }, ("source_sha256", "manifest_sha256")),
+            "base": approved_bases,
             "resources": _object({
                 "cpus": {"type": "integer", "minimum": 1, "maximum": 16},
                 "memory_mib": {"type": "integer", "minimum": 256, "maximum": 65536},
@@ -393,8 +424,11 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
     base = _exact_object(record["base"], {"source_sha256", "manifest_sha256"}, "base")
     _sha(base["source_sha256"], 64, "base source SHA-256")
     _sha(base["manifest_sha256"], 64, "base manifest digest")
-    if base["source_sha256"] != _approved_base_digest():
+    if base["source_sha256"] not in APPROVED_BASE_IMAGES:
         raise Refused("profile mapping selects an unapproved base image")
+    if (base["manifest_sha256"]
+            != APPROVED_BASE_IMAGES[base["source_sha256"]]["manifest_sha256"]):
+        raise Refused("profile mapping base manifest differs from its immutable source identity")
     resources = _exact_object(record["resources"], {"cpus", "memory_mib", "ssh_port"}, "resources")
     _integer(resources["cpus"], 1, 16, "CPU allocation")
     _integer(resources["memory_mib"], 256, 65536, "memory allocation")

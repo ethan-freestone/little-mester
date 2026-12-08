@@ -506,7 +506,11 @@ modprobe nf_tables
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 chmod 0644 /etc/apt/keyrings/docker.asc
-echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' > /etc/apt/sources.list.d/docker.list
+. /etc/os-release
+guest_codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+[[ "$ID" == ubuntu && "$VERSION_ID" == 26.04 && "$guest_codename" == resolute ]] \
+  || { echo 'guest image is not Ubuntu 26.04 Resolute' >&2; exit 1; }
+printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$guest_codename" > /etc/apt/sources.list.d/docker.list
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 0755 /usr/sbin/policy-rc.d
 apt-get update

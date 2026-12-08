@@ -1,7 +1,7 @@
 """Runtime-equivalent primary-group trace for Ubuntu's packaged cloud-init 26.1.
 
 This optional test runs the installed cloud-init module and distro methods when
-the exact Noble package is available. It skips elsewhere so the persistent
+the exact Resolute package is available. It skips elsewhere so the persistent
 test suite remains usable on hosts without cloud-init. useradd -P confines all
 account-file changes to disposable fixtures; the host account database is not
 read or modified.
