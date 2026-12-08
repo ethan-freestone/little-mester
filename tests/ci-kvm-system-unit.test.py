@@ -46,6 +46,13 @@ PROFILE_CI_SPEC = importlib.util.spec_from_file_location("ci_kvm_profile", PROFI
 profile_ci = importlib.util.module_from_spec(PROFILE_CI_SPEC)
 assert PROFILE_CI_SPEC.loader is not None
 PROFILE_CI_SPEC.loader.exec_module(profile_ci)
+PROC_ABC_PATH = ROOT / "tests/ci-workspace-proc-mount-abc.py"
+PROC_ABC_SPEC = importlib.util.spec_from_file_location("ci_workspace_proc_mount_abc",
+                                                        PROC_ABC_PATH)
+proc_abc = importlib.util.module_from_spec(PROC_ABC_SPEC)
+assert PROC_ABC_SPEC.loader is not None
+sys.modules[PROC_ABC_SPEC.name] = proc_abc
+PROC_ABC_SPEC.loader.exec_module(proc_abc)
 
 
 def workflow_job(workflow: str, name: str) -> str:
@@ -498,6 +505,204 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("owner marker identity is not the created file",
                       (ROOT / "tests/ci-workspace-diagnostic-marker.py").read_text())
         self.assertIn("profile_workspace_module=PASS", (ROOT / "tests/ci-kvm-profile.py").read_text())
+
+    def test_temporary_procfs_abc_is_pr_branch_scoped_before_production_startup(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workspace = workflow_job(workflow, "vm-workspace-services")
+        self.assertIn("name: VM workspace production services\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60",
+                      workflow)
+        diagnostic = "Run temporary procfs A/B/C diagnostic"
+        cleanup = "Stop temporary procfs A/B/C diagnostic units"
+        production = "Qualify two actual generated workspace services without QEMU"
+        self.assertLess(workspace.index("Install production host dependencies"),
+                        workspace.index(diagnostic))
+        self.assertLess(workspace.index(diagnostic), workspace.index(cleanup))
+        self.assertLess(workspace.index(cleanup), workspace.index(production))
+        diagnostic_step = workspace[workspace.index(diagnostic):workspace.index(cleanup)]
+        cleanup_step = workspace[workspace.index(cleanup):workspace.index(production)]
+        for condition in (
+                "github.event_name == 'pull_request'",
+                "github.head_ref == 'feat/vm-profiles'",
+                "github.event.pull_request.head.repo.full_name == github.repository"):
+            self.assertIn(condition, diagnostic_step)
+            self.assertIn(condition, cleanup_step)
+        self.assertIn("continue-on-error: true", diagnostic_step)
+        self.assertIn("if: >-\n          ${{\n            always()", cleanup_step)
+        self.assertIn("timeout-minutes: 4", diagnostic_step)
+        self.assertIn("timeout-minutes: 5", cleanup_step)
+        self.assertIn("tests/ci-workspace-proc-mount-abc.py run", diagnostic_step)
+        self.assertIn("tests/ci-workspace-proc-mount-abc.py cleanup", cleanup_step)
+        self.assertIn("continue-on-error: true", cleanup_step)
+        self.assertIn("run: python3 tests/ci-kvm-profile.py --workspace-services-only",
+                      workspace[workspace.index(production):])
+        self.assertIn("timeout-minutes: 28",
+                      workspace[workspace.index(production):])
+        self.assertIn("workspace_order_candidate=NOT_EXERCISED",
+                      (ROOT / "tests/ci-kvm-profile.py").read_text())
+
+    def test_temporary_procfs_abc_cases_only_vary_selected_properties(self):
+        context = ("48046212382", "2")
+        probe = PROC_ABC_PATH.read_text()
+        self.assertEqual(proc_abc.CASES, {
+            "A": ("yes", False), "B": ("no", False), "C": ("yes", True),
+        })
+        for case, protect in (("A", "yes"), ("B", "no"), ("C", "yes")):
+            argv = proc_abc._argv(context, case)
+            self.assertIn(f"--property=ProtectKernelTunables={protect}", argv)
+            self.assertIn("--property=RuntimeMaxSec=20s", argv)
+            self.assertIn("--property=TimeoutStartSec=10s", argv)
+            self.assertIn("--property=TimeoutStopSec=5s", argv)
+            self.assertIn("--property=KillMode=control-group", argv)
+            self.assertIn("--property=SendSIGKILL=yes", argv)
+            self.assertIn("--collect", argv)
+            self.assertIn("--wait", argv)
+            self.assertIn("--pipe", argv)
+            self.assertNotIn("--property=User=", argv)
+            self.assertNotIn("--property=Group=", argv)
+            self.assertEqual(argv[argv.index("service") + 1], case)
+        self.assertIn("namespace", probe)
+        self.assertIn('"--make-rprivate", "/"', probe)
+        self.assertIn('("-o", "subset=pid")', probe)
+        self.assertIn("exact_errno=not-captured", probe)
+        self.assertIn("production_equivalence=false", probe)
+        self.assertNotIn("sysctl -w", probe)
+        self.assertNotIn("dmesg", probe)
+
+    def test_temporary_procfs_abc_classifies_mount_stage_separately(self):
+        prefix = ("PROC_ABC case=A phase=SERVICE_ENTERED\n"
+                  "PROC_ABC case=A phase=NAMESPACE_ENTERED\n"
+                  "PROC_ABC case=A phase=PROPAGATION_RESULT rc=0\n"
+                  "PROC_ABC case=A phase=PROC_MOUNT_BEGIN\n")
+        cases = (
+            (1, prefix + "mount: /proc: Operation not permitted\n"
+             "PROC_ABC case=A phase=PROC_MOUNT_RESULT rc=1\n", False,
+             ("MOUNT_PERMISSION_DENIED", 1)),
+            (0, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT rc=0\n", False,
+             ("MOUNT_SUCCEEDED", 0)),
+            (1, "unshare: Operation not permitted\n"
+             "PROC_ABC case=A phase=SERVICE_ENTERED\n", False,
+             ("UNSHARE_FAILED_BEFORE_NAMESPACE_ENTRY", None)),
+            (1, "systemd-run: failed\n", False, ("SYSTEMD_SETUP_FAILED", None)),
+            (124, "", True, ("TIMEOUT", None)),
+        )
+        for rc, output, timed_out, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(proc_abc._classify("A", rc, output, timed_out), expected)
+        prop_failure = ("PROC_ABC case=A phase=SERVICE_ENTERED\n"
+                        "PROC_ABC case=A phase=NAMESPACE_ENTERED\n"
+                        "PROC_ABC case=A phase=PROPAGATION_RESULT rc=1\n")
+        self.assertEqual(
+            proc_abc._classify("A", 1, prop_failure, False),
+            ("PROPAGATION_FAILED", None))
+
+    def test_temporary_procfs_abc_propagation_failure_prevents_proc_mount(self):
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            return SimpleNamespace(returncode=1)
+
+        output = io.StringIO()
+        with mock.patch.object(proc_abc.subprocess, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(proc_abc._namespace("A"), 1)
+        self.assertEqual(calls, [[proc_abc.MOUNT, "--make-rprivate", "/"]])
+        self.assertIn("PROPAGATION_RESULT rc=1", output.getvalue())
+        self.assertNotIn("PROC_MOUNT_BEGIN", output.getvalue())
+
+    def test_temporary_procfs_abc_cleanup_refuses_foreign_unit(self):
+        context = ("48046212382", "2")
+        foreign = {
+            "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+            "MainPID": "123", "ControlPID": "0",
+            "Description": "not-this-probe",
+        }
+        with mock.patch.object(proc_abc, "_show", return_value=(0, foreign)), \
+                mock.patch.object(proc_abc, "_systemctl") as systemctl:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(proc_abc._cleanup(context, "A"))
+        systemctl.assert_not_called()
+
+    def test_temporary_procfs_abc_cleanup_stops_only_its_exact_transient_unit(self):
+        context = ("48046212382", "2")
+        owned = {
+            "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+            "MainPID": "123", "ControlPID": "0",
+            "Description": proc_abc._description(context, "A"),
+        }
+        stopped = {**owned, "ActiveState": "inactive", "SubState": "dead", "MainPID": "0"}
+        with mock.patch.object(proc_abc, "_show", side_effect=[(0, owned), (0, stopped)]), \
+                mock.patch.object(proc_abc, "_systemctl") as systemctl, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(proc_abc._cleanup(context, "A"))
+        self.assertEqual(systemctl.call_count, 1)
+        self.assertEqual(systemctl.call_args.args[1:], ("stop", proc_abc._unit(context, "A")))
+
+    def test_temporary_procfs_abc_runs_b_and_c_after_a_setup_failure(self):
+        context = ("48046212382", "2")
+        success = ("PROC_ABC case={case} phase=SERVICE_ENTERED\n"
+                   "PROC_ABC case={case} phase=NAMESPACE_ENTERED\n"
+                   "PROC_ABC case={case} phase=PROPAGATION_RESULT rc=0\n"
+                   "PROC_ABC case={case} phase=PROC_MOUNT_BEGIN\n"
+                   "PROC_ABC case={case} phase=PROC_MOUNT_RESULT rc=0\n")
+        outcomes = [
+            (1, "systemd-run failed before service entry", False),
+            (0, success.format(case="B"), False),
+            (0, success.format(case="C"), False),
+        ]
+        cleanup_cases = []
+
+        def cleanup_case(_context, case):
+            cleanup_cases.append(case)
+            return True
+
+        output = io.StringIO()
+        with mock.patch.object(proc_abc, "_preflight", return_value=True), \
+                mock.patch.object(proc_abc, "_run_case", side_effect=outcomes) as run_case, \
+                mock.patch.object(proc_abc, "_cleanup", side_effect=cleanup_case), \
+                mock.patch.object(proc_abc, "_cleanup_all", return_value=True), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(proc_abc._experiment(context), 1)
+        self.assertEqual(run_case.call_count, 3)
+        self.assertEqual(cleanup_cases, ["A", "B", "C"])
+        report = output.getvalue()
+        self.assertIn("A yes default 1 NOT_REACHED SYSTEMD_SETUP_FAILED PASS", report)
+        self.assertIn("B no default 0 0 MOUNT_SUCCEEDED PASS", report)
+        self.assertIn("C yes subset=pid 0 0 MOUNT_SUCCEEDED PASS", report)
+        self.assertIn("overall=INCONCLUSIVE", report)
+
+    def test_temporary_procfs_abc_kills_only_its_owned_transient_unit(self):
+        context = ("48046212382", "2")
+        name = proc_abc._unit(context, "A")
+        active = {
+            "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+            "MainPID": "123", "ControlPID": "0",
+            "Description": proc_abc._description(context, "A"),
+        }
+        absent = {"LoadState": "not-found"}
+        with mock.patch.object(proc_abc, "_show", side_effect=[(0, active), (0, active), (0, absent)]), \
+                mock.patch.object(proc_abc, "_systemctl") as systemctl, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(proc_abc._cleanup(context, "A"))
+        calls = [call.args[1:] for call in systemctl.call_args_list]
+        self.assertEqual(calls, [
+            ("stop", name),
+            ("kill", "--kill-who=all", "--signal=KILL", name),
+            ("stop", name),
+        ])
+
+    def test_temporary_procfs_abc_cancellation_runs_final_exact_unit_cleanup(self):
+        context = ("48046212382", "2")
+        output = io.StringIO()
+        with mock.patch.object(proc_abc, "_preflight", return_value=True), \
+                mock.patch.object(proc_abc, "_run_case",
+                                  side_effect=proc_abc.Cancelled(proc_abc.signal.SIGTERM)), \
+                mock.patch.object(proc_abc, "_cleanup_all", return_value=True) as cleanup, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(proc_abc._experiment(context), 128 + proc_abc.signal.SIGTERM)
+        cleanup.assert_called_once_with(context)
+        self.assertIn("PROC_ABC interrupted signal=15", output.getvalue())
+        self.assertIn("PROC_ABC overall=INCONCLUSIVE cleanup=PASS", output.getvalue())
 
     def test_boot_readiness_has_nested_bounds_and_unchanged_strict_predicates(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()

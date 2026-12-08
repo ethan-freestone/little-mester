@@ -260,7 +260,7 @@ jobs:
   vm-workspace-services:
     name: VM workspace production services
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -288,6 +288,28 @@ jobs:
       - name: Install production host dependencies
         timeout-minutes: 10
         run: bash tests/ci-kvm-host-dependencies.sh install
+      # TEMPORARY: remove after collecting the authorized bounded A/B/C result.
+      - name: Run temporary procfs A/B/C diagnostic (no profile or credentials)
+        if: >-
+          ${{
+            github.event_name == 'pull_request' &&
+            github.head_ref == 'feat/vm-profiles' &&
+            github.event.pull_request.head.repo.full_name == github.repository
+          }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 tests/ci-workspace-proc-mount-abc.py run
+      - name: Stop temporary procfs A/B/C diagnostic units
+        if: >-
+          ${{
+            always() &&
+            github.event_name == 'pull_request' &&
+            github.head_ref == 'feat/vm-profiles' &&
+            github.event.pull_request.head.repo.full_name == github.repository
+          }}
+        timeout-minutes: 5
+        continue-on-error: true
+        run: python3 tests/ci-workspace-proc-mount-abc.py cleanup
       - name: Qualify two actual generated workspace services without QEMU
         timeout-minutes: 28
         run: python3 tests/ci-kvm-profile.py --workspace-services-only
