@@ -560,55 +560,114 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertNotIn("--property=User=", argv)
             self.assertNotIn("--property=Group=", argv)
             self.assertEqual(argv[argv.index("service") + 1], case)
-        self.assertIn("namespace", probe)
-        self.assertIn('"--make-rprivate", "/"', probe)
-        self.assertIn('("-o", "subset=pid")', probe)
-        self.assertIn("exact_errno=not-captured", probe)
+            child_argv = proc_abc._unshare_argv(case)
+            self.assertEqual(child_argv[0:7], [
+                proc_abc.UNSHARE, "--user", "--map-root-user", "--mount", "--pid", "--fork",
+                "/bin/sh",
+            ])
+            self.assertIn("-c", child_argv)
+            self.assertIn(proc_abc.CHILD_CODE, child_argv)
+            self.assertEqual(child_argv[-1], case)
+            self.assertNotIn(str(PROC_ABC_PATH.resolve()), child_argv)
+            with mock.patch.object(proc_abc.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0)) as child_run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(proc_abc._service(case), 0)
+            self.assertEqual(child_run.call_args.args[0], child_argv)
+        self.assertIn("phase=NAMESPACE_CREATED", probe)
+        self.assertIn("phase=CHILD_INTERPRETER_STARTED", proc_abc.CHILD_CODE)
+        self.assertIn("MS_REC | MS_PRIVATE", proc_abc.CHILD_CODE)
+        self.assertIn('call_mount(b"proc", b"/proc", b"proc", 0, data)', proc_abc.CHILD_CODE)
+        self.assertIn('data = b"subset=pid" if case == "C" else None', proc_abc.CHILD_CODE)
+        self.assertIn("exact_errno=captured", probe)
         self.assertIn("production_equivalence=false", probe)
         self.assertNotIn("sysctl -w", probe)
         self.assertNotIn("dmesg", probe)
 
     def test_temporary_procfs_abc_classifies_mount_stage_separately(self):
         prefix = ("PROC_ABC case=A phase=SERVICE_ENTERED\n"
-                  "PROC_ABC case=A phase=NAMESPACE_ENTERED\n"
-                  "PROC_ABC case=A phase=PROPAGATION_RESULT rc=0\n"
+                  "PROC_ABC case=A phase=NAMESPACE_CREATED\n"
+                  "PROC_ABC case=A phase=CHILD_INTERPRETER_STARTED\n"
+                  "PROC_ABC case=A phase=PROPAGATION_RESULT result=0 errno=0 "
+                  "errno_symbol=OK\n"
                   "PROC_ABC case=A phase=PROC_MOUNT_BEGIN\n")
         cases = (
-            (1, prefix + "mount: /proc: Operation not permitted\n"
-             "PROC_ABC case=A phase=PROC_MOUNT_RESULT rc=1\n", False,
-             ("MOUNT_PERMISSION_DENIED", 1)),
-            (0, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT rc=0\n", False,
-             ("MOUNT_SUCCEEDED", 0)),
+            (1, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT result=-1 errno=1 "
+             "errno_symbol=EPERM\n", False,
+             ("MOUNT_PERMISSION_ERRNO", "PROC_MOUNT", -1, 1, "EPERM")),
+            (1, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT result=-1 errno=13 "
+             "errno_symbol=EACCES\n", False,
+             ("MOUNT_PERMISSION_ERRNO", "PROC_MOUNT", -1, 13, "EACCES")),
+            (1, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT result=-1 errno=22 "
+             "errno_symbol=EINVAL\n", False,
+             ("MOUNT_OTHER_ERRNO", "PROC_MOUNT", -1, 22, "EINVAL")),
+            (0, prefix + "PROC_ABC case=A phase=PROC_MOUNT_RESULT result=0 errno=0 "
+             "errno_symbol=OK\n", False,
+             ("MOUNT_SUCCEEDED", "PROC_MOUNT", 0, 0, "OK")),
             (1, "unshare: Operation not permitted\n"
              "PROC_ABC case=A phase=SERVICE_ENTERED\n", False,
-             ("UNSHARE_FAILED_BEFORE_NAMESPACE_ENTRY", None)),
-            (1, "systemd-run: failed\n", False, ("SYSTEMD_SETUP_FAILED", None)),
-            (124, "", True, ("TIMEOUT", None)),
+             ("NAMESPACE_CREATION_FAILED", None, None, None, None)),
+            (1, "PROC_ABC case=A phase=SERVICE_ENTERED\n"
+             "PROC_ABC case=A phase=NAMESPACE_CREATED\n", False,
+             ("CHILD_INTERPRETER_START_FAILED", None, None, None, None)),
+            (1, "systemd-run: failed\n", False,
+             ("SYSTEMD_SETUP_FAILED", None, None, None, None)),
+            (124, "", True, ("TIMEOUT", None, None, None, None)),
         )
         for rc, output, timed_out, expected in cases:
             with self.subTest(expected=expected):
                 self.assertEqual(proc_abc._classify("A", rc, output, timed_out), expected)
         prop_failure = ("PROC_ABC case=A phase=SERVICE_ENTERED\n"
-                        "PROC_ABC case=A phase=NAMESPACE_ENTERED\n"
-                        "PROC_ABC case=A phase=PROPAGATION_RESULT rc=1\n")
+                        "PROC_ABC case=A phase=NAMESPACE_CREATED\n"
+                        "PROC_ABC case=A phase=CHILD_INTERPRETER_STARTED\n"
+                        "PROC_ABC case=A phase=PROPAGATION_RESULT result=-1 errno=1 "
+                        "errno_symbol=EPERM\n")
         self.assertEqual(
             proc_abc._classify("A", 1, prop_failure, False),
-            ("PROPAGATION_FAILED", None))
+            ("PROPAGATION_FAILED", "PROPAGATION", -1, 1, "EPERM"))
+
+    def test_temporary_procfs_abc_parses_syscall_result_and_exact_errno(self):
+        for phase, line, expected in (
+                ("PROC_MOUNT_RESULT", "result=0 errno=0 errno_symbol=OK", (0, 0, "OK")),
+                ("PROC_MOUNT_RESULT", "result=-1 errno=1 errno_symbol=EPERM", (-1, 1, "EPERM")),
+                ("PROC_MOUNT_RESULT", "result=-1 errno=13 errno_symbol=EACCES", (-1, 13, "EACCES")),
+                ("PROC_MOUNT_RESULT", "result=-1 errno=22 errno_symbol=EINVAL", (-1, 22, "EINVAL"))):
+            output = f"PROC_ABC case=C phase={phase} {line}\n"
+            with self.subTest(line=line):
+                self.assertEqual(proc_abc._phase_syscall(output, "C", phase), expected)
+                self.assertNotIn(" rc=", output)
 
     def test_temporary_procfs_abc_propagation_failure_prevents_proc_mount(self):
-        calls = []
-
-        def fake_run(argv, **_kwargs):
-            calls.append(argv)
-            return SimpleNamespace(returncode=1)
-
+        libc = SimpleNamespace(mount=mock.Mock(return_value=-1))
         output = io.StringIO()
-        with mock.patch.object(proc_abc.subprocess, "run", side_effect=fake_run), \
-                contextlib.redirect_stdout(output):
-            self.assertEqual(proc_abc._namespace("A"), 1)
-        self.assertEqual(calls, [[proc_abc.MOUNT, "--make-rprivate", "/"]])
-        self.assertIn("PROPAGATION_RESULT rc=1", output.getvalue())
+        with mock.patch("ctypes.CDLL", return_value=libc), \
+                mock.patch("ctypes.set_errno"), \
+                mock.patch("ctypes.get_errno", return_value=1), \
+                mock.patch.object(sys, "argv", ["-c", "A"]), \
+                contextlib.redirect_stdout(output), \
+                self.assertRaises(SystemExit) as exited:
+            exec(compile(proc_abc.CHILD_CODE, "inline-proc-abc-child", "exec"), {})
+        self.assertEqual(exited.exception.code, 1)
+        self.assertEqual(libc.mount.call_count, 1)
+        self.assertEqual(libc.mount.call_args.args, (None, b"/", None, 16384 | (1 << 18), None))
+        self.assertIn("PROPAGATION_RESULT result=-1 errno=1 errno_symbol=EPERM", output.getvalue())
         self.assertNotIn("PROC_MOUNT_BEGIN", output.getvalue())
+
+    def test_temporary_procfs_abc_child_uses_direct_mount_for_fixed_options(self):
+        for case, data in (("A", None), ("B", None), ("C", b"subset=pid")):
+            libc = SimpleNamespace(mount=mock.Mock(return_value=0))
+            with self.subTest(case=case), \
+                    mock.patch("ctypes.CDLL", return_value=libc), \
+                    mock.patch("ctypes.set_errno"), \
+                    mock.patch("ctypes.get_errno", return_value=0), \
+                    mock.patch.object(sys, "argv", ["-c", case]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit) as exited:
+                exec(compile(proc_abc.CHILD_CODE, "inline-proc-abc-child", "exec"), {})
+            self.assertEqual(exited.exception.code, 0)
+            self.assertEqual(libc.mount.call_args_list, [
+                mock.call(None, b"/", None, 16384 | (1 << 18), None),
+                mock.call(b"proc", b"/proc", b"proc", 0, data),
+            ])
 
     def test_temporary_procfs_abc_cleanup_refuses_foreign_unit(self):
         context = ("48046212382", "2")
@@ -641,12 +700,15 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_temporary_procfs_abc_runs_b_and_c_after_a_setup_failure(self):
         context = ("48046212382", "2")
         success = ("PROC_ABC case={case} phase=SERVICE_ENTERED\n"
-                   "PROC_ABC case={case} phase=NAMESPACE_ENTERED\n"
-                   "PROC_ABC case={case} phase=PROPAGATION_RESULT rc=0\n"
+                   "PROC_ABC case={case} phase=NAMESPACE_CREATED\n"
+                   "PROC_ABC case={case} phase=CHILD_INTERPRETER_STARTED\n"
+                   "PROC_ABC case={case} phase=PROPAGATION_RESULT result=0 errno=0 "
+                   "errno_symbol=OK\n"
                    "PROC_ABC case={case} phase=PROC_MOUNT_BEGIN\n"
-                   "PROC_ABC case={case} phase=PROC_MOUNT_RESULT rc=0\n")
+                   "PROC_ABC case={case} phase=PROC_MOUNT_RESULT result=0 errno=0 "
+                   "errno_symbol=OK\n")
         outcomes = [
-            (1, "systemd-run failed before service entry", False),
+            (1, "PROC_ABC case=A phase=SERVICE_ENTERED\n", False),
             (0, success.format(case="B"), False),
             (0, success.format(case="C"), False),
         ]
@@ -666,9 +728,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertEqual(run_case.call_count, 3)
         self.assertEqual(cleanup_cases, ["A", "B", "C"])
         report = output.getvalue()
-        self.assertIn("A yes default 1 NOT_REACHED SYSTEMD_SETUP_FAILED PASS", report)
-        self.assertIn("B no default 0 0 MOUNT_SUCCEEDED PASS", report)
-        self.assertIn("C yes subset=pid 0 0 MOUNT_SUCCEEDED PASS", report)
+        self.assertIn("A yes default 1 NOT_REACHED NOT_REACHED NOT_REACHED NOT_REACHED "
+                      "NAMESPACE_CREATION_FAILED PASS", report)
+        self.assertIn("B no default 0 PROC_MOUNT 0 0 OK MOUNT_SUCCEEDED PASS", report)
+        self.assertIn("C yes subset=pid 0 PROC_MOUNT 0 0 OK MOUNT_SUCCEEDED PASS", report)
         self.assertIn("overall=INCONCLUSIVE", report)
 
     def test_temporary_procfs_abc_kills_only_its_owned_transient_unit(self):

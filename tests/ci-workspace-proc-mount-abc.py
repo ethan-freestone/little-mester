@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import pathlib
 import re
@@ -17,9 +18,47 @@ SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 TIMEOUT = "/usr/bin/timeout"
 UNSHARE = "/usr/bin/unshare"
-MOUNT = "/usr/bin/mount"
 ENV = "/usr/bin/env"
 LOG_LIMIT = 8192
+CHILD_CODE = r'''import ctypes, errno, sys
+
+case = sys.argv[1]
+print(f"PROC_ABC case={case} phase=CHILD_INTERPRETER_STARTED", flush=True)
+if case not in ("A", "B", "C"):
+    raise SystemExit(2)
+
+libc = ctypes.CDLL(None, use_errno=True)
+mount = libc.mount
+mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                  ctypes.c_ulong, ctypes.c_char_p)
+mount.restype = ctypes.c_int
+
+def call_mount(source, target, filesystem, flags, data):
+    ctypes.set_errno(0)
+    result = mount(source, target, filesystem, flags, data)
+    error = ctypes.get_errno() if result == -1 else 0
+    symbol = errno.errorcode.get(error, "OK" if error == 0 else "UNKNOWN")
+    return result, error, symbol
+
+MS_REC = 16384
+MS_PRIVATE = 1 << 18
+propagation = call_mount(None, b"/", None, MS_REC | MS_PRIVATE, None)
+print(f"PROC_ABC case={case} phase=PROPAGATION_RESULT result={propagation[0]} "
+      f"errno={propagation[1]} errno_symbol={propagation[2]}", flush=True)
+if propagation[0] != 0:
+    raise SystemExit(1)
+
+print(f"PROC_ABC case={case} phase=PROC_MOUNT_BEGIN", flush=True)
+data = b"subset=pid" if case == "C" else None
+mounted = call_mount(b"proc", b"/proc", b"proc", 0, data)
+print(f"PROC_ABC case={case} phase=PROC_MOUNT_RESULT result={mounted[0]} "
+      f"errno={mounted[1]} errno_symbol={mounted[2]}", flush=True)
+raise SystemExit(0 if mounted[0] == 0 else 1)
+'''
+NAMESPACE_BOOTSTRAP = (
+    "printf 'PROC_ABC case=%s phase=NAMESPACE_CREATED\\n' \"$3\"; "
+    "exec \"$1\" -I -c \"$2\" \"$3\""
+)
 
 
 class Cancelled(Exception):
@@ -161,7 +200,7 @@ def _cleanup_all(context: tuple[str, str]) -> bool:
 
 
 def _preflight(context: tuple[str, str]) -> bool:
-    required = (SUDO, SYSTEMCTL, SYSTEMD_RUN, TIMEOUT, UNSHARE, MOUNT, ENV, sys.executable)
+    required = (SUDO, SYSTEMCTL, SYSTEMD_RUN, TIMEOUT, UNSHARE, ENV, sys.executable)
     missing = [path for path in required if not os.path.isfile(path) or not os.access(path, os.X_OK)]
     if missing:
         print(f"PROC_ABC overall=PRECHECK_FAILED missing={','.join(missing)}", flush=True)
@@ -180,7 +219,7 @@ def _preflight(context: tuple[str, str]) -> bool:
     first_line = version.splitlines()[0] if version.splitlines() else "unknown"
     print(f"PROC_ABC runner=ubuntu-24.04 kernel={os.uname().release} systemd={first_line} "
           "service_identity=default-root scope=reduced-diagnostic "
-          "production_equivalence=false exact_errno=not-captured", flush=True)
+          "production_equivalence=false exact_errno=captured", flush=True)
     for case in CASES:
         rc, state = _show(context, case)
         if rc != 0:
@@ -215,36 +254,54 @@ def _argv(context: tuple[str, str], case: str) -> list[str]:
     ]
 
 
-def _phase_rc(output: str, case: str, phase: str) -> int | None:
-    match = re.search(rf"^PROC_ABC case={case} phase={phase} rc=([0-9]+)$", output, re.MULTILINE)
-    return int(match.group(1)) if match else None
+def _unshare_argv(case: str) -> list[str]:
+    return [
+        UNSHARE, "--user", "--map-root-user", "--mount", "--pid", "--fork",
+        "/bin/sh", "-c", NAMESPACE_BOOTSTRAP, "proc-abc-bootstrap",
+        sys.executable, CHILD_CODE, case,
+    ]
 
 
-def _classify(case: str, rc: int, output: str, timed_out: bool) -> tuple[str, int | None]:
+def _phase_syscall(output: str, case: str, phase: str
+                   ) -> tuple[int, int, str] | None:
+    match = re.search(
+        rf"^PROC_ABC case={case} phase={phase} result=(-?[0-9]+) "
+        r"errno=([0-9]+) errno_symbol=([A-Z][A-Z0-9_]*)$",
+        output, re.MULTILINE)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), match.group(3)
+
+
+def _classify(case: str, rc: int, output: str, timed_out: bool
+              ) -> tuple[str, str | None, int | None, int | None, str | None]:
     timeout = timed_out or rc in (124, 137, 143)
     if f"PROC_ABC case={case} phase=SERVICE_ENTERED" not in output:
-        return ("TIMEOUT" if timeout else "SYSTEMD_SETUP_FAILED", None)
-    if f"PROC_ABC case={case} phase=NAMESPACE_ENTERED" not in output:
-        return ("TIMEOUT" if timeout else "UNSHARE_FAILED_BEFORE_NAMESPACE_ENTRY", None)
-    propagation = _phase_rc(output, case, "PROPAGATION_RESULT")
+        return ("TIMEOUT" if timeout else "SYSTEMD_SETUP_FAILED", None, None, None, None)
+    if f"PROC_ABC case={case} phase=NAMESPACE_CREATED" not in output:
+        return ("TIMEOUT" if timeout else "NAMESPACE_CREATION_FAILED",
+                None, None, None, None)
+    if f"PROC_ABC case={case} phase=CHILD_INTERPRETER_STARTED" not in output:
+        return ("TIMEOUT" if timeout else "CHILD_INTERPRETER_START_FAILED",
+                None, None, None, None)
+    propagation = _phase_syscall(output, case, "PROPAGATION_RESULT")
     if propagation is None:
-        return ("TIMEOUT" if timeout else "INCOMPLETE", None)
-    if propagation != 0:
-        return "PROPAGATION_FAILED", None
+        return ("TIMEOUT" if timeout else "INCOMPLETE", None, None, None, None)
+    if propagation[0] != 0:
+        return ("PROPAGATION_FAILED", "PROPAGATION", *propagation)
     begin = f"PROC_ABC case={case} phase=PROC_MOUNT_BEGIN"
     if begin not in output:
-        return ("TIMEOUT" if timeout else "INCOMPLETE", None)
-    mount_rc = _phase_rc(output, case, "PROC_MOUNT_RESULT")
-    if mount_rc is None:
-        return ("TIMEOUT" if timeout else "INCOMPLETE", None)
-    if mount_rc == 0:
-        return "MOUNT_SUCCEEDED", mount_rc
-    mount_output = output.split(begin, 1)[1].split(
-        f"PROC_ABC case={case} phase=PROC_MOUNT_RESULT rc={mount_rc}", 1)[0]
-    if re.search(r"permission denied|operation not permitted|\beperm\b",
-                 mount_output, re.IGNORECASE):
-        return "MOUNT_PERMISSION_DENIED", mount_rc
-    return "MOUNT_OTHER_FAILURE", mount_rc
+        return ("TIMEOUT" if timeout else "INCOMPLETE", None, None, None, None)
+    mounted = _phase_syscall(output, case, "PROC_MOUNT_RESULT")
+    if mounted is None:
+        return ("TIMEOUT" if timeout else "INCOMPLETE", None, None, None, None)
+    if mounted[0] == 0:
+        result = "MOUNT_SUCCEEDED"
+    elif mounted[1] in (errno.EPERM, errno.EACCES):
+        result = "MOUNT_PERMISSION_ERRNO"
+    else:
+        result = "MOUNT_OTHER_ERRNO"
+    return (result, "PROC_MOUNT", *mounted)
 
 
 def _run_case(context: tuple[str, str], case: str) -> tuple[int, str, bool]:
@@ -253,42 +310,13 @@ def _run_case(context: tuple[str, str], case: str) -> tuple[int, str, bool]:
 
 def _service(case: str) -> int:
     print(f"PROC_ABC case={case} phase=SERVICE_ENTERED", flush=True)
-    script = str(pathlib.Path(__file__).resolve())
     try:
-        child = subprocess.run([
-            UNSHARE, "--user", "--map-root-user", "--mount", "--pid", "--fork",
-            sys.executable, "-I", script, "namespace", case,
-        ], stdin=subprocess.DEVNULL, check=False)
+        child = subprocess.run(_unshare_argv(case), stdin=subprocess.DEVNULL, check=False)
     except OSError as error:
         print(f"unshare exec failed: {type(error).__name__}", file=sys.stderr, flush=True)
         return 127
     print(f"PROC_ABC case={case} phase=SERVICE_RESULT rc={child.returncode}", flush=True)
     return child.returncode
-
-
-def _namespace(case: str) -> int:
-    print(f"PROC_ABC case={case} phase=NAMESPACE_ENTERED", flush=True)
-    try:
-        private = subprocess.run([MOUNT, "--make-rprivate", "/"],
-                                 stdin=subprocess.DEVNULL, check=False)
-    except OSError:
-        print(f"PROC_ABC case={case} phase=PROPAGATION_EXEC_FAILED", flush=True)
-        return 127
-    print(f"PROC_ABC case={case} phase=PROPAGATION_RESULT rc={private.returncode}", flush=True)
-    if private.returncode != 0:
-        return private.returncode
-    print(f"PROC_ABC case={case} phase=PROC_MOUNT_BEGIN", flush=True)
-    mount = [MOUNT, "-t", "proc"]
-    if CASES[case][1]:
-        mount.extend(("-o", "subset=pid"))
-    mount.extend(("proc", "/proc"))
-    try:
-        result = subprocess.run(mount, stdin=subprocess.DEVNULL, check=False)
-    except OSError:
-        print(f"PROC_ABC case={case} phase=PROC_MOUNT_EXEC_FAILED", flush=True)
-        return 127
-    print(f"PROC_ABC case={case} phase=PROC_MOUNT_RESULT rc={result.returncode}", flush=True)
-    return result.returncode
 
 
 def _log(case: str, output: str) -> None:
@@ -308,19 +336,24 @@ def _experiment(context: tuple[str, str]) -> int:
     try:
         if _preflight(context):
             complete = True
-            print("case protect_kernel_tunables proc_options outer_rc mount_rc result cleanup",
-                  flush=True)
+            print("case protect_kernel_tunables proc_options outer_rc syscall_phase "
+                  "syscall_result syscall_errno errno_symbol result cleanup", flush=True)
             for case, (protect, subset) in CASES.items():
                 rc, output, timed_out = _run_case(context, case)
-                result, mount_rc = _classify(case, rc, output, timed_out)
+                result, syscall_phase, syscall_result, syscall_errno, errno_symbol = _classify(
+                    case, rc, output, timed_out)
                 _log(case, output)
                 case_cleanup = _cleanup(context, case)
                 cleanup_ok = cleanup_ok and case_cleanup
-                if (mount_rc is None or rc != mount_rc or timed_out
-                        or rc in (124, 137, 143) or not case_cleanup):
+                if (syscall_phase != "PROC_MOUNT" or syscall_result is None
+                        or syscall_errno is None or timed_out or rc in (124, 137, 143)
+                        or not case_cleanup):
                     complete = False
                 print(f"{case} {protect} {'subset=pid' if subset else 'default'} {rc} "
-                      f"{mount_rc if mount_rc is not None else 'NOT_REACHED'} {result} "
+                      f"{syscall_phase or 'NOT_REACHED'} "
+                      f"{syscall_result if syscall_result is not None else 'NOT_REACHED'} "
+                      f"{syscall_errno if syscall_errno is not None else 'NOT_REACHED'} "
+                      f"{errno_symbol or 'NOT_REACHED'} {result} "
                       f"{'PASS' if case_cleanup else 'FAIL'}", flush=True)
             exit_code = 0 if complete else 1
     except Cancelled as error:
@@ -342,8 +375,8 @@ def _experiment(context: tuple[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) == 2 and args[0] in ("service", "namespace") and args[1] in CASES:
-        return _service(args[1]) if args[0] == "service" else _namespace(args[1])
+    if len(args) == 2 and args[0] == "service" and args[1] in CASES:
+        return _service(args[1])
     if len(args) != 1 or args[0] not in ("run", "cleanup"):
         print("usage: ci-workspace-proc-mount-abc.py {run|cleanup}", file=sys.stderr)
         return 2
