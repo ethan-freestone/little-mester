@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-07T18:57:37.282Z",
+  "updated_at": "2026-12-08T02:25:28.220Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -131,7 +131,8 @@
       "Hosted public workspace switch: profile A is assigned workspace A, started, writes a persistent guest marker, stops, explicitly reassigns to workspace B, and restarts; guest reads/writes B, cannot see A's marker through the export, and subsequent up without --dir retains B. Repeat with a same-SHA peer profile and prove the peer remains live/isolated.",
       "Policy-preserving workspace bootstrap follow-up: first prove target procfs/PID namespace and private-mount topology with unchanged ProtectKernelTunables, AppArmor, userns, NNP and capability bounds; assert proc masks, no host mount propagation, pivot/detach, exact workspace identity and capability drop before daemon. Preserve exact stage evidence; do not mark later daemon/guest stages passed without hosted lifecycle acceptance.",
       "Sol-reviewed implementation plan and exact candidate review for the workspace procfs bootstrap adjustment; use a separate broker/unprivileged virtiofsd spike (new ticket) for Option 2 rather than implementing that alternative here.",
-      "Only after separate owner authorization: run the exact dedicated systemd notify probe on a disposable KVM host; verify exact effective unit hardening/AppArmor/syscall policy and capability bound, exact root-owned RuntimeDirectory and narrow writable mount, kernel/systemd package provenance, complete bounded mount/namespace/pivot/capability/cleanup evidence. Do not change production bootstrap until this evidence is reviewed."
+      "Only after separate owner authorization: run the exact dedicated systemd notify probe on a disposable KVM host; verify exact effective unit hardening/AppArmor/syscall policy and capability bound, exact root-owned RuntimeDirectory and narrow writable mount, kernel/systemd package provenance, complete bounded mount/namespace/pivot/capability/cleanup evidence. Do not change production bootstrap until this evidence is reviewed.",
+      "After separate owner authorization naming the exact disposable VM, run the opt-in workspace proc-mount mechanism reproducer on that disposable VM and review private evidence; this does not qualify production startup or candidate order. Do not run before authorization."
     ],
     "created": [
       "tests/vm-profile-control-core.test.py",
@@ -142,7 +143,10 @@
       "tests/vm-profile-control.test.py::ProfileStateParentTests — profile-only shared state-parent creation, no singleton account, and fail-closed ancestry metadata/errno behavior.",
       "tests/vm-workspace-namespace-feasibility-probe.py — standalone opt-in disposable-systemd feasibility probe; production launcher unchanged; privileged mode NOT RUN.",
       "tests/vm-workspace-namespace-feasibility-probe.test.py — unprivileged behavioral tests for candidate protocol, identity maps, mount parsing/re-anchoring, descriptor/SCM_RIGHTS safety, result/reap and cleanup refusals.",
-      "tests/vm-system-workspace.test.py — regressions for retaining and transferring /proc/self/ns/pid_for_children with the pidfd, without a per-PID namespace open."
+      "tests/vm-system-workspace.test.py — regressions for retaining and transferring /proc/self/ns/pid_for_children with the pidfd, without a per-PID namespace open.",
+      "tools/diagnostics/workspace-proc-mount-repro.py — explicitly opt-in disposable-VM mechanism reproducer using production namespace/mount primitives; controlled unit approximation; not run.",
+      "tests/vm-workspace-proc-mount-repro.test.py — unprivileged offline regressions for systemd 255 policy/serialization, A/B validation, namespace wrapper, private evidence and cleanup.",
+      "docs/workspace-proc-mount-diagnosis.md — owner authorization, execution, privacy, interpretation and recovery procedure."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -190,7 +194,9 @@
       "python3 tests/ci-kvm-profile-diagnostics.test.py — 82 passed (2026-12-07).",
       "python3 tests/ci-kvm-system-unit.test.py — 121 passed (2026-12-07).",
       "py_compile of changed Python files and git diff --check — passed (2026-12-07).",
-      "Sol Medium exact-SHA code review of dc306c4187e7e02af9fd0627b05723fee8947019 — APPROVE, no source blockers (2026-12-07); source review only, not kernel-membership proof, hosted KVM qualification, candidate-order qualification, or owner acceptance."
+      "Sol Medium exact-SHA code review of dc306c4187e7e02af9fd0627b05723fee8947019 — APPROVE, no source blockers (2026-12-07); source review only, not kernel-membership proof, hosted KVM qualification, candidate-order qualification, or owner acceptance.",
+      "python3 -B tests/vm-workspace-proc-mount-repro.test.py — 47 passed; Ruff, in-memory syntax compile and git diff --check passed (2026-12-08). No privileged/hosted/systemd mutation or candidate probe.",
+      "Ticket-store handoff reconciliation (2026-12-08): Sol Medium approved the exact diagnostic runner/test/procedure hashes; owner authorization naming a disposable VM is still required before execution."
     ]
   },
   "models_used": [],
@@ -239,6 +245,16 @@
       "timestamp": "2026-12-07T18:57:37.282Z",
       "author": "cli",
       "body": "2026-12-07 implementation follow-up: the approved diagnostic-only change now attaches the bounded sanitized child state only to mount-readonly-procfs/mount failures, redacts NSpid, strictly bounds/decodes the field, and preserves the original failure if supplemental collection/encoding fails. Focused local checks pass: workspace 143, profile diagnostics 83, diagnostic-contract checker. Exact-SHA Sol source review, hosted profile rerun, candidate-order and remaining named-profile acceptance remain pending; hosted work needs owner authorization. No policy change, guarded probe, VM run or push."
+    },
+    {
+      "timestamp": "2026-12-07T20:31:15.000Z",
+      "author": "cli",
+      "body": "Hosted run 47899058147 used source HEAD 2d0a40692edb500f5a071d3ffe14424ff409f926 in PR merge candidate 9b5477b1372b5b14b7d878be0e1b1e29e1531cc7. AWS us-east-1 profile integration, AWS us-west-2 workspace-services, and Azure eastus workspace candidate-order lanes all reached production workspace startup and reported mount-readonly-procfs/mount EPERM. The Azure candidate-order lane failed the production prerequisite; its candidate recipe was NOT_EXERCISED, so there is no candidate-order result. Bounded child evidence: minimal root read-only; fresh procfs/workspace bind targets not mounted; NoNewPrivs=1, Seccomp=2, label classified unconfined; proc-mount-tree selection incomplete (14 matched, 6 omitted). kernel.apparmor_restrict_unprivileged_userns=1 unchanged and AppArmor audit count=0; these observations do not attribute or rule out a cause. release-eof remains downstream. Cleanup passed and failure artifacts uploaded; later duplicate diagnostic writes reported FileExistsError and should be inspected separately. Production startup, guest/workspace acceptance and candidate-order remain unqualified. This diagnostic-only run changed no sandbox policy and did not run the guarded feasibility probe. No further hosted operation is authorized without owner approval."
+    },
+    {
+      "timestamp": "2026-12-08T02:22:39.000Z",
+      "author": "cli",
+      "body": "Diagnosis-first handoff: added the explicitly opt-in disposable-VM mechanism reproducer, offline tests and owner procedure. The runner reuses production namespace/mount primitives but is a controlled unit approximation, not full production equivalence or qualification. ProtectKernelTunables remains an unproven differential hypothesis. Sol Medium's final exact-content source review APPROVED runner/test/procedure hashes 5d4f4990b99fcadf62c943a774466628554e2b45fc049d46d689d2bbd6def43a, dd6124068aa2829e4b2c1968144b925ee64baa91f2047220f0163f53dd861597, and da04c3082bcf1ed04bf7cc7029aa7749c1a456d96149a882bda14d2eedaac51c. Offline suite: 47 PASS; Ruff, in-memory compile and git diff --check pass. No privileged run, systemd mutation, KVM/hosted action, candidate probe, or commit at review time. Review is not authorization to run, not a cause finding, not production qualification, and not candidate-order evidence. Any future execution requires separate owner authorization naming the exact disposable VM; production must pass before candidate order is exercised."
     }
   ]
 }

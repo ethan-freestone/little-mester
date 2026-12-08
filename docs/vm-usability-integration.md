@@ -636,6 +636,62 @@ namespace recipe, lifecycle, or candidate-order behavior changes. Hosted rerun
 requires owner authorization and remains pending, as do production workspace
 startup, guest/workspace acceptance, and the separate candidate-order gate.
 
+Hosted run `47899058147` exercised source HEAD
+`2d0a40692edb500f5a071d3ffe14424ff409f926` in PR merge candidate
+`9b5477b1372b5b14b7d878be0e1b1e29e1531cc7`. Three Ubuntu 24.04.5/systemd
+255 lanes reached production named-profile workspace startup: AWS `us-east-1`
+profile integration, AWS `us-west-2` workspace services, and Azure `eastus`
+workspace candidate-order. Each reported the initiating
+`mount-readonly-procfs` / `mount` failure as `EPERM`. The Azure candidate-order
+lane failed its production prerequisite first; the candidate recipe was
+explicitly `NOT_EXERCISED`, so this run provides no candidate-order result.
+
+Across the supplied failure summaries, the restricted-proc target and workspace
+bind target were not mounted, while the minimal root was read-only. Child status
+reported `NoNewPrivs=1`, `Seccomp=2`, and a label classified as `unconfined`;
+the bounded proc-mount-tree selection was incomplete (14 matched, 6 omitted).
+The AppArmor unprivileged-userns restriction was observed as `1` and unchanged,
+and the collected AppArmor audit summaries contained zero records. These are
+observations only: they neither identify nor rule out a specific cause of the
+mount `EPERM`. The later PID1 `release-eof` record is downstream. Candidate
+installation, signed control installation, profile installation/provisioning,
+and cleanup passed in the shown lanes, but no named-profile workspace startup,
+guest/workspace acceptance, or candidate-order criterion was qualified. The
+failure-diagnostic artifacts uploaded successfully; later duplicate diagnostic
+emissions also reported `FileExistsError`, a separate diagnostics-path issue to
+review without conflating it with the mount failure. No sandbox policy or
+production bootstrap behavior changed, and no guarded feasibility probe ran.
+
+#### Diagnosis-first disposable reproducer — source review approved, run pending
+
+Added `tools/diagnostics/workspace-proc-mount-repro.py` with an owner procedure in
+`docs/workspace-proc-mount-diagnosis.md` and offline regressions in
+`tests/vm-workspace-proc-mount-repro.test.py`. The runner reuses production
+namespace/mount primitives, but is only a **mechanism reproducer using production
+primitives; controlled unit approximation**—not full production bootstrap
+equivalence or qualification. Its A/B comparison varies only
+`ProtectKernelTunables` after documented diagnostic substitutions. That
+differential remains a hypothesis, not an established cause or proposed
+production fix.
+
+Sol Medium's final exact-content review approved the runner, tests, and procedure
+as a source-only handoff. The 47 focused offline tests, Ruff, in-memory syntax
+compilation, and `git diff --check` pass. No privileged reproducer, systemd
+mutation, KVM operation, hosted action, or guarded candidate-order probe was
+run. The review does not authorize execution, establish root cause, qualify
+production startup, or provide candidate-order evidence. The named-profile
+workspace still fails at `mount-readonly-procfs`/`mount`/`EPERM`; candidate order
+remains `NOT_EXERCISED`. A future run requires separate owner authorization
+naming the exact disposable VM, and its result cannot qualify production or
+candidate behavior. Production workspace startup must pass before candidate
+order is exercised.
+
+Reviewed file SHA-256 values:
+
+- Runner: `5d4f4990b99fcadf62c943a774466628554e2b45fc049d46d689d2bbd6def43a`
+- Tests: `dd6124068aa2829e4b2c1968144b925ee64baa91f2047220f0163f53dd861597`
+- Procedure: `da04c3082bcf1ed04bf7cc7029aa7749c1a456d96149a882bda14d2eedaac51c`
+
 #### PID-namespace handoff correction — hosted qualification pending
 
 Hosted run `47875928624` reported the initiating workspace-bootstrap failure as
