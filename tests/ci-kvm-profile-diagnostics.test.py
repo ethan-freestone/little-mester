@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -150,6 +151,91 @@ class WorkspaceDiagnosticContractTests(unittest.TestCase):
                     for item in diagnostics), diagnostics)
         contract.write_text(original, encoding="utf-8")
         self.assertEqual(WORKSPACE_CHECKER.check_repository(self.root), [])
+
+
+class WorkspaceRuntimeProvenanceTests(unittest.TestCase):
+    def test_runtime_checkpoint_reports_exact_candidate_source_and_module_digest(self):
+        candidate_sha = "a" * 40
+        source_sha = "b" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-workspace-runtime-provenance-") as raw:
+            runtime = pathlib.Path(raw) / candidate_sha
+            module = runtime / "lib/vm/system-vm-workspace.py"
+            module.parent.mkdir(parents=True)
+            module.write_bytes(b"verified installed workspace implementation\n")
+            expected_digest = hashlib.sha256(module.read_bytes()).hexdigest()
+            output = io.StringIO()
+            with (mock.patch.object(PROFILE.OWNER_ACCEPTANCE, "verify_install",
+                                    return_value=runtime) as verify,
+                  mock.patch.dict(os.environ, {
+                      "LM_CI_SOURCE_HEAD_SHA": source_sha,
+                  }),
+                  contextlib.redirect_stdout(output)):
+                result = PROFILE.verify_profile_runtime_checkpoint(
+                    "before-workspace-unit-start", candidate_sha)
+
+        self.assertEqual(result, runtime)
+        verify.assert_called_once_with(PROFILE.REPO, candidate_sha, PROFILE.CI_INSTALL_PREFIX)
+        rendered = output.getvalue()
+        self.assertIn(
+            f"profile_runtime_tree=PASS checkpoint=before-workspace-unit-start "
+            f"candidate_sha={candidate_sha} source_head_sha={source_sha}", rendered)
+        self.assertIn(
+            f"profile_workspace_module=PASS candidate_sha={candidate_sha} "
+            f"source_head_sha={source_sha} runtime_sha={candidate_sha} "
+            f"path={module} sha256={expected_digest}", rendered)
+        self.assertIn('workspace_unit_exec_argv=["/usr/bin/python3","-B","-I",'
+                      f'"{PROFILE.CONTROL_HELPER}","service","workspace","ci-profile"]',
+                      rendered)
+
+    def test_diagnostic_prepare_assigns_profile_and_proves_all_services_stopped(self):
+        sha = "c" * 40
+        workspace = pathlib.Path("/tmp/diagnostic-workspace")
+        instance = SimpleNamespace(name="ci-profile", owner_uid=1000)
+        mapping = {"state": "ready", "transaction": None,
+                   "workspace": {"path": str(workspace)}}
+        assigned = SimpleNamespace(
+            name="ci-profile", workspace_path=workspace, vm_unit="vm.service",
+            proxy_unit="proxy.service", workspace_unit="workspace.service",
+            metrics_unit="metrics.service")
+        units = (assigned.vm_unit, assigned.proxy_unit,
+                 assigned.workspace_unit, assigned.metrics_unit)
+        output = io.StringIO()
+        with (
+            mock.patch.object(PROFILE, "prepare_profile_workspace_for_unit_only") as prepare,
+            mock.patch.object(PROFILE, "load_qualification_instance",
+                              return_value=(mapping, assigned)),
+            mock.patch.object(PROFILE, "verify_profile_runtime_checkpoint") as checkpoint,
+            mock.patch.object(PROFILE.CONTROL, "_profile_unit_names", return_value=units),
+            mock.patch.object(PROFILE.CONTROL, "_unit_has_pending_job", return_value=False),
+            mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                              return_value={"ActiveState": "inactive", "MainPID": "0"}) as state,
+            contextlib.redirect_stdout(output),
+        ):
+            PROFILE.prepare_workspace_diagnostic_profile(instance, workspace, sha)
+
+        prepare.assert_called_once_with(instance, workspace, PROFILE.REPO)
+        checkpoint.assert_called_once_with("before-workspace-unit-start", sha)
+        self.assertEqual(state.call_args_list, [mock.call(unit) for unit in units])
+        self.assertIn("workspace_diagnostic_profile=READY", output.getvalue())
+        self.assertIn("production_workspace_started=false qemu_started=false", output.getvalue())
+
+    def test_diagnostic_prepare_cli_mode_never_dispatches_normal_qualification(self):
+        sha = "d" * 40
+        with (mock.patch.object(PROFILE.sys, "argv", [str(PROFILE.REPO / "tests/ci-kvm-profile.py"),
+                                                        "--workspace-diagnostic-prepare-only"]),
+              mock.patch.dict(os.environ, {"GITHUB_SHA": sha}),
+              mock.patch.object(PROFILE, "qualification") as qualify):
+            self.assertEqual(PROFILE.main(), 0)
+        qualify.assert_called_once_with(
+            service_only=True, candidate_order_only=False, diagnostic_prepare_only=True)
+
+    def test_diagnostic_prepare_only_requires_the_workspace_service_setup_mode(self):
+        self.assertEqual(PROFILE._enrolled_qualification_mode(
+            service_only=True, candidate_order_only=False, diagnostic_prepare_only=True),
+            ["--enrolled-workspace-diagnostic-prepare-only"])
+        with self.assertRaises(ValueError):
+            PROFILE._enrolled_qualification_mode(
+                service_only=False, candidate_order_only=False, diagnostic_prepare_only=True)
 
 
 class EarlyProfileDiagnosticTests(unittest.TestCase):
@@ -330,6 +416,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertLess(argv.index("-B"), argv.index("-I"))
         self.assertEqual(argv[argv.index("-c") + 1].splitlines()[0],
                          "import contextlib,importlib.machinery,importlib.util,os,pathlib,sys")
+        preparation = argv[argv.index("-c") + 1]
+        self.assertNotIn("systemctl start", preparation)
+        self.assertNotIn("qemu-system", preparation)
 
     def test_workspace_prestart_diagnostic_rechecks_host_visible_runtime(self):
         sha = "a" * 40
@@ -1025,7 +1114,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertEqual(PROFILE.main(), 0)
         self.assertTrue(qualification.called)
         self.assertEqual(qualification.call_args.kwargs,
-                         {"service_only": True, "candidate_order_only": True})
+                         {"service_only": True, "candidate_order_only": True,
+                          "diagnostic_prepare_only": False})
 
         with (mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}),
               mock.patch.object(PROFILE.sys, "argv", [
@@ -1035,7 +1125,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertEqual(PROFILE.main(), 0)
         self.assertTrue(qualification.called)
         self.assertEqual(qualification.call_args.kwargs,
-                         {"service_only": True, "candidate_order_only": True})
+                         {"service_only": True, "candidate_order_only": True,
+                          "diagnostic_prepare_only": False})
 
     def test_workspace_journal_parser_bounds_and_skips_malformed_records_safely(self):
         oversized = json.dumps({

@@ -1,0 +1,90 @@
+name: Workspace proc-mount diagnostic (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      disposable_vm_name:
+        description: Exact owner-designated name for this fresh hosted disposable runner
+        required: true
+        type: string
+      authorize_disposable_vm:
+        description: Affirm that the named runner is disposable and this A/B is authorized
+        required: true
+        type: choice
+        options:
+          - no
+          - yes
+        default: no
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace-proc-mount-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  workspace-proc-mount-diagnostic:
+    name: Owner-authorized workspace proc-mount A/B
+    if: ${{ inputs.authorize_disposable_vm == 'yes' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: workspace-proc-mount-diagnostic
+    timeout-minutes: 360
+    env:
+      LM_CI_SOURCE_HEAD_SHA: ${{ github.sha }}
+      LM_WORKSPACE_DIAGNOSTIC_AUTHORIZED: ${{ inputs.authorize_disposable_vm }}
+      DISPOSABLE_VM_NAME: ${{ inputs.disposable_vm_name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify manual owner authorization and source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$LM_WORKSPACE_DIAGNOSTIC_AUTHORIZED" = yes
+          [[ "$DISPOSABLE_VM_NAME" =~ ^[A-Za-z0-9_.-]{1,80}$ ]]
+          actual_sha="$(git rev-parse HEAD)"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$actual_sha" = "$GITHUB_SHA"
+          printf 'candidate_sha=%s\nsource_head_sha=%s\nevent=%s\ndisposable_vm_name=%s\n' \
+            "$GITHUB_SHA" "$LM_CI_SOURCE_HEAD_SHA" "$GITHUB_EVENT_NAME" "$DISPOSABLE_VM_NAME"
+      - name: Update host package indexes
+        timeout-minutes: 4
+        run: bash tests/ci-kvm-host-dependencies.sh update
+      - name: Install production host dependencies
+        id: host_dependencies
+        timeout-minutes: 10
+        run: bash tests/ci-kvm-host-dependencies.sh install
+      - name: Provision and assign a ready profile without starting production services
+        id: profile_setup
+        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
+        timeout-minutes: 45
+        run: python3 tests/ci-kvm-profile.py --workspace-diagnostic-prepare-only
+      - name: Create the owner marker for this authorized run
+        id: owner_marker
+        if: ${{ !cancelled() && steps.profile_setup.outcome == 'success' }}
+        run: python3 tests/ci-workspace-diagnostic-marker.py create "$DISPOSABLE_VM_NAME"
+      - name: Run the explicitly authorized root-only A/B reproducer
+        if: ${{ !cancelled() && steps.owner_marker.outcome == 'success' }}
+        run: >-
+          sudo -n /usr/bin/python3 -B tools/diagnostics/workspace-proc-mount-repro.py
+          --run --profile ci-profile --acknowledge-disposable-vm "$DISPOSABLE_VM_NAME"
+      - name: Stop the profile and clear runtime evidence
+        if: always()
+        timeout-minutes: 10
+        run: python3 tests/ci-kvm-profile.py --cleanup
+      - name: Remove only the owner marker created by this run
+        if: ${{ always() && steps.owner_marker.outcome == 'success' }}
+        env:
+          MARKER_DEVICE: ${{ steps.owner_marker.outputs.device }}
+          MARKER_INODE: ${{ steps.owner_marker.outputs.inode }}
+          MARKER_SHA256: ${{ steps.owner_marker.outputs.sha256 }}
+          MARKER_EXPIRES_UNIX: ${{ steps.owner_marker.outputs.expires_unix }}
+        run: >-
+          python3 tests/ci-workspace-diagnostic-marker.py remove
+          "$DISPOSABLE_VM_NAME"
+          "$MARKER_DEVICE" "$MARKER_INODE" "$MARKER_SHA256" "$MARKER_EXPIRES_UNIX"

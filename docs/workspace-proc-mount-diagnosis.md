@@ -23,6 +23,89 @@ not call candidate order, attach a workspace, pivot, run workspace execution,
 or start `virtiofsd`. It does not add a seam or alter production module control
 flow.
 
+## Execution paths and meaning of parity
+
+The production service, offline tests, and mechanism reproducer have related
+but distinct evidence scopes:
+
+1. **Live VM / hosted production qualification.** The generated profile
+   workspace unit starts the fixed `profile-control service workspace`
+   entrypoint. `profile-control.py::_service_workspace_ordered()` verifies the
+   ready profile mapping and runtime manifest, resolves
+   `_workspace_policy(instance)`, and calls the production
+   `lib/vm/system-vm-workspace.py` implementation. The policy file is selected
+   from the profile's immutable runtime at
+   `/srv/little-mester-ci/v3/<runtime-sha>/lib/vm/system-vm-workspace.py`.
+   `tests/ci-kvm-profile.py --workspace-services-only` installs and signs that
+   runtime, checks its complete installed tree, reports the exact workspace
+   module path and SHA-256, then starts the generated production workspace unit
+   with `systemctl`. This service-only qualification does not start QEMU.
+2. **Offline automated tests.** Unit/contract tests load that same source file
+   or a fixture copy of it, and mock only privileged host boundaries such as
+   mount operations. The shared-path contract test verifies that the generated
+   production service dispatch and the diagnostic worker resolve the same
+   pinned runtime file. These tests detect source/path drift; mocked operations
+   are not live startup qualification and do not claim a mount succeeded on a
+   real VM.
+3. **A/B mechanism reproducer.** The runner loads the selected profile's same
+   pinned module through `profile-control._workspace_policy(instance)` and uses
+   its `BootstrapOperations`, `_production_namespace_recipe()`, and
+   `_prepare_final_root()`. It compares two specially prepared diagnostic
+   units, not the production workspace unit's complete startup. It is therefore
+   shared-implementation evidence, **not full production equivalence or
+   qualification**.
+
+Ordinary PR/push CI runs production service qualification and the separately
+gated candidate-order lane; the latter still attempts the production baseline
+first and leaves `workspace_order_candidate=NOT_EXERCISED` if that prerequisite
+fails. It is not this A/B setting comparison. The root-only
+`workspace-proc-mount-repro.py --run` runner is absent from ordinary CI.
+
+## Manual hosted route and owner authorization
+
+The only hosted route for the A/B runner is
+`.github/workflows/workspace-proc-mount-diagnostic.yml`, triggered by
+`workflow_dispatch` only. It runs only from `main`, requires a non-empty,
+validated disposable-runner name and the explicit `yes` authorization input,
+and targets the `workspace-proc-mount-diagnostic` GitHub Environment. Before
+using this route, repository owners must configure that Environment in
+**Settings → Environments** with required reviewer(s) from the VM/repository
+owners, prevent self-review, restrict deployment branches to `main`, and
+enable the option that prevents administrators bypassing protection rules.
+An unconfigured GitHub Environment does not add a reviewer gate, so the hosted
+route must remain blocked until those repository settings are in place.
+Reviewers should verify the workflow source SHA and the exact dispatch inputs
+before approving the deployment.
+
+After approval, the workflow reuses `tests/ci-kvm-profile.py` to install the
+signed runtime and provision/assign a ready `ci-profile`; the dedicated
+`--workspace-diagnostic-prepare-only` mode verifies its assignment and confirms
+the production workspace, QEMU, proxy, and metrics services remain stopped. It
+then creates the existing owner-marker schema for the exact input name and
+profile with safe, non-writable ancestry and an owner-only marker directory,
+mode `0600`, a four-hour expiry, and a recorded device/inode/digest. The existing
+root runner is invoked with both
+`--run` and the exact `--acknowledge-disposable-vm NAME`; neither its marker
+validation nor its other authorization gates are weakened. Cleanup removes the
+profile's runtime evidence and verifies all production services are stopped; it
+retains the persistent profile state until the fresh hosted runner is disposed.
+Marker cleanup unlinks only the marker whose identity, mode, content, and digest
+match this workflow attempt. If marker cleanup cannot prove identity, it fails
+closed and preserves the file.
+
+The entered name is an **owner designation/attestation**, not machine detection
+or proof that an arbitrary host is disposable. This manual workflow always uses
+a fresh GitHub-hosted runner; the owner must authorize that specific disposable
+runner through both the affirmative dispatch input and protected Environment
+review. The marker helper refuses PR/push, non-`main`, non-affirmative, and root
+invocations when given those workflow-context values; those checks are
+defense-in-depth, not independent proof of GitHub identity. The human input and
+protected Environment review are the authorization boundary. The job does not
+upload artifacts: raw evidence stays in the
+runner's root-only local evidence directory, while only the diagnostic's
+allowlisted report is emitted to the job log. No `--run` invocation is made by
+normal CI.
+
 The runner reads the actual `profile-control.py` generated workspace unit and
 drop-in for the selected assigned profile and verifies them against the
 protected installed files. It prepares two private diagnostic units from that
@@ -158,6 +241,12 @@ Do **not** run this from a production host. Programmatic checks do not prove
 that a machine is disposable: the owner must separately authorize the exact
 disposable VM, and the owner-created marker is an attestation, not VM detection.
 No authorization to run this comparison is implied by implementing it.
+
+For the separate hosted route, do not hand-create the marker: the manual
+workflow creates it only after the affirmative dispatch and protected
+Environment review, then removes the exact recorded file during cleanup. For a
+separately owner-authorized local disposable VM run, follow the marker procedure
+below and use the exact owner-authorized VM name.
 
 Before a future authorized run, the profile owner must create
 `~/.config/little-mester-vm/disposable-host-marker.json`, owned by that profile

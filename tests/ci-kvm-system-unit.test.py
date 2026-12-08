@@ -463,6 +463,42 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("concurrency:", diagnostics)
         self.assertNotIn("concurrency:", production)
         self.assertNotIn("concurrency:", profile)
+
+    def test_proc_mount_reproducer_is_manual_owner_gated_and_absent_from_normal_ci(self):
+        normal = (ROOT / ".github/workflows/ci.yml").read_text()
+        manual_path = ROOT / ".github/workflows/workspace-proc-mount-diagnostic.yml"
+        manual = manual_path.read_text()
+        triggers = manual.split("\npermissions:", 1)[0]
+        job = workflow_job(manual, "workspace-proc-mount-diagnostic")
+
+        self.assertIn("workflow_dispatch:", triggers)
+        self.assertNotIn("  push:", triggers)
+        self.assertNotIn("  pull_request:", triggers)
+        self.assertIn("disposable_vm_name:", triggers)
+        self.assertIn("type: choice", triggers)
+        self.assertIn("default: no", triggers)
+        self.assertIn("environment: workspace-proc-mount-diagnostic", job)
+        self.assertIn("inputs.authorize_disposable_vm == 'yes'", job)
+        self.assertIn("github.ref == 'refs/heads/main'", job)
+        self.assertIn("LM_WORKSPACE_DIAGNOSTIC_AUTHORIZED", job)
+        self.assertIn("--workspace-diagnostic-prepare-only", job)
+        self.assertIn("tools/diagnostics/workspace-proc-mount-repro.py", job)
+        self.assertIn("--run --profile ci-profile --acknowledge-disposable-vm", job)
+        self.assertIn("tests/ci-workspace-diagnostic-marker.py create", job)
+        self.assertIn("tests/ci-workspace-diagnostic-marker.py remove", job)
+        self.assertLess(job.index("--workspace-diagnostic-prepare-only"),
+                        job.index("workspace-proc-mount-repro.py\n          --run"))
+        self.assertNotIn("upload-artifact", job)
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            if path != manual_path:
+                self.assertNotIn("workspace-proc-mount-repro.py", path.read_text(), path.name)
+        self.assertNotIn("--run --profile ci-profile", normal)
+        self.assertIn(
+            "path: ${{ runner.temp }}/little-mester-profile-failure-diagnostics.txt", normal)
+        self.assertIn("owner marker identity is not the created file",
+                      (ROOT / "tests/ci-workspace-diagnostic-marker.py").read_text())
+        self.assertIn("profile_workspace_module=PASS", (ROOT / "tests/ci-kvm-profile.py").read_text())
+
     def test_boot_readiness_has_nested_bounds_and_unchanged_strict_predicates(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
         boot = stage.split('if [[ "$requested_stage" == boot ]]; then', 1)[1].split(

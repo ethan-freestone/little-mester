@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise signed named-profile install, real KVM boot/SSH, and graceful stop.
+"""Exercise hosted profile qualification and diagnostic-only profile preparation.
 
 This qualification is intended only for a fresh disposable hosted-KVM runner
 after the fixed production installer has enrolled its unprivileged owner.
+The manual diagnostic preparation mode provisions and assigns a profile but
+returns before starting the production workspace service or QEMU.
 """
 
 from __future__ import annotations
@@ -933,7 +935,29 @@ def verify_profile_runtime_checkpoint(stage: str, sha: str) -> pathlib.Path:
     runtime = OWNER_ACCEPTANCE.verify_install(REPO, sha, CI_INSTALL_PREFIX)
     require(runtime.name == sha,
             "owner-side runtime verification returned a different installed SHA")
-    print(f"profile_runtime_tree=PASS checkpoint={stage} sha={sha}", flush=True)
+    source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", sha)
+    require(SHA_RE.fullmatch(source_sha) is not None,
+            "source-head provenance is not a full lowercase commit SHA")
+    workspace_module = runtime / "lib/vm/system-vm-workspace.py"
+    try:
+        module_bytes = workspace_module.read_bytes()
+    except OSError as error:
+        raise RuntimeError("verified workspace runtime module is unavailable") from error
+    module_sha256 = hashlib.sha256(module_bytes).hexdigest()
+    workspace_instance = CONTROL._instance(PROFILE_NAME, os.getuid(), sha)
+    workspace_exec_argv = [
+        "/usr/bin/python3", "-B", "-I", str(CONTROL_HELPER),
+        "service", "workspace", PROFILE_NAME,
+    ]
+    print(f"profile_runtime_tree=PASS checkpoint={stage} candidate_sha={sha} "
+          f"source_head_sha={source_sha}", flush=True)
+    print("profile_workspace_module=PASS "
+          f"candidate_sha={sha} source_head_sha={source_sha} "
+          f"runtime_sha={sha} path={workspace_module} sha256={module_sha256} "
+          f"workspace_unit={workspace_instance.workspace_unit} "
+          "workspace_unit_exec_argv="
+          f"{json.dumps(workspace_exec_argv, separators=(',', ':'))}",
+          flush=True)
     return runtime
 
 
@@ -2120,6 +2144,28 @@ with contextlib.ExitStack() as leases:
          str(CONTROL_HELPER), instance.name, str(instance.owner_uid),
          str(workspace), str(repository), "true" if reassign else "false"], timeout=120, capture_diagnostics=True,
          diagnostic_stage="profile_workspace_unit_only_prepare")
+
+
+def prepare_workspace_diagnostic_profile(instance, workspace: pathlib.Path,
+                                         sha: str) -> None:
+    """Assign a ready profile for the opt-in diagnostic without starting services."""
+    prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+    mapping, assigned = load_qualification_instance(instance.name, instance.owner_uid, sha)
+    assignment = mapping.get("workspace")
+    require(mapping.get("state") == "ready" and mapping.get("transaction") is None
+            and isinstance(assignment, dict) and assignment.get("path") == str(workspace)
+            and assigned.workspace_path == workspace,
+            "diagnostic profile did not retain its exact ready workspace assignment")
+    verify_profile_runtime_checkpoint("before-workspace-unit-start", sha)
+    for unit in CONTROL._profile_unit_names(assigned):
+        state = SINGLETON_CI.service_state(unit)
+        require(state.get("ActiveState") == "inactive" and state.get("MainPID") == "0"
+                and not CONTROL._unit_has_pending_job(unit),
+                "diagnostic profile preparation unexpectedly started a production service")
+    print("workspace_diagnostic_profile=READY "
+          f"profile={assigned.name} runtime_sha={sha} "
+          f"workspace_unit={assigned.workspace_unit} "
+          "production_workspace_started=false qemu_started=false", flush=True)
 
 
 _CANDIDATE_UNIT_INSTALLER = r'''import base64,hashlib,json,os,pathlib,re,secrets,stat,sys
@@ -4381,12 +4427,19 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
 
 
 def qualification(*, service_only: bool = False,
-                  candidate_order_only: bool = False) -> None:
+                  candidate_order_only: bool = False,
+                  diagnostic_prepare_only: bool = False) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     if not service_only:
         assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
     require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA must be a complete lowercase commit SHA")
+    source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", sha)
+    require(SHA_RE.fullmatch(source_sha) is not None,
+            "source-head SHA must be a complete lowercase commit SHA")
+    os.environ.setdefault("LM_CI_SOURCE_HEAD_SHA", source_sha)
+    print(f"profile_candidate_provenance=candidate_sha:{sha} source_head_sha:{source_sha}",
+          flush=True)
     owner_uid = os.getuid()
     owner = pwd.getpwuid(owner_uid)
     candidate = CI_INSTALL_PARENT / sha
@@ -4462,9 +4515,10 @@ def qualification(*, service_only: bool = False,
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
     # that real owner credential context, not just individual owner commands.
-    preserve_environment = "GITHUB_SHA,RUNNER_TEMP"
+    preserve_environment = "GITHUB_SHA,RUNNER_TEMP,LM_CI_SOURCE_HEAD_SHA"
     enrolled_mode = _enrolled_qualification_mode(
-        service_only=service_only, candidate_order_only=candidate_order_only)
+        service_only=service_only, candidate_order_only=candidate_order_only,
+        diagnostic_prepare_only=diagnostic_prepare_only)
     run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
          f"--preserve-env={preserve_environment}",
          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
@@ -4473,7 +4527,12 @@ def qualification(*, service_only: bool = False,
 
 
 def _enrolled_qualification_mode(*, service_only: bool,
-                                 candidate_order_only: bool) -> list[str]:
+                                  candidate_order_only: bool,
+                                  diagnostic_prepare_only: bool = False) -> list[str]:
+    if diagnostic_prepare_only:
+        if not service_only or candidate_order_only:
+            raise ValueError("diagnostic profile preparation requires service-only mode")
+        return ["--enrolled-workspace-diagnostic-prepare-only"]
     if candidate_order_only:
         if not service_only:
             raise ValueError("candidate workspace-order coverage requires service-only mode")
@@ -4482,7 +4541,8 @@ def _enrolled_qualification_mode(*, service_only: bool,
 
 
 def qualification_enrolled(*, service_only: bool = False,
-                            candidate_order_only: bool = False) -> None:
+                            candidate_order_only: bool = False,
+                            diagnostic_prepare_only: bool = False) -> None:
     global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     sha = os.environ["GITHUB_SHA"]
     owner_uid = os.getuid()
@@ -4590,6 +4650,10 @@ def qualification_enrolled(*, service_only: bool = False,
               "approved_base=true sparse_overlay=64GiB", flush=True)
         verify_profile_runtime_checkpoint("after-profile-provisioning", sha)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+
+        if diagnostic_prepare_only:
+            prepare_workspace_diagnostic_profile(instance, workspace, sha)
+            return
 
         # Independently start the installed workspace unit first. The protected
         # installer has created the real unit; only its fixed assignment helper
@@ -4925,24 +4989,30 @@ def main() -> int:
             return 1
     enrolled_modes = (
         ["--enrolled-profile"], ["--enrolled-workspace-services"],
-        ["--enrolled-workspace-order-candidate-only"])
+        ["--enrolled-workspace-order-candidate-only"],
+        ["--enrolled-workspace-diagnostic-prepare-only"])
     candidate_order_only = sys.argv[1:] in (
         ["--workspace-order-candidate-only"],
         ["--enrolled-workspace-order-candidate-only"])
+    diagnostic_prepare_only = sys.argv[1:] in (
+        ["--workspace-diagnostic-prepare-only"],
+        ["--enrolled-workspace-diagnostic-prepare-only"])
     enrolled = sys.argv[1:] in enrolled_modes
     service_only = (sys.argv[1:] in (
         ["--workspace-services-only"], ["--enrolled-workspace-services"])
-        or candidate_order_only)
+        or candidate_order_only or diagnostic_prepare_only)
     if sys.argv[1:] and not (service_only or enrolled):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
     try:
         if enrolled:
             qualification_enrolled(
-                service_only=service_only, candidate_order_only=candidate_order_only)
+                service_only=service_only, candidate_order_only=candidate_order_only,
+                diagnostic_prepare_only=diagnostic_prepare_only)
         elif service_only:
             qualification(service_only=True,
-                          candidate_order_only=candidate_order_only)
+                          candidate_order_only=candidate_order_only,
+                          diagnostic_prepare_only=diagnostic_prepare_only)
         else:
             qualification()
         return 0
