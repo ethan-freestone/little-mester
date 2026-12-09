@@ -589,21 +589,26 @@ validated operation/class/mask/numeric tokens; it never emits raw messages,
 profile labels, paths, command names, or other journal fields. If no qualification
 cursor is available, kernel-journal collection is skipped and marked unavailable
 rather than falling back to the boot journal. Raw global and profile-unit journal
-messages (including the log tail shown by `systemctl status`) are omitted from the
-diagnostic artifact. A separate workspace-unit probe is limited to that validated
-generated unit after the same qualification cursor and, when systemd exposes a
-valid `InvocationID`, to that invocation. If the ID is unavailable, the artifact
-labels the documented unit-plus-cursor fallback; without a cursor there is no
-journal query. The probe accepts the workspace bootstrap's exact stage/syscall/
-errno records, fixed profile readiness-refusal reasons, and daemon error records
-identified by the generated unit/invocation plus daemon identity fields. It emits
-only fixed message/error classes, numeric priority/status, and a strict normalized
-summary of namespace IDs, selected numeric status/capability fields, maps,
-security-label class, and fixed mount-target labels. ExecStart and ExecStartPost
-results are separately reduced to fixed code enums and numeric statuses. Raw JSON,
-messages, arbitrary unit/profile fields, and paths are never emitted. The systemd
-unit-property/configuration evidence and bounded failure-stage summary remain
-available. These summaries may help identify a plain namespace, daemon, or
+messages (including the log tail shown by `systemctl status`) are not collected.
+The separate workspace-service query runs only when it has all three validated
+inputs: the generated unit name, that unit's exact nonzero systemd `InvocationID`,
+and the qualification cursor captured before startup. It matches the invocation
+and unit after that cursor; there is no unit-plus-cursor or other broader fallback.
+Missing or invalid evidence makes the query unavailable rather than widening its
+scope.
+
+The query is bounded to 40 JSON records, 64 KiB of captured output, 8 KiB per
+record, and a five-second timeout. Raw journal JSON and metadata (including
+`_SYSTEMD_*` fields and arbitrary unit/profile fields) are omitted. Recognized
+workspace bootstrap records retain their existing fixed, path-free projection.
+The summary emits at most six service-journal entries; human `MESSAGE` prose
+entries are each capped at 512 UTF-8 bytes. These prose snippets are sanitized for
+inline credentials, URLs, private-key material, and private workspace/profile and
+other absolute paths; only the fixed approved executable paths are retained.
+Structured failures are limited to four records. ExecStart and ExecStartPost
+results are separately reduced to fixed code enums and numeric statuses. The
+systemd unit-property/configuration evidence and bounded failure-stage summary
+remain available. These summaries may help identify a plain namespace, daemon, or
 readiness error when no kernel audit event exists, but are diagnostic only, not
 hosted qualification evidence: rerun hosted KVM before considering any sandbox-policy
 change. Workspace security-label evidence is likewise reduced to

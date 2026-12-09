@@ -1437,11 +1437,47 @@ class WorkspaceValidationTests(unittest.TestCase):
         self.assertEqual(dropin,
                          f"[Service]\nBindPaths={source}:{destination}\n")
         self.assertTrue(workspace.effective_bind_paths_match(
-            f"{source}:{destination}:rbind", source, destination))
+            f"{source}:{destination}:rbind", [(source, destination)]))
+        self.assertTrue(workspace.effective_bind_paths_match(
+            f"{source}:{destination}", [(source, destination)]))
+        self.assertTrue(workspace.effective_bind_paths_match(
+            f"/-literal-path:{destination}:rbind", [("/-literal-path", destination)]))
+        self.assertTrue(workspace.effective_bind_paths_match(
+            f"{source}:{destination}:rbind /run/profile:/run/profile:rbind",
+            [(source, destination), ("/run/profile", "/run/profile")]))
         self.assertFalse(workspace.effective_bind_paths_match(
-            f"{source}:{destination}:{source}:{destination}:rbind", source, destination))
+            f"{source}:{destination}:{source}:{destination}:rbind", [(source, destination)]))
         self.assertFalse(workspace.effective_bind_paths_match(
-            f"/wrong:{destination}:rbind", source, destination))
+            f"/wrong:{destination}:rbind", [(source, destination)]))
+        for invalid in (
+                f"{source}:{destination}:norbind",
+                f"{source}:{destination}:rbind,unknown",
+                f"-{source}:{destination}:rbind",
+                f":{destination}:rbind",
+                f"{source}::rbind",
+                f"{source}:{destination}:rw",
+                f"{source}:{destination}:rbind {source}:{destination}:rbind",
+                f"{source}:{destination}:rbind /extra:/path:rbind"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(workspace.effective_bind_paths_match(
+                    invalid, [(source, destination)]))
+
+    def test_effective_read_only_runtime_root_requires_exact_recursive_pair(self):
+        root = workspace.RUNTIME_ROOT
+        expected = [(root, root)]
+        self.assertTrue(workspace.effective_bind_paths_match(
+            f"{root}:{root}:rbind", expected))
+        self.assertTrue(workspace.effective_bind_paths_match(
+            f"{root}:{root}", expected))
+        for invalid in (
+                f"/wrong:{root}:rbind",
+                f"{root}:/wrong:rbind",
+                f"{root}:{root}:norbind",
+                f"{root}:{root}:rbind,unknown",
+                f"{root}:{root}:rbind /extra:/path:rbind",
+                f"{root}:{root}:rbind {root}:{root}:rbind"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(workspace.effective_bind_paths_match(invalid, expected))
 
     def test_rollback_pair_preserves_both_files_on_assignment_conflict(self):
         assignment_path = self.root / "workspace.json"

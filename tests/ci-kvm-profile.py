@@ -62,6 +62,53 @@ WORKSPACE_JOURNAL_TIMEOUT = 5
 WORKSPACE_JOURNAL_MAX_FAILURES = 4
 WORKSPACE_JOURNAL_MAX_MESSAGES = 6
 WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
+WORKSPACE_JOURNAL_SAFE_PATHS = frozenset((
+    "/usr/bin/virtiofsd",
+    "/usr/lib/little-mester-vm/system-vm.py",
+    "/usr/lib/little-mester-vm/system-vm-workspace.py",
+    "/usr/libexec/little-mester-vm/profile-control",
+    "/usr/lib/little-mester-vm/virtiofs-root/usr/bin/virtiofsd",
+))
+WORKSPACE_JOURNAL_URL_RE = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
+WORKSPACE_JOURNAL_QUOTED_ABSOLUTE_PATH_RE = re.compile(
+    rf"""(?:
+        "(?P<double>/(?:\\.|[^"\\]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}})"
+        |
+        '(?P<single>/(?:\\.|[^'\\]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}})'
+    )""",
+    re.DOTALL | re.VERBOSE)
+WORKSPACE_JOURNAL_UNMATCHED_QUOTED_ABSOLUTE_PATH_RE = re.compile(
+    rf"""(?:
+        "/(?:\\.|(?!")[\s\S]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}\Z
+        |
+        '/(?:\\.|(?!')[\s\S]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}\Z
+    )""",
+    re.DOTALL | re.VERBOSE)
+WORKSPACE_JOURNAL_ABSOLUTE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9/])/(?!/)[^\s\"'<>]+")
+WORKSPACE_JOURNAL_SENSITIVE_FIELD_RE = re.compile(
+    rf"""(?ix)
+    (?<![A-Za-z0-9/])\b(profile|name|comm|path|unit(?:_file)?|command|auth(?:orization)?|password|passwd|
+       token|secret|api[_-]?key|private[_-]?key|ssh[_-]?key|host[_-]?key|identity|credentials?)
+    \s*[:=]\s*
+    (?:
+        "(?:\\.|[^"\\]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}"
+        |
+        '(?:\\.|[^'\\]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}'
+        |
+        "(?:\\.|(?!")[\s\S]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}\Z
+        |
+        '(?:\\.|(?!')[\s\S]){{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}\Z
+        |
+        [^\s,;'"\\][^\s,;]{{0,{WORKSPACE_JOURNAL_MAX_RECORD_BYTES}}}
+    )""",
+    re.DOTALL)
+WORKSPACE_JOURNAL_RELATIVE_PRIVATE_PATH_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])(?:workspaces?|profiles?)/[^\s\"'<>]+")
+WORKSPACE_JOURNAL_PROFILE_LABEL_RE = re.compile(
+    r"(?i)\bprofile\s+[A-Za-z0-9._-]{1,128}")
+WORKSPACE_JOURNAL_EXIT_STATUS_RE = re.compile(
+    r"(?i)\bstatus=([0-9]{1,3})/[A-Z0-9_]{1,40}\b")
 WORKSPACE_EXEC_PROPERTY_MAX_BYTES = 256 * 1024
 WORKSPACE_EXEC_MAX_COMMANDS = 8
 WORKSPACE_EXEC_CODE_ENUMS = frozenset(("exited", "killed", "dumped", "not-run"))
@@ -69,26 +116,6 @@ WORKSPACE_DAEMON_ERROR_PRIORITIES = frozenset((0, 1, 2, 3))
 WORKSPACE_DAEMON_ERROR_CLASSES = frozenset((
     "configuration", "io", "panic", "permission", "protocol", "unclassified",
 ))
-WORKSPACE_PROFILE_CONTROL_REFUSAL_REASONS = (
-    ("workspace daemon did not prove confinement or native accept-loop readiness",
-     "daemon-readiness-unproven"),
-    ("profile socket readiness requires its fixed systemd service",
-     "socket-readiness-wrong-entrypoint"),
-    ("profile socket readiness has no assigned workspace",
-     "socket-readiness-no-workspace"),
-    ("profile workspace startup verification requires its fixed owner operation",
-     "startup-verification-wrong-entrypoint"),
-    ("profile workspace startup verification has no assigned workspace",
-     "startup-verification-no-workspace"),
-    ("workspace readiness requires its fixed root service entrypoint",
-     "workspace-readiness-wrong-entrypoint"),
-)
-WORKSPACE_JOURNAL_EXEC_FAILURE_RE = re.compile(
-    r"Failed at step EXEC spawning /usr/bin/virtiofsd: "
-    r"(No such file or directory|Permission denied|Exec format error|Input/output error)")
-WORKSPACE_JOURNAL_EXIT_RE = re.compile(
-    r"(Main|Control) process exited, code=(exited|killed|dumped), "
-    r"status=([0-9]{1,3})(?:/[A-Z0-9_]{1,40})?")
 # Independently specified virtiofsd post-setup capability contract. Keep this
 # separate from the launcher constant so a policy drift fails hosted checks.
 EXPECTED_DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
@@ -1737,8 +1764,9 @@ def verify_profile_workspace_service(
             and unit.get("ProtectControlGroups") == "yes"
             and unit.get("ProtectHome") == "yes"
             and unit.get("ProtectSystem") == "strict"
-            and unit.get("BindReadOnlyPaths", "").split()
-            == [str(CONTROL.PROFILE_VIRTIOFS_ROOT)]
+            and WORKSPACE_POLICY.effective_bind_paths_match(
+                unit.get("BindReadOnlyPaths", ""),
+                [(CONTROL.PROFILE_VIRTIOFS_ROOT, CONTROL.PROFILE_VIRTIOFS_ROOT)])
             and unit.get("NoNewPrivileges") == "yes"
             and unit.get("RestrictSUIDSGID") == "yes"
             and unit.get("LockPersonality") == "yes"
@@ -1757,12 +1785,12 @@ def verify_profile_workspace_service(
             "effective production workspace invocation bypasses its shared bootstrap")
     require("virtiofsd" not in unit.get("ExecStart", ""),
             "effective workspace unit bypasses the shared virtiofsd bootstrap")
-    actual_binds = set(unit.get("BindPaths", "").split())
     expected_binds = {
-        f"{workspace_path}:/workspace:rbind",
-        f"{instance.workspace_runtime}:/run/profile:rbind",
+        (workspace_path, pathlib.Path("/workspace")),
+        (instance.workspace_runtime, pathlib.Path("/run/profile")),
     }
-    require(actual_binds == expected_binds,
+    require(WORKSPACE_POLICY.effective_bind_paths_match(
+                unit.get("BindPaths", ""), expected_binds),
             "effective workspace bind sources differ from the verified profile assignment")
     runtime_directory = unit_name.removesuffix(".service") + "-staging"
     expected_read_write_paths = {
@@ -2153,18 +2181,20 @@ def append_kernel_journal_diagnostic(lines: list[str]) -> None:
 
 def workspace_unit_journal_diagnostic_command(
         workspace_unit: str, invocation_id: str | None) -> list[str] | None:
-    """Build a fixed generated-unit query after this qualification's cursor."""
+    """Build a fixed generated-unit/invocation query after this qualification's cursor."""
     cursor = PROFILE_JOURNAL_CURSOR
     if (not isinstance(cursor, str) or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None
             or not isinstance(workspace_unit, str)
             or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None
-            or (invocation_id is not None
-                and (not isinstance(invocation_id, str)
-                     or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None))):
+            or not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
         return None
     command = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
                f"--after-cursor={cursor}",
-               "-u", workspace_unit, "-n", str(WORKSPACE_JOURNAL_LIMIT), "--output=json"]
+               "-u", workspace_unit,
+               f"_SYSTEMD_INVOCATION_ID={invocation_id.lower()}",
+               "-n", str(WORKSPACE_JOURNAL_LIMIT), "--output=json"]
     return command
 
 
@@ -2650,38 +2680,59 @@ def _safe_workspace_diagnostic_record(
 
 
 def _safe_workspace_journal_message(message: str) -> str | None:
-    """Normalize selected service facts; never include free-form journal text."""
-    for phrase, reason in WORKSPACE_PROFILE_CONTROL_REFUSAL_REASONS:
-        if phrase in message:
-            return f"profile_control_refusal reason={reason}"
-    if WORKSPACE_JOURNAL_EXEC_FAILURE_RE.fullmatch(message):
-        return message[:WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES]
-    exit_match = WORKSPACE_JOURNAL_EXIT_RE.fullmatch(message)
-    if exit_match:
-        return (f"{exit_match.group(1)} process exited, code={exit_match.group(2)}, "
-                f"status={exit_match.group(3)}")
-    if message.startswith("Failed to start "):
-        return "systemd reported workspace service start failure."
-    if message.startswith("Failed to stop "):
-        return "systemd reported workspace service stop failure."
-    if message.startswith("workspace helper refused:"):
-        return "workspace helper reported a refusal."
-    if message.startswith("workspace namespace child refused:"):
-        return "workspace namespace child reported a refusal."
-    if message.startswith(("Error: [Errno ", "OSError: [Errno ",
-                           "FileNotFoundError: [Errno ")):
-        return "workspace helper reported an operating-system error."
-    if message == "Start request repeated too quickly.":
-        return message
-    return None
+    """Keep useful human journal text while redacting credentials and private paths."""
+    if not isinstance(message, str) or not message:
+        return None
+    # Replace paths before the general sanitizer so a private path component
+    # such as ``secret:`` cannot be mistaken for a credential assignment and
+    # discard the useful error message that follows it.
+    safe = message
+    safe = WORKSPACE_JOURNAL_SENSITIVE_FIELD_RE.sub(
+        "[REDACTED]", safe)
+    safe = WORKSPACE_JOURNAL_URL_RE.sub("[REDACTED URL]", safe)
+
+    def redact_quoted_path(match: re.Match[str]) -> str:
+        quote = '"' if match.group("double") is not None else "'"
+        path = match.group("double") or match.group("single")
+        if path in WORKSPACE_JOURNAL_SAFE_PATHS:
+            return match.group(0)
+        return f"{quote}[REDACTED PATH]{quote}"
+
+    safe = WORKSPACE_JOURNAL_QUOTED_ABSOLUTE_PATH_RE.sub(redact_quoted_path, safe)
+    safe = WORKSPACE_JOURNAL_UNMATCHED_QUOTED_ABSOLUTE_PATH_RE.sub(
+        "[REDACTED PATH]", safe)
+
+    def redact_path(match: re.Match[str]) -> str:
+        path = match.group(0)
+        trimmed = path.rstrip(".,;:!?)]}")
+        if trimmed in WORKSPACE_JOURNAL_SAFE_PATHS:
+            return trimmed + path[len(trimmed):]
+        return "[REDACTED PATH]"
+
+    safe = WORKSPACE_JOURNAL_ABSOLUTE_PATH_RE.sub(redact_path, safe)
+    safe = WORKSPACE_JOURNAL_RELATIVE_PRIVATE_PATH_RE.sub("[REDACTED PATH]", safe)
+    safe = WORKSPACE_JOURNAL_PROFILE_LABEL_RE.sub("profile [REDACTED]", safe)
+    safe = WORKSPACE_JOURNAL_EXIT_STATUS_RE.sub(r"status=\1", safe)
+    safe = STAGE_REPORTING.sanitize_output(
+        safe, limit=WORKSPACE_JOURNAL_MAX_RECORD_BYTES)
+    if not safe:
+        return None
+    safe = " ".join(safe.replace("\r", " ").replace("\n", " ").split())
+    if not safe:
+        return None
+    encoded = safe.encode("utf-8", "replace")
+    if len(encoded) > WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES:
+        safe = (encoded[:WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES - 3]
+                .decode("utf-8", "ignore") + "…")
+    return safe
 
 
 def _workspace_journal_record_matches_scope(
         value, workspace_unit: str, invocation_id: str | None) -> bool:
-    if type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit:
+    if (type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit
+            or not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None):
         return False
-    if invocation_id is None:
-        return True
     observed = value.get("_SYSTEMD_INVOCATION_ID")
     return (isinstance(observed, str)
             and observed.lower() == invocation_id.lower())
@@ -2775,9 +2826,11 @@ def summarize_workspace_unit_journal_output(
     if (not isinstance(workspace_unit, str)
             or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
         return "state=unavailable reason=invalid-generated-unit"
-    if (invocation_id is not None
-            and (not isinstance(invocation_id, str)
-                 or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None)):
+    if invocation_id is None:
+        return "state=unavailable reason=no-invocation-id"
+    if (not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
         return "state=unavailable reason=invalid-invocation-id"
 
     # Bound encoding work even for callers other than run_process(), whose
@@ -2845,31 +2898,26 @@ def summarize_workspace_unit_journal_output(
             value, workspace_unit, invocation_id,
             record_bytes=len(record.encode("utf-8", "replace")))
         if not recognized and type(value) is dict and value.get("MESSAGE") is not None:
-            strict_scope = _workspace_journal_record_matches_scope(
-                value, workspace_unit, invocation_id)
             daemon_event = _safe_workspace_daemon_error_event(
                 value, workspace_unit, invocation_id,
                 record_bytes=len(record.encode("utf-8", "replace")))
             if daemon_event and daemon_event not in journal_messages:
                 journal_messages.append(daemon_event)
 
-            unit_matches = (value.get("_SYSTEMD_UNIT") == workspace_unit
-                            or value.get("UNIT") == workspace_unit
-                            or value.get("OBJECT_SYSTEMD_UNIT") == workspace_unit)
-            observed_invocation = value.get("_SYSTEMD_INVOCATION_ID")
-            if (unit_matches
-                    and (invocation_id is None or observed_invocation is None
-                     or (isinstance(observed_invocation, str)
-                         and observed_invocation.lower() == invocation_id.lower()))):
+            strict_scope = _workspace_journal_record_matches_scope(
+                value, workspace_unit, invocation_id)
+            if strict_scope:
                 message = value.get("MESSAGE")
                 if (isinstance(message, str)
                         and len(message.encode("utf-8", "replace"))
                         <= WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+                    _projected, structured = WORKSPACE_POLICY.decode_workspace_diagnostic(message)
+                    # Structured bootstrap records are already rendered through
+                    # the shared path-free projection above. Never echo their JSON.
+                    if structured:
+                        message = None
                     safe_message = _safe_workspace_journal_message(message)
-                    profile_control_refusal = bool(
-                        safe_message and safe_message.startswith("profile_control_refusal "))
-                    if (safe_message and (not profile_control_refusal or strict_scope)
-                            and safe_message not in journal_messages):
+                    if safe_message and safe_message not in journal_messages:
                         journal_messages.append(safe_message)
         if not recognized:
             ignored += 1
@@ -2936,6 +2984,8 @@ def workspace_unit_journal_diagnostic_summary(
         elif (not isinstance(workspace_unit, str)
               or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
             reason = "invalid-generated-unit"
+        elif invocation_id is None:
+            reason = "no-invocation-id"
         else:
             reason = "invalid-invocation-id"
         return f"state=unavailable reason={reason}"
@@ -2970,7 +3020,7 @@ def workspace_unit_journal_diagnostic_summary(
 
 def append_workspace_unit_journal_diagnostic(
         lines: list[str], workspace_unit: str, invocation_id: str | None) -> None:
-    lines.append("--- profile-workspace-bootstrap-diagnostic ---")
+    lines.append("--- profile-workspace-service-journal (safe bootstrap projection included) ---")
     lines.extend(workspace_unit_journal_diagnostic_summary(
         workspace_unit, invocation_id).splitlines())
 

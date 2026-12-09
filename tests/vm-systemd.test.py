@@ -1659,8 +1659,10 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("bind_matches = workspace_policy.effective_bind_paths_match(",
                       acceptance_source)
         self.assertIn('compare(WORKSPACE_UNIT, "BindPaths",', acceptance_source)
-        self.assertIn('("BindReadOnlyPaths", str(workspace_policy.RUNTIME_ROOT),',
+        self.assertIn('("BindReadOnlyPaths", "fixed read-only recursive runtime root",',
                       acceptance_source)
+        self.assertIn("WORKSPACE_POLICY.effective_bind_paths_match(",
+                      (ROOT / "tests/ci-kvm-profile.py").read_text())
         self.assertIn("ProtectHome=tmpfs", unit_source)
         self.assertIn("ProtectSystem=strict", unit_source)
         self.assertIn("BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root", unit_source)

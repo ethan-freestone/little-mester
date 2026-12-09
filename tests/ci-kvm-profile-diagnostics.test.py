@@ -563,7 +563,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
                                   side_effect=capture) as commands, \
                 mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
-                                  side_effect=capture_workspace_journal), \
+                                  side_effect=capture_workspace_journal) as run_process, \
                 mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
                  mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
             PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
@@ -585,7 +585,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertNotIn("profile-unit-status", text)
         self.assertIn("state=omitted reason=raw-system-journal-disabled", text)
         self.assertIn("state=omitted reason=raw-system-journal-disabled", artifact_text)
-        self.assertIn("profile-workspace-bootstrap-diagnostic", text)
+        self.assertIn("profile-workspace-service-journal", text)
         self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
         self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", artifact_text)
         for diagnostic_text in (text, artifact_text):
@@ -650,8 +650,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                          str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
         self.assertEqual(workspace_argv[workspace_argv.index("-u") + 1],
                          instance.workspace_unit)
-        self.assertFalse(any(arg.startswith("_SYSTEMD_INVOCATION_ID=")
-                             for arg in workspace_argv))
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={self.INVOCATION_ID}", workspace_argv)
         self.assertIn("--output=json", workspace_argv)
         self.assertGreater(workspace_kwargs["timeout"], 0)
         self.assertLessEqual(workspace_kwargs["timeout"], 60)
@@ -706,17 +705,16 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             artifact_text = artifact.read_text(encoding="utf-8")
 
         for text in (output.getvalue(), artifact_text):
-            self.assertIn("profile-workspace-bootstrap-diagnostic", text)
+            self.assertIn("profile-workspace-service-journal", text)
             self.assertIn("state=unavailable reason=no-qualification-cursor", text)
             self.assertIn("state=unavailable reason=no-qualification-cursor", text)
             self.assertNotIn("mount-readonly-procfs", text)
             self.assert_private_journal_values_absent(text)
         self.assertFalse(any("journalctl" in arg for argv in bounded_commands for arg in argv))
 
-    def test_poststart_failure_without_invocation_id_uses_unit_cursor_fallback(self):
+    def test_poststart_failure_without_invocation_id_never_queries_broader_journal(self):
         instance = self.profile_instance()
         properties = f"Id={instance.workspace_unit}\nActiveState=failed\n"
-        workspace_journal_calls = []
         output = io.StringIO()
 
         def capture(argv):
@@ -725,13 +723,6 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             if any("journalctl" in str(arg) for arg in argv):
                 return self.hostile_journal_output(argv)
             return 0, "", False
-
-        def capture_workspace_journal(argv, **kwargs):
-            completed = subprocess.CompletedProcess(
-                argv, 0, self.workspace_journal_output().encode(), b"")
-            completed.output_truncated = False
-            workspace_journal_calls.append((argv, kwargs))
-            return completed
 
         with tempfile.TemporaryDirectory(prefix="profile-no-invocation-") as temporary, \
                 contextlib.redirect_stdout(output), \
@@ -744,8 +735,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
                 mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
                                   side_effect=capture), \
-                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
-                                  side_effect=capture_workspace_journal), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process") as run_process, \
                 mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
                 mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
             PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
@@ -753,40 +743,40 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             artifact_text = artifact.read_text(encoding="utf-8")
 
         for text in (output.getvalue(), artifact_text):
-            self.assertIn("scope=unit-after-cursor", text)
-            self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
-            self.assertIn("diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change",
-                          text)
+            self.assertIn("state=unavailable reason=no-invocation-id", text)
+            self.assertNotIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
             self.assertNotIn(self.INVOCATION_ID, text)
             self.assert_private_journal_values_absent(text)
-        self.assertEqual(len(workspace_journal_calls), 1)
-        argv = workspace_journal_calls[0][0]
-        self.assertIn("--after-cursor=cursor-test", argv)
-        self.assertEqual(argv[argv.index("-u") + 1], instance.workspace_unit)
-        self.assertFalse(any(arg.startswith("_SYSTEMD_INVOCATION_ID=") for arg in argv))
+        self.assertFalse(any(
+            any("journalctl" in str(argument) for argument in call.args[0])
+            for call in run_process.call_args_list))
 
-    def test_workspace_journal_falls_back_to_generated_unit_and_cursor_without_invocation(self):
+    def test_workspace_journal_requires_unit_invocation_and_cursor(self):
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
             command = PROFILE.workspace_unit_journal_diagnostic_command(self.WORKSPACE_UNIT, None)
+        self.assertIsNone(command)
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
+            command = PROFILE.workspace_unit_journal_diagnostic_command(
+                self.WORKSPACE_UNIT, self.INVOCATION_ID)
         self.assertIsNotNone(command)
         self.assertIn("--after-cursor=cursor-test", command)
-        self.assertNotIn("--grep", " ".join(command))
+        self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={self.INVOCATION_ID}", command)
+        self.assertIn("--output=json", command)
         bounded_lines = [index for index, value in enumerate(command) if value == "-n"]
         self.assertEqual(command[bounded_lines[-1] + 1],
                          str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
-        self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
-        self.assertNotIn("_SYSTEMD_INVOCATION_ID", " ".join(command))
         summary = PROFILE.summarize_workspace_unit_journal_output(
             json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
-        self.assertIn("scope=unit-after-cursor", summary)
-        self.assertIn("stage=mount-readonly-procfs", summary)
+        self.assertEqual(summary, "state=unavailable reason=no-invocation-id")
 
     def test_workspace_journal_includes_scoped_sanitized_startup_messages(self):
         records = [
             {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
              "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
              "MESSAGE": "Failed at step EXEC spawning /usr/bin/virtiofsd: No such file or directory"},
-            {"UNIT": self.WORKSPACE_UNIT,
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
              "MESSAGE": "workspace helper refused: token=secret-value"},
             {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
              "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
@@ -806,8 +796,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
 
         self.assertIn("Failed at step EXEC", summary)
         self.assertIn("/usr/bin/virtiofsd", summary)
-        self.assertIn("workspace helper reported a refusal.", summary)
-        self.assertIn("systemd reported workspace service start failure.", summary)
+        self.assertIn("workspace helper refused:", summary)
+        self.assertIn("Failed to start Little Mester workspace export", summary)
+        self.assertIn("[REDACTED PATH]", summary)
         self.assertIn("Main process exited, code=exited, status=1", summary)
         self.assertNotIn("secret-value", summary)
         self.assertNotIn("confidential-client", summary)
@@ -815,6 +806,206 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertNotIn("workspaces/private/client", summary)
         self.assertNotIn("ignore stale invocation", summary)
         self.assertNotIn("ignore foreign message", summary)
+
+    def test_human_service_journal_preserves_errors_and_redacts_credentials_and_paths(self):
+        records = [
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "_COMM": "virtiofsd", "SYSLOG_IDENTIFIER": "virtiofsd",
+                "_EXE": "/usr/lib/little-mester-vm/virtiofs-root/usr/bin/virtiofsd",
+                "PRIORITY": "3",
+                "MESSAGE": "virtiofsd: failed to open /mnt/workspaces/client: "
+                           "Permission denied; token=DAEMON_CANARY",
+            },
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "PRIORITY": "3",
+                "MESSAGE": ("workspace helper refused: bootstrap failed for "
+                            "https://user:URL_PASSWORD_CANARY@example.test/profiles/client "
+                            "password=BOOTSTRAP_PASSWORD_CANARY"),
+            },
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "PRIORITY": "4",
+                "MESSAGE": ("REFUSED: workspace daemon readiness failed for "
+                            "/tmp/lm-profile-workspace-canary"),
+            },
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "PRIORITY": "3",
+                "MESSAGE": ("private key rejected:\n"
+                            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                            "PRIVATE_KEY_CANARY\n"
+                            "-----END OPENSSH PRIVATE KEY-----"),
+            },
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "_SYSTEMD_INVOCATION_ID": "c" * 32,
+                "MESSAGE": "stale invocation SECRET_CANARY",
+            },
+            {
+                "_SYSTEMD_UNIT": "foreign.service",
+                "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                "MESSAGE": "foreign unit SECRET_CANARY",
+            },
+            {
+                "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                "MESSAGE": "missing invocation SECRET_CANARY",
+            },
+        ]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("virtiofsd: failed to open [REDACTED PATH] Permission denied", summary)
+        self.assertIn("workspace helper refused: bootstrap failed", summary)
+        self.assertIn("[REDACTED URL]", summary)
+        self.assertIn("REFUSED: workspace daemon readiness failed", summary)
+        self.assertIn("private key rejected", summary)
+        for canary in (
+                "DAEMON_CANARY", "URL_PASSWORD_CANARY", "BOOTSTRAP_PASSWORD_CANARY",
+                "PRIVATE_KEY_CANARY", "SECRET_CANARY", "user:URL_PASSWORD_CANARY",
+                "/mnt/workspaces/client", "/profiles/client",
+                "/tmp/lm-profile-workspace-canary"):
+            self.assertNotIn(canary, summary)
+        self.assertNotIn(self.INVOCATION_ID, summary)
+        self.assertNotIn("foreign unit", summary)
+        self.assertNotIn("stale invocation", summary)
+        self.assertNotIn("missing invocation", summary)
+        self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", summary)
+        self.assertLessEqual(summary.count("journal_message["), PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGES)
+
+    def test_bounded_journal_redacts_complete_punctuated_unicode_paths_and_inline_credentials(self):
+        messages = (
+            "failed to open /mnt/workspaces/customer=PATH_CANARY: Permission denied",
+            "failed to map /mnt/workspaces/customer@PATH_CANARY: Permission denied",
+            "failed to inspect /mnt/workspaces/客户CANARY: Permission denied",
+            "inline credential=CREDENTIAL_CANARY was refused",
+            ('quoted path="/mnt/workspaces/customer@QUOTED_PATH_CANARY" '
+             'credential="QUOTED_CREDENTIAL_CANARY" was refused'),
+            "rejected relative workspaces/客户=RELATIVE_PATH_CANARY, please retry",
+        )
+        records = [
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": message}
+            for message in messages
+        ]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        for canary in (
+                "PATH_CANARY", "customer=", "customer@", "客户CANARY",
+                "CREDENTIAL_CANARY", "QUOTED_PATH_CANARY", "QUOTED_CREDENTIAL_CANARY",
+                "RELATIVE_PATH_CANARY"):
+            self.assertNotIn(canary, summary)
+        self.assertEqual(summary.count("Permission denied"), 3)
+        self.assertIn("inline [REDACTED] was refused", summary)
+        self.assertIn("quoted [REDACTED] [REDACTED] was refused", summary)
+        self.assertIn("rejected relative [REDACTED PATH] please retry", summary)
+        rendered_messages = [line.partition("=")[2] for line in summary.splitlines()
+                             if line.startswith("journal_message[")]
+        self.assertLessEqual(len(rendered_messages), PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGES)
+        self.assertTrue(all(len(message.encode("utf-8"))
+                            <= PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES
+                            for message in rendered_messages))
+        self.assertLessEqual(len(summary.encode("utf-8")), PROFILE.WORKSPACE_JOURNAL_MAX_BYTES)
+
+    def test_bounded_journal_redacts_quoted_absolute_paths_with_spaces_and_unmatched_quotes(self):
+        messages = (
+            ("FileNotFoundError: [Errno 2] No such file or directory: "
+             "'/mnt/workspaces/Customer PRIVATE_PATH_CANARY'"),
+            ('Permission denied opening "/mnt/workspaces/Customer DOUBLE_QUOTE_PATH_CANARY"'),
+            r"cannot open '/mnt/workspaces/Customer\' ESCAPED_SINGLE_PATH_CANARY' (Permission denied)",
+            'cannot open "/mnt/workspaces/客户 UNICODE_SUFFIX_CANARY" (Permission denied)',
+            ("FileNotFoundError: [Errno 2] No such file or directory: "
+             "'/mnt/workspaces/Customer UNMATCHED_PATH_CANARY"),
+            ("Failed at step EXEC spawning '/usr/bin/virtiofsd': "
+             "No such file or directory"),
+        )
+        records = [
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": message}
+            for message in messages
+        ]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        for canary in (
+                "PRIVATE_PATH_CANARY", "DOUBLE_QUOTE_PATH_CANARY",
+                "ESCAPED_SINGLE_PATH_CANARY", "UNICODE_SUFFIX_CANARY",
+                "UNMATCHED_PATH_CANARY"):
+            self.assertNotIn(canary, summary)
+        self.assertIn("FileNotFoundError: [Errno 2] No such file or directory", summary)
+        self.assertIn("Permission denied opening \"[REDACTED PATH]\"", summary)
+        self.assertIn("cannot open '[REDACTED PATH]' (Permission denied)", summary)
+        self.assertIn("cannot open \"[REDACTED PATH]\" (Permission denied)", summary)
+        self.assertIn("Failed at step EXEC spawning '/usr/bin/virtiofsd':", summary)
+        self.assertLessEqual(summary.count("journal_message["), PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGES)
+
+    def test_bounded_journal_redacts_escaped_double_quote_inside_absolute_path(self):
+        record = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": r'cannot open "/mnt/workspaces/Customer\" ESCAPED_DOUBLE_PATH_CANARY" '
+                       '(Permission denied)',
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertNotIn("ESCAPED_DOUBLE_PATH_CANARY", summary)
+        self.assertIn("cannot open \"[REDACTED PATH]\" (Permission denied)", summary)
+
+    def test_escaped_quotes_in_sensitive_field_values_are_redacted_in_bounded_summary(self):
+        messages = (
+            r'cannot open path="/mnt/workspaces/Customer\" PRIVATE_PATH_CANARY" '
+            '(Permission denied)',
+            r'cannot use credential="Customer\" CREDENTIAL_CANARY" (Permission denied)',
+            'cannot retry credential="CREDENTIAL_\nMULTILINE_CANARY" (Permission denied)',
+        )
+        records = [
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": message}
+            for message in messages
+        ]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        for canary in ("PRIVATE_PATH_CANARY", "CREDENTIAL_CANARY", "MULTILINE_CANARY"):
+            self.assertNotIn(canary, summary)
+        self.assertIn("cannot open [REDACTED] (Permission denied)", summary)
+        self.assertIn("cannot use [REDACTED] (Permission denied)", summary)
+        self.assertIn("cannot retry [REDACTED] (Permission denied)", summary)
+        self.assertEqual(summary.count("Permission denied"), 3)
+
+    def test_escaped_quoted_token_and_password_assignments_are_redacted_in_summary(self):
+        cases = (
+            (r'cannot use token="Customer\" TOKEN_CANARY" (Permission denied)',
+             "TOKEN_CANARY", "cannot use [REDACTED] (Permission denied)"),
+            (r'cannot retry password="Customer\" PASSWORD_CANARY" (Permission denied)',
+             "PASSWORD_CANARY", "cannot retry [REDACTED] (Permission denied)"),
+        )
+        for message, canary, useful_error in cases:
+            with self.subTest(canary=canary):
+                record = {
+                    "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+                    "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+                    "MESSAGE": message,
+                }
+                summary = PROFILE.summarize_workspace_unit_journal_output(
+                    json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+                self.assertNotIn(canary, summary)
+                self.assertIn(useful_error, summary)
 
     def test_workspace_exec_start_outcomes_are_independent_and_unit_scoped(self):
         instance = self.profile_instance()
@@ -890,6 +1081,56 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "outcome[1]=code=exited status=2",
         ])
 
+    def test_named_profile_qualification_uses_shared_full_bind_comparator(self):
+        instance = self.profile_instance()
+        instance.workspace_runtime = pathlib.Path(
+            "/run/little-mester-vm-profiles/ci-profile/workspace")
+        workspace = pathlib.Path("/tmp/ci-profile-workspace")
+        runtime_directory = instance.workspace_unit.removesuffix(".service") + "-staging"
+        read_write_paths = {
+            "/workspace", "/run/profile", f"/run/{runtime_directory}",
+            str(PROFILE.CONTROL.CODE_LOCK), str(PROFILE.CONTROL.CONTROL_LOCK_ROOT),
+        }
+        unit = {
+            "User": "root", "Group": "root", "Type": "notify", "NotifyAccess": "all",
+            "SupplementaryGroups": "", "ProtectKernelTunables": "yes",
+            "ProtectKernelModules": "yes", "ProtectControlGroups": "yes",
+            "ProtectHome": "yes", "ProtectSystem": "strict",
+            "BindReadOnlyPaths": (
+                f"{PROFILE.CONTROL.PROFILE_VIRTIOFS_ROOT}:"
+                f"{PROFILE.CONTROL.PROFILE_VIRTIOFS_ROOT}:rbind"),
+            "NoNewPrivileges": "yes", "RestrictSUIDSGID": "yes",
+            "LockPersonality": "yes", "RestrictAddressFamilies": "AF_UNIX",
+            "DevicePolicy": "closed", "DeviceAllow": "/dev/null r", "UMask": "0007",
+            "PrivateUsers": "no",
+            "CapabilityBoundingSet": " ".join(PROFILE.EXPECTED_BOOTSTRAP_CAPS),
+            "AmbientCapabilities": "",
+            "ExecStart": "profile-control service workspace ci-profile",
+            "ExecStartPost": "profile-control service workspace-socket-ready ci-profile",
+            "BindPaths": (f"{workspace}:/workspace:rbind "
+                          f"{instance.workspace_runtime}:/run/profile:rbind"),
+            "RuntimeDirectory": runtime_directory, "RuntimeDirectoryMode": "0700",
+            "ReadWritePaths": " ".join(sorted(read_write_paths)),
+        }
+        with (mock.patch.object(
+                  PROFILE, "profile_workspace_process_evidence",
+                  return_value={"unit": unit, "process": {}}),
+              mock.patch.object(
+                  PROFILE.WORKSPACE_POLICY, "effective_bind_paths_match",
+                  wraps=PROFILE.WORKSPACE_POLICY.effective_bind_paths_match) as matcher):
+            with self.assertRaisesRegex(RuntimeError, "assigned workspace identity"):
+                PROFILE.verify_profile_workspace_service(instance, os.getuid(), workspace)
+
+        self.assertEqual(matcher.call_count, 2)
+        self.assertEqual(
+            matcher.call_args_list[0].args[1],
+            [(PROFILE.CONTROL.PROFILE_VIRTIOFS_ROOT,
+              PROFILE.CONTROL.PROFILE_VIRTIOFS_ROOT)])
+        self.assertEqual(set(matcher.call_args_list[1].args[1]), {
+            (workspace, pathlib.Path("/workspace")),
+            (instance.workspace_runtime, pathlib.Path("/run/profile")),
+        })
+
     def test_profile_readiness_refusal_survives_without_bootstrap_record(self):
         record = {
             "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
@@ -901,13 +1142,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
 
         self.assertIn("records=0 malformed=0 ignored=1", summary)
-        self.assertIn("profile_control_refusal reason=daemon-readiness-unproven", summary)
+        self.assertIn("REFUSED: workspace daemon did not prove confinement", summary)
         self.assertNotIn("failure[1]", summary)
         self.assertNotIn("/private", summary)
-        self.assertNotIn("private-user", summary)
-        self.assertNotIn("REFUSED:", summary)
+        self.assertIn("[REDACTED PATH]", summary)
 
-    def test_scoped_daemon_error_is_classified_without_message_or_private_path(self):
+    def test_scoped_daemon_error_is_classified_and_human_reason_survives_sanitization(self):
         record = {
             "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
@@ -926,7 +1166,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                       summary)
         self.assertNotIn("/private", summary)
         self.assertNotIn("secret", summary)
-        self.assertNotIn("Permission denied", summary)
+        self.assertIn("Permission denied", summary)
+        self.assertIn("failed to open [REDACTED PATH]", summary)
         self.assertNotIn('"MESSAGE"', summary)
 
     def test_unknown_daemon_error_is_unclassified_and_wrong_scope_is_excluded(self):

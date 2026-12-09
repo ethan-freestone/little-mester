@@ -248,8 +248,10 @@ def _safe_effective_observation(property_name: str, value: str) -> str:
         return value if value == "0700" else "unexpected"
     if property_name == "TimeoutStartUSec":
         return value if value == "45s" else "unexpected"
-    if property_name == "BindPaths":
-        return f"bind-list mismatch;fields={len(value.split(':'))}"
+    if property_name in ("BindPaths", "BindReadOnlyPaths"):
+        entries = value.split()
+        return (f"bind-list mismatch;entries={len(entries)};"
+                f"fields={','.join(str(len(item.split(':'))) for item in entries[:8]) or '0'}")
     return "<unrecognized>"
 
 
@@ -1062,9 +1064,10 @@ def verify(root: pathlib.Path, progress=None, *,
              not workspace_properties.get("SupplementaryGroups", "").split()),
             ("ProtectHome", "tmpfs", workspace_properties.get("ProtectHome") == "tmpfs"),
             ("ProtectSystem", "strict", workspace_properties.get("ProtectSystem") == "strict"),
-            ("BindReadOnlyPaths", str(workspace_policy.RUNTIME_ROOT),
-             workspace_properties.get("BindReadOnlyPaths", "").split()
-             == [str(workspace_policy.RUNTIME_ROOT)]),
+            ("BindReadOnlyPaths", "fixed read-only recursive runtime root",
+             workspace_policy.effective_bind_paths_match(
+                 workspace_properties.get("BindReadOnlyPaths", ""),
+                 [(workspace_policy.RUNTIME_ROOT, workspace_policy.RUNTIME_ROOT)])),
             ("NoNewPrivileges", "yes", workspace_properties.get("NoNewPrivileges") == "yes"),
             ("NoExecPaths", "/", workspace_properties.get("NoExecPaths") == "/"),
             ("ExecPaths", "includes fixed executable paths",
@@ -1092,7 +1095,7 @@ def verify(root: pathlib.Path, progress=None, *,
                         states[2].get("ActiveState", ""), False)
         else:
             bind_matches = workspace_policy.effective_bind_paths_match(
-                bind_value, assignment.path, workspace_policy.SHARE_DIR)
+                bind_value, [(assignment.path, workspace_policy.SHARE_DIR)])
             compare(WORKSPACE_UNIT, "BindPaths", "assigned source to fixed share (rbind)",
                     bind_value, bind_matches)
 

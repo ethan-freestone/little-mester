@@ -1480,6 +1480,114 @@ class HostedSystemUnitTests(unittest.TestCase):
         matrix = source[source.index("def run_workspace_bind_reproductions"):
                         source.index("def run_production_dependency_reproduction")]
         self.assertIn("run_production_dependency_reproduction(workspace)", matrix)
+        self.assertIn("_prepare_diagnostic_runtime_root_fixture()", matrix)
+        self.assertIn("_cleanup_diagnostic_runtime_root_fixture(runtime_root_fixture)", matrix)
+        self.assertIn("invalid namespace fixture: protected runtime-root prerequisite unavailable", source)
+        self.assertIn("effective read-only runtime-root bind differs from the protected fixture", source)
+        self.assertIn('"ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,BindReadOnlyPaths,PartOf,"', source)
+
+    def test_namespace_runtime_root_fixture_is_protected_and_identity_safe(self):
+        production_prepare = unit.diagnostic_runtime_root_fixture_script("prepare")
+        production_cleanup = unit.diagnostic_runtime_root_fixture_script("cleanup")
+        compile(production_prepare, "<runtime-root-fixture-production-prepare>", "exec")
+        compile(production_cleanup, "<runtime-root-fixture-production-cleanup>", "exec")
+        self.assertIn("root=pathlib.Path('/usr/lib/little-mester-vm/virtiofs-root')",
+                      production_prepare)
+        self.assertIn("expected_uid=0", production_prepare)
+        self.assertIn("expected_gid=0", production_prepare)
+        self.assertIn("('/', '/usr', '/usr/lib')", production_prepare)
+        self.assertIn("stat.S_IMODE(info.st_mode)==mode", production_prepare)
+        self.assertIn("0o555", production_prepare)
+        self.assertIn("runtime-root fixture source was not absent at entry", production_prepare)
+        self.assertIn("identity(current)!=expected['root']", production_cleanup)
+        self.assertIn("any(root.iterdir())", production_cleanup)
+        self.assertIn("root.rmdir()", production_cleanup)
+        self.assertIn("any(parent.iterdir())", production_cleanup)
+        self.assertIn("parent.rmdir()", production_cleanup)
+        self.assertNotIn("rmtree", production_cleanup)
+
+        with tempfile.TemporaryDirectory(prefix="runtime-root-fixture-contract-") as temporary:
+            protected_parent = pathlib.Path(temporary)
+            root = protected_parent / "fixture-parent" / "virtiofs-root"
+            parameters = {
+                "root_path": root,
+                "expected_uid": os.getuid(),
+                "expected_gid": os.getgid(),
+                "protected_ancestry": (protected_parent,),
+            }
+            prepare = unit.diagnostic_runtime_root_fixture_script("prepare", **parameters)
+            cleanup = unit.diagnostic_runtime_root_fixture_script("cleanup", **parameters)
+
+            def run_fixture(script, action, identity=None):
+                command = [sys.executable, "-I", "-c", script, action]
+                if identity is not None:
+                    command.append(json.dumps(identity, sort_keys=True, separators=(",", ":")))
+                return subprocess.run(command, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, timeout=5, check=False)
+
+            self.assertFalse(root.exists())
+            self.assertFalse(root.parent.exists())
+            created = run_fixture(prepare, "prepare")
+            self.assertEqual(created.returncode, 0, created.stderr)
+            identity = json.loads(created.stdout)
+            self.assertTrue(identity["root_created"])
+            self.assertTrue(identity["parent_created"])
+            root_info = os.lstat(root)
+            parent_info = os.lstat(root.parent)
+            self.assertTrue(stat.S_ISDIR(root_info.st_mode))
+            self.assertFalse(stat.S_ISLNK(root_info.st_mode))
+            self.assertEqual((root_info.st_uid, root_info.st_gid, stat.S_IMODE(root_info.st_mode)),
+                             (os.getuid(), os.getgid(), 0o555))
+            self.assertEqual((parent_info.st_uid, parent_info.st_gid,
+                              stat.S_IMODE(parent_info.st_mode)),
+                             (os.getuid(), os.getgid(), 0o755))
+            self.assertEqual(identity["root"]["inode"], root_info.st_ino)
+            self.assertEqual(identity["parent"]["inode"], parent_info.st_ino)
+
+            original_root = root.with_name("virtiofs-root-original")
+            root.rename(original_root)
+            root.mkdir(mode=0o555)
+            os.chown(root, os.getuid(), os.getgid())
+            root.chmod(0o555)
+            replaced = run_fixture(cleanup, "cleanup", identity)
+            self.assertNotEqual(replaced.returncode, 0)
+            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
+                          replaced.stderr)
+            self.assertTrue(root.is_dir())
+            self.assertTrue(original_root.is_dir())
+            root.rmdir()
+            original_root.rename(root)
+
+            root.chmod(0o755)
+            changed = run_fixture(cleanup, "cleanup", identity)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
+                          changed.stderr)
+            self.assertTrue(root.is_dir())
+            root.chmod(0o555)
+
+            root.chmod(0o755)
+            unexpected = root / "preserve-me"
+            unexpected.write_text("fixture-owned test sentinel", encoding="utf-8")
+            root.chmod(0o555)
+            nonempty = run_fixture(cleanup, "cleanup", identity)
+            self.assertNotEqual(nonempty.returncode, 0)
+            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
+                          nonempty.stderr)
+            self.assertTrue(unexpected.is_file())
+            self.assertTrue(root.parent.is_dir())
+
+            root.chmod(0o755)
+            unexpected.unlink()
+            root.chmod(0o555)
+            cleaned = run_fixture(cleanup, "cleanup", identity)
+            self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
+            self.assertFalse(root.exists())
+            self.assertFalse(root.parent.exists())
+
+        with self.assertRaisesRegex(RuntimeError, "invalid diagnostic runtime-root fixture action"):
+            unit.diagnostic_runtime_root_fixture_script("other")
 
     def test_production_dependency_reproduction_uses_exact_bind_and_sandbox_before_vm_start(self):
         source = SCRIPT.read_text()

@@ -44,6 +44,7 @@ UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
 WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
+DIAGNOSTIC_RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 METRICS_SOCKET_PATH = "/run/little-mester-vm-metrics/metrics.sock"
 METRICS_PATH_METADATA_SCRIPT = (
     "import json,os,pathlib,stat,sys\n"
@@ -1135,7 +1136,11 @@ def run_workspace_bind_reproductions(workspace: pathlib.Path) -> None:
         require(all(outcomes), "real systemd workspace-bind comparison did not match the expected matrix")
         print("workspace_bind_repro_matrix=PASS home/yes=PASS home/tmpfs=PASS "
               "outside-home/yes=PASS outside-home/tmpfs=PASS unrelated_home=HIDDEN", flush=True)
-        run_production_dependency_reproduction(workspace)
+        runtime_root_fixture = _prepare_diagnostic_runtime_root_fixture()
+        try:
+            run_production_dependency_reproduction(workspace)
+        finally:
+            _cleanup_diagnostic_runtime_root_fixture(runtime_root_fixture)
     except BaseException as error:
         primary_error = error
         raise
@@ -1265,12 +1270,8 @@ def compare_effective_configuration(baseline: dict[str, str], candidate: dict[st
 
 
 def bind_paths_semantically_match(value: str, source: str, destination: str) -> bool:
-    """Accept only the observed one-bind, recursive effective systemd serialization.
-
-    The hosted owner experiment reports SOURCE:DESTINATION:rbind.  Do not accept
-    a two-field form until a hosted systemd experiment establishes its meaning.
-    """
-    return WORKSPACE_MODULE.effective_bind_paths_match(value, source, destination)
+    """Accept only one recursive bind with the exact requested endpoints."""
+    return WORKSPACE_MODULE.effective_bind_paths_match(value, [(source, destination)])
 
 
 SYSTEMD_DEPENDENCY_SET_PROPERTIES = frozenset({
@@ -1910,7 +1911,7 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                       "RuntimeDirectoryPreserve,ExecStart,ExecStartPost,Restart,KillMode,"
                       "TimeoutStartUSec,TimeoutStopUSec,"
         "NoNewPrivileges,NoExecPaths,ExecPaths,PrivateTmp,ProtectHome,"
-        "ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,PartOf,"
+        "ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,BindReadOnlyPaths,PartOf,"
         "Before,After,Requires,Wants,BindsTo,Conflicts,Requisite,RequiresMountsFor,WantsMountsFor")
 
         config_fields = ("Type", "User", "Group", "SupplementaryGroups", "RuntimeDirectory",
@@ -1918,9 +1919,9 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                          "ExecStartPost", "Restart", "KillMode", "TimeoutStartUSec",
                          "TimeoutStopUSec", "NoNewPrivileges", "NoExecPaths", "ExecPaths",
                          "PrivateTmp", "ProtectHome", "ProtectSystem", "ProtectControlGroups",
-                         "ReadWritePaths", "BindPaths", "PartOf", "Before", "After", "Requires",
-                          "Wants", "BindsTo", "Conflicts", "Requisite", "RequiresMountsFor",
-                           "WantsMountsFor")
+                         "ReadWritePaths", "BindPaths", "BindReadOnlyPaths", "PartOf", "Before", "After", "Requires",
+                         "Wants", "BindsTo", "Conflicts", "Requisite", "RequiresMountsFor",
+                         "WantsMountsFor")
         private_tmp_topology = private_tmp_host_mount_topology()
         baseline_config: dict[str, str] | None = None
         preserve_cursor: str | None = None
@@ -2009,6 +2010,10 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             state = dict(line.split("=", 1) for line in refreshed.stdout.splitlines() if "=" in line)
             require(state.get("LoadState") == "loaded",
                     f"diagnostic unit disappeared after probe collection for {label}: {state}")
+            require(WORKSPACE_MODULE.effective_bind_paths_match(
+                        state.get("BindReadOnlyPaths", ""),
+                        [(DIAGNOSTIC_RUNTIME_ROOT, DIAGNOSTIC_RUNTIME_ROOT)]),
+                    "effective read-only runtime-root bind differs from the protected fixture")
             capture_runtime_directories()
             merged = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "cat", "--no-pager",
                           effective_unit], check=False, timeout=10)
@@ -2318,7 +2323,7 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 mismatches[key] = {"expected_contains": value,
                                     "actual": workspace_state.get(key)}
         if not WORKSPACE_MODULE.effective_bind_paths_match(
-                workspace_state.get("BindPaths", ""), workspace, destination):
+                workspace_state.get("BindPaths", ""), [(workspace, destination)]):
             mismatches["BindPaths"] = {
                 "expected_single_recursive_bind": [str(workspace), destination, "rbind"],
                 "actual": workspace_state.get("BindPaths"),
@@ -3153,6 +3158,168 @@ def _run_diagnostic_lock_fixture(action: str, *, expected: dict | None = None) -
         raise RuntimeError("diagnostic lock fixture returned invalid identity evidence") from error
     require(set(identity) == {"parent", "lock"}, "diagnostic lock fixture identity is incomplete")
     return identity
+
+
+def diagnostic_runtime_root_fixture_script(
+        action: str, *, root_path: pathlib.Path = DIAGNOSTIC_RUNTIME_ROOT,
+        expected_uid: int = 0, expected_gid: int = 0,
+        protected_ancestry: tuple[pathlib.Path, ...] = (
+            pathlib.Path("/"), pathlib.Path("/usr"), pathlib.Path("/usr/lib"),
+        )) -> str:
+    """Build the fixture script; production defaults stay fixed at root:root/0555."""
+    require(action in ("prepare", "cleanup"), "invalid diagnostic runtime-root fixture action")
+    require(isinstance(root_path, pathlib.Path) and root_path.is_absolute()
+            and root_path != root_path.parent
+            and type(expected_uid) is int and expected_uid >= 0
+            and type(expected_gid) is int and expected_gid >= 0
+            and type(protected_ancestry) is tuple and bool(protected_ancestry)
+            and all(isinstance(path, pathlib.Path) and path.is_absolute()
+                    and path in root_path.parents for path in protected_ancestry)
+            and len(set(protected_ancestry)) == len(protected_ancestry),
+            "invalid diagnostic runtime-root fixture parameters")
+    script = textwrap.dedent("""\
+        import json,os,pathlib,stat,sys
+        root=pathlib.Path(__FIXTURE_ROOT__)
+        parent=root.parent
+        expected_uid=__FIXTURE_UID__
+        expected_gid=__FIXTURE_GID__
+        protected_ancestry=tuple(pathlib.Path(path) for path in __FIXTURE_ANCESTRY__)
+        action=sys.argv[1]
+        expected=json.loads(sys.argv[2]) if len(sys.argv)>2 else None
+        def identity(info):
+         return {'device':info.st_dev,'inode':info.st_ino,'uid':info.st_uid,
+                 'gid':info.st_gid,'mode':stat.S_IMODE(info.st_mode)}
+        def protected_directory(path, info, mode=None):
+         return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                 and info.st_uid==expected_uid and info.st_gid==expected_gid
+                 and not info.st_mode & (stat.S_IWGRP|stat.S_IWOTH)
+                 and (mode is None or stat.S_IMODE(info.st_mode)==mode))
+        if action=='prepare':
+         for path in protected_ancestry:
+          info=os.lstat(path)
+          if not protected_directory(path,info):
+           raise SystemExit('runtime-root parent ancestry is not protected')
+         try: os.lstat(root)
+         except FileNotFoundError: pass
+         else: raise SystemExit('runtime-root fixture source was not absent at entry')
+         parent_created=False
+         parent_identity=None
+         root_created=False
+         root_identity=None
+         try:
+          try: parent_info=os.lstat(parent)
+          except FileNotFoundError:
+           os.mkdir(parent,0o755)
+           parent_created=True
+           parent_info=os.lstat(parent)
+           parent_identity={'device':parent_info.st_dev,'inode':parent_info.st_ino}
+           os.chown(parent,expected_uid,expected_gid)
+           os.chmod(parent,0o755)
+           parent_info=os.lstat(parent)
+          if not protected_directory(parent,parent_info):
+           raise SystemExit('runtime-root fixture parent is not protected')
+          try: os.lstat(root)
+          except FileNotFoundError: pass
+          else: raise SystemExit('runtime-root fixture source appeared during setup')
+          os.mkdir(root,0o700)
+          root_created=True
+          root_info=os.lstat(root)
+          root_identity={'device':root_info.st_dev,'inode':root_info.st_ino}
+          os.chown(root,expected_uid,expected_gid)
+          os.chmod(root,0o555)
+          root_info=os.lstat(root)
+          if not protected_directory(root,root_info,0o555):
+           raise SystemExit('runtime-root BindReadOnlyPaths prerequisite is not protected')
+          print(json.dumps({'root_created':True,'parent_created':parent_created,
+                            'root':identity(root_info),'parent':identity(parent_info)},
+                           sort_keys=True,separators=(',',':')))
+         except BaseException:
+          if root_created:
+           try:
+            current=os.lstat(root)
+            if (root_identity=={'device':current.st_dev,'inode':current.st_ino}
+                and protected_directory(root,current) and not any(root.iterdir())):
+             root.rmdir()
+           except OSError: pass
+          if parent_created:
+           try:
+            current=os.lstat(parent)
+            if (parent_identity=={'device':current.st_dev,'inode':current.st_ino}
+                and protected_directory(parent,current) and not any(parent.iterdir())):
+             parent.rmdir()
+           except OSError: pass
+          raise
+        elif action=='cleanup':
+         if type(expected) is not dict or set(expected)!={'root_created','parent_created','root','parent'}:
+          raise SystemExit('runtime-root fixture cleanup identity is malformed')
+         if type(expected['root_created']) is not bool or type(expected['parent_created']) is not bool:
+          raise SystemExit('runtime-root fixture cleanup ownership is malformed')
+         if expected['root_created']:
+          current=os.lstat(root)
+          if (not protected_directory(root,current,0o555)
+              or identity(current)!=expected['root'] or any(root.iterdir())):
+           raise SystemExit('preserving changed or non-empty fixture-owned runtime root')
+          root.rmdir()
+         if expected['parent_created']:
+          current=os.lstat(parent)
+          if (not protected_directory(parent,current,0o755)
+              or identity(current)!=expected['parent'] or any(parent.iterdir())):
+           raise SystemExit('preserving changed or non-empty fixture-owned runtime parent')
+          parent.rmdir()
+        else:
+         raise SystemExit('invalid runtime-root fixture action')
+    """)
+    return (script.replace("__FIXTURE_ROOT__", repr(str(root_path)))
+            .replace("__FIXTURE_UID__", str(expected_uid))
+            .replace("__FIXTURE_GID__", str(expected_gid))
+            .replace("__FIXTURE_ANCESTRY__",
+                     repr(tuple(str(path) for path in protected_ancestry))))
+
+
+def _prepare_diagnostic_runtime_root_fixture() -> dict:
+    script = diagnostic_runtime_root_fixture_script("prepare")
+    result = subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script, "prepare"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=10, check=False)
+    require(result.returncode == 0,
+            "invalid namespace fixture: protected runtime-root prerequisite unavailable")
+    try:
+        fixture = json.loads(result.stdout)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("invalid namespace fixture: runtime-root identity evidence malformed") from error
+    require(type(fixture) is dict
+            and set(fixture) == {"root_created", "parent_created", "root", "parent"}
+            and fixture.get("root_created") is True
+            and type(fixture.get("parent_created")) is bool
+            and type(fixture.get("root")) is dict and type(fixture.get("parent")) is dict
+            and set(fixture["root"]) == {"device", "inode", "uid", "gid", "mode"}
+            and set(fixture["parent"]) == {"device", "inode", "uid", "gid", "mode"}
+            and all(type(value) is int for value in fixture["root"].values())
+            and all(type(value) is int for value in fixture["parent"].values())
+            and fixture["root"]["uid"] == 0 and fixture["root"]["gid"] == 0
+            and fixture["root"]["mode"] == 0o555
+            and fixture["parent"]["uid"] == 0 and fixture["parent"]["gid"] == 0
+            and fixture["parent"]["mode"] & 0o022 == 0
+            and (not fixture["parent_created"] or fixture["parent"]["mode"] == 0o755),
+            "invalid namespace fixture: protected runtime-root identity evidence incomplete")
+    print("workspace_bind_runtime_root_fixture=PASS source=protected "
+          f"fixture_created={str(fixture['root_created']).lower()}", flush=True)
+    return fixture
+
+
+def _cleanup_diagnostic_runtime_root_fixture(fixture: dict) -> None:
+    if not fixture.get("root_created") and not fixture.get("parent_created"):
+        return
+    script = diagnostic_runtime_root_fixture_script("cleanup")
+    result = subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
+         "cleanup", json.dumps(fixture, sort_keys=True, separators=(",", ":"))],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=10, check=False)
+    require(result.returncode == 0,
+            "preserving changed namespace runtime-root fixture objects")
+    require(not result.stdout, "runtime-root fixture cleanup returned unexpected output")
 
 
 @contextlib.contextmanager

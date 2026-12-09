@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
@@ -904,10 +905,48 @@ def _systemd_bind_path(path: pathlib.Path, destination: pathlib.Path = SHARE_DIR
     return f"[Service]\nBindPaths={raw}:{target}\n"
 
 
-def effective_bind_paths_match(value: str, source: pathlib.Path | str,
-                               destination: pathlib.Path | str) -> bool:
-    """Accept exactly one effective recursive bind with the requested endpoints."""
-    return value.split(":") == [str(source), str(destination), "rbind"]
+def effective_bind_paths_match(
+        value: str,
+        expected: Iterable[tuple[pathlib.Path | str, pathlib.Path | str]]) -> bool:
+    """Match a complete effective BindPaths list without losing bind semantics.
+
+    systemd serializes default recursive binds as SOURCE:DESTINATION:rbind,
+    while the equivalent unit-file spelling omits the default option.  Accept
+    those two spellings only; all other options (including norbind and unknown
+    flags), optional sources, missing endpoints, duplicate items, and extra
+    paths are rejected. ``expected`` is an iterable of source/destination
+    pairs. Read-only policy is intentionally represented by the separate
+    systemd BindReadOnlyPaths property; callers must compare that property independently.
+    """
+    if isinstance(expected, (str, bytes)):
+        return False
+    try:
+        expected_pairs = [(str(source), str(target)) for source, target in expected]
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(value, str) or not expected_pairs
+            or len(set(expected_pairs)) != len(expected_pairs)):
+        return False
+
+    observed = []
+    for item in value.split():
+        fields = item.split(":")
+        if len(fields) == 2:
+            source, target = fields
+            options = ("rbind",)  # systemd's default for BindPaths/BindReadOnlyPaths
+        elif len(fields) == 3:
+            source, target, raw_options = fields
+            options = tuple(raw_options.split(","))
+        else:
+            return False
+        if (not source.startswith("/") or source.startswith("-")
+                or not target.startswith("/")
+                or not target or not source or options != ("rbind",)):
+            return False
+        observed.append((source, target))
+
+    return (len(observed) == len(set(observed))
+            and set(observed) == set(expected_pairs))
 
 
 def verify_host_assignment(uid: int) -> Workspace:
