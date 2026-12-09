@@ -83,6 +83,17 @@ fail() {
   exit 1
 }
 
+build_guest_cloud_init_status_command() {
+  local payload
+  payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
+    "$repo_root/tests/ci-kvm-cloud-init-status.py")" \
+    || fail 'could not prepare the fixed cloud-init readiness checker'
+  [[ "$payload" =~ ^[A-Za-z0-9+/=]+$ ]] \
+    || fail 'fixed cloud-init readiness checker encoding is invalid'
+  printf "python3 -I -c 'import base64; exec(compile(base64.b64decode(\"%s\"), \"<ci-cloud-init-status>\", \"exec\"))'" \
+    "$payload"
+}
+
 report_unhandled_failure() {
   local status=$1 line=$2
   printf 'KVM_TRIAL_FAIL: command failed at line %s (status %s)\n' "$line" "$status" >&2
@@ -761,6 +772,7 @@ exit 0
 fi
 
 if [[ "$requested_stage" == boot ]]; then
+guest_cloud_init_status_command="$(build_guest_cloud_init_status_command)"
 stage_start boot 960
 printf 'KVM_TRIAL: starting pinned guest with accel=kvm (no TCG fallback)\n'
 qemu_started=$SECONDS
@@ -818,8 +830,12 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
       | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
     fail 'guest SSH host-key or socket preparation failed before readiness'
   fi
-  # The single-quoted payload is intentionally interpreted only by the guest shell.
-  # shellcheck disable=SC2016
+  if (( remaining <= 5 )); then
+    last_ssh_rc=probe-window-too-short
+    report_kvm_progress initial-readiness "$readiness_deadline" "$last_ssh_rc"
+    sleep 1
+    continue
+  fi
   # Do not connect through the already-listening ssh.socket until cloud-init
   # has completed and published its public host key, or sshd may start keyless.
   if ! grep -aEq 'Cloud-init v\..* finished at ' "$serial_log"; then
@@ -830,17 +846,27 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
     fi
   fi
   if [[ -s "$known_hosts" ]]; then
+    : >"$tmp/readiness.log"
     if ssh_guest \
-        'systemctl is-active --quiet ssh.service && { state=$(cloud-init status --long 2>&1 || true); printf "%s\n" "$state"; if printf "%s\n" "$state" | grep -Eq "^(status|extended_status): error"; then exit 42; fi; test -f /var/lib/cloud/instance/boot-finished && test "$(cat /var/tmp/lm-kvm-trial-ready)" = ready; }' \
+        "$guest_cloud_init_status_command && systemctl is-active --quiet ssh.service && test -f /var/lib/cloud/instance/boot-finished && test \"\$(cat /var/tmp/lm-kvm-trial-ready)\" = ready" \
         "$attempt_timeout" "$tmp/readiness.log"; then
       ready=1
       break
     else
       last_ssh_rc=$?
-      if grep -Eq '^(status|extended_status): error' "$tmp/readiness.log"; then
-        python3 -I "$reporting_helper" sanitize 8192 <"$tmp/readiness.log" >&2
-        fail 'cloud-init reported an error before guest readiness'
-      fi
+      probe_result="$(python3 -I "$repo_root/tests/ci-kvm-cloud-init-status.py" \
+        --classify-probe "$last_ssh_rc" "$tmp/readiness.log")" \
+        || fail 'could not classify the bounded guest readiness result'
+      case "$probe_result" in
+        CLOUD_INIT_FAILED)
+          printf '%s\n' 'CLOUD_INIT_READINESS=failed-or-inconclusive' >&2
+          fail 'cloud-init did not report clean completion before guest readiness' ;;
+        RETRY_RUNNING) last_ssh_rc=cloud-init-running ;;
+        RETRY_READINESS) last_ssh_rc=guest-readiness-predicates-pending ;;
+        RETRY_SSH_TRANSPORT) last_ssh_rc=ssh-transport-unavailable ;;
+        *)
+          fail "guest readiness checker returned an unexpected result (status $last_ssh_rc)" ;;
+      esac
     fi
   fi
   report_kvm_progress initial-readiness "$readiness_deadline" "$last_ssh_rc"
@@ -865,6 +891,7 @@ exit 0
 fi
 
 if [[ "$requested_stage" == config-tmux ]]; then
+guest_cloud_init_status_command="$(build_guest_cloud_init_status_command)"
 guest_asset_checks="$(python3 - <<'PY'
 import importlib.util, pathlib
 path = pathlib.Path("lib/vm/parent-session-contract.py")
@@ -877,7 +904,7 @@ print("test -x /usr/local/libexec/lm-ci-opencode-readiness || exit 44; "
 PY
 )"
 stage_start config-tmux 180
-ssh_guest "cloud-init status --long >/dev/null 2>&1 || exit 41; $guest_asset_checks"
+ssh_guest "$guest_cloud_init_status_command >/dev/null 2>&1 || exit 41; $guest_asset_checks"
 ssh_guest 'test -x /usr/local/bin/opencode && tmux -V >/dev/null'
 ssh_guest 'test "$(stat -c %u:%a /etc/opencode/opencode.json)" = "0:644" && grep -Fq "\"share\":\"disabled\"" /etc/opencode/opencode.json'
 ssh_guest 'test "$(stat -c %u:%g:%a /etc/opencode/opencode-model.json)" = "0:0:644"'

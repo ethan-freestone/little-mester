@@ -658,6 +658,50 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][1], {"bootstrap_step": "bind-pinned-runtime-root"})
 
+    def test_runtime_root_mount_target_failures_have_fixed_substages_and_errno(self):
+        cases = (
+            (workspace.RUNTIME_PROC, "verify-runtime-proc-target"),
+            (workspace.RUNTIME_WORKSPACE, "verify-runtime-workspace-target"),
+        )
+        for target, expected_stage in cases:
+            directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
+
+            def lstat(path):
+                if path == target:
+                    raise OSError(errno.EACCES, "private path")
+                return directory
+
+            with self.subTest(stage=expected_stage), \
+                    mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
+                    mock.patch.object(workspace.os, "listdir", return_value=[]):
+                with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
+                    workspace.BootstrapOperations().bind_native_runtime_root_readonly()
+            self.assertEqual(caught.exception.stage, expected_stage)
+            self.assertEqual(caught.exception.operation, "verify")
+            self.assertEqual(caught.exception.failure_errno, errno.EACCES)
+
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                workspace._report_workspace_bootstrap_failure(caught.exception)
+            records = workspace_diagnostics(output.getvalue())
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["stage"], expected_stage)
+            self.assertEqual(records[0]["errno"], errno.EACCES)
+            self.assertNotIn(str(target), output.getvalue())
+
+    def test_runtime_root_readonly_check_has_fixed_substage_and_errno(self):
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
+        with (mock.patch.object(workspace.os, "lstat", return_value=directory),
+              mock.patch.object(workspace.os, "listdir", return_value=[]),
+              mock.patch.object(workspace, "_mount"),
+              mock.patch.object(workspace.os, "statvfs",
+                                side_effect=OSError(errno.EIO, "private mount"))):
+            with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
+                workspace.BootstrapOperations().bind_native_runtime_root_readonly()
+
+        self.assertEqual(caught.exception.stage, "verify-runtime-root-readonly")
+        self.assertEqual(caught.exception.failure_errno, errno.EIO)
+
     def test_entering_runtime_root_chroots_before_root_relative_identity_checks(self):
         root = SimpleNamespace(st_dev=1, st_ino=2)
         assigned = SimpleNamespace(st_dev=8, st_ino=19)
@@ -687,6 +731,38 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             str(workspace.RUNTIME_ROOT), "/", "/workspace",
             "/proc/self/fd", "/proc/self/mountinfo",
         ])
+
+    def test_entered_runtime_root_path_and_identity_checks_are_distinct(self):
+        root = SimpleNamespace(st_dev=1, st_ino=2)
+        assigned = SimpleNamespace(st_dev=8, st_ino=19)
+        cases = (
+            ("/proc/self/mountinfo", "verify-entered-proc-mountinfo", errno.EACCES),
+            ("/", "verify-entered-root-identity", None),
+            ("/workspace", "verify-entered-workspace-identity", None),
+        )
+        for failing_path, expected_stage, expected_errno in cases:
+            def fake_stat(path, *args, **kwargs):
+                rendered = str(path)
+                if rendered == str(workspace.RUNTIME_ROOT):
+                    return root
+                if rendered == failing_path and expected_errno is not None:
+                    raise OSError(expected_errno, "private path")
+                if rendered == "/":
+                    return root if expected_stage != "verify-entered-root-identity" else assigned
+                if rendered == "/workspace":
+                    return assigned if expected_stage != "verify-entered-workspace-identity" else root
+                if rendered in ("/proc/self/fd", "/proc/self/mountinfo"):
+                    return SimpleNamespace(st_dev=2, st_ino=3)
+                raise AssertionError(f"unexpected stat path: {rendered}")
+
+            with self.subTest(stage=expected_stage), \
+                    mock.patch.object(workspace.os, "stat", side_effect=fake_stat), \
+                    mock.patch.object(workspace, "_syscall"):
+                with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
+                    workspace.BootstrapOperations().enter_native_runtime_root(
+                        device=8, inode=19)
+            self.assertEqual(caught.exception.stage, expected_stage)
+            self.assertEqual(caught.exception.failure_errno, expected_errno)
 
     def test_native_launch_prepares_root_then_execs_only_root_relative_daemon(self):
         events = []

@@ -608,13 +608,43 @@ change. Workspace security-label evidence is likewise reduced to
 
 #### Workspace startup and reboot networking findings (2026-12)
 
-Hosted run `48198735751` failed named-profile workspace startup at
-`remount-pinned-runtime-root-readonly` before virtiofsd started. The root is
-already read-only under the unit's `ProtectSystem=strict`; the candidate removes
-only the redundant `MS_BIND|MS_REMOUNT|MS_RDONLY` call. It retains the private
-self-bind and fail-closed `statvfs` read-only verification. A locked mount
-attribute is a plausible explanation for the failure, not a proven cause. The
-run did not exercise candidate ordering and does not qualify startup.
+Hosted run `48198735751` failed default, workspace-production, and named-profile
+workspace startup at `remount-pinned-runtime-root-readonly` before virtiofsd
+started. The root is already read-only under the unit's `ProtectSystem=strict`;
+the candidate removes only the redundant `MS_BIND|MS_REMOUNT|MS_RDONLY` call. It
+retains the private self-bind and fail-closed `statvfs` read-only verification. A
+locked mount attribute is a plausible explanation for the failure, not a proven
+cause. The run did not exercise candidate ordering and does not qualify startup.
+
+Hosted run `48281733890` (source `025f73b5ca0b7f0a884895e51cb1cbc13795c4ad`)
+still failed default workspace startup after the remount was removed. Its
+`verify-pinned-runtime-root` record groups the pre-bind mount-target checks,
+effective read-only check, and post-chroot path/identity checks; `errno=null`
+does not distinguish a failed predicate from an `OSError`, because these
+wrappers did not retain the originating errno. The profile artifact contains
+no structured bootstrap record. Neither result identifies the failed runtime
+predicate. The previous run's `EPERM` establishes only that the removed
+remount failed on that earlier candidate. Sol Medium's source/evidence review
+approves a bounded set of fixed-enum verification substages and retaining
+systemd's read-only policy, the private mount namespace/self-bind,
+`statvfs(ST_RDONLY)` verification, pinned-root/workspace identity checks, and
+upstream virtiofsd confinement. The self-bind is not treated as a standalone
+security boundary, and there is not enough mount-topology evidence to remove
+it. Systemd/AppArmor policy is not to be relaxed based on these runs.
+
+The same run's transient guest passed initial boot but `config-tmux` exited 41
+on a nonzero `cloud-init status --long`. The boot readiness gate masked the
+status command's return code and rejected only textual `error` states, so it
+could admit degraded/recoverable completion that the production classifier
+rejects. The run does not establish the underlying status return code. Transient
+readiness must use the production contract: return code 0, exact `done` /
+`done`, and empty `errors` and `recoverable_errors`; only coherent clean
+`not started` / `running` states and explicitly recognized transient SSH
+transport failures may be retried within the existing deadline. Checker,
+protocol, and unexpected exit failures are not retried.
+Malformed, degraded, recoverable-error, and other inconclusive states fail
+closed. Sol Medium approved this source/evidence correction; it is not hosted
+KVM qualification.
 
 The reboot SSH timeout was separately associated with `systemd-networkd-wait-online`
 and a NoCloud seed without explicit network configuration. The proposed seed now

@@ -113,7 +113,18 @@ WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "bind-assigned-workspace": "mount",
     "enter-pinned-runtime-root": "chroot",
     "runtime-root-chdir": "chdir",
+    # Keep the aggregate label decodable for records emitted by older installs.
     "verify-pinned-runtime-root": "verify",
+    "verify-runtime-proc-target": "verify",
+    "verify-runtime-workspace-target": "verify",
+    "verify-runtime-root-readonly": "verify",
+    "verify-runtime-root-identity": "verify",
+    "verify-entered-root": "verify",
+    "verify-entered-workspace": "verify",
+    "verify-entered-proc-fd": "verify",
+    "verify-entered-proc-mountinfo": "verify",
+    "verify-entered-root-identity": "verify",
+    "verify-entered-workspace-identity": "verify",
     "pivot-root": "pivot_root",
     "make-old-root-slave": "mount",
     "detach-old-root": "umount2(MNT_DETACH)",
@@ -1565,19 +1576,21 @@ class BootstrapOperations:
 
     def bind_native_runtime_root_readonly(self) -> None:
         """Pin the already-verified root in this private namespace, read-only."""
-        for target in (RUNTIME_PROC, RUNTIME_WORKSPACE):
+        for target, stage in (
+                (RUNTIME_PROC, "verify-runtime-proc-target"),
+                (RUNTIME_WORKSPACE, "verify-runtime-workspace-target")):
             try:
                 info = os.lstat(target)
                 entries = os.listdir(target) if stat.S_ISDIR(info.st_mode) else None
             except OSError as error:
                 raise _WorkspaceBootstrapFailure(
                     "pinned runtime root mount target is unavailable",
-                    stage="verify-pinned-runtime-root", operation="verify") from error
+                    stage=stage, operation="verify", error_number=error.errno) from error
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
                     or entries):
                 raise _WorkspaceBootstrapFailure(
                     "pinned runtime root mount target is not an empty directory",
-                    stage="verify-pinned-runtime-root", operation="verify")
+                    stage=stage, operation="verify")
         _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
                bootstrap_step="bind-pinned-runtime-root")  # MS_BIND
         try:
@@ -1585,11 +1598,12 @@ class BootstrapOperations:
         except OSError as error:
             raise _WorkspaceBootstrapFailure(
                 "pinned runtime root mount flags are unavailable",
-                stage="verify-pinned-runtime-root", operation="verify") from error
+                stage="verify-runtime-root-readonly", operation="verify",
+                error_number=error.errno) from error
         if not read_only:
             raise _WorkspaceBootstrapFailure(
                 "pinned runtime root is not read-only",
-                stage="verify-pinned-runtime-root", operation="verify")
+                stage="verify-runtime-root-readonly", operation="verify")
 
     def bind_restricted_proc_view(self) -> None:
         """Expose only the current service proc mount tree for upstream setup."""
@@ -1617,25 +1631,48 @@ class BootstrapOperations:
         except OSError as error:
             raise _WorkspaceBootstrapFailure(
                 "pinned runtime root identity is unavailable",
-                stage="verify-pinned-runtime-root", operation="verify") from error
+                stage="verify-runtime-root-identity", operation="verify",
+                error_number=error.errno) from error
         _syscall("chroot", os.fsencode(RUNTIME_ROOT),
                  bootstrap_step="enter-pinned-runtime-root", operation="chroot")
         _syscall("chdir", b"/", bootstrap_step="runtime-root-chdir", operation="chdir")
         try:
             entered_root = os.stat("/")
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root is unavailable after entry",
+                stage="verify-entered-root", operation="verify",
+                error_number=error.errno) from error
+        try:
             entered_workspace = os.stat("/workspace")
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "assigned workspace is unavailable after runtime-root entry",
+                stage="verify-entered-workspace", operation="verify",
+                error_number=error.errno) from error
+        try:
             os.stat("/proc/self/fd")
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime proc file-descriptor view is unavailable after entry",
+                stage="verify-entered-proc-fd", operation="verify",
+                error_number=error.errno) from error
+        try:
             os.stat("/proc/self/mountinfo")
         except OSError as error:
             raise _WorkspaceBootstrapFailure(
-                "pinned runtime root, workspace, or proc view is unavailable after entry",
-                stage="verify-pinned-runtime-root", operation="verify") from error
+                "pinned runtime proc mount view is unavailable after entry",
+                stage="verify-entered-proc-mountinfo", operation="verify",
+                error_number=error.errno) from error
         if ((entered_root.st_dev, entered_root.st_ino)
-                != (expected_root.st_dev, expected_root.st_ino)
-                or (entered_workspace.st_dev, entered_workspace.st_ino) != (device, inode)):
+                != (expected_root.st_dev, expected_root.st_ino)):
             raise _WorkspaceBootstrapFailure(
-                "pinned runtime root or assigned workspace identity changed during entry",
-                stage="verify-pinned-runtime-root", operation="verify")
+                "pinned runtime root identity changed during entry",
+                stage="verify-entered-root-identity", operation="verify")
+        if (entered_workspace.st_dev, entered_workspace.st_ino) != (device, inode):
+            raise _WorkspaceBootstrapFailure(
+                "assigned workspace identity changed during runtime-root entry",
+                stage="verify-entered-workspace-identity", operation="verify")
 
 
 def _write_and_verify_namespace_maps(proc: pathlib.Path,

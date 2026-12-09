@@ -46,6 +46,12 @@ PROFILE_CI_SPEC = importlib.util.spec_from_file_location("ci_kvm_profile", PROFI
 profile_ci = importlib.util.module_from_spec(PROFILE_CI_SPEC)
 assert PROFILE_CI_SPEC.loader is not None
 PROFILE_CI_SPEC.loader.exec_module(profile_ci)
+CI_CLOUD_INIT_STATUS_PATH = ROOT / "tests/ci-kvm-cloud-init-status.py"
+CI_CLOUD_INIT_STATUS_SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_cloud_init_status", CI_CLOUD_INIT_STATUS_PATH)
+ci_cloud_init_status = importlib.util.module_from_spec(CI_CLOUD_INIT_STATUS_SPEC)
+assert CI_CLOUD_INIT_STATUS_SPEC.loader is not None
+CI_CLOUD_INIT_STATUS_SPEC.loader.exec_module(ci_cloud_init_status)
 
 
 def workflow_job(workflow: str, name: str) -> str:
@@ -449,22 +455,112 @@ class HostedSystemUnitTests(unittest.TestCase):
         boot = stage.split('if [[ "$requested_stage" == boot ]]; then', 1)[1].split(
             'if [[ "$requested_stage" == "restricted-reboot-egress-persistence" ]]; then', 1
         )[0]
+        helper = CI_CLOUD_INIT_STATUS_PATH.read_text()
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("stage_start boot 960", boot)
         self.assertIn("readiness_deadline=$((qemu_started + 900))", boot)
         self.assertIn("readiness within 900s", boot)
         self.assertIn("readiness_deadline > qemu_deadline", boot)
+        self.assertIn("remaining <= 5", boot)
+        self.assertIn("attempt_timeout=8", boot)
+        self.assertIn("--classify-probe", boot)
         self.assertIn("--overall-seconds 2400", stage)
         self.assertNotIn("qemu_deadline=$((qemu_started + 300))", boot)
         self.assertIn("name: Provision transient cloud-init guest and prove SSH readiness\n        timeout-minutes: 18", workflow)
         for predicate in (
             "Cloud-init v\\..* finished at", "pin_guest_host_key_from_serial",
-            "systemctl is-active --quiet ssh.service", 'cloud-init status --long',
-            'grep -Eq "^(status|extended_status): error"',
+            "$guest_cloud_init_status_command && systemctl is-active --quiet ssh.service",
             "/var/lib/cloud/instance/boot-finished",
             '/var/tmp/lm-kvm-trial-ready',
         ):
             self.assertIn(predicate, boot)
+        self.assertIn('["/usr/bin/cloud-init", "status", "--format=json"]', helper)
+        self.assertIn("STATUS_COMMAND_TIMEOUT_SECONDS = 3", helper)
+        self.assertIn('"CLOUD_INIT_RUNNING"', helper)
+        self.assertIn('"CLOUD_INIT_FAILED"', helper)
+        self.assertIn('return_code not in (0, 1, 2)', helper)
+        self.assertIn('document.get("recoverable_errors")', helper)
+        self.assertIn('extended_status', helper)
+        self.assertNotIn("cloud-init status --long", stage)
+        self.assertIn(
+            '$guest_cloud_init_status_command >/dev/null 2>&1 || exit 41; $guest_asset_checks',
+            stage)
+        encoded = base64.b64encode(CI_CLOUD_INIT_STATUS_PATH.read_bytes()).decode("ascii")
+        self.assertRegex(encoded, r"^[A-Za-z0-9+/=]+$")
+        self.assertEqual(base64.b64decode(encoded), CI_CLOUD_INIT_STATUS_PATH.read_bytes())
+        remote_command = (
+            "python3 -I -c 'import base64; exec(compile(base64.b64decode(\""
+            + encoded + "\"), \"<ci-cloud-init-status>\", \"exec\"))'")
+        syntax = subprocess.run(["bash", "-n", "-c", remote_command], check=False,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+    def test_transient_cloud_init_status_requires_clean_done_and_retries_only_coherent_running(self):
+        def payload(status, *, extended=None, errors=None, recoverable=None):
+            return json.dumps({
+                "status": status,
+                "extended_status": status if extended is None else extended,
+                "errors": [] if errors is None else errors,
+                "recoverable_errors": {} if recoverable is None else recoverable,
+            }).encode()
+
+        cases = (
+            (0, payload("done"), "CLOUD_INIT_DONE"),
+            (0, payload("running"), "CLOUD_INIT_RUNNING"),
+            (0, payload("not started"), "CLOUD_INIT_RUNNING"),
+            (1, payload("error"), "CLOUD_INIT_FAILED"),
+            (2, payload("done"), "CLOUD_INIT_FAILED"),
+            (0, payload("done", errors=["failure"]), "CLOUD_INIT_FAILED"),
+            (0, payload("done", recoverable={"WARNING": ["notice"]}),
+             "CLOUD_INIT_FAILED"),
+            (0, payload("done", extended="degraded done"), "CLOUD_INIT_FAILED"),
+            (0, b'{"status":"running","status":"done"}', "CLOUD_INIT_FAILED"),
+            (0, b"not-json", "CLOUD_INIT_FAILED"),
+            (0, b"x" * (ci_cloud_init_status.MAX_STATUS_OUTPUT + 1), "CLOUD_INIT_FAILED"),
+        )
+        for return_code, stdout, expected in cases:
+            with self.subTest(return_code=return_code, expected=expected):
+                self.assertEqual(
+                    ci_cloud_init_status.classify_status(return_code, stdout), expected)
+
+        for return_code, stdout, expected_code, expected_output in (
+                (0, payload("done"), 0, "CLOUD_INIT_DONE\n"),
+                (0, payload("running"), 10, "CLOUD_INIT_RUNNING\n"),
+                (2, payload("done"), 42, "CLOUD_INIT_FAILED\n")):
+            output = io.StringIO()
+            with self.subTest(main_code=expected_code), \
+                    contextlib.redirect_stdout(output), \
+                    mock.patch.object(ci_cloud_init_status, "_read_status_command",
+                                      return_value=(return_code, stdout)):
+                self.assertEqual(ci_cloud_init_status.main(), expected_code)
+            self.assertEqual(output.getvalue(), expected_output)
+
+    def test_transient_boot_retries_only_explicit_running_or_transport_results(self):
+        cases = (
+            (10, b"CLOUD_INIT_RUNNING\n", "RETRY_RUNNING"),
+            (42, b"CLOUD_INIT_FAILED\n", "CLOUD_INIT_FAILED"),
+            (1, b"CLOUD_INIT_DONE\n", "RETRY_READINESS"),
+            (3, b"CLOUD_INIT_DONE\n", "RETRY_READINESS"),
+            (255, b"ssh: connect: Connection refused\n", "RETRY_SSH_TRANSPORT"),
+            (255, b"ssh: connect: Connection reset by peer\n", "RETRY_SSH_TRANSPORT"),
+            (255, b"Permission denied (publickey).\n", "FAIL"),
+            (255, b"Host key verification failed.\n"
+             b"Connection closed by 127.0.0.1 port 2222\n", "FAIL"),
+            (255, b"Permission denied (publickey).\n"
+             b"Connection reset by peer\n", "FAIL"),
+            (255, b"Too many authentication failures\n"
+             b"Connection closed by 127.0.0.1 port 2222\n", "FAIL"),
+            (124, b"", "FAIL"),
+            (1, b"", "FAIL"),
+            (10, b"", "FAIL"),
+            (42, b"CLOUD_INIT_DONE\n", "FAIL"),
+            (10, b"CLOUD_INIT_RUNNING\nCLOUD_INIT_DONE\n", "FAIL"),
+            (1, b"CLOUD_INIT_DONE\n" * 1000, "FAIL"),
+        )
+        for return_code, output, expected in cases:
+            with self.subTest(return_code=return_code, output=output[:32]):
+                self.assertEqual(
+                    ci_cloud_init_status.classify_probe_result(return_code, output), expected)
 
     def test_transient_guest_substage_markers_and_progress_are_bounded(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()

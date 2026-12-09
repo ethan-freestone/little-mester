@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-09T10:08:26.190Z",
+  "updated_at": "2026-12-09T12:03:56.305Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -156,7 +156,10 @@
       "tests/ci-kvm-stage.sh and tests/ci-kvm-system-unit.test.py: generated NoCloud network v2 config matches virtio_net, enables IPv4 DHCP, and disables DHCPv6 and router advertisements.",
       "tests/ci-kvm-contract.sh and tests/ci-kvm-contract.test.py: reboot readiness requires authenticated SSH, a global IPv4 address, and an IPv4 default route; missing address and route are negative-tested.",
       "tests/vm-system-workspace.test.py: native workspace adapter requires the inherited pinned runtime root to be read-only, retains its private self-bind, and fails closed on statvfs verification.",
-      "tests/ci-kvm-profile.py and tests/ci-kvm-system-unit.test.py: hosted profile qualification retains only the production workspace route and asserts retired experiment paths are absent."
+      "tests/ci-kvm-profile.py and tests/ci-kvm-system-unit.test.py: hosted profile qualification retains only the production workspace route and asserts retired experiment paths are absent.",
+      "tests/vm-system-workspace.test.py — fixed runtime-root verification substages, preserved OSError errno, and redacted diagnostic records.",
+      "tests/ci-kvm-cloud-init-status.py with tests/ci-kvm-system-unit.test.py — production-parity JSON contract, clean completion, coherent-running retry, failure handling, bounded output, and safe embedded command.",
+      "tests/ci-kvm-cloud-init-status.py::classify_probe_result and tests/ci-kvm-system-unit.test.py — boot attempt marker/exit-code and transport classification."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -226,7 +229,12 @@
       "python3 tests/vm-workspace-bootstrap-path.test.py — 1 passed.",
       "python3 tests/ci-kvm-contract.test.py — 8 passed.",
       "python3 scripts/check-workspace-diagnostic-contract.py — passed.",
-      "scripts/validate --serial — PASS on the exact code/test candidate before ticket update; Bats, locally runnable Python, Node/ticket, ShellCheck, Ruff/F821 hygiene, mypy, compile, and GitHub Actions workflow validation passed. Local-only; no hosted qualification implied."
+      "scripts/validate --serial — PASS on the exact code/test candidate before ticket update; Bats, locally runnable Python, Node/ticket, ShellCheck, Ruff/F821 hygiene, mypy, compile, and GitHub Actions workflow validation passed. Local-only; no hosted qualification implied.",
+      "Runtime-root predicate failures emit only registered substage, operation, and errno; system errors retain errno and no host paths or exception text are included.",
+      "Transient cloud-init readiness accepts only return-code-zero done/done with empty errors and recoverable_errors, retries coherent not-started/running, and fails closed on error/degraded/malformed states.",
+      "Transient boot retries only an exact coherent-running result, clean-done guest predicates that remain pending, or recognized retryable SSH transport errors; missing markers, mismatched/unexpected codes, timeouts, host-key and authentication failures fail closed.",
+      "Mixed SSH output containing a host-key/authentication failure plus a retryable connection-close/reset string fails rather than being retried.",
+      "SSH authentication diagnostics, including too many authentication failures, take precedence over mixed retryable connection-close/reset text."
     ]
   },
   "models_used": [],
@@ -305,6 +313,31 @@
       "timestamp": "2026-12-09T10:08:26.189Z",
       "author": "cli",
       "body": "2026-12-09 implementation and qualification update. Hosted KVM run 48198735751 failed named-profile workspace startup at remount-pinned-runtime-root-readonly before virtiofsd started; cleanup passed. Sol Medium decision: remove only the redundant MS_BIND|MS_REMOUNT|MS_RDONLY remount because ProtectSystem=strict already makes the inherited runtime root read-only. Retain the private self-bind and fail-closed statvfs read-only check; no writable fallback. The remount failure cause remains unproven. Preserve production namespace ordering, restricted proc bind, verified workspace bind, chroot-before-exec, upstream virtiofsd confinement, and all systemd policy. This run did not exercise candidate ordering and does not qualify startup. The separate reboot SSH timeout occurred with systemd-networkd-wait-online pending and a NoCloud seed lacking explicit network configuration. The generated seed now matches virtio_net, enables IPv4 DHCP, disables DHCPv6 and router advertisements; reboot readiness checks authenticated SSH, a global IPv4 address, and an IPv4 default route. No transient guest has tested this change. Current default/named workspace-unit policy comparison: default uses Group=lm-vm-control, UMask=0077, ProtectHome=tmpfs, RuntimeDirectoryMode=0750 with fixed workspace/share/staging directories, ReadWritePaths for those paths plus code-update.lock, NoExecPaths=/ with an explicit ExecPaths allowlist, and no explicit ProtectKernelTunables, ProtectKernelModules, RestrictSUIDSGID, LockPersonality, or RestrictAddressFamilies. Named units leave Group unset (root), use UMask=0007, ProtectHome=yes, per-profile staging RuntimeDirectoryMode=0700, ReadWritePaths for /workspace, /run/profile, per-profile staging and control locks, and explicitly enable ProtectKernelTunables, ProtectKernelModules, RestrictSUIDSGID, LockPersonality, and RestrictAddressFamilies=AF_UNIX; they have no matching NoExecPaths/ExecPaths allowlist. Legitimate topology reasons are the singleton control-group socket contract versus owner/profile-VM-GID socket contract, per-profile assigned workspace and runtime binds, per-profile lock paths, and the Unix-socket-only virtiofs endpoint. Those do not explain every policy difference: the UMask, ProtectHome mode, exec-path policy, and why kernel/SUID/personality hardening differs remain explicit asymmetries, not assumed equivalent or justified by plumbing. This correction changes none of those policies. Retired experiment history: hosted run 47899058147 repeatedly observed mount-readonly-procfs/mount/EPERM; candidate ordering was NOT_EXERCISED because the production prerequisite failed. The procfs A/B/C observation that ProtectKernelTunables=yes with default proc and ProcSubset=pid failed while default proc without that setting succeeded indicates an interaction only, not a proven cause or production equivalence. The procfs A/B/C and feasibility probes, diagnostic reproducer/workflow/marker, and alternate candidate-order bootstrap/unit/workflow are retired; none established the cause or qualified production, and no candidate-order result exists. The current full local scripts/validate --serial run passes after removing the stale marker test; focused results are recorded above. Hosted KVM reruns, transient-guest reboot verification, and full install-to-resume/two-profile same-SHA qualification remain outstanding. No hosted or production qualification is claimed."
+    },
+    {
+      "timestamp": "2026-12-09T11:28:40.113Z",
+      "author": "cli",
+      "body": "Hosted Actions run 48281733890 (source 025f73b5ca0b7f0a884895e51cb1cbc13795c4ad) was independently inspected through read-only REST. The default workspace diagnostic stage=verify-pinned-runtime-root groups pre-bind targets, read-only verification, and post-chroot path/identity checks; errno=null does not identify a predicate because OSError errno was discarded. The profile artifact has no structured bootstrap record. Prior run 48198735751 establishes only that the earlier MS_BIND|MS_REMOUNT|MS_RDONLY call failed with EPERM. Sol Medium source/evidence review approves fixed-enum verification substages with original errno preservation, while retaining systemd read-only policy, private mount namespace/self-bind, ST_RDONLY check, pinned root/workspace identity checks, and upstream virtiofsd confinement. Run 48281733890 guest boot passed but config-tmux exited 41 on nonzero cloud-init status; boot readiness masks the status return code and checks only textual error. The artifact does not establish the underlying status code. Align transient readiness to production: return code 0, exact done/done, empty errors and recoverable_errors; retry only coherent clean running/not-started states within the existing deadline, fail closed otherwise. Sol approval is source/evidence only, not KVM qualification. No policy relaxation or retired experiment is proposed."
+    },
+    {
+      "timestamp": "2026-12-09T11:40:21.505Z",
+      "author": "cli",
+      "body": "Local validation: scripts/validate --serial passed on 2026-12-09 (Bats, all locally runnable Python suites, Node/ticket tests, ShellCheck, Ruff F821, mypy, compile, and GitHub Actions workflow checks). Focused workspace, transient system-unit and production systemd suites also passed; no hosted KVM/runtime qualification is implied."
+    },
+    {
+      "timestamp": "2026-12-09T11:50:06.434Z",
+      "author": "cli",
+      "body": "Sol Medium exact-diff review was CONDITIONAL on readiness-loop classification and timeout ordering: the former retried unmarked failures, and the inner status command timeout exceeded the SSH wrapper deadline. Corrected with a 3-second bounded guest command, a minimum 6-second SSH attempt window (skip the final <=5 seconds), and a bounded local classifier that retries only exact running marker/code, clean-done readiness predicates, or allowlisted transient SSH transport messages. Unexpected codes, missing/mismatched markers, wrapper timeouts, host-key/auth failures fail closed. Focused tests are passing; requesting final exact-diff review. This remains source/evidence review, not hosted KVM qualification."
+    },
+    {
+      "timestamp": "2026-12-09T11:55:11.879Z",
+      "author": "cli",
+      "body": "Sol re-review found one mixed-output precedence edge: retryable connection-close text could mask a simultaneous host-key/auth diagnostic. The bounded classifier now rejects host-key/authentication diagnostics before considering transient transport retries; regression tests cover mixed host-key/connection-close and auth/connection-reset output. Focused tests pass. Final exact-diff review and serial validation follow; no hosted KVM qualification is claimed."
+    },
+    {
+      "timestamp": "2026-12-09T12:03:56.305Z",
+      "author": "cli",
+      "body": "Final Sol Medium exact-diff review: APPROVE. The last mixed-output case (Too many authentication failures plus Connection closed by) is classified fatal and covered by a regression. scripts/validate --serial passed on this exact tree on 2026-12-09; focused transient system-unit suite passed 126 tests and workspace suite passed 94 tests. This is source/evidence review only, not hosted KVM qualification. No workflow was published, dispatched, or rerun."
     }
   ]
 }
