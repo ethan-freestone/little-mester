@@ -102,6 +102,32 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             source_loader.assert_called_with(
                 "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
+            self.assertEqual(argv[4], str(workspace.RUNTIME_ROOT))
+            self.assertIn("os.chroot(sys.argv[1])", argv[3])
+            self.assertIn("os.execve('/usr/bin/virtiofsd'", argv[3])
+            self.assertEqual(run.call_args.kwargs["env"], {
+                "PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+            self.assertNotEqual(argv[0], "/usr/bin/virtiofsd")
+
+    def test_pinned_root_version_probe_never_depends_on_a_host_virtiofsd(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                 return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(verify=mock.Mock())),
+              mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
+                  returncode=0, stdout="virtiofsd 1.13.2\n", stderr="")) as run):
+            workspace._verify_runtime_root()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "/usr/bin/python3")
+        self.assertNotIn("/usr/bin/virtiofsd", argv[:1])
+        self.assertIn("os.chroot(sys.argv[1])", argv[3])
+        self.assertIn("os.execve('/usr/bin/virtiofsd'", argv[3])
+        self.assertEqual(argv[4], str(workspace.RUNTIME_ROOT))
 
     def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
         loader = mock.Mock()
@@ -119,6 +145,20 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                         workspace.Refused, "reviewed virtiofsd"):
                     run.return_value = result
                     workspace._verify_runtime_root()
+
+    def test_invalid_runtime_manifest_prevents_pinned_root_execution_probe(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                 return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(
+                                    verify=mock.Mock(side_effect=RuntimeError("bad root")))),
+              mock.patch.object(workspace.subprocess, "run") as run,
+              self.assertRaisesRegex(workspace.Refused, "bad root")):
+            workspace._verify_runtime_root()
+        run.assert_not_called()
 
     def test_listener_metadata_is_private_and_public_replacement_is_untouched(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -368,7 +408,8 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                 device=8, inode=19, lock_fds=(3,), unit="test.service")
 
         write_maps.assert_called_once_with(pathlib.Path("/proc/123"), maps)
-        verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+        verify.assert_called_once_with(
+            123, service=service, maps=maps, lock_fds=(3,), device=8, inode=19)
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[:2], (123, "test.service"))
         self.assertIn(mock.call(workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
@@ -409,6 +450,13 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                 f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}",
                 "AmbientCapabilities="))
 
+            real_stat = os.stat
+
+            def stat_runtime_paths(path, *args, real_stat_fn=real_stat, **kwargs):
+                if pathlib.Path(path) in (workspace.RUNTIME_ROOT, workspace.RUNTIME_VIRTIOFSD):
+                    return SimpleNamespace(st_dev=1, st_ino=2)
+                return real_stat_fn(path, *args, **kwargs)
+
             with self.subTest(group=group, supplementary=supplementary):
                 with (mock.patch.object(workspace.os, "geteuid", return_value=0),
                       mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
@@ -416,7 +464,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                       mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
                       mock.patch.object(workspace, "workspace_identity_maps"),
                       mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
-                          returncode=0, stdout=properties, stderr="")),
+                           returncode=0, stdout=properties, stderr="")),
+                      mock.patch.object(workspace.os, "stat", side_effect=stat_runtime_paths),
                       mock.patch.object(workspace.time, "monotonic", side_effect=[0.0, 9.0]),
                       self.assertRaisesRegex(workspace.Refused, message)):
                     workspace.workspace_ready(
@@ -1797,6 +1846,181 @@ class WorkspaceAbortedIntermediateTests(unittest.TestCase):
 
 class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
     """Mocked orchestration checks only; these do not prove kernel feasibility."""
+
+    def test_native_adapter_enters_pinned_root_after_private_root_proc_and_workspace_setup(self):
+        class NativeOperations:
+            def __init__(self):
+                self.events = []
+
+            def create_native_mount_namespace(self):
+                self.events.append("private-mount-namespace")
+
+            def make_mount_tree_private(self):
+                self.events.append("private-propagation")
+
+            def bind_native_runtime_root_readonly(self):
+                self.events.append("pinned-root-readonly")
+
+            def bind_restricted_proc_view(self):
+                self.events.append("restricted-proc-bind")
+
+            def bind_verified_workspace(self, source, target, *, device, inode):
+                self.workspace = (source, target, device, inode)
+                self.events.append("assigned-workspace-bind")
+
+            def enter_native_runtime_root(self, *, device, inode):
+                self.root_workspace = (device, inode)
+                self.events.append("enter-pinned-root")
+
+        operations = NativeOperations()
+        workspace._prepare_native_runtime_root(
+            shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+            operations=operations)
+
+        self.assertEqual(operations.events, [
+            "private-mount-namespace", "private-propagation", "pinned-root-readonly",
+            "restricted-proc-bind", "assigned-workspace-bind", "enter-pinned-root",
+        ])
+        self.assertEqual(operations.workspace,
+                         (pathlib.Path("/assigned"), workspace.RUNTIME_WORKSPACE, 8, 19))
+        self.assertEqual(operations.root_workspace, (8, 19))
+        self.assertNotIn("pivot-root", operations.events)
+        self.assertNotIn("mount-fresh-proc", operations.events)
+
+    def test_native_mount_namespace_and_proc_bind_are_explicit_and_recursive(self):
+        operations = workspace.BootstrapOperations()
+        with (mock.patch.object(workspace, "_syscall") as syscall,
+              mock.patch.object(workspace, "_mount") as mount,
+              mock.patch.object(workspace, "_verify_restricted_proc_view_bind") as verify):
+            operations.create_native_mount_namespace()
+            operations.make_mount_tree_private()
+            operations.bind_restricted_proc_view()
+
+        syscall.assert_called_once_with(
+            "unshare", 0x00020000, bootstrap_step="unshare-native-mount-namespace",
+            operation="unshare(CLONE_NEWNS)")
+        self.assertEqual(mount.call_args_list[0], mock.call(
+            None, pathlib.Path("/"), None, 16384 | 262144,
+            bootstrap_step="make-mount-tree-private"))
+        self.assertEqual(mount.call_args_list[1], mock.call(
+            "/proc", workspace.RUNTIME_PROC, None, 4096 | 16384,
+            bootstrap_step="bind-restricted-proc-view"))
+        verify.assert_called_once_with()
+
+    def test_pinned_runtime_root_is_bound_and_verified_readonly(self):
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
+        events = []
+        operations = workspace.BootstrapOperations()
+        with (mock.patch.object(workspace.os, "lstat", return_value=directory),
+              mock.patch.object(workspace.os, "listdir", return_value=[]),
+              mock.patch.object(workspace, "_mount",
+                                side_effect=lambda *args, **kwargs: events.append((args, kwargs))),
+              mock.patch.object(workspace.os, "statvfs",
+                                return_value=SimpleNamespace(f_flag=os.ST_RDONLY))):
+            operations.bind_native_runtime_root_readonly()
+
+        self.assertEqual(events, [
+            ((str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096),
+             {"bootstrap_step": "bind-pinned-runtime-root"}),
+            ((None, workspace.RUNTIME_ROOT, None, 4096 | 32 | 1),
+             {"bootstrap_step": "remount-pinned-runtime-root-readonly"}),
+        ])
+
+    def test_entering_runtime_root_chroots_before_root_relative_identity_checks(self):
+        root = SimpleNamespace(st_dev=1, st_ino=2)
+        assigned = SimpleNamespace(st_dev=8, st_ino=19)
+        observed = []
+
+        def fake_stat(path, *args, **kwargs):
+            rendered = str(path)
+            observed.append(rendered)
+            if rendered in (str(workspace.RUNTIME_ROOT), "/"):
+                return root
+            if rendered == "/workspace":
+                return assigned
+            if rendered in ("/proc/self/fd", "/proc/self/mountinfo"):
+                return SimpleNamespace(st_dev=2, st_ino=3)
+            raise AssertionError(f"unexpected stat path: {rendered}")
+
+        with (mock.patch.object(workspace.os, "stat", side_effect=fake_stat),
+              mock.patch.object(workspace, "_syscall") as syscall):
+            workspace.BootstrapOperations().enter_native_runtime_root(device=8, inode=19)
+
+        self.assertEqual(syscall.call_args_list, [
+            mock.call("chroot", os.fsencode(workspace.RUNTIME_ROOT),
+                      bootstrap_step="enter-pinned-runtime-root", operation="chroot"),
+            mock.call("chdir", b"/", bootstrap_step="runtime-root-chdir", operation="chdir"),
+        ])
+        self.assertEqual(observed, [
+            str(workspace.RUNTIME_ROOT), "/", "/workspace",
+            "/proc/self/fd", "/proc/self/mountinfo",
+        ])
+
+    def test_native_launch_prepares_root_then_execs_only_root_relative_daemon(self):
+        events = []
+
+        def prepare(**kwargs):
+            events.append(("prepare", kwargs))
+
+        def set_inheritable(fd, value):
+            events.append(("inheritable", fd, value))
+
+        def close_except(keep):
+            events.append(("close-except", keep))
+
+        def execve(path, argv, environment):
+            events.append(("exec", path, argv, environment))
+
+        with (mock.patch.object(workspace, "_prepare_native_runtime_root", side_effect=prepare),
+              mock.patch.object(workspace.os, "set_inheritable", side_effect=set_inheritable),
+              mock.patch.object(workspace, "_close_except", side_effect=close_except),
+              mock.patch.object(workspace.os, "execve", side_effect=execve)):
+            workspace._exec_native_virtiofsd(
+                shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                lock_fds=(3, 4), exec_fd=5)
+
+        self.assertEqual([event[0] for event in events], [
+            "prepare", "inheritable", "inheritable", "close-except", "exec"])
+        self.assertEqual(events[0][1], {
+            "shared_dir": pathlib.Path("/assigned"), "device": 8, "inode": 19})
+        self.assertIn(workspace.LISTENER_FD, events[3][1])
+        self.assertIn(5, events[3][1])
+        self.assertEqual(events[4][1], "/usr/bin/virtiofsd")
+        self.assertEqual(events[4][2], workspace.build_virtiofsd_argv())
+        self.assertEqual(events[4][3], {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        self.assertFalse(hasattr(workspace, "VIRTIOFSD_CANDIDATES"))
+
+    def test_restricted_proc_bind_requires_matching_masked_mount_topology(self):
+        target = workspace.RUNTIME_PROC
+        common = {
+            "mount_options": frozenset(("rw", "nosuid", "nodev", "noexec")),
+            "filesystem": "proc", "source": "proc",
+            "super_options": frozenset(("rw", "relatime")),
+            "device": "0:42",
+        }
+        rows = [
+            workspace.ProcMountEvidence("1", "/", "/proc", **common),
+            workspace.ProcMountEvidence("2", "/sys", "/proc/sys",
+                                        mount_options=frozenset(("ro", "nosuid", "nodev", "noexec")),
+                                        filesystem="proc", source="proc",
+                                        super_options=frozenset(("rw", "relatime")), device="0:42"),
+            workspace.ProcMountEvidence("3", "/", str(target), **common),
+            workspace.ProcMountEvidence("4", "/sys", str(target / "sys"),
+                                        mount_options=frozenset(("ro", "nosuid", "nodev", "noexec")),
+                                        filesystem="proc", source="proc",
+                                        super_options=frozenset(("rw", "relatime")), device="0:42"),
+        ]
+        with mock.patch.object(workspace, "_proc_mount_records", return_value=rows):
+            workspace._verify_restricted_proc_view_bind()
+
+        weakened = [*rows[:3], workspace.ProcMountEvidence(
+            "5", "/sys", str(target / "sys"),
+            mount_options=frozenset(("rw", "nosuid", "nodev", "noexec")),
+            filesystem="proc", source="proc",
+            super_options=frozenset(("rw", "relatime")), device="0:42")]
+        with mock.patch.object(workspace, "_proc_mount_records", return_value=weakened), \
+                self.assertRaisesRegex(workspace.Refused, "differs from the service proc topology"):
+            workspace._verify_restricted_proc_view_bind()
 
     class RecordingOperations:
         def __init__(self, fail_at=None, fail_occurrence=1):
@@ -3760,6 +3984,9 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("--no-announce-submounts", argv)
         self.assertFalse(any(arg.startswith(("--uid-map", "--gid-map", "--socket-path",
                                              "--socket-group")) for arg in argv))
+        self.assertEqual(workspace.RUNTIME_VIRTIOFSD,
+                         workspace.RUNTIME_ROOT / "usr/bin/virtiofsd")
+        self.assertFalse(hasattr(workspace, "VIRTIOFSD_CANDIDATES"))
 
     def test_nested_mounts_are_rejected_in_the_export_namespace(self):
         workspace.reject_nested_mounts((pathlib.Path("/"), workspace.SHARE_DIR))
@@ -3788,7 +4015,10 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn('def bootstrap_workspace(', helper)
         self.assertIn('"--sandbox", "namespace"', helper)
         self.assertIn('"--sandbox", "chroot"', helper)  # diagnostic-only candidate recipe
-        self.assertIn('"/usr/libexec/virtiofsd"', helper)
+        self.assertNotIn("VIRTIOFSD_CANDIDATES", helper)
+        self.assertIn("_prepare_native_runtime_root", helper)
+        self.assertIn("bind_restricted_proc_view", helper)
+        self.assertIn("os.stat(RUNTIME_VIRTIOFSD)", helper)
         self.assertIn("build_virtiofsd_argv", helper)
         self.assertIn("verify_service_workspace()", helper)
         self.assertNotIn("--announce-submounts", unit)

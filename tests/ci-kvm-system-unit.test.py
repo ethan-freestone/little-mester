@@ -1466,31 +1466,24 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertEqual(classify(healthy_sleep, "", start_exit=1,
                                   merged_dropin_matches=True), "INCONCLUSIVE")
 
-    def test_reproduced_standalone_control_is_recorded_and_only_explicit_226_advances(self):
-        require_control = unit.require_reproduced_control
-        require_control("REPRODUCED_226_NAMESPACE")
-        for classification in ("INCONCLUSIVE", "NOT_REPRODUCED",
-                               "EXECUTION_FAILURE_INCONCLUSIVE"):
-            with self.subTest(classification=classification):
-                with self.assertRaisesRegex(RuntimeError, classification):
-                    require_control(classification)
-
+    def test_hosted_bind_matrix_accepts_quoted_bind_and_cleans_after_assertion_failures(self):
         source = SCRIPT.read_text()
         reproduction = source[source.index("def run_production_dependency_reproduction"):
                               source.index("def remove_disposable_workspace")]
         self.assertIn('standalone = run_case("dropin-standalone"', reproduction)
-        self.assertIn('standalone["_raw_classification"] == "REPRODUCED_226_NAMESPACE"',
-                      reproduction)
-        self.assertIn('set(standalone["_configuration_mismatches"]) == {"BindPaths"}',
-                      reproduction)
-        # The outcome is returned only after stop/state/runtime/config/reset gates.
+        self.assertIn('standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"', reproduction)
+        self.assertIn('standalone["_raw_classification"] == "NOT_REPRODUCED"', reproduction)
+        self.assertIn('and standalone["_probe_valid"]', reproduction)
         self.assertIn("verify_stopped(start_unit)", reproduction)
         self.assertIn("verify_runtime_baseline()", reproduction)
         self.assertIn("require(effective_matches", reproduction)
-        self.assertIn('original_error={type(error).__name__}: {error}', reproduction)
-        self.assertIn("if sys.exc_info()[0] is None:\n                raise RuntimeError(", reproduction)
-        self.assertIn("            raise\n        remover = textwrap.dedent", reproduction)
-        self.assertNotIn('raise RuntimeError("diagnostic reproduction was ambiguous', reproduction)
+        self.assertIn('workspace_bind_reproduction_cleanup=ATTEMPTING exact_identity_safe=true',
+                      reproduction)
+        self.assertIn("capture_runtime_directories()", reproduction)
+        self.assertIn("finalize_disposable_units(", reproduction)
+        self.assertIn("finalize_disposable_units_after_runtime_capture(", reproduction)
+        self.assertIn('workspace_bind_reproduction_cleanup=PASS units_stopped=true', reproduction)
+        self.assertNotIn("cleanup_authorized", reproduction)
 
     def test_reset_failed_reproduces_hosted_16_unit_inspect_reset_after_sequence(self):
         names = tuple(f"lm-vm-workspace-repro-unit-{index}.service" for index in range(16))
@@ -1674,7 +1667,9 @@ class HostedSystemUnitTests(unittest.TestCase):
         run_case = reproduction[reproduction.index("def run_case"):
                                 reproduction.index("# The graph uses a separate")]
         self.assertNotIn("reset_failed_and_verify(", run_case)
-        self.assertIn('standalone["_raw_classification"] == "REPRODUCED_226_NAMESPACE"',
+        self.assertIn('standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"',
+                      reproduction)
+        self.assertIn('standalone["_raw_classification"] == "NOT_REPRODUCED"',
                       reproduction)
         self.assertNotIn("reset-failed", run_case)
         self.assertIn("graph_workspace_unit =", reproduction)
@@ -1749,19 +1744,18 @@ class HostedSystemUnitTests(unittest.TestCase):
             baseline, sandbox_delta, allowed_setting="PrivateTmp",
             expected_bind=("/source", "/target")), {})
 
-    def test_quoted_bind_negative_label_requires_only_expected_malformed_bind_and_226(self):
-        mismatch = {"BindPaths": {"baseline_semantic_match": True,
-                                  "candidate_semantic_match": False}}
-        classify = unit.expected_quoted_bind_negative_control
+    def test_quoted_bind_equivalence_requires_healthy_mount_and_exact_configuration(self):
+        classify = unit.expected_quoted_bind_equivalent_control
         expected = dict(merged_configuration_matches=True,
-                        raw_classification="REPRODUCED_226_NAMESPACE", start_exit=1)
-        self.assertTrue(classify(mismatch, **expected))
-        self.assertFalse(classify({**mismatch, "PrivateTmp": {**{}}}, **expected))
-        self.assertFalse(classify(mismatch, **{**expected, "merged_configuration_matches": False}))
-        self.assertFalse(classify(mismatch, **{**expected, "raw_classification": "INCONCLUSIVE"}))
-        self.assertFalse(classify(mismatch, **{**expected, "start_exit": 0}))
+                        raw_classification="NOT_REPRODUCED", start_exit=0, probe_valid=True)
+        self.assertTrue(classify({}, **expected))
+        self.assertFalse(classify({"BindPaths": {"candidate_semantic_match": False}}, **expected))
+        self.assertFalse(classify({}, **{**expected, "merged_configuration_matches": False}))
+        self.assertFalse(classify({}, **{**expected, "raw_classification": "INCONCLUSIVE"}))
+        self.assertFalse(classify({}, **{**expected, "start_exit": 1}))
+        self.assertFalse(classify({}, **{**expected, "probe_valid": False}))
 
-    def test_hosted_bind_quote_matrix_runs_unquoted_then_quoted_controls(self):
+    def test_hosted_bind_quote_matrix_proves_unquoted_and_quoted_equivalence(self):
         source = SCRIPT.read_text()
         reproduction = source[source.index("def run_production_dependency_reproduction"):
                               source.index("def remove_disposable_workspace")]
@@ -1773,11 +1767,9 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("Establish the baseline from the exact writer-produced configuration", reproduction)
         self.assertIn('unquoted["_raw_classification"] == "NOT_REPRODUCED"', reproduction)
         self.assertIn('and unquoted["_probe_valid"]', reproduction)
-        self.assertIn('expected_negative_quoted_bind=True', reproduction)
-        self.assertIn('EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE', reproduction)
-        self.assertIn('EXPECTED_NEGATIVE_BINDPATHS_MALFORMED', reproduction)
-        self.assertIn('quoted_reverse["_raw_classification"] == standalone["_raw_classification"]',
-                      reproduction)
+        self.assertIn('"QUOTED_BIND_EQUIVALENT"', reproduction)
+        self.assertIn('quoted_reverse["_raw_classification"] == "NOT_REPRODUCED"', reproduction)
+        self.assertIn('"quoted_spellings_are_semantically_equivalent"', reproduction)
         self.assertIn("WORKSPACE_MODULE._systemd_bind_path(workspace)", source)
         self.assertIn("legacy_quoted_dropin = f'[Service]", reproduction)
         self.assertIn('unquoted_dropin = workspace_dropin', reproduction)
@@ -2277,6 +2269,53 @@ class HostedSystemUnitTests(unittest.TestCase):
             ("verify", units[0]), ("verify", units[1]),
             ("evidence",), ("reload",),
         ])
+
+    def test_runtime_capture_failure_during_primary_failure_stops_but_preserves_evidence(self):
+        events = []
+        units = ("one.service", "two.service")
+
+        def finalize():
+            events.append(("destructive-finalize",))
+
+        with self.assertRaisesRegex(RuntimeError, "primary assertion failure"):
+            try:
+                raise RuntimeError("primary assertion failure")
+            finally:
+                primary = sys.exc_info()[1]
+                result = unit.finalize_disposable_units_after_runtime_capture(
+                    units=units,
+                    stop_units=lambda names: events.append(("stop", names)),
+                    verify_stopped=lambda name: events.append(("verify", name)),
+                    finalize=finalize,
+                    capture_error=RuntimeError("unexpected runtime directory identity"),
+                    active_error=primary,
+                    emit=events.append)
+                self.assertEqual(result, "EVIDENCE_PRESERVED")
+
+        self.assertEqual(events, [
+            ("stop", units), ("verify", units[0]), ("verify", units[1]),
+            ("workspace_bind_reproduction_cleanup=PARTIAL units_stopped=true "
+             "runtime_cleanup=SKIPPED evidence_removed=false"),
+        ])
+        self.assertNotIn(("destructive-finalize",), events)
+
+    def test_runtime_capture_failure_without_primary_error_is_reported_after_safe_stop(self):
+        events = []
+        with self.assertRaisesRegex(RuntimeError, "runtime identity capture failed"):
+            unit.finalize_disposable_units_after_runtime_capture(
+                units=("one.service",),
+                stop_units=lambda names: events.append(("stop", names)),
+                verify_stopped=lambda name: events.append(("verify", name)),
+                finalize=lambda: events.append(("destructive-finalize",)),
+                capture_error=RuntimeError("runtime identity capture failed"),
+                active_error=None,
+                emit=events.append)
+        self.assertEqual(events, [
+            ("stop", ("one.service",)), ("verify", "one.service"),
+            ("workspace_bind_reproduction_cleanup=PARTIAL units_stopped=true "
+             "runtime_cleanup=SKIPPED evidence_removed=false"),
+        ])
+        self.assertNotIn(("destructive-finalize",), events)
 
     def test_final_reset_failure_keeps_unit_evidence_but_cleans_stopped_runtime_paths(self):
         events = []

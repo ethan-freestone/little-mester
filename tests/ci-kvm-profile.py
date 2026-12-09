@@ -64,6 +64,14 @@ WORKSPACE_JOURNAL_MAX_BYTES = 64 * 1024
 WORKSPACE_JOURNAL_MAX_RECORD_BYTES = 8192
 WORKSPACE_JOURNAL_TIMEOUT = 5
 WORKSPACE_JOURNAL_MAX_FAILURES = 4
+WORKSPACE_JOURNAL_MAX_MESSAGES = 6
+WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
+WORKSPACE_JOURNAL_EXEC_FAILURE_RE = re.compile(
+    r"Failed at step EXEC spawning /usr/bin/virtiofsd: "
+    r"(No such file or directory|Permission denied|Exec format error|Input/output error)")
+WORKSPACE_JOURNAL_EXIT_RE = re.compile(
+    r"(Main|Control) process exited, code=(exited|killed|dumped), "
+    r"status=([0-9]{1,3})(?:/[A-Z0-9_]{1,40})?")
 # Independently specified virtiofsd post-setup capability contract. Keep this
 # separate from the launcher constant so a policy drift fails hosted checks.
 EXPECTED_DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
@@ -3579,10 +3587,7 @@ def workspace_unit_journal_diagnostic_command(
         return None
     command = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
                f"--after-cursor={cursor}",
-               f"--grep={WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP}",
-               "-u", workspace_unit, "--output=json"]
-    if invocation_id is not None:
-        command.append(f"_SYSTEMD_INVOCATION_ID={invocation_id}")
+               "-u", workspace_unit, "-n", str(WORKSPACE_JOURNAL_LIMIT), "--output=json"]
     return command
 
 
@@ -3956,11 +3961,35 @@ def _safe_workspace_diagnostic_record(
     return result, malformed, True
 
 
+def _safe_workspace_journal_message(message: str) -> str | None:
+    """Normalize selected service facts; never include free-form journal text."""
+    if WORKSPACE_JOURNAL_EXEC_FAILURE_RE.fullmatch(message):
+        return message[:WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES]
+    exit_match = WORKSPACE_JOURNAL_EXIT_RE.fullmatch(message)
+    if exit_match:
+        return (f"{exit_match.group(1)} process exited, code={exit_match.group(2)}, "
+                f"status={exit_match.group(3)}")
+    if message.startswith("Failed to start "):
+        return "systemd reported workspace service start failure."
+    if message.startswith("Failed to stop "):
+        return "systemd reported workspace service stop failure."
+    if message.startswith("workspace helper refused:"):
+        return "workspace helper reported a refusal."
+    if message.startswith("workspace namespace child refused:"):
+        return "workspace namespace child reported a refusal."
+    if message.startswith(("Error: [Errno ", "OSError: [Errno ",
+                           "FileNotFoundError: [Errno ")):
+        return "workspace helper reported an operating-system error."
+    if message == "Start request repeated too quickly.":
+        return message
+    return None
+
+
 def summarize_workspace_unit_journal_output(
         output: str, workspace_unit: str, invocation_id: str | None, *,
         returncode: int = 0, truncated: bool = False,
         command_timed_out: bool = False) -> str:
-    """Render only expected workspace bootstrap failures, never journal text."""
+    """Render structured failures and bounded, scoped, sanitized unit messages."""
     if not isinstance(output, str):
         return "state=unavailable reason=invalid-output"
     if (not isinstance(workspace_unit, str)
@@ -4019,6 +4048,7 @@ def summarize_workspace_unit_journal_output(
         partial_reasons.append("journal-command-failed")
 
     failures: list[dict[str, object]] = []
+    journal_messages: list[str] = []
     malformed = 0
     ignored = 0
     for record in records:
@@ -4034,6 +4064,22 @@ def summarize_workspace_unit_journal_output(
         failure, is_malformed, recognized = _safe_workspace_diagnostic_record(
             value, workspace_unit, invocation_id,
             record_bytes=len(record.encode("utf-8", "replace")))
+        if (not recognized and type(value) is dict
+                and value.get("MESSAGE") is not None
+                and (value.get("_SYSTEMD_UNIT") == workspace_unit
+                     or value.get("UNIT") == workspace_unit
+                     or value.get("OBJECT_SYSTEMD_UNIT") == workspace_unit)):
+            observed_invocation = value.get("_SYSTEMD_INVOCATION_ID")
+            if (invocation_id is None or observed_invocation is None
+                    or (isinstance(observed_invocation, str)
+                        and observed_invocation.lower() == invocation_id.lower())):
+                message = value.get("MESSAGE")
+                if (isinstance(message, str)
+                        and len(message.encode("utf-8", "replace"))
+                        <= WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+                    safe_message = _safe_workspace_journal_message(message)
+                    if safe_message and safe_message not in journal_messages:
+                        journal_messages.append(safe_message)
         if not recognized:
             ignored += 1
             continue
@@ -4042,7 +4088,7 @@ def summarize_workspace_unit_journal_output(
         if failure is not None:
             failures.append(failure)
 
-    scope = "current-invocation" if invocation_id is not None else "unit-after-cursor"
+    scope = "unit-after-cursor"
     if partial_reasons:
         header = (f"state=partial scope={scope} records={len(failures)} "
                   f"malformed={malformed} ignored={ignored} "
@@ -4055,6 +4101,11 @@ def summarize_workspace_unit_journal_output(
                   f"malformed={malformed} ignored={ignored}")
     lines = [header,
              "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change"]
+    for index, message in enumerate(journal_messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], start=1):
+        lines.append(f"journal_message[{index}]={message}")
+    if len(journal_messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
+        lines.append(f"additional_journal_messages_omitted="
+                     f"{len(journal_messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
     primary = [failure for failure in failures
                if WORKSPACE_POLICY.workspace_diagnostic_is_primary(failure)]
     cleanup = [failure for failure in failures if failure not in primary]

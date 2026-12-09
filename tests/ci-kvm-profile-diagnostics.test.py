@@ -679,15 +679,15 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(workspace_argv[:4], [
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
         self.assertIn("--after-cursor=cursor-test", workspace_argv)
-        self.assertIn(
-            "--grep=" + PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP,
-            workspace_argv)
-        self.assertNotIn("-n", workspace_argv[4:])
+        self.assertNotIn("--grep", " ".join(workspace_argv))
+        bounded_lines = [index for index, value in enumerate(workspace_argv) if value == "-n"]
+        self.assertEqual(workspace_argv[bounded_lines[-1] + 1],
+                         str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
         self.assertEqual(workspace_argv[workspace_argv.index("-u") + 1],
                          instance.workspace_unit)
-        self.assertIn("_SYSTEMD_INVOCATION_ID=" + self.INVOCATION_ID, workspace_argv)
+        self.assertFalse(any(arg.startswith("_SYSTEMD_INVOCATION_ID=")
+                             for arg in workspace_argv))
         self.assertIn("--output=json", workspace_argv)
-        self.assertNotIn("-n", workspace_argv[4:])
         self.assertGreater(workspace_kwargs["timeout"], 0)
         self.assertLessEqual(workspace_kwargs["timeout"], 60)
         self.assertEqual(workspace_kwargs["output_limit"], 64 * 1024)
@@ -805,16 +805,51 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             command = PROFILE.workspace_unit_journal_diagnostic_command(self.WORKSPACE_UNIT, None)
         self.assertIsNotNone(command)
         self.assertIn("--after-cursor=cursor-test", command)
-        self.assertIn(
-            "--grep=" + PROFILE.WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_JOURNAL_GREP,
-            command)
-        self.assertNotIn("-n", command[4:])
+        self.assertNotIn("--grep", " ".join(command))
+        bounded_lines = [index for index, value in enumerate(command) if value == "-n"]
+        self.assertEqual(command[bounded_lines[-1] + 1],
+                         str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
         self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
         self.assertNotIn("_SYSTEMD_INVOCATION_ID", " ".join(command))
         summary = PROFILE.summarize_workspace_unit_journal_output(
             json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
         self.assertIn("scope=unit-after-cursor", summary)
         self.assertIn("stage=mount-readonly-procfs", summary)
+
+    def test_workspace_journal_includes_scoped_sanitized_startup_messages(self):
+        records = [
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": "Failed at step EXEC spawning /usr/bin/virtiofsd: No such file or directory"},
+            {"UNIT": self.WORKSPACE_UNIT,
+             "MESSAGE": "workspace helper refused: token=secret-value"},
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": ("Failed to start Little Mester workspace export for profile "
+                         "confidential-client at workspaces/private/client")},
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": "Main process exited, code=exited, status=1/CONFIDENTIAL_CLIENT"},
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": "c" * 32,
+             "MESSAGE": "ignore stale invocation message"},
+            {"_SYSTEMD_UNIT": "foreign.service", "MESSAGE": "ignore foreign message"},
+        ]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("Failed at step EXEC", summary)
+        self.assertIn("/usr/bin/virtiofsd", summary)
+        self.assertIn("workspace helper reported a refusal.", summary)
+        self.assertIn("systemd reported workspace service start failure.", summary)
+        self.assertIn("Main process exited, code=exited, status=1", summary)
+        self.assertNotIn("secret-value", summary)
+        self.assertNotIn("confidential-client", summary)
+        self.assertNotIn("CONFIDENTIAL_CLIENT", summary)
+        self.assertNotIn("workspaces/private/client", summary)
+        self.assertNotIn("ignore stale invocation", summary)
+        self.assertNotIn("ignore foreign message", summary)
 
     def test_workspace_diagnostic_contract_reports_hosted_root_and_causal_release(self):
         namespace_failure = {
@@ -832,7 +867,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 "errno=none errno_name=none"),
         }
         expected = (
-            "state=available scope=current-invocation records=2 malformed=0 ignored=0\n"
+            "state=available scope=unit-after-cursor records=2 malformed=0 ignored=0\n"
             "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change\n"
             "failure[1] kind=namespace-lookup stage=namespace-open errno=13 (EACCES)\n"
             "failure[2] kind=pid1-handoff stage=release-eof errno=none (none) "

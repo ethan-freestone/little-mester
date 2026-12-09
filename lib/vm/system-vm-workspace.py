@@ -55,14 +55,11 @@ DEFAULT_UNITS = (
 CODE_UPDATE_LOCK = pathlib.Path("/etc/little-mester-vm/code-update.lock")
 CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress")
 CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
-VIRTIOFSD_CANDIDATES = (
-    "/usr/bin/virtiofsd",
-    "/usr/libexec/virtiofsd",
-    "/usr/lib/qemu/virtiofsd",
-    "/usr/lib/virtiofsd",
-)
 MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
+RUNTIME_VIRTIOFSD = RUNTIME_ROOT / "usr/bin/virtiofsd"
+RUNTIME_PROC = RUNTIME_ROOT / "proc"
+RUNTIME_WORKSPACE = RUNTIME_ROOT / "workspace"
 LISTENER_FD = 64
 BOOTSTRAP_DIAGNOSTIC_LIMIT = 4096
 BOOTSTRAP_PROC_TREE_LIMIT = 2048
@@ -106,11 +103,19 @@ WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "unshare-mount-network-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWNET)",
     "unshare-mount-pid-network-namespaces":
         "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
+    "unshare-native-mount-namespace": "unshare(CLONE_NEWNS)",
     "make-mount-tree-private": "mount",
     "bind-minimal-root": "mount",
+    "bind-pinned-runtime-root": "mount",
+    "remount-pinned-runtime-root-readonly": "mount",
     "mount-readonly-procfs": "mount",
     "attach-prepared-proc": "mount",
+    "bind-restricted-proc-view": "mount",
+    "verify-restricted-proc-view": "verify",
     "bind-assigned-workspace": "mount",
+    "enter-pinned-runtime-root": "chroot",
+    "runtime-root-chdir": "chdir",
+    "verify-pinned-runtime-root": "verify",
     "pivot-root": "pivot_root",
     "make-old-root-slave": "mount",
     "detach-old-root": "umount2(MNT_DETACH)",
@@ -424,6 +429,9 @@ class ProcMountEvidence:
     mount_options: frozenset[str]
     filesystem: str
     source: str = "proc"
+    optional_fields: frozenset[str] = frozenset()
+    super_options: frozenset[str] = frozenset()
+    device: str = ""
 
 
 @dataclass(frozen=True)
@@ -1438,7 +1446,7 @@ def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str
 
 
 def build_virtiofsd_argv() -> list[str]:
-    """Use upstream namespace confinement after the exact identity map exists."""
+    """Use upstream confinement; /usr/bin is resolved after entering RUNTIME_ROOT."""
     return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
             "--shared-dir", "/workspace", "--sandbox", "namespace",
             "--no-announce-submounts", "--inode-file-handles=never"]
@@ -1500,7 +1508,8 @@ def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
 class _WorkspaceBootstrapFailure(Refused):
     """A fixed bootstrap-stage failure carrying only registered safe facts."""
 
-    def __init__(self, message: str, *, stage: str, operation: str, error_number: int):
+    def __init__(self, message: str, *, stage: str, operation: str,
+                 error_number: int | None = None):
         super().__init__(message)
         self.stage = stage
         self.operation = operation
@@ -1559,8 +1568,59 @@ def _proc_mount_records() -> list[ProcMountEvidence]:
         records.append(ProcMountEvidence(
             mount_id=fields[0], root=fields[3], mountpoint=fields[4],
             mount_options=frozenset(fields[5].split(",")),
-            filesystem=fields[separator + 1], source=fields[separator + 2]))
+            filesystem=fields[separator + 1], source=fields[separator + 2],
+            optional_fields=frozenset(fields[6:separator]),
+            super_options=frozenset(fields[separator + 3].split(",")),
+            device=fields[2]))
     return records
+
+
+def _proc_bind_signature(records: list[ProcMountEvidence], root: pathlib.Path
+                         ) -> tuple[tuple[object, ...], ...]:
+    """Describe a mount subtree without IDs or host-specific source paths."""
+    raw_root = str(root)
+    prefix = raw_root.rstrip("/") + "/"
+    selected = []
+    for record in records:
+        if record.mountpoint == raw_root:
+            relative = ""
+        elif record.mountpoint.startswith(prefix):
+            relative = record.mountpoint[len(raw_root):]
+        else:
+            continue
+        selected.append((relative, record.device, record.root, record.mount_options,
+                         record.filesystem, record.source, record.optional_fields,
+                         record.super_options))
+    return tuple(sorted(selected, key=repr))
+
+
+def _verify_restricted_proc_view_bind(records: list[ProcMountEvidence] | None = None) -> None:
+    """Require the pinned root's proc view to preserve the service proc topology."""
+    records = _proc_mount_records() if records is None else records
+    source = pathlib.Path("/proc")
+    target = RUNTIME_PROC
+    source_rows = [record for record in records
+                   if record.mountpoint == str(source)
+                   or record.mountpoint.startswith(str(source).rstrip("/") + "/")]
+    target_rows = [record for record in records
+                   if record.mountpoint == str(target)
+                   or record.mountpoint.startswith(str(target).rstrip("/") + "/")]
+    if (not source_rows or len([row for row in source_rows if row.mountpoint == str(source)]) != 1
+            or not target_rows
+            or len([row for row in target_rows if row.mountpoint == str(target)]) != 1):
+        raise Refused("pinned runtime root proc view is missing or ambiguous")
+    source_root = next(row for row in source_rows if row.mountpoint == str(source))
+    if (source_root.filesystem != "proc" or source_root.source != "proc"
+            or source_root.root != "/"
+            or not frozenset(("nosuid", "nodev", "noexec")) <= source_root.mount_options):
+        raise Refused("service proc source is not the expected restricted procfs")
+    propagation = ("shared:", "master:", "propagate_from:")
+    for record in (*source_rows, *target_rows):
+        if any(value == "unbindable" or value.startswith(propagation)
+               for value in record.optional_fields):
+            raise Refused("pinned runtime root proc view has mount propagation")
+    if _proc_bind_signature(records, source) != _proc_bind_signature(records, target):
+        raise Refused("pinned runtime root proc view differs from the service proc topology")
 
 
 def _pid_namespace_identity() -> tuple[int, int]:
@@ -1922,6 +1982,11 @@ class BootstrapOperations:
                  bootstrap_step="unshare-mount-network-namespaces",
                  operation="unshare(CLONE_NEWNS|CLONE_NEWNET)")
 
+    def create_native_mount_namespace(self) -> None:
+        """Isolate root/proc/workspace preparation from the service mount tree."""
+        _syscall("unshare", 0x00020000, bootstrap_step="unshare-native-mount-namespace",
+                 operation="unshare(CLONE_NEWNS)")
+
     def restore_mapped_namespace_root_identity(self) -> None:
         os.setgroups([])
         os.setresgid(0, 0, 0)
@@ -1930,6 +1995,74 @@ class BootstrapOperations:
     def make_mount_tree_private(self) -> None:
         _mount(None, pathlib.Path("/"), None, 16384 | 262144,
                bootstrap_step="make-mount-tree-private")  # MS_REC|MS_PRIVATE
+
+    def bind_native_runtime_root_readonly(self) -> None:
+        """Pin the already-verified root in this private namespace, read-only."""
+        for target in (RUNTIME_PROC, RUNTIME_WORKSPACE):
+            try:
+                info = os.lstat(target)
+                entries = os.listdir(target) if stat.S_ISDIR(info.st_mode) else None
+            except OSError as error:
+                raise _WorkspaceBootstrapFailure(
+                    "pinned runtime root mount target is unavailable",
+                    stage="verify-pinned-runtime-root", operation="verify") from error
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or entries):
+                raise _WorkspaceBootstrapFailure(
+                    "pinned runtime root mount target is not an empty directory",
+                    stage="verify-pinned-runtime-root", operation="verify")
+        _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
+               bootstrap_step="bind-pinned-runtime-root")  # MS_BIND
+        _mount(None, RUNTIME_ROOT, None, 4096 | 32 | 1,
+               bootstrap_step="remount-pinned-runtime-root-readonly")  # MS_BIND|REMOUNT|RDONLY
+        try:
+            read_only = bool(os.statvfs(RUNTIME_ROOT).f_flag & os.ST_RDONLY)
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root mount flags are unavailable",
+                stage="verify-pinned-runtime-root", operation="verify") from error
+        if not read_only:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root is not read-only",
+                stage="verify-pinned-runtime-root", operation="verify")
+
+    def bind_restricted_proc_view(self) -> None:
+        """Expose only the current service proc mount tree for upstream setup."""
+        _mount("/proc", RUNTIME_PROC, None, 4096 | 16384,
+               bootstrap_step="bind-restricted-proc-view")  # MS_BIND|MS_REC
+        try:
+            _verify_restricted_proc_view_bind()
+        except Refused as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root proc view differs from the restricted service view",
+                stage="verify-restricted-proc-view", operation="verify") from error
+
+    def enter_native_runtime_root(self, *, device: int, inode: int) -> None:
+        """Enter the pinned root while leaving namespace/pivot confinement upstream."""
+        try:
+            expected_root = os.stat(RUNTIME_ROOT)
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root identity is unavailable",
+                stage="verify-pinned-runtime-root", operation="verify") from error
+        _syscall("chroot", os.fsencode(RUNTIME_ROOT),
+                 bootstrap_step="enter-pinned-runtime-root", operation="chroot")
+        _syscall("chdir", b"/", bootstrap_step="runtime-root-chdir", operation="chdir")
+        try:
+            entered_root = os.stat("/")
+            entered_workspace = os.stat("/workspace")
+            os.stat("/proc/self/fd")
+            os.stat("/proc/self/mountinfo")
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root, workspace, or proc view is unavailable after entry",
+                stage="verify-pinned-runtime-root", operation="verify") from error
+        if ((entered_root.st_dev, entered_root.st_ino)
+                != (expected_root.st_dev, expected_root.st_ino)
+                or (entered_workspace.st_dev, entered_workspace.st_ino) != (device, inode)):
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root or assigned workspace identity changed during entry",
+                stage="verify-pinned-runtime-root", operation="verify")
 
     def bind_minimal_root(self) -> None:
         _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
@@ -2645,12 +2778,29 @@ def _verify_runtime_root() -> None:
         module.verify()
     except (OSError, ValueError, RuntimeError) as error:
         raise Refused(str(error)) from error
-    executable = pathlib.Path("/usr/bin/virtiofsd")
-    result = subprocess.run([str(executable), "--version"], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, timeout=5, check=False)
+    # Run the version probe with the same root-relative ELF interpreter and
+    # library resolution as production. A host /usr/bin/virtiofsd is never
+    # consulted, even when present.
+    probe = (
+        "import os,sys\n"
+        "try:\n"
+        " os.chroot(sys.argv[1])\n"
+        " os.chdir('/')\n"
+        " os.execve('/usr/bin/virtiofsd', ['/usr/bin/virtiofsd','--version'], "
+        "{'PATH':'/usr/bin','LANG':'C','LC_ALL':'C'})\n"
+        "except OSError:\n"
+        " os._exit(126)\n"
+    )
+    try:
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c", probe, str(RUNTIME_ROOT)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False,
+            env={"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("pinned-root virtiofsd version probe could not run") from error
     if result.returncode or result.stdout.strip() not in REVIEWED_VIRTIOFSD_VERSIONS:
-        raise Refused("workspace runtime requires the reviewed virtiofsd 1.13.2 interface")
+        raise Refused("pinned runtime requires the reviewed virtiofsd 1.13.2 loader and interface")
 
 
 def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
@@ -3582,7 +3732,8 @@ def _unshare_identity_user_namespace() -> None:
 
 def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
                                    maps: WorkspaceIdentityMaps,
-                                   lock_fds: tuple[int, ...]) -> None:
+                                   lock_fds: tuple[int, ...],
+                                   device: int, inode: int) -> None:
     """Verify the exec'd upstream parent before transferring systemd MainPID."""
     proc = pathlib.Path("/proc") / str(pid)
     try:
@@ -3596,7 +3747,12 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
         setgroups = (proc / "setgroups").read_text().strip()
         user_namespace = os.stat(proc / "ns/user")
         listener_info = os.stat(proc / "fd" / str(LISTENER_FD))
+        process_root = os.stat(proc / "root")
+        process_workspace = os.stat(proc / "root" / "workspace")
+        process_executable = os.stat(proc / "exe")
         inherited_locks = [os.stat(proc / "fd" / str(fd)) for fd in lock_fds]
+        expected_root = os.stat(RUNTIME_ROOT)
+        expected_executable = os.stat(RUNTIME_VIRTIOFSD)
     except OSError as error:
         raise Refused("native virtiofsd identity process is unavailable after exec") from error
     current_cgroup = pathlib.Path("/proc/self/cgroup").read_bytes()
@@ -3612,9 +3768,15 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
             or user_namespace.st_ino == os.stat("/proc/self/ns/user").st_ino
             or (listener_info.st_dev, listener_info.st_ino)
             != (expected_listener.st_dev, expected_listener.st_ino)
+            or (process_root.st_dev, process_root.st_ino)
+            != (expected_root.st_dev, expected_root.st_ino)
+            or (process_workspace.st_dev, process_workspace.st_ino) != (device, inode)
+            or (process_executable.st_dev, process_executable.st_ino)
+            != (expected_executable.st_dev, expected_executable.st_ino)
             or any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
                    for actual, expected in zip(inherited_locks, expected_locks))):
-        raise Refused("native virtiofsd did not inherit the exact mapped identity and lifecycle")
+        raise Refused(
+            "native virtiofsd did not inherit the pinned root, workspace, mapped identity, and lifecycle")
 
 
 def _abort_native_adapter_child(pid: int) -> None:
@@ -3622,6 +3784,35 @@ def _abort_native_adapter_child(pid: int) -> None:
     result = _reap_aborted_namespace_intermediate(pid)
     if result is None:
         raise Refused("native virtiofsd adapter child could not be reaped safely")
+
+
+def _prepare_native_runtime_root(*, shared_dir: pathlib.Path, device: int, inode: int,
+                                 operations: BootstrapOperations | None = None) -> None:
+    """Prepare root-relative runtime paths without replacing upstream sandboxing."""
+    operations = operations or BootstrapOperations()
+    operations.create_native_mount_namespace()
+    operations.make_mount_tree_private()
+    operations.bind_native_runtime_root_readonly()
+    # Upstream 1.13.2 opens /proc/self before mounting its own procfs, so expose
+    # only the service's inherited proc mount tree, including its read-only
+    # systemd masks. The namespace sandbox then installs its own procfs.
+    operations.bind_restricted_proc_view()
+    operations.bind_verified_workspace(
+        shared_dir, RUNTIME_WORKSPACE, device=device, inode=inode)
+    # No pivot_root or custom PID1 path here: the native daemon remains solely
+    # responsible for its --sandbox namespace pivot and post-exec confinement.
+    operations.enter_native_runtime_root(device=device, inode=inode)
+
+
+def _exec_native_virtiofsd(*, shared_dir: pathlib.Path, device: int, inode: int,
+                          lock_fds: tuple[int, ...], exec_fd: int) -> None:
+    """Enter the verified root, retain only approved FDs, then exec its daemon."""
+    _prepare_native_runtime_root(shared_dir=shared_dir, device=device, inode=inode)
+    for fd in lock_fds:
+        os.set_inheritable(fd, True)
+    _close_except({0, 1, 2, LISTENER_FD, exec_fd, *lock_fds})
+    argv = build_virtiofsd_argv()
+    os.execve(argv[0], argv, {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
 
 
 def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
@@ -3727,12 +3918,11 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
                         or not os.get_inheritable(LISTENER_FD)):
                     os.write(exec_w, b"E")
                     os._exit(127)
-                for fd in lock_fds:
-                    os.set_inheritable(fd, True)
-                _close_except({0, 1, 2, LISTENER_FD, exec_w, *lock_fds})
-                argv = build_virtiofsd_argv()
-                os.execve(argv[0], argv, {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
-            except BaseException:
+                _exec_native_virtiofsd(
+                    shared_dir=shared_dir, device=device, inode=inode,
+                    lock_fds=lock_fds, exec_fd=exec_w)
+            except BaseException as error:
+                _report_workspace_bootstrap_failure(error)
                 try:
                     os.write(exec_w, b"E")
                 except OSError:
@@ -3754,7 +3944,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
         if os.read(exec_r, 1):
             raise Refused("native virtiofsd failed before completing exec")
         _verify_native_adapter_process(
-            child, service=service, maps=maps, lock_fds=lock_fds)
+            child, service=service, maps=maps, lock_fds=lock_fds,
+            device=device, inode=inode)
         _notify_mainpid(child, unit, deadline)
         handed_off = True
     finally:
@@ -3888,6 +4079,11 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     control_group = state["ControlGroup"]
     expected_cgroup = f"0::{control_group}"
     expected_argv = build_virtiofsd_argv()
+    try:
+        expected_runtime_root = os.stat(RUNTIME_ROOT)
+        expected_executable = os.stat(RUNTIME_VIRTIOFSD)
+    except OSError as error:
+        raise Refused("workspace pinned runtime root identity is unavailable") from error
     expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
@@ -3904,7 +4100,10 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                               if ":" in line)
                 environment = (proc / "environ").read_bytes()
                 root = os.stat(proc / "root")
+                executable = os.stat(proc / "exe")
                 if ((root.st_dev, root.st_ino) != (device, inode)
+                        or (executable.st_dev, executable.st_ino)
+                        != (expected_executable.st_dev, expected_executable.st_ino)
                         or status.get("NSpid", "").split()[-1:] != ["1"]
                         or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
                         or status.get("Gid", "").split() != [str(service.pw_gid)] * 4
@@ -3945,6 +4144,8 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                                      if ":" in line)
                 parent_env = (parent_proc / "environ").read_bytes()
                 parent_root = os.stat(parent_proc / "root")
+                parent_workspace = os.stat(parent_proc / "root" / "workspace")
+                parent_executable = os.stat(parent_proc / "exe")
                 parent_userns = os.stat(parent_proc / "ns/user")
                 if (parent_argv != expected_argv
                         or parent_status.get("Uid", "").split() != [str(service.pw_uid)] * 4
@@ -3957,7 +4158,11 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                         or (parent_proc / "cgroup").read_text().strip() != expected_cgroup
                         or (parent_userns.st_dev, parent_userns.st_ino)
                         != (userns.st_dev, userns.st_ino)
-                        or (parent_root.st_dev, parent_root.st_ino) == (device, inode)
+                        or (parent_root.st_dev, parent_root.st_ino)
+                        != (expected_runtime_root.st_dev, expected_runtime_root.st_ino)
+                        or (parent_workspace.st_dev, parent_workspace.st_ino) != (device, inode)
+                        or (parent_executable.st_dev, parent_executable.st_ino)
+                        != (expected_executable.st_dev, expected_executable.st_ino)
                         or parent_pid not in members
                         or not members <= {parent_pid, worker_pid, os.getpid()}
                         or main_pid not in (parent_pid, worker_pid)):

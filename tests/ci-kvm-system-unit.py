@@ -1180,18 +1180,15 @@ def classify_namespace_reproduction(state: dict[str, str], diagnostics: str,
     return "INCONCLUSIVE"
 
 
-def expected_quoted_bind_negative_control(config_mismatches: dict, *,
-                                          merged_configuration_matches: bool,
-                                          raw_classification: str,
-                                          start_exit: int) -> bool:
-    """Recognize only the intended malformed-bind, fresh-226 quoted control."""
-    mismatch = config_mismatches.get("BindPaths", {})
-    return (set(config_mismatches) == {"BindPaths"}
-            and mismatch.get("baseline_semantic_match") is True
-            and mismatch.get("candidate_semantic_match") is False
-            and merged_configuration_matches
-            and raw_classification == "REPRODUCED_226_NAMESPACE"
-            and start_exit != 0)
+def expected_quoted_bind_equivalent_control(config_mismatches: dict, *,
+                                           merged_configuration_matches: bool,
+                                           raw_classification: str,
+                                           start_exit: int,
+                                           probe_valid: bool) -> bool:
+    """Recognize systemd's valid quoted spelling only after a healthy bind probe."""
+    return (not config_mismatches and merged_configuration_matches
+            and raw_classification == "NOT_REPRODUCED"
+            and start_exit == 0 and probe_valid)
 
 
 def parse_journal_cursor(output: str, exit_code: int) -> str:
@@ -1222,14 +1219,6 @@ def classify_namespace_diagnostic(classification: str, diagnostics: str) -> str:
             r"(denied|fail|not permitted).{0,80}(execpaths|execution)", diagnostics):
         return "EXECUTION_FAILURE_INCONCLUSIVE"
     return classification
-
-
-def require_reproduced_control(classification: str) -> None:
-    """Only advance from the standalone control after its expected 226 is proven."""
-    if classification != "REPRODUCED_226_NAMESPACE":
-        raise RuntimeError(
-            "standalone production-template control was not an explicit, "
-            f"configuration-matched 226/NAMESPACE: {classification}")
 
 
 def compare_effective_configuration(baseline: dict[str, str], candidate: dict[str, str],
@@ -1491,6 +1480,25 @@ def finalize_disposable_units(*, units: tuple[str, ...], stop_units, verify_stop
         verify_stopped(name)
     evidence_cleanup()
     daemon_reload()
+
+
+def finalize_disposable_units_after_runtime_capture(*, units: tuple[str, ...],
+                                                     stop_units, verify_stopped,
+                                                     finalize, capture_error: BaseException | None,
+                                                     active_error: BaseException | None,
+                                                     emit) -> str:
+    """Preserve all evidence if exact runtime identities could not be captured."""
+    if capture_error is None:
+        finalize()
+        return "CLEANED"
+    stop_units(units)
+    for name in units:
+        verify_stopped(name)
+    emit("workspace_bind_reproduction_cleanup=PARTIAL units_stopped=true "
+         "runtime_cleanup=SKIPPED evidence_removed=false")
+    if active_error is None:
+        raise capture_error
+    return "EVIDENCE_PRESERVED"
 
 
 def remove_runtime_directories(expected: dict[str, dict[str, int]]) -> None:
@@ -1892,9 +1900,10 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                             input=payload, text=True, capture_output=True,
                             timeout=10, check=False)
     require(create.returncode == 0, "could not safely install disposable systemd reproduction units")
-    cleanup_authorized = False
+    cleanup_ready = False
+    observed_runtime: dict[str, dict[str, int]] = {}
+    retained_runtime: dict[str, dict[str, int]] = {}
     try:
-        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=15)
         properties = ("LoadState,ActiveState,SubState,MainPID,Result,ExecMainCode,ExecMainStatus,"
                       "Type,User,Group,"
                       "SupplementaryGroups,RuntimeDirectory,RuntimeDirectoryMode,UMask,"
@@ -1916,7 +1925,19 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         baseline_config: dict[str, str] | None = None
         preserve_cursor: str | None = None
         runtime_baseline = {raw: _host_path_evidence(pathlib.Path(raw)) for raw in runtime_paths}
-        retained_runtime: dict[str, dict[str, int]] = {}
+
+        def capture_runtime_directories() -> None:
+            """Track only absent-at-entry paths created with the unit's exact identity."""
+            for raw in runtime_paths:
+                path = pathlib.Path(raw)
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                expected_mode = 0o700 if raw == "/run/little-mester-vm" else 0o750
+                observed_runtime[raw] = runtime_directory_identity(
+                    info, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                    expected_mode=expected_mode)
 
         def unit_state(name: str) -> dict[str, str]:
             result = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
@@ -1945,7 +1966,6 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         def run_case(label: str, start_unit: str, effective_unit: str,
                      expected_unit_text: str, expected_dropins: list[str] | None,
                      *, allowed_setting: str | None = None,
-                     expected_negative_quoted_bind: bool = False,
                      fragment_bind_placement: bool = False,
                      allow_retained: bool = False,
                      keep_active: bool = False) -> dict[str, str]:
@@ -1989,6 +2009,7 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             state = dict(line.split("=", 1) for line in refreshed.stdout.splitlines() if "=" in line)
             require(state.get("LoadState") == "loaded",
                     f"diagnostic unit disappeared after probe collection for {label}: {state}")
+            capture_runtime_directories()
             merged = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "cat", "--no-pager",
                           effective_unit], check=False, timeout=10)
             merged_text = merged.stdout or ""
@@ -2017,15 +2038,15 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 state, diagnostic, start_exit=start.returncode,
                 merged_dropin_matches=merged_configuration_matches)
             classification = raw_classification
-            expected_negative_control = (
-                expected_negative_quoted_bind
-                and expected_quoted_bind_negative_control(
+            quoted_control_equivalent = (
+                label in ("dropin-standalone", "bind-quoted-reverse")
+                and expected_quoted_bind_equivalent_control(
                     config_mismatches,
                     merged_configuration_matches=merged_configuration_matches,
                     raw_classification=raw_classification,
-                    start_exit=start.returncode))
-            if expected_negative_control:
-                classification = "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
+                    start_exit=start.returncode, probe_valid=probe_valid))
+            if quoted_control_equivalent:
+                classification = "QUOTED_BIND_EQUIVALENT"
             elif config_mismatches:
                 classification = "INCONCLUSIVE"
             bind_semantics_only_unresolved = (
@@ -2053,13 +2074,13 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "merged_unit_configuration_matches": merged_configuration_matches,
                 "configuration_mismatches": config_mismatches,
                 "configuration_comparison": (
-                    "EXPECTED_NEGATIVE_BINDPATHS_MALFORMED" if expected_negative_control else
+                    "QUOTED_BIND_EQUIVALENT" if quoted_control_equivalent else
                     "INVALID_INCONCLUSIVE" if config_mismatches else "MATCH"),
                 "private_tmp_mount_topology": (private_tmp_topology if private_tmp_topology is not None
                                                 else "UNAVAILABLE; generated mount-edge comparison is INCONCLUSIVE"),
                 "classification": classify_namespace_diagnostic(classification, diagnostic),
                 "raw_namespace_evidence_classification": raw_classification,
-                "expected_negative_control": expected_negative_control,
+                "quoted_bind_equivalent_control": quoted_control_equivalent,
                 "expected_outcome": expected_outcome,
                 "in_namespace_bind_probe": probe_evidence or {
                     "status": "NOT_REACHED_BEFORE_NAMESPACE_FAILURE_OR_PROBE_UNAVAILABLE"},
@@ -2184,8 +2205,10 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         # The graph uses a separate, identically rendered workspace unit so
         # failed-state cleanup is not needed between independent attempts.
         # Establish the baseline from the exact writer-produced configuration.
-        # Quoted legacy syntax is an explicit expected-negative regression case,
-        # never the baseline against which production-equivalent cases are judged.
+        # Quoting is valid systemd syntax. Verify both spellings produce the
+        # same effective recursive bind and prove the actual mount identity.
+        cleanup_ready = True
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=15)
         unquoted = run_case("bind-unquoted", unquoted_workspace_unit,
                             unquoted_workspace_unit, workspace_text, [unquoted_dropin])
         require(unquoted["_raw_classification"] == "NOT_REPRODUCED"
@@ -2193,20 +2216,16 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "production-equivalent unquoted BindPaths did not prove identity and isolation")
         standalone = run_case("dropin-standalone", workspace_unit, workspace_unit,
                               workspace_text, [legacy_quoted_dropin],
-                              allowed_setting="BindPaths",
-                              expected_negative_quoted_bind=True)
-        # run_case returns only after effective configuration, stop, and
-        # runtime-baseline checks pass. A reproduced 226 is the expected
-        # diagnostic control outcome, not an acceptance pass or matrix abort.
-        require(standalone["_classification"] == "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
-                and standalone["_raw_classification"] == "REPRODUCED_226_NAMESPACE"
-                and set(standalone["_configuration_mismatches"]) == {"BindPaths"},
-                "standalone quoted control did not match its explicit malformed-BindPaths negative expectation")
+                              allowed_setting="BindPaths")
+        require(standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"
+                and standalone["_raw_classification"] == "NOT_REPRODUCED"
+                and not standalone["_configuration_mismatches"]
+                and standalone["_probe_valid"],
+                "standalone quoted BindPaths did not prove the same active recursive bind")
 
         quoted_reverse = run_case("bind-quoted-reverse", quoted_reverse_workspace_unit,
                                   quoted_reverse_workspace_unit, workspace_text,
-                                  [quoted_reverse_dropin], allowed_setting="BindPaths",
-                                  expected_negative_quoted_bind=True)
+                                  [quoted_reverse_dropin], allowed_setting="BindPaths")
         unquoted_worked = (unquoted["_raw_classification"] == "NOT_REPRODUCED"
                            and unquoted["_probe_valid"])
         quote_comparison = {
@@ -2218,6 +2237,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             "unquoted_in_namespace_bind_probe_valid": unquoted["_probe_valid"],
             "quoted_reverse": quoted_reverse["_classification"],
             "quoted_reverse_raw_namespace_evidence": quoted_reverse["_raw_classification"],
+            "quoted_spellings_are_semantically_equivalent": (
+                standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"
+                and quoted_reverse["_classification"] == "QUOTED_BIND_EQUIVALENT"),
+            "quoted_in_namespace_bind_probe_valid": standalone["_probe_valid"],
+            "quoted_reverse_in_namespace_bind_probe_valid": quoted_reverse["_probe_valid"],
             "same_existing_source_destination_and_service_identity": True,
             "reverse_confirmation_required": unquoted_worked,
         }
@@ -2227,10 +2251,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             require(unquoted["_probe_valid"],
                     "unquoted active service did not prove actual bind identity, mountpoint and home isolation")
             require(quoted_reverse["_classification"]
-                    == "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
-                    and quoted_reverse["_raw_classification"] == standalone["_raw_classification"]
-                    and set(quoted_reverse["_configuration_mismatches"]) == {"BindPaths"},
-                    "quoted reverse comparison did not reproduce initial quoted outcome")
+                    == "QUOTED_BIND_EQUIVALENT"
+                    and quoted_reverse["_raw_classification"] == "NOT_REPRODUCED"
+                    and not quoted_reverse["_configuration_mismatches"]
+                    and quoted_reverse["_probe_valid"],
+                    "quoted reverse comparison did not prove the quoted BindPaths equivalence")
 
         graph_prestart, graph_cursor, start = run_attempt_with_path_snapshot(
             lambda: {
@@ -2404,20 +2429,24 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "lifetime_probe": "NOT_EXERCISED",
             }, sort_keys=True, separators=(",", ":")), flush=True)
         verify_runtime_baseline(retained_allowed=True)
-        cleanup_authorized = True
     except BaseException as error:
-        if not cleanup_authorized:
-            print("workspace_bind_reproduction_cleanup=SKIPPED preserving units and evidence; "
-                  f"original_error={type(error).__name__}: {error}", flush=True)
+        print("workspace_bind_reproduction_cleanup=ATTEMPTING exact_identity_safe=true "
+              f"original_error={type(error).__name__}: {error}", flush=True)
         raise
     finally:
-        if not cleanup_authorized:
-            # Preserve diagnostics on an incomplete matrix. Re-raise an
-            # active failure unchanged; use the generic guard only if the
-            # matrix ended without an exception for an unexpected reason.
-            if sys.exc_info()[0] is None:
-                raise RuntimeError("diagnostic reproduction incomplete; preserving units and evidence")
-            raise
+        active_error = sys.exc_info()[1]
+        runtime_capture_error: BaseException | None = None
+        if not cleanup_ready:
+            print("workspace_bind_reproduction_cleanup=SKIPPED "
+                  "reason=cleanup_preflight_not_completed evidence_preserved=true", flush=True)
+        else:
+            try:
+                capture_runtime_directories()
+            except BaseException as error:  # noqa: BLE001 - preserve primary while retaining evidence
+                runtime_capture_error = error
+                print("workspace_bind_reproduction_runtime_capture=FAIL "
+                      f"error={type(error).__name__}; runtime_and_unit_evidence_preserved=true",
+                      flush=True)
         remover = textwrap.dedent("""\
             import json, os, pathlib, stat, sys
             root = pathlib.Path('/run/systemd/system')
@@ -2469,8 +2498,9 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             for directory in dropin_dirs:
                 directory.rmdir()
             """)
+        runtime_identities = observed_runtime | retained_runtime
         runtime_relative = {pathlib.Path(raw).name: identity
-                            for raw, identity in retained_runtime.items()}
+                            for raw, identity in runtime_identities.items()}
 
         def cleanup_runtime():
             # First preflight every retained directory without deleting anything.
@@ -2513,17 +2543,35 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         def reset_final_failed(names):
             reset_failed_with_diagnostics(names, phase="final-cleanup")
 
-        finalize_disposable_units(
-            units=final_unit_names,
-            stop_units=stop_final_units, verify_stopped=verify_final_stopped,
-            reset_failed=reset_final_failed, runtime_cleanup=cleanup_runtime,
-            evidence_cleanup=remove_unit_evidence,
-            daemon_reload=lambda: run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl",
-                                       "daemon-reload"], timeout=15))
-        for raw in runtime_paths:
-            path = pathlib.Path(raw)
-            require(not path.exists() and not path.is_symlink(),
-                    f"systemd did not clean disposable RuntimeDirectory: {path}")
+        if cleanup_ready:
+            try:
+                def finalize_all_evidence() -> None:
+                    finalize_disposable_units(
+                        units=final_unit_names,
+                        stop_units=stop_final_units, verify_stopped=verify_final_stopped,
+                        reset_failed=reset_final_failed, runtime_cleanup=cleanup_runtime,
+                        evidence_cleanup=remove_unit_evidence,
+                        daemon_reload=lambda: run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl",
+                                                   "daemon-reload"], timeout=15))
+
+                cleanup_result = finalize_disposable_units_after_runtime_capture(
+                    units=final_unit_names, stop_units=stop_final_units,
+                    verify_stopped=verify_final_stopped, finalize=finalize_all_evidence,
+                    capture_error=runtime_capture_error, active_error=active_error,
+                    emit=lambda line: print(line, flush=True))
+                if cleanup_result == "CLEANED":
+                    for raw in runtime_paths:
+                        path = pathlib.Path(raw)
+                        require(not path.exists() and not path.is_symlink(),
+                                f"systemd did not clean disposable RuntimeDirectory: {path}")
+                    print("workspace_bind_reproduction_cleanup=PASS units_stopped=true "
+                          "runtime_identity_checked=true evidence_removed=true", flush=True)
+            except BaseException as cleanup_error:
+                print("workspace_bind_reproduction_cleanup=FAIL "
+                      f"error={type(cleanup_error).__name__}: {cleanup_error}; "
+                      "unexpected_evidence_preserved=true", flush=True)
+                if active_error is None:
+                    raise
 
 
 def remove_disposable_workspace() -> None:
