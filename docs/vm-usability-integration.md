@@ -594,14 +594,18 @@ diagnostic artifact. A separate workspace-unit probe is limited to that validate
 generated unit after the same qualification cursor and, when systemd exposes a
 valid `InvocationID`, to that invocation. If the ID is unavailable, the artifact
 labels the documented unit-plus-cursor fallback; without a cursor there is no
-journal query. The probe accepts only the workspace bootstrap's exact stage/syscall/
-errno message and emits a strict normalized summary of namespace IDs, selected
-numeric status/capability fields, maps, security-label class, and fixed mount-target
-labels. Raw JSON, messages, arbitrary unit/profile fields, and paths are never
-emitted. The systemd unit-property/configuration evidence and bounded failure-stage
-summary remain available. These summaries may help identify a plain namespace or
-mount error when no kernel audit event exists, but are diagnostic only, not hosted
-qualification evidence: rerun hosted KVM before considering any sandbox-policy
+journal query. The probe accepts the workspace bootstrap's exact stage/syscall/
+errno records, fixed profile readiness-refusal reasons, and daemon error records
+identified by the generated unit/invocation plus daemon identity fields. It emits
+only fixed message/error classes, numeric priority/status, and a strict normalized
+summary of namespace IDs, selected numeric status/capability fields, maps,
+security-label class, and fixed mount-target labels. ExecStart and ExecStartPost
+results are separately reduced to fixed code enums and numeric statuses. Raw JSON,
+messages, arbitrary unit/profile fields, and paths are never emitted. The systemd
+unit-property/configuration evidence and bounded failure-stage summary remain
+available. These summaries may help identify a plain namespace, daemon, or
+readiness error when no kernel audit event exists, but are diagnostic only, not
+hosted qualification evidence: rerun hosted KVM before considering any sandbox-policy
 change. Workspace security-label evidence is likewise reduced to
 `unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
 `unavailable`, without the original profile identity.
@@ -645,6 +649,28 @@ protocol, and unexpected exit failures are not retried.
 Malformed, degraded, recoverable-error, and other inconclusive states fail
 closed. Sol Medium approved this source/evidence correction; it is not hosted
 KVM qualification.
+
+Hosted run `48298242941` (candidate source `b60f4dec259a2dcf35871200ce64f8dfee8a40c0`)
+established that the default runtime-root `statvfs()` check succeeded but did not
+see `ST_RDONLY` after the helper's self-bind. That result does not show whether the
+tree was writable or why the flag was absent. The source correction now uses
+systemd `BindReadOnlyPaths=` for the exact pinned runtime root in both the default
+and current named-profile workspace units, then retains the helper's fail-closed
+read-only check. The redundant custom runtime-root self-bind is removed; private
+mount namespace creation/propagation handling, restricted proc attachment, verified
+writable workspace attachment, runtime digest/inode identity checks, and upstream
+virtiofsd confinement remain. The explicit bind is mount policy, not an immutable
+content guarantee, so the existing identity verification remains required.
+
+The same run's named-profile unit failed without a structured bootstrap record.
+The next candidate records separate bounded ExecStart/ExecStartPost numeric outcomes
+and safe, invocation-scoped daemon/readiness failure classes, without raw journal
+messages. Its transient cloud-init failure likewise remains unlocalized; the next
+candidate reports the status command's bounded numeric exit and fixed classifications
+plus each failed readiness predicate, without raw status JSON or stderr. These are
+diagnostic improvements and a source-supported correction only; no hosted startup,
+acceptance, or `virtiofsd` vertical slice is claimed until an owner-published run
+passes the production service and readiness gates.
 
 The reboot SSH timeout was separately associated with `systemd-networkd-wait-online`
 and a NoCloud seed without explicit network configuration. The proposed seed now

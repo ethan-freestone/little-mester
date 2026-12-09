@@ -877,7 +877,7 @@ def report_workspace_unit_configuration() -> None:
         "FragmentPath,DropInPaths,Type,User,Group,SupplementaryGroups,RuntimeDirectory,"
         "RuntimeDirectoryMode,RuntimeDirectoryPreserve,UMask,ExecStart,ExecStartPost,Restart,"
         "KillMode,TimeoutStartUSec,TimeoutStopUSec,NoNewPrivileges,NoExecPaths,ExecPaths,"
-        "PrivateTmp,ProtectHome,ProtectSystem,ProtectControlGroups,BindPaths,ReadWritePaths,"
+        "PrivateTmp,ProtectHome,ProtectSystem,ProtectControlGroups,BindPaths,BindReadOnlyPaths,ReadWritePaths,"
         "PartOf,Before,After,Requires,BindsTo"
     )
     result = run(["/usr/bin/systemctl", "show", "--no-pager",

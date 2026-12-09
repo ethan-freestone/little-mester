@@ -2204,6 +2204,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"CapabilityBoundingSet={policy.BOOTSTRAP_CAP_NAMES}\n"
             "PrivateTmp=yes\n"
             "ProtectHome=yes\nProtectSystem=strict\n"
+            f"BindReadOnlyPaths={PROFILE_VIRTIOFS_ROOT}\n"
             "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
             "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
             "RestrictAddressFamilies=AF_UNIX\nDevicePolicy=closed\nDeviceAllow=/dev/null r\n"

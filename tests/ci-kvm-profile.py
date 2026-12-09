@@ -62,6 +62,27 @@ WORKSPACE_JOURNAL_TIMEOUT = 5
 WORKSPACE_JOURNAL_MAX_FAILURES = 4
 WORKSPACE_JOURNAL_MAX_MESSAGES = 6
 WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
+WORKSPACE_EXEC_PROPERTY_MAX_BYTES = 256 * 1024
+WORKSPACE_EXEC_MAX_COMMANDS = 8
+WORKSPACE_EXEC_CODE_ENUMS = frozenset(("exited", "killed", "dumped", "not-run"))
+WORKSPACE_DAEMON_ERROR_PRIORITIES = frozenset((0, 1, 2, 3))
+WORKSPACE_DAEMON_ERROR_CLASSES = frozenset((
+    "configuration", "io", "panic", "permission", "protocol", "unclassified",
+))
+WORKSPACE_PROFILE_CONTROL_REFUSAL_REASONS = (
+    ("workspace daemon did not prove confinement or native accept-loop readiness",
+     "daemon-readiness-unproven"),
+    ("profile socket readiness requires its fixed systemd service",
+     "socket-readiness-wrong-entrypoint"),
+    ("profile socket readiness has no assigned workspace",
+     "socket-readiness-no-workspace"),
+    ("profile workspace startup verification requires its fixed owner operation",
+     "startup-verification-wrong-entrypoint"),
+    ("profile workspace startup verification has no assigned workspace",
+     "startup-verification-no-workspace"),
+    ("workspace readiness requires its fixed root service entrypoint",
+     "workspace-readiness-wrong-entrypoint"),
+)
 WORKSPACE_JOURNAL_EXEC_FAILURE_RE = re.compile(
     r"Failed at step EXEC spawning /usr/bin/virtiofsd: "
     r"(No such file or directory|Permission denied|Exec format error|Input/output error)")
@@ -1716,6 +1737,8 @@ def verify_profile_workspace_service(
             and unit.get("ProtectControlGroups") == "yes"
             and unit.get("ProtectHome") == "yes"
             and unit.get("ProtectSystem") == "strict"
+            and unit.get("BindReadOnlyPaths", "").split()
+            == [str(CONTROL.PROFILE_VIRTIOFS_ROOT)]
             and unit.get("NoNewPrivileges") == "yes"
             and unit.get("RestrictSUIDSGID") == "yes"
             and unit.get("LockPersonality") == "yes"
@@ -1955,6 +1978,8 @@ def append_qualification_failure_unit_diagnostics(
             return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(command)
             invocation_id = workspace_unit_invocation_id_from_properties(
                 output, unit, returncode=return_code, truncated=truncated)
+            outcome_lines = workspace_unit_exec_outcome_summaries(
+                output, unit, invocation_id, returncode=return_code, truncated=truncated)
             output = SINGLETON_CI.sanitize_diagnostic_output(
                 redact_workspace_identity_properties(output))
             suffix = " truncated=true" if truncated else ""
@@ -1962,8 +1987,11 @@ def append_qualification_failure_unit_diagnostics(
                          f"exit={return_code}{suffix} ---")
             lines.append(output[-8000:] if output else "[no output]")
         except (OSError, subprocess.SubprocessError, ValueError) as error:
+            outcome_lines = workspace_unit_exec_outcome_summaries(
+                "", unit, None, returncode=None)
             lines.append(f"--- failure-unit-properties attempt={label} "
                          f"unavailable={type(error).__name__} ---")
+        lines.extend(outcome_lines)
         lines.append(f"--- failure-unit-bootstrap-diagnostic attempt={label} "
                      f"phase={phase} unit={unit} ---")
         lines.extend(workspace_unit_journal_diagnostic_summary(unit, invocation_id).splitlines())
@@ -2166,10 +2194,121 @@ def workspace_unit_invocation_id_from_properties(
 
 
 def redact_workspace_identity_properties(output: str) -> str:
-    """Keep InvocationID and unit identity values out of printed property output."""
+    """Keep unit identity and raw command properties out of printed property output."""
     return "\n".join(
         line for line in output.splitlines()
-        if not line.startswith(("Id=", "InvocationID=")))
+        if not line.startswith(("Id=", "InvocationID=", "ExecStart=",
+                                "ExecStartPost=", "ExecStop=")))
+
+
+def _workspace_exec_property_outcomes(value: str) -> tuple[list[dict[str, object]] | None, str | None]:
+    """Project systemd's command structs to fixed code enums and numeric statuses."""
+    if not isinstance(value, str) or len(value) > WORKSPACE_EXEC_PROPERTY_MAX_BYTES:
+        return None, "malformed-properties"
+    matches = list(re.finditer(r"\{([^{}]*)\}", value))
+    if not matches:
+        return None, "malformed-properties"
+    if len(matches) > WORKSPACE_EXEC_MAX_COMMANDS:
+        return None, "too-many-commands"
+    remainder = re.sub(r"\{[^{}]*\}", "", value)
+    if remainder.strip(" ;,\t\r\n"):
+        return None, "malformed-properties"
+
+    outcomes = []
+    for match in matches:
+        body = match.group(1)
+        codes = re.findall(r"(?:^|;)\s*code=([^;\s]+)", body)
+        statuses = re.findall(r"(?:^|;)\s*status=([^;\s]+)", body)
+        if len(codes) != 1 or len(statuses) != 1:
+            return None, "malformed-properties"
+        code = "not-run" if codes[0] == "(null)" else codes[0]
+        status_match = re.fullmatch(r"([0-9]{1,3})(?:/[A-Z0-9_]{1,40})?", statuses[0])
+        if (code not in WORKSPACE_EXEC_CODE_ENUMS or status_match is None
+                or int(status_match.group(1)) > 255):
+            return None, "malformed-properties"
+        outcomes.append({"code": code, "status": str(int(status_match.group(1)))})
+    return outcomes, None
+
+
+def workspace_unit_exec_outcome_summaries(
+        output: str, workspace_unit: str, invocation_id: str | None, *,
+        returncode: int | None = 0, truncated: bool = False) -> list[str]:
+    """Summarize only this generated unit's ExecStart and ExecStartPost results."""
+    labels = (("ExecStart", "exec_start"), ("ExecStartPost", "exec_start_post"))
+
+    def unavailable(reason: str) -> list[str]:
+        return [f"workspace_{label}_outcome=state=unavailable reason={reason}"
+                for _property, label in labels]
+
+    if (not isinstance(workspace_unit, str)
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+        return unavailable("invalid-generated-unit")
+    if (invocation_id is not None
+            and (not isinstance(invocation_id, str)
+                 or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None)):
+        return unavailable("invalid-invocation-id")
+    if returncode is None:
+        return unavailable("property-query-unavailable")
+    if returncode != 0:
+        return unavailable("property-query-failed")
+    if truncated:
+        return unavailable("property-output-truncated")
+    if (not isinstance(output, str)
+            or len(output.encode("utf-8", "replace")) > WORKSPACE_EXEC_PROPERTY_MAX_BYTES):
+        return unavailable("malformed-properties")
+
+    stanzas = []
+    current = None
+    wanted = {"InvocationID", *(property_name for property_name, _label in labels)}
+    for line in output.splitlines():
+        if line.startswith("Id="):
+            current = {"id": line[len("Id="):], "properties": {}}
+            if current["id"] == workspace_unit:
+                stanzas.append(current)
+        elif current is not None and current["id"] == workspace_unit:
+            name, separator, value = line.partition("=")
+            if separator and name in wanted:
+                current["properties"].setdefault(name, []).append(value)
+    if not stanzas:
+        return unavailable("unit-properties-unavailable")
+    if len(stanzas) != 1:
+        return unavailable("ambiguous-unit-properties")
+
+    properties = stanzas[0]["properties"]
+    observed = properties.get("InvocationID", [])
+    if len(observed) > 1:
+        return unavailable("invocation-properties-unavailable")
+    if observed:
+        if (SYSTEMD_INVOCATION_ID_RE.fullmatch(observed[0]) is None
+                or set(observed[0]) == {"0"}):
+            return unavailable("invocation-properties-unavailable")
+        if invocation_id is not None and observed[0].lower() != invocation_id.lower():
+            return unavailable("invocation-mismatch")
+    elif invocation_id is not None:
+        return unavailable("invocation-properties-unavailable")
+
+    summaries = []
+    for property_name, label in labels:
+        values = properties.get(property_name, [])
+        if not values:
+            summaries.append(
+                f"workspace_{label}_outcome=state=unavailable reason=property-missing")
+            continue
+        if len(values) != 1:
+            summaries.append(
+                f"workspace_{label}_outcome=state=unavailable reason=duplicate-property")
+            continue
+        outcomes, reason = _workspace_exec_property_outcomes(values[0])
+        if outcomes is None:
+            summaries.append(
+                f"workspace_{label}_outcome=state=unavailable reason={reason}")
+            continue
+        rendered = " ".join(
+            f"outcome[{index}]=code={outcome['code']} status={outcome['status']}"
+            for index, outcome in enumerate(outcomes, 1))
+        summaries.append(
+            f"workspace_{label}_outcome=state=available commands={len(outcomes)} {rendered}")
+    return summaries
 
 
 def _workspace_json_object_without_duplicates(pairs):
@@ -2512,6 +2651,9 @@ def _safe_workspace_diagnostic_record(
 
 def _safe_workspace_journal_message(message: str) -> str | None:
     """Normalize selected service facts; never include free-form journal text."""
+    for phrase, reason in WORKSPACE_PROFILE_CONTROL_REFUSAL_REASONS:
+        if phrase in message:
+            return f"profile_control_refusal reason={reason}"
     if WORKSPACE_JOURNAL_EXEC_FAILURE_RE.fullmatch(message):
         return message[:WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES]
     exit_match = WORKSPACE_JOURNAL_EXIT_RE.fullmatch(message)
@@ -2532,6 +2674,95 @@ def _safe_workspace_journal_message(message: str) -> str | None:
     if message == "Start request repeated too quickly.":
         return message
     return None
+
+
+def _workspace_journal_record_matches_scope(
+        value, workspace_unit: str, invocation_id: str | None) -> bool:
+    if type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit:
+        return False
+    if invocation_id is None:
+        return True
+    observed = value.get("_SYSTEMD_INVOCATION_ID")
+    return (isinstance(observed, str)
+            and observed.lower() == invocation_id.lower())
+
+
+def _workspace_daemon_error_class(message: str) -> str:
+    lowered = message.casefold()
+    if any(token in lowered for token in ("panic", "panicked at", "assertion failed")):
+        return "panic"
+    if any(token in lowered for token in (
+            "permission denied", "operation not permitted", "access denied")):
+        return "permission"
+    if any(token in lowered for token in (
+            "protocol error", "invalid message", "invalid request", "unexpected eof",
+            "unknown opcode")):
+        return "protocol"
+    if any(token in lowered for token in (
+            "unknown option", "invalid argument", "invalid configuration",
+            "failed to parse configuration")):
+        return "configuration"
+    if any(token in lowered for token in (
+            "input/output error", "i/o error", "no such file or directory",
+            "broken pipe", "connection refused", "connection reset", "timed out",
+            "timeout", "failed to open", "failed to read", "failed to write",
+            "failed to create", "failed to initialize", "failed to mount")):
+        return "io"
+    return "unclassified"
+
+
+def _workspace_daemon_numeric_field(value) -> int | None:
+    if type(value) is int:
+        numeric = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+        numeric = int(value)
+    else:
+        return None
+    return numeric if 0 <= numeric <= 255 else None
+
+
+def _safe_workspace_daemon_error_event(
+        value, workspace_unit: str, invocation_id: str | None, *,
+        record_bytes: int) -> str | None:
+    """Identify daemon error records by scoped unit/invocation and fixed identity fields."""
+    if (not _workspace_journal_record_matches_scope(
+            value, workspace_unit, invocation_id)
+            or record_bytes > WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+        return None
+    message = value.get("MESSAGE")
+    if (not isinstance(message, str)
+            or len(message.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+        return None
+
+    executable = value.get("_EXE")
+    executable_is_daemon = (
+        isinstance(executable, str) and len(executable) <= 4096
+        and executable.startswith("/") and executable.rsplit("/", 1)[-1] == "virtiofsd")
+    identity_matches = sum((
+        value.get("_COMM") == "virtiofsd",
+        value.get("SYSLOG_IDENTIFIER") == "virtiofsd",
+        executable_is_daemon,
+    ))
+    if identity_matches < 2:
+        return None
+
+    priority = _workspace_daemon_numeric_field(value.get("PRIORITY"))
+    if priority not in WORKSPACE_DAEMON_ERROR_PRIORITIES:
+        return None
+    event_class = _workspace_daemon_error_class(message)
+    if event_class not in WORKSPACE_DAEMON_ERROR_CLASSES:
+        event_class = "unclassified"
+    rendered = f"daemon_error daemon=virtiofsd class={event_class} priority={priority}"
+
+    exit_statuses = [value.get(name) for name in ("_EXIT_STATUS", "EXIT_STATUS")
+                     if name in value]
+    if exit_statuses:
+        normalized_statuses = [_workspace_daemon_numeric_field(item)
+                               for item in exit_statuses]
+        if (all(status is not None for status in normalized_statuses)
+                and len(set(normalized_statuses)) == 1):
+            rendered += f" status={normalized_statuses[0]}"
+    return rendered
 
 
 def summarize_workspace_unit_journal_output(
@@ -2613,21 +2844,32 @@ def summarize_workspace_unit_journal_output(
         failure, is_malformed, recognized = _safe_workspace_diagnostic_record(
             value, workspace_unit, invocation_id,
             record_bytes=len(record.encode("utf-8", "replace")))
-        if (not recognized and type(value) is dict
-                and value.get("MESSAGE") is not None
-                and (value.get("_SYSTEMD_UNIT") == workspace_unit
-                     or value.get("UNIT") == workspace_unit
-                     or value.get("OBJECT_SYSTEMD_UNIT") == workspace_unit)):
+        if not recognized and type(value) is dict and value.get("MESSAGE") is not None:
+            strict_scope = _workspace_journal_record_matches_scope(
+                value, workspace_unit, invocation_id)
+            daemon_event = _safe_workspace_daemon_error_event(
+                value, workspace_unit, invocation_id,
+                record_bytes=len(record.encode("utf-8", "replace")))
+            if daemon_event and daemon_event not in journal_messages:
+                journal_messages.append(daemon_event)
+
+            unit_matches = (value.get("_SYSTEMD_UNIT") == workspace_unit
+                            or value.get("UNIT") == workspace_unit
+                            or value.get("OBJECT_SYSTEMD_UNIT") == workspace_unit)
             observed_invocation = value.get("_SYSTEMD_INVOCATION_ID")
-            if (invocation_id is None or observed_invocation is None
-                    or (isinstance(observed_invocation, str)
-                        and observed_invocation.lower() == invocation_id.lower())):
+            if (unit_matches
+                    and (invocation_id is None or observed_invocation is None
+                     or (isinstance(observed_invocation, str)
+                         and observed_invocation.lower() == invocation_id.lower()))):
                 message = value.get("MESSAGE")
                 if (isinstance(message, str)
                         and len(message.encode("utf-8", "replace"))
                         <= WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
                     safe_message = _safe_workspace_journal_message(message)
-                    if safe_message and safe_message not in journal_messages:
+                    profile_control_refusal = bool(
+                        safe_message and safe_message.startswith("profile_control_refusal "))
+                    if (safe_message and (not profile_control_refusal or strict_scope)
+                            and safe_message not in journal_messages):
                         journal_messages.append(safe_message)
         if not recognized:
             ignored += 1
@@ -2824,12 +3066,17 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 workspace_invocation_id = workspace_unit_invocation_id_from_properties(
                     output, diagnostic_workspace_unit, returncode=return_code,
                     truncated=truncated)
+                outcome_lines = workspace_unit_exec_outcome_summaries(
+                    output, diagnostic_workspace_unit, workspace_invocation_id,
+                    returncode=return_code, truncated=truncated)
                 output = redact_workspace_identity_properties(output)
                 output = SINGLETON_CI.sanitize_diagnostic_output(output)
                 suffix = " truncated=true" if truncated else ""
                 property_lines = [f"--- profile-unit-properties exit={return_code}{suffix} ---",
                                   output or "[no output]"]
             except (OSError, subprocess.SubprocessError, ValueError) as error:
+                outcome_lines = workspace_unit_exec_outcome_summaries(
+                    "", diagnostic_workspace_unit, None, returncode=None)
                 property_lines = [
                     f"--- profile-unit-properties unavailable ({type(error).__name__}) ---"]
 
@@ -2837,6 +3084,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             # unit properties and configuration, without printing it a second time.
             append_workspace_unit_journal_diagnostic(
                 lines, diagnostic_workspace_unit, workspace_invocation_id)
+            lines.extend(outcome_lines)
             lines.extend(property_lines)
 
             commands = (

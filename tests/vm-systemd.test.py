@@ -1659,8 +1659,11 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("bind_matches = workspace_policy.effective_bind_paths_match(",
                       acceptance_source)
         self.assertIn('compare(WORKSPACE_UNIT, "BindPaths",', acceptance_source)
+        self.assertIn('("BindReadOnlyPaths", str(workspace_policy.RUNTIME_ROOT),',
+                      acceptance_source)
         self.assertIn("ProtectHome=tmpfs", unit_source)
         self.assertIn("ProtectSystem=strict", unit_source)
+        self.assertIn("BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root", unit_source)
 
     def test_normal_acceptance_stop_rejects_systemd_fallback_failure(self):
         with mock.patch.object(acceptance, "service_state", side_effect=[

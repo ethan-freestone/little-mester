@@ -469,18 +469,24 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("name: Provision transient cloud-init guest and prove SSH readiness\n        timeout-minutes: 18", workflow)
         for predicate in (
             "Cloud-init v\\..* finished at", "pin_guest_host_key_from_serial",
-            "$guest_cloud_init_status_command && systemctl is-active --quiet ssh.service",
+            "$guest_cloud_init_status_command; guest_cloud_init_rc=\\$?",
+            "systemctl is-active --quiet ssh.service 2>/dev/null",
             "/var/lib/cloud/instance/boot-finished",
             '/var/tmp/lm-kvm-trial-ready',
+            "CLOUD_INIT_READINESS ssh=%s boot_finished=%s ready_marker=%s failed=%s",
+            "guest_cloud_init_rc",
+            "exit 3; fi",
+            '"$tmp/readiness.log" >/dev/null',
         ):
             self.assertIn(predicate, boot)
         self.assertIn('["/usr/bin/cloud-init", "status", "--format=json"]', helper)
         self.assertIn("STATUS_COMMAND_TIMEOUT_SECONDS = 3", helper)
         self.assertIn('"CLOUD_INIT_RUNNING"', helper)
         self.assertIn('"CLOUD_INIT_FAILED"', helper)
-        self.assertIn('return_code not in (0, 1, 2)', helper)
         self.assertIn('document.get("recoverable_errors")', helper)
         self.assertIn('extended_status', helper)
+        self.assertIn('print(_format_status_diagnostic(assessment))', helper)
+        self.assertIn('if assessment["result"] != "DONE"', helper)
         self.assertNotIn("cloud-init status --long", stage)
         self.assertIn(
             '$guest_cloud_init_status_command >/dev/null 2>&1 || exit 41; $guest_asset_checks',
@@ -494,36 +500,160 @@ class HostedSystemUnitTests(unittest.TestCase):
         syntax = subprocess.run(["bash", "-n", "-c", remote_command], check=False,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        readiness_assignment = boot.split("guest_readiness_command=", 1)[1].split(
+            "\nwhile ", 1)[0]
+        readiness_builder = (
+            "guest_cloud_init_status_command='echo CLOUD_INIT_DONE'; guest_readiness_command="
+            + readiness_assignment + "; printf '%s' \"$guest_readiness_command\"")
+        guest_command = subprocess.run(
+            ["bash", "-c", readiness_builder], check=False,
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(guest_command.returncode, 0, guest_command.stderr)
+        guest_syntax = subprocess.run(
+            ["bash", "-n", "-c", guest_command.stdout], check=False,
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(guest_syntax.returncode, 0, guest_syntax.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary_path = pathlib.Path(temporary)
+            boot_finished = temporary_path / "boot-finished"
+            ready_marker = temporary_path / "ready-marker"
+            isolated_command = guest_command.stdout.replace(
+                "/var/lib/cloud/instance/boot-finished", str(boot_finished)).replace(
+                "/var/tmp/lm-kvm-trial-ready", str(ready_marker))
+            pending = subprocess.run(
+                ["bash", "-c", "systemctl() { return 1; };\n" + isolated_command],
+                check=False, capture_output=True, text=True, timeout=5)
+            self.assertEqual(pending.returncode, 3)
+            self.assertEqual(pending.stdout,
+                             "CLOUD_INIT_DONE\nCLOUD_INIT_READINESS ssh=INACTIVE "
+                             "boot_finished=MISSING ready_marker=MISSING failed="
+                             "SSH_SERVICE_INACTIVE,BOOT_FINISHED_MISSING,READY_MARKER_MISSING\n")
+            boot_finished.touch()
+            ready_marker.write_text("ready\n", encoding="ascii")
+            ready = subprocess.run(
+                ["bash", "-c", "systemctl() { return 0; };\n" + isolated_command],
+                check=False, capture_output=True, text=True, timeout=5)
+            self.assertEqual((ready.returncode, ready.stdout), (0, "CLOUD_INIT_DONE\n"))
 
     def test_transient_cloud_init_status_requires_clean_done_and_retries_only_coherent_running(self):
         def payload(status, *, extended=None, errors=None, recoverable=None):
-            return json.dumps({
+            return {
                 "status": status,
                 "extended_status": status if extended is None else extended,
                 "errors": [] if errors is None else errors,
                 "recoverable_errors": {} if recoverable is None else recoverable,
-            }).encode()
+            }
 
         cases = (
-            (0, payload("done"), "CLOUD_INIT_DONE"),
-            (0, payload("running"), "CLOUD_INIT_RUNNING"),
-            (0, payload("not started"), "CLOUD_INIT_RUNNING"),
-            (1, payload("error"), "CLOUD_INIT_FAILED"),
-            (2, payload("done"), "CLOUD_INIT_FAILED"),
-            (0, payload("done", errors=["failure"]), "CLOUD_INIT_FAILED"),
-            (0, payload("done", recoverable={"WARNING": ["notice"]}),
-             "CLOUD_INIT_FAILED"),
-            (0, payload("done", extended="degraded done"), "CLOUD_INIT_FAILED"),
-            (0, b'{"status":"running","status":"done"}', "CLOUD_INIT_FAILED"),
-            (0, b"not-json", "CLOUD_INIT_FAILED"),
-            (0, b"x" * (ci_cloud_init_status.MAX_STATUS_OUTPUT + 1), "CLOUD_INIT_FAILED"),
+            (0, payload("done"), "DONE", "NONE"),
+            (0, payload("running"), "RUNNING", "NONE"),
+            (0, payload("not started"), "RUNNING", "NONE"),
+            (2, payload("done"), "FAILED", "STATUS_EXIT_NONZERO"),
+            (0, payload("done", errors=["SENSITIVE_ERROR_TEXT"]),
+             "FAILED", "ERRORS_NONEMPTY"),
+            (0, payload("done", recoverable={"WARNING": ["private text"]}),
+             "FAILED", "RECOVERABLE_ERRORS_NONEMPTY"),
+            (0, payload("running", extended="done"), "FAILED", "INCOHERENT_RUNNING"),
+            (0, payload("error"), "FAILED", "STATUS_ERROR"),
+            (0, payload("disabled"), "FAILED", "STATUS_DISABLED"),
+            (0, payload("done", extended="error - private details"),
+             "FAILED", "EXTENDED_STATUS_ERROR"),
+            (0, payload("disabled", extended="disabled"),
+             "FAILED", "EXTENDED_STATUS_DISABLED"),
+            (0, payload("done", extended="degraded done"),
+             "FAILED", "EXTENDED_STATUS_DEGRADED"),
+            (0, payload("unknown"), "FAILED", "STATUS_UNRECOGNIZED"),
+            (0, payload("done", extended="unknown"), "FAILED",
+             "EXTENDED_STATUS_UNRECOGNIZED"),
         )
-        for return_code, stdout, expected in cases:
-            with self.subTest(return_code=return_code, expected=expected):
-                self.assertEqual(
-                    ci_cloud_init_status.classify_status(return_code, stdout), expected)
+        for return_code, document, expected, failure in cases:
+            with self.subTest(status=document.get("status"), failure=failure):
+                assessment = ci_cloud_init_status.assess_status(
+                    return_code, json.dumps(document).encode())
+                self.assertEqual(assessment["result"], expected)
+                if failure != "NONE":
+                    self.assertIn(failure, assessment["failed"].split(","))
+        self.assertEqual(
+            ci_cloud_init_status.assess_status(0, json.dumps(payload("error")).encode())["status"],
+            "ERROR")
+        self.assertEqual(
+            ci_cloud_init_status.assess_status(
+                0, json.dumps(payload("done", extended="degraded done")).encode())[
+                    "extended_status"],
+            "DEGRADED")
 
-        for return_code, stdout, expected_code, expected_output in (
+        malformed_cases = (
+            (b"", "EMPTY", "NOT_ATTEMPTED", "STATUS_OUTPUT_EMPTY"),
+            (b"not-json", "BOUNDED", "INVALID_JSON", "STATUS_JSON_INVALID"),
+            (b"\xff", "BOUNDED", "INVALID_UTF8", "STATUS_JSON_INVALID_UTF8"),
+            (b"[]", "BOUNDED", "NON_OBJECT", "STATUS_JSON_NOT_OBJECT"),
+            (b'{"status":"running","status":"done"}', "BOUNDED", "DUPLICATE_KEYS",
+             "STATUS_JSON_DUPLICATE_KEYS"),
+            (b'{"status":NaN}', "BOUNDED", "INVALID_CONSTANT", "STATUS_JSON_INVALID_CONSTANT"),
+            (b"x" * (ci_cloud_init_status.MAX_STATUS_OUTPUT + 1), "OVERSIZED",
+             "NOT_ATTEMPTED", "STATUS_OUTPUT_OVERSIZED"),
+        )
+        for stdout, output_class, parse_class, failure in malformed_cases:
+            with self.subTest(output_class=output_class, parse_class=parse_class):
+                assessment = ci_cloud_init_status.assess_status(0, stdout)
+                self.assertEqual((assessment["output"], assessment["parse"]),
+                                 (output_class, parse_class))
+                self.assertEqual(assessment["result"], "FAILED")
+                self.assertIn(failure, assessment["failed"].split(","))
+                self.assertIn("NOT_CLEAN_DONE", assessment["failed"].split(","))
+
+        with mock.patch.object(ci_cloud_init_status.json, "loads",
+                               side_effect=RecursionError):
+            recursive = ci_cloud_init_status.assess_status(0, b"[]")
+        self.assertEqual(recursive["parse"], "RECURSION_LIMIT")
+        self.assertIn("STATUS_JSON_RECURSION_LIMIT", recursive["failed"].split(","))
+
+        field_cases = (
+            ({"extended_status": "done", "errors": [], "recoverable_errors": {}},
+             "FIELD_STATUS_MISSING"),
+            ({"status": 5, "extended_status": "done", "errors": [],
+              "recoverable_errors": {}}, "FIELD_STATUS_INVALID"),
+            ({"status": "done", "errors": [], "recoverable_errors": {}},
+             "FIELD_EXTENDED_STATUS_MISSING"),
+            ({"status": "done", "extended_status": False, "errors": [],
+              "recoverable_errors": {}}, "FIELD_EXTENDED_STATUS_INVALID"),
+            ({"status": "done", "extended_status": "done", "recoverable_errors": {}},
+             "FIELD_ERRORS_MISSING"),
+            ({"status": "done", "extended_status": "done", "errors": "private",
+              "recoverable_errors": {}}, "FIELD_ERRORS_INVALID"),
+            ({"status": "done", "extended_status": "done", "errors": []},
+             "FIELD_RECOVERABLE_ERRORS_MISSING"),
+            ({"status": "done", "extended_status": "done", "errors": [],
+              "recoverable_errors": []}, "FIELD_RECOVERABLE_ERRORS_INVALID"),
+        )
+        for document, failure in field_cases:
+            with self.subTest(field=failure):
+                assessment = ci_cloud_init_status.assess_status(
+                    0, json.dumps(document).encode())
+                self.assertEqual(assessment["result"], "FAILED")
+                self.assertIn(failure, assessment["failed"].split(","))
+                self.assertIn("NOT_CLEAN_DONE", assessment["failed"].split(","))
+
+        sensitive = json.dumps(payload("done", errors=["SENSITIVE_ERROR_TEXT"])).encode()
+        diagnostic = ci_cloud_init_status._format_status_diagnostic(
+            ci_cloud_init_status.assess_status(7, sensitive))
+        self.assertIn("status_exit_code=7", diagnostic)
+        self.assertNotIn("SENSITIVE_ERROR_TEXT", diagnostic)
+        self.assertNotIn("private", diagnostic)
+        self.assertRegex(diagnostic, r"^CLOUD_INIT_DIAG (?:[a-z_]+=[A-Z0-9_,.-]+ ?)+$")
+
+        for value, expected in ((7, "7"), (-9, "-9"), (None, "none"),
+                                (True, "none"), (10**100, "out-of-range")):
+            with self.subTest(exit_code=value):
+                self.assertEqual(ci_cloud_init_status._format_exit_code(value), expected)
+
+        class SecretExitCode:
+            def __str__(self):
+                raise AssertionError("must not format arbitrary objects")
+
+        self.assertEqual(ci_cloud_init_status._format_exit_code(SecretExitCode()), "none")
+
+        for return_code, document, expected_code, expected_output in (
                 (0, payload("done"), 0, "CLOUD_INIT_DONE\n"),
                 (0, payload("running"), 10, "CLOUD_INIT_RUNNING\n"),
                 (2, payload("done"), 42, "CLOUD_INIT_FAILED\n")):
@@ -531,16 +661,177 @@ class HostedSystemUnitTests(unittest.TestCase):
             with self.subTest(main_code=expected_code), \
                     contextlib.redirect_stdout(output), \
                     mock.patch.object(ci_cloud_init_status, "_read_status_command",
-                                      return_value=(return_code, stdout)):
+                                      return_value=(return_code, json.dumps(document).encode(),
+                                                    "COMPLETE")):
                 self.assertEqual(ci_cloud_init_status.main(), expected_code)
-            self.assertEqual(output.getvalue(), expected_output)
+            self.assertTrue(output.getvalue().startswith(expected_output))
+            if expected_code == 0:
+                self.assertEqual(output.getvalue(), expected_output)
+            else:
+                self.assertIn("CLOUD_INIT_DIAG ", output.getvalue())
+                self.assertNotIn('{"status"', output.getvalue())
+
+    def test_transient_cloud_init_status_command_failures_are_bounded_and_classified(self):
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               side_effect=OSError("sensitive spawn detail")) as process:
+            self.assertEqual(ci_cloud_init_status._read_status_command(),
+                             (None, b"", "SPAWN_ERROR"))
+        process.assert_called_once_with(
+            ["/usr/bin/cloud-init", "status", "--format=json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0)
+        spawn_assessment = ci_cloud_init_status.assess_status(None, b"", "SPAWN_ERROR")
+        self.assertIn("STATUS_COMMAND_SPAWN_FAILED", spawn_assessment["failed"].split(","))
+        self.assertEqual(spawn_assessment["status_exit_code"], "none")
+        spawn_output = io.StringIO()
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               side_effect=OSError("sensitive spawn detail")), \
+                contextlib.redirect_stdout(spawn_output):
+            self.assertEqual(ci_cloud_init_status.main(), 42)
+        self.assertIn("command=SPAWN_ERROR", spawn_output.getvalue())
+        self.assertNotIn("sensitive spawn detail", spawn_output.getvalue())
+
+        class StdoutUnavailableProcess:
+            stdout = None
+
+            def __init__(self):
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return -9
+
+        unavailable = StdoutUnavailableProcess()
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               return_value=unavailable):
+            self.assertEqual(ci_cloud_init_status._read_status_command(),
+                             (None, b"", "STDOUT_UNAVAILABLE"))
+        self.assertTrue(unavailable.killed)
+        unavailable_assessment = ci_cloud_init_status.assess_status(
+            None, b"", "STDOUT_UNAVAILABLE")
+        self.assertIn("STATUS_COMMAND_STDOUT_UNAVAILABLE",
+                      unavailable_assessment["failed"].split(","))
+
+        real_popen = subprocess.Popen
+
+        def launch_sleep(*_args, **kwargs):
+            return real_popen([sys.executable, "-c", "import time; time.sleep(10)"],
+                              stdin=kwargs["stdin"], stdout=kwargs["stdout"],
+                              stderr=kwargs["stderr"], bufsize=kwargs["bufsize"])
+
+        with mock.patch.object(ci_cloud_init_status, "STATUS_COMMAND_TIMEOUT_SECONDS", 0.01), \
+                mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                                  side_effect=launch_sleep):
+            return_code, output, command_class = ci_cloud_init_status._read_status_command()
+        self.assertEqual((return_code, output, command_class), (None, b"", "TIMEOUT"))
+        timeout_assessment = ci_cloud_init_status.assess_status(
+            return_code, output, command_class)
+        self.assertIn("STATUS_COMMAND_TIMEOUT", timeout_assessment["failed"].split(","))
+        self.assertIn("STATUS_EXIT_UNAVAILABLE", timeout_assessment["failed"].split(","))
+
+        partial_document = b'{"status":"running","extended_status":"running",'
+        partial_document += b'"errors":[],"recoverable_errors":{}}'
+
+        def launch_partial(*_args, **kwargs):
+            source = (
+                "import sys,time; sys.stdout.buffer.write(%r); sys.stdout.flush(); "
+                "time.sleep(10)" % partial_document)
+            return real_popen([sys.executable, "-c", source], stdin=kwargs["stdin"],
+                              stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                              bufsize=kwargs["bufsize"])
+
+        with mock.patch.object(ci_cloud_init_status, "STATUS_COMMAND_TIMEOUT_SECONDS", 0.5), \
+                mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                                  side_effect=launch_partial):
+            return_code, output, command_class = ci_cloud_init_status._read_status_command()
+        self.assertEqual((return_code, output, command_class),
+                         (None, partial_document, "TIMEOUT"))
+        partial = ci_cloud_init_status.assess_status(return_code, output, command_class)
+        self.assertEqual((partial["output"], partial["parse"], partial["status"]),
+                         ("PARTIAL", "OBJECT", "RUNNING"))
+        self.assertIn("STATUS_COMMAND_TIMEOUT", partial["failed"].split(","))
+
+        class FailedSelector:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def register(self, *_args):
+                return None
+
+            def select(self, *_args):
+                raise OSError("sensitive read detail")
+
+        class FakeOutput:
+            def fileno(self):
+                return 123
+
+            def close(self):
+                return None
+
+        read_error_process = SimpleNamespace(
+            stdout=FakeOutput(), kill=mock.Mock(), wait=mock.Mock(return_value=-9))
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               return_value=read_error_process), \
+                mock.patch.object(ci_cloud_init_status.selectors, "DefaultSelector",
+                                  return_value=FailedSelector()):
+            return_code, output, command_class = ci_cloud_init_status._read_status_command()
+        self.assertEqual((return_code, output, command_class),
+                         (None, b"", "OUTPUT_READ_ERROR"))
+        read_assessment = ci_cloud_init_status.assess_status(
+            return_code, output, command_class)
+        self.assertIn("STATUS_COMMAND_OUTPUT_READ_FAILED", read_assessment["failed"].split(","))
+
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        wait_error_process = SimpleNamespace(
+            stdout=os.fdopen(read_fd, "rb", buffering=0), kill=mock.Mock(),
+            wait=mock.Mock(side_effect=[OSError("sensitive wait detail"), -9]))
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               return_value=wait_error_process):
+            return_code, output, command_class = ci_cloud_init_status._read_status_command()
+        self.assertEqual((return_code, output, command_class), (None, b"", "WAIT_ERROR"))
+        wait_assessment = ci_cloud_init_status.assess_status(
+            return_code, output, command_class)
+        self.assertIn("STATUS_COMMAND_WAIT_FAILED", wait_assessment["failed"].split(","))
+
+        def launch_oversized(*_args, **kwargs):
+            source = "import sys; sys.stdout.buffer.write(b'x' * %d)" % (
+                ci_cloud_init_status.MAX_STATUS_OUTPUT + 1)
+            return real_popen([sys.executable, "-c", source], stdin=kwargs["stdin"],
+                              stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                              bufsize=kwargs["bufsize"])
+
+        with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
+                               side_effect=launch_oversized):
+            return_code, output, command_class = ci_cloud_init_status._read_status_command()
+        self.assertIsNone(return_code)
+        self.assertEqual(len(output), ci_cloud_init_status.MAX_STATUS_OUTPUT + 1)
+        self.assertEqual(command_class, "OUTPUT_OVERSIZED")
+        oversized = ci_cloud_init_status.assess_status(return_code, output, command_class)
+        self.assertEqual(oversized["output"], "OVERSIZED")
+        self.assertIn("STATUS_OUTPUT_OVERSIZED", oversized["failed"].split(","))
 
     def test_transient_boot_retries_only_explicit_running_or_transport_results(self):
+        failed = ci_cloud_init_status._format_status_diagnostic(
+            ci_cloud_init_status.assess_status(
+                1, b'{"status":"error","extended_status":"error details",'
+                b'"errors":["must-not-leak"],"recoverable_errors":{}}'))
+        running = ci_cloud_init_status._format_status_diagnostic(
+            ci_cloud_init_status.assess_status(
+                0, b'{"status":"running","extended_status":"running",'
+                b'"errors":[],"recoverable_errors":{}}'))
+        readiness = (b"CLOUD_INIT_READINESS ssh=INACTIVE boot_finished=MISSING "
+                     b"ready_marker=MISSING failed=SSH_SERVICE_INACTIVE,"
+                     b"BOOT_FINISHED_MISSING,READY_MARKER_MISSING\n")
         cases = (
-            (10, b"CLOUD_INIT_RUNNING\n", "RETRY_RUNNING"),
-            (42, b"CLOUD_INIT_FAILED\n", "CLOUD_INIT_FAILED"),
-            (1, b"CLOUD_INIT_DONE\n", "RETRY_READINESS"),
-            (3, b"CLOUD_INIT_DONE\n", "RETRY_READINESS"),
+            (10, f"CLOUD_INIT_RUNNING\n{running}\n".encode(), "RETRY_RUNNING"),
+            (42, f"CLOUD_INIT_FAILED\n{failed}\n".encode(), "CLOUD_INIT_FAILED"),
+            (3, b"CLOUD_INIT_DONE\n" + readiness, "RETRY_READINESS"),
             (255, b"ssh: connect: Connection refused\n", "RETRY_SSH_TRANSPORT"),
             (255, b"ssh: connect: Connection reset by peer\n", "RETRY_SSH_TRANSPORT"),
             (255, b"Permission denied (publickey).\n", "FAIL"),
@@ -551,16 +842,49 @@ class HostedSystemUnitTests(unittest.TestCase):
             (255, b"Too many authentication failures\n"
              b"Connection closed by 127.0.0.1 port 2222\n", "FAIL"),
             (124, b"", "FAIL"),
-            (1, b"", "FAIL"),
+            (1, b"CLOUD_INIT_DONE\n", "FAIL"),
             (10, b"", "FAIL"),
+            (0, b"CLOUD_INIT_DONE\n", "FAIL"),
+            (3, b"CLOUD_INIT_DONE\n", "FAIL"),
             (42, b"CLOUD_INIT_DONE\n", "FAIL"),
             (10, b"CLOUD_INIT_RUNNING\nCLOUD_INIT_DONE\n", "FAIL"),
             (1, b"CLOUD_INIT_DONE\n" * 1000, "FAIL"),
+            (42, b"CLOUD_INIT_FAILED\n", "FAIL"),
+            (42, f"CLOUD_INIT_FAILED\n{failed}\n".encode() + readiness,
+             "CLOUD_INIT_FAILED"),
+            (10, f"CLOUD_INIT_RUNNING\n{running}\n".encode() + readiness,
+             "RETRY_RUNNING"),
+            (3, b"CLOUD_INIT_DONE\nCLOUD_INIT_READINESS ssh=INACTIVE boot_finished=PRESENT "
+             b"ready_marker=READY failed=SSH_SERVICE_INACTIVE\n", "RETRY_READINESS"),
+            (3, b"CLOUD_INIT_DONE\nCLOUD_INIT_READINESS ssh=ACTIVE boot_finished=MISSING "
+             b"ready_marker=READY failed=BOOT_FINISHED_MISSING\n", "RETRY_READINESS"),
+            (3, b"CLOUD_INIT_DONE\nCLOUD_INIT_READINESS ssh=ACTIVE boot_finished=PRESENT "
+             b"ready_marker=MISSING failed=READY_MARKER_MISSING\n", "RETRY_READINESS"),
+            (3, b"CLOUD_INIT_DONE\nCLOUD_INIT_READINESS ssh=ACTIVE boot_finished=PRESENT "
+             b"ready_marker=READY failed=NONE\n", "FAIL"),
         )
         for return_code, output, expected in cases:
             with self.subTest(return_code=return_code, output=output[:32]):
                 self.assertEqual(
                     ci_cloud_init_status.classify_probe_result(return_code, output), expected)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            probe_log = pathlib.Path(temporary) / "ssh-probe.log"
+            probe_log.write_bytes(f"CLOUD_INIT_FAILED\n{failed}\n".encode())
+            propagated = subprocess.run(
+                [sys.executable, "-I", str(CI_CLOUD_INIT_STATUS_PATH),
+                 "--classify-probe", "42", str(probe_log)],
+                check=False, capture_output=True, text=True, timeout=5)
+            self.assertEqual((propagated.returncode, propagated.stdout),
+                             (0, "CLOUD_INIT_FAILED\n"))
+            self.assertNotIn("must-not-leak", probe_log.read_text())
+
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        self.assertIn('"$guest_readiness_command" "$attempt_timeout" "$tmp/readiness.log" >/dev/null',
+                      stage)
+        self.assertIn('--classify-probe "$last_ssh_rc" "$tmp/readiness.log"', stage)
+        self.assertIn("RETRY_RUNNING) last_ssh_rc=cloud-init-running", stage)
+        self.assertIn("RETRY_SSH_TRANSPORT) last_ssh_rc=ssh-transport-unavailable", stage)
 
     def test_transient_guest_substage_markers_and_progress_are_bounded(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
@@ -1093,6 +1417,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         unit = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
         self.assertIn("ProtectHome=tmpfs", unit)
         self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root", unit)
         self.assertIn(
             "RuntimeDirectory=little-mester-vm-workspace little-mester-vm-workspace-share "
             "little-mester-vm-workspace-staging", unit)
@@ -1176,7 +1501,9 @@ class HostedSystemUnitTests(unittest.TestCase):
             "TimeoutStartSec=45s",
             "ExecStartPost=", "NoExecPaths=/", "ExecPaths=/usr/bin /usr/lib",
             "PrivateTmp=yes", "ProtectHome=tmpfs", "ProtectSystem=strict",
-            "ProtectControlGroups=yes", "ReadWritePaths=/run/little-mester-vm-workspace-share",
+            "ProtectControlGroups=yes",
+            "BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root",
+            "ReadWritePaths=/run/little-mester-vm-workspace-share",
             "PartOf=little-mester-vm.service", "Before=little-mester-vm.service",
         ):
             self.assertIn(directive, template)

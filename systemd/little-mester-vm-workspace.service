@@ -30,5 +30,6 @@ ExecPaths=/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64
 PrivateTmp=yes
 ProtectHome=tmpfs
 ProtectSystem=strict
+BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root
 ProtectControlGroups=yes
 ReadWritePaths=/run/little-mester-vm-workspace-share /run/little-mester-vm-workspace /run/little-mester-vm-workspace-staging /etc/little-mester-vm/code-update.lock

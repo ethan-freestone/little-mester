@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-09T12:03:56.305Z",
+  "updated_at": "2026-12-09T14:19:19.429Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -159,7 +159,10 @@
       "tests/ci-kvm-profile.py and tests/ci-kvm-system-unit.test.py: hosted profile qualification retains only the production workspace route and asserts retired experiment paths are absent.",
       "tests/vm-system-workspace.test.py — fixed runtime-root verification substages, preserved OSError errno, and redacted diagnostic records.",
       "tests/ci-kvm-cloud-init-status.py with tests/ci-kvm-system-unit.test.py — production-parity JSON contract, clean completion, coherent-running retry, failure handling, bounded output, and safe embedded command.",
-      "tests/ci-kvm-cloud-init-status.py::classify_probe_result and tests/ci-kvm-system-unit.test.py — boot attempt marker/exit-code and transport classification."
+      "tests/ci-kvm-cloud-init-status.py::classify_probe_result and tests/ci-kvm-system-unit.test.py — boot attempt marker/exit-code and transport classification.",
+      "tests/vm-system-workspace.test.py: assert the systemd-pinned runtime root is verified ST_RDONLY without a custom self-bind.",
+      "tests/ci-kvm-system-unit.test.py: regress cloud-init fixed-enum diagnostics, failed readiness predicates, and unchanged strict acceptance/retry gates.",
+      "tests/ci-kvm-profile-diagnostics.test.py: regress independent ExecStart/ExecStartPost outcomes and safe, invocation-scoped readiness/daemon failure classes."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -234,7 +237,10 @@
       "Transient cloud-init readiness accepts only return-code-zero done/done with empty errors and recoverable_errors, retries coherent not-started/running, and fails closed on error/degraded/malformed states.",
       "Transient boot retries only an exact coherent-running result, clean-done guest predicates that remain pending, or recognized retryable SSH transport errors; missing markers, mismatched/unexpected codes, timeouts, host-key and authentication failures fail closed.",
       "Mixed SSH output containing a host-key/authentication failure plus a retryable connection-close/reset string fails rather than being retried.",
-      "SSH authentication diagnostics, including too many authentication failures, take precedence over mixed retryable connection-close/reset text."
+      "SSH authentication diagnostics, including too many authentication failures, take precedence over mixed retryable connection-close/reset text.",
+      "python3 tests/vm-system-workspace.test.py — 94 passed; python3 tests/vm-profile-control.test.py — 171 passed, 5 skipped.",
+      "python3 tests/ci-kvm-system-unit.test.py — 127 passed; python3 tests/ci-kvm-profile-diagnostics.test.py — 52 passed.",
+      "scripts/validate --serial — PASS on candidate; local validation only, hosted KVM qualification pending."
     ]
   },
   "models_used": [],
@@ -338,6 +344,26 @@
       "timestamp": "2026-12-09T12:03:56.305Z",
       "author": "cli",
       "body": "Final Sol Medium exact-diff review: APPROVE. The last mixed-output case (Too many authentication failures plus Connection closed by) is classified fatal and covered by a regression. scripts/validate --serial passed on this exact tree on 2026-12-09; focused transient system-unit suite passed 126 tests and workspace suite passed 94 tests. This is source/evidence review only, not hosted KVM qualification. No workflow was published, dispatched, or rerun."
+    },
+    {
+      "timestamp": "2026-12-09T12:14:31.553Z",
+      "author": "cli",
+      "body": "Hosted run 48298242941 (run 379, PR #25) for candidate b60f4dec259a2dcf35871200ce64f8dfee8a40c0 completed FAILURE. Ticket system validation, CLI/TUI, TypeScript, code quality, namespace diagnostics, and VM unit/contract jobs passed. Failed: transient guest provisioning/SSH readiness; generated workspace-service qualification without QEMU; named-profile install/KVM/SSH/shutdown wrapper; default production-systemd-VM wrapper. Subsequent guest stages were skipped. Public REST annotations report only exit 1; they do not expose the first causal log line or root predicate. Run produced vm-workspace-service-diagnostics-48298242941-1 and vm-profile-failure-diagnostics-48298242941-1 (7-day retention). Logs require sign-in and artifact downloads returned 401 in this session, so exact payloads were not inspected. No root cause or hosted qualification is claimed. Sol Medium assessment: retrieve existing failed-step logs and both artifacts before any code change/rerun; investigate workspace-service evidence first because that job does not use QEMU, and keep transient readiness separate absent evidence linking it. Preserve systemd/AppArmor/read-only/self-bind/restricted-proc/upstream virtiofsd confinement; no policy relaxation."
+    },
+    {
+      "timestamp": "2026-12-09T12:37:55.435Z",
+      "author": "cli",
+      "body": "Authenticated read-only inspection of run 48298242941 logs/artifacts completed; token was not printed and downloads used temporary storage with cross-host Authorization stripped. New precise evidence: default production log reports workspace_diagnostic_v1 stage=verify-runtime-root-readonly syscall=verify errno=null error=none, after the self-bind check. This means statvfs returned but ST_RDONLY was clear; it does not prove writes were possible or why the flag was absent. Effective unit properties still show ProtectSystem=strict. The default start also reports a failed dependency job; guest_readiness_ssh is a wrapper label, not proof guest SSH/QEMU was reached. No-QEMU workspace-service and profile KVM jobs both fail at profile_workspace_unit_only_start; profile unit ExecStart=1 and socket-ready ExecStartPost=2. Profile diagnostics contain records=0, malformed=0, ignored=9, so do not link to the default predicate absent evidence. Transient guest serial shows provisioning stages completed, KVM_GUEST_PROVISION_DONE exit=0, SSH active/listening, IPv4/default route and pinned host key; remote cloud-init checker returned CLOUD_INIT_FAILED. Raw status JSON/return branch was not logged, so clean cloud-init completion was not established and the exact rejected condition remains unknown. Sol Medium reviewed the interpretation: keep paths separate, investigate default pre/post-self-bind mount facts; profile diagnostics gap; bounded fixed-enum cloud-init outcome reason only if existing evidence cannot recover the status result. No policy relaxation, root cause beyond these observations, or hosted acceptance is claimed. No code change/rerun made."
+    },
+    {
+      "timestamp": "2026-12-09T12:40:09.251Z",
+      "author": "cli",
+      "body": "Correction/follow-up to the prior run comment: after the owner supplied the existing read-only GH_TOKEN, authenticated REST access was verified and failed-step logs plus both bounded artifacts were selectively inspected. Exact default-path finding: stage verify-runtime-root-readonly with errno=null/error=none means statvfs succeeded but ST_RDONLY was absent on the checked runtime-root mount after the self-bind. Effective unit properties show ProtectSystem=strict, but this does not establish the mount flags at that later point; it does not prove writes were possible. Upstream Linux mount(2) documentation says MS_BIND ignores other flags and uses the underlying mount options, while MS_REMOUNT|MS_BIND|MS_RDONLY changes per-mount flags; the prior EPERM is consistent with locked-mount refusal but does not establish the before-bind state. Next discriminating evidence is bounded same-process/same-namespace pre/post-bind statvfs plus selected mountinfo facts (mount/parent IDs, per-mount and superblock ro/rw, propagation) and root identity. Transient guest’s serial proves provision script exit=0, its listed stages ended, SSH service/network/host-key readiness were present; checker’s fixed CLOUD_INIT_FAILED does not reveal whether status CLI returned nonzero, JSON/state/errors were unacceptable, or retrieval/parsing failed. Keep all three branches separate. Sol Medium says wait on behavioral patch until existing evidence review is exhausted; if still unresolved, add diagnostic-only fixed enums/selected mount facts, without weakening checks. No fix, workflow action, or hosted qualification."
+    },
+    {
+      "timestamp": "2026-12-09T14:19:19.427Z",
+      "author": "cli",
+      "body": "2026-12-09 implementation follow-up: default and current named-profile workspace units now use systemd BindReadOnlyPaths for the pinned virtiofs runtime root. Removed only the redundant helper self-bind; private mount namespace/propagation, ST_RDONLY fail-closed verification, identity/digest checks, restricted proc and verified workspace mounts, and upstream virtiofsd confinement remain. Cloud-init failures now report numeric/fixed-enum command and state classifications plus each failed readiness predicate without raw JSON/stderr; named-profile artifacts separately report bounded ExecStart/ExecStartPost outcomes and scoped, safe daemon/readiness classes. Focused suites and scripts/validate --serial pass locally. Sol Medium exact-diff review APPROVE. This is source/local evidence only: run 48298242941 remains unqualified and no hosted startup/vertical-slice result is claimed; no workflow was dispatched or rerun."
     }
   ]
 }

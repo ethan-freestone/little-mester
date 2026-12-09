@@ -806,6 +806,17 @@ stage_remaining=$((stage_deadline - SECONDS))
 next_progress=$((SECONDS + 15))
 next_serial_tail=$((SECONDS + 30))
 last_ssh_rc=not-attempted
+guest_readiness_command="$guest_cloud_init_status_command; guest_cloud_init_rc=\$?; \
+if systemctl is-active --quiet ssh.service 2>/dev/null; then guest_ssh=ACTIVE; else guest_ssh=INACTIVE; fi; \
+if test -f /var/lib/cloud/instance/boot-finished; then guest_boot_finished=PRESENT; else guest_boot_finished=MISSING; fi; \
+if test \"\$(cat /var/tmp/lm-kvm-trial-ready 2>/dev/null)\" = ready; then guest_ready_marker=READY; else guest_ready_marker=MISSING; fi; \
+guest_failed=''; \
+if [ \"\$guest_ssh\" = INACTIVE ]; then guest_failed=SSH_SERVICE_INACTIVE; fi; \
+if [ \"\$guest_boot_finished\" = MISSING ]; then if [ -n \"\$guest_failed\" ]; then guest_failed=\"\$guest_failed,BOOT_FINISHED_MISSING\"; else guest_failed=BOOT_FINISHED_MISSING; fi; fi; \
+if [ \"\$guest_ready_marker\" = MISSING ]; then if [ -n \"\$guest_failed\" ]; then guest_failed=\"\$guest_failed,READY_MARKER_MISSING\"; else guest_failed=READY_MARKER_MISSING; fi; fi; \
+if [ -n \"\$guest_failed\" ]; then printf 'CLOUD_INIT_READINESS ssh=%s boot_finished=%s ready_marker=%s failed=%s\\n' \"\$guest_ssh\" \"\$guest_boot_finished\" \"\$guest_ready_marker\" \"\$guest_failed\"; fi; \
+if [ \"\$guest_cloud_init_rc\" -ne 0 ]; then exit \"\$guest_cloud_init_rc\"; fi; \
+if [ -n \"\$guest_failed\" ]; then exit 3; fi"
 while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   qemu_identity_matches || fail 'test-owned QEMU process exited or changed identity before guest readiness'
   qemu_state="$(process_state "$qemu_pid")"
@@ -848,8 +859,7 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   if [[ -s "$known_hosts" ]]; then
     : >"$tmp/readiness.log"
     if ssh_guest \
-        "$guest_cloud_init_status_command && systemctl is-active --quiet ssh.service && test -f /var/lib/cloud/instance/boot-finished && test \"\$(cat /var/tmp/lm-kvm-trial-ready)\" = ready" \
-        "$attempt_timeout" "$tmp/readiness.log"; then
+        "$guest_readiness_command" "$attempt_timeout" "$tmp/readiness.log" >/dev/null; then
       ready=1
       break
     else

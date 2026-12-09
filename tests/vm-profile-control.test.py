@@ -1456,7 +1456,9 @@ server.close()
         self.assertIn("NoNewPrivileges=yes\n", unit)
         self.assertIn(f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}\n", unit)
         for retained_policy in (
-                "ProtectHome=yes", "ProtectSystem=strict", "ProtectKernelTunables=yes",
+                "ProtectHome=yes", "ProtectSystem=strict",
+                f"BindReadOnlyPaths={CONTROL.PROFILE_VIRTIOFS_ROOT}",
+                "ProtectKernelTunables=yes",
                 "ProtectKernelModules=yes", "ProtectControlGroups=yes",
                 "RestrictSUIDSGID=yes", "LockPersonality=yes",
                 "RestrictAddressFamilies=AF_UNIX", "DevicePolicy=closed",
@@ -1471,7 +1473,6 @@ server.close()
         self.assertIn("ExecStartPost=/usr/bin/python3 -B -I "
                       f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
         self.assertNotIn("TemporaryFileSystem=/proc/sys/fs", unit)
-        self.assertNotIn("BindReadOnlyPaths=", unit)
         self.assertNotIn("/dev/nr_open", unit)
         self.assertNotIn("/etc/login.defs", unit)
         self.assertNotIn("PrivatePIDs=", unit)

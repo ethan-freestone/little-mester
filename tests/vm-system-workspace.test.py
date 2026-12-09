@@ -575,7 +575,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             def make_mount_tree_private(self):
                 self.events.append("private-propagation")
 
-            def bind_native_runtime_root_readonly(self):
+            def verify_native_runtime_root_readonly(self):
                 self.events.append("pinned-root-readonly")
 
             def bind_restricted_proc_view(self):
@@ -624,7 +624,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             bootstrap_step="bind-restricted-proc-view"))
         verify.assert_called_once_with()
 
-    def test_pinned_runtime_root_is_bound_and_verified_readonly(self):
+    def test_systemd_pinned_runtime_root_is_verified_readonly_without_custom_mount(self):
         directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
         events = []
         operations = workspace.BootstrapOperations()
@@ -633,15 +633,13 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
               mock.patch.object(workspace, "_mount",
                                 side_effect=lambda *args, **kwargs: events.append((args, kwargs))),
               mock.patch.object(workspace.os, "statvfs",
-                                return_value=SimpleNamespace(f_flag=os.ST_RDONLY))):
-            operations.bind_native_runtime_root_readonly()
+                                return_value=SimpleNamespace(f_flag=os.ST_RDONLY)) as statvfs):
+            operations.verify_native_runtime_root_readonly()
 
-        self.assertEqual(events, [
-            ((str(workspace.RUNTIME_ROOT), workspace.RUNTIME_ROOT, None, 4096),
-             {"bootstrap_step": "bind-pinned-runtime-root"}),
-        ])
+        self.assertEqual(events, [])
+        statvfs.assert_called_once_with(workspace.RUNTIME_ROOT)
 
-    def test_pinned_runtime_root_refuses_a_writable_inherited_mount(self):
+    def test_systemd_pinned_runtime_root_refuses_a_writable_mount(self):
         directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
         events = []
         operations = workspace.BootstrapOperations()
@@ -653,10 +651,9 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                                 return_value=SimpleNamespace(f_flag=0))):
             with self.assertRaisesRegex(workspace._WorkspaceBootstrapFailure,
                                         "pinned runtime root is not read-only"):
-                operations.bind_native_runtime_root_readonly()
+                operations.verify_native_runtime_root_readonly()
 
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0][1], {"bootstrap_step": "bind-pinned-runtime-root"})
+        self.assertEqual(events, [])
 
     def test_runtime_root_mount_target_failures_have_fixed_substages_and_errno(self):
         cases = (
@@ -675,7 +672,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                     mock.patch.object(workspace.os, "lstat", side_effect=lstat), \
                     mock.patch.object(workspace.os, "listdir", return_value=[]):
                 with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
-                    workspace.BootstrapOperations().bind_native_runtime_root_readonly()
+                    workspace.BootstrapOperations().verify_native_runtime_root_readonly()
             self.assertEqual(caught.exception.stage, expected_stage)
             self.assertEqual(caught.exception.operation, "verify")
             self.assertEqual(caught.exception.failure_errno, errno.EACCES)
@@ -697,7 +694,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
               mock.patch.object(workspace.os, "statvfs",
                                 side_effect=OSError(errno.EIO, "private mount"))):
             with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
-                workspace.BootstrapOperations().bind_native_runtime_root_readonly()
+                workspace.BootstrapOperations().verify_native_runtime_root_readonly()
 
         self.assertEqual(caught.exception.stage, "verify-runtime-root-readonly")
         self.assertEqual(caught.exception.failure_errno, errno.EIO)

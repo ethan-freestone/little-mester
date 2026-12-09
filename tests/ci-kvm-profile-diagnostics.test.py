@@ -316,6 +316,10 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         return (
             f"Id={instance.vm_unit}\nInvocationID={'a' * 32}\n"
             f"Id={instance.workspace_unit}\nInvocationID={cls.INVOCATION_ID}\n"
+            "ExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -B -I ; "
+            "code=exited ; status=1/FAILURE }\n"
+            "ExecStartPost={ path=/usr/libexec/profile-control ; argv[]=profile-control "
+            "service workspace-socket-ready ; code=exited ; status=2/FAILURE }\n"
             "ActiveState=failed\nProtectKernelTunables=yes\n")
 
     @staticmethod
@@ -570,6 +574,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("profile-unit-properties", text)
         self.assertIn("ActiveState=failed", text)
         self.assertIn("ProtectKernelTunables=yes", text)
+        self.assertIn("workspace_exec_start_outcome=state=available commands=1 "
+                      "outcome[1]=code=exited status=1", text)
+        self.assertIn("workspace_exec_start_post_outcome=state=available commands=1 "
+                      "outcome[1]=code=exited status=2", text)
+        self.assertNotIn("ExecStart={", text)
+        self.assertNotIn("argv[]=", text)
         self.assertNotIn("profile-journal-and-serial", text)
         self.assertNotIn("profile-journal-structured", text)
         self.assertNotIn("profile-unit-status", text)
@@ -579,6 +589,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
         self.assertIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", artifact_text)
         for diagnostic_text in (text, artifact_text):
+            self.assertIn("workspace_exec_start_outcome=state=available commands=1 "
+                          "outcome[1]=code=exited status=1", diagnostic_text)
+            self.assertIn("workspace_exec_start_post_outcome=state=available commands=1 "
+                          "outcome[1]=code=exited status=2", diagnostic_text)
+            self.assertNotIn("ExecStart={", diagnostic_text)
+            self.assertNotIn("argv[]=", diagnostic_text)
             self.assertEqual(
                 diagnostic_text.count("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)"),
                 1)
@@ -799,6 +815,152 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertNotIn("workspaces/private/client", summary)
         self.assertNotIn("ignore stale invocation", summary)
         self.assertNotIn("ignore foreign message", summary)
+
+    def test_workspace_exec_start_outcomes_are_independent_and_unit_scoped(self):
+        instance = self.profile_instance()
+        properties = (
+            f"Id={instance.vm_unit}\nInvocationID={'a' * 32}\n"
+            "ExecStart={ path=/private/vm/command ; code=exited ; status=99 }\n"
+            f"Id={instance.workspace_unit}\nInvocationID={self.INVOCATION_ID}\n"
+            "ExecStart={ path=/private/daemon ; argv[]=/private/daemon --secret=value ; "
+            "code=exited ; status=1/FAILURE }\n"
+            "ExecStartPost={ path=/private/readiness ; argv[]=/private/readiness ; "
+            "code=exited ; status=2/FAILURE }\n"
+            "Id=little-mester-vm-profile-ffffffffffff-workspace.service\n"
+            f"InvocationID={'c' * 32}\n"
+            "ExecStart={ path=/private/other ; code=killed ; status=9/SIGKILL }\n")
+
+        summaries = PROFILE.workspace_unit_exec_outcome_summaries(
+            properties, instance.workspace_unit, self.INVOCATION_ID)
+
+        self.assertEqual(summaries, [
+            "workspace_exec_start_outcome=state=available commands=1 "
+            "outcome[1]=code=exited status=1",
+            "workspace_exec_start_post_outcome=state=available commands=1 "
+            "outcome[1]=code=exited status=2",
+        ])
+        self.assertNotIn("/private", "\n".join(summaries))
+        self.assertNotIn("secret", "\n".join(summaries))
+
+        multiple = properties.replace(
+            "status=1/FAILURE }\nExecStartPost=",
+            "status=1/FAILURE } ; { path=/private/second ; code=killed ; "
+            "status=9/SIGKILL }\nExecStartPost=")
+        multiple_summaries = PROFILE.workspace_unit_exec_outcome_summaries(
+            multiple, instance.workspace_unit, self.INVOCATION_ID)
+        self.assertIn("commands=2 outcome[1]=code=exited status=1 "
+                      "outcome[2]=code=killed status=9", multiple_summaries[0])
+
+        wrong_invocation = PROFILE.workspace_unit_exec_outcome_summaries(
+            properties, instance.workspace_unit, "d" * 32)
+        self.assertTrue(all("state=unavailable reason=invocation-mismatch" in line
+                            for line in wrong_invocation))
+
+    def test_workspace_exec_outcomes_report_missing_and_malformed_properties_safely(self):
+        missing = PROFILE.workspace_unit_exec_outcome_summaries(
+            f"Id={self.WORKSPACE_UNIT}\nInvocationID={self.INVOCATION_ID}\n",
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertTrue(all("state=unavailable reason=property-missing" in line
+                            for line in missing))
+
+        malformed = PROFILE.workspace_unit_exec_outcome_summaries(
+            f"Id={self.WORKSPACE_UNIT}\nInvocationID={self.INVOCATION_ID}\n"
+            "ExecStart={ path=/private/daemon ; code=private-code ; status=secret }\n"
+            "ExecStartPost={ path=/private/ready ; code=exited ; status=999 }\n",
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+        self.assertTrue(all("state=unavailable reason=malformed-properties" in line
+                            for line in malformed))
+        self.assertNotIn("private", "\n".join(malformed))
+        self.assertNotIn("secret", "\n".join(malformed))
+
+        unavailable = PROFILE.workspace_unit_exec_outcome_summaries(
+            "", self.WORKSPACE_UNIT, None, returncode=None)
+        self.assertTrue(all("state=unavailable reason=property-query-unavailable" in line
+                            for line in unavailable))
+
+        unscoped = PROFILE.workspace_unit_exec_outcome_summaries(
+            f"Id={self.WORKSPACE_UNIT}\n"
+            "ExecStart={ path=/private/daemon ; code=exited ; status=1 }\n"
+            "ExecStartPost={ path=/private/ready ; code=exited ; status=2 }\n",
+            self.WORKSPACE_UNIT, None)
+        self.assertEqual(unscoped, [
+            "workspace_exec_start_outcome=state=available commands=1 "
+            "outcome[1]=code=exited status=1",
+            "workspace_exec_start_post_outcome=state=available commands=1 "
+            "outcome[1]=code=exited status=2",
+        ])
+
+    def test_profile_readiness_refusal_survives_without_bootstrap_record(self):
+        record = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": ("REFUSED: workspace daemon did not prove confinement or native "
+                        "accept-loop readiness for /private/workspace as private-user"),
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("records=0 malformed=0 ignored=1", summary)
+        self.assertIn("profile_control_refusal reason=daemon-readiness-unproven", summary)
+        self.assertNotIn("failure[1]", summary)
+        self.assertNotIn("/private", summary)
+        self.assertNotIn("private-user", summary)
+        self.assertNotIn("REFUSED:", summary)
+
+    def test_scoped_daemon_error_is_classified_without_message_or_private_path(self):
+        record = {
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "_COMM": "virtiofsd",
+            "SYSLOG_IDENTIFIER": "virtiofsd",
+            "_EXE": "/private/runtime/usr/bin/virtiofsd",
+            "PRIORITY": "3",
+            "_EXIT_STATUS": "2",
+            "MESSAGE": ("virtiofsd: failed to open /private/workspace/secret: "
+                        "Permission denied"),
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            json.dumps(record), self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("daemon_error daemon=virtiofsd class=permission priority=3 status=2",
+                      summary)
+        self.assertNotIn("/private", summary)
+        self.assertNotIn("secret", summary)
+        self.assertNotIn("Permission denied", summary)
+        self.assertNotIn('"MESSAGE"', summary)
+
+    def test_unknown_daemon_error_is_unclassified_and_wrong_scope_is_excluded(self):
+        daemon_identity = {
+            "_COMM": "virtiofsd", "SYSLOG_IDENTIFIER": "virtiofsd",
+            "_EXE": "/private/runtime/usr/bin/virtiofsd", "PRIORITY": 3,
+        }
+        unknown = {
+            **daemon_identity,
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "new daemon failure involving /private/credential",
+        }
+        wrong_unit = {
+            **daemon_identity,
+            "_SYSTEMD_UNIT": "unrelated.service",
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": "permission denied at /private/wrong-unit",
+        }
+        wrong_invocation = {
+            **daemon_identity,
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": "c" * 32,
+            "MESSAGE": "permission denied at /private/stale-invocation",
+        }
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record)
+                     for record in (unknown, wrong_unit, wrong_invocation)),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        self.assertIn("daemon_error daemon=virtiofsd class=unclassified priority=3", summary)
+        self.assertEqual(summary.count("daemon_error"), 1)
+        for private_value in ("/private", "wrong-unit", "stale-invocation", "credential"):
+            self.assertNotIn(private_value, summary)
 
     def test_workspace_diagnostic_contract_reports_hosted_root_and_causal_release(self):
         namespace_failure = {

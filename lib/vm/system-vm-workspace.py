@@ -1574,8 +1574,8 @@ class BootstrapOperations:
         _mount(None, pathlib.Path("/"), None, 16384 | 262144,
                bootstrap_step="make-mount-tree-private")  # MS_REC|MS_PRIVATE
 
-    def bind_native_runtime_root_readonly(self) -> None:
-        """Pin the already-verified root in this private namespace, read-only."""
+    def verify_native_runtime_root_readonly(self) -> None:
+        """Verify systemd's read-only runtime-root bind in the private namespace."""
         for target, stage in (
                 (RUNTIME_PROC, "verify-runtime-proc-target"),
                 (RUNTIME_WORKSPACE, "verify-runtime-workspace-target")):
@@ -1591,8 +1591,6 @@ class BootstrapOperations:
                 raise _WorkspaceBootstrapFailure(
                     "pinned runtime root mount target is not an empty directory",
                     stage=stage, operation="verify")
-        _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
-               bootstrap_step="bind-pinned-runtime-root")  # MS_BIND
         try:
             read_only = bool(os.statvfs(RUNTIME_ROOT).f_flag & os.ST_RDONLY)
         except OSError as error:
@@ -2395,7 +2393,7 @@ def _prepare_native_runtime_root(*, shared_dir: pathlib.Path, device: int, inode
     operations = operations or BootstrapOperations()
     operations.create_native_mount_namespace()
     operations.make_mount_tree_private()
-    operations.bind_native_runtime_root_readonly()
+    operations.verify_native_runtime_root_readonly()
     # Upstream 1.13.2 opens /proc/self before mounting its own procfs, so expose
     # only the service's inherited proc mount tree, including its read-only
     # systemd masks. The namespace sandbox then installs its own procfs.
