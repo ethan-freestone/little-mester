@@ -2230,119 +2230,6 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
     raise Refused("unsupported profile unit renderer role")
 
 
-def candidate_workspace_unit(instance) -> str:
-    """Return the fixed, distinct systemd identity reserved for hosted recipe coverage."""
-    if (instance.kind != "profile"
-            or not re.fullmatch(
-                r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service",
-                instance.workspace_unit)):
-        raise Refused("candidate workspace recipe requires a generated profile unit")
-    return instance.workspace_unit.removesuffix("-workspace.service") + "-workspace-candidate.service"
-
-
-def _expected_candidate_workspace_unit_text(instance) -> bytes:
-    """Use the production workspace hardening with only the fixed candidate route."""
-    production = _expected_unit_text(instance, role="workspace").decode("ascii")
-    production_stem = instance.workspace_unit.removesuffix(".service")
-    candidate_unit = candidate_workspace_unit(instance)
-    candidate_stem = candidate_unit.removesuffix(".service")
-    expected_start = (
-        f"ExecStart=/usr/bin/python3 -B -I {FIXED_HELPER} "
-        f"service workspace {instance.name}\n")
-    candidate_start = (
-        f"ExecStart=/usr/bin/python3 -B -I {FIXED_HELPER} "
-        f"service workspace-candidate {instance.name} {candidate_unit}\n")
-    if production.count(expected_start) != 1:
-        raise Refused("production workspace unit has no unique fixed bootstrap command")
-    rendered = production.replace(
-        f"Description=Little Mester workspace export for profile {instance.name}\n",
-        f"Description=Little Mester candidate-order workspace export for profile {instance.name}\n",
-        1)
-    rendered = rendered.replace(
-        f"RuntimeDirectory={production_stem}-staging\n",
-        f"RuntimeDirectory={candidate_stem}-staging\n", 1)
-    production_mode = "RuntimeDirectoryMode=0700\n"
-    if rendered.count(production_mode) != 1:
-        raise Refused("production workspace unit has no unique RuntimeDirectory mode")
-    rendered = rendered.replace(production_mode, "RuntimeDirectoryMode=0711\n", 1)
-    production_staging_path = f"/run/{production_stem}-staging"
-    if rendered.count(production_staging_path) != 1:
-        raise Refused("production workspace unit has no unique staging write allowance")
-    rendered = rendered.replace(
-        production_staging_path, f"/run/{candidate_stem}-staging", 1)
-    rendered = rendered.replace(expected_start, candidate_start, 1)
-    production_ready = (
-        f"ExecStartPost=/usr/bin/python3 -B -I {FIXED_HELPER} "
-        f"service workspace-socket-ready {instance.name}\n")
-    candidate_ready = (
-        f"ExecStartPost=/usr/bin/python3 -B -I {FIXED_HELPER} "
-        f"service workspace-candidate-ready {instance.name} {candidate_unit}\n")
-    if rendered.count(production_ready) != 1:
-        raise Refused("production workspace unit has no unique fixed readiness command")
-    rendered = rendered.replace(production_ready, candidate_ready, 1)
-    bind_dropin = _expected_workspace_dropin(instance).decode("ascii").splitlines()
-    if not bind_dropin or bind_dropin[0] != "[Service]":
-        raise Refused("production workspace bind configuration is malformed")
-    rendered += "".join(line + "\n" for line in bind_dropin[1:])
-    return rendered.encode("ascii")
-
-
-def _verify_candidate_workspace_unit_policy(unit: str, instance) -> None:
-    capability_names = _workspace_policy(instance).BOOTSTRAP_CAP_NAMES
-    properties = (
-        "Type,NotifyAccess,User,Group,SupplementaryGroups,PrivateUsers,"
-        "NoNewPrivileges,CapabilityBoundingSet,AmbientCapabilities,"
-        "ProtectKernelTunables,ProtectKernelModules,ProtectControlGroups,"
-        "ProtectHome,ProtectSystem,RestrictSUIDSGID,LockPersonality,"
-        "RestrictAddressFamilies,DevicePolicy,DeviceAllow,UMask,BindPaths,"
-        "ReadWritePaths,RuntimeDirectory,RuntimeDirectoryMode")
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "show", "--no-pager",
-         f"--property={properties}", unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=5, check=False)
-    observed = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    expected = {
-        "Type": "notify", "NotifyAccess": "all", "User": "",
-        "SupplementaryGroups": "", "NoNewPrivileges": "yes",
-        "AmbientCapabilities": "", "ProtectKernelTunables": "yes",
-        "ProtectKernelModules": "yes", "ProtectControlGroups": "yes",
-        "ProtectHome": "yes", "ProtectSystem": "strict",
-        "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
-        "RestrictAddressFamilies": "AF_UNIX", "DevicePolicy": "closed",
-        "DeviceAllow": "/dev/null r", "UMask": "0007",
-    }
-    if (result.returncode
-            or any(observed.get(key) != value for key, value in expected.items())
-            or observed.get("Group", "") not in ("", "root", "0")
-            or observed.get("PrivateUsers") not in ("no", "false")
-            or set(observed.get("CapabilityBoundingSet", "").upper().split())
-            != set(capability_names.split())):
-        raise Refused("candidate workspace unit does not retain production hardening")
-    production = subprocess.run(
-        ["/usr/bin/systemctl", "show", "--no-pager",
-         "--property=BindPaths,ReadWritePaths,RuntimeDirectory,RuntimeDirectoryMode",
-         instance.workspace_unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=5, check=False)
-    production_observed = dict(
-        line.split("=", 1) for line in production.stdout.splitlines() if "=" in line)
-    production_stem = instance.workspace_unit.removesuffix(".service")
-    candidate_stem = unit.removesuffix(".service")
-    production_staging_path = f"/run/{production_stem}-staging"
-    production_read_write = production_observed.get("ReadWritePaths", "")
-    if (production.returncode
-            or observed.get("BindPaths") != production_observed.get("BindPaths")
-            or production_observed.get("RuntimeDirectory") != production_stem + "-staging"
-            or observed.get("RuntimeDirectory") != candidate_stem + "-staging"
-            or production_observed.get("RuntimeDirectoryMode") != "0700"
-            or observed.get("RuntimeDirectoryMode") != "0711"
-            or production_read_write.count(production_staging_path) != 1
-            or observed.get("ReadWritePaths") != production_read_write.replace(
-                production_staging_path, f"/run/{candidate_stem}-staging", 1)):
-        raise Refused("candidate workspace bind or staging policy differs from production")
-
-
 def _expected_workspace_dropin(instance) -> bytes:
     if (instance.kind != "profile" or instance.workspace_path is None
             or instance.workspace_device is None or instance.workspace_inode is None):
@@ -2406,7 +2293,7 @@ def _verify_profile_virtiofs_root() -> None:
         raise Refused(str(error)) from error
 
 
-def _service_workspace_ordered(name: str, *, order, unit: str | None = None) -> None:
+def _service_workspace(name: str) -> None:
     if os.geteuid() != 0:
         raise Refused("profile workspace preflight requires its fixed systemd service")
     maintenance_fd = _take_maintenance_lock(exclusive=False)
@@ -2424,20 +2311,6 @@ def _service_workspace_ordered(name: str, *, order, unit: str | None = None) -> 
         _verify_profile_virtiofs_root()
         _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
         policy = _workspace_policy(instance)
-        try:
-            order = policy.BootstrapOrder(order)
-        except (TypeError, ValueError) as error:
-            raise Refused("workspace bootstrap order is not a reviewed recipe") from error
-        if unit is None:
-            unit = instance.workspace_unit
-            if order is not policy.BootstrapOrder.PRODUCTION:
-                raise Refused("non-production workspace order has no candidate unit identity")
-        else:
-            if (order is not policy.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE
-                    or unit != candidate_workspace_unit(instance)):
-                raise Refused("candidate workspace unit identity is outside its fixed profile")
-            _verify_unit_bytes(unit, _expected_candidate_workspace_unit_text(instance))
-            _verify_candidate_workspace_unit_policy(unit, instance)
         _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
         try:
             policy.verify_profile_share(
@@ -2456,17 +2329,14 @@ def _service_workspace_ordered(name: str, *, order, unit: str | None = None) -> 
                 or not runtime_mount.get("is_exact_mountpoint")):
             raise Refused("profile socket-directory bind differs from its protected identity")
         try:
-            candidate_staging_root = (
-                pathlib.Path("/run") / (unit.removesuffix(".service") + "-staging")
-                if order is policy.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE else None)
             policy.bootstrap_workspace(
-                shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
+                shared_dir=pathlib.Path("/workspace"),
+                socket_dir=pathlib.Path("/run/profile"),
                 owner_uid=instance.owner_uid, socket_uid=instance.owner_uid,
-                socket_gid=instance.vm_gid,
-                service_name=instance.workspace_user,
-                device=mapping["workspace"]["device"], inode=mapping["workspace"]["inode"],
-                lock_fds=(maintenance_fd, code_fd, sha_fd), unit=unit, order=order,
-                candidate_staging_root=candidate_staging_root)
+                socket_gid=instance.vm_gid, service_name=instance.workspace_user,
+                device=mapping["workspace"]["device"],
+                inode=mapping["workspace"]["inode"],
+                lock_fds=(maintenance_fd, code_fd, sha_fd), unit=instance.workspace_unit)
         except policy.Refused as error:
             raise Refused(str(error)) from error
     finally:
@@ -2475,38 +2345,6 @@ def _service_workspace_ordered(name: str, *, order, unit: str | None = None) -> 
         if sha_fd is not None:
             os.close(sha_fd)
         os.close(maintenance_fd)
-
-
-def _service_workspace(name: str) -> None:
-    _service_workspace_ordered(name, order="production")
-
-
-def _service_workspace_candidate(name: str, unit: str) -> None:
-    _service_workspace_ordered(
-        name, order="pid-mount-first-candidate", unit=unit)
-
-
-def _service_workspace_candidate_ready(name: str, unit: str) -> None:
-    if os.geteuid() != 0:
-        raise Refused("candidate workspace readiness requires its fixed root service")
-    _core_mapping, mapping, instance = _load_profile(name)
-    _require_recorded_workspace_account(mapping)
-    if mapping["workspace"] is None or unit != candidate_workspace_unit(instance):
-        raise Refused("candidate workspace readiness identity is outside its fixed profile")
-    _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
-    _verify_unit_bytes(unit, _expected_candidate_workspace_unit_text(instance))
-    policy = _workspace_policy(instance)
-    try:
-        policy.workspace_ready(
-            unit=unit, service_name=instance.workspace_user,
-            owner_uid=instance.owner_uid, device=mapping["workspace"]["device"],
-            inode=mapping["workspace"]["inode"],
-            order=policy.BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE)
-        policy.verify_profile_service_socket(
-            pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
-            owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
-    except policy.Refused as error:
-        raise Refused(str(error)) from error
 
 
 def _service_workspace_socket_ready(name: str) -> None:
@@ -6271,20 +6109,6 @@ def main(argv: list[str] | None = None) -> int:
         if argv:
             if argv == ["singleton-start-guard"]:
                 _singleton_start_guard()
-                return 0
-            if (len(argv) == 4 and argv[:2] == ["service", "workspace-candidate"]
-                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])
-                    and re.fullmatch(
-                        r"little-mester-vm-profile-[0-9a-f]{12}-workspace-candidate\.service",
-                        argv[3])):
-                _service_workspace_candidate(argv[2], argv[3])
-                return 0
-            if (len(argv) == 4 and argv[:2] == ["service", "workspace-candidate-ready"]
-                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])
-                    and re.fullmatch(
-                        r"little-mester-vm-profile-[0-9a-f]{12}-workspace-candidate\.service",
-                        argv[3])):
-                _service_workspace_candidate_ready(argv[2], argv[3])
                 return 0
             if (len(argv) == 3 and argv[0] == "service"
                     and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics", "metrics-ready",

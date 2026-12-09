@@ -694,6 +694,21 @@ printf ready > /var/tmp/lm-kvm-trial-ready
 printf 'KVM_GUEST_PROVISION_DONE exit=0\n'
 '''
 config = {
+    # QEMU's restricted restart intentionally has no external egress. Keep the
+    # test NIC on IPv4 DHCP and do not wait for DHCPv6/router advertisements;
+    # the separate SSH readiness probe remains the guest reachability gate.
+    "network": {
+        "version": 2,
+        "renderer": "networkd",
+        "ethernets": {
+            "qemu-virtio": {
+                "match": {"driver": "virtio_net"},
+                "dhcp4": True,
+                "dhcp6": False,
+                "accept-ra": False,
+            },
+        },
+    },
     "ssh_pwauth": False,
     "disable_root": True,
     "ssh_deletekeys": True,

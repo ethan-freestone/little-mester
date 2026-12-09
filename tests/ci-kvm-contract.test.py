@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import ast
 import hashlib
 import pathlib
 import pwd
@@ -46,6 +47,27 @@ class HostedKvmCommandTests(unittest.TestCase):
         self.assertIn("HOSTED_SYSTEMD_TRANSIENT_QEMU=NOT_RUN", probe)
         self.assertIn("PRODUCTION_SYSTEMD_VM_UNIT=NOT_RUN", probe)
         self.assertIn("Probe shared QEMU builder with bounded disposable KVM launch", workflow)
+
+    def test_generated_nocloud_seed_has_ipv4_dhcp_and_no_ipv6_autoconfiguration(self):
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        seed_source = stage.split("config = {", 1)[1].split(
+            '\nprint("#cloud-config', 1)[0]
+        parsed = ast.parse("config = {" + seed_source, mode="exec")
+        config = parsed.body[0].value
+        network_node = next(
+            value for key, value in zip(config.keys, config.values)
+            if isinstance(key, ast.Constant) and key.value == "network")
+        network = ast.literal_eval(network_node)
+        self.assertEqual(network["version"], 2)
+        self.assertEqual(network["renderer"], "networkd")
+        self.assertEqual(network["ethernets"], {
+            "qemu-virtio": {
+                "match": {"driver": "virtio_net"},
+                "dhcp4": True,
+                "dhcp6": False,
+                "accept-ra": False,
+            },
+        })
 
     def test_boot_modes_share_loopback_forward_and_ssh_trust_options(self):
         command = f'''source {CONTRACT!s}
@@ -248,7 +270,11 @@ class LocalSshReadinessTests(unittest.TestCase):
                             binary: pathlib.Path,
                             *, boot_id_file: pathlib.Path | None = None,
                             cloud_init_output: str = "status: done\nextended_status: done\n",
-                            cloud_init_exit: int = 0) -> tuple[str, pathlib.Path]:
+                            cloud_init_exit: int = 0,
+                            ipv4_address_output: str =
+                            "2: enp1s0 inet 192.0.2.2/24 scope global enp1s0\n",
+                            ipv4_route_output: str = "default via 192.0.2.1 dev enp1s0\n"
+                            ) -> tuple[str, pathlib.Path]:
         systemd_bin = root / "bin"
         systemd_bin.mkdir()
         (systemd_bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")
@@ -258,6 +284,18 @@ class LocalSshReadinessTests(unittest.TestCase):
             + f"\nexit {cloud_init_exit}\n"
         )
         (systemd_bin / "cloud-init").chmod(0o755)
+        ip_script = (
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "-4 -o addr show scope global") printf "%s" '
+            + shlex.quote(ipv4_address_output) + ";;\n"
+            '  "-4 route show default") printf "%s" '
+            + shlex.quote(ipv4_route_output) + ";;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n"
+        )
+        (systemd_bin / "ip").write_text(ip_script)
+        (systemd_bin / "ip").chmod(0o755)
         boot_finished = root / "boot-finished"
         boot_finished.touch()
         generated = subprocess.run(
@@ -288,8 +326,26 @@ class LocalSshReadinessTests(unittest.TestCase):
         self.assertEqual(self.classify(remote), "ready")
         self.assertIn(b"KVM_RESTART_REMOTE_AUTHENTICATED", remote.stdout)
         self.assertIn(b"KVM_RESTART_REMOTE_READY", remote.stdout)
+        self.assertIn(b"KVM_RESTART_IPV4_READY", remote.stdout)
 
         self.assertIn(b"KVM_RESTART_REMOTE_NOTE=ssh-service-inactive", remote.stdout)
+
+        for field, expected_code, marker in (
+                ("address", 49, b"ipv4-address-missing"),
+                ("route", 50, b"ipv4-default-route-missing")):
+            with self.subTest(field=field), tempfile.TemporaryDirectory(
+                    prefix=f"ci-kvm-remote-ipv4-{field}-") as directory:
+                root = pathlib.Path(directory)
+                binary = root / "opencode"
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o755)
+                kwargs = ({"ipv4_address_output": ""} if field == "address"
+                          else {"ipv4_route_output": ""})
+                command, _ = self.generated_readiness(
+                    root, "00000000-0000-0000-0000-000000000000", binary, **kwargs)
+                result = self.run_remote(command)
+                self.assertEqual(result.returncode, expected_code)
+                self.assertIn(marker, result.stdout)
 
         with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-boot-id-") as directory:
             root = pathlib.Path(directory)

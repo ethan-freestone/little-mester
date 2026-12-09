@@ -13,7 +13,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACT = pathlib.Path("lib/vm/system-vm-workspace.py")
 CI_PARSER = pathlib.Path("tests/ci-kvm-profile.py")
 PRODUCERS = frozenset((
-    "_report_pid1_handoff_failure",
     "_report_workspace_bootstrap_failure",
 ))
 EMITTER_METHODS = frozenset(("write", "debug", "info", "warning", "error", "exception"))
@@ -268,16 +267,13 @@ def check_repository(root: pathlib.Path) -> list[str]:
             diagnostics.append(
                 f"{CONTRACT}: producer {producer} must use encode_workspace_diagnostic")
 
-    sender = _function(contract_tree, "_send_pid1_pidfd_and_wait_for_ack")
-    if sender is None or not _has_call(sender, "_open_pid_namespace_for_children") \
-            or _has_call(sender, "_open_pid_namespace_for_pid"):
+    bootstrap = _function(contract_tree, "_bootstrap_workspace_native")
+    if bootstrap is None or not _has_call(bootstrap, "_exec_native_virtiofsd"):
         diagnostics.append(
-            f"{CONTRACT}: direct intermediate must transfer its pid_for_children namespace fd")
-    verifier = _function(contract_tree, "_verify_received_pid1")
-    if verifier is None or _has_call(verifier, "_open_pid_namespace_for_pid") \
-            or _has_call(verifier, "_pid_namespace_identity_for_pid"):
+            f"{CONTRACT}: production bootstrap must use the fixed native virtiofsd adapter")
+    if any(name in declared for name in ("BootstrapOrder", "CandidateScratch", "PreparedProcMount")):
         diagnostics.append(
-            f"{CONTRACT}: host verifier must inspect only the transferred namespace fd")
+            f"{CONTRACT}: retired alternate workspace bootstrap declarations remain")
 
     diagnostic_record = _function(parser_tree, "_safe_workspace_diagnostic_record")
     if (diagnostic_record is None or not any(

@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-09T00:16:44.267Z",
+  "updated_at": "2026-12-09T10:08:26.190Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -152,7 +152,11 @@
       "tests/profile-control-core.test.py: immutable Noble/Resolute base-to-manifest pair validation and no-migration legacy mapping regression.",
       "tests/vm-profile-control.test.py: provisioner selection remains pinned to the recorded Noble base for existing profiles.",
       "tests/vm-runtime-root.test.py: helper-free new root and legacy helper-containing root compatibility coverage.",
-      "tests/vm-host-dependencies.test.py: host production/install/CI manifests do not depend on uidmap mapping helpers."
+      "tests/vm-host-dependencies.test.py: host production/install/CI manifests do not depend on uidmap mapping helpers.",
+      "tests/ci-kvm-stage.sh and tests/ci-kvm-system-unit.test.py: generated NoCloud network v2 config matches virtio_net, enables IPv4 DHCP, and disables DHCPv6 and router advertisements.",
+      "tests/ci-kvm-contract.sh and tests/ci-kvm-contract.test.py: reboot readiness requires authenticated SSH, a global IPv4 address, and an IPv4 default route; missing address and route are negative-tested.",
+      "tests/vm-system-workspace.test.py: native workspace adapter requires the inherited pinned runtime root to be read-only, retains its private self-bind, and fails closed on statvfs verification.",
+      "tests/ci-kvm-profile.py and tests/ci-kvm-system-unit.test.py: hosted profile qualification retains only the production workspace route and asserts retired experiment paths are absent."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -214,7 +218,15 @@
       "Ticket ledger verification (2026-12-09): little-mester-mcp/scripts/ticket-engine validate passed after ticket update; index synced, audit intact, no lock/orphans, and all 70 ticket criteria/test ledgers valid.",
       "Final exact-tree verification (2026-12-09): scripts/validate --serial passed after all code and test changes; all Bats, locally runnable Python, Node/ticket, ShellCheck, configured Ruff/F821, mypy, compile, and workflow checks passed. Node/ticket reported 151 passed and 1 todo; repository ticket validation reported 736 intact audit entries. Local evidence only; no hosted KVM qualification.",
       "Final Sol Medium exact-working-tree review (GPT-6.1 Sol, 2026-12-09): no source-level blockers. Verified pinned-root execution, unchanged ProtectKernelTunables, normalized/redacted journal facts, numeric-only process status, and identity-capture cleanup preserving evidence and primary failure. Source review only, not runtime/KVM or production approval.",
-      "Ruff comparison for the seven changed Python files (2026-12-09): 202 findings on HEAD versus 199 on the working tree; no per-file/rule finding count increased and three existing findings decreased. Repository-configured Ruff/F821 validation passes."
+      "Ruff comparison for the seven changed Python files (2026-12-09): 202 findings on HEAD versus 199 on the working tree; no per-file/rule finding count increased and three existing findings decreased. Repository-configured Ruff/F821 validation passes.",
+      "python3 tests/vm-system-workspace.test.py — 91 passed.",
+      "python3 tests/ci-kvm-system-unit.test.py — 124 passed.",
+      "python3 tests/vm-profile-control.test.py — 171 passed, 5 skipped.",
+      "python3 tests/ci-kvm-profile-diagnostics.test.py — 47 passed.",
+      "python3 tests/vm-workspace-bootstrap-path.test.py — 1 passed.",
+      "python3 tests/ci-kvm-contract.test.py — 8 passed.",
+      "python3 scripts/check-workspace-diagnostic-contract.py — passed.",
+      "scripts/validate --serial — PASS on the exact code/test candidate before ticket update; Bats, locally runnable Python, Node/ticket, ShellCheck, Ruff/F821 hygiene, mypy, compile, and GitHub Actions workflow validation passed. Local-only; no hosted qualification implied."
     ]
   },
   "models_used": [],
@@ -288,6 +300,11 @@
       "timestamp": "2026-12-08T19:41:28.067Z",
       "author": "cli",
       "body": "Final local verification (2026-12-08): scripts/validate --serial passes after adding the temporary actionlint 1.7.12 compatibility declaration for the valid ubuntu-26.04 hosted label. The implementation remains uncommitted; no hosted job was triggered because gh is unavailable. Hosted virtiofsd/systemd/guest/lifecycle/two-profile qualification remains outstanding."
+    },
+    {
+      "timestamp": "2026-12-09T10:08:26.189Z",
+      "author": "cli",
+      "body": "2026-12-09 implementation and qualification update. Hosted KVM run 48198735751 failed named-profile workspace startup at remount-pinned-runtime-root-readonly before virtiofsd started; cleanup passed. Sol Medium decision: remove only the redundant MS_BIND|MS_REMOUNT|MS_RDONLY remount because ProtectSystem=strict already makes the inherited runtime root read-only. Retain the private self-bind and fail-closed statvfs read-only check; no writable fallback. The remount failure cause remains unproven. Preserve production namespace ordering, restricted proc bind, verified workspace bind, chroot-before-exec, upstream virtiofsd confinement, and all systemd policy. This run did not exercise candidate ordering and does not qualify startup. The separate reboot SSH timeout occurred with systemd-networkd-wait-online pending and a NoCloud seed lacking explicit network configuration. The generated seed now matches virtio_net, enables IPv4 DHCP, disables DHCPv6 and router advertisements; reboot readiness checks authenticated SSH, a global IPv4 address, and an IPv4 default route. No transient guest has tested this change. Current default/named workspace-unit policy comparison: default uses Group=lm-vm-control, UMask=0077, ProtectHome=tmpfs, RuntimeDirectoryMode=0750 with fixed workspace/share/staging directories, ReadWritePaths for those paths plus code-update.lock, NoExecPaths=/ with an explicit ExecPaths allowlist, and no explicit ProtectKernelTunables, ProtectKernelModules, RestrictSUIDSGID, LockPersonality, or RestrictAddressFamilies. Named units leave Group unset (root), use UMask=0007, ProtectHome=yes, per-profile staging RuntimeDirectoryMode=0700, ReadWritePaths for /workspace, /run/profile, per-profile staging and control locks, and explicitly enable ProtectKernelTunables, ProtectKernelModules, RestrictSUIDSGID, LockPersonality, and RestrictAddressFamilies=AF_UNIX; they have no matching NoExecPaths/ExecPaths allowlist. Legitimate topology reasons are the singleton control-group socket contract versus owner/profile-VM-GID socket contract, per-profile assigned workspace and runtime binds, per-profile lock paths, and the Unix-socket-only virtiofs endpoint. Those do not explain every policy difference: the UMask, ProtectHome mode, exec-path policy, and why kernel/SUID/personality hardening differs remain explicit asymmetries, not assumed equivalent or justified by plumbing. This correction changes none of those policies. Retired experiment history: hosted run 47899058147 repeatedly observed mount-readonly-procfs/mount/EPERM; candidate ordering was NOT_EXERCISED because the production prerequisite failed. The procfs A/B/C observation that ProtectKernelTunables=yes with default proc and ProcSubset=pid failed while default proc without that setting succeeded indicates an interaction only, not a proven cause or production equivalence. The procfs A/B/C and feasibility probes, diagnostic reproducer/workflow/marker, and alternate candidate-order bootstrap/unit/workflow are retired; none established the cause or qualified production, and no candidate-order result exists. The current full local scripts/validate --serial run passes after removing the stale marker test; focused results are recorded above. Hosted KVM reruns, transient-guest reboot verification, and full install-to-resume/two-profile same-SHA qualification remain outstanding. No hosted or production qualification is claimed."
     }
   ]
 }

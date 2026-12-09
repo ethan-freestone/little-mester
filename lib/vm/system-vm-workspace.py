@@ -26,7 +26,6 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from enum import Enum
 
 
 class Refused(RuntimeError):
@@ -107,7 +106,6 @@ WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "make-mount-tree-private": "mount",
     "bind-minimal-root": "mount",
     "bind-pinned-runtime-root": "mount",
-    "remount-pinned-runtime-root-readonly": "mount",
     "mount-readonly-procfs": "mount",
     "attach-prepared-proc": "mount",
     "bind-restricted-proc-view": "mount",
@@ -386,26 +384,6 @@ BOOTSTRAP_CAP_NAMES = (
     "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
 
 
-class BootstrapOrder(str, Enum):
-    """Reviewed namespace recipes; the candidate is never the default."""
-
-    PRODUCTION = "production"
-    PID_MOUNT_FIRST_CANDIDATE = "pid-mount-first-candidate"
-
-
-class PidNamespaceOwner(str, Enum):
-    """The user namespace which owns the PID namespace created by a recipe."""
-
-    MAPPED_USER_NAMESPACE = "mapped-user-namespace"
-    INITIAL_USER_NAMESPACE = "initial-user-namespace"
-
-
-BOOTSTRAP_PID_NAMESPACE_OWNERS = {
-    BootstrapOrder.PRODUCTION: PidNamespaceOwner.MAPPED_USER_NAMESPACE,
-    BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE: PidNamespaceOwner.INITIAL_USER_NAMESPACE,
-}
-
-
 @dataclass(frozen=True)
 class WorkspaceIdentityMaps:
     """Exact parent-written map payloads for the reviewed bootstrap contract.
@@ -432,38 +410,6 @@ class ProcMountEvidence:
     optional_fields: frozenset[str] = frozenset()
     super_options: frozenset[str] = frozenset()
     device: str = ""
-
-
-@dataclass(frozen=True)
-class CandidateScratch:
-    """Generated candidate scratch plus its pre-transition ancestry identities."""
-
-    staging_root: pathlib.Path
-    child_name: str
-    root_identity: tuple[int, int]
-    run_identity: tuple[int, int]
-    staging_identity: tuple[int, int]
-    scratch_identity: tuple[int, int]
-    proc_mountpoint_identity: tuple[int, int]
-    service_uid: int
-    service_gid: int
-
-    @property
-    def scratch_path(self) -> pathlib.Path:
-        return self.staging_root / self.child_name
-
-    @property
-    def proc_path(self) -> pathlib.Path:
-        return self.scratch_path / "pre-userns-proc"
-
-
-@dataclass(frozen=True)
-class PreparedProcMount:
-    """Restricted proc mount identified by current paths, never an old-namespace FD."""
-
-    scratch: CandidateScratch
-    source_identity: tuple[int, int]
-    pid_namespace_identity: tuple[int, int]
 
 
 def owner_secondary_gids(owner_gid: int, supplementary_gids: list[int] | tuple[int, ...]
@@ -1452,13 +1398,6 @@ def build_virtiofsd_argv() -> list[str]:
             "--no-announce-submounts", "--inode-file-handles=never"]
 
 
-def _build_diagnostic_chroot_argv() -> list[str]:
-    """Legacy candidate-only command for the retired proc-mount diagnostic."""
-    return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
-            "--shared-dir", "/workspace", "--sandbox", "chroot",
-            "--no-announce-submounts", "--inode-file-handles=never"]
-
-
 def _publish_listener(listener: socket.socket, path: pathlib.Path, *,
                       socket_uid: int, socket_gid: int) -> None:
     """Prepare metadata privately, then publish without replacing any evidence.
@@ -1537,17 +1476,6 @@ def _mount(source: str | None, target: pathlib.Path, kind: str | None, flags: in
              ctypes.c_ulong(flags), None, bootstrap_step=bootstrap_step)
 
 
-def _unmount(target: pathlib.Path, flags: int, *, bootstrap_step: str) -> None:
-    _syscall("umount2", os.fsencode(target), flags,
-             bootstrap_step=bootstrap_step, operation="umount2(MNT_DETACH)")
-
-
-_RESTRICTED_PROC_OPTIONS = frozenset(("ro", "nosuid", "nodev", "noexec"))
-_CANDIDATE_PROC_CHILD = "pre-userns-proc"
-_CANDIDATE_WORKSPACE_UNIT_RE = re.compile(
-    r"little-mester-vm-profile-[0-9a-f]{12}-workspace-candidate\.service\Z")
-
-
 def _proc_mount_records() -> list[ProcMountEvidence]:
     """Read mountinfo records needed to verify a path-identified restricted proc mount."""
     try:
@@ -1623,374 +1551,13 @@ def _verify_restricted_proc_view_bind(records: list[ProcMountEvidence] | None = 
         raise Refused("pinned runtime root proc view differs from the service proc topology")
 
 
-def _pid_namespace_identity() -> tuple[int, int]:
-    """Return the current PID namespace identity through procfs namespace links."""
-    try:
-        info = os.stat("/proc/self/ns/pid")
-    except OSError as error:
-        raise Refused("workspace PID namespace identity is unavailable") from error
-    return info.st_dev, info.st_ino
-
-
-def _require_restricted_proc_evidence(record: ProcMountEvidence) -> None:
-    if (record.filesystem != "proc" or record.root != "/"
-            or record.source != "proc"
-            or not _RESTRICTED_PROC_OPTIONS <= record.mount_options):
-        raise Refused("workspace proc mount is not the required restricted procfs")
-
-
-def _verify_restricted_proc_mount(
-        *, target: pathlib.Path | None = None, mount_id: str | None = None,
-        identity: tuple[int, int] | None = None,
-        records: list[ProcMountEvidence] | None = None) -> ProcMountEvidence:
-    records = _proc_mount_records() if records is None else records
-    matches = [record for record in records
-               if ((target is None or record.mountpoint == str(target))
-                   and (mount_id is None or record.mount_id == mount_id))]
-    if len(matches) != 1:
-        raise Refused("workspace proc mount identity is not unique")
-    record = matches[0]
-    _require_restricted_proc_evidence(record)
-    if target is not None:
-        try:
-            info = os.stat(target)
-        except OSError as error:
-            raise Refused("workspace proc mount target is unavailable") from error
-        if not stat.S_ISDIR(info.st_mode):
-            raise Refused("workspace proc mount target is not a directory")
-        if identity is not None and (info.st_dev, info.st_ino) != identity:
-            raise Refused("workspace attached proc mount differs from its verified source")
-    return record
-
-
-def _candidate_staging_root_for_unit(unit: str,
-                                     staging_root: pathlib.Path | None) -> pathlib.Path:
-    if (not isinstance(unit, str) or _CANDIDATE_WORKSPACE_UNIT_RE.fullmatch(unit) is None
-            or not isinstance(staging_root, pathlib.Path)):
-        raise Refused("candidate workspace bootstrap requires its generated staging root")
-    expected = pathlib.Path("/run") / (unit.removesuffix(".service") + "-staging")
-    if staging_root != expected:
-        raise Refused("candidate workspace staging root differs from its generated unit")
-    return expected
-
-
-def _candidate_paths(scratch: CandidateScratch
-                     ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
-    """Rebuild candidate paths from the current namespace's root, not an old FD."""
-    if (not isinstance(scratch, CandidateScratch)
-            or pathlib.Path(scratch.staging_root) != scratch.staging_root
-            or scratch.staging_root.parent != pathlib.Path("/run")
-            or not scratch.child_name or "/" in scratch.child_name
-            or scratch.child_name in (".", "..")
-            or not scratch.child_name.startswith(".lm-proc-")):
-        raise Refused("candidate workspace scratch path is malformed")
-    root = pathlib.Path("/")
-    staging = root / "run" / scratch.staging_root.name
-    if staging != scratch.staging_root:
-        raise Refused("candidate workspace staging path is not rooted below /run")
-    child = staging / scratch.child_name
-    return root, staging, child, child / _CANDIDATE_PROC_CHILD
-
-
-def _candidate_mounts_at_or_below(records: list[ProcMountEvidence],
-                                  scratch_path: pathlib.Path) -> list[ProcMountEvidence]:
-    prefix = str(scratch_path).rstrip("/") + "/"
-    return [record for record in records
-            if record.mountpoint == str(scratch_path) or record.mountpoint.startswith(prefix)]
-
-
-def _candidate_ancestry(scratch: CandidateScratch, *, mapped: bool,
-                        proc_identity: tuple[int, int] | None = None,
-                        proc_mounted: bool = False,
-                        require_empty_runtime: bool = False
-                        ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path,
-                                   pathlib.Path, list[ProcMountEvidence]]:
-    """Verify root, /run, generated RuntimeDirectory, child, and proc by path."""
-    root, staging, child, proc_path = _candidate_paths(scratch)
-    run_path = root / "run"
-    expected = (
-        (root, scratch.root_identity, "/"),
-        (run_path, scratch.run_identity, "/run"),
-        (staging, scratch.staging_identity, "candidate RuntimeDirectory"),
-        (child, scratch.scratch_identity, "generated candidate scratch"),
-    )
-    infos = []
-    for path, identity, label in expected:
-        try:
-            info = os.lstat(path)
-        except OSError as error:
-            raise Refused(f"workspace {label} ancestry is unavailable") from error
-        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                or (info.st_dev, info.st_ino) != identity):
-            raise Refused(f"workspace {label} ancestry identity changed")
-        infos.append(info)
-
-    root_info, run_info, staging_info, child_info = infos
-    if (stat.S_IMODE(root_info.st_mode) & 0o022
-            or stat.S_IMODE(run_info.st_mode) & 0o022
-            or stat.S_IMODE(staging_info.st_mode) != 0o711
-            or (not mapped and (root_info.st_uid != 0 or root_info.st_gid != 0
-                                or run_info.st_uid != 0 or run_info.st_gid != 0
-                                or staging_info.st_uid != 0 or staging_info.st_gid != 0))):
-        raise Refused("workspace candidate staging ancestry metadata changed")
-    expected_child_owner = (0, 0) if mapped else (scratch.service_uid, scratch.service_gid)
-    if ((child_info.st_uid, child_info.st_gid) != expected_child_owner
-            or stat.S_IMODE(child_info.st_mode) != 0o700):
-        raise Refused("workspace generated scratch ownership or mode changed")
-
-    try:
-        proc_info = os.lstat(proc_path)
-    except OSError as error:
-        raise Refused("workspace candidate proc mountpoint is unavailable") from error
-    if not stat.S_ISDIR(proc_info.st_mode) or stat.S_ISLNK(proc_info.st_mode):
-        raise Refused("workspace candidate proc mountpoint is not a directory")
-    observed_proc_identity = (proc_info.st_dev, proc_info.st_ino)
-    if proc_identity is None and not proc_mounted:
-        if (observed_proc_identity != scratch.proc_mountpoint_identity
-                or (proc_info.st_uid, proc_info.st_gid) != expected_child_owner
-                or stat.S_IMODE(proc_info.st_mode) != 0o700):
-            raise Refused("workspace candidate proc mountpoint identity changed")
-    elif proc_identity is not None and observed_proc_identity != proc_identity:
-        raise Refused("workspace candidate proc source identity changed")
-
-    records = _proc_mount_records()
-    runtime_rows = [record for record in records if record.mountpoint == str(staging)]
-    if len(runtime_rows) != 1:
-        raise Refused("workspace candidate RuntimeDirectory mount is not unique")
-    nested = _candidate_mounts_at_or_below(records, child)
-    if proc_identity is None and not proc_mounted:
-        if nested:
-            raise Refused("workspace candidate scratch contains an unexpected mount")
-        if os.listdir(staging) != [scratch.child_name]:
-            raise Refused("workspace candidate RuntimeDirectory contains unexpected entries")
-        if os.listdir(child) != [_CANDIDATE_PROC_CHILD] or os.listdir(proc_path):
-            raise Refused("workspace generated candidate scratch is not empty")
-    elif proc_mounted and proc_identity is None:
-        if len(nested) != 1 or nested[0].mountpoint != str(proc_path):
-            raise Refused("workspace candidate scratch mount topology changed")
-        _verify_restricted_proc_mount(target=proc_path, records=records)
-    else:
-        if len(nested) != 1 or nested[0].mountpoint != str(proc_path):
-            raise Refused("workspace candidate scratch mount topology changed")
-        _verify_restricted_proc_mount(target=proc_path, identity=proc_identity,
-                                      records=records)
-    if require_empty_runtime and os.listdir(staging):
-        raise Refused("workspace candidate RuntimeDirectory is not empty")
-    return root, staging, child, proc_path, records
-
-
-def _create_candidate_scratch(staging_root: pathlib.Path, *, unit: str,
-                              service_uid: int, service_gid: int) -> CandidateScratch:
-    """Create one generated service-owned child below the candidate-only runtime root."""
-    staging = _candidate_staging_root_for_unit(unit, staging_root)
-    try:
-        root_info = os.lstat("/")
-        run_info = os.lstat("/run")
-        runtime_info = os.lstat(staging)
-        if (not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != 0
-                or root_info.st_gid != 0 or stat.S_IMODE(root_info.st_mode) & 0o022
-                or not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != 0
-                or run_info.st_gid != 0 or stat.S_IMODE(run_info.st_mode) & 0o022
-                or not stat.S_ISDIR(runtime_info.st_mode) or stat.S_ISLNK(runtime_info.st_mode)
-                or runtime_info.st_uid != 0 or runtime_info.st_gid != 0
-                or stat.S_IMODE(runtime_info.st_mode) != 0o711):
-            raise Refused("workspace candidate RuntimeDirectory is not root-owned traversal-only 0711")
-        records = _proc_mount_records()
-        if sum(record.mountpoint == str(staging) for record in records) != 1:
-            raise Refused("workspace candidate RuntimeDirectory mount is not unique")
-        if os.listdir(staging):
-            raise Refused("workspace candidate RuntimeDirectory is not empty")
-        raw_scratch = pathlib.Path(tempfile.mkdtemp(prefix=".lm-proc-", dir=staging))
-        if raw_scratch.parent != staging or not raw_scratch.name.startswith(".lm-proc-"):
-            raise Refused("workspace generated candidate scratch escaped its RuntimeDirectory")
-        os.chown(raw_scratch, service_uid, service_gid, follow_symlinks=False)
-        os.chmod(raw_scratch, 0o700, follow_symlinks=False)
-        raw_proc = raw_scratch / _CANDIDATE_PROC_CHILD
-        os.mkdir(raw_proc, mode=0o700)
-        os.chown(raw_proc, service_uid, service_gid, follow_symlinks=False)
-        os.chmod(raw_proc, 0o700, follow_symlinks=False)
-        scratch_info = os.lstat(raw_scratch)
-        proc_info = os.lstat(raw_proc)
-        current_runtime = os.lstat(staging)
-        current_root = os.lstat("/")
-        current_run = os.lstat("/run")
-        if ((current_root.st_dev, current_root.st_ino) != (root_info.st_dev, root_info.st_ino)
-                or (current_run.st_dev, current_run.st_ino) != (run_info.st_dev, run_info.st_ino)
-                or (current_runtime.st_dev, current_runtime.st_ino)
-                != (runtime_info.st_dev, runtime_info.st_ino)
-                or (not stat.S_ISDIR(scratch_info.st_mode)
-                    or stat.S_ISLNK(scratch_info.st_mode)
-                    or (scratch_info.st_uid, scratch_info.st_gid) != (service_uid, service_gid)
-                    or stat.S_IMODE(scratch_info.st_mode) != 0o700
-                    or not stat.S_ISDIR(proc_info.st_mode)
-                    or stat.S_ISLNK(proc_info.st_mode)
-                    or (proc_info.st_uid, proc_info.st_gid) != (service_uid, service_gid)
-                    or stat.S_IMODE(proc_info.st_mode) != 0o700)
-                or os.listdir(staging) != [raw_scratch.name]
-                or os.listdir(raw_scratch) != [_CANDIDATE_PROC_CHILD]
-                or os.listdir(raw_proc)):
-            raise Refused("workspace generated candidate scratch metadata did not verify")
-        return CandidateScratch(
-            staging_root=staging, child_name=raw_scratch.name,
-            root_identity=(root_info.st_dev, root_info.st_ino),
-            run_identity=(run_info.st_dev, run_info.st_ino),
-            staging_identity=(runtime_info.st_dev, runtime_info.st_ino),
-            scratch_identity=(scratch_info.st_dev, scratch_info.st_ino),
-            proc_mountpoint_identity=(proc_info.st_dev, proc_info.st_ino),
-            service_uid=service_uid, service_gid=service_gid)
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace candidate generated scratch could not be prepared") from error
-
-
-def _capture_candidate_proc_source(scratch: CandidateScratch) -> PreparedProcMount:
-    """Capture source inode and PID namespace after the restricted proc mount."""
-    try:
-        _root, _staging, _child, proc_path, records = _candidate_ancestry(
-            scratch, mapped=False, proc_mounted=True)
-        _verify_restricted_proc_mount(target=proc_path, records=records)
-        info = os.stat(proc_path)
-        if not stat.S_ISDIR(info.st_mode):
-            raise Refused("workspace candidate proc source is not a directory")
-        return PreparedProcMount(
-            scratch=scratch, source_identity=(info.st_dev, info.st_ino),
-            pid_namespace_identity=_pid_namespace_identity())
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace candidate proc source identity is unavailable") from error
-
-
-def _verify_candidate_proc_source(prepared: PreparedProcMount) -> ProcMountEvidence:
-    """Re-resolve /run ancestry and source mountinfo in the current mount namespace."""
-    if not isinstance(prepared, PreparedProcMount):
-        raise Refused("workspace candidate proc source proof is malformed")
-    try:
-        _root, _staging, _child, proc_path, records = _candidate_ancestry(
-            prepared.scratch, mapped=True, proc_identity=prepared.source_identity)
-        if _pid_namespace_identity() != prepared.pid_namespace_identity:
-            raise Refused("workspace candidate proc PID namespace identity changed")
-        return _verify_restricted_proc_mount(
-            target=proc_path, identity=prepared.source_identity, records=records)
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace candidate proc source could not be re-opened by path") from error
-
-
-def _verify_empty_candidate_proc_target(target: pathlib.Path) -> tuple[int, int]:
-    if target != RUNTIME_ROOT / "proc":
-        raise Refused("workspace candidate proc target is outside the verified minimal root")
-    try:
-        info = os.lstat(target)
-        records = _proc_mount_records()
-    except OSError as error:
-        raise Refused("workspace candidate proc target is unavailable") from error
-    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or stat.S_IMODE(info.st_mode) != 0o555
-            or any(record.mountpoint == str(target) for record in records)):
-        raise Refused("workspace candidate proc target changed before attachment")
-    return info.st_dev, info.st_ino
-
-
-def _cleanup_candidate_scratch(scratch: CandidateScratch) -> None:
-    """Host-root cleanup of only the proven empty generated child after detach."""
-    root, staging, child, proc_path = _candidate_paths(scratch)
-    try:
-        root_info = os.lstat(root)
-        run_info = os.lstat(root / "run")
-        staging_info = os.lstat(staging)
-    except OSError as error:
-        raise Refused("workspace candidate staging ancestry is unavailable during cleanup") from error
-    if ((root_info.st_dev, root_info.st_ino) != scratch.root_identity
-            or (run_info.st_dev, run_info.st_ino) != scratch.run_identity
-            or (staging_info.st_dev, staging_info.st_ino) != scratch.staging_identity
-            or not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISDIR(run_info.st_mode)
-            or not stat.S_ISDIR(staging_info.st_mode)
-            or (root_info.st_uid, root_info.st_gid) != (0, 0)
-            or (run_info.st_uid, run_info.st_gid) != (0, 0)
-            or (staging_info.st_uid, staging_info.st_gid) != (0, 0)
-            or stat.S_IMODE(root_info.st_mode) & 0o022
-            or stat.S_IMODE(run_info.st_mode) & 0o022
-            or stat.S_IMODE(staging_info.st_mode) != 0o711):
-        raise Refused("workspace candidate staging ancestry changed during cleanup")
-    if not os.path.lexists(child):
-        if os.listdir(staging):
-            raise Refused("workspace candidate RuntimeDirectory changed during cleanup")
-        return
-    _root, staging, child, proc_path, records = _candidate_ancestry(scratch, mapped=False)
-    if _candidate_mounts_at_or_below(records, child):
-        raise Refused("workspace candidate source mount is visible in the host namespace")
-    try:
-        proc_info = os.lstat(proc_path)
-        child_info = os.lstat(child)
-        if ((proc_info.st_dev, proc_info.st_ino) != scratch.proc_mountpoint_identity
-                or (proc_info.st_uid, proc_info.st_gid)
-                != (scratch.service_uid, scratch.service_gid)
-                or stat.S_IMODE(proc_info.st_mode) != 0o700
-                or os.listdir(proc_path)
-                or (child_info.st_dev, child_info.st_ino) != scratch.scratch_identity
-                or os.listdir(child) != [_CANDIDATE_PROC_CHILD]):
-            raise Refused("workspace candidate scratch is not the verified empty generated child")
-        os.rmdir(proc_path)
-        if os.listdir(child):
-            raise Refused("workspace candidate scratch changed before cleanup")
-        current_child = os.lstat(child)
-        if ((current_child.st_dev, current_child.st_ino) != scratch.scratch_identity
-                or (current_child.st_uid, current_child.st_gid)
-                != (scratch.service_uid, scratch.service_gid)
-                or stat.S_IMODE(current_child.st_mode) != 0o700):
-            raise Refused("workspace candidate scratch identity changed before cleanup")
-        os.rmdir(child)
-        if os.listdir(staging):
-            raise Refused("workspace candidate RuntimeDirectory changed during cleanup")
-    except FileNotFoundError:
-        # Concurrent disappearance is harmless only if nothing was substituted
-        # into the root-owned RuntimeDirectory.
-        if os.path.lexists(child) or os.listdir(staging):
-            raise Refused("workspace candidate scratch disappeared during cleanup")
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace candidate scratch cleanup could not be verified") from error
-
-
 class BootstrapOperations:
-    """Narrow Linux operations shared by the reviewed bootstrap recipes.
-
-    This is deliberately not a syscall dispatcher: each method names one
-    reviewed namespace, mount, identity, pivot, or handoff operation.
-    """
-
-    def create_user_namespace(self) -> None:
-        _syscall("unshare", 0x10000000, bootstrap_step="unshare-user-namespace",
-                 operation="unshare(CLONE_NEWUSER)")
-
-    def create_production_mount_pid_network_namespaces(self) -> None:
-        _syscall("unshare", 0x00020000 | 0x20000000 | 0x40000000,
-                 bootstrap_step="unshare-mount-pid-network-namespaces",
-                 operation="unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)")
-
-    def create_candidate_pid_mount_namespaces(self) -> None:
-        _syscall("unshare", 0x00020000 | 0x20000000,
-                 bootstrap_step="unshare-pid-mount-namespaces",
-                 operation="unshare(CLONE_NEWNS|CLONE_NEWPID)")
-
-    def create_candidate_mount_network_namespaces(self) -> None:
-        _syscall("unshare", 0x00020000 | 0x40000000,
-                 bootstrap_step="unshare-mount-network-namespaces",
-                 operation="unshare(CLONE_NEWNS|CLONE_NEWNET)")
+    """Small, reviewed filesystem operations for the native adapter."""
 
     def create_native_mount_namespace(self) -> None:
         """Isolate root/proc/workspace preparation from the service mount tree."""
         _syscall("unshare", 0x00020000, bootstrap_step="unshare-native-mount-namespace",
                  operation="unshare(CLONE_NEWNS)")
-
-    def restore_mapped_namespace_root_identity(self) -> None:
-        os.setgroups([])
-        os.setresgid(0, 0, 0)
-        os.setresuid(0, 0, 0)
 
     def make_mount_tree_private(self) -> None:
         _mount(None, pathlib.Path("/"), None, 16384 | 262144,
@@ -2013,8 +1580,6 @@ class BootstrapOperations:
                     stage="verify-pinned-runtime-root", operation="verify")
         _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
                bootstrap_step="bind-pinned-runtime-root")  # MS_BIND
-        _mount(None, RUNTIME_ROOT, None, 4096 | 32 | 1,
-               bootstrap_step="remount-pinned-runtime-root-readonly")  # MS_BIND|REMOUNT|RDONLY
         try:
             read_only = bool(os.statvfs(RUNTIME_ROOT).f_flag & os.ST_RDONLY)
         except OSError as error:
@@ -2036,6 +1601,14 @@ class BootstrapOperations:
             raise _WorkspaceBootstrapFailure(
                 "pinned runtime root proc view differs from the restricted service view",
                 stage="verify-restricted-proc-view", operation="verify") from error
+
+    def bind_verified_workspace(self, source: pathlib.Path, target: pathlib.Path,
+                                *, device: int, inode: int) -> None:
+        _mount(str(source), target, None, 4096,
+               bootstrap_step="bind-assigned-workspace")
+        mounted = os.stat(target)
+        if (mounted.st_dev, mounted.st_ino) != (device, inode):
+            raise Refused("workspace bind identity changed during namespace setup")
 
     def enter_native_runtime_root(self, *, device: int, inode: int) -> None:
         """Enter the pinned root while leaving namespace/pivot confinement upstream."""
@@ -2063,148 +1636,6 @@ class BootstrapOperations:
             raise _WorkspaceBootstrapFailure(
                 "pinned runtime root or assigned workspace identity changed during entry",
                 stage="verify-pinned-runtime-root", operation="verify")
-
-    def bind_minimal_root(self) -> None:
-        _mount(str(RUNTIME_ROOT), RUNTIME_ROOT, None, 4096,
-               bootstrap_step="bind-minimal-root")
-
-    def mount_restricted_proc(self, target: pathlib.Path) -> None:
-        _mount("proc", target, "proc", 1 | 2 | 4 | 8,
-               bootstrap_step="mount-readonly-procfs")
-        _verify_restricted_proc_mount(target=target)
-
-    def verify_candidate_scratch(self, scratch: CandidateScratch) -> None:
-        _candidate_ancestry(scratch, mapped=False)
-
-    def capture_candidate_proc_source(self, scratch: CandidateScratch) -> PreparedProcMount:
-        return _capture_candidate_proc_source(scratch)
-
-    def verify_candidate_proc_source(self, prepared: PreparedProcMount) -> None:
-        _verify_candidate_proc_source(prepared)
-
-    def attach_prepared_proc(self, prepared_proc: PreparedProcMount,
-                             target: pathlib.Path) -> None:
-        _verify_candidate_proc_source(prepared_proc)
-        _verify_empty_candidate_proc_target(target)
-        _root, _staging, _child, source = _candidate_paths(prepared_proc.scratch)
-        _mount(str(source), target, None, 4096,
-               bootstrap_step="attach-prepared-proc")
-        _verify_candidate_proc_source(prepared_proc)
-        _verify_restricted_proc_mount(
-            target=target, identity=prepared_proc.source_identity)
-        if _pid_namespace_identity() != prepared_proc.pid_namespace_identity:
-            raise Refused("workspace attached proc PID namespace identity changed")
-
-    def verify_candidate_proc_before_pivot(self, prepared_proc: PreparedProcMount,
-                                          target: pathlib.Path) -> None:
-        """Recheck source and final proc while both are path-visible before pivot."""
-        _verify_candidate_proc_source(prepared_proc)
-        records = _proc_mount_records()
-        _verify_restricted_proc_mount(
-            target=target, identity=prepared_proc.source_identity, records=records)
-        if _pid_namespace_identity() != prepared_proc.pid_namespace_identity:
-            raise Refused("workspace candidate proc PID namespace identity changed before pivot")
-
-    def verify_candidate_proc_after_pivot(self, prepared_proc: PreparedProcMount) -> None:
-        """Verify the surviving proc mount after pivot detached the whole old root."""
-        records = _proc_mount_records()
-        if _candidate_mounts_at_or_below(records, prepared_proc.scratch.scratch_path):
-            raise Refused("workspace candidate source proc mount survived old-root detach")
-        _verify_restricted_proc_mount(
-            target=pathlib.Path("/proc"), identity=prepared_proc.source_identity,
-            records=records)
-        if _pid_namespace_identity() != prepared_proc.pid_namespace_identity:
-            raise Refused("workspace candidate proc PID namespace identity changed after pivot")
-
-    def bind_verified_workspace(self, source: pathlib.Path, target: pathlib.Path,
-                                *, device: int, inode: int) -> None:
-        _mount(str(source), target, None, 4096,
-               bootstrap_step="bind-assigned-workspace")
-        mounted = os.stat(target)
-        if (mounted.st_dev, mounted.st_ino) != (device, inode):
-            raise Refused("workspace bind identity changed during namespace setup")
-
-    def pivot_root_and_detach(self, *, number: int) -> None:
-        old_root = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        new_root = -1
-        try:
-            new_root = os.open(RUNTIME_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            os.fchdir(new_root)
-            _syscall("syscall", number, b".", b".", bootstrap_step="pivot-root",
-                     operation="pivot_root")
-            os.fchdir(old_root)
-            _mount(None, pathlib.Path("."), None, 16384 | 524288,
-                   bootstrap_step="make-old-root-slave")  # MS_REC|MS_SLAVE
-            _syscall("umount2", b".", 2, bootstrap_step="detach-old-root",
-                     operation="umount2(MNT_DETACH)")
-            os.fchdir(new_root)
-        finally:
-            try:
-                if new_root >= 0:
-                    os.close(new_root)
-            finally:
-                os.close(old_root)
-        os.chdir("/")
-
-    def prepare_descriptor_capability_handoff(
-            self, *, lock_fds: tuple[int, ...], ready_fd: int, release_fd: int,
-            deadline: float) -> None:
-        for fd in lock_fds:
-            os.set_inheritable(fd, True)
-        _close_except({0, 1, 2, LISTENER_FD, ready_fd, release_fd, *lock_fds})
-        _exec_capabilities()
-        os.write(ready_fd, b"R\n")
-        if _pipe_line(release_fd, deadline) != b"E\n":
-            raise Refused("workspace exec release is malformed")
-        os.close(release_fd)
-
-
-def _production_namespace_recipe(operations: BootstrapOperations,
-                                 await_parent_maps) -> None:
-    """Userns/maps first, then its owned mount/PID/network namespaces."""
-    operations.create_user_namespace()
-    await_parent_maps()
-    operations.restore_mapped_namespace_root_identity()
-    operations.create_production_mount_pid_network_namespaces()
-    operations.make_mount_tree_private()
-
-
-def _candidate_parent_namespace_recipe(operations: BootstrapOperations) -> None:
-    """Create the initial-userns-owned PID namespace before its PID1 fork."""
-    operations.create_candidate_pid_mount_namespaces()
-    operations.make_mount_tree_private()
-
-
-def _candidate_pid1_namespace_recipe(operations: BootstrapOperations,
-                                     await_parent_maps,
-                                     scratch: CandidateScratch) -> PreparedProcMount:
-    """Mount proc before userns, then re-resolve its generated path after unshare."""
-    operations.verify_candidate_scratch(scratch)
-    operations.mount_restricted_proc(scratch.proc_path)
-    prepared_proc = operations.capture_candidate_proc_source(scratch)
-    operations.create_user_namespace()
-    await_parent_maps()
-    operations.restore_mapped_namespace_root_identity()
-    operations.create_candidate_mount_network_namespaces()
-    operations.make_mount_tree_private()
-    # No source descriptor crosses this transition. Verify the inherited mount
-    # by its path from the new namespace root and its local mountinfo row.
-    operations.verify_candidate_proc_source(prepared_proc)
-    return prepared_proc
-
-
-def _prepare_final_root(operations: BootstrapOperations, *, order: BootstrapOrder,
-                        prepared_proc: PreparedProcMount | None) -> None:
-    """Use one mapped-mount-namespace root setup for both reviewed recipes."""
-    operations.bind_minimal_root()
-    if order is BootstrapOrder.PRODUCTION:
-        operations.mount_restricted_proc(RUNTIME_ROOT / "proc")
-    elif prepared_proc is not None:
-        operations.attach_prepared_proc(prepared_proc, RUNTIME_ROOT / "proc")
-        operations.verify_candidate_proc_before_pivot(
-            prepared_proc, RUNTIME_ROOT / "proc")
-    else:
-        raise Refused("candidate workspace bootstrap has no verified proc source")
 
 
 def _write_and_verify_namespace_maps(proc: pathlib.Path,
@@ -2690,44 +2121,6 @@ def _cgroup_members(raw_group: str, *, walk=None,
     return members
 
 
-def _cgroup_directory_identity(raw_group: str, *,
-                               root_base: pathlib.Path = CGROUP_ROOT,
-                               missing_ok: bool = False) -> tuple[int, int] | None:
-    """Resolve one cgroup directory without following any path component."""
-    group = pathlib.PurePosixPath(raw_group)
-    if (not group.is_absolute() or group == pathlib.PurePosixPath("/")
-            or ".." in group.parts or str(group) != raw_group):
-        raise Refused("workspace bootstrap cgroup path is unsafe")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = -1
-    try:
-        fd = os.open(root_base, flags)
-        if not stat.S_ISDIR(os.fstat(fd).st_mode):
-            raise Refused("workspace bootstrap cgroup root is unsafe")
-        for component in group.parts[1:]:
-            try:
-                child_fd = os.open(component, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if missing_ok:
-                    return None
-                raise
-            info = os.fstat(child_fd)
-            if not stat.S_ISDIR(info.st_mode):
-                os.close(child_fd)
-                raise Refused("workspace bootstrap cgroup path is unsafe")
-            os.close(fd)
-            fd = child_fd
-        info = os.fstat(fd)
-        return info.st_dev, info.st_ino
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace bootstrap cgroup path is unavailable or unsafe") from error
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
 def pid_namespace_owner_identity(path: pathlib.Path) -> tuple[int, int]:
     """Return the identity of the user namespace that owns one PID namespace."""
     pid_fd = -1
@@ -2752,16 +2145,6 @@ def _require_bootstrap_only_cgroup() -> None:
         raise Refused("workspace bootstrap requires a unified service cgroup")
     if _cgroup_members(raw[3:]) != {os.getpid()}:
         raise Refused("workspace bootstrap cgroup still contains old holders")
-
-
-def _bootstrap_has_no_child_processes() -> bool:
-    """Confirm a failed candidate's namespace children and descendants are gone."""
-    try:
-        raw = pathlib.Path("/proc/self/cgroup").read_text().strip()
-        return (raw.startswith("0::/") and "\n" not in raw
-                and _cgroup_members(raw[3:]) == {os.getpid()})
-    except (OSError, Refused, ValueError):
-        return False
 
 
 def _verify_runtime_root() -> None:
@@ -2803,6 +2186,83 @@ def _verify_runtime_root() -> None:
         raise Refused("pinned runtime requires the reviewed virtiofsd 1.13.2 loader and interface")
 
 
+def _report_workspace_bootstrap_failure(error: BaseException) -> None:
+    """Emit only registered bootstrap failure facts, never exception text."""
+    if isinstance(error, _WorkspaceBootstrapFailure):
+        expected = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS.get(error.stage)
+        if expected == error.operation:
+            stage, number = error.stage, error.failure_errno
+        else:
+            stage, number = "bootstrap-refused", None
+    else:
+        stage, number = "bootstrap-refused", None
+    message = encode_workspace_diagnostic("bootstrap", stage, number)
+    if (isinstance(error, _WorkspaceBootstrapFailure)
+            and stage == "mount-readonly-procfs"
+            and error.operation == "mount"):
+        try:
+            child_state = _bootstrap_failure_state()
+            if type(child_state) is dict:
+                message = encode_workspace_diagnostic(
+                    "bootstrap", stage, number, child_state=child_state)
+        except BaseException:
+            pass
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _reap_aborted_native_adapter_child(child_pid: int) -> int | None:
+    """Bound cleanup while the host still owns the unreaped direct-child PID."""
+    if type(child_pid) is not int or child_pid <= 0:
+        return None
+
+    def wait_until(deadline: float) -> tuple[str, int | None]:
+        observed_unreaped = False
+        for _attempt in range(64):
+            try:
+                waited, result = os.waitpid(child_pid, os.WNOHANG)
+            except InterruptedError:
+                continue
+            except (ChildProcessError, OSError):
+                return "uncertain", None
+            if waited == child_pid:
+                return "reaped", result
+            if waited != 0:
+                return "uncertain", None
+            observed_unreaped = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "unreaped", None
+            try:
+                time.sleep(min(0.01, remaining))
+            except (InterruptedError, OSError):
+                return "unreaped", None
+        return ("unreaped", None) if observed_unreaped else ("uncertain", None)
+
+    try:
+        state, status = wait_until(time.monotonic() + 0.20)
+        if state == "reaped":
+            return status
+        if state != "unreaped":
+            return None
+        # A fresh WNOHANG result pins the numeric PID to our unreaped child.
+        for sig, grace in ((signal.SIGTERM, 0.20), (signal.SIGKILL, 0.50)):
+            try:
+                os.kill(child_pid, sig)
+            except OSError:
+                return None
+            state, status = wait_until(time.monotonic() + grace)
+            if state == "reaped":
+                return status
+            if state != "unreaped":
+                return None
+    except (OSError, OverflowError, ValueError):
+        return None
+    return None
+
+
 def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
     address = os.environ.get("NOTIFY_SOCKET", "")
     if not address or address[0] not in ("/", "@"):
@@ -2826,900 +2286,6 @@ def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
         if result.returncode == 0 and result.stdout.strip() == str(pid):
             return
         time.sleep(0.01)
-
-
-def _exec_workspace_pid1(*, shared_dir: pathlib.Path, device: int, inode: int,
-                         lock_fds: tuple[int, ...], ready_fd: int,
-                         release_fd: int, deadline: float,
-                         order: BootstrapOrder = BootstrapOrder.PRODUCTION,
-                         prepared_proc: PreparedProcMount | None = None,
-                         operations: BootstrapOperations | None = None) -> None:
-    # sandbox=chroot retains a proc-directory FD outside /workspace. A plain
-    # chroot here would let a compromised daemon walk its parents to the host
-    # root. Use the pinned sandbox.rs setup_mounts() pivot_root(".", ".") /
-    # detach pattern, but make the existing protected minimal root the mount-
-    # namespace root before the daemon performs its own workspace chroot.
-    numbers = {"x86_64": 155, "aarch64": 41}
-    number = numbers.get(os.uname().machine)
-    if number is None:
-        raise Refused("workspace pivot_root syscall ABI is unsupported on this host")
-    if not isinstance(order, BootstrapOrder):
-        raise Refused("workspace bootstrap order is not an explicit reviewed recipe")
-    operations = operations or BootstrapOperations()
-    _prepare_final_root(
-        operations, order=order, prepared_proc=prepared_proc)
-    operations.bind_verified_workspace(
-        shared_dir, RUNTIME_ROOT / "workspace", device=device, inode=inode)
-    operations.pivot_root_and_detach(number=number)
-    if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-        if prepared_proc is None:
-            raise Refused("candidate workspace bootstrap has no verified proc source")
-        # pivot_root_and_detach() has returned only after old_root/new_root
-        # descriptors were closed and the locked old-root subtree (including
-        # the candidate source mount) was detached as one unit.
-        operations.verify_candidate_proc_after_pivot(prepared_proc)
-    operations.prepare_descriptor_capability_handoff(
-        lock_fds=lock_fds, ready_fd=ready_fd, release_fd=release_fd, deadline=deadline)
-    # ready_fd is CLOEXEC: EOF tells the host parent exec occurred.
-    os.execve("/usr/bin/virtiofsd", _build_diagnostic_chroot_argv(),
-              {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
-    raise Refused("workspace daemon exec returned unexpectedly")
-
-
-def _reap_namespace_intermediate(pid: int, deadline: float) -> int:
-    """Consume the one-shot namespace intermediate and return its wait status.
-
-    The caller clears its ownership as soon as this returns, before deciding
-    whether the consumed child's status is acceptable. A timeout does not
-    consume the child, so the caller must retain ownership for cleanup.
-    """
-    attempts = 0
-    while attempts < 4096:
-        attempts += 1
-        try:
-            waited, result = os.waitpid(pid, os.WNOHANG)
-        except InterruptedError:
-            if time.monotonic() >= deadline:
-                raise Refused("workspace namespace intermediate exit timed out")
-            continue
-        except ChildProcessError as error:
-            raise Refused("workspace namespace intermediate reap ownership was lost") from error
-        except OSError as error:
-            # Unexpected wait errors are not safely retryable. Enter the bounded
-            # abort path while the host still owns the direct-child PID.
-            raise Refused("workspace namespace intermediate wait failed") from error
-        if waited:
-            return result
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Refused("workspace namespace intermediate exit timed out")
-        time.sleep(min(0.01, remaining))
-    raise Refused("workspace namespace intermediate wait exceeded its retry bound")
-
-
-def _reap_aborted_namespace_intermediate(intermediate_pid: int) -> int | None:
-    """Bound host abort cleanup without releasing an unreaped direct-child PID.
-
-    The host closes the PID1 channel only after all numeric PID1 procfs and
-    systemd operations have ended. EOF gives the intermediate a short chance
-    to perform its own pidfd-based cleanup. If it remains alive, signal only
-    after WNOHANG confirmed that this PID is still our unreaped direct child;
-    that ownership pins the numeric PID until waitpid consumes it. Any wait or
-    signal uncertainty fails closed and leaves scratch cleanup to the cgroup
-    termination gate/systemd backstop.
-    """
-    if type(intermediate_pid) is not int or intermediate_pid <= 0:
-        return None
-
-    def wait_until(deadline: float) -> tuple[str, int | None]:
-        observed_unreaped = False
-        for _attempt in range(64):
-            try:
-                waited, result = os.waitpid(intermediate_pid, os.WNOHANG)
-            except InterruptedError:
-                continue
-            except (ChildProcessError, OSError):
-                return "uncertain", None
-            if waited == intermediate_pid:
-                return "reaped", result
-            if waited != 0:
-                return "uncertain", None
-            observed_unreaped = True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return "unreaped", None
-            try:
-                time.sleep(min(0.01, remaining))
-            except (InterruptedError, OSError):
-                # A failed delay must not turn this cleanup into a retry loop.
-                return "unreaped", None
-        return ("unreaped", None) if observed_unreaped else ("uncertain", None)
-
-    try:
-        deadline = time.monotonic() + 0.20
-        state, status = wait_until(deadline)
-        if state == "reaped":
-            return status
-        if state != "unreaped":
-            return None
-
-        # The prior WNOHANG result proves the child remains unreaped; no other
-        # host waiter exists and SIGCHLD was reset to SIG_DFL before fork.
-        for sig, grace in ((signal.SIGTERM, 0.20), (signal.SIGKILL, 0.50)):
-            try:
-                os.kill(intermediate_pid, sig)
-            except OSError:
-                return None
-            state, status = wait_until(time.monotonic() + grace)
-            if state == "reaped":
-                return status
-            if state != "unreaped":
-                return None
-    except (OSError, OverflowError, ValueError):
-        return None
-    return None
-
-
-class _Pid1HandoffFailure(Refused):
-    """A fixed-stage, errno-only failure from the private PID1 handoff."""
-
-    def __init__(self, message: str, *, stage: str, cause: BaseException | None = None):
-        super().__init__(message)
-        self.stage = stage
-        cause_errno = getattr(cause, "errno", None)
-        self.failure_errno = (cause_errno if type(cause_errno) is int
-                              and 0 <= cause_errno <= 0x7fffffff else None)
-        self.reported = False
-
-
-def _report_pid1_handoff_failure(error: BaseException, *, stage: str | None = None) -> None:
-    """Emit a bounded diagnostic without forwarding OS text or peer-controlled data."""
-    if isinstance(error, _Pid1HandoffFailure):
-        if error.reported:
-            return
-        failure_stage = error.stage
-        number = error.failure_errno
-        error.reported = True
-    else:
-        failure_stage = stage or "cleanup"
-        number = getattr(error, "errno", None)
-        if type(number) is not int or not 0 <= number <= 0x7fffffff:
-            number = None
-    try:
-        print(encode_workspace_diagnostic("pid1-handoff", failure_stage, number),
-              file=sys.stderr, flush=True)
-    except (OSError, TypeError, ValueError):
-        # Diagnostics must never replace the original refusal.
-        pass
-
-
-def _report_workspace_bootstrap_failure(error: BaseException) -> None:
-    """Emit only the central contract's registered bootstrap failure facts."""
-    if isinstance(error, _WorkspaceBootstrapFailure):
-        expected_operation = WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS.get(error.stage)
-        if expected_operation == error.operation:
-            stage, number = error.stage, error.failure_errno
-        else:
-            stage, number = "bootstrap-refused", None
-    else:
-        stage, number = "bootstrap-refused", None
-    message = encode_workspace_diagnostic("bootstrap", stage, number)
-    if (isinstance(error, _WorkspaceBootstrapFailure)
-            and stage == "mount-readonly-procfs"
-            and error.operation == "mount"):
-        try:
-            child_state = _bootstrap_failure_state()
-            if type(child_state) is dict:
-                message = encode_workspace_diagnostic(
-                    "bootstrap", stage, number, child_state=child_state)
-        except BaseException:
-            # Supplemental evidence must not replace the registered mount failure.
-            pass
-    try:
-        print(message, file=sys.stderr, flush=True)
-    except (OSError, TypeError, ValueError):
-        # Diagnostics must not replace the fixed refusal.
-        pass
-
-
-def _open_pid_namespace_for_children() -> tuple[int, tuple[int, int]]:
-    """Open and identify the namespace selected for the direct PID1 fork.
-
-    Linux fork semantics place the direct child in this namespace. The host
-    verifies the transferred kernel object independently; it never reopens a
-    numeric child path. On success, ownership of the returned fd transfers to
-    the caller.
-    """
-    fd = -1
-    try:
-        try:
-            fd = os.open("/proc/self/ns/pid_for_children", os.O_RDONLY | os.O_CLOEXEC)
-        except OSError as error:
-            raise _Pid1HandoffFailure(
-                "workspace expected PID namespace handle is unavailable",
-                stage="namespace-open", cause=error) from error
-        try:
-            info = os.fstat(fd)
-        except OSError as error:
-            raise _Pid1HandoffFailure(
-                "workspace expected PID namespace handle cannot be inspected",
-                stage="namespace-fstat", cause=error) from error
-        if type(info.st_dev) is not int or type(info.st_ino) is not int \
-                or info.st_ino <= 0 or info.st_dev < 0 \
-                or info.st_dev > 0xffffffffffffffff \
-                or info.st_ino > 0xffffffffffffffff:
-            raise _Pid1HandoffFailure(
-                "workspace expected PID namespace identity is invalid",
-                stage="namespace-identity")
-        identity = (info.st_dev, info.st_ino)
-        return fd, identity
-    except BaseException as evidence_error:
-        if isinstance(evidence_error, _Pid1HandoffFailure):
-            _report_pid1_handoff_failure(evidence_error)
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError as cleanup_error:
-                _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
-        raise
-
-
-def _send_pid1_pidfd_and_wait_for_ack(pid: int, channel: socket.socket,
-                                      ready_writer: int, release_reader: int,
-                                      continue_reader: int,
-                                      continue_writer: int) -> None:
-    """Transfer PID1's pidfd and namespace fd to the host before terminal release.
-
-    The intermediate is the only non-PID1 process that inherited the readiness
-    writer after the second fork. Close its writer and the unused release/continue
-    readers before waiting so PID1 exec can produce readiness EOF. PID1 remains blocked
-    on its continue pipe until this direct parent has pinned it and captured the
-    post-fork pid_for_children identity. There is deliberately no timeout on the
-    host release: the unreaped direct child keeps its numeric PID reserved until
-    the host has finished every numeric PID operation and sends the terminal
-    release. EOF, malformed release, and channel errors abort by killing and
-    reaping this still-owned direct child.
-    """
-    pidfd = None
-    namespace_fd = None
-    released = False
-    continue_open = True
-    stage = "close-endpoints"
-    try:
-        endpoint_failure = None
-        for fd in (ready_writer, release_reader, continue_reader):
-            try:
-                os.close(fd)
-            except OSError as error:
-                failure = _Pid1HandoffFailure(
-                    "workspace PID1 intermediate endpoints could not be closed",
-                    stage=stage, cause=error)
-                if endpoint_failure is None:
-                    endpoint_failure = failure
-                else:
-                    _report_pid1_handoff_failure(failure)
-        if endpoint_failure is not None:
-            raise endpoint_failure
-        if type(pid) is not int or not 1 <= pid <= 0x7fffffff:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 identity is outside its fixed bound", stage="identity")
-        stage = "pidfd-open"
-        try:
-            pidfd = os.pidfd_open(pid, 0)
-        except (AttributeError, OSError) as error:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 could not be pinned by its direct parent",
-                stage=stage, cause=error) from error
-        stage = "namespace-identity"
-        namespace_fd, expected_namespace_identity = _open_pid_namespace_for_children()
-        if (type(expected_namespace_identity) is not tuple
-                or len(expected_namespace_identity) != 2
-                or any(type(value) is not int or not 0 <= value <= 0xffffffffffffffff
-                       for value in expected_namespace_identity)
-                or expected_namespace_identity[1] <= 0):
-            raise _Pid1HandoffFailure(
-                "workspace expected PID namespace identity is invalid",
-                stage="namespace-identity")
-        device, inode = expected_namespace_identity
-        stage = "continue-pid1"
-        try:
-            continued = os.write(continue_writer, b"C\n")
-        except OSError as error:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 continue barrier could not be released",
-                stage=stage, cause=error) from error
-        if continued != 2:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 continue barrier release was incomplete", stage=stage)
-        try:
-            continue_open = False
-            os.close(continue_writer)
-        except OSError as error:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 continue barrier could not be closed",
-                stage="continue-close", cause=error) from error
-        stage = "record"
-        try:
-            payload = PID1_HANDOFF_RECORD.pack(
-                PID1_HANDOFF_MAGIC, PID1_HANDOFF_VERSION, pid, device, inode)
-            ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                          struct.pack("ii", pidfd, namespace_fd))]
-            stage = "send"
-            sent = channel.sendmsg([payload], ancillary)
-        except OSError as error:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 pidfd transfer failed", stage=stage, cause=error) from error
-        if sent != len(payload):
-            raise _Pid1HandoffFailure(
-                "workspace PID1 pidfd transfer was incomplete", stage="send")
-        stage = "release"
-        while True:
-            try:
-                acknowledgement = channel.recv(8)
-                break
-            except InterruptedError:
-                continue
-            except OSError as error:
-                raise _Pid1HandoffFailure(
-                    "workspace PID1 terminal release could not be received",
-                    stage=stage, cause=error) from error
-        if not acknowledgement:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 host channel closed before terminal release",
-                stage="release-eof")
-        if acknowledgement != PID1_HANDOFF_ACK:
-            raise _Pid1HandoffFailure(
-                "workspace PID1 terminal release is malformed", stage="release-record")
-        released = True
-    except BaseException as original_error:
-        diagnostic = (original_error if isinstance(original_error, _Pid1HandoffFailure) else
-                      _Pid1HandoffFailure(
-                          "workspace PID1 handoff failed", stage=stage, cause=original_error))
-        _report_pid1_handoff_failure(diagnostic)
-        if not released:
-            if continue_open:
-                continue_open = False
-                try:
-                    os.close(continue_writer)
-                except OSError as cleanup_error:
-                    _report_pid1_handoff_failure(cleanup_error, stage="continue-close")
-            if pidfd is not None:
-                try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except (ProcessLookupError, AttributeError, OSError) as cleanup_error:
-                    # Never fall back to a numeric PID1 signal. Keep the child
-                    # unreaped while it observes host EOF or exits naturally.
-                    _report_pid1_handoff_failure(cleanup_error, stage="abort-pidfd-signal")
-            if type(pid) is int and 1 <= pid <= 0x7fffffff:
-                try:
-                    while True:
-                        try:
-                            waited, _status = os.waitpid(pid, 0)
-                        except InterruptedError:
-                            continue
-                        except ChildProcessError as error:
-                            raise _Pid1HandoffFailure(
-                                "workspace PID1 direct-child reap ownership was lost",
-                                stage="abort-reap", cause=error) from error
-                        except OSError:
-                            time.sleep(0.01)
-                            continue
-                        if waited == pid:
-                            break
-                except BaseException as cleanup_error:
-                    _report_pid1_handoff_failure(cleanup_error, stage="abort-reap")
-        if pidfd is not None:
-            try:
-                os.close(pidfd)
-            except OSError as cleanup_error:
-                _report_pid1_handoff_failure(cleanup_error, stage="pidfd-close")
-        if namespace_fd is not None:
-            try:
-                os.close(namespace_fd)
-            except OSError as cleanup_error:
-                _report_pid1_handoff_failure(cleanup_error, stage="namespace-close")
-        raise
-    close_failure = None
-    for owned_fd, close_stage, refusal in (
-            (pidfd, "pidfd-close", "workspace PID1 pidfd could not be closed"),
-            (namespace_fd, "namespace-close",
-             "workspace PID1 namespace handle could not be closed")):
-        if owned_fd is None:
-            continue
-        try:
-            os.close(owned_fd)
-        except OSError as error:
-            failure = _Pid1HandoffFailure(refusal, stage=close_stage, cause=error)
-            if close_failure is None:
-                close_failure = failure
-            else:
-                _report_pid1_handoff_failure(failure)
-    if close_failure is not None:
-        _report_pid1_handoff_failure(close_failure)
-        raise close_failure
-
-
-def _forget_pipe_endpoint(pipes: list[int], fd: int) -> None:
-    """Remove one transferred/closed descriptor from this process's cleanup set."""
-    try:
-        pipes.remove(fd)
-    except ValueError as error:
-        raise RuntimeError("workspace pipe endpoint ownership was already transferred") from error
-
-
-def _fork_pid1_and_handoff(channel: socket.socket, ready_writer: int,
-                           release_reader: int, continue_reader: int,
-                           continue_writer: int, deadline: float,
-                           pipes: list[int]) -> int:
-    """Fork PID1 with split continue-pipe ownership across the second fork."""
-    pid = os.fork()
-    if pid:
-        # The intermediate is the only parent-side owner of these endpoints.
-        # The sender closes the reader before waiting, and the writer only after
-        # continue or abort. Remove both from generic cleanup before transferring
-        # ownership so an error cannot cause a second close.
-        _forget_pipe_endpoint(pipes, continue_reader)
-        _forget_pipe_endpoint(pipes, continue_writer)
-        _send_pid1_pidfd_and_wait_for_ack(
-            pid, channel, ready_writer, release_reader,
-            continue_reader, continue_writer)
-    else:
-        # PID1 must not retain a writer: after its parent writes continue and
-        # closes its writer, the pipe must deliver EOF rather than remain open.
-        _forget_pipe_endpoint(pipes, continue_writer)
-        os.close(continue_writer)
-        # _await_pid1_continue owns and closes this reader on every outcome.
-        _forget_pipe_endpoint(pipes, continue_reader)
-        _await_pid1_continue(continue_reader, deadline)
-    return pid
-
-
-def _await_pid1_continue(reader: int, deadline: float) -> None:
-    """Keep PID1 stopped at the fork boundary until its parent records evidence."""
-    try:
-        response = _pipe_line(reader, deadline)
-    finally:
-        try:
-            os.close(reader)
-        except OSError:
-            pass
-    if response != b"C\n":
-        raise Refused("workspace PID1 continue barrier is malformed")
-
-
-def _receive_pid1_pidfd(
-        channel: socket.socket, deadline: float
-        ) -> tuple[int, int, int, tuple[int, int]]:
-    """Receive one fixed record and its ordered pidfd/PID-namespace descriptors."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0 or not select.select([channel], [], [], max(0, remaining))[0]:
-        raise Refused("workspace PID1 pidfd transfer timed out")
-    try:
-        payload, ancillary, flags, _address = channel.recvmsg(
-            PID1_HANDOFF_RECORD.size,
-            socket.CMSG_SPACE(struct.calcsize("i") * PID1_HANDOFF_MAX_RIGHTS),
-            socket.MSG_CMSG_CLOEXEC)
-    except (AttributeError, OSError) as error:
-        raise Refused("workspace PID1 pidfd transfer could not be received") from error
-
-    received_fds: list[int] = []
-    valid_rights_messages = 0
-    malformed_control = bool(flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
-    for level, kind, data in ancillary:
-        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-            valid_rights_messages += 1
-            item_size = struct.calcsize("i")
-            complete_bytes = len(data) - (len(data) % item_size)
-            received_fds.extend(
-                struct.unpack_from("i", data, offset)[0]
-                for offset in range(0, complete_bytes, item_size))
-            if complete_bytes != len(data):
-                malformed_control = True
-        else:
-            malformed_control = True
-
-    def close_received() -> None:
-        for fd in dict.fromkeys(received_fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    if not payload and not ancillary and not malformed_control:
-        raise Refused("workspace PID1 peer closed before the handoff record")
-    if (malformed_control or valid_rights_messages != 1 or len(received_fds) != 2
-            or len(payload) != PID1_HANDOFF_RECORD.size):
-        close_received()
-        raise Refused("workspace PID1 pidfd transfer has truncated or unexpected ancillary data")
-    try:
-        magic, version, pid, device, inode = PID1_HANDOFF_RECORD.unpack(payload)
-        if (magic != PID1_HANDOFF_MAGIC or version != PID1_HANDOFF_VERSION
-                or not 1 <= pid <= 0x7fffffff or inode <= 0):
-            raise Refused("workspace PID1 pidfd transfer record is malformed")
-        if os.readlink(f"/proc/self/fd/{received_fds[0]}") != "anon_inode:[pidfd]":
-            raise Refused("workspace PID1 transfer descriptor is not a pidfd")
-        namespace_link = os.readlink(f"/proc/self/fd/{received_fds[1]}")
-        if re.fullmatch(r"pid:\[[0-9]{1,20}\]", namespace_link) is None:
-            raise Refused("workspace PID1 transfer descriptor is not a PID namespace")
-    except (OSError, struct.error) as error:
-        close_received()
-        raise Refused("workspace PID1 pidfd transfer descriptor is invalid") from error
-    except Refused:
-        close_received()
-        raise
-    return pid, received_fds[0], received_fds[1], (device, inode)
-
-
-def _pidfd_info_reported_pid(pidfd: int) -> int:
-    """Read the pidfd's bounded kernel association from this process's fdinfo."""
-    info_fd = -1
-    try:
-        info_fd = os.open(
-            f"/proc/self/fdinfo/{pidfd}",
-            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0))
-        contents = os.read(info_fd, PID1_HANDOFF_FDINFO_LIMIT + 1)
-        if len(contents) > PID1_HANDOFF_FDINFO_LIMIT:
-            raise Refused("workspace PID1 pidfd information exceeds its fixed bound")
-        try:
-            lines = contents.decode("ascii").splitlines()
-        except UnicodeDecodeError as error:
-            raise Refused("workspace PID1 pidfd information is malformed") from error
-        pid_fields = [line.partition(":")[2].strip()
-                      for line in lines if line.startswith("Pid:")]
-        if len(pid_fields) != 1 or re.fullmatch(r"[0-9]{1,10}", pid_fields[0]) is None:
-            raise Refused("workspace PID1 pidfd association is unavailable")
-        reported_pid = int(pid_fields[0])
-        if not 1 <= reported_pid <= 0x7fffffff:
-            raise Refused("workspace PID1 pidfd association is invalid")
-        return reported_pid
-    except Refused:
-        raise
-    except OSError as error:
-        raise Refused("workspace PID1 pidfd association cannot be verified") from error
-    finally:
-        if info_fd >= 0:
-            try:
-                os.close(info_fd)
-            except OSError as error:
-                raise Refused("workspace PID1 pidfd information cannot be closed") from error
-
-
-def _verify_received_pid1(pid: int, pidfd: int, namespace_fd: int,
-                          namespace_identity: tuple[int, int]) -> None:
-    """Verify liveness, kernel PID association, and the transferred namespace fd."""
-    if select.select([pidfd], [], [], 0)[0]:
-        raise Refused("workspace PID1 exited before its transferred pidfd was received")
-    if _pidfd_info_reported_pid(pidfd) != pid:
-        raise Refused("workspace PID1 pidfd is associated with a different reported PID")
-    if (type(namespace_identity) is not tuple or len(namespace_identity) != 2
-            or any(type(value) is not int or not 0 <= value <= 0xffffffffffffffff
-                   for value in namespace_identity)
-            or namespace_identity[1] <= 0):
-        raise Refused("workspace PID1 namespace record is invalid")
-    try:
-        namespace_info = os.fstat(namespace_fd)
-        namespace_link = os.readlink(f"/proc/self/fd/{namespace_fd}")
-    except OSError as error:
-        raise Refused("workspace PID1 namespace descriptor cannot be inspected") from error
-    if (namespace_info.st_dev, namespace_info.st_ino) != namespace_identity:
-        raise Refused("workspace PID1 namespace descriptor differs from its record")
-    if namespace_link != f"pid:[{namespace_identity[1]}]":
-        raise Refused("workspace PID1 namespace descriptor is not the recorded PID namespace")
-    try:
-        namespace_type = fcntl.ioctl(namespace_fd, NS_GET_NSTYPE)
-    except OSError as error:
-        if error.errno != errno.ENOTTY:
-            raise Refused("workspace PID1 namespace type cannot be verified") from error
-    else:
-        if type(namespace_type) is not int or namespace_type != PID_NAMESPACE_NSTYPE:
-            raise Refused("workspace PID1 namespace descriptor has the wrong namespace type")
-
-
-def _ack_pid1_pidfd_transfer(channel: socket.socket) -> None:
-    try:
-        sent = channel.send(PID1_HANDOFF_ACK)
-    except OSError as error:
-        raise Refused("workspace PID1 pidfd transfer acknowledgement failed") from error
-    if sent != len(PID1_HANDOFF_ACK):
-        raise Refused("workspace PID1 pidfd transfer acknowledgement was incomplete")
-
-
-def _bootstrap_workspace_custom_diagnostic(
-                        *, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
-                        owner_uid: int, socket_uid: int, socket_gid: int, service_name: str,
-                        device: int, inode: int, lock_fds: tuple[int, ...], unit: str,
-                        order: BootstrapOrder = BootstrapOrder.PRODUCTION,
-                        candidate_staging_root: pathlib.Path | None = None) -> None:
-    """Finite root setup; only the mapped daemon remains in the unit cgroup.
-
-    The caller holds the lifecycle/code leases and verifies its exact unit and
-    protected assignment. Listener metadata retains the existing owner/VM
-    access contract; the daemon never opens its host socket directory.
-    """
-    if os.geteuid() != 0 or os.getuid() != 0:
-        raise Refused("workspace bootstrap must run as host root")
-    if not isinstance(order, BootstrapOrder):
-        try:
-            order = BootstrapOrder(order)
-        except (TypeError, ValueError) as error:
-            raise Refused("workspace bootstrap order is not an explicit reviewed recipe") from error
-    if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-        candidate_staging_root = _candidate_staging_root_for_unit(
-            unit, candidate_staging_root)
-    elif candidate_staging_root is not None:
-        raise Refused("production workspace bootstrap cannot receive candidate staging")
-    if (pathlib.Path("/proc/self/uid_map").read_text().split() != ["0", "0", "4294967295"]
-            or pathlib.Path("/proc/self/gid_map").read_text().split() != ["0", "0", "4294967295"]):
-        raise Refused("workspace bootstrap must begin in the host identity namespace")
-    if not os.environ.get("NOTIFY_SOCKET", "").startswith(("/", "@")):
-        raise Refused("workspace bootstrap requires its systemd notify socket")
-    if re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
-        raise Refused("workspace bootstrap unit identity is invalid")
-    if (type(lock_fds) is not tuple or not lock_fds or len(lock_fds) > 3
-            or len(set(lock_fds)) != len(lock_fds)
-            or any(type(fd) is not int or fd < 3 or fd == LISTENER_FD for fd in lock_fds)):
-        raise Refused("workspace bootstrap lifecycle descriptor allowlist is invalid")
-    for fd in lock_fds:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
-            raise Refused("workspace lifecycle descriptor is not a protected regular lock")
-    owner = pwd.getpwuid(owner_uid)
-    service = _private_service_account(service_name, owner_uid)
-    _require_unused_service_uid(service.pw_uid)
-    _require_bootstrap_only_cgroup()
-    maps = workspace_identity_maps(
-        service_uid=service.pw_uid, service_gid=service.pw_gid,
-        owner_uid=owner_uid, owner_gid=owner.pw_gid,
-        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
-    verify_profile_share(shared_dir, device=device, inode=inode)
-    _verify_runtime_root()
-    directory = os.lstat(socket_dir)
-    control_gid = grp.getgrnam("lm-vm-control").gr_gid
-    if (not stat.S_ISDIR(directory.st_mode) or stat.S_ISLNK(directory.st_mode)
-            or directory.st_uid != 0 or directory.st_gid != control_gid
-            or stat.S_IMODE(directory.st_mode) != 0o750):
-        raise Refused("workspace listener directory differs from its protected identity")
-    path = socket_dir / "virtiofs.sock"
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    pipes: list[int] = []
-    pid_host_channel: socket.socket | None = None
-    pid_child_channel: socket.socket | None = None
-    child = None
-    pidfd = None
-    pid_namespace_fd = None
-    daemon_pid: int | None = None
-    pid_namespace_identity: tuple[int, int] | None = None
-    handed_off = False
-    owns_listener_fd = False
-    candidate_scratch: CandidateScratch | None = None
-    fork_succeeded = False
-    intermediate_reaped = False
-    candidate_pid1_exited = False
-    candidate_cleanup_attempted = False
-    host_sigchld = None
-    deadline = time.monotonic() + 12.0
-    try:
-        # Never unlink here: the locked caller must prove old holders dead and
-        # remove only its validated stale endpoint before this bootstrap.
-        _publish_listener(listener, path, socket_uid=socket_uid, socket_gid=socket_gid)
-        # A fixed FD makes the production argv independently verifiable.
-        try:
-            os.fstat(LISTENER_FD)
-        except OSError as error:
-            if error.errno != errno.EBADF:
-                raise
-        else:
-            raise Refused("workspace fixed listener descriptor is already occupied")
-        os.dup2(listener.fileno(), LISTENER_FD, inheritable=True)
-        owns_listener_fd = True
-        listener.close()
-        ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
-        pipes.extend((ready_r, ready_w))
-        release_r, release_w = os.pipe2(os.O_CLOEXEC)
-        pipes.extend((release_r, release_w))
-        continue_r, continue_w = os.pipe2(os.O_CLOEXEC)
-        pipes.extend((continue_r, continue_w))
-        pid_host_channel, pid_child_channel = socket.socketpair(
-            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-        if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-            assert candidate_staging_root is not None
-            candidate_scratch = _create_candidate_scratch(
-                candidate_staging_root, unit=unit,
-                service_uid=service.pw_uid, service_gid=service.pw_gid)
-        operations = BootstrapOperations()
-        # The host must retain wait ownership of its direct intermediate; an
-        # inherited SIG_IGN would auto-reap it and make numeric cleanup unsafe.
-        host_sigchld = signal.getsignal(signal.SIGCHLD)
-        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        child = os.fork()
-        fork_succeeded = True
-        if child == 0:
-            try:
-                if pid_host_channel is not None:
-                    pid_host_channel.close()
-                prepared_proc: PreparedProcMount | None = None
-                child_owned_fds = (ready_r, release_w)
-                for fd in child_owned_fds:
-                    os.close(fd)
-                def await_parent_maps() -> None:
-                    os.write(ready_w, b"U\n")
-                    if _pipe_line(release_r, deadline) != b"M\n":
-                        raise Refused("workspace map release is malformed")
-
-                if order is BootstrapOrder.PRODUCTION:
-                    _production_namespace_recipe(operations, await_parent_maps)
-                elif order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-                    _candidate_parent_namespace_recipe(operations)
-                else:
-                    raise Refused("workspace PID namespace recipe is not reviewed")
-                previous_sigchld = signal.getsignal(signal.SIGCHLD)
-                # PID1 must remain an unreaped direct child until its pidfd has
-                # been transferred and the host explicitly releases us.
-                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-                if pid_child_channel is None:
-                    raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-                pid1 = _fork_pid1_and_handoff(
-                    pid_child_channel, ready_w, release_r, continue_r,
-                    continue_w, deadline, pipes)
-                if pid1:
-                    os._exit(0)
-                if pid_child_channel is not None:
-                    pid_child_channel.close()
-                signal.signal(signal.SIGCHLD, previous_sigchld)
-                if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-                    assert candidate_scratch is not None
-                    prepared_proc = _candidate_pid1_namespace_recipe(
-                        operations, await_parent_maps, candidate_scratch)
-                _exec_workspace_pid1(
-                    shared_dir=shared_dir, device=device, inode=inode,
-                    lock_fds=lock_fds, ready_fd=ready_w,
-                    release_fd=release_r, deadline=deadline,
-                    order=order, prepared_proc=prepared_proc,
-                    operations=operations)
-            except BaseException as error:
-                if isinstance(error, _Pid1HandoffFailure):
-                    _report_pid1_handoff_failure(error)
-                else:
-                    _report_workspace_bootstrap_failure(error)
-                os._exit(1)
-        if pid_child_channel is not None:
-            pid_child_channel.close()
-            pid_child_channel = None
-        for fd in (ready_w, release_r, continue_r, continue_w):
-            _forget_pipe_endpoint(pipes, fd)
-            os.close(fd)
-        if order is BootstrapOrder.PRODUCTION:
-            if _pipe_line(ready_r, deadline) != b"U\n":
-                raise Refused("workspace user namespace handshake is malformed")
-            map_pid = child
-        else:
-            if pid_host_channel is None:
-                raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity = \
-                _receive_pid1_pidfd(pid_host_channel, deadline)
-            _verify_received_pid1(
-                daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
-            map_pid = daemon_pid
-            if _pipe_line(ready_r, deadline) != b"U\n":
-                raise Refused("workspace user namespace handshake is malformed")
-        proc = pathlib.Path("/proc") / str(map_pid)
-        _write_and_verify_namespace_maps(proc, maps)
-        os.write(release_w, b"M\n")
-        if order is BootstrapOrder.PRODUCTION:
-            if pid_host_channel is None:
-                raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity = \
-                _receive_pid1_pidfd(pid_host_channel, deadline)
-            _verify_received_pid1(
-                daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
-        if _pipe_line(ready_r, deadline) != b"R\n":
-            raise Refused("workspace PID1 readiness handshake is malformed")
-        assert daemon_pid is not None
-        proc = pathlib.Path("/proc") / str(daemon_pid)
-        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
-                      if ":" in line)
-        if (status.get("NSpid", "").split()[-1:] != ["1"]
-                or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
-                or (proc / "uid_map").read_text().split() != maps.uid_map.split()
-                or (proc / "gid_map").read_text().split() != maps.gid_map.split()
-                or (proc / "cgroup").read_bytes() != pathlib.Path("/proc/self/cgroup").read_bytes()):
-            raise Refused("workspace handoff did not identify the mapped PID1 in this cgroup")
-        if pidfd is None:
-            raise Refused("workspace PID1 lost its pinned process identity")
-        assert pid_namespace_fd is not None
-        _verify_received_pid1(
-            daemon_pid, pidfd, pid_namespace_fd, pid_namespace_identity)
-        if candidate_scratch is not None:
-            # R means PID1 detached the whole old-root subtree, verified the
-            # surviving proc mount, and completed final-root setup. This host-
-            # root process owns the staging RuntimeDirectory; validate and
-            # remove only the generated empty child before E.
-            candidate_cleanup_attempted = True
-            _cleanup_candidate_scratch(candidate_scratch)
-        os.write(release_w, b"E\n")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([ready_r], [], [], max(0, remaining))[0]:
-            raise Refused("workspace daemon exec timed out")
-        if os.read(ready_r, 1):
-            raise Refused("workspace daemon exec handshake is malformed")
-        if select.select([pidfd], [], [], 0)[0]:
-            raise Refused("workspace PID1 exited before its notify handoff")
-        _notify_mainpid(daemon_pid, unit, deadline)
-        if pid_host_channel is None:
-            raise Refused("workspace PID1 pidfd transfer channel is unavailable")
-        _ack_pid1_pidfd_transfer(pid_host_channel)
-        if child is not None and child > 0:
-            intermediate_status = _reap_namespace_intermediate(child, deadline)
-            child = None
-            intermediate_reaped = True
-            if intermediate_status != 0:
-                raise Refused("workspace namespace intermediate did not exit cleanly")
-        handed_off = True
-    finally:
-        listener.close()
-        for fd in pipes:
-            os.close(fd)
-        if owns_listener_fd:
-            os.close(LISTENER_FD)
-        descriptor_close_failed = False
-        if pidfd is not None:
-            if not handed_off:
-                try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except (AttributeError, OSError):
-                    # Continue to the terminal channel abort; the intermediate
-                    # retains/reaps its direct child without a numeric PID1
-                    # fallback.
-                    pass
-                if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-                    try:
-                        candidate_pid1_exited = bool(
-                            select.select([pidfd], [], [], 2.0)[0])
-                    except OSError:
-                        candidate_pid1_exited = False
-            try:
-                os.close(pidfd)
-            except OSError:
-                descriptor_close_failed = True
-        if pid_namespace_fd is not None:
-            try:
-                os.close(pid_namespace_fd)
-            except OSError:
-                descriptor_close_failed = True
-        # Closing this host endpoint is the terminal abort signal. It must
-        # happen only after procfs/MainPID operations (and any pidfd-only
-        # cleanup) have stopped, so the intermediate's child cannot be reaped
-        # while a host operation could still use its numeric PID.
-        if pid_host_channel is not None:
-            pid_host_channel.close()
-        if pid_child_channel is not None:
-            pid_child_channel.close()
-        if child is not None and child > 0:
-            # The channel close above asks the intermediate to terminate and
-            # reap PID1. Keep this host return bounded if that process is
-            # stopped, hung, or blocked in its own child wait. The host may use
-            # only this still-owned direct child's numeric PID here.
-            try:
-                intermediate_status = _reap_aborted_namespace_intermediate(child)
-            except BaseException:
-                intermediate_status = None
-            if intermediate_status is not None:
-                intermediate_reaped = True
-                child = None
-        if host_sigchld is not None:
-            signal.signal(signal.SIGCHLD, host_sigchld)
-        if candidate_scratch is not None and not candidate_cleanup_attempted:
-            children_gone = not fork_succeeded
-            if fork_succeeded:
-                children_gone = (intermediate_reaped
-                                 and _bootstrap_has_no_child_processes()
-                                 and (pidfd is None or candidate_pid1_exited))
-            if children_gone:
-                _cleanup_candidate_scratch(candidate_scratch)
-        if descriptor_close_failed:
-            raise Refused("workspace transferred descriptor cleanup failed")
 
 
 def _unshare_identity_user_namespace() -> None:
@@ -3781,7 +2347,7 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
 
 def _abort_native_adapter_child(pid: int) -> None:
     """Bound cleanup of the direct, still-unreaped adapter child."""
-    result = _reap_aborted_namespace_intermediate(pid)
+    result = _reap_aborted_native_adapter_child(pid)
     if result is None:
         raise Refused("native virtiofsd adapter child could not be reaped safely")
 
@@ -3969,23 +2535,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
 def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
                         owner_uid: int, socket_uid: int, socket_gid: int,
                         service_name: str, device: int, inode: int,
-                        lock_fds: tuple[int, ...], unit: str,
-                        order: BootstrapOrder = BootstrapOrder.PRODUCTION,
-                        candidate_staging_root: pathlib.Path | None = None) -> None:
-    """Use native virtiofsd for production; keep the old recipe diagnostic-only."""
-    if not isinstance(order, BootstrapOrder):
-        try:
-            order = BootstrapOrder(order)
-        except (TypeError, ValueError) as error:
-            raise Refused("workspace bootstrap order is invalid") from error
-    if order is BootstrapOrder.PID_MOUNT_FIRST_CANDIDATE:
-        return _bootstrap_workspace_custom_diagnostic(
-            shared_dir=shared_dir, socket_dir=socket_dir, owner_uid=owner_uid,
-            socket_uid=socket_uid, socket_gid=socket_gid, service_name=service_name,
-            device=device, inode=inode, lock_fds=lock_fds, unit=unit,
-            order=order, candidate_staging_root=candidate_staging_root)
-    if candidate_staging_root is not None:
-        raise Refused("native workspace adapter cannot receive diagnostic staging")
+                        lock_fds: tuple[int, ...], unit: str) -> None:
+    """Run the fixed native virtiofsd adapter; no alternate bootstrap recipe exists."""
     return _bootstrap_workspace_native(
         shared_dir=shared_dir, socket_dir=socket_dir, owner_uid=owner_uid,
         socket_uid=socket_uid, socket_gid=socket_gid, service_name=service_name,
@@ -4019,9 +2570,6 @@ def workspace_unit_group_matches(unit: str, group: str) -> bool:
     if unit == "little-mester-vm-workspace.service":
         return group == "lm-vm-control"
     if re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service", unit):
-        return group in ("", "root", "0")
-    if re.fullmatch(
-            r"little-mester-vm-profile-[0-9a-f]{12}-workspace-candidate\.service", unit):
         return group in ("", "root", "0")
     return False
 
@@ -4182,8 +2730,7 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
 
 
 def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
-                    device: int, inode: int,
-                    order: BootstrapOrder = BootstrapOrder.PRODUCTION) -> None:
+                    device: int, inode: int) -> None:
     """Independently prove post-exec confinement and the actual accept loop.
 
     Never connect-probe the single-client listener. READY from the finite
@@ -4191,91 +2738,9 @@ def workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     """
     if os.geteuid() != 0 or re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", unit) is None:
         raise Refused("workspace readiness requires its fixed root service entrypoint")
-    if not isinstance(order, BootstrapOrder):
-        try:
-            order = BootstrapOrder(order)
-        except (TypeError, ValueError) as error:
-            raise Refused("workspace readiness order is not a reviewed recipe") from error
-    if order is BootstrapOrder.PRODUCTION:
-        return _native_workspace_ready(
-            unit=unit, service_name=service_name, owner_uid=owner_uid,
-            device=device, inode=inode)
-    owner = pwd.getpwuid(owner_uid)
-    service = _private_service_account(service_name, owner_uid)
-    maps = workspace_identity_maps(
-        service_uid=service.pw_uid, service_gid=service.pw_gid,
-        owner_uid=owner_uid, owner_gid=owner.pw_gid,
-        supplementary_gids=os.getgrouplist(owner.pw_name, owner.pw_gid))
-    properties = ("Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
-                  "InvocationID", "User", "Group", "SupplementaryGroups", "PrivateUsers", "NoNewPrivileges",
-                  "CapabilityBoundingSet", "AmbientCapabilities")
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "show", "--no-pager",
-         *(f"--property={key}" for key in properties), unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=5, check=False)
-    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "all"
-            or (state.get("ActiveState"), state.get("SubState")) not in
-            (("active", "running"), ("activating", "start-post"))
-            or state.get("User", "") not in ("", "root", "0")
-            or not workspace_unit_group_matches(unit, state.get("Group", ""))
-            or state.get("SupplementaryGroups", "").split()
-            or state.get("PrivateUsers") not in ("no", "false")
-            or state.get("NoNewPrivileges") != "yes"
-            or state.get("AmbientCapabilities", "")
-            or set(state.get("CapabilityBoundingSet", "").upper().split())
-            != set(BOOTSTRAP_CAP_NAMES.split())
-            or re.fullmatch(r"[1-9][0-9]{0,9}", state.get("MainPID", "")) is None
-            or re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is None):
-        raise Refused("workspace unit has unsafe notify, identity, or privilege state")
-    pid = int(state["MainPID"])
-    proc = pathlib.Path("/proc") / str(pid)
-    expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
-    expected_argv = _build_diagnostic_chroot_argv()
-    deadline = time.monotonic() + 8.0
-    while True:
-        try:
-            argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
-            environment = (proc / "environ").read_bytes()
-            status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
-                          if ":" in line)
-            root = os.stat(proc / "root")
-            namespaces = all(os.stat(proc / "ns" / ns).st_ino
-                             != os.stat(pathlib.Path("/proc/self/ns") / ns).st_ino
-                             for ns in ("user", "mnt", "pid", "net"))
-            if (argv == expected_argv and (root.st_dev, root.st_ino) == (device, inode)
-                    and namespaces and status.get("NSpid", "").split()[-1:] == ["1"]
-                    and status.get("Uid", "").split() == [str(service.pw_uid)] * 4
-                    and status.get("Gid", "").split() == [str(service.pw_gid)] * 4
-                    and b"NOTIFY_SOCKET=" not in environment
-                    and not status.get("Groups", "").split()
-                    and status.get("NoNewPrivs", "").strip() == "1"
-                    and status.get("Seccomp", "").strip() == "2"
-                    and all(int(status[key].strip(), 16) == expected_caps
-                            for key in ("CapEff", "CapPrm"))
-                    and all(int(status[key].strip(), 16) == 0 for key in ("CapInh", "CapAmb"))
-                    and int(status["CapBnd"].strip(), 16) & ~expected_caps == 0
-                    and (proc / "uid_map").read_text().split() == maps.uid_map.split()
-                    and (proc / "gid_map").read_text().split() == maps.gid_map.split()
-                    and (proc / "setgroups").read_text().strip() == "allow"
-                    and (proc / "cgroup").read_text().strip() == "0::" + state["ControlGroup"]
-                    and _cgroup_members(state["ControlGroup"]) <= {pid, os.getpid()}):
-                pid_owner = pid_namespace_owner_identity(proc / "ns" / "pid")
-                owner_userns_path = (proc / "ns" / "user"
-                                     if order is BootstrapOrder.PRODUCTION
-                                     else pathlib.Path("/proc/self/ns/user"))
-                owner_userns = os.stat(owner_userns_path)
-                if pid_owner != (owner_userns.st_dev, owner_userns.st_ino):
-                    raise Refused(
-                        "workspace PID namespace owner differs from its selected recipe")
-                if _accept_loop_log(unit, state["InvocationID"], pid):
-                    return
-        except (OSError, ValueError, KeyError, TypeError):
-            pass  # bounded retries while the pinned daemon completes its chroot
-        if time.monotonic() >= deadline:
-            raise Refused("workspace daemon did not prove confinement and accept-loop readiness")
-        time.sleep(0.05)
+    return _native_workspace_ready(
+        unit=unit, service_name=service_name, owner_uid=owner_uid,
+        device=device, inode=inode)
 
 
 def verify_profile_share(shared_dir: pathlib.Path, *, device: int, inode: int) -> None:

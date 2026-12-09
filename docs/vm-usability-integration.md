@@ -606,119 +606,29 @@ change. Workspace security-label evidence is likewise reduced to
 `unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
 `unavailable`, without the original profile identity.
 
-AppArmor remains an optional host LSM policy, not a runtime package or policy
-dependency; installation does not add AppArmor packages, profiles, or host
-policy changes. Do not disable AppArmor or
-`kernel.apparmor_restrict_unprivileged_userns` to make profile startup pass.
-The profile workspace unit's `ProtectKernelTunables=yes` remains in place while
-the failing mount stage is unknown. Any bootstrap-specific relaxation must first
-be demonstrated by a one-setting hosted comparison and must retain the final
-child's private namespaces, minimal root without host `/sys`, fresh read-only
-procfs, pivot/detach, exact maps, capability drop, and no-new-privileges state.
-No hardening directive or AppArmor policy is changed by this diagnostic update;
-the actual startup fix remains pending a hosted profile rerun.
+#### Workspace startup and reboot networking findings (2026-12)
 
-#### Read-only procfs startup failure — diagnostic-only follow-up (2026-12-07)
+Hosted run `48198735751` failed named-profile workspace startup at
+`remount-pinned-runtime-root-readonly` before virtiofsd started. The root is
+already read-only under the unit's `ProtectSystem=strict`; the candidate removes
+only the redundant `MS_BIND|MS_REMOUNT|MS_RDONLY` call. It retains the private
+self-bind and fail-closed `statvfs` read-only verification. A locked mount
+attribute is a plausible explanation for the failure, not a proven cause. The
+run did not exercise candidate ordering and does not qualify startup.
 
-Hosted run `47884270870` reported profile workspace startup failing at
-`mount-readonly-procfs` / `mount` with `EPERM`; the later `release-eof` is
-downstream. The default singleton's full KVM lifecycle passed, and host policy
-was unchanged. The cause of the profile mount denial is unknown; this evidence
-does not attribute it to systemd, AppArmor, or any other setting. Candidate
-ordering was not exercised.
+The reboot SSH timeout was separately associated with `systemd-networkd-wait-online`
+and a NoCloud seed without explicit network configuration. The proposed seed now
+sets IPv4 DHCP on the virtio NIC and disables DHCPv6 and router advertisements;
+reboot readiness requires authenticated SSH, an IPv4 address, and an IPv4 default
+route. This contract has not yet been tested in a transient guest.
 
-The diagnostic-only follow-up attaches the existing bounded, sanitized
-child-state context solely to this registered initiating mount failure, while
-preserving its stage/syscall/errno if collecting or encoding supplemental context
-fails. Focused local workspace and profile-diagnostic tests and the diagnostic
-contract checker pass. This is not an EPERM fix or causal attribution. No policy,
-namespace recipe, lifecycle, or candidate-order behavior changes. Hosted rerun
-requires owner authorization and remains pending, as do production workspace
-startup, guest/workspace acceptance, and the separate candidate-order gate.
-
-Hosted run `47899058147` exercised source HEAD
-`2d0a40692edb500f5a071d3ffe14424ff409f926` in PR merge candidate
-`9b5477b1372b5b14b7d878be0e1b1e29e1531cc7`. Three Ubuntu 24.04.5/systemd
-255 lanes reached production named-profile workspace startup: AWS `us-east-1`
-profile integration, AWS `us-west-2` workspace services, and Azure `eastus`
-workspace candidate-order. Each reported the initiating
-`mount-readonly-procfs` / `mount` failure as `EPERM`. The Azure candidate-order
-lane failed its production prerequisite first; the candidate recipe was
-explicitly `NOT_EXERCISED`, so this run provides no candidate-order result.
-
-Across the supplied failure summaries, the restricted-proc target and workspace
-bind target were not mounted, while the minimal root was read-only. Child status
-reported `NoNewPrivs=1`, `Seccomp=2`, and a label classified as `unconfined`;
-the bounded proc-mount-tree selection was incomplete (14 matched, 6 omitted).
-The AppArmor unprivileged-userns restriction was observed as `1` and unchanged,
-and the collected AppArmor audit summaries contained zero records. These are
-observations only: they neither identify nor rule out a specific cause of the
-mount `EPERM`. The later PID1 `release-eof` record is downstream. Candidate
-installation, signed control installation, profile installation/provisioning,
-and cleanup passed in the shown lanes, but no named-profile workspace startup,
-guest/workspace acceptance, or candidate-order criterion was qualified. The
-failure-diagnostic artifacts uploaded successfully; later duplicate diagnostic
-emissions also reported `FileExistsError`, a separate diagnostics-path issue to
-review without conflating it with the mount failure. No sandbox policy or
-production bootstrap behavior changed, and no guarded feasibility probe ran.
-
-#### Diagnosis-first disposable reproducer — source review approved, run pending
-
-Added `tools/diagnostics/workspace-proc-mount-repro.py` with an owner procedure in
-`docs/workspace-proc-mount-diagnosis.md` and offline regressions in
-`tests/vm-workspace-proc-mount-repro.test.py`. The runner reuses production
-namespace/mount primitives, but is only a **mechanism reproducer using production
-primitives; controlled unit approximation**—not full production bootstrap
-equivalence or qualification. Its A/B comparison varies only
-`ProtectKernelTunables` after documented diagnostic substitutions. That
-differential remains a hypothesis, not an established cause or proposed
-production fix.
-
-Sol Medium's final exact-content review approved the runner, tests, and procedure
-as a source-only handoff. The 47 focused offline tests, Ruff, in-memory syntax
-compilation, and `git diff --check` pass. No privileged reproducer, systemd
-mutation, KVM operation, hosted action, or guarded candidate-order probe was
-run. The review does not authorize execution, establish root cause, qualify
-production startup, or provide candidate-order evidence. The named-profile
-workspace still fails at `mount-readonly-procfs`/`mount`/`EPERM`; candidate order
-remains `NOT_EXERCISED`. A future run requires separate owner authorization
-naming the exact disposable VM, and its result cannot qualify production or
-candidate behavior. Production workspace startup must pass before candidate
-order is exercised.
-
-Reviewed file SHA-256 values:
-
-- Runner: `5d4f4990b99fcadf62c943a774466628554e2b45fc049d46d689d2bbd6def43a`
-- Tests: `dd6124068aa2829e4b2c1968144b925ee64baa91f2047220f0163f53dd861597`
-- Procedure: `da04c3082bcf1ed04bf7cc7029aa7749c1a456d96149a882bda14d2eedaac51c`
-
-#### PID-namespace handoff correction — hosted qualification pending
-
-Hosted run `47875928624` reported the initiating workspace-bootstrap failure as
-`namespace-open` / `EACCES` while opening `/proc/<pid>/ns/pid`; the subsequent
-handoff EOF and bootstrap refusal are downstream. The bootstrap had already
-opened `/proc/self/ns/pid_for_children` and recorded its device/inode, but closed
-that descriptor before opening the per-PID namespace path. Sol Medium approved
-the narrow design to retain and transfer that already-open namespace descriptor
-with the existing pidfd, relying on the direct fork after `CLONE_NEWPID` to place
-PID1 in the parent's `pid_for_children` namespace. The approved change now retains
-and transfers that FD. Sol Medium reviewed exact commit
-`dc306c4187e7e02af9fd0627b05723fee8947019` and approved it with no source
-blockers. That review and the local regression suites do not establish kernel
-namespace membership or hosted startup; hosted KVM qualification remains pending.
-
-The change preserves the direct-fork relationship and PID1 continue
-barrier; pidfd-to-PID association; namespace-FD identity, link and type checks;
-exact user/group map readback; mapped PID1 status and cgroup checks; repeated
-host-side descriptor verification; systemd MainPID handoff; terminal ACK; and
-per-process descriptor ownership/cleanup. It must not add a numeric-PID fallback,
-weaken a check, change the production recipe/default, or combine the separately
-gated candidate-order recipe with production. No host capability, AppArmor setting,
-systemd policy, or other sandbox control changes. Even if implemented and locally
-reviewed, this does not establish hosted startup, guest readiness, workspace I/O,
-candidate-order behavior, or owner acceptance; hosted KVM qualification must be
-rerun under unchanged policy, with candidate-order tested only after production
-workspace startup succeeds.
+The old procfs A/B/C and feasibility probes, diagnostic reproducer/workflow, and
+alternate candidate-order bootstrap/workflow have been retired. They did not
+establish the mount failure's cause or qualify production. Run IDs, review notes,
+effective unit-policy comparisons, and experiment findings are preserved in
+ticket 067. Do not disable AppArmor or change host policy based on those
+observations. Hosted KVM reruns and full install-to-resume/two-profile
+qualification remain outstanding.
 
 The required contract for changed and unchanged assignment starts is to stop all old consumers and require
 inactive units, `MainPID=0`, no pending jobs, and recursively empty cgroups before

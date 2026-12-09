@@ -238,6 +238,17 @@ ci_kvm_restart_readiness_command() {
   # shellcheck disable=SC2016
   printf 'if ! test -x %q; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=opencode-binary-missing; exit 43; fi\n' "$opencode_binary"
   cat <<'REMOTE'
+if ! ip -4 -o addr show scope global | grep -Eq ' inet [0-9.]+/[0-9]+'; then
+  printf '%s\n' KVM_RESTART_REMOTE_CHECK=ipv4-address-missing
+  exit 49
+fi
+if ! ip -4 route show default | grep -Eq '^default via [0-9.]+ '; then
+  printf '%s\n' KVM_RESTART_REMOTE_CHECK=ipv4-default-route-missing
+  exit 50
+fi
+printf '%s\n' KVM_RESTART_IPV4_READY
+REMOTE
+  cat <<'REMOTE'
 printf '%s\n' KVM_RESTART_REMOTE_READY
 REMOTE
 }
