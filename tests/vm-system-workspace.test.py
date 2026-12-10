@@ -353,6 +353,8 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=owner))
             stack.enter_context(mock.patch.object(workspace, "verify_profile_share"))
             stack.enter_context(mock.patch.object(workspace, "_verify_runtime_root"))
+            prepare_proc = stack.enter_context(mock.patch.object(
+                workspace, "_prepare_proc_before_identity_namespace"))
             stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=directory))
             stack.enter_context(mock.patch.object(workspace.grp, "getgrnam",
                                                   return_value=SimpleNamespace(gr_gid=55)))
@@ -384,6 +386,9 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                 device=8, inode=19, lock_fds=(3,), unit="test.service")
 
         write_maps.assert_called_once_with(pathlib.Path("/proc/123"), maps)
+        # The production-starting parent stays in systemd's mount namespace;
+        # private proc preparation only runs in the forked child branch.
+        prepare_proc.assert_not_called()
         verify.assert_called_once_with(
             123, service=service, maps=maps, lock_fds=(3,), device=8, inode=19)
         notify.assert_called_once()
@@ -564,6 +569,32 @@ class WorkspaceAbortedNativeAdapterTests(unittest.TestCase):
 class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
     """Mocked orchestration checks only; these do not prove kernel feasibility."""
 
+    def test_pre_userns_preparation_failure_blocks_parent_map_handshake(self):
+        writes = []
+        failure = workspace._WorkspaceBootstrapFailure(
+            "private mount failure", stage="bind-restricted-proc-view",
+            operation="mount", error_number=errno.EPERM)
+        with (mock.patch.object(workspace, "_prepare_proc_before_identity_namespace",
+                                side_effect=failure),
+              mock.patch.object(workspace.os, "setgroups") as setgroups,
+              mock.patch.object(workspace, "_unshare_identity_user_namespace") as unshare,
+              mock.patch.object(workspace.os, "write",
+                                side_effect=lambda fd, data: writes.append((fd, data)) or len(data)),
+              mock.patch.object(workspace, "_report_workspace_bootstrap_failure")):
+            self.assertFalse(workspace._initialize_identity_namespace_child(41))
+
+        self.assertEqual(writes, [(41, b"X\n")])
+        setgroups.assert_not_called()
+        unshare.assert_not_called()
+        map_child = mock.Mock()
+        with (mock.patch.object(workspace, "_pipe_line", return_value=b"X\n"),
+              mock.patch.object(workspace, "_write_and_verify_namespace_maps",
+                                side_effect=map_child),
+              self.assertRaisesRegex(workspace.Refused, "user namespace could not be created")):
+            workspace._parent_map_identity_namespace_child(
+                42, 123, 1.0, workspace.WorkspaceIdentityMaps("", ""))
+        map_child.assert_not_called()
+
     def test_native_adapter_enters_pinned_root_after_private_root_proc_and_workspace_setup(self):
         class NativeOperations:
             def __init__(self):
@@ -572,11 +603,17 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             def create_native_mount_namespace(self):
                 self.events.append("private-mount-namespace")
 
+            def create_pre_userns_mount_namespace(self):
+                self.events.append("pre-userns-private-mount-namespace")
+
             def make_mount_tree_private(self):
                 self.events.append("private-propagation")
 
             def verify_native_runtime_root_readonly(self):
-                self.events.append("pinned-root-readonly")
+                self.events.append("pinned-root-readonly-and-empty-targets")
+
+            def verify_mapped_runtime_root(self):
+                self.events.append("mapped-root-proc-and-workspace-checks")
 
             def bind_restricted_proc_view(self):
                 self.events.append("restricted-proc-bind")
@@ -590,13 +627,18 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                 self.events.append("enter-pinned-root")
 
         operations = NativeOperations()
+        workspace._prepare_proc_before_identity_namespace(operations=operations)
+        operations.events.append("userns-maps-written-and-verified")
         workspace._prepare_native_runtime_root(
             shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
             operations=operations)
 
         self.assertEqual(operations.events, [
-            "private-mount-namespace", "private-propagation", "pinned-root-readonly",
-            "restricted-proc-bind", "assigned-workspace-bind", "enter-pinned-root",
+            "pre-userns-private-mount-namespace", "private-propagation",
+            "pinned-root-readonly-and-empty-targets", "restricted-proc-bind",
+            "userns-maps-written-and-verified", "private-mount-namespace",
+            "private-propagation", "mapped-root-proc-and-workspace-checks",
+            "assigned-workspace-bind", "enter-pinned-root",
         ])
         self.assertEqual(operations.workspace,
                          (pathlib.Path("/assigned"), workspace.RUNTIME_WORKSPACE, 8, 19))
@@ -604,25 +646,60 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
         self.assertNotIn("pivot-root", operations.events)
         self.assertNotIn("mount-fresh-proc", operations.events)
 
-    def test_native_mount_namespace_and_proc_bind_are_explicit_and_recursive(self):
+    def test_proc_is_bound_nonrecursively_before_userns_then_mapped_mountns_is_new(self):
         operations = workspace.BootstrapOperations()
-        with (mock.patch.object(workspace, "_syscall") as syscall,
-              mock.patch.object(workspace, "_mount") as mount,
-              mock.patch.object(workspace, "_verify_restricted_proc_view_bind") as verify):
-            operations.create_native_mount_namespace()
-            operations.make_mount_tree_private()
-            operations.bind_restricted_proc_view()
+        events = []
 
-        syscall.assert_called_once_with(
-            "unshare", 0x00020000, bootstrap_step="unshare-native-mount-namespace",
-            operation="unshare(CLONE_NEWNS)")
-        self.assertEqual(mount.call_args_list[0], mock.call(
-            None, pathlib.Path("/"), None, 16384 | 262144,
-            bootstrap_step="make-mount-tree-private"))
-        self.assertEqual(mount.call_args_list[1], mock.call(
-            "/proc", workspace.RUNTIME_PROC, None, 4096 | 16384,
-            bootstrap_step="bind-restricted-proc-view"))
-        verify.assert_called_once_with()
+        def syscall(*args, **kwargs):
+            events.append(("syscall", args, kwargs))
+
+        def mount(*args, **kwargs):
+            events.append(("mount", args, kwargs))
+
+        def verify_proc():
+            events.append(("verify-proc-root-only",))
+
+        with (mock.patch.object(workspace, "_syscall", side_effect=syscall),
+              mock.patch.object(workspace, "_mount", side_effect=mount),
+              mock.patch.object(workspace, "_verify_restricted_proc_view_bind",
+                                side_effect=verify_proc),
+              mock.patch.object(operations, "verify_native_runtime_root_readonly",
+                                side_effect=lambda: events.append(("verify-initial-root",))),
+              mock.patch.object(operations, "verify_mapped_runtime_root",
+                                side_effect=lambda: events.append(("verify-mapped-root",))),
+              mock.patch.object(operations, "bind_verified_workspace",
+                                side_effect=lambda *_args, **_kwargs:
+                                events.append(("bind-workspace",))),
+              mock.patch.object(operations, "enter_native_runtime_root",
+                                side_effect=lambda **_kwargs: events.append(("chroot",))),
+              mock.patch.object(workspace, "_unshare_identity_user_namespace",
+                                side_effect=lambda: events.append(("userns-boundary",)))):
+            workspace._prepare_proc_before_identity_namespace(operations=operations)
+            workspace._unshare_identity_user_namespace()
+            workspace._prepare_native_runtime_root(
+                shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                operations=operations)
+
+        self.assertEqual(events, [
+            ("syscall", ("unshare", 0x00020000), {
+                "bootstrap_step": "unshare-pre-userns-mount-namespace",
+                "operation": "unshare(CLONE_NEWNS)"}),
+            ("mount", (None, pathlib.Path("/"), None, 16384 | 262144), {
+                "bootstrap_step": "make-mount-tree-private"}),
+            ("verify-initial-root",),
+            ("mount", ("/proc", workspace.RUNTIME_PROC, None, 4096), {
+                "bootstrap_step": "bind-restricted-proc-view"}),
+            ("verify-proc-root-only",),
+            ("userns-boundary",),
+            ("syscall", ("unshare", 0x00020000), {
+                "bootstrap_step": "unshare-native-mount-namespace",
+                "operation": "unshare(CLONE_NEWNS)"}),
+            ("mount", (None, pathlib.Path("/"), None, 16384 | 262144), {
+                "bootstrap_step": "make-mount-tree-private"}),
+            ("verify-mapped-root",),
+            ("bind-workspace",),
+            ("chroot",),
+        ])
 
     def test_systemd_pinned_runtime_root_is_verified_readonly_without_custom_mount(self):
         directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
@@ -654,6 +731,39 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                 operations.verify_native_runtime_root_readonly()
 
         self.assertEqual(events, [])
+
+    def test_mapped_mount_namespace_rechecks_readonly_root_proc_identity_and_workspace_target(self):
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o555)
+        with (mock.patch.object(workspace.os, "statvfs",
+                                return_value=SimpleNamespace(f_flag=os.ST_RDONLY)) as statvfs,
+              mock.patch.object(workspace, "_verify_restricted_proc_view_bind") as verify_proc,
+              mock.patch.object(workspace.os, "lstat", return_value=directory) as lstat,
+              mock.patch.object(workspace.os, "listdir", return_value=[]) as listdir):
+            workspace.BootstrapOperations().verify_mapped_runtime_root()
+
+        statvfs.assert_called_once_with(workspace.RUNTIME_ROOT)
+        verify_proc.assert_called_once_with()
+        lstat.assert_called_once_with(workspace.RUNTIME_WORKSPACE)
+        listdir.assert_called_once_with(workspace.RUNTIME_WORKSPACE)
+
+    def test_mapped_mount_namespace_fails_closed_on_writable_root_or_invalid_proc_bind(self):
+        operations = workspace.BootstrapOperations()
+        with (mock.patch.object(workspace.os, "statvfs",
+                                return_value=SimpleNamespace(f_flag=0)),
+              mock.patch.object(workspace, "_verify_restricted_proc_view_bind") as verify_proc):
+            with self.assertRaisesRegex(workspace._WorkspaceBootstrapFailure,
+                                        "pinned runtime root is not read-only"):
+                operations.verify_mapped_runtime_root()
+        verify_proc.assert_not_called()
+
+        with (mock.patch.object(workspace.os, "statvfs",
+                                return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
+              mock.patch.object(workspace, "_verify_restricted_proc_view_bind",
+                                side_effect=workspace.Refused("private proc mismatch"))):
+            with self.assertRaises(workspace._WorkspaceBootstrapFailure) as caught:
+                operations.verify_mapped_runtime_root()
+        self.assertEqual((caught.exception.stage, caught.exception.operation),
+                         ("verify-restricted-proc-view", "verify"))
 
     def test_runtime_root_mount_target_failures_have_fixed_substages_and_errno(self):
         cases = (
@@ -795,7 +905,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
         self.assertEqual(events[4][3], {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
         self.assertFalse(hasattr(workspace, "VIRTIOFSD_CANDIDATES"))
 
-    def test_restricted_proc_bind_requires_matching_masked_mount_topology(self):
+    def test_prepared_proc_bind_keeps_root_identity_without_inheriting_masks(self):
         target = workspace.RUNTIME_PROC
         common = {
             "mount_options": frozenset(("rw", "nosuid", "nodev", "noexec")),
@@ -810,22 +920,34 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
                                         filesystem="proc", source="proc",
                                         super_options=frozenset(("rw", "relatime")), device="0:42"),
             workspace.ProcMountEvidence("3", "/", str(target), **common),
-            workspace.ProcMountEvidence("4", "/sys", str(target / "sys"),
-                                        mount_options=frozenset(("ro", "nosuid", "nodev", "noexec")),
-                                        filesystem="proc", source="proc",
-                                        super_options=frozenset(("rw", "relatime")), device="0:42"),
         ]
         with mock.patch.object(workspace, "_proc_mount_records", return_value=rows):
             workspace._verify_restricted_proc_view_bind()
 
-        weakened = [*rows[:3], workspace.ProcMountEvidence(
-            "5", "/sys", str(target / "sys"),
-            mount_options=frozenset(("rw", "nosuid", "nodev", "noexec")),
-            filesystem="proc", source="proc",
-            super_options=frozenset(("rw", "relatime")), device="0:42")]
-        with mock.patch.object(workspace, "_proc_mount_records", return_value=weakened), \
-                self.assertRaisesRegex(workspace.Refused, "differs from the service proc topology"):
+        # The source may keep systemd's child masks; only the prepared target
+        # must contain the one matching proc root mount.
+        with mock.patch.object(workspace, "_proc_mount_records", return_value=rows + [
+                workspace.ProcMountEvidence("4", "/sys", str(target / "sys"),
+                                            mount_options=frozenset(("ro", "nosuid", "nodev", "noexec")),
+                                            filesystem="proc", source="proc",
+                                            super_options=frozenset(("rw", "relatime")),
+                                            device="0:42")]), \
+                self.assertRaisesRegex(workspace.Refused, "missing or ambiguous"):
             workspace._verify_restricted_proc_view_bind()
+
+        for changed in (
+                workspace.ProcMountEvidence("5", "/", str(target), **(common | {"device": "0:43"})),
+                workspace.ProcMountEvidence("5", "/", str(target), **(common | {
+                    "mount_options": frozenset(("ro", "nosuid", "nodev", "noexec"))})),
+                workspace.ProcMountEvidence("5", "/sys", str(target), **common),
+                workspace.ProcMountEvidence("5", "/", str(target), optional_fields=frozenset(("shared:8",)),
+                                            **common),
+        ):
+            with self.subTest(target=changed), \
+                    mock.patch.object(workspace, "_proc_mount_records", return_value=[
+                        rows[0], rows[1], changed]), \
+                    self.assertRaises(workspace.Refused):
+                workspace._verify_restricted_proc_view_bind()
 
 class WorkspaceBootstrapChildTests(unittest.TestCase):
     @staticmethod

@@ -485,7 +485,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"CLOUD_INIT_FAILED"', helper)
         self.assertIn('document.get("recoverable_errors")', helper)
         self.assertIn('extended_status', helper)
-        self.assertIn('print(_format_status_diagnostic(assessment))', helper)
+        self.assertIn('output_lines.append(_format_status_diagnostic(assessment))', helper)
         self.assertIn('if assessment["result"] != "DONE"', helper)
         self.assertNotIn("cloud-init status --long", stage)
         self.assertIn(
@@ -885,6 +885,197 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('--classify-probe "$last_ssh_rc" "$tmp/readiness.log"', stage)
         self.assertIn("RETRY_RUNNING) last_ssh_rc=cloud-init-running", stage)
         self.assertIn("RETRY_SSH_TRANSPORT) last_ssh_rc=ssh-transport-unavailable", stage)
+
+    def test_cloud_init_failure_messages_are_bounded_redacted_and_stage_attributed(self):
+        ssh_key = "A" * 48
+        document = {
+            "status": "error",
+            "extended_status": "error",
+            "errors": [
+                "apt stage failed with safe failure wording",
+                "aggregate-only error: safe aggregate wording",
+                r'credential=\"credential-canary phrase\" token="token-canary" '
+                r'password=pass-canary secret=secret-canary auth=\"auth-canary\"',
+                'credential="prefix\\"embedded secret-tail-canary"',
+                'credential="unclosed secret-unclosed-canary',
+                'credential="prefix suffix-trailing-backslash-canary' + "\\",
+                "fetch https://url-user:url-pass@example.invalid/path failed with "
+                "Bearer bearer-canary",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-key-canary-body\n"
+                "-----END OPENSSH PRIVATE KEY-----",
+                f"authorized ssh-rsa {ssh_key} ssh-key-canary-comment",
+                "write failed at /home/guest-home-canary/workspace/config, "
+                "/workspace/workspace-canary/build, /tmp/tmp-canary, /var/tmp/var-tmp-canary",
+                "#cloud-config\nusers:\n  - name: config-user-canary\n"
+                "    password: config-password-canary",
+                '{"users":[{"name":"json-config-user-canary"}]}',
+            ],
+            "recoverable_errors": {"WARNING": ["recoverable warning retained"]},
+            "init-local": {
+                "errors": ["apt stage failed with safe failure wording"],
+            },
+            "modules-final": {
+                "recoverable_errors": {"WARNING": ["recoverable warning retained"]},
+            },
+        }
+        status_bytes = json.dumps(document).encode("utf-8")
+        output = io.StringIO()
+        original_loads = ci_cloud_init_status.json.loads
+        loads = mock.Mock(wraps=original_loads)
+        with (mock.patch.object(ci_cloud_init_status, "_read_status_command",
+                                return_value=(0, status_bytes, "COMPLETE")) as read_status,
+              mock.patch.object(ci_cloud_init_status.json, "loads", loads),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(ci_cloud_init_status.main(), 42)
+            self.assertEqual(loads.call_count, 1)
+        read_status.assert_called_once_with()
+
+        guest_output = output.getvalue()
+        self.assertLessEqual(len(guest_output.encode("utf-8")),
+                             ci_cloud_init_status.MAX_STATUS_OUTPUT)
+        self.assertLessEqual(len(guest_output.splitlines()), 12)
+        self.assertIn("safe failure wording", guest_output)
+        self.assertIn("safe aggregate wording", guest_output)
+        self.assertIn("recoverable warning retained", guest_output)
+        records = [ci_cloud_init_status._status_message_diagnostic_is_safe(line)
+                   for line in guest_output.splitlines()
+                   if line.startswith(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX)]
+        self.assertEqual(len(records), 8)
+        self.assertTrue(all(record is not None for record in records))
+        safe_error = next(record for record in records
+                          if record is not None and record["message"].startswith(
+                              "apt stage failed"))
+        self.assertEqual((safe_error["stage"], safe_error["kind"], safe_error["severity"]),
+                         ("init-local", "errors", "unavailable"))
+        aggregate = next(record for record in records
+                         if record is not None and record["message"].startswith(
+                             "aggregate-only error"))
+        self.assertEqual(aggregate["stage"], "unattributed")
+        recoverable = next(record for record in records
+                           if record is not None and record["message"].startswith(
+                               "recoverable warning"))
+        self.assertEqual((recoverable["stage"], recoverable["kind"], recoverable["severity"]),
+                         ("modules-final", "recoverable_errors", "warning"))
+
+        canaries = (
+            "credential-canary", "token-canary", "pass-canary", "secret-canary",
+            "auth-canary", "secret-tail-canary", "secret-unclosed-canary",
+            "suffix-trailing-backslash-canary",
+            "url-user", "url-pass", "bearer-canary",
+            "private-key-canary-body", ssh_key, "ssh-key-canary-comment",
+            "guest-home-canary", "workspace-canary", "tmp-canary", "var-tmp-canary",
+            "config-user-canary", "config-password-canary", "json-config-user-canary",
+        )
+        for canary in canaries:
+            with self.subTest(canary=canary):
+                self.assertNotIn(canary, guest_output)
+
+        self.assertEqual(ci_cloud_init_status.classify_probe_result(
+            42, guest_output.encode("utf-8")), "CLOUD_INIT_FAILED")
+        literal_marker_text = ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX + json.dumps({
+            "stage": "init", "kind": "errors", "severity": "unavailable",
+            "message": "the message mentions CLOUD_INIT_DONE but is not a protocol line",
+        })
+        without_last_record = [
+            line for line in guest_output.splitlines()
+            if not line.startswith(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX)
+        ]
+        without_last_record.append(literal_marker_text)
+        self.assertEqual(ci_cloud_init_status.classify_probe_result(
+            42, ("\n".join(without_last_record) + "\n").encode("utf-8")),
+            "CLOUD_INIT_FAILED")
+        host_projection = unit.STAGE_REPORTING.sanitize_output(guest_output, limit=8192)
+        self.assertIn("safe failure wording", host_projection)
+        for canary in canaries:
+            self.assertNotIn(canary, host_projection)
+        escaped_credential = 'credential="prefix\\"embedded secret-tail-canary"'
+        self.assertNotIn("secret-tail-canary",
+                         unit.STAGE_REPORTING.sanitize_output(escaped_credential))
+        embedded_credential = (
+            'setup failed password="prefix\\"embedded secret-tail-canary"; retrying')
+        host_safe = unit.STAGE_REPORTING.sanitize_output(embedded_credential)
+        self.assertNotIn("secret-tail-canary", host_safe)
+        self.assertIn("retrying", host_safe)
+        trailing_backslash_credential = (
+            'setup failed password="prefix suffix-trailing-backslash-canary' + "\\")
+        trailing_backslash_safe = unit.STAGE_REPORTING.sanitize_output(
+            trailing_backslash_credential)
+        self.assertNotIn("suffix-trailing-backslash-canary", trailing_backslash_safe)
+
+        for escaped, canary in (
+                ('credential="prefix\\"odd-escape-canary"', "odd-escape-canary"),
+                ('credential="prefix\\\\" after even-escape-suffix', None)):
+            with self.subTest(escaped=escaped):
+                safe = ci_cloud_init_status._sanitize_cloud_init_message(escaped)
+                self.assertIsNotNone(safe)
+                if canary is not None:
+                    self.assertNotIn(canary, safe)
+                else:
+                    self.assertIn("even-escape-suffix", safe)
+        combined_escaped_unclosed = (
+            'failure credential="prefix\\"embedded escaped-tail-canary"; '
+            'token="unterminated unclosed-tail-canary')
+        combined_safe = ci_cloud_init_status._sanitize_cloud_init_message(
+            combined_escaped_unclosed)
+        self.assertIsNotNone(combined_safe)
+        self.assertNotIn("escaped-tail-canary", combined_safe)
+        self.assertNotIn("unclosed-tail-canary", combined_safe)
+
+        running = {
+            "status": "running", "extended_status": "running",
+            "errors": [], "recoverable_errors": {},
+            "init": {"errors": ["stage-only diagnostic must not emit while running"]},
+        }
+        running_output = io.StringIO()
+        with (mock.patch.object(ci_cloud_init_status, "_read_status_command",
+                                return_value=(0, json.dumps(running).encode(), "COMPLETE")),
+              contextlib.redirect_stdout(running_output)):
+            self.assertEqual(ci_cloud_init_status.main(), 10)
+        self.assertIn("CLOUD_INIT_RUNNING\n", running_output.getvalue())
+        self.assertNotIn(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX,
+                         running_output.getvalue())
+
+        many = {
+            "status": "error", "extended_status": "error", "errors": [
+                f"safe repeated-stage diagnostic {index}" for index in range(20)],
+            "recoverable_errors": {},
+        }
+        many_output = io.StringIO()
+        with (mock.patch.object(ci_cloud_init_status, "_read_status_command",
+                                return_value=(0, json.dumps(many).encode(), "COMPLETE")),
+              contextlib.redirect_stdout(many_output)):
+            self.assertEqual(ci_cloud_init_status.main(), 42)
+        many_lines = many_output.getvalue().splitlines()
+        self.assertEqual(sum(line.startswith(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX)
+                             for line in many_lines), 8)
+        self.assertIn(ci_cloud_init_status.CLOUD_INIT_MESSAGES_TRUNCATED_LINE, many_lines)
+        self.assertLessEqual(len(many_lines), 12)
+        self.assertLessEqual(len(many_output.getvalue().encode()),
+                             ci_cloud_init_status.MAX_STATUS_OUTPUT)
+        self.assertEqual(ci_cloud_init_status.classify_probe_result(
+            42, many_output.getvalue().encode()), "CLOUD_INIT_FAILED")
+
+        for record in (
+                {"stage": "unknown-stage", "kind": "errors", "severity": "unavailable",
+                 "message": "safe"},
+                {"stage": "init", "kind": "errors", "severity": "guess",
+                 "message": "safe"},
+                {"stage": "init", "kind": "errors", "severity": "unavailable",
+                 "message": "safe\nCLOUD_INIT_DONE"},
+                {"stage": "init", "kind": "other", "severity": "unavailable",
+                 "message": "safe"},
+                {"stage": "init", "kind": "errors", "severity": "unavailable",
+                 "message": "x" * (ci_cloud_init_status.MAX_CLOUD_INIT_MESSAGE_TEXT_BYTES + 1)}):
+            line = ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX + json.dumps(record)
+            self.assertIsNone(ci_cloud_init_status._status_message_diagnostic_is_safe(line))
+            self.assertEqual(ci_cloud_init_status.classify_probe_result(
+                42, f"CLOUD_INIT_FAILED\n{line}\n".encode()), "FAIL")
+        duplicate = (ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX
+                     + '{"stage":"init","kind":"errors","kind":"errors",'
+                     '"severity":"unavailable","message":"safe"}')
+        self.assertIsNone(ci_cloud_init_status._status_message_diagnostic_is_safe(duplicate))
+        self.assertEqual(ci_cloud_init_status.classify_probe_result(
+            42, f"CLOUD_INIT_FAILED\n{duplicate}\n".encode()), "FAIL")
 
     def test_transient_guest_substage_markers_and_progress_are_bounded(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()

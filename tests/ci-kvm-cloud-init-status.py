@@ -14,6 +14,17 @@ import time
 MAX_STATUS_OUTPUT = 8192
 STATUS_COMMAND_TIMEOUT_SECONDS = 3
 MAX_EXIT_CODE = 65535
+MAX_CLOUD_INIT_MESSAGE_RECORDS = 8
+MAX_CLOUD_INIT_MESSAGE_LINE_BYTES = 640
+MAX_CLOUD_INIT_MESSAGE_TEXT_BYTES = 256
+CLOUD_INIT_MESSAGE_PREFIX = "CLOUD_INIT_MESSAGE "
+CLOUD_INIT_MESSAGES_TRUNCATED_LINE = (
+    'CLOUD_INIT_MESSAGES_TRUNCATED {"truncated":true}')
+CLOUD_INIT_MESSAGE_STAGES = frozenset((
+    "init-local", "init", "modules-config", "modules-final", "unattributed"))
+CLOUD_INIT_MESSAGE_KINDS = frozenset(("errors", "recoverable_errors"))
+CLOUD_INIT_MESSAGE_SEVERITIES = frozenset((
+    "unavailable", "critical", "error", "warning", "info", "debug", "other"))
 
 COMMAND_CLASSES = frozenset({
     "COMPLETE", "SPAWN_ERROR", "STDOUT_UNAVAILABLE", "TIMEOUT",
@@ -80,6 +91,43 @@ RETRYABLE_SSH_TRANSPORT = re.compile(
     r"Connection refused|Connection timed out|Operation timed out|"
     r"Connection reset by peer|Connection closed by|No route to host|"
     r"Network is unreachable|kex_exchange_identification.*(reset|closed)", re.IGNORECASE)
+_CLOUD_INIT_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_CLOUD_INIT_UNSAFE_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_CLOUD_INIT_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?"
+    r"(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)", re.IGNORECASE | re.DOTALL)
+_CLOUD_INIT_URL_CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
+_CLOUD_INIT_BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_CLOUD_INIT_KNOWN_TOKEN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,})\b")
+_CLOUD_INIT_SSH_KEY = re.compile(
+    r"\b(?:ssh-(?:ed25519|rsa|ecdsa-[A-Za-z0-9-]+)|ecdsa-sha2-[A-Za-z0-9-]+|"
+    r"sk-ssh-ed25519@openssh\.com)\s+[A-Za-z0-9+/]{32,}={0,2}"
+    r"(?:\s+[^\s,;]+)?")
+_CLOUD_INIT_SECRET_HEAD = (
+    r"(\b(?:[a-z0-9_-]*[_-])?(?:credential|credentials|token|access[_-]?token|"
+    r"refresh[_-]?token|password|passwd|secret|auth|authorization|api[_-]?key|"
+    r"private[_-]?key|ssh[_-]?key|host[_-]?key|identity)\b(?:\\?[\"'])?\s*[=:]\s*)")
+_CLOUD_INIT_SECRET_QUOTED = re.compile(
+    _CLOUD_INIT_SECRET_HEAD
+    + r"(?P<quote>\\?[\"'])(?:\\.|(?!(?P=quote)|\\).)*?(?P=quote)",
+    re.IGNORECASE | re.DOTALL)
+_CLOUD_INIT_SECRET_UNCLOSED = re.compile(
+    _CLOUD_INIT_SECRET_HEAD
+    + r"(?P<quote>\\?[\"'])(?:\\.|(?!(?P=quote)|\\).)*(?:\\)?\Z",
+    re.IGNORECASE | re.DOTALL)
+_CLOUD_INIT_SECRET_UNQUOTED = re.compile(
+    _CLOUD_INIT_SECRET_HEAD + r"[^\s,;]+", re.IGNORECASE)
+_CLOUD_INIT_SENSITIVE_PATH = re.compile(
+    r"(?<![A-Za-z0-9])(?:/home/[^/\s\"'<>]+(?:/[^\s\"'<>]*)?|"
+    r"/root(?:/[^\s\"'<>]*)?|/workspace(?:/[^\s\"'<>]*)?|"
+    r"/tmp(?:/[^\s\"'<>]*)?|/var/tmp(?:/[^\s\"'<>]*)?)")
+_CLOUD_INIT_CONFIG_PAYLOAD = re.compile(
+    r"(?im)^\s*(?:#cloud-(?:config|boothook)\b|cloud[- ]init user[- ]data\s*:|"
+    r"(?:users|groups|runcmd|bootcmd|write_files|ssh_authorized_keys|"
+    r"cloud_init_modules|cloud_final_modules)\s*:)"
+)
 
 
 class DuplicateStatusKey(ValueError):
@@ -169,6 +217,146 @@ def _parse_status_json(stdout: bytes) -> tuple[str, dict | None]:
     return "OBJECT", document
 
 
+def _sanitize_cloud_init_message(value: object) -> str | None:
+    """Keep bounded failure wording while removing common guest secrets and paths."""
+    if type(value) is not str:
+        return None
+    stripped = value.lstrip()
+    json_array = (stripped.startswith("[") and len(stripped) > 1
+                  and stripped[1] in " \t\r\n{[\"'")
+    if (stripped.startswith("{") or json_array
+            or _CLOUD_INIT_CONFIG_PAYLOAD.search(value)):
+        return None
+    text = value.encode("utf-8", "replace").decode("utf-8")
+    text = _CLOUD_INIT_ANSI.sub("", text)
+    text = _CLOUD_INIT_UNSAFE_CONTROLS.sub(" ", text)
+    text = _CLOUD_INIT_PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", text)
+    text = _CLOUD_INIT_SSH_KEY.sub("[REDACTED SSH KEY]", text)
+    text = _CLOUD_INIT_URL_CREDENTIALS.sub(r"\1[REDACTED]@", text)
+    text = _CLOUD_INIT_BEARER.sub("Bearer [REDACTED]", text)
+    text = _CLOUD_INIT_KNOWN_TOKEN.sub("[REDACTED TOKEN]", text)
+    text = _CLOUD_INIT_SECRET_QUOTED.sub(r"\1[REDACTED]", text)
+    text = _CLOUD_INIT_SECRET_UNCLOSED.sub(r"\1[REDACTED]", text)
+    text = _CLOUD_INIT_SECRET_UNQUOTED.sub(r"\1[REDACTED]", text)
+    text = _CLOUD_INIT_SENSITIVE_PATH.sub("[REDACTED PATH]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) > MAX_CLOUD_INIT_MESSAGE_TEXT_BYTES:
+        suffix = "…[truncated]"
+        suffix_bytes = suffix.encode("utf-8")
+        prefix = encoded[:MAX_CLOUD_INIT_MESSAGE_TEXT_BYTES - len(suffix_bytes)]
+        text = prefix.decode("utf-8", "ignore") + suffix
+    return text or None
+
+
+def _cloud_init_severity(value: object, *, kind: str) -> str:
+    if kind == "errors":
+        return "unavailable"
+    if type(value) is not str:
+        return "other"
+    normalized = value.strip().lower()
+    return normalized if normalized in CLOUD_INIT_MESSAGE_SEVERITIES else "other"
+
+
+def _cloud_init_message_records(document: dict | None) -> list[dict[str, str]]:
+    """Project stage and aggregate status messages without guessing attribution."""
+    if type(document) is not dict:
+        return []
+    records: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def append(stage: str, kind: str, severity: str, raw_message: object) -> None:
+        if stage not in CLOUD_INIT_MESSAGE_STAGES or kind not in CLOUD_INIT_MESSAGE_KINDS:
+            return
+        if severity not in CLOUD_INIT_MESSAGE_SEVERITIES:
+            return
+        message = _sanitize_cloud_init_message(raw_message)
+        if not message:
+            return
+        key = (stage, kind, severity, message)
+        if key in seen:
+            return
+        seen.add(key)
+        records.append({
+            "stage": stage, "kind": kind, "severity": severity, "message": message,
+        })
+
+    def collect(stage: str, data: object) -> None:
+        if type(data) is not dict:
+            return
+        errors = data.get("errors")
+        if type(errors) is list:
+            for message in errors:
+                append(stage, "errors", "unavailable", message)
+        recoverable = data.get("recoverable_errors")
+        if type(recoverable) is dict:
+            for severity, messages in recoverable.items():
+                if type(messages) is list:
+                    category = _cloud_init_severity(severity, kind="recoverable_errors")
+                    for message in messages:
+                        append(stage, "recoverable_errors", category, message)
+
+    stage_names = ("init-local", "init", "modules-config", "modules-final")
+    for stage in stage_names:
+        collect(stage, document.get(stage))
+    stage_attributed = {
+        (record["kind"], record["severity"], record["message"])
+        for record in records
+    }
+
+    aggregate: list[tuple[str, str, object]] = []
+    errors = document.get("errors")
+    if type(errors) is list:
+        aggregate.extend(("errors", "unavailable", message) for message in errors)
+    recoverable = document.get("recoverable_errors")
+    if type(recoverable) is dict:
+        for severity, messages in recoverable.items():
+            if type(messages) is list:
+                category = _cloud_init_severity(severity, kind="recoverable_errors")
+                aggregate.extend(("recoverable_errors", category, message)
+                                 for message in messages)
+    for kind, severity, raw_message in aggregate:
+        message = _sanitize_cloud_init_message(raw_message)
+        if message and (kind, severity, message) not in stage_attributed:
+            append("unattributed", kind, severity, message)
+    return records
+
+
+def _format_cloud_init_message_record(record: dict[str, str]) -> str:
+    message = record["message"]
+    while True:
+        payload = json.dumps(record, ensure_ascii=True, separators=(",", ":"))
+        line = CLOUD_INIT_MESSAGE_PREFIX + payload
+        if len(line.encode("ascii")) <= MAX_CLOUD_INIT_MESSAGE_LINE_BYTES:
+            return line
+        if not message:
+            return line
+        message = message[:-1]
+        record = record | {"message": message}
+
+
+def _format_cloud_init_message_lines(document: dict | None, *, budget: int
+                                     ) -> list[str]:
+    """Emit at most eight safe message records plus a fixed truncation marker."""
+    if type(budget) is not int or budget <= 0:
+        return []
+    records = _cloud_init_message_records(document)
+    selected = records[:MAX_CLOUD_INIT_MESSAGE_RECORDS]
+    truncated = len(records) > len(selected)
+    lines = [_format_cloud_init_message_record(record) for record in selected]
+
+    def cost(values: list[str]) -> int:
+        return sum(len(line.encode("ascii")) + 1 for line in values)
+
+    while lines and cost(lines) + (len(CLOUD_INIT_MESSAGES_TRUNCATED_LINE) + 1
+                                    if truncated else 0) > budget:
+        lines.pop()
+        truncated = True
+    if truncated and len(CLOUD_INIT_MESSAGES_TRUNCATED_LINE) + 1 <= budget - cost(lines):
+        lines.append(CLOUD_INIT_MESSAGES_TRUNCATED_LINE)
+    return lines
+
+
 def _exit_code_class(return_code: int | None) -> str:
     if type(return_code) is not int:
         return "UNAVAILABLE"
@@ -186,9 +374,10 @@ def _format_exit_code(return_code: int | None) -> str:
     return {"UNAVAILABLE": "none", "OUT_OF_RANGE": "out-of-range"}[kind]
 
 
-def assess_status(return_code: int | None, stdout: bytes,
-                  command_class: str = "COMPLETE") -> dict[str, str]:
-    """Classify all observed status gates into a safe, fixed-enum record."""
+def _assess_status_details(return_code: int | None, stdout: bytes,
+                           command_class: str = "COMPLETE"
+                           ) -> tuple[dict[str, str], dict | None]:
+    """Classify status once and retain its parsed object only for safe projection."""
     if type(command_class) is not str or command_class not in COMMAND_CLASSES:
         command_class = "WAIT_ERROR"
     output_is_bytes = isinstance(stdout, bytes)
@@ -333,7 +522,7 @@ def assess_status(return_code: int | None, stdout: bytes,
         result = "FAILED"
 
     pending = "NOT_CLEAN_DONE" if coherent_running else "NONE"
-    return {
+    assessment = {
         "status_exit_code": _format_exit_code(return_code),
         "command": command_class,
         "output": output_class,
@@ -346,6 +535,14 @@ def assess_status(return_code: int | None, stdout: bytes,
         "pending": pending,
         "failed": ",".join(failures) if failures else "NONE",
     }
+    return assessment, document
+
+
+def assess_status(return_code: int | None, stdout: bytes,
+                  command_class: str = "COMPLETE") -> dict[str, str]:
+    """Classify all observed status gates into a safe, fixed-enum record."""
+    assessment, _document = _assess_status_details(return_code, stdout, command_class)
+    return assessment
 
 
 def _format_status_diagnostic(assessment: dict[str, str]) -> str:
@@ -475,6 +672,40 @@ def _status_diagnostic_is_safe(line: str) -> bool:
             and len(set(failed_values)) == len(failed_values))
 
 
+def _status_message_diagnostic_is_safe(line: str) -> dict[str, str] | None:
+    """Strictly validate one diagnostic-only message record, never a gate input."""
+    if (not line.startswith(CLOUD_INIT_MESSAGE_PREFIX)
+            or len(line.encode("utf-8", "replace")) > MAX_CLOUD_INIT_MESSAGE_LINE_BYTES):
+        return None
+    try:
+        value = json.loads(
+            line[len(CLOUD_INIT_MESSAGE_PREFIX):],
+            object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_json_constant)
+    except (DuplicateStatusKey, InvalidStatusConstant, json.JSONDecodeError,
+            ValueError, TypeError, RecursionError):
+        return None
+    if type(value) is not dict or set(value) != {"stage", "kind", "severity", "message"}:
+        return None
+    if (type(value["stage"]) is not str
+            or value["stage"] not in CLOUD_INIT_MESSAGE_STAGES
+            or type(value["kind"]) is not str
+            or value["kind"] not in CLOUD_INIT_MESSAGE_KINDS
+            or type(value["severity"]) is not str
+            or value["severity"] not in CLOUD_INIT_MESSAGE_SEVERITIES
+            or (value["kind"] == "errors" and value["severity"] != "unavailable")
+            or type(value["message"]) is not str or not value["message"]):
+        return None
+    try:
+        message_bytes = value["message"].encode("utf-8", "strict")
+    except UnicodeError:
+        return None
+    if (len(message_bytes) > MAX_CLOUD_INIT_MESSAGE_TEXT_BYTES
+            or _CLOUD_INIT_UNSAFE_CONTROLS.search(value["message"])):
+        return None
+    return value
+
+
 def _readiness_diagnostic_is_safe(line: str) -> bool:
     prefix = "CLOUD_INIT_READINESS "
     if not line.startswith(prefix):
@@ -516,14 +747,29 @@ def classify_probe_result(return_code: int, output: bytes) -> str:
     state_lines = [line for line in lines if line in states]
     diagnostic_lines = [line for line in lines if line.startswith("CLOUD_INIT_DIAG")]
     readiness_lines = [line for line in lines if line.startswith("CLOUD_INIT_READINESS")]
+    message_lines = [line for line in lines if line.startswith(CLOUD_INIT_MESSAGE_PREFIX)]
+    truncation_lines = [line for line in lines
+                        if line.startswith("CLOUD_INIT_MESSAGES_TRUNCATED")]
     protocol_lines = [line for line in lines if line.startswith("CLOUD_INIT_")]
     if (len(state_lines) > 1 or len(diagnostic_lines) > 1 or len(readiness_lines) > 1
+            or len(message_lines) > MAX_CLOUD_INIT_MESSAGE_RECORDS
+            or len(truncation_lines) > 1
             or any(line not in states and not line.startswith("CLOUD_INIT_DIAG ")
-                   and not line.startswith("CLOUD_INIT_READINESS ") for line in protocol_lines)):
+                   and not line.startswith("CLOUD_INIT_READINESS ")
+                   and not line.startswith(CLOUD_INIT_MESSAGE_PREFIX)
+                   and line != CLOUD_INIT_MESSAGES_TRUNCATED_LINE for line in protocol_lines)):
         return "FAIL"
     if diagnostic_lines and not _status_diagnostic_is_safe(diagnostic_lines[0]):
         return "FAIL"
     if readiness_lines and not _readiness_diagnostic_is_safe(readiness_lines[0]):
+        return "FAIL"
+    message_records = [_status_message_diagnostic_is_safe(line) for line in message_lines]
+    if any(record is None for record in message_records):
+        return "FAIL"
+    record_keys = [tuple(record[key] for key in ("stage", "kind", "severity", "message"))
+                   for record in message_records if record is not None]
+    if (len(record_keys) != len(set(record_keys))
+            or any(line != CLOUD_INIT_MESSAGES_TRUNCATED_LINE for line in truncation_lines)):
         return "FAIL"
     marker = state_lines[0] if state_lines else None
     diagnostic_result = None
@@ -531,6 +777,10 @@ def classify_probe_result(return_code: int, output: bytes) -> str:
         diagnostic_result = dict(
             part.split("=", 1) for part in diagnostic_lines[0].split()[1:])
     if return_code == 255 and FATAL_SSH_DIAGNOSTIC.search(text):
+        return "FAIL"
+    if (message_lines or truncation_lines) and (
+            marker != "CLOUD_INIT_FAILED" or return_code != 42
+            or diagnostic_result is None or diagnostic_result.get("result") != "FAILED"):
         return "FAIL"
     if marker == "CLOUD_INIT_FAILED":
         if (return_code == 42 and diagnostic_result is not None
@@ -582,10 +832,19 @@ def main(arguments: list[str] | None = None) -> int:
     if arguments:
         return _classify_probe_cli(arguments)
     return_code, stdout, command_class = _read_status_command()
-    assessment = assess_status(return_code, stdout, command_class)
-    print(f"CLOUD_INIT_{assessment['result']}")
+    assessment, document = _assess_status_details(return_code, stdout, command_class)
+    output_lines = [f"CLOUD_INIT_{assessment['result']}"]
     if assessment["result"] != "DONE":
-        print(_format_status_diagnostic(assessment))
+        output_lines.append(_format_status_diagnostic(assessment))
+        if assessment["result"] == "FAILED":
+            base_size = len(("\n".join(output_lines) + "\n").encode("utf-8"))
+            output_lines.extend(_format_cloud_init_message_lines(
+                document, budget=MAX_STATUS_OUTPUT - base_size))
+    output = "\n".join(output_lines) + "\n"
+    if len(output.encode("utf-8")) > MAX_STATUS_OUTPUT:
+        # The fixed-enum gate always fits; message projection is diagnostic only.
+        output = "\n".join(output_lines[:2]) + "\n"
+    sys.stdout.write(output)
     if assessment["result"] == "DONE":
         return 0
     if assessment["result"] == "RUNNING":

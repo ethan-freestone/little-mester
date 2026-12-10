@@ -104,6 +104,7 @@ WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "unshare-mount-pid-network-namespaces":
         "unshare(CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWNET)",
     "unshare-native-mount-namespace": "unshare(CLONE_NEWNS)",
+    "unshare-pre-userns-mount-namespace": "unshare(CLONE_NEWNS)",
     "make-mount-tree-private": "mount",
     "bind-minimal-root": "mount",
     "bind-pinned-runtime-root": "mount",
@@ -1553,27 +1554,8 @@ def _proc_mount_records() -> list[ProcMountEvidence]:
     return records
 
 
-def _proc_bind_signature(records: list[ProcMountEvidence], root: pathlib.Path
-                         ) -> tuple[tuple[object, ...], ...]:
-    """Describe a mount subtree without IDs or host-specific source paths."""
-    raw_root = str(root)
-    prefix = raw_root.rstrip("/") + "/"
-    selected = []
-    for record in records:
-        if record.mountpoint == raw_root:
-            relative = ""
-        elif record.mountpoint.startswith(prefix):
-            relative = record.mountpoint[len(raw_root):]
-        else:
-            continue
-        selected.append((relative, record.device, record.root, record.mount_options,
-                         record.filesystem, record.source, record.optional_fields,
-                         record.super_options))
-    return tuple(sorted(selected, key=repr))
-
-
 def _verify_restricted_proc_view_bind(records: list[ProcMountEvidence] | None = None) -> None:
-    """Require the pinned root's proc view to preserve the service proc topology."""
+    """Require one nonrecursive proc bind with the service root's mount identity."""
     records = _proc_mount_records() if records is None else records
     source = pathlib.Path("/proc")
     target = RUNTIME_PROC
@@ -1583,26 +1565,35 @@ def _verify_restricted_proc_view_bind(records: list[ProcMountEvidence] | None = 
     target_rows = [record for record in records
                    if record.mountpoint == str(target)
                    or record.mountpoint.startswith(str(target).rstrip("/") + "/")]
-    if (not source_rows or len([row for row in source_rows if row.mountpoint == str(source)]) != 1
-            or not target_rows
-            or len([row for row in target_rows if row.mountpoint == str(target)]) != 1):
+    source_roots = [row for row in source_rows if row.mountpoint == str(source)]
+    target_roots = [row for row in target_rows if row.mountpoint == str(target)]
+    if len(source_roots) != 1 or len(target_roots) != 1 or len(target_rows) != 1:
         raise Refused("pinned runtime root proc view is missing or ambiguous")
-    source_root = next(row for row in source_rows if row.mountpoint == str(source))
+    source_root, target_root = source_roots[0], target_roots[0]
     if (source_root.filesystem != "proc" or source_root.source != "proc"
             or source_root.root != "/"
             or not frozenset(("nosuid", "nodev", "noexec")) <= source_root.mount_options):
         raise Refused("service proc source is not the expected restricted procfs")
     propagation = ("shared:", "master:", "propagate_from:")
-    for record in (*source_rows, *target_rows):
-        if any(value == "unbindable" or value.startswith(propagation)
-               for value in record.optional_fields):
-            raise Refused("pinned runtime root proc view has mount propagation")
-    if _proc_bind_signature(records, source) != _proc_bind_signature(records, target):
-        raise Refused("pinned runtime root proc view differs from the service proc topology")
+    if any(value == "unbindable" or value.startswith(propagation)
+           for value in target_root.optional_fields):
+        raise Refused("pinned runtime root proc view has mount propagation")
+    source_identity = (source_root.device, source_root.root, source_root.mount_options,
+                       source_root.filesystem, source_root.source, source_root.super_options)
+    target_identity = (target_root.device, target_root.root, target_root.mount_options,
+                       target_root.filesystem, target_root.source, target_root.super_options)
+    if target_identity != source_identity:
+        raise Refused("pinned runtime root proc mount identity differs from the service proc root")
 
 
 class BootstrapOperations:
     """Small, reviewed filesystem operations for the native adapter."""
+
+    def create_pre_userns_mount_namespace(self) -> None:
+        """Isolate proc preparation before the mapped-userns privilege boundary."""
+        _syscall("unshare", 0x00020000,
+                 bootstrap_step="unshare-pre-userns-mount-namespace",
+                 operation="unshare(CLONE_NEWNS)")
 
     def create_native_mount_namespace(self) -> None:
         """Isolate root/proc/workspace preparation from the service mount tree."""
@@ -1614,7 +1605,7 @@ class BootstrapOperations:
                bootstrap_step="make-mount-tree-private")  # MS_REC|MS_PRIVATE
 
     def verify_native_runtime_root_readonly(self) -> None:
-        """Verify systemd's read-only runtime-root bind in the private namespace."""
+        """Verify the initial empty targets and systemd read-only root pre-map."""
         for target, stage in (
                 (RUNTIME_PROC, "verify-runtime-proc-target"),
                 (RUNTIME_WORKSPACE, "verify-runtime-workspace-target")):
@@ -1642,15 +1633,47 @@ class BootstrapOperations:
                 "pinned runtime root is not read-only",
                 stage="verify-runtime-root-readonly", operation="verify")
 
-    def bind_restricted_proc_view(self) -> None:
-        """Expose only the current service proc mount tree for upstream setup."""
-        _mount("/proc", RUNTIME_PROC, None, 4096 | 16384,
-               bootstrap_step="bind-restricted-proc-view")  # MS_BIND|MS_REC
+    def verify_mapped_runtime_root(self) -> None:
+        """Recheck the read-only root and prepared proc bind in the mapped namespace."""
+        try:
+            read_only = bool(os.statvfs(RUNTIME_ROOT).f_flag & os.ST_RDONLY)
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root mount flags are unavailable",
+                stage="verify-runtime-root-readonly", operation="verify",
+                error_number=error.errno) from error
+        if not read_only:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root is not read-only",
+                stage="verify-runtime-root-readonly", operation="verify")
         try:
             _verify_restricted_proc_view_bind()
         except Refused as error:
             raise _WorkspaceBootstrapFailure(
-                "pinned runtime root proc view differs from the restricted service view",
+                "prepared pinned runtime proc view is not a root-only proc bind",
+                stage="verify-restricted-proc-view", operation="verify") from error
+        try:
+            info = os.lstat(RUNTIME_WORKSPACE)
+            entries = os.listdir(RUNTIME_WORKSPACE) if stat.S_ISDIR(info.st_mode) else None
+        except OSError as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime workspace target is unavailable",
+                stage="verify-runtime-workspace-target", operation="verify",
+                error_number=error.errno) from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or entries):
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime workspace target is not an empty directory",
+                stage="verify-runtime-workspace-target", operation="verify")
+
+    def bind_restricted_proc_view(self) -> None:
+        """Prepare only the service proc root before entering the mapped userns."""
+        _mount("/proc", RUNTIME_PROC, None, 4096,
+               bootstrap_step="bind-restricted-proc-view")  # MS_BIND, deliberately not MS_REC
+        try:
+            _verify_restricted_proc_view_bind()
+        except Refused as error:
+            raise _WorkspaceBootstrapFailure(
+                "pinned runtime root proc view is not a root-only proc bind",
                 stage="verify-restricted-proc-view", operation="verify") from error
 
     def bind_verified_workspace(self, source: pathlib.Path, target: pathlib.Path,
@@ -2370,6 +2393,29 @@ def _unshare_identity_user_namespace() -> None:
         raise OSError(error, "unshare(CLONE_NEWUSER) failed")
 
 
+def _initialize_identity_namespace_child(ready_fd: int) -> bool:
+    """Prepare proc, then announce userns creation only after that succeeds."""
+    try:
+        _prepare_proc_before_identity_namespace()
+        os.setgroups([])
+        _unshare_identity_user_namespace()
+    except BaseException as error:
+        _report_workspace_bootstrap_failure(error)
+        os.write(ready_fd, b"X\n")
+        return False
+    os.write(ready_fd, b"U\n")
+    return True
+
+
+def _parent_map_identity_namespace_child(ready_fd: int, child_pid: int,
+                                         deadline: float,
+                                         maps: WorkspaceIdentityMaps) -> None:
+    """Write maps only after the child confirms pre-map setup and userns entry."""
+    if _pipe_line(ready_fd, deadline) != b"U\n":
+        raise Refused("workspace identity user namespace could not be created")
+    _write_and_verify_namespace_maps(pathlib.Path("/proc") / str(child_pid), maps)
+
+
 def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
                                    maps: WorkspaceIdentityMaps,
                                    lock_fds: tuple[int, ...],
@@ -2428,20 +2474,29 @@ def _abort_native_adapter_child(pid: int) -> None:
 
 def _prepare_native_runtime_root(*, shared_dir: pathlib.Path, device: int, inode: int,
                                  operations: BootstrapOperations | None = None) -> None:
-    """Prepare root-relative runtime paths without replacing upstream sandboxing."""
+    """Finish mapped-userns setup without replacing upstream sandboxing."""
     operations = operations or BootstrapOperations()
     operations.create_native_mount_namespace()
     operations.make_mount_tree_private()
-    operations.verify_native_runtime_root_readonly()
-    # Upstream 1.13.2 opens /proc/self before mounting its own procfs, so expose
-    # only the service's inherited proc mount tree, including its read-only
-    # systemd masks. The namespace sandbox then installs its own procfs.
-    operations.bind_restricted_proc_view()
+    # A nonrecursive service-proc bind was prepared in an earlier private mount
+    # namespace, before the mapped-userns boundary. Verify that it remains a
+    # single root mount here; upstream 1.13.2 replaces it with its own procfs.
+    operations.verify_mapped_runtime_root()
     operations.bind_verified_workspace(
         shared_dir, RUNTIME_WORKSPACE, device=device, inode=inode)
     # No pivot_root or custom PID1 path here: the native daemon remains solely
     # responsible for its --sandbox namespace pivot and post-exec confinement.
     operations.enter_native_runtime_root(device=device, inode=inode)
+
+
+def _prepare_proc_before_identity_namespace(
+        operations: BootstrapOperations | None = None) -> None:
+    """Prepare an isolated, nonrecursive proc root before userns mapping."""
+    operations = operations or BootstrapOperations()
+    operations.create_pre_userns_mount_namespace()
+    operations.make_mount_tree_private()
+    operations.verify_native_runtime_root_readonly()
+    operations.bind_restricted_proc_view()
 
 
 def _exec_native_virtiofsd(*, shared_dir: pathlib.Path, device: int, inode: int,
@@ -2533,13 +2588,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
             try:
                 for fd in (ready_r, release_w, exec_r):
                     os.close(fd)
-                try:
-                    os.setgroups([])
-                    _unshare_identity_user_namespace()
-                except BaseException:
-                    os.write(ready_w, b"X\n")
+                if not _initialize_identity_namespace_child(ready_w):
                     os._exit(127)
-                os.write(ready_w, b"U\n")
                 os.close(ready_w)
                 if _pipe_line(release_r, deadline) != b"M\n":
                     os.write(exec_w, b"E")
@@ -2572,9 +2622,7 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
         for fd in (ready_w, release_r, exec_w):
             os.close(fd)
             pipes.remove(fd)
-        if _pipe_line(ready_r, deadline) != b"U\n":
-            raise Refused("workspace identity user namespace could not be created")
-        _write_and_verify_namespace_maps(pathlib.Path("/proc") / str(child), maps)
+        _parent_map_identity_namespace_child(ready_r, child, deadline, maps)
         os.write(release_w, b"M\n")
         os.close(release_w)
         pipes.remove(release_w)

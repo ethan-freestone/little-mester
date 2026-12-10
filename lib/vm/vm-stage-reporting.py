@@ -92,7 +92,8 @@ _GITHUB_FINE_GRAINED_TOKEN = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
 _SECRET_ASSIGNMENT = re.compile(
     r"(?im)\b(password|passwd|token|secret|authorization|api[_-]?key|private[_-]?key|"
     r"ssh[_-]?key|host[_-]?key|identity)"
-    r"\b(\s*[=:]\s*)(?:\".*?\"|'.*?'|[^\r\n,;]*)", re.DOTALL)
+    r"\b(\s*[=:]\s*)(?:\"(?:\\.|[^\"\\])*\"|"
+    r"'(?:\\.|[^'\\])*'|[^\r\n,;]*)", re.DOTALL)
 _SENSITIVE_OUTPUT_FIELD = re.compile(
     r"(?i)^\s*(?:auth|authorization|password|passwd|token|secret|credential|api[_-]?key|"
     r"private[_-]?key|ssh[_-]?key|host[_-]?key|identity)\s*[:=]")

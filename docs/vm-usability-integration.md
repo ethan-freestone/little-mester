@@ -641,6 +641,45 @@ upstream virtiofsd confinement. The self-bind is not treated as a standalone
 security boundary, and there is not enough mount-topology evidence to remove
 it. Systemd/AppArmor policy is not to be relaxed based on these runs.
 
+The pinned `virtiofsd` is upstream 1.13.2. Its namespace sandbox opens
+`/proc/self`, then creates a fresh procfs after entering its own PID and mount
+namespaces. Linux can reject that fresh proc mount in a noninitial user
+namespace when inherited child mounts mask nonempty proc paths. Run 381's two
+named-profile startup artifacts fail at the daemon's native `MountProc` with
+`EPERM`; both named-profile units have `ProtectKernelTunables=yes`, which adds
+proc/sys child mounts. This makes inherited locked child mounts a strong
+explanation for those named-profile failures, not a proven complete cause. The
+default unit does not set `ProtectKernelTunables`, and its exact lower-level
+failure is unavailable; the named-profile evidence does not establish that the
+default failure has the same cause or that the correction below resolves either
+path at runtime.
+
+The bootstrap now forks first, then gives only the child a private mount
+namespace and makes its propagation private. Before entering the mapped user
+namespace, it verifies the systemd-bound runtime root is `ST_RDONLY`, verifies
+empty `/proc` and workspace targets, and makes a **nonrecursive** bind of the
+service `/proc` root at the pinned root's `/proc`. The bind is checked for the
+same proc mount identity, root, and options, exactly one target mount with no
+descendants, and no target propagation. The source `/proc` may retain
+systemd's child masks; they are deliberately not copied into the target. The
+parent then writes and reads back the unchanged exact UID/GID maps. As mapped
+namespace root, the child creates a second private mount namespace, rechecks
+the read-only root and prepared proc target plus the empty workspace target,
+binds only the verified assigned workspace, chroots, and execs the pinned
+daemon with its unchanged native `--sandbox namespace` policy. A preparation
+failure is reported to the parent before it can authorize map writing or exec;
+there is no recursive-bind or sandbox-disabled fallback.
+
+This has one explicit, bounded view difference: the private adapter child sees
+the complete top-level proc root (without systemd's proc child masks) only until
+upstream virtiofsd replaces it with its own procfs during native namespace
+setup. The service namespace and `ExecStartPost` keep their original systemd
+proc mount views, including masks where configured. The
+change does not remove `ProtectKernelTunables`, alter the read-only runtime
+bind, identity maps, AppArmor, capabilities, daemon sandbox, or service
+settings. It does not make a hosted or live startup claim; production runtime
+qualification remains outstanding.
+
 The same run's transient guest passed initial boot but `config-tmux` exited 41
 on a nonzero `cloud-init status --long`. The boot readiness gate masked the
 status command's return code and rejected only textual `error` states, so it
@@ -737,6 +776,20 @@ group. In both cases the parent directory is not writable by the owner or VM.
 The workspace unit's `ExecStartPost`/readiness checks verify the daemon's
 identity, namespace and accept-loop evidence and the exact socket metadata
 without consuming the single-client listener.
+
+Transient cloud-init failure diagnostics also include a small projection of
+the already-read `cloud-init status --format=json` response: at most eight
+unique messages plus a fixed truncation marker, bounded by the existing 8 KiB
+output protocol. Only the four fixed stage names are attributed;
+top-level aggregate messages not represented in a stage are `unattributed`.
+`errors` severity is reported as unavailable, while known
+`recoverable_errors` categories are normalized and unknown categories become
+`other`. Stage attribution is not module or
+logger attribution. The guest sanitizer removes common credential/token/key
+forms and sensitive home/workspace/temp paths, with the host SSH reporter's
+sanitizer retained as a second defense. This is diagnostic-only: the readiness
+return codes, retries, deadline, and strict clean-done gate are unchanged, and
+raw status JSON, user-data, and configuration are never emitted.
 
 To avoid cross-mount `EXDEV` while retaining atomic no-replace publication, the
 bootstrap stages the listener in a private temporary child of the protected
