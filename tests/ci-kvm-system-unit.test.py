@@ -52,6 +52,11 @@ CI_CLOUD_INIT_STATUS_SPEC = importlib.util.spec_from_file_location(
 ci_cloud_init_status = importlib.util.module_from_spec(CI_CLOUD_INIT_STATUS_SPEC)
 assert CI_CLOUD_INIT_STATUS_SPEC.loader is not None
 CI_CLOUD_INIT_STATUS_SPEC.loader.exec_module(ci_cloud_init_status)
+SYSTEM_VM_PATH = ROOT / "lib/vm/system-vm.py"
+SYSTEM_VM_SPEC = importlib.util.spec_from_file_location("ci_test_system_vm", SYSTEM_VM_PATH)
+system_vm = importlib.util.module_from_spec(SYSTEM_VM_SPEC)
+assert SYSTEM_VM_SPEC.loader is not None
+SYSTEM_VM_SPEC.loader.exec_module(system_vm)
 CI_KVM_READINESS_PATH = ROOT / "tests/ci-kvm-readiness.py"
 CI_KVM_READINESS_SPEC = importlib.util.spec_from_file_location(
     "ci_kvm_readiness", CI_KVM_READINESS_PATH)
@@ -491,18 +496,33 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"CLOUD_INIT_FAILED"', helper)
         self.assertIn('document.get("recoverable_errors")', helper)
         self.assertIn('extended_status', helper)
+        policy_source = (ROOT / "lib/vm/cloud-init-status.py").read_text()
+        production_source = (ROOT / "lib/vm/system-vm.py").read_text()
+        self.assertIn("_SHARED_POLICY.classify_document(return_code, document)", helper)
+        self.assertIn("CLOUD_INIT_STATUS_POLICY.classify_status(return_code, stdout)",
+                      production_source)
+        self.assertIn("def classify_status(return_code: int, stdout: bytes)", policy_source)
         self.assertIn('output_lines.append(_format_status_diagnostic(assessment))', helper)
         self.assertIn('if assessment["result"] != "DONE"', helper)
         self.assertNotIn("cloud-init status --long", stage)
         self.assertIn(
             '$guest_cloud_init_status_command >/dev/null 2>&1 || exit 41; $guest_asset_checks',
             stage)
-        encoded = base64.b64encode(CI_CLOUD_INIT_STATUS_PATH.read_bytes()).decode("ascii")
-        self.assertRegex(encoded, r"^[A-Za-z0-9+/=]+$")
-        self.assertEqual(base64.b64decode(encoded), CI_CLOUD_INIT_STATUS_PATH.read_bytes())
-        remote_command = (
-            "python3 -I -c 'import base64; exec(compile(base64.b64decode(\""
-            + encoded + "\"), \"<ci-cloud-init-status>\", \"exec\"))'")
+        builder_body = stage.split(
+            "build_guest_cloud_init_status_command() {", 1)[1].split("\n}\n", 1)[0]
+        builder_script = (
+            f"repo_root={shlex.quote(str(ROOT))}; "
+            "fail() { printf '%s\\n' \"$*\" >&2; exit 1; }; "
+            "build_guest_cloud_init_status_command() {" + builder_body + "\n}; "
+            "build_guest_cloud_init_status_command")
+        remote_command = subprocess.run(
+            ["bash", "-c", builder_script], check=False, capture_output=True,
+            text=True, timeout=5).stdout.strip()
+        embedded = re.findall(
+            r'base64\.b64decode\("([A-Za-z0-9+/=]+)"\)', remote_command)
+        self.assertEqual(len(embedded), 2)
+        self.assertEqual(base64.b64decode(embedded[0]), policy_source.encode())
+        self.assertEqual(base64.b64decode(embedded[1]), CI_CLOUD_INIT_STATUS_PATH.read_bytes())
         syntax = subprocess.run(["bash", "-n", "-c", remote_command], check=False,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -540,6 +560,39 @@ class HostedSystemUnitTests(unittest.TestCase):
                 ["bash", "-c", "systemctl() { return 0; };\n" + isolated_command],
                 check=False, capture_output=True, text=True, timeout=5)
             self.assertEqual((ready.returncode, ready.stdout), (0, "CLOUD_INIT_DONE\n"))
+
+    def test_shared_cloud_init_status_policy_drives_ci_and_live_vm(self):
+        def payload(status, *, extended=None, errors=None, recoverable=None):
+            return {
+                "status": status,
+                "extended_status": status if extended is None else extended,
+                "errors": [] if errors is None else errors,
+                "recoverable_errors": {} if recoverable is None else recoverable,
+            }
+
+        cases = (
+            (0, json.dumps(payload("done")).encode(), "DONE"),
+            (0, json.dumps(payload("running")).encode(), "RUNNING"),
+            (2, json.dumps(payload("done")).encode(), "ERROR"),
+            (0, json.dumps(payload("done", errors=["private"])).encode(), "ERROR"),
+            (0, json.dumps(payload("done", extended="degraded done")).encode(), "ERROR"),
+            (0, json.dumps(payload("running", extended="done")).encode(), "INCONCLUSIVE"),
+            (0, b'{"status":"done","status":"running"}', "INCONCLUSIVE"),
+            (0, b'{"status":"done","extended_status":"done","errors":[],'
+             b'"recoverable_errors":{},"extra":NaN}', "INCONCLUSIVE"),
+        )
+        live_policy = system_vm.CLOUD_INIT_STATUS_POLICY
+        ci_policy = ci_cloud_init_status._SHARED_POLICY
+        for return_code, stdout, expected in cases:
+            with self.subTest(expected=expected, stdout=stdout[:48]):
+                self.assertEqual(live_policy.classify_status(return_code, stdout), expected)
+                self.assertEqual(ci_policy.classify_status(return_code, stdout), expected)
+                self.assertEqual(system_vm._cloud_init_status_state(return_code, stdout), expected)
+                expected_ci = {"DONE": "DONE", "RUNNING": "RUNNING"}.get(
+                    expected, "FAILED")
+                self.assertEqual(
+                    ci_cloud_init_status.assess_status(return_code, stdout)["result"],
+                    expected_ci)
 
     def test_transient_cloud_init_status_requires_clean_done_and_retries_only_coherent_running(self):
         def payload(status, *, extended=None, errors=None, recoverable=None):
@@ -940,13 +993,17 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertNotIn("CLOUD_INIT_DONE",
                              failed_report.stdout + failed_report.stderr)
 
-        for marker, expected in (
-                ("ipv4-address-missing", "remote-ipv4-address-missing"),
-                ("ipv4-default-route-missing", "remote-ipv4-default-route-missing")):
-            output = ("KVM_RESTART_REMOTE_AUTHENTICATED\n"
-                      f"KVM_RESTART_REMOTE_CHECK={marker}\n").encode()
-            with self.subTest(marker=marker):
-                self.assertEqual(ci_kvm_readiness.classify(49, output), expected)
+        address_marker = (
+            b"KVM_RESTART_REMOTE_AUTHENTICATED\n"
+            b"KVM_RESTART_REMOTE_CHECK=ipv4-address-missing\n")
+        self.assertEqual(ci_kvm_readiness.classify(49, address_marker),
+                         "remote-ipv4-address-missing")
+
+        unknown_route_marker = (
+            b"KVM_RESTART_REMOTE_AUTHENTICATED\n"
+            b"KVM_RESTART_REMOTE_CHECK=ipv4-default-route-missing\n")
+        self.assertEqual(ci_kvm_readiness.classify(50, unknown_route_marker),
+                         "remote-command-failed")
 
         self.assertIn('"$active_readiness_file"', stage)
         self.assertIn("source=restart-readiness.raw", stage)
@@ -1938,7 +1995,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("workspace_bind_checkpoint=", source)
         self.assertIn("workspace_bind_exception=", source)
         self.assertIn('"RuntimeDirectory,RuntimeDirectoryMode,RuntimeDirectoryPreserve,"', source)
-        self.assertIn('("Type=notify\\nNotifyAccess=all\\nGroup=lm-vm-control",', source)
+        self.assertIn('("Type=notify\\nNotifyAccess=all\\nPrivateNetwork=no\\nGroup=lm-vm-control",', source)
         self.assertIn('"BindPaths,ReadWritePaths,ProtectHome,ProtectSystem,PrivateTmp,"', source)
         self.assertNotIn('outside = runtime / f"lm-vm-bind-control-', source)
         self.assertIn("stat.S_IMODE(info.st_mode) == 0o700", source)

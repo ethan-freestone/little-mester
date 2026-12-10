@@ -332,6 +332,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("\nGroup=lm-vm-control\n", payload)
         self.assertIn("Type=notify\n", payload)
         self.assertIn("NotifyAccess=all", payload)
+        self.assertIn("PrivateNetwork=no\n", payload)
         self.assertIn("locked-service workspace --owner=owner\n", payload)
         self.assertNotIn("@LM_VM_OWNER", payload)
 
@@ -459,7 +460,7 @@ class SystemdPolicyTests(unittest.TestCase):
             runtime = pathlib.Path(temporary) / "lib/vm"
             runtime.mkdir(parents=True)
             for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py",
-                         "vm-code-lock.py"):
+                         "vm-code-lock.py", "cloud-init-status.py"):
                 source = ROOT / "lib/vm" / name
                 destination = runtime / name
                 shutil.copyfile(source, destination)
@@ -1143,7 +1144,8 @@ class SystemdPolicyTests(unittest.TestCase):
 
     def test_install_manifest_contains_all_fixed_assets(self):
         required = {
-            "lib/vm/system-vm.py", "systemd/little-mester-vm.service",
+            "lib/vm/system-vm.py", "lib/vm/cloud-init-status.py",
+            "systemd/little-mester-vm.service",
             "lib/vm/system-vm-workspace.py", "systemd/little-mester-vm-workspace.service",
             "systemd/little-mester-vm-metrics.service",
             "lib/vm/guest-opencode-preferences.py",
@@ -1162,6 +1164,7 @@ class SystemdPolicyTests(unittest.TestCase):
             "lib/vm/desktop-session-env.sh",
         }
         self.assertTrue(required.issubset(owner.INSTALL_FILES))
+        self.assertIn("cloud-init-status.py", acceptance.SYSTEM_RUNTIME_ASSETS)
         self.assertIn("lib/vm/system-acceptance.py", owner.INSTALL_FILES)
         self.assertIn("lib/vm/host-dependencies.py", owner.INSTALL_FILES)
         self.assertEqual(owner.INSTALL_FILES["sudoers/little-mester-vm"], 0o444)
@@ -1173,6 +1176,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/guest-bootstrap.py": ("/usr/lib/little-mester-vm/guest-bootstrap.py"',
                       installer)
         self.assertIn('"lib/vm/system-vm.py": ("/usr/lib/little-mester-vm/system-vm.py"', installer)
+        self.assertIn('"lib/vm/cloud-init-status.py":', installer)
         self.assertIn('"lib/vm/vm-code-lock.py": ("/usr/lib/little-mester-vm/vm-code-lock.py"', installer)
         self.assertIn('"lib/vm/system-vm-workspace.py": ("/usr/lib/little-mester-vm/system-vm-workspace.py"', installer)
         self.assertIn('"lib/vm/system-vm-metrics.py":', installer)

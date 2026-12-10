@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests/ci-kvm-contract.sh"
@@ -25,6 +27,10 @@ QEMU_BUILDER_PATH = ROOT / "lib/vm/parent-qemu.py"
 _BUILDER_SPEC = importlib.util.spec_from_file_location("ci_parent_qemu_builder", QEMU_BUILDER_PATH)
 QEMU_BUILDER = importlib.util.module_from_spec(_BUILDER_SPEC)
 _BUILDER_SPEC.loader.exec_module(QEMU_BUILDER)
+EGRESS_PROBE_PATH = ROOT / "tests/ci-kvm-egress-probe.py"
+_EGRESS_SPEC = importlib.util.spec_from_file_location("ci_kvm_egress_probe", EGRESS_PROBE_PATH)
+EGRESS_PROBE = importlib.util.module_from_spec(_EGRESS_SPEC)
+_EGRESS_SPEC.loader.exec_module(EGRESS_PROBE)
 
 
 def free_port() -> int:
@@ -33,7 +39,324 @@ def free_port() -> int:
         return int(listener.getsockname()[1])
 
 
+class FakeIpRouteRunner:
+    """Model only the disposable guest's route table; never execute host ip."""
+
+    def __init__(self, *, fail_add: str | None = None,
+                 fail_lookup: str | None = None, fail_delete: str | None = None,
+                 default_route: bool = False,
+                 slirp_routes: str = (
+                     "10.0.2.0/24 dev ens3 proto kernel scope link src 10.0.2.15\n")):
+        self.routes: dict[str, tuple[str, str]] = {}
+        self.added: list[str] = []
+        self.deleted: list[str] = []
+        self.calls: list[list[str]] = []
+        self.fail_add = fail_add
+        self.fail_lookup = fail_lookup
+        self.fail_delete = fail_delete
+        self.default_route = default_route
+        self.slirp_routes = slirp_routes
+
+    @staticmethod
+    def result(argv, *, stdout="", returncode=0):
+        return subprocess.CompletedProcess(argv, returncode, stdout, "")
+
+    def __call__(self, argv, **_kwargs):
+        self.calls.append(argv)
+        args = argv[1:]
+        if args == ["-4", "route", "show", "default"]:
+            return self.result(argv, stdout=(
+                "default via 10.0.2.2 dev ens3\n" if self.default_route else ""))
+        if args == ["-4", "-o", "route", "show"]:
+            return self.result(argv, stdout=self.slirp_routes)
+        if args == ["-4", "-o", "route", "get", "10.0.2.2"]:
+            return self.result(
+                argv, stdout="10.0.2.2 dev ens3 src 10.0.2.15 uid 0 cache\n")
+        if len(args) == 6 and args[:4] == ["-4", "-o", "route", "show"] \
+                and args[4] == "exact":
+            address = args[5].removesuffix("/32")
+            route = self.routes.get(address)
+            if route is None:
+                return self.result(argv)
+            gateway, interface = route
+            return self.result(
+                argv, stdout=f"{address}/32 via {gateway} dev {interface}\n")
+        if len(args) == 8 and args[:3] == ["-4", "route", "add"]:
+            _version, _route, _verb, prefix, _via, gateway, _dev, interface = args
+            address = prefix.removesuffix("/32")
+            if address == self.fail_add:
+                return self.result(argv, returncode=2)
+            self.routes[address] = (gateway, interface)
+            self.added.append(address)
+            return self.result(argv)
+        if len(args) == 8 and args[:3] == ["-4", "route", "del"]:
+            _version, _route, _verb, prefix, _via, gateway, _dev, interface = args
+            address = prefix.removesuffix("/32")
+            if address == self.fail_delete:
+                return self.result(argv, returncode=2)
+            if self.routes.get(address) != (gateway, interface):
+                return self.result(argv, returncode=2)
+            del self.routes[address]
+            self.deleted.append(address)
+            return self.result(argv)
+        if len(args) == 5 and args[:4] == ["-4", "-o", "route", "get"]:
+            address = args[4]
+            if address == self.fail_lookup:
+                return self.result(argv, returncode=2)
+            route = self.routes.get(address)
+            if route is None:
+                return self.result(argv, returncode=2)
+            gateway, interface = route
+            return self.result(
+                argv, stdout=(f"{address} via {gateway} dev {interface} "
+                              "src 10.0.2.15 uid 0 cache\n"))
+        raise AssertionError(f"unexpected guest ip command: {argv!r}")
+
+
 class HostedKvmCommandTests(unittest.TestCase):
+    def test_slirp_link_requires_one_exact_connected_route(self):
+        valid_route = "10.0.2.0/24 dev ens3 proto kernel scope link src 10.0.2.15\n"
+        routes = FakeIpRouteRunner(slirp_routes=valid_route)
+        self.assertEqual(EGRESS_PROBE._slirp_link(routes), ("ens3", "10.0.2.15"))
+        self.assertEqual(
+            [command[1:] for command in routes.calls],
+            [["-4", "-o", "route", "show"],
+             ["-4", "-o", "route", "get", "10.0.2.2"]])
+
+        invalid_routes = {
+            "missing scope": "10.0.2.0/24 dev ens3 proto kernel src 10.0.2.15\n",
+            "wrong scope": "10.0.2.0/24 dev ens3 proto kernel scope global src 10.0.2.15\n",
+            "duplicate candidates": valid_route + valid_route,
+            "wrong route": "10.0.3.0/24 dev ens3 proto kernel scope link src 10.0.2.15\n",
+            "wrong source": "10.0.2.0/24 dev ens3 proto kernel scope link src 192.0.2.15\n",
+        }
+        for label, output in invalid_routes.items():
+            with self.subTest(route=label), self.assertRaises(EGRESS_PROBE.ProbeFailure):
+                EGRESS_PROBE._slirp_link(FakeIpRouteRunner(slirp_routes=output))
+
+    def test_egress_control_and_restricted_probe_use_validated_slirp_routes(self):
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        helper = (ROOT / "tests/ci-kvm-egress-probe.py").read_text()
+        restricted_netdev = QEMU_BUILDER.build_user_netdev(
+            ssh_port=2222, restricted=True)
+        self.assertIn("/usr/local/libexec/lm-ci-kvm-egress-probe", stage)
+        self.assertIn("--control", stage)
+        self.assertIn("--restricted", stage)
+        self.assertIn("sudo -n", stage)
+        self.assertIn("provider-ips", stage)
+        self.assertLess(stage.index("--control"), stage.index("stage_end boot"))
+        self.assertLess(stage.index("run_persistence_proof post-reboot"),
+                        stage.index("--restricted $restricted_probe_args"))
+        self.assertNotIn("ip route add default", stage + helper)
+        self.assertIn("restrict=on", restricted_netdev)
+        self.assertNotIn(",net=", restricted_netdev)
+        self.assertEqual(str(EGRESS_PROBE.SLIRP_GATEWAY), "10.0.2.2")
+
+        # Initial mode must prove the endpoint before the route-based test.
+        control_attempts = []
+
+        class Connected:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        positive = Connected()
+
+        def initial_connector(target, *, timeout):
+            control_attempts.append((target, timeout))
+            if target[0] == "1.1.1.1":
+                raise OSError("synthetic unavailable endpoint")
+            return positive
+
+        self.assertEqual(EGRESS_PROBE.assert_initial_reachable(
+            ["1.1.1.1", "8.8.8.8"], connector=initial_connector), "8.8.8.8")
+        self.assertEqual(control_attempts, [
+            (("1.1.1.1", 443), 2), (("8.8.8.8", 443), 2)])
+        self.assertTrue(positive.closed)
+
+        with self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "initial TCP control"):
+            EGRESS_PROBE.assert_initial_reachable(
+                ["1.1.1.1"], connector=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    OSError("synthetic initial failure")))
+
+        routes = FakeIpRouteRunner()
+        blocked_targets = []
+
+        def blocked(target, *, timeout):
+            blocked_targets.append((target, timeout))
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "synthetic slirp TCP reset")
+
+        with mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0):
+            self.assertIsNone(EGRESS_PROBE.assert_restricted_unreachable(
+                ["1.1.1.1", "8.8.8.8"], control_ip="8.8.8.8",
+                runner=routes, connector=blocked))
+        self.assertEqual(blocked_targets, [
+            (("8.8.8.8", 443), 2), (("1.1.1.1", 443), 2),
+            (("10.0.2.100", 3128), 2)])
+        self.assertEqual(routes.added, ["8.8.8.8", "1.1.1.1"])
+        self.assertEqual(routes.deleted, ["1.1.1.1", "8.8.8.8"])
+        self.assertFalse(routes.routes)
+        route_adds = [command[1:] for command in routes.calls
+                      if command[1:4] == ["-4", "route", "add"]]
+        self.assertEqual(route_adds, [
+            ["-4", "route", "add", "8.8.8.8/32", "via", "10.0.2.2", "dev", "ens3"],
+            ["-4", "route", "add", "1.1.1.1/32", "via", "10.0.2.2", "dev", "ens3"],
+        ])
+        self.assertTrue(all(command[1:4] != ["-4", "route", "add"]
+                            or command[4].endswith("/32") for command in routes.calls))
+        self.assertTrue(any(command[1:] == [
+            "-4", "-o", "route", "get", "8.8.8.8"] for command in routes.calls))
+        self.assertTrue(any(command[1:] == [
+            "-4", "-o", "route", "get", "10.0.2.2"] for command in routes.calls))
+
+        expected_lookup = (
+            "8.8.8.8 via 10.0.2.2 dev ens3 src 10.0.2.15 uid 0 cache\n")
+        EGRESS_PROBE._assert_lookup(
+            expected_lookup, "8.8.8.8", interface="ens3", source="10.0.2.15",
+            gateway="10.0.2.2")
+        for invalid_lookup in (
+                "8.8.8.8 via 10.0.2.9 dev ens3 src 10.0.2.15 uid 0 cache\n",
+                "8.8.8.8 via 10.0.2.2 dev ens4 src 10.0.2.15 uid 0 cache\n",
+                "8.8.8.8 via 10.0.2.2 dev ens3 src 10.0.2.16 uid 0 cache\n",
+                expected_lookup + "8.8.8.8 via 10.0.2.9 dev ens3 src 10.0.2.15 cache\n",
+                "8.8.8.8 via 10.0.2.2 via 10.0.2.9 dev ens3 src 10.0.2.15 cache\n"):
+            with self.subTest(invalid_lookup=invalid_lookup), \
+                 self.assertRaises(EGRESS_PROBE.ProbeFailure):
+                EGRESS_PROBE._assert_lookup(
+                    invalid_lookup, "8.8.8.8", interface="ens3", source="10.0.2.15",
+                    gateway="10.0.2.2")
+
+        preexisting_default = FakeIpRouteRunner(default_route=True)
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaises(EGRESS_PROBE.ProbeFailure)):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8",
+                runner=preexisting_default, connector=blocked)
+        self.assertFalse(preexisting_default.added)
+
+        default_appeared = FakeIpRouteRunner()
+
+        def introduce_default(target, *, timeout):
+            default_appeared.default_route = True
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "synthetic slirp TCP reset")
+
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "cleanup")):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8",
+                runner=default_appeared, connector=introduce_default)
+        self.assertFalse(default_appeared.routes)
+
+        # Only the source-supported SYN reset is evidence of the restricted
+        # filter. Local socket/resource/config failures and other network
+        # errors are inconclusive, but must still clean every added /32.
+        inconclusive_errnos = (
+            errno.EMFILE, errno.ENOMEM, errno.EADDRNOTAVAIL, errno.EACCES,
+            errno.ETIMEDOUT, errno.ECONNRESET, errno.EHOSTUNREACH,
+            errno.ENETUNREACH,
+        )
+        for error_number in inconclusive_errnos:
+            failed_routes = FakeIpRouteRunner()
+
+            def local_or_other_error(_target, *, timeout, number=error_number):
+                raise OSError(number, "synthetic non-filter socket failure")
+
+            with self.subTest(connect_errno=error_number), \
+                 mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0), \
+                 self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "not established"):
+                EGRESS_PROBE.assert_restricted_unreachable(
+                    ["8.8.8.8"], control_ip="8.8.8.8", runner=failed_routes,
+                    connector=local_or_other_error)
+            self.assertFalse(failed_routes.routes)
+            self.assertEqual(failed_routes.deleted, ["8.8.8.8"])
+
+        timeout_routes = FakeIpRouteRunner()
+
+        def timed_out(_target, *, timeout):
+            raise socket.timeout("synthetic connect timeout")
+
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "not established")):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8", runner=timeout_routes,
+                connector=timed_out)
+        self.assertFalse(timeout_routes.routes)
+        self.assertEqual(timeout_routes.deleted, ["8.8.8.8"])
+
+        # Setup and lookup failures are not interpreted as an egress denial,
+        # and every route already added by the test is still removed.
+        for failure in (FakeIpRouteRunner(fail_add="1.1.1.1"),
+                        FakeIpRouteRunner(fail_lookup="8.8.8.8")):
+            with self.subTest(route_failure=failure.fail_add or failure.fail_lookup), \
+                 mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0), \
+                 self.assertRaises(EGRESS_PROBE.ProbeFailure):
+                EGRESS_PROBE.assert_restricted_unreachable(
+                    ["8.8.8.8", "1.1.1.1"], control_ip="8.8.8.8",
+                    runner=failure, connector=blocked)
+            self.assertFalse(failure.routes)
+            self.assertEqual(failure.deleted, list(reversed(failure.added)))
+
+        class RaisingRouteSetup(FakeIpRouteRunner):
+            def __call__(self, argv, **kwargs):
+                if argv[1:4] == ["-4", "route", "add"] \
+                        and argv[4] == "1.1.1.1/32":
+                    raise RuntimeError("synthetic route setup interruption")
+                return super().__call__(argv, **kwargs)
+
+        raising_setup = RaisingRouteSetup()
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaisesRegex(RuntimeError, "route setup")):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8", "1.1.1.1"], control_ip="8.8.8.8",
+                runner=raising_setup, connector=blocked)
+        self.assertFalse(raising_setup.routes)
+        self.assertEqual(raising_setup.deleted, ["8.8.8.8"])
+
+        cleanup_failure = FakeIpRouteRunner(fail_delete="8.8.8.8")
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "cleanup")):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8",
+                runner=cleanup_failure, connector=blocked)
+
+        interrupted = FakeIpRouteRunner()
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaises(KeyboardInterrupt)):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8", runner=interrupted,
+                connector=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    KeyboardInterrupt()))
+        self.assertFalse(interrupted.routes)
+        self.assertEqual(interrupted.deleted, ["8.8.8.8"])
+
+        term_interrupted = FakeIpRouteRunner()
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaises(EGRESS_PROBE.ProbeCancelled)):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8", runner=term_interrupted,
+                connector=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    EGRESS_PROBE.ProbeCancelled()))
+        self.assertFalse(term_interrupted.routes)
+        self.assertEqual(term_interrupted.deleted, ["8.8.8.8"])
+
+        successful = Connected()
+        successful_routes = FakeIpRouteRunner()
+
+        def unexpectedly_connected(target, *, timeout):
+            return successful
+
+        with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
+              self.assertRaisesRegex(
+                  EGRESS_PROBE.UnexpectedReachability,
+                  "restricted guest unexpectedly reached")):
+            EGRESS_PROBE.assert_restricted_unreachable(
+                ["8.8.8.8"], control_ip="8.8.8.8", runner=successful_routes,
+                connector=unexpectedly_connected)
+        self.assertTrue(successful.closed)
+        self.assertFalse(successful_routes.routes)
+
     def test_ci_and_smoke_adapters_use_shared_full_argv_builder(self):
         adapter = CONTRACT.read_text()
         smoke_adapter = (ROOT / "lib/vm/host-launcher.sh").read_text()
@@ -74,6 +397,17 @@ class HostedKvmCommandTests(unittest.TestCase):
         self.assertEqual(user_data["users"][0]["ssh_authorized_keys"],
                          [environment["LM_CI_PUBLIC_KEY"]])
         self.assertIn("runcmd", user_data)
+        sudoers_entries = [entry for entry in user_data["write_files"]
+                           if entry.get("path") ==
+                           "/etc/sudoers.d/lm-ci-kvm-egress-probe"]
+        self.assertEqual(len(sudoers_entries), 1)
+        self.assertEqual(sudoers_entries[0]["permissions"], "0440")
+        self.assertEqual(
+            sudoers_entries[0]["content"],
+            "mester ALL=(root) NOPASSWD: /usr/local/libexec/lm-ci-kvm-egress-probe\n")
+        self.assertNotIn("NOPASSWD:ALL", sudoers_entries[0]["content"])
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        self.assertIn("apt-get install -y --no-install-recommends sudo", stage)
         self.assertEqual(network["version"], 2)
         self.assertEqual(network["renderer"], "networkd")
         self.assertEqual(network["ethernets"], {
@@ -288,10 +622,10 @@ class LocalSshReadinessTests(unittest.TestCase):
 
     @staticmethod
     def generated_readiness(root: pathlib.Path, previous_boot_id: str,
-                            binary: pathlib.Path,
-                            *, boot_id_file: pathlib.Path | None = None,
-                            cloud_init_output: str = "status: done\nextended_status: done\n",
-                            cloud_init_exit: int = 0,
+                             binary: pathlib.Path,
+                             *, boot_id_file: pathlib.Path | None = None,
+                             cloud_init_output: str = "CLOUD_INIT_DONE\n",
+                             cloud_init_exit: int = 0,
                             ipv4_address_output: str =
                             "2: enp1s0 inet 192.0.2.2/24 scope global enp1s0\n",
                             ipv4_route_output: str = "default via 192.0.2.1 dev enp1s0\n"
@@ -300,11 +634,11 @@ class LocalSshReadinessTests(unittest.TestCase):
         systemd_bin.mkdir()
         (systemd_bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")
         (systemd_bin / "systemctl").chmod(0o755)
-        (systemd_bin / "cloud-init").write_text(
+        (systemd_bin / "python3").write_text(
             "#!/bin/sh\nprintf '%s' " + shlex.quote(cloud_init_output)
             + f"\nexit {cloud_init_exit}\n"
         )
-        (systemd_bin / "cloud-init").chmod(0o755)
+        (systemd_bin / "python3").chmod(0o755)
         ip_script = (
             "#!/bin/sh\n"
             'case "$*" in\n'
@@ -322,9 +656,10 @@ class LocalSshReadinessTests(unittest.TestCase):
         generated = subprocess.run(
             ["bash", "-c",
              f"source {CONTRACT!s}; ci_kvm_restart_readiness_command "
-             f"{shlex.quote(previous_boot_id)} {shlex.quote(str(binary))} "
-             f"{shlex.quote(str(boot_finished))} "
-             f"{shlex.quote(str(boot_id_file or pathlib.Path('/proc/sys/kernel/random/boot_id')))}"],
+              f"{shlex.quote(previous_boot_id)} {shlex.quote(str(binary))} "
+              f"{shlex.quote(str(boot_finished))} "
+              f"{shlex.quote(str(boot_id_file or pathlib.Path('/proc/sys/kernel/random/boot_id')))} "
+              "'python3 -I -c fixed-cloud-init-status-adapter'"],
             cwd=ROOT, capture_output=True, text=True, timeout=5, check=True,
         ).stdout
         return f"PATH={shlex.quote(str(systemd_bin))}:$PATH; export PATH; {generated}", boot_finished
@@ -351,22 +686,30 @@ class LocalSshReadinessTests(unittest.TestCase):
 
         self.assertIn(b"KVM_RESTART_REMOTE_NOTE=ssh-service-inactive", remote.stdout)
 
-        for field, expected_code, marker in (
-                ("address", 49, b"ipv4-address-missing"),
-                ("route", 50, b"ipv4-default-route-missing")):
-            with self.subTest(field=field), tempfile.TemporaryDirectory(
-                    prefix=f"ci-kvm-remote-ipv4-{field}-") as directory:
-                root = pathlib.Path(directory)
-                binary = root / "opencode"
-                binary.write_text("#!/bin/sh\nexit 0\n")
-                binary.chmod(0o755)
-                kwargs = ({"ipv4_address_output": ""} if field == "address"
-                          else {"ipv4_route_output": ""})
-                command, _ = self.generated_readiness(
-                    root, "00000000-0000-0000-0000-000000000000", binary, **kwargs)
-                result = self.run_remote(command)
-                self.assertEqual(result.returncode, expected_code)
-                self.assertIn(marker, result.stdout)
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-ipv4-address-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                ipv4_address_output="")
+            result = self.run_remote(command)
+            self.assertEqual(result.returncode, 49)
+            self.assertIn(b"ipv4-address-missing", result.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-no-default-route-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                ipv4_route_output="")
+            result = self.run_remote(command)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual(self.classify(result), "ready")
+            self.assertIn(b"KVM_RESTART_REMOTE_READY", result.stdout)
 
         with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-boot-id-") as directory:
             root = pathlib.Path(directory)
@@ -399,12 +742,26 @@ class LocalSshReadinessTests(unittest.TestCase):
             binary.chmod(0o755)
             remote_command, _ = self.generated_readiness(
                 root, "00000000-0000-0000-0000-000000000000", binary,
-                cloud_init_output="status: done\nextended_status: degraded done\n",
-                cloud_init_exit=2,
+                cloud_init_output="CLOUD_INIT_FAILED\n",
+                cloud_init_exit=42,
             )
             degraded = self.run_remote(remote_command)
         self.assertEqual(degraded.returncode, 46)
         self.assertEqual(self.classify(degraded), "remote-cloud-init-error")
+
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-cloud-init-running-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            remote_command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                cloud_init_output="CLOUD_INIT_RUNNING\\nCLOUD_INIT_DIAG result=RUNNING\\n",
+                cloud_init_exit=10,
+            )
+            running = self.run_remote(remote_command)
+        self.assertEqual(running.returncode, 45)
+        self.assertEqual(self.classify(running), "remote-cloud-init-not-ready")
 
         mismatch = self.known_hosts.parent / "wrong_known_hosts"
         wrong_type, wrong_key, *_ = self.client_key.with_suffix(".pub").read_text().split()

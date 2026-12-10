@@ -1718,13 +1718,92 @@ SH
   [[ "$output" != *"ROOTLESS_DOCKER_OK"* ]]
 }
 
+@test "host cloud-init adapter reuses the shared bounded clean-completion policy" {
+  local command
+  command="$(vm_host_cloud_init_status_command)"
+  run python3 - "$command" "$TEST_ROOT/lib/vm/cloud-init-status.py" <<'PY'
+import base64
+import contextlib
+import io
+import json
+import pathlib
+import shlex
+import sys
+import tempfile
+
+command, policy_path = sys.argv[1:]
+argv = shlex.split(command)
+assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+assert argv[5] == "/usr/bin/cloud-init"
+assert argv[6:] == ["status", "--wait", "--format=json"]
+policy_payload = argv[4]
+assert base64.b64decode(policy_payload) == pathlib.Path(policy_path).read_bytes()
+remote = argv[3].replace("process=subprocess.Popen(argv,", "process=_test_popen(argv,", 1)
+assert remote != argv[3]
+assert "MAX_STATUS_OUTPUT" in remote and "classify_status" in remote
+
+class FakeProcess:
+    def __init__(self, return_code, output):
+        self.return_code = return_code
+        self.stdout = tempfile.TemporaryFile()
+        self.stdout.write(output)
+        self.stdout.seek(0)
+
+    def wait(self):
+        return self.return_code
+
+    def poll(self):
+        return self.return_code
+
+    def kill(self):
+        self.return_code = -9
+
+def execute(return_code, output):
+    process = FakeProcess(return_code, output)
+    namespace = {"_test_popen": lambda *_args, **_kwargs: process}
+    old_argv = sys.argv
+    sys.argv = ["<remote>", policy_payload, *argv[5:]]
+    captured = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(captured):
+            try:
+                exec(compile(remote, "<host-cloud-init-adapter-test>", "exec"), namespace)
+                code = 0
+            except SystemExit as error:
+                code = error.code
+        return code, captured.getvalue()
+    finally:
+        sys.argv = old_argv
+        process.stdout.close()
+
+def status(name, *, errors=None, extended=None):
+    return json.dumps({
+        "status": name,
+        "extended_status": name if extended is None else extended,
+        "errors": [] if errors is None else errors,
+        "recoverable_errors": {},
+    }).encode()
+
+assert execute(0, status("done")) == (0, "CLOUD_INIT_DONE\n")
+assert execute(0, status("running")) == (10, "CLOUD_INIT_RUNNING\n")
+failed = execute(0, status("done", errors=["SYNTHETIC_SECRET_MARKER"]))
+assert failed == (41, "CLOUD_INIT_FAILED\n")
+oversized = execute(0, b"SYNTHETIC_SECRET_MARKER" * 1000)
+assert oversized == (41, "CLOUD_INIT_FAILED\n")
+print("HOST_CLOUD_INIT_ADAPTER_PASS")
+PY
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"HOST_CLOUD_INIT_ADAPTER_PASS"* ]]
+  [[ "$output" != *"SYNTHETIC_SECRET_MARKER"* ]]
+}
+
 @test "readiness reports cloud-init, workspace, rootful socket, and rootless failures separately" {
   local failure_mode
   for failure_mode in cloud-init workspace-marker workspace-mount rootful-socket rootless-command rootless-mode; do
     export VM_TEST_FAILURE_MODE="$failure_mode"
     vm_host_ssh() {
       case "$2" in
-        'cloud-init status --wait --long >/dev/null 2>&1')
+        *--format=json*)
           [ "$VM_TEST_FAILURE_MODE" != cloud-init ] || return 73
           ;;
         'test -f /var/lib/mester-v3-provisioned')

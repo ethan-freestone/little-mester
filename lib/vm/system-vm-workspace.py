@@ -56,6 +56,7 @@ CODE_UPDATE_LOCK = pathlib.Path("/etc/little-mester-vm/code-update.lock")
 CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress")
 CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
 PROC_ROOT = pathlib.Path("/proc")
+PROC_SELF_UNIX = pathlib.Path("/proc/self/net/unix")
 MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 RUNTIME_VIRTIOFSD = RUNTIME_ROOT / "usr/bin/virtiofsd"
@@ -2419,10 +2420,13 @@ def _parent_map_identity_namespace_child(ready_fd: int, child_pid: int,
 
 def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
                                    maps: WorkspaceIdentityMaps,
-                                   lock_fds: tuple[int, ...],
-                                   device: int, inode: int) -> None:
-    """Verify the exec'd upstream parent before transferring systemd MainPID."""
-    proc = pathlib.Path("/proc") / str(pid)
+                                   lock_fds: tuple[int, ...]) -> None:
+    """Verify phase-invariant exec identity before transferring systemd MainPID.
+
+    virtiofsd 1.13.2 may close its listener in the native parent during setup;
+    exact listener identity is proved at the stopped pre-release gate instead.
+    """
+    proc = PROC_ROOT / str(pid)
     try:
         argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
         status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
@@ -2433,17 +2437,12 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
         gid_map = (proc / "gid_map").read_text().split()
         setgroups = (proc / "setgroups").read_text().strip()
         user_namespace = os.stat(proc / "ns/user")
-        listener_info = os.stat(proc / "fd" / str(LISTENER_FD))
-        process_root = os.stat(proc / "root")
-        process_workspace = os.stat(proc / "root" / "workspace")
         process_executable = os.stat(proc / "exe")
         inherited_locks = [os.stat(proc / "fd" / str(fd)) for fd in lock_fds]
-        expected_root = os.stat(RUNTIME_ROOT)
         expected_executable = os.stat(RUNTIME_VIRTIOFSD)
     except OSError as error:
         raise Refused("native virtiofsd identity process is unavailable after exec") from error
     current_cgroup = pathlib.Path("/proc/self/cgroup").read_bytes()
-    expected_listener = os.fstat(LISTENER_FD)
     expected_locks = [os.fstat(fd) for fd in lock_fds]
     if (argv != build_virtiofsd_argv()
             or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
@@ -2453,17 +2452,24 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
             or uid_map != maps.uid_map.split() or gid_map != maps.gid_map.split()
             or setgroups != "allow" or cgroup != current_cgroup
             or user_namespace.st_ino == os.stat("/proc/self/ns/user").st_ino
-            or (listener_info.st_dev, listener_info.st_ino)
-            != (expected_listener.st_dev, expected_listener.st_ino)
-            or (process_root.st_dev, process_root.st_ino)
-            != (expected_root.st_dev, expected_root.st_ino)
-            or (process_workspace.st_dev, process_workspace.st_ino) != (device, inode)
             or (process_executable.st_dev, process_executable.st_ino)
             != (expected_executable.st_dev, expected_executable.st_ino)
             or any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
                    for actual, expected in zip(inherited_locks, expected_locks))):
         raise Refused(
-            "native virtiofsd did not inherit the pinned root, workspace, mapped identity, and lifecycle")
+            "native virtiofsd did not inherit the expected daemon identity, namespace, and lifecycle")
+
+
+def _verify_native_adapter_listener(pid: int, *,
+                                    expected_identity: tuple[int, int]) -> None:
+    """Verify the exact listener while the mapped child is stopped at release."""
+    try:
+        actual = os.stat(PROC_ROOT / str(pid) / "fd" / str(LISTENER_FD))
+    except OSError as error:
+        raise Refused("native virtiofsd child listener is unavailable before release") from error
+    if (not stat.S_ISSOCK(actual.st_mode)
+            or (actual.st_dev, actual.st_ino) != expected_identity):
+        raise Refused("native virtiofsd child listener identity changed before release")
 
 
 def _abort_native_adapter_child(pid: int) -> None:
@@ -2501,13 +2507,18 @@ def _prepare_proc_before_identity_namespace(
 
 
 def _exec_native_virtiofsd(*, shared_dir: pathlib.Path, device: int, inode: int,
-                          lock_fds: tuple[int, ...], exec_fd: int) -> None:
+                           lock_fds: tuple[int, ...], exec_fd: int,
+                           listener_identity: tuple[int, int]) -> None:
     """Enter the verified root, retain only approved FDs, then exec its daemon."""
     _prepare_native_runtime_root(shared_dir=shared_dir, device=device, inode=inode)
     for fd in lock_fds:
         os.set_inheritable(fd, True)
     _close_except({0, 1, 2, LISTENER_FD, exec_fd, *lock_fds})
     argv = build_virtiofsd_argv()
+    listener_info = os.fstat(LISTENER_FD)
+    if (not os.get_inheritable(LISTENER_FD)
+            or (listener_info.st_dev, listener_info.st_ino) != listener_identity):
+        raise Refused("native virtiofsd listener descriptor changed before exec")
     os.execve(argv[0], argv, {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
 
 
@@ -2576,6 +2587,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
             raise Refused("workspace fixed listener descriptor is already occupied")
         os.dup2(listener.fileno(), LISTENER_FD, inheritable=True)
         owns_listener_fd = True
+        listener_info = os.fstat(LISTENER_FD)
+        listener_identity = (listener_info.st_dev, listener_info.st_ino)
         listener.close()
 
         ready_r, ready_w = os.pipe2(os.O_CLOEXEC)
@@ -2605,13 +2618,13 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
                     os._exit(127)
                 os.setresgid(0, 0, 0)
                 os.setresuid(0, 0, 0)
-                if (os.geteuid() != 0 or os.getegid() != 0 or os.getgroups()
-                        or not os.get_inheritable(LISTENER_FD)):
+                if os.geteuid() != 0 or os.getegid() != 0 or os.getgroups():
                     os.write(exec_w, b"E")
                     os._exit(127)
                 _exec_native_virtiofsd(
                     shared_dir=shared_dir, device=device, inode=inode,
-                    lock_fds=lock_fds, exec_fd=exec_w)
+                    lock_fds=lock_fds, exec_fd=exec_w,
+                    listener_identity=listener_identity)
             except BaseException as error:
                 _report_workspace_bootstrap_failure(error)
                 try:
@@ -2624,6 +2637,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
             os.close(fd)
             pipes.remove(fd)
         _parent_map_identity_namespace_child(ready_r, child, deadline, maps)
+        _verify_native_adapter_listener(
+            child, expected_identity=listener_identity)
         os.write(release_w, b"M\n")
         os.close(release_w)
         pipes.remove(release_w)
@@ -2633,8 +2648,7 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
         if os.read(exec_r, 1):
             raise Refused("native virtiofsd failed before completing exec")
         _verify_native_adapter_process(
-            child, service=service, maps=maps, lock_fds=lock_fds,
-            device=device, inode=inode)
+            child, service=service, maps=maps, lock_fds=lock_fds)
         _notify_mainpid(child, unit, deadline)
         handed_off = True
     finally:
@@ -2720,12 +2734,12 @@ def _accept_loop_log_result(unit: str, invocation_id: str, pid: int) -> tuple[st
 WORKSPACE_READINESS_ROLES = frozenset(("unit", "worker", "parent", "journal"))
 WORKSPACE_READINESS_PREDICATES = frozenset((
     "unit-properties", "type", "notify-access", "active-substate", "unit-user",
-    "unit-group", "runtime-identity",
-    "supplementary-groups", "private-users", "no-new-privileges",
+    "unit-group", "runtime-identity", "supplementary-groups", "private-users",
+    "private-network", "no-new-privileges",
     "ambient-capabilities", "capability-bounding-set", "main-pid", "invocation-id",
     "control-group", "cgroup-inventory", "process-absent", "candidate-absent",
     "process-snapshot", "root-identity", "executable-identity", "nspid", "uid", "gid",
-    "notify-socket", "groups", "no-new-privileges-status", "seccomp",
+    "listener-fd", "notify-socket", "groups", "no-new-privileges-status", "seccomp",
     "effective-capabilities", "permitted-capabilities", "inheritable-capabilities",
     "ambient-capabilities-status", "bounding-capabilities", "uid-map", "gid-map",
     "setgroups", "cgroup-membership", "user-namespace", "mount-namespace",
@@ -2733,7 +2747,7 @@ WORKSPACE_READINESS_PREDICATES = frozenset((
     "journal-pid-invocation", "worker-count", "parent-process", "parent-uid",
     "parent-gid", "parent-groups", "parent-notify-socket", "parent-uid-map",
     "parent-gid-map", "parent-setgroups", "parent-cgroup-membership",
-    "parent-user-namespace", "parent-root-identity", "parent-workspace-identity",
+    "parent-user-namespace", "parent-root-identity",
     "parent-executable-identity", "ancestry",
 ))
 WORKSPACE_READINESS_STATES = frozenset((
@@ -2762,6 +2776,34 @@ def _workspace_readiness_errno_class(error: BaseException | None) -> str:
     if isinstance(error, (ValueError, KeyError, TypeError, IndexError)):
         return "malformed"
     return "unavailable" if error is not None else "none"
+
+
+def _proc_stat_fields(proc: pathlib.Path) -> list[str]:
+    """Parse the state/parent fields from one proc stat record."""
+    raw = (proc / "stat").read_text()
+    end = raw.rfind(")")
+    fields = raw[end + 1:].split() if end >= 0 else []
+    if len(fields) < 2 or len(fields[0]) != 1 or not fields[1].isdecimal():
+        raise ValueError("malformed proc stat")
+    return fields
+
+
+def _workspace_proc_errno_class(proc: pathlib.Path, error: BaseException) -> str:
+    """Only call ENOENT/ESRCH process-gone when the proc task is actually absent."""
+    if (not isinstance(error, OSError)
+            or error.errno not in (errno.ENOENT, errno.ESRCH)):
+        return _workspace_readiness_errno_class(error)
+    try:
+        fields = _proc_stat_fields(proc)
+    except OSError as stat_error:
+        if stat_error.errno in (errno.ENOENT, errno.ESRCH):
+            return "process-gone"
+        return _workspace_readiness_errno_class(stat_error)
+    except ValueError:
+        return "malformed"
+    if fields[0] in ("Z", "X", "x"):
+        return "process-gone"
+    return "other"
 
 
 def _workspace_readiness_evidence(role: str, predicate: str, *, state: str,
@@ -2793,14 +2835,17 @@ def _workspace_readiness_refusal(message: str, role: str, predicate: str, *,
     return Refused(f"{message}; {evidence}")
 
 
-def _first_readiness_failure(checks: tuple[tuple[str, Callable[[], bool]], ...]
+def _first_readiness_failure(checks: tuple[tuple[str, Callable[[], bool]], ...], *,
+                             classify_error: Callable[[BaseException], str] | None = None
                              ) -> tuple[str, str, str, int] | None:
     """Evaluate the existing ordered checks lazily and retain their fail-closed result."""
     for index, (name, check) in enumerate(checks):
         try:
             passed = check()
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-            return (name, "unavailable", _workspace_readiness_errno_class(error),
+            error_class = (_workspace_readiness_errno_class(error) if classify_error is None
+                           else classify_error(error))
+            return (name, "unavailable", error_class,
                     len(checks) - index - 1)
         if not passed:
             return (name, "mismatch", "none", len(checks) - index - 1)
@@ -2818,14 +2863,40 @@ def workspace_unit_group_matches(unit: str, group: str) -> bool:
 
 def _proc_parent_pid(proc: pathlib.Path) -> int:
     try:
-        raw = (proc / "stat").read_text()
-        end = raw.rfind(")")
-        fields = raw[end + 1:].split() if end >= 0 else []
-        if len(fields) < 2 or not fields[1].isdecimal():
-            raise ValueError
-        return int(fields[1])
+        return int(_proc_stat_fields(proc)[1])
     except (OSError, ValueError) as error:
         raise Refused("native virtiofsd process ancestry is unavailable") from error
+
+
+def _native_listener_fd_matches(proc: pathlib.Path) -> bool:
+    """Match the worker socket inode to one LISTEN stream in our net namespace."""
+    listener = os.stat(proc / "fd" / str(LISTENER_FD))
+    if not stat.S_ISSOCK(listener.st_mode):
+        return False
+    try:
+        rows = PROC_SELF_UNIX.read_text(encoding="ascii").splitlines()
+    except OSError as error:
+        raise Refused("native virtiofs listener table is unavailable") from error
+    inode_matches = 0
+    listen_matches = 0
+    for row in rows[1:]:
+        fields = row.split()
+        if len(fields) < 7:
+            continue
+        try:
+            flags = int(fields[3], 16)
+            socket_type = int(fields[4], 16)
+            state = int(fields[5], 16)
+            inode = int(fields[6], 10)
+        except ValueError:
+            continue
+        if inode != listener.st_ino:
+            continue
+        inode_matches += 1
+        if (socket_type == socket.SOCK_STREAM and state == 1
+                and flags & 0x00010000):
+            listen_matches += 1
+    return inode_matches == 1 and listen_matches == 1
 
 
 def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
@@ -2842,6 +2913,7 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     properties = (
         "Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
         "InvocationID", "User", "Group", "SupplementaryGroups", "PrivateUsers",
+        "PrivateNetwork",
         "NoNewPrivileges", "CapabilityBoundingSet", "AmbientCapabilities")
     try:
         result = subprocess.run(
@@ -2867,6 +2939,7 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
         ("unit-group", lambda: workspace_unit_group_matches(unit, state.get("Group", ""))),
         ("supplementary-groups", lambda: not state.get("SupplementaryGroups", "").split()),
         ("private-users", lambda: state.get("PrivateUsers") in ("no", "false")),
+        ("private-network", lambda: state.get("PrivateNetwork") in ("no", "false")),
         ("no-new-privileges", lambda: state.get("NoNewPrivileges") == "yes"),
         ("ambient-capabilities", lambda: not state.get("AmbientCapabilities", "")),
         ("capability-bounding-set", lambda: set(
@@ -2890,7 +2963,6 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
     expected_cgroup = f"0::{control_group}"
     expected_argv = build_virtiofsd_argv()
     try:
-        expected_runtime_root = os.stat(RUNTIME_ROOT)
         expected_executable = os.stat(RUNTIME_VIRTIOFSD)
     except OSError as error:
         raise _workspace_readiness_refusal(
@@ -2939,7 +3011,8 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                 except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                     scan_incomplete = True
                     note_scan(_workspace_readiness_evidence(
-                        "worker", "process-snapshot", state="unavailable", error=error), 40)
+                        "worker", "process-snapshot", state="unavailable", error=error,
+                        errno_class=_workspace_proc_errno_class(proc, error)), 40)
                     continue
                 if argv != expected_argv:
                     continue
@@ -2953,7 +3026,8 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                 except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                     scan_incomplete = True
                     note_scan(_workspace_readiness_evidence(
-                        "worker", "process-snapshot", state="unavailable", error=error), 40)
+                        "worker", "process-snapshot", state="unavailable", error=error,
+                        errno_class=_workspace_proc_errno_class(proc, error)), 40)
                     continue
 
                 worker_checks = (
@@ -2961,6 +3035,7 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     ("executable-identity", lambda: (executable.st_dev, executable.st_ino)
                      == (expected_executable.st_dev, expected_executable.st_ino)),
                     ("nspid", lambda: status.get("NSpid", "").split()[-1:] == ["1"]),
+                    ("listener-fd", lambda: _native_listener_fd_matches(proc)),
                     ("uid", lambda: status.get("Uid", "").split()
                      == [str(service.pw_uid)] * 4),
                     ("gid", lambda: status.get("Gid", "").split()
@@ -2996,7 +3071,9 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     ("network-namespace", lambda: os.stat(proc / "ns/net").st_ino
                      != os.stat(PROC_ROOT / "self/ns/net").st_ino),
                 )
-                failure = _first_readiness_failure(worker_checks)
+                failure = _first_readiness_failure(
+                    worker_checks,
+                    classify_error=lambda error: _workspace_proc_errno_class(proc, error))
                 if failure is not None:
                     predicate, failure_state, error_class, remaining = failure
                     note_scan(_workspace_readiness_evidence(
@@ -3060,10 +3137,12 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                 try:
                     parent_pid = _proc_parent_pid(worker_proc)
                 except Refused as error:
+                    cause = error.__cause__ or error
                     raise _workspace_readiness_refusal(
                         "native virtiofsd process ancestry is unavailable", "parent",
                         "parent-process", state="unavailable",
-                        error=error.__cause__ or error) from error
+                        error=cause,
+                        errno_class=_workspace_proc_errno_class(worker_proc, cause)) from error
                 parent_proc = PROC_ROOT / str(parent_pid)
                 try:
                     parent_argv = [os.fsdecode(arg) for arg in
@@ -3073,12 +3152,12 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                                          if ":" in line)
                     parent_env = (parent_proc / "environ").read_bytes()
                     parent_root = os.stat(parent_proc / "root")
-                    parent_workspace = os.stat(parent_proc / "root" / "workspace")
                     parent_executable = os.stat(parent_proc / "exe")
                     parent_userns = os.stat(parent_proc / "ns/user")
                 except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                     last_scan_evidence = _workspace_readiness_evidence(
-                        "parent", "parent-process", state="unavailable", error=error)
+                        "parent", "parent-process", state="unavailable", error=error,
+                        errno_class=_workspace_proc_errno_class(parent_proc, error))
                     time.sleep(0.05)
                     continue
                 parent_checks = (
@@ -3100,9 +3179,7 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                     ("parent-user-namespace", lambda: (parent_userns.st_dev, parent_userns.st_ino)
                      == (userns.st_dev, userns.st_ino)),
                     ("parent-root-identity", lambda: (parent_root.st_dev, parent_root.st_ino)
-                     == (expected_runtime_root.st_dev, expected_runtime_root.st_ino)),
-                    ("parent-workspace-identity", lambda: (parent_workspace.st_dev,
-                     parent_workspace.st_ino) == (device, inode)),
+                     == (device, inode)),
                     ("parent-executable-identity", lambda: (parent_executable.st_dev,
                      parent_executable.st_ino) == (expected_executable.st_dev,
                      expected_executable.st_ino)),
@@ -3110,7 +3187,10 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
                      and members <= {parent_pid, worker_pid, os.getpid()}),
                     ("main-pid", lambda: main_pid in (parent_pid, worker_pid)),
                 )
-                failure = _first_readiness_failure(parent_checks)
+                failure = _first_readiness_failure(
+                    parent_checks,
+                    classify_error=lambda error: _workspace_proc_errno_class(
+                        parent_proc, error))
                 if failure is not None:
                     predicate, failure_state, error_class, remaining = failure
                     if failure_state == "unavailable":

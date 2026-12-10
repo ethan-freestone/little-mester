@@ -61,13 +61,50 @@ if _SESSION_CONTRACT_SPEC is None or _SESSION_CONTRACT_SPEC.loader is None:
     raise RuntimeError("protected parent session contract is unavailable")
 _SESSION_CONTRACT = importlib.util.module_from_spec(_SESSION_CONTRACT_SPEC)
 _SESSION_CONTRACT_SPEC.loader.exec_module(_SESSION_CONTRACT)
-PARENT_READY_COMMAND = "cloud-init status --long >/dev/null 2>&1 || exit 41; " + _SESSION_CONTRACT.readiness_checks()
 
 
 def _fixed_python_command(source: str) -> str:
     encoded = base64.b64encode(source.encode("utf-8")).decode("ascii")
     return "/usr/bin/python3 -I -c " + shlex.quote(
         "import base64;exec(base64.b64decode('" + encoded + "'))")
+
+
+def _parent_cloud_init_status_source() -> str:
+    """Build a bounded guest adapter around the shared clean-completion policy."""
+    policy_path = pathlib.Path(__file__).with_name("cloud-init-status.py")
+    policy = base64.b64encode(policy_path.read_bytes()).decode("ascii")
+    return f'''import base64,os,select,subprocess,time
+policy={{}}
+exec(compile(base64.b64decode({policy!r},validate=True),"<cloud-init-status-policy>","exec"),policy)
+process=None; output=bytearray(); return_code=None; failed=False
+try:
+ process=subprocess.Popen(["/usr/bin/cloud-init","status","--format=json"],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True)
+ deadline=time.monotonic()+5.0
+ while True:
+  remaining=deadline-time.monotonic()
+  if remaining<=0: failed=True; break
+  readable,_,_=select.select([process.stdout.fileno()],[],[],remaining)
+  if not readable: failed=True; break
+  chunk=os.read(process.stdout.fileno(),min(4096,policy["MAX_STATUS_OUTPUT"]+1-len(output)))
+  if not chunk: break
+  output.extend(chunk)
+  if len(output)>policy["MAX_STATUS_OUTPUT"]: failed=True; break
+ try: return_code=process.wait(timeout=max(0.01,deadline-time.monotonic()))
+ except subprocess.TimeoutExpired: failed=True
+except (OSError,ValueError,subprocess.SubprocessError): failed=True
+finally:
+ if process is not None and process.poll() is None:
+  try: process.kill()
+  except OSError: pass
+  try: process.wait(timeout=1)
+  except subprocess.SubprocessError: pass
+if failed or policy["classify_status"](return_code,bytes(output))!="DONE": raise SystemExit(41)
+'''
+
+
+PARENT_READY_COMMAND = (
+    _fixed_python_command(_parent_cloud_init_status_source())
+    + " || exit 41; " + _SESSION_CONTRACT.readiness_checks())
 
 # A single, fixed read-only guest command. Keep this independent of caller input:
 # SSH accepts this exact command only and the guest script reads metadata/hashes

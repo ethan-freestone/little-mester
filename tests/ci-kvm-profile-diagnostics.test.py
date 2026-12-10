@@ -1109,7 +1109,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "NoNewPrivileges": "yes", "RestrictSUIDSGID": "yes",
             "LockPersonality": "yes", "RestrictAddressFamilies": "AF_UNIX",
             "DevicePolicy": "closed", "DeviceAllow": "/dev/null r", "UMask": "0007",
-            "PrivateUsers": "no",
+            "PrivateUsers": "no", "PrivateNetwork": "no",
             "CapabilityBoundingSet": " ".join(PROFILE.EXPECTED_BOOTSTRAP_CAPS),
             "AmbientCapabilities": "",
             "ExecStart": "profile-control service workspace ci-profile",

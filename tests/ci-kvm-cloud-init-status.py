@@ -3,15 +3,28 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import pathlib
 import re
 import selectors
 import subprocess
 import sys
 import time
 
-MAX_STATUS_OUTPUT = 8192
+_SHARED_POLICY = globals().get("CLOUD_INIT_STATUS_POLICY")
+if _SHARED_POLICY is None:
+    _SHARED_POLICY_PATH = (pathlib.Path(__file__).resolve().parents[1]
+                           / "lib/vm/cloud-init-status.py")
+    _SHARED_POLICY_SPEC = importlib.util.spec_from_file_location(
+        "ci_kvm_cloud_init_status_policy", _SHARED_POLICY_PATH)
+    if _SHARED_POLICY_SPEC is None or _SHARED_POLICY_SPEC.loader is None:
+        raise RuntimeError("shared cloud-init status policy is unavailable")
+    _SHARED_POLICY = importlib.util.module_from_spec(_SHARED_POLICY_SPEC)
+    _SHARED_POLICY_SPEC.loader.exec_module(_SHARED_POLICY)
+
+MAX_STATUS_OUTPUT = _SHARED_POLICY.MAX_STATUS_OUTPUT
 STATUS_COMMAND_TIMEOUT_SECONDS = 3
 MAX_EXIT_CODE = 65535
 MAX_CLOUD_INIT_MESSAGE_RECORDS = 8
@@ -510,16 +523,11 @@ def _assess_status_details(return_code: int | None, stdout: bytes,
     if not clean_done_payload and not coherent_running:
         failed("NOT_CLEAN_DONE")
 
-    command_ok = command_class == "COMPLETE" and exit_kind == "NUMERIC" and return_code == 0
-    if command_ok and output_class == "BOUNDED" and parse_class == "OBJECT":
-        if clean_done_payload and not failures:
-            result = "DONE"
-        elif coherent_running and not failures:
-            result = "RUNNING"
-        else:
-            result = "FAILED"
-    else:
+    if command_class != "COMPLETE" or output_class != "BOUNDED" or parse_class != "OBJECT":
         result = "FAILED"
+    else:
+        shared_result = _SHARED_POLICY.classify_document(return_code, document)
+        result = {"DONE": "DONE", "RUNNING": "RUNNING"}.get(shared_result, "FAILED")
 
     pending = "NOT_CLEAN_DONE" if coherent_running else "NONE"
     assessment = {

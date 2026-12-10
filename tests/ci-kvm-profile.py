@@ -1597,7 +1597,7 @@ def profile_workspace_process_evidence(
         "Type,NotifyAccess,ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
         "SupplementaryGroups,"
         "ProtectProc,ProcSubset,PrivateDevices,ProtectKernelTunables,NoNewPrivileges,"
-        "PrivateUsers,CapabilityBoundingSet,AmbientCapabilities,ProtectKernelModules,"
+        "PrivateUsers,PrivateNetwork,CapabilityBoundingSet,AmbientCapabilities,ProtectKernelModules,"
         "ProtectControlGroups,ProtectHome,ProtectSystem,RestrictSUIDSGID,LockPersonality,"
         "RestrictAddressFamilies,DevicePolicy,DeviceAllow,UMask,ReadWritePaths,BindPaths,"
         "RuntimeDirectory,RuntimeDirectoryMode,"
@@ -1794,6 +1794,7 @@ def verify_profile_workspace_service(
             and unit.get("UMask") == "0007",
             "workspace unit effective hardening differs from the fixed unit")
     require(unit.get("PrivateUsers") in ("no", "false")
+            and unit.get("PrivateNetwork") in ("no", "false")
             and set(unit.get("CapabilityBoundingSet", "").upper().split())
             == EXPECTED_BOOTSTRAP_CAPS
             and not unit.get("AmbientCapabilities", "").split(),
@@ -3105,7 +3106,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 "TimeoutStopUSec,ExecStart,ExecStartPost,ExecStop,User,Group,SupplementaryGroups,"
                 "FragmentPath,DropInPaths,NeedDaemonReload,"
                 "RuntimeDirectory,RuntimeDirectoryMode,UMask,"
-                "CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,PrivateUsers,"
+                "CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,PrivateUsers,PrivateNetwork,"
                 "ProtectSystem,ProtectHome,ProtectKernelTunables,ProtectKernelModules,"
                 "ProtectControlGroups,RestrictSUIDSGID,LockPersonality,PrivateTmp,"
                 "PrivateDevices,PrivateMounts,ReadOnlyPaths,ReadWritePaths,InaccessiblePaths,"

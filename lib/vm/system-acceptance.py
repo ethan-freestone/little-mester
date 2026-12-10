@@ -26,6 +26,14 @@ PROXY_UNIT = "little-mester-vm-proxy.service"
 WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
 SYSTEM_UNITS = (UNIT, PROXY_UNIT, WORKSPACE_UNIT, METRICS_UNIT)
+SYSTEM_RUNTIME_ASSETS = (
+    "system-vm.py", "cloud-init-status.py", "guest-compatibility.py",
+    "system-vm-workspace.py", "system-vm-metrics.py", "parent-metrics.py",
+    "parent-metrics-collect.py", "guest-opencode-preferences.py",
+    "guest-bootstrap.py", "parent-qemu.py", "parent-provision.py",
+    "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
+    "browser-auth-session.py", "callback-listener.py",
+)
 _POLICY_DIAGNOSTIC_LIMIT = 4096
 _EFFECTIVE_COMMAND_PROPERTIES = frozenset({
     "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
@@ -814,11 +822,7 @@ def verify(root: pathlib.Path, progress=None, *,
         raise AcceptanceError("all fixed production systemd units must already be loaded")
     # Validate the immutable installed runtime and protected disk identity without mutation.
     runtime = pathlib.Path("/usr/lib/little-mester-vm")
-    for name in ("system-vm.py", "guest-compatibility.py", "system-vm-workspace.py", "system-vm-metrics.py",
-                 "parent-metrics.py", "parent-metrics-collect.py", "guest-opencode-preferences.py",
-                 "guest-bootstrap.py", "parent-qemu.py", "parent-provision.py",
-                 "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
-                 "browser-auth-session.py", "callback-listener.py"):
+    for name in SYSTEM_RUNTIME_ASSETS:
         path = runtime / name
         info = os.lstat(path)
         if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)

@@ -68,6 +68,8 @@ METRICS_PATH_METADATA_SCRIPT = (
 )
 PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm.py": ("lib/vm/system-vm.py", 0o644),
+    "/usr/lib/little-mester-vm/cloud-init-status.py":
+        ("lib/vm/cloud-init-status.py", 0o644),
     "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
     "/usr/lib/little-mester-vm/vm-instance.py": ("lib/vm/vm-instance.py", 0o644),
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
@@ -1564,8 +1566,8 @@ def production_workspace_reproduction_config(template: str, *, user: str, group:
     substitutions = (
         ("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
          f"ExecStart={workspace_bind_probe_exec(workspace, destination)}"),
-        ("Type=notify\nNotifyAccess=all\nGroup=lm-vm-control",
-         f"Type=exec\nUser={user}\nGroup={group}"),
+        ("Type=notify\nNotifyAccess=all\nPrivateNetwork=no\nGroup=lm-vm-control",
+         f"Type=exec\nUser={user}\nGroup={group}\nPrivateNetwork=no"),
         ("PartOf=little-mester-vm.service", f"PartOf={vm_unit}"),
         ("Before=little-mester-vm.service", f"Before={vm_unit}"),
         ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready",

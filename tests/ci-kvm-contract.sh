@@ -212,7 +212,10 @@ ci_kvm_restart_readiness_command() {
   local opencode_binary=${2:-/usr/local/bin/opencode}
   local boot_finished=${3:-/var/lib/cloud/instance/boot-finished}
   local boot_id_file=${4:-/proc/sys/kernel/random/boot_id}
+  local cloud_init_status_command=${5:-}
   [[ "$previous_boot_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 2
+  [[ "$cloud_init_status_command" == python3\ -I\ -c\ *
+     && "$cloud_init_status_command" != *$'\n'* ]] || return 2
   printf 'printf "%%s\\n" KVM_RESTART_REMOTE_AUTHENTICATED\n'
   # An authenticated SSH command is the readiness proof. Socket activation can
   # serve it while ssh.service itself is inactive, so unit state is diagnostic,
@@ -226,14 +229,20 @@ ci_kvm_restart_readiness_command() {
   # shellcheck disable=SC2016
   printf 'if [[ "$current_guest_boot_id" == %q ]]; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=guest-boot-id-unchanged; exit 44; fi\n' "$previous_boot_id"
   printf 'if ! test -f %q; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=cloud-init-not-ready; exit 45; fi\n' "$boot_finished"
-  # shellcheck disable=SC2016
-  printf 'cloud_init_rc=0; cloud_init_status="$(cloud-init status --long 2>/dev/null)" || cloud_init_rc=$?\n'
-  # shellcheck disable=SC2016
-  printf 'if (( cloud_init_rc != 0 )); then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=cloud-init-error; exit 46; fi\n'
-  # shellcheck disable=SC2016
-  printf 'if printf "%%s\\n" "$cloud_init_status" | grep -Eq "^(status|extended_status): (error|degraded)"; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=cloud-init-error; exit 46; fi\n'
-  # shellcheck disable=SC2016
-  printf 'if ! printf "%%s\\n" "$cloud_init_status" | grep -Eq "^status: done$" || ! printf "%%s\\n" "$cloud_init_status" | grep -Eq "^extended_status: done$"; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=cloud-init-not-ready; exit 45; fi\n'
+  printf 'cloud_init_status_command=%q\n' "$cloud_init_status_command"
+  cat <<'REMOTE'
+cloud_init_rc=0
+cloud_init_result="$(eval "$cloud_init_status_command" 2>/dev/null)" || cloud_init_rc=$?
+if [[ "$cloud_init_rc" == 0 && "$cloud_init_result" == CLOUD_INIT_DONE ]]; then
+  :
+elif [[ "$cloud_init_rc" == 10 && "$cloud_init_result" == CLOUD_INIT_RUNNING* ]]; then
+  printf '%s\n' KVM_RESTART_REMOTE_CHECK=cloud-init-not-ready
+  exit 45
+else
+  printf '%s\n' KVM_RESTART_REMOTE_CHECK=cloud-init-error
+  exit 46
+fi
+REMOTE
   # Emit guest-shell code with the path safely shell-quoted by printf %q.
   # shellcheck disable=SC2016
   printf 'if ! test -x %q; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=opencode-binary-missing; exit 43; fi\n' "$opencode_binary"
@@ -242,10 +251,8 @@ if ! ip -4 -o addr show scope global | grep -Eq ' inet [0-9.]+/[0-9]+'; then
   printf '%s\n' KVM_RESTART_REMOTE_CHECK=ipv4-address-missing
   exit 49
 fi
-if ! ip -4 route show default | grep -Eq '^default via [0-9.]+ '; then
-  printf '%s\n' KVM_RESTART_REMOTE_CHECK=ipv4-default-route-missing
-  exit 50
-fi
+# Restricted libslirp omits DHCP router data; an authenticated command and
+# assigned IPv4 address are the restart readiness proof, not a default route.
 printf '%s\n' KVM_RESTART_IPV4_READY
 REMOTE
   cat <<'REMOTE'

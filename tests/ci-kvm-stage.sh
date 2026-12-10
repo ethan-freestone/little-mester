@@ -127,14 +127,17 @@ fail() {
 }
 
 build_guest_cloud_init_status_command() {
-  local payload
-  payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
+  local checker_payload policy_payload
+  checker_payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
     "$repo_root/tests/ci-kvm-cloud-init-status.py")" \
     || fail 'could not prepare the fixed cloud-init readiness checker'
-  [[ "$payload" =~ ^[A-Za-z0-9+/=]+$ ]] \
+  policy_payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
+    "$repo_root/lib/vm/cloud-init-status.py")" \
+    || fail 'could not prepare the shared cloud-init status policy'
+  [[ "$checker_payload" =~ ^[A-Za-z0-9+/=]+$ && "$policy_payload" =~ ^[A-Za-z0-9+/=]+$ ]] \
     || fail 'fixed cloud-init readiness checker encoding is invalid'
-  printf "python3 -I -c 'import base64; exec(compile(base64.b64decode(\"%s\"), \"<ci-cloud-init-status>\", \"exec\"))'" \
-    "$payload"
+  printf "python3 -I -c 'import base64, types; policy=types.ModuleType(\"cloud_init_status_policy\"); exec(compile(base64.b64decode(\"%s\"), \"<cloud-init-status-policy>\", \"exec\"), policy.__dict__); namespace={\"__name__\":\"__main__\", \"__file__\":\"<ci-cloud-init-status>\", \"CLOUD_INIT_STATUS_POLICY\":policy}; exec(compile(base64.b64decode(\"%s\"), \"<ci-cloud-init-status>\", \"exec\"), namespace)'" \
+    "$policy_payload" "$checker_payload"
 }
 
 report_unhandled_failure() {
@@ -662,8 +665,15 @@ files.extend((
 ))
 opencode_config_check = root / "tests/ci-opencode-config-check.py"
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-config-check", "owner": "root:root",
+               "permissions": "0755", "encoding": "b64",
+               "content": base64.b64encode(opencode_config_check.read_bytes()).decode("ascii")})
+egress_probe = root / "tests/ci-kvm-egress-probe.py"
+files.append({"path": "/usr/local/libexec/lm-ci-kvm-egress-probe", "owner": "root:root",
               "permissions": "0755", "encoding": "b64",
-              "content": base64.b64encode(opencode_config_check.read_bytes()).decode("ascii")})
+              "content": base64.b64encode(egress_probe.read_bytes()).decode("ascii")})
+files.append({"path": "/etc/sudoers.d/lm-ci-kvm-egress-probe", "owner": "root:root",
+              "permissions": "0440",
+              "content": "mester ALL=(root) NOPASSWD: /usr/local/libexec/lm-ci-kvm-egress-probe\n"})
 for path, content in contract.PROTECTED_PLUGIN_ASSETS.items():
     files.append({"path": path,
                   "owner": "root:root", "permissions": "0644", "encoding": "b64",
@@ -749,7 +759,7 @@ if (( block_total < min_root_total_bytes || block_available < min_root_bytes || 
 fi
 export DEBIAN_FRONTEND=noninteractive
 guest_stage apt-update apt-get update || exit $?
-guest_stage apt-install apt-get install -y --no-install-recommends tmux nodejs npm ca-certificates || exit $?
+guest_stage apt-install apt-get install -y --no-install-recommends sudo tmux nodejs npm ca-certificates || exit $?
 guest_stage opencode-install npm install --global @opencode/cli@2.2.5 || exit $?
 guest_stage workspace-user-dirs install -d -o mester -g mester -m 0700 /home/mester/workspace || exit $?
 guest_stage opencode-user-dirs /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 || exit $?
@@ -979,6 +989,50 @@ done
 guest_boot_id="$(ssh_guest 'cat /proc/sys/kernel/random/boot_id')"
 [[ "$guest_boot_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
   || fail 'initial guest boot identity was not a valid kernel boot ID'
+provider_ips="$(timeout --signal=TERM --kill-after=2 12 python3 - <<'PY'
+import ipaddress, socket
+addresses = set()
+for host in ("api.openai.com", "auth.openai.com"):
+    for family, _kind, _proto, _canon, address in socket.getaddrinfo(
+            host, 443, socket.AF_INET, socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(address[0])
+        if ip.is_global:
+            addresses.add(str(ip))
+for item in sorted(addresses)[:4]:
+    print(item)
+PY
+)"
+[[ -n "$provider_ips" ]] || fail 'could not resolve public OpenAI HTTPS endpoints for the egress controls'
+probe_argv="$(python3 - "$provider_ips" <<'PY'
+import ipaddress, shlex, sys
+items = sys.argv[1].split()
+if not items or len(items) > 4:
+    raise SystemExit("invalid bounded provider IP list")
+if any(ipaddress.ip_address(item).version != 4
+       or not ipaddress.ip_address(item).is_global for item in items):
+    raise SystemExit("egress controls require public IPv4 literals")
+print(" ".join(shlex.quote(item) for item in items))
+PY
+)" || fail 'host-resolved provider IP list failed validation'
+initial_control_output="$(ssh_guest \
+  "/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-egress-probe --control $probe_argv" 15)" \
+  || fail 'initial unrestricted provider TCP positive control failed'
+control_ip="$(python3 - "$initial_control_output" "$provider_ips" <<'PY'
+import ipaddress, sys
+lines = sys.argv[1].splitlines()
+providers = {str(ipaddress.ip_address(value)) for value in sys.argv[2].split()}
+if len(lines) != 1 or not lines[0].startswith("KVM_EGRESS_CONTROL_PASS "):
+    raise SystemExit("initial egress control returned an invalid marker")
+address = str(ipaddress.ip_address(lines[0].split()[-1]))
+if address not in providers:
+    raise SystemExit("initial control endpoint was not host-resolved")
+print(address)
+PY
+)" || fail 'initial unrestricted provider TCP control did not identify its endpoint'
+printf '%s\n' "$provider_ips" >"$tmp/provider-ips"
+printf '%s\n' "$control_ip" >"$tmp/provider-control-ip"
+chmod 0600 "$tmp/provider-ips" "$tmp/provider-control-ip"
+printf 'KVM_EGRESS_UNRESTRICTED_CONTROL_PASS target=%s\n' "$control_ip"
 known_hosts_sha256="$(sha256sum "$known_hosts" | awk '{print $1}')"
 [[ -n "$known_hosts_sha256" && "$(stat -c %a "$known_hosts")" == 600 ]] \
   || fail 'serial-pinned guest host identity is not held in a private known_hosts file'
@@ -1043,30 +1097,31 @@ fi
 
 if [[ "$requested_stage" == restricted-reboot-egress-persistence ]]; then
 stage_start restricted-reboot-egress-persistence 90
-provider_ips="$(timeout --signal=TERM --kill-after=2 12 python3 - <<'PY'
-import ipaddress, socket
-addresses = set()
-for host in ("api.openai.com", "auth.openai.com"):
-    for family, _kind, _proto, _canon, address in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
-        ip = ipaddress.ip_address(address[0])
-        if ip.is_global:
-            addresses.add(str(ip))
-for item in sorted(addresses)[:4]:
-    print(item)
-PY
-)"
-[[ -n "$provider_ips" ]] || fail 'could not resolve public OpenAI HTTPS endpoints for the restricted-egress probe'
-probe_argv="$(python3 - "$provider_ips" <<'PY'
+provider_ip_file="$tmp/provider-ips"
+control_ip_file="$tmp/provider-control-ip"
+[[ -f "$provider_ip_file" && ! -L "$provider_ip_file" \
+   && "$(stat -c '%u:%a' "$provider_ip_file")" == "$(id -u):600" \
+   && -f "$control_ip_file" && ! -L "$control_ip_file" \
+   && "$(stat -c '%u:%a' "$control_ip_file")" == "$(id -u):600" ]] \
+  || fail 'initial provider control evidence is missing or unsafe'
+provider_ips="$(<"$provider_ip_file")"
+control_ip="$(<"$control_ip_file")"
+restricted_probe_args="$(python3 - "$provider_ips" "$control_ip" <<'PY'
 import ipaddress, shlex, sys
 items = sys.argv[1].split()
 if not items or len(items) > 4:
     raise SystemExit("invalid bounded provider IP list")
-for item in items:
-    if ipaddress.ip_address(item).version != 4:
-        raise SystemExit("egress probe expected IPv4 literals")
-print(" ".join(shlex.quote(item) for item in items))
+addresses = [str(ipaddress.ip_address(item)) for item in items]
+if any(ipaddress.ip_address(item).version != 4
+       or not ipaddress.ip_address(item).is_global for item in items):
+    raise SystemExit("egress probe expected public IPv4 literals")
+control = str(ipaddress.ip_address(sys.argv[2]))
+if control not in addresses:
+    raise SystemExit("positive-control endpoint is absent from the provider list")
+print("--control-ip " + shlex.quote(control) + " "
+      + " ".join(shlex.quote(item) for item in addresses))
 PY
-)"
+)" || fail 'saved provider control evidence failed validation'
 
 # Reboot the same writable overlay to prove guest-disk durability without
 # copying or reinitializing the VM disk. The in-memory tmux socket is expected
@@ -1095,7 +1150,10 @@ last_ssh_rc=not-attempted
 last_ssh_class=not-attempted
 active_readiness_file="$(ci_kvm_readiness_probe_path "$tmp" "$requested_stage")"
 : >"$active_readiness_file"
-restart_readiness_command="$(ci_kvm_restart_readiness_command "$guest_boot_id")"
+restart_readiness_command="$(ci_kvm_restart_readiness_command \
+  "$guest_boot_id" /usr/local/bin/opencode \
+  /var/lib/cloud/instance/boot-finished /proc/sys/kernel/random/boot_id \
+  "$guest_cloud_init_status_command")"
 while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   qemu_identity_matches || fail 'test-owned QEMU process exited or changed identity during persistent-disk reboot'
   verify_overlay_identity || fail 'disposable guest disk identity changed during restricted reboot readiness'
@@ -1135,12 +1193,15 @@ done
   fail "restricted reboot did not become SSH-ready within 60s (last ssh status: $last_ssh_rc)"
 }
 run_persistence_proof post-reboot "$persist_mount_sha256"
-ssh_guest "python3 -c 'import socket,sys; targets=[(ip,443) for ip in sys.argv[1:]]+[(\"10.0.2.100\",3128)]; connected=[target for target in targets if (lambda s: (s.settimeout(2),s.connect_ex(target)==0,s.close())[1])(socket.socket())]; assert not connected, \"restricted guest unexpectedly reached an upstream/proxy endpoint\"' $probe_argv"
-printf 'KVM_EGRESS_BOUNDARY_PASS: a bounded sample of resolved provider HTTPS addresses and the configured proxy TCP endpoint were unreachable in restricted QEMU mode\n'
 ssh_guest 'test "$(cat /home/mester/.local/share/opencode/auth.json)" = "{\"provider\":\"synthetic-fixture\",\"marker\":\"preserve-auth-bytes\"}" && test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600 && python3 -c '\''import sqlite3; db=sqlite3.connect("/home/mester/.local/share/opencode/opencode.db"); assert db.execute("select value from session_fixture").fetchone() == ("synthetic-session-history",); db.close()'\'''
 capture_tui_probe reboot 8 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux has-session -t little-mester-opencode && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0 && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_current_path}")" = /home/mester/workspace'
 printf 'KVM_PERSISTENCE_PASS: synthetic OpenCode DB/auth fixtures, workspace data, and TUI recreation survived disposable guest reboot\n'
+ssh_guest 'sudo -n -l /usr/local/libexec/lm-ci-kvm-egress-probe >/dev/null' 10 \
+  || fail 'noninteractive sudo access for the root-owned egress probe is unavailable'
+ssh_guest "/usr/bin/sudo -n /usr/local/libexec/lm-ci-kvm-egress-probe --restricted $restricted_probe_args" 20 \
+  || fail 'restricted slirp route/probe/cleanup evidence failed or was inconclusive'
+printf 'KVM_EGRESS_BOUNDARY_PASS: the initial positive-control endpoint and bounded provider sample were rejected by restricted QEMU mode; temporary /32 routes were removed and no default route appeared\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field qemu_mode --value restricted-restart \
   || fail 'could not persist restricted-restart generation'

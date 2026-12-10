@@ -95,6 +95,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/browser-auth-session.py": 0o644,
     "lib/vm/callback-listener.py": 0o644,
     "lib/vm/system-vm.py": 0o644,
+    "lib/vm/cloud-init-status.py": 0o644,
     "lib/vm/vm-code-lock.py": 0o644,
     "lib/vm/system-vm-workspace.py": 0o644,
     "lib/vm/system-vm-metrics.py": 0o644,
@@ -2197,6 +2198,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"RuntimeDirectory={instance.workspace_unit.removesuffix('.service')}-staging\n"
             "RuntimeDirectoryMode=0700\n"
             "UMask=0007\n"
+            "PrivateNetwork=no\n"
             f"ExecStart=/usr/bin/python3 -B -I {helper} service workspace {instance.name}\n"
             f"ExecStartPost=/usr/bin/python3 -B -I {helper} service workspace-socket-ready {instance.name}\n"
             "Restart=no\nKillMode=control-group\nTimeoutStartSec=45s\nTimeoutStopSec=10s\nSendSIGKILL=yes\n"

@@ -7,6 +7,7 @@ After=local-fs.target
 [Service]
 Type=notify
 NotifyAccess=all
+PrivateNetwork=no
 Group=lm-vm-control
 # The trusted adapter parent-writes the exact workspace identity maps, verifies
 # the upstream virtiofsd exec, and promotes that PID to MainPID. ExecStartPost

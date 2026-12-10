@@ -50,6 +50,12 @@ INSTANCE_POLICY = importlib.util.module_from_spec(INSTANCE_POLICY_SPEC)
 sys.modules[INSTANCE_POLICY_SPEC.name] = INSTANCE_POLICY
 INSTANCE_POLICY_SPEC.loader.exec_module(INSTANCE_POLICY)
 INSTANCE = INSTANCE_POLICY.Instance.singleton()
+CLOUD_INIT_STATUS_SPEC = importlib.util.spec_from_file_location(
+    "system_vm_cloud_init_status", pathlib.Path(__file__).with_name("cloud-init-status.py"))
+if CLOUD_INIT_STATUS_SPEC is None or CLOUD_INIT_STATUS_SPEC.loader is None:
+    raise RuntimeError("shared cloud-init status policy is unavailable")
+CLOUD_INIT_STATUS_POLICY = importlib.util.module_from_spec(CLOUD_INIT_STATUS_SPEC)
+CLOUD_INIT_STATUS_SPEC.loader.exec_module(CLOUD_INIT_STATUS_POLICY)
 STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
     "system_vm_stage_reporting", pathlib.Path(__file__).with_name("vm-stage-reporting.py"))
 if STAGE_REPORTING_SPEC is None or STAGE_REPORTING_SPEC.loader is None:
@@ -97,7 +103,7 @@ IMAGE_NAME = "base-image.part"
 DISK_PART = "disk.qcow2.part"
 CODE_UPDATE_LOCK = CONFIG / "code-update.lock"
 CODE_UPDATE_MARKER = CONFIG / "code-update.in-progress"
-GUEST_COMPAT_MAX_OUTPUT = 8192
+GUEST_COMPAT_MAX_OUTPUT = CLOUD_INIT_STATUS_POLICY.MAX_STATUS_OUTPUT
 CLOUD_INIT_STATUS_COMMAND = "cloud-init status --format=json"
 GUEST_PROVISIONED_COMMAND = (
     "test -f /var/lib/mester-v3-provisioned && "
@@ -1200,43 +1206,9 @@ def _browser_auth() -> int:
     return result
 
 
-def _reject_duplicate_json_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate status key")
-        result[key] = value
-    return result
-
-
 def _cloud_init_status_state(return_code: int, stdout: bytes) -> str:
     """Classify the bounded machine-readable status without exposing its contents."""
-    if type(return_code) is not int or return_code not in (0, 1, 2):
-        return "INCONCLUSIVE"
-    if return_code in (1, 2):
-        return "ERROR"
-    if not isinstance(stdout, bytes) or not stdout or len(stdout) > GUEST_COMPAT_MAX_OUTPUT:
-        return "INCONCLUSIVE"
-    try:
-        document = json.loads(stdout.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_pairs)
-    except (UnicodeError, json.JSONDecodeError, ValueError, TypeError, RecursionError):
-        return "INCONCLUSIVE"
-    if not isinstance(document, dict):
-        return "INCONCLUSIVE"
-    status, extended = document.get("status"), document.get("extended_status")
-    errors, recoverable_errors = document.get("errors"), document.get("recoverable_errors")
-    if (not isinstance(status, str) or not isinstance(extended, str)
-            or type(errors) is not list or type(recoverable_errors) is not dict):
-        return "INCONCLUSIVE"
-    if errors or recoverable_errors:
-        return "ERROR"
-    if status in ("error", "disabled") or extended.startswith(("error", "degraded")):
-        return "ERROR"
-    if status in ("not started", "running"):
-        return "RUNNING" if extended == status else "INCONCLUSIVE"
-    if status == "done":
-        return "DONE" if extended == "done" else "INCONCLUSIVE"
-    return "INCONCLUSIVE"
+    return CLOUD_INIT_STATUS_POLICY.classify_status(return_code, stdout)
 
 
 def _ssh_failure_label(stderr: bytes, returncode: int, *, timed_out: bool = False) -> str:

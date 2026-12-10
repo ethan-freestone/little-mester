@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """REAL_PROCESS tests for terminal-independent supervisor lock handoff."""
 
+import ast
 import base64
 import fcntl
 import hashlib
@@ -52,6 +53,76 @@ class SupervisorHandoffTests(unittest.TestCase):
         self.assertIn("os.O_NOFOLLOW", source)
         self.assertNotIn("subprocess", source)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", source)
+
+    def test_parent_ready_command_uses_shared_bounded_clean_cloud_init_policy(self):
+        gate = parent_state.PARENT_READY_COMMAND.split(" || exit 41;", 1)[0]
+        argv = shlex.split(gate)
+        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
+        wrapper = argv[3]
+        compile(wrapper, "<parent-cloud-init-wrapper>", "exec")
+        source = base64.b64decode(wrapper.split("'", 2)[1]).decode("utf-8")
+        compile(source, "<parent-cloud-init-adapter>", "exec")
+        self.assertIn('["/usr/bin/cloud-init","status","--format=json"]', source)
+        self.assertIn('policy["MAX_STATUS_OUTPUT"]', source)
+        self.assertIn('policy["classify_status"](return_code,bytes(output))!="DONE"', source)
+        self.assertNotIn("status --long", source)
+        self.assertNotIn("print(", source)
+        embedded_policy = source.split("base64.b64decode(", 1)[1].split(
+            ",validate=True", 1)[0].strip()
+        embedded_policy = ast.literal_eval(embedded_policy)
+        self.assertEqual(base64.b64decode(embedded_policy),
+                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
+
+        class FakeStatusProcess:
+            def __init__(self, return_code, output):
+                self.return_code = return_code
+                self.stdout = tempfile.TemporaryFile()
+                self.stdout.write(output)
+                self.stdout.seek(0)
+
+            def wait(self, timeout=None):
+                return self.return_code
+
+            def poll(self):
+                return self.return_code
+
+            def kill(self):
+                raise AssertionError("completed synthetic cloud-init process was killed")
+
+        def run_adapter(return_code, output):
+            process = FakeStatusProcess(return_code, output)
+            adapter = source.replace(
+                "process=subprocess.Popen(", "process=_test_process(", 1)
+            namespace = {"_test_process": lambda *_args, **_kwargs: process}
+            try:
+                exec(compile(adapter, "<parent-cloud-init-test-adapter>", "exec"), namespace)
+                return 0
+            except SystemExit as error:
+                return error.code
+            finally:
+                process.stdout.close()
+
+        clean_done = json.dumps({
+            "status": "done", "extended_status": "done", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        running = json.dumps({
+            "status": "running", "extended_status": "running", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        degraded = json.dumps({
+            "status": "done", "extended_status": "degraded done", "errors": [],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        failed = json.dumps({
+            "status": "done", "extended_status": "done", "errors": ["private"],
+            "recoverable_errors": {},
+        }).encode("utf-8")
+        self.assertEqual(run_adapter(0, clean_done), 0)
+        self.assertEqual(run_adapter(0, running), 41)
+        self.assertEqual(run_adapter(0, degraded), 41)
+        self.assertEqual(run_adapter(0, failed), 41)
+        self.assertEqual(run_adapter(2, clean_done), 41)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

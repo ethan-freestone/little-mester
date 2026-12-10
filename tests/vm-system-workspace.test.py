@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import secrets
+import shutil
 import signal
 import socket
 import stat
@@ -36,6 +37,13 @@ def load(name, path):
     return module
 
 
+class NativeReadinessFixture(SimpleNamespace):
+    def __del__(self):
+        listener = getattr(self, "listener", None)
+        if listener is not None:
+            listener.close()
+
+
 workspace = load("system_vm_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 qemu = load("parent_qemu_workspace", ROOT / "lib/vm/parent-qemu.py")
 
@@ -59,7 +67,20 @@ def native_readiness_fixture(root, *, worker_pids=(1234,), parent_pid=5678,
     executable.touch()
     actual_workspace = root / "workspace"
     actual_workspace.mkdir()
-    (runtime_root / "workspace").symlink_to(actual_workspace)
+    staging_dir = root / "staging"
+    staging_dir.mkdir()
+    staged_socket_path = staging_dir / "virtiofs.sock"
+    socket_path = root / "virtiofs.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(staged_socket_path))
+    listener.listen(1)
+    listener_inode = os.fstat(listener.fileno()).st_ino
+    os.link(staged_socket_path, socket_path)
+    staged_socket_path.unlink()
+    unix_table = (
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        f"0000000000000000: 00000002 00000000 00010000 0001 01 "
+        f"{listener_inode + 1} {staged_socket_path}\n")
     wrong_root = root / "wrong-root"
     wrong_root.mkdir()
     self_ns = proc_root / "self/ns"
@@ -94,6 +115,13 @@ def native_readiness_fixture(root, *, worker_pids=(1234,), parent_pid=5678,
         for namespace in ("user", "mnt", "pid", "net"):
             (ns / namespace).touch()
         worker_ns[pid] = ns
+        fd_dir = proc / "fd"
+        fd_dir.mkdir()
+        (fd_dir / str(workspace.LISTENER_FD)).symlink_to(
+            f"/proc/self/fd/{listener.fileno()}")
+        net_dir = proc / "net"
+        net_dir.mkdir()
+        (net_dir / "unix").write_text(unix_table, encoding="ascii")
         if not (omit_worker_stat and pid == worker_pids[0]):
             (proc / "stat").write_text(
                 f"{pid} (virtiofsd) S {parent_pid} 1 1 0 0 0\n", encoding="ascii")
@@ -106,7 +134,9 @@ def native_readiness_fixture(root, *, worker_pids=(1234,), parent_pid=5678,
         "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nGroups:\t\n",
         encoding="utf-8")
     (parent / "environ").write_bytes(b"")
-    (parent / "root").symlink_to(runtime_root)
+    # After virtiofsd's shared-namespace pivot the adapter parent's root is the
+    # assigned export itself; it need not contain a nested /workspace path.
+    (parent / "root").symlink_to(actual_workspace)
     (parent / "exe").symlink_to(executable)
     (parent / "uid_map").write_text("0 1000 1\n", encoding="ascii")
     (parent / "gid_map").write_text("0 1000 1\n", encoding="ascii")
@@ -120,12 +150,15 @@ def native_readiness_fixture(root, *, worker_pids=(1234,), parent_pid=5678,
         "Type=notify", "NotifyAccess=all", "ActiveState=active", "SubState=running",
         f"MainPID={worker_pids[0]}", "ControlGroup=/system.slice/test",
         f"InvocationID={'a' * 32}", "User=", "Group=", "SupplementaryGroups=",
-        "PrivateUsers=no", "NoNewPrivileges=yes",
+        "PrivateUsers=no", "PrivateNetwork=no", "NoNewPrivileges=yes",
         f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}", "AmbientCapabilities="))
-    return SimpleNamespace(
+    return NativeReadinessFixture(
         proc_root=proc_root, runtime_root=runtime_root, executable=executable,
-        actual_workspace=actual_workspace, parent_pid=parent_pid,
-        worker_pids=worker_pids, expected_argv=expected_argv, properties=properties)
+        actual_workspace=actual_workspace, wrong_root=wrong_root, parent_pid=parent_pid,
+        socket_path=socket_path, staged_socket_path=staged_socket_path,
+        listener=listener, listener_inode=listener_inode, worker_table=unix_table,
+        worker_pids=worker_pids,
+        expected_argv=expected_argv, properties=properties)
 
 
 class WorkspaceIdentityMapTests(unittest.TestCase):
@@ -392,88 +425,145 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
 
 
 class NativeVirtiofsAdapterTests(unittest.TestCase):
+    def test_pre_release_listener_check_requires_the_exact_socket_identity(self):
+        proc_fd = pathlib.Path("/proc/123/fd") / str(workspace.LISTENER_FD)
+        expected = (7, 11)
+        for mode, actual, accepted in (
+                (stat.S_IFSOCK | 0o600, expected, True),
+                (stat.S_IFSOCK | 0o600, (7, 12), False),
+                (stat.S_IFREG | 0o600, expected, False)):
+            info = SimpleNamespace(st_mode=mode, st_dev=actual[0], st_ino=actual[1])
+            with self.subTest(mode=mode, actual=actual), mock.patch.object(
+                    workspace.os, "stat", return_value=info) as stat_call:
+                if accepted:
+                    workspace._verify_native_adapter_listener(123, expected_identity=expected)
+                else:
+                    with self.assertRaises(workspace.Refused):
+                        workspace._verify_native_adapter_listener(
+                            123, expected_identity=expected)
+            stat_call.assert_called_once_with(proc_fd)
+
     def test_production_native_start_writes_maps_then_exec_verifies_and_hands_off(self):
-        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
-        service = SimpleNamespace(pw_uid=901, pw_gid=902)
-        maps = workspace.WorkspaceIdentityMaps(
-            uid_map="0 901 1\n1000 1000 1\n",
-            gid_map="0 902 1\n1000 1000 1\n1001 27 1\n")
-        regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1)
-        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)
-        listener = mock.Mock()
-        listener.fileno.return_value = 9
-        real_read_text = pathlib.Path.read_text
+        def run_bootstrap(refuse_listener: bool):
+            owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+            service = SimpleNamespace(pw_uid=901, pw_gid=902)
+            maps = workspace.WorkspaceIdentityMaps(
+                uid_map="0 901 1\n1000 1000 1\n",
+                gid_map="0 902 1\n1000 1000 1\n1001 27 1\n")
+            regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0,
+                                      st_nlink=1, st_dev=1, st_ino=2)
+            listener_identity = SimpleNamespace(
+                st_mode=stat.S_IFSOCK | 0o660, st_dev=7, st_ino=11)
+            directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=55)
+            listener = mock.Mock()
+            listener.fileno.return_value = 9
+            real_read_text = pathlib.Path.read_text
+            fstat_listener_calls = 0
+            events = []
 
-        def read_text(path, *args, **kwargs):
-            if str(path) in ("/proc/self/uid_map", "/proc/self/gid_map"):
-                return "0 0 4294967295\n"
-            return real_read_text(path, *args, **kwargs)
+            def read_text(path, *args, **kwargs):
+                if str(path) in ("/proc/self/uid_map", "/proc/self/gid_map"):
+                    return "0 0 4294967295\n"
+                return real_read_text(path, *args, **kwargs)
 
-        def fstat(fd):
-            if fd == workspace.LISTENER_FD:
-                raise OSError(errno.EBADF, "listener fd is unused")
-            return regular
+            def fstat(fd):
+                nonlocal fstat_listener_calls
+                if fd == workspace.LISTENER_FD:
+                    fstat_listener_calls += 1
+                    if fstat_listener_calls == 1:
+                        raise OSError(errno.EBADF, "listener fd is unused")
+                    return listener_identity
+                return regular
 
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(workspace.os.environ,
-                                                {"NOTIFY_SOCKET": "/run/test-notify"}))
-            stack.enter_context(mock.patch.object(workspace.os, "getuid", return_value=0))
-            stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
-            stack.enter_context(mock.patch.object(pathlib.Path, "read_text", autospec=True,
-                                                  side_effect=read_text))
-            stack.enter_context(mock.patch.object(workspace, "_private_service_account",
-                                                  return_value=service))
-            stack.enter_context(mock.patch.object(workspace, "_require_unused_service_uid"))
-            stack.enter_context(mock.patch.object(workspace, "_require_bootstrap_only_cgroup"))
-            stack.enter_context(mock.patch.object(workspace, "workspace_identity_maps",
-                                                  return_value=maps))
-            stack.enter_context(mock.patch.object(workspace.os, "getgrouplist",
-                                                  return_value=[1000, 27]))
-            stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=owner))
-            stack.enter_context(mock.patch.object(workspace, "verify_profile_share"))
-            stack.enter_context(mock.patch.object(workspace, "_verify_runtime_root"))
-            prepare_proc = stack.enter_context(mock.patch.object(
-                workspace, "_prepare_proc_before_identity_namespace"))
-            stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=directory))
-            stack.enter_context(mock.patch.object(workspace.grp, "getgrnam",
-                                                  return_value=SimpleNamespace(gr_gid=55)))
-            stack.enter_context(mock.patch.object(workspace, "_publish_listener"))
-            stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=listener))
-            stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
-            stack.enter_context(mock.patch.object(workspace.os, "dup2"))
-            stack.enter_context(mock.patch.object(workspace.os, "pipe2",
-                                                  side_effect=[(10, 11), (12, 13), (14, 15)]))
-            stack.enter_context(mock.patch.object(workspace.signal, "getsignal",
-                                                  return_value=workspace.signal.SIG_DFL))
-            signal_change = stack.enter_context(mock.patch.object(workspace.signal, "signal"))
-            stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
-            stack.enter_context(mock.patch.object(workspace.os, "close"))
-            stack.enter_context(mock.patch.object(workspace.os, "write", return_value=2))
-            stack.enter_context(mock.patch.object(workspace, "_pipe_line", return_value=b"U\n"))
-            write_maps = stack.enter_context(
-                mock.patch.object(workspace, "_write_and_verify_namespace_maps"))
-            stack.enter_context(mock.patch.object(workspace.select, "select",
-                                                  return_value=([14], [], [])))
-            stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
-            verify = stack.enter_context(
-                mock.patch.object(workspace, "_verify_native_adapter_process"))
-            notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
+            def verify_listener(pid, *, expected_identity):
+                events.append("listener-verified")
+                self.assertEqual(pid, 123)
+                self.assertEqual(expected_identity, (7, 11))
+                if refuse_listener:
+                    raise workspace.Refused("synthetic listener identity mismatch")
 
-            workspace._bootstrap_workspace_native(
-                shared_dir=pathlib.Path("/workspace"), socket_dir=pathlib.Path("/run/profile"),
-                owner_uid=1000, socket_uid=1000, socket_gid=400, service_name="lmw-test",
-                device=8, inode=19, lock_fds=(3,), unit="test.service")
+            def write(fd, payload):
+                if payload == b"M\n":
+                    events.append("release")
+                return len(payload)
 
-        write_maps.assert_called_once_with(pathlib.Path("/proc/123"), maps)
-        # The production-starting parent stays in systemd's mount namespace;
-        # private proc preparation only runs in the forked child branch.
-        prepare_proc.assert_not_called()
-        verify.assert_called_once_with(
-            123, service=service, maps=maps, lock_fds=(3,), device=8, inode=19)
-        notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[:2], (123, "test.service"))
-        self.assertIn(mock.call(workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
-                      signal_change.call_args_list)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(workspace.os.environ,
+                                                    {"NOTIFY_SOCKET": "/run/test-notify"}))
+                stack.enter_context(mock.patch.object(workspace.os, "getuid", return_value=0))
+                stack.enter_context(mock.patch.object(workspace.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                                                      side_effect=read_text))
+                stack.enter_context(mock.patch.object(workspace, "_private_service_account",
+                                                      return_value=service))
+                stack.enter_context(mock.patch.object(workspace, "_require_unused_service_uid"))
+                stack.enter_context(mock.patch.object(workspace, "_require_bootstrap_only_cgroup"))
+                stack.enter_context(mock.patch.object(workspace, "workspace_identity_maps",
+                                                      return_value=maps))
+                stack.enter_context(mock.patch.object(workspace.os, "getgrouplist",
+                                                      return_value=[1000, 27]))
+                stack.enter_context(mock.patch.object(workspace.pwd, "getpwuid", return_value=owner))
+                stack.enter_context(mock.patch.object(workspace, "verify_profile_share"))
+                stack.enter_context(mock.patch.object(workspace, "_verify_runtime_root"))
+                prepare_proc = stack.enter_context(mock.patch.object(
+                    workspace, "_prepare_proc_before_identity_namespace"))
+                stack.enter_context(mock.patch.object(workspace.os, "lstat", return_value=directory))
+                stack.enter_context(mock.patch.object(workspace.grp, "getgrnam",
+                                                      return_value=SimpleNamespace(gr_gid=55)))
+                stack.enter_context(mock.patch.object(workspace, "_publish_listener"))
+                stack.enter_context(mock.patch.object(workspace.socket, "socket", return_value=listener))
+                stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=fstat))
+                stack.enter_context(mock.patch.object(workspace.os, "dup2"))
+                stack.enter_context(mock.patch.object(workspace.os, "pipe2",
+                                                      side_effect=[(10, 11), (12, 13), (14, 15)]))
+                stack.enter_context(mock.patch.object(workspace.signal, "getsignal",
+                                                      return_value=workspace.signal.SIG_DFL))
+                signal_change = stack.enter_context(mock.patch.object(workspace.signal, "signal"))
+                stack.enter_context(mock.patch.object(workspace.os, "fork", return_value=123))
+                stack.enter_context(mock.patch.object(workspace.os, "close"))
+                stack.enter_context(mock.patch.object(workspace.os, "write", side_effect=write))
+                stack.enter_context(mock.patch.object(workspace, "_pipe_line", return_value=b"U\n"))
+                write_maps = stack.enter_context(
+                    mock.patch.object(workspace, "_write_and_verify_namespace_maps"))
+                stack.enter_context(mock.patch.object(workspace.select, "select",
+                                                      return_value=([14], [], [])))
+                stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
+                verify = stack.enter_context(
+                    mock.patch.object(workspace, "_verify_native_adapter_process"))
+                listener_check = stack.enter_context(mock.patch.object(
+                    workspace, "_verify_native_adapter_listener", side_effect=verify_listener))
+                notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
+                abort = stack.enter_context(mock.patch.object(workspace, "_abort_native_adapter_child"))
+
+                invocation = lambda: workspace._bootstrap_workspace_native(
+                    shared_dir=pathlib.Path("/workspace"),
+                    socket_dir=pathlib.Path("/run/profile"), owner_uid=1000,
+                    socket_uid=1000, socket_gid=400, service_name="lmw-test",
+                    device=8, inode=19, lock_fds=(3,), unit="test.service")
+                if refuse_listener:
+                    with self.assertRaisesRegex(workspace.Refused, "listener identity mismatch"):
+                        invocation()
+                else:
+                    invocation()
+
+            write_maps.assert_called_once_with(pathlib.Path("/proc/123"), maps)
+            prepare_proc.assert_not_called()
+            listener_check.assert_called_once_with(123, expected_identity=(7, 11))
+            if refuse_listener:
+                self.assertEqual(events, ["listener-verified"])
+                verify.assert_not_called()
+                notify.assert_not_called()
+                abort.assert_called_once_with(123)
+            else:
+                self.assertEqual(events, ["listener-verified", "release"])
+                verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[:2], (123, "test.service"))
+                self.assertIn(mock.call(workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
+                              signal_change.call_args_list)
+
+        run_bootstrap(refuse_listener=False)
+        run_bootstrap(refuse_listener=True)
 
 
 class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
@@ -552,15 +642,24 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
         owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
         service = SimpleNamespace(pw_uid=901, pw_gid=902)
         invocation = "a" * 32
-        cases = (("lm-vm-control", "", "workspace daemon did not prove confinement"),
-                 ("root", "", "workspace unit has unsafe notify, identity, or privilege state"),
-                 ("lm-vm-control", "unexpected", "workspace unit has unsafe notify, identity, or privilege state"))
-        for group, supplementary, message in cases:
+        cases = (
+            ("lm-vm-control", "", "no",
+             "workspace daemon did not prove confinement", None),
+            ("root", "", "no",
+             "workspace unit has unsafe notify, identity, or privilege state", None),
+            ("lm-vm-control", "unexpected", "no",
+             "workspace unit has unsafe notify, identity, or privilege state", None),
+            ("lm-vm-control", "", "yes",
+             "workspace unit has unsafe notify, identity, or privilege state",
+             "private-network"),
+        )
+        for group, supplementary, private_network, message, predicate in cases:
             properties = "\n".join((
                 "Type=notify", "NotifyAccess=all", "ActiveState=activating",
                 "SubState=start-post", "MainPID=123456789", "ControlGroup=/system.slice/test",
                 f"InvocationID={invocation}", "User=", f"Group={group}",
                 f"SupplementaryGroups={supplementary}", "PrivateUsers=no",
+                f"PrivateNetwork={private_network}",
                 "NoNewPrivileges=yes",
                 f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}",
                 "AmbientCapabilities="))
@@ -572,7 +671,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                     return SimpleNamespace(st_dev=1, st_ino=2)
                 return real_stat_fn(path, *args, **kwargs)
 
-            with self.subTest(group=group, supplementary=supplementary):
+            with self.subTest(group=group, supplementary=supplementary,
+                              private_network=private_network):
                 with (mock.patch.object(workspace.os, "geteuid", return_value=0),
                       mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
                       mock.patch.object(workspace, "_private_service_account", return_value=service),
@@ -582,10 +682,131 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                            returncode=0, stdout=properties, stderr="")),
                       mock.patch.object(workspace.os, "stat", side_effect=stat_runtime_paths),
                       mock.patch.object(workspace.time, "monotonic", side_effect=[0.0, 9.0]),
-                      self.assertRaisesRegex(workspace.Refused, message)):
+                      self.assertRaisesRegex(workspace.Refused, message) as context):
                     workspace.workspace_ready(
                         unit="little-mester-vm-workspace.service",
                         service_name="lm-vm-workspace", owner_uid=1000, device=1, inode=2)
+                if predicate is not None:
+                    self.assertIn(f"predicate={predicate}", str(context.exception))
+
+    def test_native_readiness_accepts_exact_listener_worker_and_parent(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-native-ready-") as raw:
+            layout = native_readiness_fixture(raw)
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1], journal=("matched", "none"))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                workspace._native_workspace_ready(
+                    unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                    service_name="profile-workspace", owner_uid=1000,
+                    device=layout.actual_workspace.stat().st_dev,
+                    inode=layout.actual_workspace.stat().st_ino)
+
+    def test_listener_lookup_uses_live_fd_inode_and_bootstrap_proc_net_table(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-live-listener-") as raw:
+            layout = native_readiness_fixture(raw)
+            proc = layout.proc_root / str(layout.worker_pids[0])
+            fd_inode = os.fstat(layout.listener.fileno()).st_ino
+            self.assertEqual(fd_inode, layout.listener_inode)
+            self.assertFalse(layout.staged_socket_path.exists())
+            self.assertTrue(layout.socket_path.is_socket())
+            self.assertNotEqual(os.stat(layout.socket_path).st_ino, fd_inode)
+            worker_row = layout.worker_table.splitlines()[1].split()
+            self.assertNotEqual(int(worker_row[6]), fd_inode)
+
+            rows = workspace.PROC_SELF_UNIX.read_text(encoding="ascii").splitlines()
+            matches = [row.split() for row in rows[1:]
+                       if len(row.split()) >= 7 and row.split()[6] == str(fd_inode)]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(int(matches[0][3], 16) & 0x00010000, 0x00010000)
+            self.assertEqual(int(matches[0][4], 16), socket.SOCK_STREAM)
+            self.assertEqual(int(matches[0][5], 16), 1)
+            self.assertNotEqual(" ".join(matches[0][7:]), str(layout.socket_path))
+            self.assertTrue(workspace._native_listener_fd_matches(proc))
+
+            table = pathlib.Path(raw) / "proc-self-unix"
+            matching_row = next(row for row in rows[1:]
+                                if len(row.split()) >= 7
+                                and row.split()[6] == str(fd_inode))
+            mutations = (
+                ("wrong-inode", lambda fields: fields.__setitem__(
+                    6, str(fd_inode + 987654321))),
+                ("wrong-type", lambda fields: fields.__setitem__(4, "0002")),
+                ("wrong-flags", lambda fields: fields.__setitem__(3, "00000000")),
+                ("not-listening", lambda fields: fields.__setitem__(5, "00")),
+            )
+            for name, mutate in mutations:
+                fields = matching_row.split()
+                mutate(fields)
+                table.write_text(rows[0] + "\n" + " ".join(fields) + "\n",
+                                 encoding="ascii")
+                with self.subTest(reason=name), mock.patch.object(
+                        workspace, "PROC_SELF_UNIX", table):
+                    self.assertFalse(workspace._native_listener_fd_matches(proc))
+
+            duplicate = matching_row + "\n" + matching_row
+            table.write_text(rows[0] + "\n" + duplicate + "\n", encoding="ascii")
+            with mock.patch.object(workspace, "PROC_SELF_UNIX", table):
+                self.assertFalse(workspace._native_listener_fd_matches(proc))
+
+            regular_file = pathlib.Path(raw) / "not-a-socket"
+            regular_file.touch()
+            fd_link = proc / "fd" / str(workspace.LISTENER_FD)
+            fd_link.unlink()
+            fd_link.symlink_to(regular_file)
+            with mock.patch.object(workspace, "PROC_SELF_UNIX", table):
+                self.assertFalse(workspace._native_listener_fd_matches(proc))
+
+    def test_native_readiness_refuses_identity_ancestry_pid_and_journal_mismatches(self):
+        cases = (
+            ("worker-root", "root-identity"),
+            ("listener", "listener-fd"),
+            ("parent-root", "parent-root-identity"),
+            ("ancestry", "ancestry"),
+            ("main-pid", "main-pid"),
+            ("journal", "journal-pid-invocation"),
+        )
+        for mode, predicate in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(
+                    prefix="workspace-native-refusal-") as raw:
+                layout = native_readiness_fixture(
+                    raw, wrong_root_pids=(1234,) if mode == "worker-root" else ())
+                members = {1234, layout.parent_pid}
+                if mode in ("worker-root", "listener"):
+                    members = {1234}
+                journal = ("matched", "none")
+                if mode == "listener":
+                    wrong_listener = pathlib.Path(raw) / "wrong-listener.sock"
+                    wrong_listener.touch()
+                    (layout.proc_root / "1234/fd" / str(workspace.LISTENER_FD)).unlink()
+                    (layout.proc_root / "1234/fd" / str(workspace.LISTENER_FD)).symlink_to(
+                        wrong_listener)
+                elif mode == "parent-root":
+                    parent_root = layout.proc_root / str(layout.parent_pid) / "root"
+                    parent_root.unlink()
+                    parent_root.symlink_to(layout.wrong_root)
+                elif mode == "ancestry":
+                    members.remove(layout.parent_pid)
+                elif mode == "main-pid":
+                    layout.properties = layout.properties.replace("MainPID=1234", "MainPID=9876")
+                elif mode == "journal":
+                    journal = ("marker-absent", "none")
+
+                patches = self.native_patches(
+                    layout, members=members, monotonic=[0.0, 0.1, 9.0], journal=journal)
+                with contextlib.ExitStack() as stack:
+                    for patcher in patches:
+                        stack.enter_context(patcher)
+                    with self.assertRaises(workspace.Refused) as refused:
+                        workspace._native_workspace_ready(
+                            unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                             service_name="profile-workspace", owner_uid=1000,
+                             device=layout.actual_workspace.stat().st_dev,
+                             inode=layout.actual_workspace.stat().st_ino)
+                self.assertIn(f"predicate={predicate}", str(refused.exception))
+                self.assertNotIn(raw, str(refused.exception))
 
     def test_native_readiness_refuses_with_absence_or_first_failed_worker_predicate(self):
         owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
@@ -595,7 +816,7 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
             "Type=notify", "NotifyAccess=all", "ActiveState=activating",
             "SubState=start-post", "MainPID=123", "ControlGroup=/system.slice/test",
             f"InvocationID={invocation}", "User=", "Group=", "SupplementaryGroups=",
-            "PrivateUsers=no", "NoNewPrivileges=yes",
+            "PrivateUsers=no", "PrivateNetwork=no", "NoNewPrivileges=yes",
             f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}", "AmbientCapabilities="))
         expected_argv = ["virtiofsd", "--expected"]
 
@@ -734,7 +955,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                     unit="little-mester-vm-profile-012345abcdef-workspace.service",
                     service_name="profile-workspace", owner_uid=1000,
                     device=layout.actual_workspace.stat().st_dev,
-                    inode=layout.actual_workspace.stat().st_ino)
+                    inode=layout.actual_workspace.stat().st_ino,
+                     )
             self.assertGreaterEqual(parent_reads, 4)
             self.assertEqual(journal_mock.call_count, 2)
 
@@ -766,12 +988,35 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                         unit="little-mester-vm-profile-012345abcdef-workspace.service",
                         service_name="profile-workspace", owner_uid=1000,
                         device=layout.actual_workspace.stat().st_dev,
-                        inode=layout.actual_workspace.stat().st_ino)
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
             message = str(refused.exception)
             self.assertIn("role=parent predicate=parent-process state=unavailable", message)
             self.assertIn("errno_class=permission", message)
             self.assertGreaterEqual(parent_reads, 4)
             self.assertNotIn(raw, message)
+
+    def test_missing_proc_entry_is_not_classified_as_a_gone_process(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-proc-errno-") as raw:
+            proc_root = pathlib.Path(raw)
+            live_proc = proc_root / "1234"
+            live_proc.mkdir()
+            (live_proc / "stat").write_text(
+                "1234 (virtiofsd) S 1 1 1 0 0 0\n", encoding="ascii")
+            missing_entry = OSError(errno.ENOENT, "synthetic missing proc entry")
+            missing_process = OSError(errno.ESRCH, "synthetic missing proc task")
+
+            self.assertEqual(
+                workspace._workspace_proc_errno_class(live_proc, missing_entry), "other")
+            self.assertEqual(
+                workspace._workspace_proc_errno_class(proc_root / "5678", missing_process),
+                "process-gone")
+
+            (live_proc / "stat").write_text(
+                "1234 (virtiofsd) Z 1 1 1 0 0 0\n", encoding="ascii")
+            self.assertEqual(
+                workspace._workspace_proc_errno_class(live_proc, missing_process),
+                "process-gone")
 
     def test_transient_journal_query_error_retries_until_the_exact_marker_matches(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -806,7 +1051,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                     unit="little-mester-vm-profile-012345abcdef-workspace.service",
                     service_name="profile-workspace", owner_uid=1000,
                     device=layout.actual_workspace.stat().st_dev,
-                    inode=layout.actual_workspace.stat().st_ino)
+                    inode=layout.actual_workspace.stat().st_ino,
+                     )
             self.assertEqual(journal_queries, 2)
 
     def test_final_evidence_tracks_a_disappeared_candidate_not_its_old_failure(self):
@@ -823,7 +1069,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                         unit="little-mester-vm-profile-012345abcdef-workspace.service",
                         service_name="profile-workspace", owner_uid=1000,
                         device=layout.actual_workspace.stat().st_dev,
-                        inode=layout.actual_workspace.stat().st_ino)
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
             message = str(refused.exception)
             self.assertIn("role=worker predicate=process-absent state=absent", message)
             self.assertNotIn("predicate=root-identity", message)
@@ -844,7 +1091,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                         unit="little-mester-vm-profile-012345abcdef-workspace.service",
                         service_name="profile-workspace", owner_uid=1000,
                         device=layout.actual_workspace.stat().st_dev,
-                        inode=layout.actual_workspace.stat().st_ino)
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
             message = str(refused.exception)
             self.assertIn("role=worker predicate=worker-count state=ambiguous", message)
             self.assertNotIn("predicate=root-identity", message)
@@ -864,7 +1112,8 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                         unit="little-mester-vm-profile-012345abcdef-workspace.service",
                         service_name="profile-workspace", owner_uid=1000,
                         device=layout.actual_workspace.stat().st_dev,
-                        inode=layout.actual_workspace.stat().st_ino)
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
             self.assertIn(
                 "role=journal predicate=journal-pid-invocation state=marker-absent",
                 str(refused.exception))
@@ -884,7 +1133,31 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                         unit="little-mester-vm-profile-012345abcdef-workspace.service",
                         service_name="profile-workspace", owner_uid=1000,
                         device=layout.actual_workspace.stat().st_dev,
-                        inode=layout.actual_workspace.stat().st_ino)
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
+            message = str(refused.exception)
+            self.assertIn("role=parent predicate=parent-process state=unavailable", message)
+            self.assertIn("errno_class=process-gone", message)
+            self.assertNotIn(raw, message)
+
+    def test_absent_parent_proc_task_is_reported_as_process_gone(self):
+        with tempfile.TemporaryDirectory(prefix="workspace-absent-parent-") as raw:
+            layout = native_readiness_fixture(raw, parent_pid=8765)
+            parent_proc = layout.proc_root / str(layout.parent_pid)
+            shutil.rmtree(parent_proc)
+            patches = self.native_patches(
+                layout, members=set(layout.worker_pids),
+                monotonic=[0.0, 0.1, 9.0], journal=("matched", "none"))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace._native_workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino,
+                         )
             message = str(refused.exception)
             self.assertIn("role=parent predicate=parent-process state=unavailable", message)
             self.assertIn("errno_class=process-gone", message)
@@ -1325,11 +1598,14 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
 
         with (mock.patch.object(workspace, "_prepare_native_runtime_root", side_effect=prepare),
               mock.patch.object(workspace.os, "set_inheritable", side_effect=set_inheritable),
+              mock.patch.object(workspace.os, "get_inheritable", return_value=True),
+              mock.patch.object(workspace.os, "fstat",
+                                return_value=SimpleNamespace(st_dev=7, st_ino=11)),
               mock.patch.object(workspace, "_close_except", side_effect=close_except),
               mock.patch.object(workspace.os, "execve", side_effect=execve)):
             workspace._exec_native_virtiofsd(
                 shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
-                lock_fds=(3, 4), exec_fd=5)
+                lock_fds=(3, 4), exec_fd=5, listener_identity=(7, 11))
 
         self.assertEqual([event[0] for event in events], [
             "prepare", "inheritable", "inheritable", "close-except", "exec"])
@@ -1341,6 +1617,25 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
         self.assertEqual(events[4][2], workspace.build_virtiofsd_argv())
         self.assertEqual(events[4][3], {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
         self.assertFalse(hasattr(workspace, "VIRTIOFSD_CANDIDATES"))
+
+    def test_child_pre_exec_refuses_changed_or_noninheritable_listener(self):
+        for actual_identity, inheritable in (((7, 12), True), ((7, 11), False)):
+            with self.subTest(identity=actual_identity, inheritable=inheritable):
+                execve = mock.Mock()
+                with (mock.patch.object(workspace, "_prepare_native_runtime_root"),
+                      mock.patch.object(workspace.os, "set_inheritable"),
+                      mock.patch.object(workspace, "_close_except"),
+                      mock.patch.object(workspace.os, "fstat", return_value=SimpleNamespace(
+                          st_dev=actual_identity[0], st_ino=actual_identity[1])),
+                      mock.patch.object(workspace.os, "get_inheritable",
+                                        return_value=inheritable),
+                      mock.patch.object(workspace.os, "execve", execve)):
+                    with self.assertRaisesRegex(
+                            workspace.Refused, "listener descriptor changed before exec"):
+                        workspace._exec_native_virtiofsd(
+                            shared_dir=pathlib.Path("/assigned"), device=8, inode=19,
+                            lock_fds=(3,), exec_fd=5, listener_identity=(7, 11))
+                execve.assert_not_called()
 
     def test_prepared_proc_bind_keeps_root_identity_without_inheriting_masks(self):
         target = workspace.RUNTIME_PROC

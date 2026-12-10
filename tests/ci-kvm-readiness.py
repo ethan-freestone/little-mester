@@ -42,7 +42,6 @@ def classify(exit_status: int, output: bytes) -> str:
         "cloud-init-error",
         "opencode-binary-missing",
         "ipv4-address-missing",
-        "ipv4-default-route-missing",
     )
     persistence_checks = (
         "identity-mismatch",
