@@ -25,6 +25,8 @@ class HostedKvmSshCallTests(unittest.TestCase):
             bounded_output = pathlib.Path(directory) / "bounded-output"
             failed_output = pathlib.Path(directory) / "failed-output"
             failed_status_file = pathlib.Path(directory) / "failed-status"
+            transport_output = pathlib.Path(directory) / "transport-output"
+            transport_status_file = pathlib.Path(directory) / "transport-status"
             bounded_argv = pathlib.Path(directory) / "bounded-ssh-argv"
             guard_log = pathlib.Path(directory) / "guards"
             fake_bin = pathlib.Path(directory) / "bin"
@@ -33,9 +35,10 @@ class HostedKvmSshCallTests(unittest.TestCase):
             fake_ssh.write_text(
                 "#!/bin/sh\nif [ -n \"${BOUNDED_SSH_ARGV:-}\" ]; then "
                 "printf '%s\\n' \"$@\" > \"$BOUNDED_SSH_ARGV\"; fi\n"
-                "printf '%s\\n' 'Authorization: controlled-secret' >&2\n"
+                "printf '%s\\n' \"${FAKE_SSH_STDERR:-Authorization: controlled-secret}\" >&2\n"
+                "if [ \"${FAKE_SSH_STDOUT:-yes}\" = yes ]; then "
                 "printf '%s\\n' CONTROLLED_SSH_OUTPUT "
-                "KVM_PERSISTENCE_CREATE_AUTHENTICATED KVM_PERSISTENCE_CREATE=PASS\n"
+                "KVM_PERSISTENCE_CREATE_AUTHENTICATED KVM_PERSISTENCE_CREATE=PASS; fi\n"
                 "exit \"${FAKE_SSH_STATUS:-0}\"\n"
             )
             fake_ssh.chmod(0o755)
@@ -61,6 +64,16 @@ else
   failed_status=$?
 fi
 printf '%s\\n' "$failed_status" > {str(failed_status_file)!r}
+unset BOUNDED_SSH_ARGV
+export FAKE_SSH_STATUS=255
+export FAKE_SSH_STDERR='ssh: connect to host 127.0.0.1 port 42319: Connection refused'
+export FAKE_SSH_STDOUT=no
+if PATH={str(fake_bin)!r}:$PATH ssh_guest 'restricted reboot readiness' 12 {str(transport_output)!r}; then
+  transport_status=0
+else
+  transport_status=$?
+fi
+printf '%s\\n' "$transport_status" > {str(transport_status_file)!r}
 '''
             result = subprocess.run(
                 ["bash", "-c", script], cwd=ROOT, capture_output=True,
@@ -69,7 +82,8 @@ printf '%s\\n' "$failed_status" > {str(failed_status_file)!r}
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("CONTROLLED_SSH_OUTPUT", result.stdout)
             self.assertEqual(guard_log.read_text().splitlines(),
-                             ["qemu", "overlay", "qemu", "overlay"])
+                             ["qemu", "overlay", "qemu", "overlay",
+                              "qemu", "overlay"])
             protocol_output = bounded_output.read_text().splitlines()
             self.assertEqual(protocol_output, [
                 "CONTROLLED_SSH_OUTPUT", "KVM_PERSISTENCE_CREATE_AUTHENTICATED",
@@ -92,6 +106,17 @@ printf '%s\\n' "$failed_status" > {str(failed_status_file)!r}
             self.assertEqual(failed_classification.returncode, 0, failed_classification.stderr)
             self.assertEqual(failed_classification.stdout.strip(),
                              "persistence-create-command-failed")
+            self.assertEqual(transport_status_file.read_text().strip(), "255")
+            self.assertIn("Connection refused", transport_output.read_text())
+            transport_classification = subprocess.run(
+                [sys.executable, str(ROOT / "tests/ci-kvm-readiness.py"), "--exit-status", "255",
+                 "--input", str(transport_output)],
+                text=True, capture_output=True, timeout=5, check=False)
+            self.assertEqual(transport_classification.returncode, 0,
+                             transport_classification.stderr)
+            self.assertEqual(transport_classification.stdout.strip(), "transport-or-forwarding")
+            self.assertNotIn("controlled-secret",
+                             transport_output.read_text() + result.stdout + result.stderr)
             self.assertEqual(
                 bounded_argv.read_text().splitlines(),
                 ["-F", "/dev/null", "-T", "-i", "/tmp/pinned-key", "-p", "42319",

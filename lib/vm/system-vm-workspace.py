@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 
@@ -55,6 +55,7 @@ DEFAULT_UNITS = (
 CODE_UPDATE_LOCK = pathlib.Path("/etc/little-mester-vm/code-update.lock")
 CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress")
 CGROUP_ROOT = pathlib.Path("/sys/fs/cgroup")
+PROC_ROOT = pathlib.Path("/proc")
 MAX_OWNER_SUPPLEMENTARY_GROUPS = 64
 RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 RUNTIME_VIRTIOFSD = RUNTIME_ROOT / "usr/bin/virtiofsd"
@@ -2666,25 +2667,144 @@ def bootstrap_workspace(*, shared_dir: pathlib.Path, socket_dir: pathlib.Path,
 
 
 def _accept_loop_log(unit: str, invocation_id: str, pid: int) -> bool:
-    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
+    outcome, error_class = _accept_loop_log_result(unit, invocation_id, pid)
+    if outcome == "invalid-invocation":
         raise Refused("workspace invocation identity is unavailable")
-    logs = subprocess.run(
-        ["/usr/bin/journalctl", "--no-pager", "--output=json", "--lines=128", "--unit", unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=3, check=False)
+    if outcome in ("unavailable", "retryable-unavailable"):
+        raise Refused(f"workspace readiness log is unavailable or oversized ({error_class})")
+    return outcome == "matched"
+
+
+def _accept_loop_log_result(unit: str, invocation_id: str, pid: int) -> tuple[str, str]:
+    if re.fullmatch(r"[0-9a-f]{32}", invocation_id) is None:
+        return "invalid-invocation", "none"
+    try:
+        logs = subprocess.run(
+            ["/usr/bin/journalctl", "--no-pager", "--output=json", "--lines=128", "--unit", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=3, check=False)
+    except subprocess.TimeoutExpired:
+        return "retryable-unavailable", "timeout"
+    except (OSError, subprocess.SubprocessError) as error:
+        return "retryable-unavailable", _workspace_readiness_errno_class(error)
     if logs.returncode or len(logs.stdout) > 1024 * 1024:
-        raise Refused("workspace readiness log is unavailable or oversized")
+        return "unavailable", "command"
+    current_invocation_other_pid = False
+    stale_invocation_marker = False
     for line in logs.stdout.splitlines():
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if (isinstance(entry, dict) and entry.get("_PID") == str(pid)
-                and entry.get("_SYSTEMD_INVOCATION_ID") == invocation_id
-                and isinstance(entry.get("MESSAGE"), str)
-                and "Waiting for vhost-user socket connection" in entry["MESSAGE"]):
-            return True
-    return False
+        if (not isinstance(entry, dict) or not isinstance(entry.get("MESSAGE"), str)
+                or "Waiting for vhost-user socket connection" not in entry["MESSAGE"]):
+            continue
+        record_invocation = entry.get("_SYSTEMD_INVOCATION_ID")
+        if record_invocation == invocation_id:
+            record_pid = entry.get("_PID")
+            if record_pid == str(pid):
+                return "matched", "none"
+            if (isinstance(record_pid, str)
+                    and re.fullmatch(r"[1-9][0-9]{0,9}", record_pid)):
+                current_invocation_other_pid = True
+        elif (isinstance(record_invocation, str)
+              and re.fullmatch(r"[0-9a-f]{32}", record_invocation)):
+            stale_invocation_marker = True
+    if current_invocation_other_pid:
+        return "worker-pid-mismatch", "none"
+    if stale_invocation_marker:
+        return "stale-invocation", "none"
+    return "marker-absent", "none"
+
+
+WORKSPACE_READINESS_ROLES = frozenset(("unit", "worker", "parent", "journal"))
+WORKSPACE_READINESS_PREDICATES = frozenset((
+    "unit-properties", "type", "notify-access", "active-substate", "unit-user",
+    "unit-group", "runtime-identity",
+    "supplementary-groups", "private-users", "no-new-privileges",
+    "ambient-capabilities", "capability-bounding-set", "main-pid", "invocation-id",
+    "control-group", "cgroup-inventory", "process-absent", "candidate-absent",
+    "process-snapshot", "root-identity", "executable-identity", "nspid", "uid", "gid",
+    "notify-socket", "groups", "no-new-privileges-status", "seccomp",
+    "effective-capabilities", "permitted-capabilities", "inheritable-capabilities",
+    "ambient-capabilities-status", "bounding-capabilities", "uid-map", "gid-map",
+    "setgroups", "cgroup-membership", "user-namespace", "mount-namespace",
+    "pid-namespace", "network-namespace", "pid-namespace-owner",
+    "journal-pid-invocation", "worker-count", "parent-process", "parent-uid",
+    "parent-gid", "parent-groups", "parent-notify-socket", "parent-uid-map",
+    "parent-gid-map", "parent-setgroups", "parent-cgroup-membership",
+    "parent-user-namespace", "parent-root-identity", "parent-workspace-identity",
+    "parent-executable-identity", "ancestry",
+))
+WORKSPACE_READINESS_STATES = frozenset((
+    "mismatch", "unavailable", "absent", "missing", "ambiguous", "invalid",
+    "worker-pid-mismatch", "marker-absent", "stale-invocation",
+))
+WORKSPACE_READINESS_ERRNO_CLASSES = frozenset((
+    "none", "permission", "process-gone", "io", "timeout", "command",
+    "malformed", "other", "unavailable",
+))
+
+
+def _workspace_readiness_errno_class(error: BaseException | None) -> str:
+    if isinstance(error, OSError):
+        if error.errno in (errno.EACCES, errno.EPERM):
+            return "permission"
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            return "process-gone"
+        if error.errno == errno.EIO:
+            return "io"
+        return "other"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(error, subprocess.SubprocessError):
+        return "command"
+    if isinstance(error, (ValueError, KeyError, TypeError, IndexError)):
+        return "malformed"
+    return "unavailable" if error is not None else "none"
+
+
+def _workspace_readiness_evidence(role: str, predicate: str, *, state: str,
+                                  error: BaseException | None = None,
+                                  errno_class: str | None = None,
+                                  remaining: int = 0) -> str:
+    """Render fixed readiness facts without process values, paths, or journal text."""
+    if role not in WORKSPACE_READINESS_ROLES:
+        role = "worker"
+    if predicate not in WORKSPACE_READINESS_PREDICATES:
+        predicate = "process-snapshot"
+    if state not in WORKSPACE_READINESS_STATES:
+        state = "unavailable"
+    if errno_class not in WORKSPACE_READINESS_ERRNO_CLASSES:
+        errno_class = _workspace_readiness_errno_class(error)
+    remaining = remaining if type(remaining) is int and 0 <= remaining <= 64 else 0
+    return (f"workspace readiness evidence role={role} predicate={predicate} state={state} "
+            f"errno_class={errno_class} remaining_predicates_unchecked={remaining}")
+
+
+def _workspace_readiness_refusal(message: str, role: str, predicate: str, *,
+                                 state: str = "mismatch",
+                                 error: BaseException | None = None,
+                                 errno_class: str | None = None,
+                                 remaining: int = 0) -> Refused:
+    evidence = _workspace_readiness_evidence(
+        role, predicate, state=state, error=error,
+        errno_class=errno_class, remaining=remaining)
+    return Refused(f"{message}; {evidence}")
+
+
+def _first_readiness_failure(checks: tuple[tuple[str, Callable[[], bool]], ...]
+                             ) -> tuple[str, str, str, int] | None:
+    """Evaluate the existing ordered checks lazily and retain their fail-closed result."""
+    for index, (name, check) in enumerate(checks):
+        try:
+            passed = check()
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            return (name, "unavailable", _workspace_readiness_errno_class(error),
+                    len(checks) - index - 1)
+        if not passed:
+            return (name, "mismatch", "none", len(checks) - index - 1)
+    return None
 
 
 def workspace_unit_group_matches(unit: str, group: str) -> bool:
@@ -2723,27 +2843,47 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
         "Type", "NotifyAccess", "ActiveState", "SubState", "MainPID", "ControlGroup",
         "InvocationID", "User", "Group", "SupplementaryGroups", "PrivateUsers",
         "NoNewPrivileges", "CapabilityBoundingSet", "AmbientCapabilities")
-    result = subprocess.run(
-        ["/usr/bin/systemctl", "show", "--no-pager",
-         *(f"--property={key}" for key in properties), unit],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=5, check=False)
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager",
+             *(f"--property={key}" for key in properties), unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise _workspace_readiness_refusal(
+            "workspace unit properties are unavailable", "unit", "unit-properties",
+            state="unavailable", error=error) from error
+    if result.returncode:
+        raise _workspace_readiness_refusal(
+            "workspace unit properties are unavailable", "unit", "unit-properties",
+            state="unavailable", errno_class="command")
     state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    if (result.returncode or state.get("Type") != "notify" or state.get("NotifyAccess") != "all"
-            or (state.get("ActiveState"), state.get("SubState")) not in
-            (("active", "running"), ("activating", "start-post"))
-            or state.get("User", "") not in ("", "root", "0")
-            or not workspace_unit_group_matches(unit, state.get("Group", ""))
-            or state.get("SupplementaryGroups", "").split()
-            or state.get("PrivateUsers") not in ("no", "false")
-            or state.get("NoNewPrivileges") != "yes"
-            or state.get("AmbientCapabilities", "")
-            or set(state.get("CapabilityBoundingSet", "").upper().split())
-            != set(BOOTSTRAP_CAP_NAMES.split())
-            or re.fullmatch(r"[1-9][0-9]{0,9}", state.get("MainPID", "")) is None
-            or re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is None
-            or not state.get("ControlGroup", "").startswith("/")):
-        raise Refused("workspace unit has unsafe notify, identity, or privilege state")
+    unit_checks = (
+        ("type", lambda: state.get("Type") == "notify"),
+        ("notify-access", lambda: state.get("NotifyAccess") == "all"),
+        ("active-substate", lambda: (state.get("ActiveState"), state.get("SubState")) in
+         (("active", "running"), ("activating", "start-post"))),
+        ("unit-user", lambda: state.get("User", "") in ("", "root", "0")),
+        ("unit-group", lambda: workspace_unit_group_matches(unit, state.get("Group", ""))),
+        ("supplementary-groups", lambda: not state.get("SupplementaryGroups", "").split()),
+        ("private-users", lambda: state.get("PrivateUsers") in ("no", "false")),
+        ("no-new-privileges", lambda: state.get("NoNewPrivileges") == "yes"),
+        ("ambient-capabilities", lambda: not state.get("AmbientCapabilities", "")),
+        ("capability-bounding-set", lambda: set(
+            state.get("CapabilityBoundingSet", "").upper().split())
+            == set(BOOTSTRAP_CAP_NAMES.split())),
+        ("main-pid", lambda: re.fullmatch(
+            r"[1-9][0-9]{0,9}", state.get("MainPID", "")) is not None),
+        ("invocation-id", lambda: re.fullmatch(
+            r"[0-9a-f]{32}", state.get("InvocationID", "")) is not None),
+        ("control-group", lambda: state.get("ControlGroup", "").startswith("/")),
+    )
+    failure = _first_readiness_failure(unit_checks)
+    if failure is not None:
+        predicate, failure_state, error_class, remaining = failure
+        raise _workspace_readiness_refusal(
+            "workspace unit has unsafe notify, identity, or privilege state", "unit",
+            predicate, state=failure_state, errno_class=error_class, remaining=remaining)
 
     main_pid = int(state["MainPID"])
     control_group = state["ControlGroup"]
@@ -2753,102 +2893,261 @@ def _native_workspace_ready(*, unit: str, service_name: str, owner_uid: int,
         expected_runtime_root = os.stat(RUNTIME_ROOT)
         expected_executable = os.stat(RUNTIME_VIRTIOFSD)
     except OSError as error:
-        raise Refused("workspace pinned runtime root identity is unavailable") from error
+        raise _workspace_readiness_refusal(
+            "workspace pinned runtime root identity is unavailable", "worker",
+            "runtime-identity", state="unavailable", error=error) from error
     expected_caps = sum(1 << cap for cap in DAEMON_CAPS)
     deadline = time.monotonic() + 8.0
+    last_scan_evidence = _workspace_readiness_evidence(
+        "worker", "candidate-absent", state="absent")
+    scan_evidence = last_scan_evidence
+    scan_evidence_priority = 0
+
+    # Rank only observations from this scan: deeper worker/journal evidence
+    # outranks unrelated candidate mismatches; ambiguity and incomplete scans
+    # are handled explicitly below. This never changes readiness acceptance.
+    def note_scan(evidence: str, priority: int) -> None:
+        nonlocal scan_evidence, scan_evidence_priority
+        if priority >= scan_evidence_priority:
+            scan_evidence = evidence
+            scan_evidence_priority = priority
+
     while time.monotonic() < deadline:
+        scan_evidence = last_scan_evidence
+        scan_evidence_priority = 0
+        scan_incomplete = False
         try:
-            members = _cgroup_members(control_group)
+            try:
+                members = _cgroup_members(control_group)
+            except Refused as error:
+                raise _workspace_readiness_refusal(
+                    "workspace cgroup inventory is unavailable", "worker",
+                    "cgroup-inventory", state="unavailable",
+                    error=error.__cause__ or error) from error
             workers = []
+            if not members:
+                scan_evidence = _workspace_readiness_evidence(
+                    "worker", "process-absent", state="absent")
+            else:
+                scan_evidence = _workspace_readiness_evidence(
+                    "worker", "candidate-absent", state="absent")
             for pid in members:
-                proc = pathlib.Path("/proc") / str(pid)
-                argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
+                proc = PROC_ROOT / str(pid)
+                try:
+                    argv = [os.fsdecode(arg) for arg in
+                            (proc / "cmdline").read_bytes().split(b"\0") if arg]
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                    scan_incomplete = True
+                    note_scan(_workspace_readiness_evidence(
+                        "worker", "process-snapshot", state="unavailable", error=error), 40)
+                    continue
                 if argv != expected_argv:
                     continue
-                status = dict(line.split(":", 1)
-                              for line in (proc / "status").read_text().splitlines()
-                              if ":" in line)
-                environment = (proc / "environ").read_bytes()
-                root = os.stat(proc / "root")
-                executable = os.stat(proc / "exe")
-                if ((root.st_dev, root.st_ino) != (device, inode)
-                        or (executable.st_dev, executable.st_ino)
-                        != (expected_executable.st_dev, expected_executable.st_ino)
-                        or status.get("NSpid", "").split()[-1:] != ["1"]
-                        or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
-                        or status.get("Gid", "").split() != [str(service.pw_gid)] * 4
-                        or b"NOTIFY_SOCKET=" in environment
-                        or status.get("Groups", "").split()
-                        or status.get("NoNewPrivs", "").strip() != "1"
-                        or status.get("Seccomp", "").strip() != "2"
-                        or any(int(status[key].strip(), 16) != expected_caps
-                               for key in ("CapEff", "CapPrm"))
-                        or any(int(status[key].strip(), 16) != 0
-                               for key in ("CapInh", "CapAmb"))
-                        or int(status["CapBnd"].strip(), 16) & ~expected_caps
-                        or (proc / "uid_map").read_text().split() != maps.uid_map.split()
-                        or (proc / "gid_map").read_text().split() != maps.gid_map.split()
-                        or (proc / "setgroups").read_text().strip() != "allow"
-                        or (proc / "cgroup").read_text().strip() != expected_cgroup
-                        or not all(os.stat(proc / "ns" / ns).st_ino
-                                    != os.stat(pathlib.Path("/proc/self/ns") / ns).st_ino
-                                    for ns in ("user", "mnt", "pid", "net"))):
+                try:
+                    status = dict(line.split(":", 1)
+                                  for line in (proc / "status").read_text().splitlines()
+                                  if ":" in line)
+                    environment = (proc / "environ").read_bytes()
+                    root = os.stat(proc / "root")
+                    executable = os.stat(proc / "exe")
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                    scan_incomplete = True
+                    note_scan(_workspace_readiness_evidence(
+                        "worker", "process-snapshot", state="unavailable", error=error), 40)
                     continue
-                pid_owner = pid_namespace_owner_identity(proc / "ns/pid")
-                userns = os.stat(proc / "ns/user")
+
+                worker_checks = (
+                    ("root-identity", lambda: (root.st_dev, root.st_ino) == (device, inode)),
+                    ("executable-identity", lambda: (executable.st_dev, executable.st_ino)
+                     == (expected_executable.st_dev, expected_executable.st_ino)),
+                    ("nspid", lambda: status.get("NSpid", "").split()[-1:] == ["1"]),
+                    ("uid", lambda: status.get("Uid", "").split()
+                     == [str(service.pw_uid)] * 4),
+                    ("gid", lambda: status.get("Gid", "").split()
+                     == [str(service.pw_gid)] * 4),
+                    ("notify-socket", lambda: b"NOTIFY_SOCKET=" not in environment),
+                    ("groups", lambda: not status.get("Groups", "").split()),
+                    ("no-new-privileges-status", lambda: status.get("NoNewPrivs", "").strip()
+                     == "1"),
+                    ("seccomp", lambda: status.get("Seccomp", "").strip() == "2"),
+                    ("effective-capabilities", lambda: int(status["CapEff"].strip(), 16)
+                     == expected_caps),
+                    ("permitted-capabilities", lambda: int(status["CapPrm"].strip(), 16)
+                     == expected_caps),
+                    ("inheritable-capabilities", lambda: int(status["CapInh"].strip(), 16)
+                     == 0),
+                    ("ambient-capabilities-status", lambda: int(status["CapAmb"].strip(), 16)
+                     == 0),
+                    ("bounding-capabilities", lambda: int(status["CapBnd"].strip(), 16)
+                     & ~expected_caps == 0),
+                    ("uid-map", lambda: (proc / "uid_map").read_text().split()
+                     == maps.uid_map.split()),
+                    ("gid-map", lambda: (proc / "gid_map").read_text().split()
+                     == maps.gid_map.split()),
+                    ("setgroups", lambda: (proc / "setgroups").read_text().strip() == "allow"),
+                    ("cgroup-membership", lambda: (proc / "cgroup").read_text().strip()
+                     == expected_cgroup),
+                    ("user-namespace", lambda: os.stat(proc / "ns/user").st_ino
+                     != os.stat(PROC_ROOT / "self/ns/user").st_ino),
+                    ("mount-namespace", lambda: os.stat(proc / "ns/mnt").st_ino
+                     != os.stat(PROC_ROOT / "self/ns/mnt").st_ino),
+                    ("pid-namespace", lambda: os.stat(proc / "ns/pid").st_ino
+                     != os.stat(PROC_ROOT / "self/ns/pid").st_ino),
+                    ("network-namespace", lambda: os.stat(proc / "ns/net").st_ino
+                     != os.stat(PROC_ROOT / "self/ns/net").st_ino),
+                )
+                failure = _first_readiness_failure(worker_checks)
+                if failure is not None:
+                    predicate, failure_state, error_class, remaining = failure
+                    note_scan(_workspace_readiness_evidence(
+                        "worker", predicate, state=failure_state,
+                        errno_class=error_class, remaining=remaining), 10)
+                    if failure_state == "unavailable":
+                        scan_incomplete = True
+                    continue
+
+                try:
+                    pid_owner = pid_namespace_owner_identity(proc / "ns/pid")
+                    userns = os.stat(proc / "ns/user")
+                except Refused as error:
+                    raise _workspace_readiness_refusal(
+                        "workspace PID namespace owner identity is unavailable", "worker",
+                        "pid-namespace-owner", state="unavailable",
+                        error=error.__cause__ or error) from error
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                    scan_incomplete = True
+                    note_scan(_workspace_readiness_evidence(
+                        "worker", "pid-namespace-owner", state="unavailable", error=error), 20)
+                    continue
                 if pid_owner != (userns.st_dev, userns.st_ino):
+                    note_scan(_workspace_readiness_evidence(
+                        "worker", "pid-namespace-owner", state="mismatch"), 20)
                     continue
-                if not _accept_loop_log(unit, state["InvocationID"], pid):
+
+                journal_state, journal_error = _accept_loop_log_result(
+                    unit, state["InvocationID"], pid)
+                if journal_state in ("invalid-invocation", "unavailable"):
+                    raise _workspace_readiness_refusal(
+                        "workspace readiness log is unavailable", "journal",
+                        "journal-pid-invocation",
+                        state="invalid" if journal_state == "invalid-invocation" else "unavailable",
+                        errno_class=journal_error)
+                if journal_state == "retryable-unavailable":
+                    scan_incomplete = True
+                    note_scan(_workspace_readiness_evidence(
+                        "journal", "journal-pid-invocation", state="unavailable",
+                        errno_class=journal_error), 40)
+                    continue
+                if journal_state != "matched":
+                    note_scan(_workspace_readiness_evidence(
+                        "journal", "journal-pid-invocation", state=journal_state), 30)
                     continue
                 workers.append(pid)
 
+            if len(workers) > 1:
+                scan_evidence = _workspace_readiness_evidence(
+                    "worker", "worker-count", state="ambiguous")
+                last_scan_evidence = scan_evidence
+                time.sleep(0.05)
+                continue
+            if scan_incomplete:
+                last_scan_evidence = scan_evidence
+                time.sleep(0.05)
+                continue
             if len(workers) == 1:
                 worker_pid = workers[0]
-                worker_proc = pathlib.Path("/proc") / str(worker_pid)
-                parent_pid = _proc_parent_pid(worker_proc)
-                parent_proc = pathlib.Path("/proc") / str(parent_pid)
-                parent_argv = [os.fsdecode(arg) for arg in
-                               (parent_proc / "cmdline").read_bytes().split(b"\0") if arg]
-                parent_status = dict(line.split(":", 1)
-                                     for line in (parent_proc / "status").read_text().splitlines()
-                                     if ":" in line)
-                parent_env = (parent_proc / "environ").read_bytes()
-                parent_root = os.stat(parent_proc / "root")
-                parent_workspace = os.stat(parent_proc / "root" / "workspace")
-                parent_executable = os.stat(parent_proc / "exe")
-                parent_userns = os.stat(parent_proc / "ns/user")
-                if (parent_argv != expected_argv
-                        or parent_status.get("Uid", "").split() != [str(service.pw_uid)] * 4
-                        or parent_status.get("Gid", "").split() != [str(service.pw_gid)] * 4
-                        or parent_status.get("Groups", "").split()
-                        or b"NOTIFY_SOCKET=" in parent_env
-                        or (parent_proc / "uid_map").read_text().split() != maps.uid_map.split()
-                        or (parent_proc / "gid_map").read_text().split() != maps.gid_map.split()
-                        or (parent_proc / "setgroups").read_text().strip() != "allow"
-                        or (parent_proc / "cgroup").read_text().strip() != expected_cgroup
-                        or (parent_userns.st_dev, parent_userns.st_ino)
-                        != (userns.st_dev, userns.st_ino)
-                        or (parent_root.st_dev, parent_root.st_ino)
-                        != (expected_runtime_root.st_dev, expected_runtime_root.st_ino)
-                        or (parent_workspace.st_dev, parent_workspace.st_ino) != (device, inode)
-                        or (parent_executable.st_dev, parent_executable.st_ino)
-                        != (expected_executable.st_dev, expected_executable.st_ino)
-                        or parent_pid not in members
-                        or not members <= {parent_pid, worker_pid, os.getpid()}
-                        or main_pid not in (parent_pid, worker_pid)):
-                    raise Refused("native virtiofsd parent/worker lifecycle differs from policy")
+                worker_proc = PROC_ROOT / str(worker_pid)
+                try:
+                    parent_pid = _proc_parent_pid(worker_proc)
+                except Refused as error:
+                    raise _workspace_readiness_refusal(
+                        "native virtiofsd process ancestry is unavailable", "parent",
+                        "parent-process", state="unavailable",
+                        error=error.__cause__ or error) from error
+                parent_proc = PROC_ROOT / str(parent_pid)
+                try:
+                    parent_argv = [os.fsdecode(arg) for arg in
+                                   (parent_proc / "cmdline").read_bytes().split(b"\0") if arg]
+                    parent_status = dict(line.split(":", 1)
+                                         for line in (parent_proc / "status").read_text().splitlines()
+                                         if ":" in line)
+                    parent_env = (parent_proc / "environ").read_bytes()
+                    parent_root = os.stat(parent_proc / "root")
+                    parent_workspace = os.stat(parent_proc / "root" / "workspace")
+                    parent_executable = os.stat(parent_proc / "exe")
+                    parent_userns = os.stat(parent_proc / "ns/user")
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                    last_scan_evidence = _workspace_readiness_evidence(
+                        "parent", "parent-process", state="unavailable", error=error)
+                    time.sleep(0.05)
+                    continue
+                parent_checks = (
+                    ("parent-process", lambda: parent_argv == expected_argv),
+                    ("parent-uid", lambda: parent_status.get("Uid", "").split()
+                     == [str(service.pw_uid)] * 4),
+                    ("parent-gid", lambda: parent_status.get("Gid", "").split()
+                     == [str(service.pw_gid)] * 4),
+                    ("parent-groups", lambda: not parent_status.get("Groups", "").split()),
+                    ("parent-notify-socket", lambda: b"NOTIFY_SOCKET=" not in parent_env),
+                    ("parent-uid-map", lambda: (parent_proc / "uid_map").read_text().split()
+                     == maps.uid_map.split()),
+                    ("parent-gid-map", lambda: (parent_proc / "gid_map").read_text().split()
+                     == maps.gid_map.split()),
+                    ("parent-setgroups", lambda: (parent_proc / "setgroups").read_text().strip()
+                     == "allow"),
+                    ("parent-cgroup-membership", lambda: (parent_proc / "cgroup").read_text().strip()
+                     == expected_cgroup),
+                    ("parent-user-namespace", lambda: (parent_userns.st_dev, parent_userns.st_ino)
+                     == (userns.st_dev, userns.st_ino)),
+                    ("parent-root-identity", lambda: (parent_root.st_dev, parent_root.st_ino)
+                     == (expected_runtime_root.st_dev, expected_runtime_root.st_ino)),
+                    ("parent-workspace-identity", lambda: (parent_workspace.st_dev,
+                     parent_workspace.st_ino) == (device, inode)),
+                    ("parent-executable-identity", lambda: (parent_executable.st_dev,
+                     parent_executable.st_ino) == (expected_executable.st_dev,
+                     expected_executable.st_ino)),
+                    ("ancestry", lambda: parent_pid in members
+                     and members <= {parent_pid, worker_pid, os.getpid()}),
+                    ("main-pid", lambda: main_pid in (parent_pid, worker_pid)),
+                )
+                failure = _first_readiness_failure(parent_checks)
+                if failure is not None:
+                    predicate, failure_state, error_class, remaining = failure
+                    if failure_state == "unavailable":
+                        last_scan_evidence = _workspace_readiness_evidence(
+                            "parent", predicate, state=failure_state,
+                            errno_class=error_class, remaining=remaining)
+                        time.sleep(0.05)
+                        continue
+                    raise _workspace_readiness_refusal(
+                        "native virtiofsd parent/worker lifecycle differs from policy", "parent",
+                        predicate, state=failure_state, errno_class=error_class,
+                        remaining=remaining)
                 if main_pid != worker_pid:
-                    if ((state["ActiveState"], state["SubState"]) != ("activating", "start-post")
-                            or not os.environ.get("NOTIFY_SOCKET")):
-                        raise Refused("confined virtiofsd worker is not the active systemd MainPID")
+                    handoff_checks = (
+                        ("active-substate", lambda: (state["ActiveState"], state["SubState"])
+                         == ("activating", "start-post")),
+                        ("notify-socket", lambda: bool(os.environ.get("NOTIFY_SOCKET"))),
+                    )
+                    failure = _first_readiness_failure(handoff_checks)
+                    if failure is not None:
+                        predicate, failure_state, error_class, remaining = failure
+                        raise _workspace_readiness_refusal(
+                            "confined virtiofsd worker is not the active systemd MainPID",
+                            "parent", predicate, state=failure_state,
+                            errno_class=error_class, remaining=remaining)
                     _notify_mainpid(worker_pid, unit, time.monotonic() + 3.0)
                 return
+            last_scan_evidence = scan_evidence
         except Refused:
             raise
-        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
-            pass
+        except (OSError, ValueError, KeyError, TypeError, IndexError,
+                subprocess.SubprocessError) as error:
+            last_scan_evidence = _workspace_readiness_evidence(
+                "worker", "process-snapshot", state="unavailable", error=error)
         time.sleep(0.05)
-    raise Refused("workspace daemon did not prove confinement or native accept-loop readiness")
+    raise Refused("workspace daemon did not prove confinement or native accept-loop readiness; "
+                  + last_scan_evidence)
 
 
 def workspace_ready(*, unit: str, service_name: str, owner_uid: int,

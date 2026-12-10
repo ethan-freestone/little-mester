@@ -52,6 +52,12 @@ CI_CLOUD_INIT_STATUS_SPEC = importlib.util.spec_from_file_location(
 ci_cloud_init_status = importlib.util.module_from_spec(CI_CLOUD_INIT_STATUS_SPEC)
 assert CI_CLOUD_INIT_STATUS_SPEC.loader is not None
 CI_CLOUD_INIT_STATUS_SPEC.loader.exec_module(ci_cloud_init_status)
+CI_KVM_READINESS_PATH = ROOT / "tests/ci-kvm-readiness.py"
+CI_KVM_READINESS_SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_readiness", CI_KVM_READINESS_PATH)
+ci_kvm_readiness = importlib.util.module_from_spec(CI_KVM_READINESS_SPEC)
+assert CI_KVM_READINESS_SPEC.loader is not None
+CI_KVM_READINESS_SPEC.loader.exec_module(ci_kvm_readiness)
 
 
 def workflow_job(workflow: str, name: str) -> str:
@@ -476,7 +482,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             "CLOUD_INIT_READINESS ssh=%s boot_finished=%s ready_marker=%s failed=%s",
             "guest_cloud_init_rc",
             "exit 3; fi",
-            '"$tmp/readiness.log" >/dev/null',
+            'ci_kvm_readiness_probe_path "$tmp" boot',
         ):
             self.assertIn(predicate, boot)
         self.assertIn('["/usr/bin/cloud-init", "status", "--format=json"]', helper)
@@ -880,11 +886,297 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertNotIn("must-not-leak", probe_log.read_text())
 
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
-        self.assertIn('"$guest_readiness_command" "$attempt_timeout" "$tmp/readiness.log" >/dev/null',
+        self.assertIn('"$guest_readiness_command" "$attempt_timeout" "$active_readiness_file"',
                       stage)
-        self.assertIn('--classify-probe "$last_ssh_rc" "$tmp/readiness.log"', stage)
+        self.assertIn('--classify-probe "$last_ssh_rc" "$active_readiness_file"', stage)
         self.assertIn("RETRY_RUNNING) last_ssh_rc=cloud-init-running", stage)
         self.assertIn("RETRY_SSH_TRANSPORT) last_ssh_rc=ssh-transport-unavailable", stage)
+
+    def test_restart_probe_uses_current_stage_file_and_classifies_route_markers(self):
+        operations = ROOT / "tests/ci-kvm-stage-operations.sh"
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = pathlib.Path(temporary)
+            initial = run_dir / "readiness.log"
+            restart = run_dir / "restart-readiness.raw"
+            initial.write_text("CLOUD_INIT_DONE\n", encoding="utf-8")
+            restart.write_text(
+                "ssh: connect to host 127.0.0.1 port 42001: Connection refused\n",
+                encoding="utf-8")
+            selected = subprocess.run(
+                ["bash", "-c",
+                 'source "$1"; ci_kvm_readiness_probe_path "$2" '
+                 'restricted-reboot-egress-persistence',
+                 "probe-source-test", str(operations), str(run_dir)],
+                check=False, capture_output=True, text=True, timeout=5)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            self.assertEqual(selected.stdout.strip(), str(restart))
+            classification = ci_kvm_readiness.classify(255, restart.read_bytes())
+            self.assertEqual(classification, "transport-or-forwarding")
+            self.assertNotIn("CLOUD_INIT_DONE", restart.read_text(encoding="utf-8"))
+
+            fail_body = stage.split("fail() {\n", 1)[1].split("\n}\n", 1)[0]
+            serial_log = run_dir / "serial.log"
+            serial_log.write_text("CLOUD_INIT_DONE\n", encoding="utf-8")
+            reporting_helper = ROOT / "lib/vm/vm-stage-reporting.py"
+            failure_script = (
+                "set +e\n"
+                f"tmp={str(run_dir)!r}\n"
+                "requested_stage=restricted-reboot-egress-persistence\n"
+                "stage_name=restricted-reboot-egress-persistence\n"
+                f"active_readiness_file={str(restart)!r}\n"
+                f"serial_log={str(serial_log)!r}\n"
+                "restart_serial_offset=0\nlast_ssh_rc=255\n"
+                "last_ssh_class=transport-or-forwarding\n"
+                f"reporting_helper={str(reporting_helper)!r}\n"
+                "fail() {\n" + fail_body + "\n}\n"
+                "fail 'synthetic restricted readiness failure'\n")
+            failed_report = subprocess.run(
+                ["bash", "-c", failure_script], check=False,
+                capture_output=True, text=True, timeout=5)
+            self.assertEqual(failed_report.returncode, 1)
+            self.assertIn("source=restart-readiness.raw", failed_report.stderr)
+            self.assertIn("exit=255 class=transport-or-forwarding", failed_report.stderr)
+            self.assertNotIn("CLOUD_INIT_DONE",
+                             failed_report.stdout + failed_report.stderr)
+
+        for marker, expected in (
+                ("ipv4-address-missing", "remote-ipv4-address-missing"),
+                ("ipv4-default-route-missing", "remote-ipv4-default-route-missing")):
+            output = ("KVM_RESTART_REMOTE_AUTHENTICATED\n"
+                      f"KVM_RESTART_REMOTE_CHECK={marker}\n").encode()
+            with self.subTest(marker=marker):
+                self.assertEqual(ci_kvm_readiness.classify(49, output), expected)
+
+        self.assertIn('"$active_readiness_file"', stage)
+        self.assertIn("source=restart-readiness.raw", stage)
+
+    def test_qemu_forwarding_evidence_is_owner_scoped_and_not_guest_readiness(self):
+        qemu_pid = 3210
+        port = 42001
+        owned = ("LISTEN 0 1 127.0.0.1:42001 0.0.0.0:* "
+                 'users:(("qemu-system-x86_64",pid=3210,fd=12))\n').encode()
+        other = ("LISTEN 0 1 127.0.0.1:42001 0.0.0.0:* "
+                 'users:(("other-process",pid=4321,fd=7))\n').encode()
+        unknown = b"LISTEN 0 1 127.0.0.1:42001 0.0.0.0:*\n"
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, owned, qemu_pid=qemu_pid, port=port), "forward-present-owned")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, other, qemu_pid=qemu_pid, port=port), "forward-present-other-owner")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, unknown, qemu_pid=qemu_pid, port=port), "forward-present-owner-unknown")
+        for address in ("0.0.0.0", "192.0.2.18", "127.0.0.2"):
+            wrong_address = (
+                f"LISTEN 0 1 {address}:{port} 0.0.0.0:* "
+                f'users:(("qemu-system-x86_64",pid={qemu_pid},fd=12))\n').encode()
+            with self.subTest(address_class="wrong-address"):
+                self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+                    0, wrong_address, qemu_pid=qemu_pid, port=port),
+                    "forward-present-wrong-address")
+        huge_pid = ("LISTEN 0 1 127.0.0.1:42001 0.0.0.0:* "
+                    'users:(("qemu-system-x86_64",pid=' + "9" * 1000 + ",fd=12))\n").encode()
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, huge_pid, qemu_pid=qemu_pid, port=port), "forward-present-owner-unknown")
+        classified = subprocess.run(
+            [sys.executable, "-I", str(CI_KVM_READINESS_PATH),
+             "--classify-forward-listener", "--qemu-pid", str(qemu_pid), "--port", str(port)],
+            input=huge_pid, capture_output=True, check=False, timeout=5,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(classified.returncode, 0)
+        self.assertEqual(classified.stdout, b"forward-present-owner-unknown\n")
+        self.assertEqual(classified.stderr, b"")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, b"LISTEN 0 1 127.0.0.1:42001 0.0.0.0:* users:((\"x\",pid=2147483648,fd=1))\n",
+            qemu_pid=qemu_pid, port=port), "forward-present-owner-unknown")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, b"", qemu_pid=qemu_pid, port=port), "forward-absent")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            124, b"", qemu_pid=qemu_pid, port=port), "forward-diagnostic-unavailable")
+        self.assertEqual(ci_kvm_readiness.classify_forward_listener(
+            0, owned, qemu_pid=qemu_pid, port=0), "forward-diagnostic-invalid")
+        self.assertEqual(ci_kvm_readiness.classify(255, b"Connection refused\n"),
+                         "transport-or-forwarding")
+
+    def test_guest_reboot_observer_emits_only_bounded_fixed_state_tokens(self):
+        script = ROOT / "tests/ci-kvm-reboot-network-sample.sh"
+        service = (ROOT / "tests/ci-kvm-reboot-network-sample.service").read_text(
+            encoding="utf-8")
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            fake_bin = pathlib.Path(temporary) / "bin"
+            fake_bin.mkdir()
+            commands = {
+                "ip": "#!/bin/sh\ncase \"$*\" in *route*) "
+                      "printf 'default via 198.51.100.7 dev private-iface\\n';; "
+                      "*) printf '2: private-iface inet 203.0.113.44/24 scope global\\n';; esac\n",
+                "systemctl": "#!/bin/sh\nprintf 'active\\n'\n",
+                "ss": "#!/bin/sh\nprintf 'LISTEN 0 1 0.0.0.0:22 0.0.0.0:*\\n'\n",
+                "sleep": "#!/bin/sh\nexit 0\n",
+            }
+            for name, contents in commands.items():
+                path = fake_bin / name
+                path.write_text(contents, encoding="utf-8")
+                path.chmod(0o755)
+            environment = {"PATH": f"{fake_bin}:/usr/bin:/bin", "LC_ALL": "C"}
+            result = subprocess.run(
+                ["bash", str(script)], check=False, capture_output=True, text=True,
+                timeout=5, env=environment)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 3)
+        for label, line in zip(("early", "middle", "late"), lines):
+            self.assertRegex(
+                line,
+                rf"^KVM_GUEST_REBOOT_SAMPLE sample={label} ipv4_address=present "
+                r"ipv4_default_route=present networkd=active "
+                r"networkd_wait_online=active ssh_service=active ssh_socket=active "
+                r"ssh_listener=present$")
+        for canary in ("private-iface", "198.51.100.7", "203.0.113.44", "0.0.0.0:22"):
+            self.assertNotIn(canary, result.stdout)
+        self.assertIn("Type=exec", service)
+        self.assertNotIn("Type=oneshot", service)
+        self.assertIn("TimeoutStartSec=50s", service)
+        self.assertIn("RuntimeMaxSec=50s", service)
+        self.assertIn("After=systemd-networkd.service", service)
+        self.assertNotIn("network-online.target", service)
+        self.assertIn("reboot_sample.read_bytes()", stage)
+        self.assertIn("reboot_observer_setup_status=daemon-reload-failed", stage)
+        self.assertIn("reboot_observer_setup_status=enable-failed", stage)
+        self.assertIn("KVM_GUEST_REBOOT_OBSERVER_SETUP status=%s", stage)
+        self.assertIn("capture_reboot_observer_setup_status", stage)
+        self.assertIn("restart_serial_offset=0", stage)
+        self.assertNotIn('restart_serial_offset="$(wc -c <"$serial_log")"', stage)
+        self.assertNotIn("systemctl daemon-reload >/dev/null 2>&1 || true", stage)
+        reboot_flow = stage.split("# Reboot the same writable overlay", 1)[1].split(
+            "ready=0", 1)[0]
+        self.assertLess(
+            reboot_flow.index("capture_reboot_observer_setup_status\n"),
+            reboot_flow.index("stop_owned_qemu"))
+        self.assertLess(
+            reboot_flow.index("capture_qemu_identity"),
+            reboot_flow.index("restart_serial_offset=0"))
+
+        setup_body = stage.split("reboot_observer_setup_status=ready\n", 1)[1].split(
+            "printf ready > /var/tmp/lm-kvm-trial-ready", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            fake_bin = pathlib.Path(temporary) / "bin"
+            fake_bin.mkdir()
+            script = "set -e\nreboot_observer_setup_status=ready\n" + setup_body
+            for mode, expected_status in (
+                    ("reload-failed", "daemon-reload-failed"),
+                    ("enable-failed", "enable-failed")):
+                fake_systemctl = fake_bin / "systemctl"
+                if mode == "reload-failed":
+                    fake_systemctl.write_text(
+                        "#!/bin/sh\n[ \"$*\" != daemon-reload ]\n", encoding="utf-8")
+                else:
+                    fake_systemctl.write_text(
+                        "#!/bin/sh\n[ \"$*\" = daemon-reload ]\n", encoding="utf-8")
+                fake_systemctl.chmod(0o755)
+                with self.subTest(setup_failure=mode):
+                    result = subprocess.run(
+                        ["bash", "-c", script], check=False, capture_output=True,
+                        text=True, timeout=5,
+                        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"KVM_GUEST_REBOOT_OBSERVER_SETUP status={expected_status}", result.stdout)
+
+    def test_host_reboot_observer_caches_setup_before_restart_and_reads_only_fresh_serial(self):
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text(encoding="utf-8")
+        report_function = stage.split("report_reboot_observer_evidence() {\n", 1)[1].split(
+            "\n}\n", 1)[0]
+        capture_function = stage.split("capture_reboot_observer_setup_status() {\n", 1)[1].split(
+            "\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            serial_log = pathlib.Path(temporary) / "serial.log"
+            restart_fixture = pathlib.Path(temporary) / "restart-serial.log"
+            stale = (
+                "KVM_GUEST_REBOOT_SAMPLE sample=early ipv4_address=present "
+                "ipv4_default_route=present networkd=active networkd_wait_online=active "
+                "ssh_service=active ssh_socket=active ssh_listener=present\n")
+            serial_log.write_text(
+                stale + "KVM_GUEST_REBOOT_OBSERVER_SETUP status=enable-failed\n",
+                encoding="utf-8")
+            restart_fixture.write_text(
+                "KVM_GUEST_REBOOT_SAMPLE sample=middle ipv4_address=missing "
+                "ipv4_default_route=present networkd=active networkd_wait_online=inactive "
+                "ssh_service=active ssh_socket=active ssh_listener=missing\n",
+                encoding="utf-8")
+            script = (
+                "set -u\n"
+                f"serial_log={str(serial_log)!r}\n"
+                f"repo_root={str(ROOT)!r}\n"
+                "capture_reboot_observer_setup_status() {\n" + capture_function + "\n}\n"
+                "report_reboot_observer_evidence() {\n" + report_function + "\n}\n"
+                "capture_reboot_observer_setup_status\n"
+                f"cat {str(restart_fixture)!r} >\"$serial_log\"\n"
+                "restart_serial_offset=0\n"
+                "report_reboot_observer_evidence\n")
+            result = subprocess.run(
+                ["bash", "-c", script], check=False, capture_output=True, text=True,
+                timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("KVM_GUEST_REBOOT_OBSERVER_SETUP status=enable-failed", result.stdout)
+        self.assertIn("sample=middle ipv4_address=missing ipv4_default_route=present", result.stdout)
+        self.assertIn("KVM_GUEST_REBOOT_SAMPLE state=partial count=1", result.stdout)
+        self.assertNotIn("sample=early", result.stdout)
+        self.assertNotIn("stale", result.stdout)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            serial_log = pathlib.Path(temporary) / "serial.log"
+            serial_log.write_text("KVM_GUEST_REBOOT_SAMPLE sample=early\n", encoding="utf-8")
+            script = (
+                "set -u\n"
+                f"serial_log={str(serial_log)!r}\n"
+                f"repo_root={str(ROOT)!r}\n"
+                "reboot_observer_setup_status=ready\n"
+                "report_reboot_observer_evidence() {\n" + report_function + "\n}\n"
+                "report_reboot_observer_evidence\n")
+            result = subprocess.run(
+                ["bash", "-c", script], check=False, capture_output=True, text=True,
+                timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("KVM_GUEST_REBOOT_OBSERVER_SETUP status=ready", result.stdout)
+        self.assertIn("KVM_GUEST_REBOOT_SAMPLE state=not-started", result.stdout)
+        self.assertNotIn("sample=early", result.stdout)
+
+    def test_reboot_serial_parser_bounds_window_records_and_honors_offset(self):
+        valid = (
+            b"KVM_GUEST_REBOOT_SAMPLE sample=late ipv4_address=present "
+            b"ipv4_default_route=present networkd=active networkd_wait_online=active "
+            b"ssh_service=active ssh_socket=active ssh_listener=present\n")
+        stale = (
+            b"KVM_GUEST_REBOOT_SAMPLE sample=early ipv4_address=present "
+            b"ipv4_default_route=present networkd=active networkd_wait_online=active "
+            b"ssh_service=active ssh_socket=active ssh_listener=present\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            serial_log = pathlib.Path(temporary) / "serial.log"
+            prefix = b"x" * (ci_kvm_readiness.MAX_REBOOT_SERIAL_WINDOW + 5) + stale
+            serial_log.write_bytes(prefix + valid)
+            report = ci_kvm_readiness.report_reboot_observer(
+                serial_log, str(len(prefix)), "ready")
+            self.assertIn(valid.decode().strip(), report)
+            self.assertNotIn(stale.decode().strip(), report)
+            self.assertNotIn("overflow", "\n".join(report))
+
+            serial_log.write_bytes(prefix + b"z" * (ci_kvm_readiness.MAX_REBOOT_SERIAL_WINDOW + 1))
+            report = ci_kvm_readiness.report_reboot_observer(
+                serial_log, str(len(prefix)), "ready")
+            self.assertEqual(report[-1], "KVM_GUEST_REBOOT_SAMPLE state=overflow")
+            self.assertLess(len("\n".join(report)), 200)
+
+            missing = pathlib.Path(temporary) / "missing-serial.log"
+            report = ci_kvm_readiness.report_reboot_observer(missing, "0", "ready")
+            self.assertEqual(report[-1], "KVM_GUEST_REBOOT_SAMPLE state=unavailable")
+            self.assertNotIn(str(missing), "\n".join(report))
+
+            serial_log.write_bytes(prefix + b"z" * (ci_kvm_readiness.MAX_REBOOT_SERIAL_RECORD + 1))
+            report = ci_kvm_readiness.report_reboot_observer(
+                serial_log, str(len(prefix)), "ready")
+            self.assertEqual(report[-1], "KVM_GUEST_REBOOT_SAMPLE state=overflow")
+            self.assertLess(len("\n".join(report)), 200)
 
     def test_cloud_init_failure_messages_are_bounded_redacted_and_stage_attributed(self):
         ssh_key = "A" * 48

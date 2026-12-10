@@ -785,6 +785,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
              "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
              "MESSAGE": "Main process exited, code=exited, status=1/CONFIDENTIAL_CLIENT"},
             {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": ("REFUSED: workspace daemon did not prove confinement; "
+                         "workspace readiness evidence role=worker "
+                         "predicate=root-identity state=mismatch errno_class=none "
+                         "remaining_predicates_unchecked=21")},
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
              "_SYSTEMD_INVOCATION_ID": "c" * 32,
              "MESSAGE": "ignore stale invocation message"},
             {"_SYSTEMD_UNIT": "foreign.service", "MESSAGE": "ignore foreign message"},
@@ -799,6 +805,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("Failed to start Little Mester workspace export", summary)
         self.assertIn("[REDACTED PATH]", summary)
         self.assertIn("Main process exited, code=exited, status=1", summary)
+        self.assertIn("workspace readiness evidence role=worker predicate=root-identity "
+                      "state=mismatch errno_class=none", summary)
         self.assertNotIn("secret-value", summary)
         self.assertNotIn("confidential-client", summary)
         self.assertNotIn("CONFIDENTIAL_CLIENT", summary)

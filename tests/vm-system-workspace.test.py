@@ -49,6 +49,85 @@ def workspace_diagnostics(output):
     return records
 
 
+def native_readiness_fixture(root, *, worker_pids=(1234,), parent_pid=5678,
+                             wrong_root_pids=(), omit_worker_stat=False):
+    root = pathlib.Path(root)
+    proc_root = root / "proc"
+    runtime_root = root / "runtime"
+    runtime_root.mkdir()
+    executable = runtime_root / "virtiofsd"
+    executable.touch()
+    actual_workspace = root / "workspace"
+    actual_workspace.mkdir()
+    (runtime_root / "workspace").symlink_to(actual_workspace)
+    wrong_root = root / "wrong-root"
+    wrong_root.mkdir()
+    self_ns = proc_root / "self/ns"
+    self_ns.mkdir(parents=True)
+    for namespace in ("user", "mnt", "pid", "net"):
+        (self_ns / namespace).touch()
+
+    expected_argv = ["virtiofsd", "--expected"]
+    expected_caps = sum(1 << cap for cap in workspace.DAEMON_CAPS)
+    worker_ns = {}
+    for pid in worker_pids:
+        proc = proc_root / str(pid)
+        proc.mkdir(parents=True)
+        (proc / "cmdline").write_bytes(b"\0".join(
+            item.encode() for item in expected_argv) + b"\0")
+        status = (
+            "NSpid:\t1\nUid:\t901 901 901 901\nGid:\t902 902 902 902\n"
+            "Groups:\t\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+            f"CapEff:\t{expected_caps:016x}\nCapPrm:\t{expected_caps:016x}\n"
+            f"CapInh:\t{0:016x}\nCapAmb:\t{0:016x}\nCapBnd:\t{expected_caps:016x}\n")
+        (proc / "status").write_text(status, encoding="utf-8")
+        (proc / "environ").write_bytes(b"")
+        (proc / "root").symlink_to(
+            wrong_root if pid in wrong_root_pids else actual_workspace)
+        (proc / "exe").symlink_to(executable)
+        (proc / "uid_map").write_text("0 1000 1\n", encoding="ascii")
+        (proc / "gid_map").write_text("0 1000 1\n", encoding="ascii")
+        (proc / "setgroups").write_text("allow\n", encoding="ascii")
+        (proc / "cgroup").write_text("0::/system.slice/test\n", encoding="ascii")
+        ns = proc / "ns"
+        ns.mkdir()
+        for namespace in ("user", "mnt", "pid", "net"):
+            (ns / namespace).touch()
+        worker_ns[pid] = ns
+        if not (omit_worker_stat and pid == worker_pids[0]):
+            (proc / "stat").write_text(
+                f"{pid} (virtiofsd) S {parent_pid} 1 1 0 0 0\n", encoding="ascii")
+
+    parent = proc_root / str(parent_pid)
+    parent.mkdir(parents=True)
+    (parent / "cmdline").write_bytes(b"\0".join(
+        item.encode() for item in expected_argv) + b"\0")
+    (parent / "status").write_text(
+        "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nGroups:\t\n",
+        encoding="utf-8")
+    (parent / "environ").write_bytes(b"")
+    (parent / "root").symlink_to(runtime_root)
+    (parent / "exe").symlink_to(executable)
+    (parent / "uid_map").write_text("0 1000 1\n", encoding="ascii")
+    (parent / "gid_map").write_text("0 1000 1\n", encoding="ascii")
+    (parent / "setgroups").write_text("allow\n", encoding="ascii")
+    (parent / "cgroup").write_text("0::/system.slice/test\n", encoding="ascii")
+    parent_ns = parent / "ns"
+    parent_ns.mkdir()
+    (parent_ns / "user").symlink_to(worker_ns[worker_pids[0]] / "user")
+
+    properties = "\n".join((
+        "Type=notify", "NotifyAccess=all", "ActiveState=active", "SubState=running",
+        f"MainPID={worker_pids[0]}", "ControlGroup=/system.slice/test",
+        f"InvocationID={'a' * 32}", "User=", "Group=", "SupplementaryGroups=",
+        "PrivateUsers=no", "NoNewPrivileges=yes",
+        f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}", "AmbientCapabilities="))
+    return SimpleNamespace(
+        proc_root=proc_root, runtime_root=runtime_root, executable=executable,
+        actual_workspace=actual_workspace, parent_pid=parent_pid,
+        worker_pids=worker_pids, expected_argv=expected_argv, properties=properties)
+
+
 class WorkspaceIdentityMapTests(unittest.TestCase):
     def test_default_service_socket_requires_root_control_group_ownership(self):
         socket_dir = pathlib.Path("/run/little-mester-vm-workspace")
@@ -398,6 +477,61 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
 
 
 class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
+    @staticmethod
+    def native_patches(layout, *, members, monotonic, journal,
+                       patch_parent_pid=True, patch_command=True,
+                       patch_journal=True):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        if isinstance(members, list):
+            cgroup_patch = mock.patch.object(workspace, "_cgroup_members",
+                                             side_effect=members)
+        else:
+            cgroup_patch = mock.patch.object(workspace, "_cgroup_members",
+                                             return_value=members)
+        if isinstance(journal, list):
+            journal_patch = mock.patch.object(workspace, "_accept_loop_log_result",
+                                              side_effect=journal)
+        elif callable(journal):
+            journal_patch = mock.patch.object(workspace, "_accept_loop_log_result",
+                                              side_effect=journal)
+        else:
+            journal_patch = mock.patch.object(workspace, "_accept_loop_log_result",
+                                              return_value=journal)
+
+        def pid_owner_identity(pid_namespace):
+            user_namespace = os.stat(pid_namespace.parent / "user")
+            return user_namespace.st_dev, user_namespace.st_ino
+
+        patches = [
+            mock.patch.object(workspace.os, "geteuid", return_value=0),
+            mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
+            mock.patch.object(workspace, "_private_service_account", return_value=service),
+            mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
+            mock.patch.object(workspace, "workspace_identity_maps", return_value=
+                              SimpleNamespace(uid_map="0 1000 1", gid_map="0 1000 1")),
+            mock.patch.object(workspace, "PROC_ROOT", layout.proc_root),
+            mock.patch.object(workspace, "RUNTIME_ROOT", layout.runtime_root),
+            mock.patch.object(workspace, "RUNTIME_VIRTIOFSD", layout.executable),
+            mock.patch.object(workspace, "build_virtiofsd_argv",
+                              return_value=layout.expected_argv),
+            cgroup_patch,
+            mock.patch.object(workspace, "pid_namespace_owner_identity",
+                              side_effect=pid_owner_identity),
+            mock.patch.object(workspace.time, "monotonic", side_effect=monotonic),
+            mock.patch.object(workspace.time, "sleep"),
+        ]
+        if patch_command:
+            patches.append(mock.patch.object(
+                workspace.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=layout.properties, stderr="")))
+        if patch_journal:
+            patches.append(journal_patch)
+        if patch_parent_pid:
+            patches.append(mock.patch.object(workspace, "_proc_parent_pid",
+                                              return_value=layout.parent_pid))
+        return patches
+
     def test_default_bootstrap_requires_exact_control_group_but_profiles_remain_root(self):
         default_unit = "little-mester-vm-workspace.service"
         profile_unit = "little-mester-vm-profile-012345abcdef-workspace.service"
@@ -452,6 +586,309 @@ class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
                     workspace.workspace_ready(
                         unit="little-mester-vm-workspace.service",
                         service_name="lm-vm-workspace", owner_uid=1000, device=1, inode=2)
+
+    def test_native_readiness_refuses_with_absence_or_first_failed_worker_predicate(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        invocation = "a" * 32
+        properties = "\n".join((
+            "Type=notify", "NotifyAccess=all", "ActiveState=activating",
+            "SubState=start-post", "MainPID=123", "ControlGroup=/system.slice/test",
+            f"InvocationID={invocation}", "User=", "Group=", "SupplementaryGroups=",
+            "PrivateUsers=no", "NoNewPrivileges=yes",
+            f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}", "AmbientCapabilities="))
+        expected_argv = ["virtiofsd", "--expected"]
+
+        for mode, members, expected_predicate in (
+                ("process-absent", set(), "process-absent"),
+                ("candidate-absent", {1234}, "candidate-absent"),
+                ("worker-root-mismatch", {1234}, "root-identity")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                root = pathlib.Path(raw)
+                proc_root = root / "proc"
+                proc = proc_root / "1234"
+                runtime_root = root / "runtime"
+                runtime_root.mkdir()
+                executable = runtime_root / "virtiofsd"
+                executable.touch()
+                actual_workspace = root / "workspace"
+                actual_workspace.mkdir()
+                wrong_root = root / "wrong-root"
+                wrong_root.mkdir()
+                if members:
+                    proc.mkdir(parents=True)
+                    if mode == "candidate-absent":
+                        (proc / "cmdline").write_bytes(b"not-the-daemon\0")
+                    else:
+                        (proc / "cmdline").write_bytes(b"virtiofsd\0--expected\0")
+                        (proc / "status").write_text("", encoding="utf-8")
+                        (proc / "environ").write_bytes(b"")
+                        (proc / "root").symlink_to(wrong_root)
+                        (proc / "exe").symlink_to(executable)
+
+                workspace_identity = actual_workspace.stat()
+                patches = (
+                    mock.patch.object(workspace.os, "geteuid", return_value=0),
+                    mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
+                    mock.patch.object(workspace, "_private_service_account", return_value=service),
+                    mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
+                    mock.patch.object(workspace, "workspace_identity_maps", return_value=
+                                      SimpleNamespace(uid_map="0 1000 1", gid_map="0 1000 1")),
+                    mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout=properties, stderr="")),
+                    mock.patch.object(workspace, "PROC_ROOT", proc_root),
+                    mock.patch.object(workspace, "RUNTIME_ROOT", runtime_root),
+                    mock.patch.object(workspace, "RUNTIME_VIRTIOFSD", executable),
+                    mock.patch.object(workspace, "build_virtiofsd_argv", return_value=expected_argv),
+                    mock.patch.object(workspace, "_cgroup_members", return_value=members),
+                    mock.patch.object(workspace.time, "monotonic", side_effect=[0.0, 0.1, 9.0]),
+                    mock.patch.object(workspace.time, "sleep"),
+                )
+                with contextlib.ExitStack() as stack:
+                    for patcher in patches:
+                        stack.enter_context(patcher)
+                    with self.assertRaises(workspace.Refused) as refused:
+                        workspace.workspace_ready(
+                            unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                            service_name="profile-workspace", owner_uid=1000,
+                            device=workspace_identity.st_dev, inode=workspace_identity.st_ino)
+
+                message = str(refused.exception)
+                self.assertIn(f"role=worker predicate={expected_predicate}", message)
+                self.assertIn("remaining_predicates_unchecked=", message)
+                self.assertNotIn(raw, message)
+                self.assertNotIn("virtiofsd", message)
+
+    def test_accept_loop_journal_outcomes_require_exact_pid_invocation_and_marker(self):
+        invocation = "a" * 32
+        stale_invocation = "b" * 32
+        message = "INFO virtiofsd: Waiting for vhost-user socket connection..."
+
+        def journal_entry(record_invocation=invocation, pid="1234", record_message=message):
+            return json.dumps({"_SYSTEMD_INVOCATION_ID": record_invocation,
+                               "_PID": pid, "MESSAGE": record_message})
+
+        cases = (
+            ([journal_entry()], "matched", True),
+            ([journal_entry(pid="4321")], "worker-pid-mismatch", False),
+            ([journal_entry(record_invocation=stale_invocation)], "stale-invocation", False),
+            ([], "marker-absent", False),
+            ([journal_entry(record_message="startup began")], "marker-absent", False),
+        )
+        for lines, expected, accepted in cases:
+            with self.subTest(expected=expected), mock.patch.object(
+                    workspace.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout="\n".join(lines), stderr="")):
+                self.assertEqual(workspace._accept_loop_log_result(
+                    "test.service", invocation, 1234), (expected, "none"))
+            with self.subTest(wrapper=expected), mock.patch.object(
+                    workspace.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout="\n".join(lines), stderr="")):
+                self.assertEqual(workspace._accept_loop_log(
+                    "test.service", invocation, 1234), accepted)
+
+    def test_unit_property_query_exception_has_fixed_evidence_and_remains_immediate(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        service = SimpleNamespace(pw_uid=901, pw_gid=902)
+        with (mock.patch.object(workspace.os, "geteuid", return_value=0),
+              mock.patch.object(workspace.pwd, "getpwuid", return_value=owner),
+              mock.patch.object(workspace, "_private_service_account", return_value=service),
+              mock.patch.object(workspace.os, "getgrouplist", return_value=[1000]),
+              mock.patch.object(workspace, "workspace_identity_maps"),
+              mock.patch.object(workspace.subprocess, "run",
+                                side_effect=subprocess.TimeoutExpired("systemctl", 5))):
+            with self.assertRaises(workspace.Refused) as refused:
+                workspace.workspace_ready(
+                    unit="test.service", service_name="profile-workspace", owner_uid=1000,
+                    device=1, inode=2)
+        self.assertIn("role=unit predicate=unit-properties state=unavailable", str(refused.exception))
+        self.assertIn("errno_class=timeout", str(refused.exception))
+        self.assertNotIn("systemctl", str(refused.exception))
+
+    def test_transient_parent_snapshot_error_retries_until_the_existing_success_path(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw)
+            parent_cmdline = layout.proc_root / str(layout.parent_pid) / "cmdline"
+            real_read_bytes = pathlib.Path.read_bytes
+            parent_reads = 0
+
+            def read_parent_with_one_transient_error(path):
+                nonlocal parent_reads
+                if path == parent_cmdline:
+                    parent_reads += 1
+                    if parent_reads == 2:
+                        raise OSError(errno.EACCES, "synthetic transient access error")
+                return real_read_bytes(path)
+
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1, 0.2],
+                journal=("matched", "none"))
+            patches.append(mock.patch.object(
+                pathlib.Path, "read_bytes", new=read_parent_with_one_transient_error))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                journal_mock = workspace._accept_loop_log_result
+                workspace.workspace_ready(
+                    unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                    service_name="profile-workspace", owner_uid=1000,
+                    device=layout.actual_workspace.stat().st_dev,
+                    inode=layout.actual_workspace.stat().st_ino)
+            self.assertGreaterEqual(parent_reads, 4)
+            self.assertEqual(journal_mock.call_count, 2)
+
+    def test_persistent_parent_snapshot_error_reports_only_fixed_latest_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw)
+            parent_cmdline = layout.proc_root / str(layout.parent_pid) / "cmdline"
+            real_read_bytes = pathlib.Path.read_bytes
+            parent_reads = 0
+
+            def fail_parent_snapshot_reads(path):
+                nonlocal parent_reads
+                if path == parent_cmdline:
+                    parent_reads += 1
+                    if parent_reads % 2 == 0:
+                        raise OSError(errno.EACCES, "synthetic access failure")
+                return real_read_bytes(path)
+
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1, 0.2, 9.0], journal=("matched", "none"))
+            patches.append(mock.patch.object(
+                pathlib.Path, "read_bytes", new=fail_parent_snapshot_reads))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino)
+            message = str(refused.exception)
+            self.assertIn("role=parent predicate=parent-process state=unavailable", message)
+            self.assertIn("errno_class=permission", message)
+            self.assertGreaterEqual(parent_reads, 4)
+            self.assertNotIn(raw, message)
+
+    def test_transient_journal_query_error_retries_until_the_exact_marker_matches(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw)
+            journal_queries = 0
+
+            def run_query(argv, **kwargs):
+                nonlocal journal_queries
+                if argv[0] == "/usr/bin/systemctl":
+                    return subprocess.CompletedProcess(argv, 0, layout.properties, "")
+                if argv[0] == "/usr/bin/journalctl":
+                    journal_queries += 1
+                    if journal_queries == 1:
+                        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                    record = {
+                        "_PID": "1234", "_SYSTEMD_INVOCATION_ID": "a" * 32,
+                        "MESSAGE": "INFO virtiofsd: Waiting for vhost-user socket connection...",
+                    }
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(record), "")
+                raise AssertionError("unexpected readiness command")
+
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1, 0.2], journal=[],
+                patch_command=False, patch_journal=False)
+            patches.append(mock.patch.object(workspace.subprocess, "run",
+                                             side_effect=run_query))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                workspace.workspace_ready(
+                    unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                    service_name="profile-workspace", owner_uid=1000,
+                    device=layout.actual_workspace.stat().st_dev,
+                    inode=layout.actual_workspace.stat().st_ino)
+            self.assertEqual(journal_queries, 2)
+
+    def test_final_evidence_tracks_a_disappeared_candidate_not_its_old_failure(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw, wrong_root_pids=(1234,))
+            patches = self.native_patches(
+                layout, members=[{1234}, set()], monotonic=[0.0, 0.1, 0.2, 9.0],
+                journal=("matched", "none"))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino)
+            message = str(refused.exception)
+            self.assertIn("role=worker predicate=process-absent state=absent", message)
+            self.assertNotIn("predicate=root-identity", message)
+            self.assertNotIn(raw, message)
+
+    def test_final_evidence_reports_a_current_ambiguous_scan(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(
+                raw, worker_pids=(1234, 2345, 3456), wrong_root_pids=(1234,))
+            patches = self.native_patches(
+                layout, members=[{1234}, {2345, 3456, layout.parent_pid}],
+                monotonic=[0.0, 0.1, 0.2, 9.0], journal=("matched", "none"))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino)
+            message = str(refused.exception)
+            self.assertIn("role=worker predicate=worker-count state=ambiguous", message)
+            self.assertNotIn("predicate=root-identity", message)
+            self.assertNotIn(raw, message)
+
+    def test_journal_absence_evidence_uses_journal_role(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw)
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1, 9.0], journal=("marker-absent", "none"))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino)
+            self.assertIn(
+                "role=journal predicate=journal-pid-invocation state=marker-absent",
+                str(refused.exception))
+
+    def test_parent_stat_failure_has_safe_diagnostic_and_keeps_its_original_immediate_behavior(self):
+        with tempfile.TemporaryDirectory() as raw:
+            layout = native_readiness_fixture(raw, omit_worker_stat=True)
+            patches = self.native_patches(
+                layout, members={*layout.worker_pids, layout.parent_pid},
+                monotonic=[0.0, 0.1], journal=("matched", "none"),
+                patch_parent_pid=False)
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(workspace.Refused) as refused:
+                    workspace.workspace_ready(
+                        unit="little-mester-vm-profile-012345abcdef-workspace.service",
+                        service_name="profile-workspace", owner_uid=1000,
+                        device=layout.actual_workspace.stat().st_dev,
+                        inode=layout.actual_workspace.stat().st_ino)
+            message = str(refused.exception)
+            self.assertIn("role=parent predicate=parent-process state=unavailable", message)
+            self.assertIn("errno_class=process-gone", message)
+            self.assertNotIn(raw, message)
 
 
 class WorkspaceAbortedNativeAdapterTests(unittest.TestCase):

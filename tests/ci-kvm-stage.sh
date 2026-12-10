@@ -54,18 +54,58 @@ readonly image_sha256='28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53
 readonly guest_disk_gib=24
 readonly guest_disk_bytes=$((guest_disk_gib * 1024 * 1024 * 1024))
 
+report_reboot_observer_evidence() {
+  local serial_path=${serial_log:-}
+  local setup_status=${reboot_observer_setup_status:-not-observed}
+  local -a report_args
+  case "$setup_status" in
+    ready|daemon-reload-failed|enable-failed|not-observed|unavailable) ;;
+    *) setup_status=not-observed ;;
+  esac
+  report_args=(--report-reboot-observer --setup-status "$setup_status")
+  if [[ -n "${restart_serial_offset:-}" ]]; then
+    report_args+=(--offset "$restart_serial_offset")
+  fi
+  if [[ -z "$serial_path" ]]; then
+    printf 'KVM_GUEST_REBOOT_OBSERVER_SETUP status=%s\n' "$setup_status"
+    if [[ -n "${restart_serial_offset:-}" ]]; then
+      printf '%s\n' 'KVM_GUEST_REBOOT_SAMPLE state=unavailable'
+    else
+      printf '%s\n' 'KVM_GUEST_REBOOT_SAMPLE state=not-started'
+    fi
+    return 0
+  fi
+  python3 -I "$repo_root/tests/ci-kvm-readiness.py" \
+    --input "$serial_path" "${report_args[@]}"
+}
+
+capture_reboot_observer_setup_status() {
+  reboot_observer_setup_status="$(python3 -I "$repo_root/tests/ci-kvm-readiness.py" \
+    --capture-reboot-observer-setup --input "$serial_log")"
+  case "$reboot_observer_setup_status" in
+    ready|daemon-reload-failed|enable-failed|not-observed|unavailable) ;;
+    *) reboot_observer_setup_status=unavailable ;;
+  esac
+}
+
 fail() {
   printf 'KVM_TRIAL_FAIL: %s\n' "$1" >&2
   [[ -z "${stage_name:-}" ]] || printf 'KVM_TRIAL_FAILURE_DETAIL stage=%s\n' "$stage_name" >&2
-  if [[ -n "${tmp:-}" && -s "$tmp/readiness.log" ]]; then
+  if [[ "${requested_stage:-}" == restricted-reboot-egress-persistence ]]; then
+    printf '%s\n' 'KVM_RESTART_READINESS_SOURCE source=restart-readiness.raw current_stage=true' >&2
+    if [[ -n "${last_ssh_class:-}" && -n "${last_ssh_rc:-}" ]]; then
+      printf 'KVM_RESTART_SSH_FAILURE exit=%s class=%s\n' \
+        "$last_ssh_rc" "$last_ssh_class" >&2
+    fi
+  elif [[ -n "${active_readiness_file:-}" && -s "$active_readiness_file" ]]; then
     printf '%s\n' '--- last bounded guest SSH/readiness probe ---' >&2
-    tail -n 12 "$tmp/readiness.log" \
+    tail -n 12 "$active_readiness_file" \
       | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
-    if grep -Eqi 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed' "$tmp/readiness.log"; then
+    if grep -Eqi 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed' "$active_readiness_file"; then
       printf '%s\n' 'KVM_SSH_FAILURE_CLASS=host-key-verification' >&2
-    elif grep -Eqi 'Permission denied|no mutual signature|no matching .* found' "$tmp/readiness.log"; then
+    elif grep -Eqi 'Permission denied|no mutual signature|no matching .* found' "$active_readiness_file"; then
       printf '%s\n' 'KVM_SSH_FAILURE_CLASS=authentication-or-ssh-negotiation' >&2
-    elif grep -Eqi 'kex_exchange_identification.*(reset|closed)|Connection refused|Connection reset by peer' "$tmp/readiness.log"; then
+    elif grep -Eqi 'kex_exchange_identification.*(reset|closed)|Connection refused|Connection reset by peer' "$active_readiness_file"; then
       if [[ -n "${serial_log:-}" ]] && grep -aq 'KVM_GUEST_SSH_HOSTKEY_PINNED source=qemu-serial-cloud-init' "$serial_log"; then
         printf '%s\n' 'KVM_SSH_FAILURE_CLASS=pre-identification-transport-reset guest_hostkey=serial-pinned inspect_socket-activation-or-qemu-hostfwd' >&2
       else
@@ -73,7 +113,10 @@ fail() {
       fi
     fi
   fi
-  if [[ -n "${serial_log:-}" && -f "$serial_log" ]]; then
+  if [[ "${requested_stage:-}" == restricted-reboot-egress-persistence ]]; then
+    printf '%s\n' '--- bounded restricted-reboot guest samples ---' >&2
+    report_reboot_observer_evidence >&2 || true
+  elif [[ -n "${serial_log:-}" && -f "$serial_log" ]]; then
     printf '%s\n' '--- bounded SSH/provisioning serial markers ---' >&2
     grep -aE 'KVM_GUEST_(SSH|PROVISION)' "$serial_log" | tail -n 24 \
       | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
@@ -146,33 +189,43 @@ signal_owned_process() {
 
 report_kvm_progress() {
   local phase=$1 deadline=$2 ssh_rc=$3 ssh_class=${4:-not-classified}
-  local now serial_bytes readiness_detail guest_stage
+  local now serial_bytes readiness_detail guest_stage probe_source
   now=$SECONDS
   (( now >= next_progress )) || return 0
   next_progress=$((now + 15))
   serial_bytes=0
   [[ -f "$serial_log" ]] && serial_bytes="$(wc -c <"$serial_log")"
-  printf 'KVM_PROGRESS phase=%s elapsed=%ss remaining=%ss qemu_state=%s last_ssh_rc=%s ssh_class=%s serial_bytes=%s\n' \
+  probe_source=initial-readiness
+  [[ "$phase" != restricted-reboot-readiness ]] || probe_source=restart-readiness.raw
+  printf 'KVM_PROGRESS phase=%s elapsed=%ss remaining=%ss qemu_state=%s last_ssh_rc=%s ssh_class=%s probe_source=%s serial_bytes=%s\n' \
     "$phase" "$((now - qemu_started))" "$((deadline - now))" \
-    "$(process_state "$qemu_pid")" "$ssh_rc" "$ssh_class" "$serial_bytes"
-  if [[ -s "$tmp/readiness.log" ]]; then
-    readiness_detail="$(tail -n 3 "$tmp/readiness.log" | tr '\n' ' ' | cut -c1-300 \
+    "$(process_state "$qemu_pid")" "$ssh_rc" "$ssh_class" "$probe_source" "$serial_bytes"
+  if [[ "$phase" != restricted-reboot-readiness \
+        && -n "${active_readiness_file:-}" && -s "$active_readiness_file" ]]; then
+    readiness_detail="$(tail -n 3 "$active_readiness_file" | tr '\n' ' ' | cut -c1-300 \
       | python3 -I "$reporting_helper" sanitize 1024)"
     [[ -n "$readiness_detail" ]] && printf 'KVM_PROGRESS detail=%s\n' "$readiness_detail"
   fi
   guest_stage='not-started'
-  if [[ -s "$serial_log" ]]; then
+  if [[ "$phase" == restricted-reboot-readiness ]]; then
+    guest_stage='reboot-observer'
+  elif [[ -s "$serial_log" ]]; then
     guest_stage="$(grep -aE 'KVM_GUEST_PROVISION_STAGE event=START name=[a-z0-9-]+' "$serial_log" \
       | tail -n 1 | sed -E 's/.*name=([a-z0-9-]+).*/\1/' || true)"
     [[ -n "$guest_stage" ]] || guest_stage='not-started'
   fi
   stage_progress "phase=$phase" "elapsed_seconds=$((now - qemu_started))" \
     "remaining_seconds=$((deadline - now))" "qemu_state=$(process_state "$qemu_pid")" \
-    "last_ssh_rc=$ssh_rc" "ssh_class=$ssh_class" "serial_bytes=$serial_bytes" \
+    "last_ssh_rc=$ssh_rc" "ssh_class=$ssh_class" "probe_source=$probe_source" \
+    "serial_bytes=$serial_bytes" \
     "guest_stage=$guest_stage"
   if (( now >= next_serial_tail )); then
     next_serial_tail=$((now + 30))
-    if [[ -s "$serial_log" ]]; then
+    if [[ "$phase" == restricted-reboot-readiness \
+          && -n "${restart_serial_offset:-}" ]]; then
+      printf '%s\n' 'KVM_PROGRESS restricted-reboot-guest-samples:'
+      report_reboot_observer_evidence || true
+    elif [[ "$phase" != restricted-reboot-readiness && -s "$serial_log" ]]; then
       printf '%s\n' 'KVM_PROGRESS guest-serial-tail:'
       tail -n 5 "$serial_log" | python3 -I "$reporting_helper" sanitize 4096 || true
     fi
@@ -181,6 +234,24 @@ report_kvm_progress() {
 
 owner_call() {
   python3 -I "$owner_helper" "$1" "${state_args[@]}"
+}
+
+report_qemu_host_forward_listener() {
+  local identity=verified listener_rc=0 listener_output listener_class
+  if ! qemu_identity_matches; then
+    identity=unverified
+    listener_class=forward-not-checked
+  else
+    listener_output="$(timeout --signal=TERM --kill-after=1 2 /usr/bin/ss \
+      -H -lntp "sport = :$port" 2>/dev/null | sed -n '1,16p' | cut -c1-1024)" \
+      || listener_rc=$?
+    listener_class="$(printf '%s\n' "$listener_output" \
+      | python3 -I "$repo_root/tests/ci-kvm-readiness.py" \
+        --classify-forward-listener --qemu-pid "$qemu_pid" --port "$port" \
+        --exit-status "$listener_rc")" || listener_class=forward-diagnostic-unavailable
+  fi
+  printf 'KVM_RESTART_QEMU_HOST_FORWARD class=%s qemu_identity=%s\n' \
+    "$listener_class" "$identity" >&2
 }
 
 owner_shutdown() {
@@ -579,6 +650,16 @@ opencode_readiness = root / "lib/vm/opencode-readiness.sh"
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-readiness", "owner": "root:root",
               "permissions": "0755", "encoding": "b64",
               "content": base64.b64encode(opencode_readiness.read_bytes()).decode("ascii")})
+reboot_sample = root / "tests/ci-kvm-reboot-network-sample.sh"
+reboot_sample_unit = root / "tests/ci-kvm-reboot-network-sample.service"
+files.extend((
+    {"path": "/usr/local/libexec/lm-ci-kvm-reboot-network-sample",
+     "owner": "root:root", "permissions": "0755", "encoding": "b64",
+     "content": base64.b64encode(reboot_sample.read_bytes()).decode("ascii")},
+    {"path": "/etc/systemd/system/lm-ci-kvm-reboot-network-sample.service",
+     "owner": "root:root", "permissions": "0644", "encoding": "b64",
+     "content": base64.b64encode(reboot_sample_unit.read_bytes()).decode("ascii")},
+))
 opencode_config_check = root / "tests/ci-opencode-config-check.py"
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-config-check", "owner": "root:root",
               "permissions": "0755", "encoding": "b64",
@@ -702,6 +783,13 @@ printf 'KVM_GUEST_SSH_SOCKET state=ready address=nonloopback-ipv4 port=22\n'
 printf 'KVM_GUEST_PROVISION_STAGE event=END name=ssh-service-listener-setup elapsed_s=%s\n' "$((SECONDS - ssh_stage_started))"
 current_provision_stage=''
 storage_report after-packages
+reboot_observer_setup_status=ready
+if ! systemctl daemon-reload >/dev/null 2>&1; then
+  reboot_observer_setup_status=daemon-reload-failed
+elif ! systemctl enable lm-ci-kvm-reboot-network-sample.service >/dev/null 2>&1; then
+  reboot_observer_setup_status=enable-failed
+fi
+printf 'KVM_GUEST_REBOOT_OBSERVER_SETUP status=%s\n' "$reboot_observer_setup_status"
 printf ready > /var/tmp/lm-kvm-trial-ready
 printf 'KVM_GUEST_PROVISION_DONE exit=0\n'
 '''
@@ -801,6 +889,7 @@ pin_guest_host_key_from_serial() {
 }
 
 ready=0
+active_readiness_file="$(ci_kvm_readiness_probe_path "$tmp" boot)"
 qemu_started=$SECONDS
 readiness_deadline=$((qemu_started + 900))
 stage_remaining=$((stage_deadline - SECONDS))
@@ -860,15 +949,15 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
     fi
   fi
   if [[ -s "$known_hosts" ]]; then
-    : >"$tmp/readiness.log"
+    : >"$active_readiness_file"
     if ssh_guest \
-        "$guest_readiness_command" "$attempt_timeout" "$tmp/readiness.log" >/dev/null; then
+        "$guest_readiness_command" "$attempt_timeout" "$active_readiness_file" >/dev/null; then
       ready=1
       break
     else
       last_ssh_rc=$?
       probe_result="$(python3 -I "$repo_root/tests/ci-kvm-cloud-init-status.py" \
-        --classify-probe "$last_ssh_rc" "$tmp/readiness.log")" \
+        --classify-probe "$last_ssh_rc" "$active_readiness_file")" \
         || fail 'could not classify the bounded guest readiness result'
       case "$probe_result" in
         CLOUD_INIT_FAILED)
@@ -984,6 +1073,7 @@ PY
 # to be recreated; the session/workspace files remain on the persistent disk.
 run_persistence_flush
 run_persistence_proof pre-reboot "$persist_mount_sha256"
+capture_reboot_observer_setup_status
 stop_owned_qemu || fail 'test-owned QEMU did not stop or could not be reaped; preserving its artifacts'
 verify_overlay_identity || fail 'disposable guest disk identity changed before restricted reboot'
 [[ "$(sha256sum "$known_hosts" | awk '{print $1}')" == "$known_hosts_sha256" ]] \
@@ -992,6 +1082,7 @@ owner_call restart-restricted >/dev/null \
   || fail 'lifecycle owner could not restart the same overlay in restricted mode'
 expected_qemu_mode='restricted-restart'
 capture_qemu_identity || fail 'could not prove ownership of the restricted-boot QEMU process'
+restart_serial_offset=0
 [[ "$(sha256sum "$known_hosts" | awk '{print $1}')" == "$known_hosts_sha256" ]] \
   || fail 'pinned guest host identity changed while restarting restricted QEMU'
 ready=0
@@ -1002,6 +1093,8 @@ next_progress=$((SECONDS + 15))
 next_serial_tail=$((SECONDS + 30))
 last_ssh_rc=not-attempted
 last_ssh_class=not-attempted
+active_readiness_file="$(ci_kvm_readiness_probe_path "$tmp" "$requested_stage")"
+: >"$active_readiness_file"
 restart_readiness_command="$(ci_kvm_restart_readiness_command "$guest_boot_id")"
 while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   qemu_identity_matches || fail 'test-owned QEMU process exited or changed identity during persistent-disk reboot'
@@ -1016,13 +1109,13 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   (( remaining < attempt_timeout )) && attempt_timeout=$remaining
   # shellcheck disable=SC2016
   if ssh_guest "$restart_readiness_command" "$attempt_timeout" \
-      "$tmp/restart-readiness.raw"; then
+      "$active_readiness_file"; then
     last_ssh_rc=0
   else
     last_ssh_rc=$?
   fi
-  last_ssh_class="$(python3 tests/ci-kvm-readiness.py --exit-status "$last_ssh_rc" \
-    --input "$tmp/restart-readiness.raw")"
+  last_ssh_class="$(python3 -I "$repo_root/tests/ci-kvm-readiness.py" \
+    --exit-status "$last_ssh_rc" --input "$active_readiness_file")"
   if [[ "$last_ssh_class" == ready ]]; then
     ready=1
     break
@@ -1036,7 +1129,9 @@ while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   (( remaining > 0 )) && sleep 1
 done
 [[ "$ready" == 1 ]] || {
-  printf 'KVM_RESTART_SSH_READINESS_FAILURE class=%s exit=%s\n' "$last_ssh_class" "$last_ssh_rc" >&2
+  printf 'KVM_RESTART_SSH_READINESS_FAILURE class=%s exit=%s source=restart-readiness.raw\n' \
+    "$last_ssh_class" "$last_ssh_rc" >&2
+  report_qemu_host_forward_listener
   fail "restricted reboot did not become SSH-ready within 60s (last ssh status: $last_ssh_rc)"
 }
 run_persistence_proof post-reboot "$persist_mount_sha256"
