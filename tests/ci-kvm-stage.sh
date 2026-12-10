@@ -561,6 +561,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$key"
 chmod 0600 "$known_hosts"
 LM_CI_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" \
 LM_CI_PUBLIC_KEY="$(<"$key.pub")" \
+LM_CI_NETWORK_CONFIG="$tmp/network-config" \
 python3 - <<'PY' >"$tmp/user-data"
 import base64, importlib.util, json, os, pathlib
 root = pathlib.Path(os.environ["LM_CI_REPO"])
@@ -704,22 +705,24 @@ storage_report after-packages
 printf ready > /var/tmp/lm-kvm-trial-ready
 printf 'KVM_GUEST_PROVISION_DONE exit=0\n'
 '''
-config = {
+network = {
     # QEMU's restricted restart intentionally has no external egress. Keep the
     # test NIC on IPv4 DHCP and do not wait for DHCPv6/router advertisements;
     # the separate SSH readiness probe remains the guest reachability gate.
-    "network": {
-        "version": 2,
-        "renderer": "networkd",
-        "ethernets": {
-            "qemu-virtio": {
-                "match": {"driver": "virtio_net"},
-                "dhcp4": True,
-                "dhcp6": False,
-                "accept-ra": False,
-            },
+    "version": 2,
+    "renderer": "networkd",
+    "ethernets": {
+        "qemu-virtio": {
+            "match": {"driver": "virtio_net"},
+            "dhcp4": True,
+            "dhcp6": False,
+            "accept-ra": False,
         },
     },
+}
+pathlib.Path(os.environ["LM_CI_NETWORK_CONFIG"]).write_text(
+    json.dumps(network, separators=(",", ":")) + "\n", encoding="utf-8")
+config = {
     "ssh_pwauth": False,
     "disable_root": True,
     "ssh_deletekeys": True,
@@ -741,7 +744,7 @@ instance-id: little-mester-hosted-kvm-trial
 local-hostname: little-mester-kvm-trial
 EOF
 genisoimage -quiet -output "$seed" -volid cidata -joliet -rock \
-  "$tmp/user-data" "$tmp/meta-data"
+  "$tmp/user-data" "$tmp/meta-data" "$tmp/network-config"
 base_virtual_bytes="$(qemu-img info --output=json "$image" | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])')"
 [[ "$base_virtual_bytes" =~ ^[0-9]+$ ]] || fail 'pinned guest image reported an invalid virtual capacity'
 (( base_virtual_bytes > 0 && base_virtual_bytes < guest_disk_bytes )) \

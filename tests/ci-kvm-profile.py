@@ -1746,6 +1746,24 @@ def profile_workspace_socket_evidence(instance) -> dict[str, object]:
     return evidence
 
 
+def verify_profile_workspace_socket_metadata(
+        socket_metadata: object, *, owner_uid: int, vm_gid: int, control_gid: int) -> None:
+    """Require the production root-controlled runtime directory and assigned socket."""
+    if not isinstance(socket_metadata, dict):
+        raise TypeError(f"workspace socket metadata is malformed: {socket_metadata}")
+    for label, expected_type, expected_uid, expected_gid, expected_mode in (
+        ("directory", "directory", 0, control_gid, "0750"),
+        ("socket", "socket", owner_uid, vm_gid, "0660"),
+    ):
+        item = socket_metadata.get(label)
+        require(isinstance(item, dict)
+                and item.get("type") == expected_type
+                and item.get("uid") == expected_uid
+                and item.get("gid") == expected_gid
+                and item.get("permissions") == expected_mode,
+                f"workspace {label} metadata differs from its fixed identity: {item}")
+
+
 def verify_profile_workspace_service(
         instance, owner_uid: int, workspace_path: pathlib.Path) -> dict[str, object]:
     unit_name = instance.workspace_unit
@@ -1860,17 +1878,9 @@ def verify_profile_workspace_service(
             "retained proc descriptor is not tied to this daemon's namespaces")
     socket_metadata = profile_workspace_socket_evidence(instance)
     vm_gid = pwd.getpwnam(instance.vm_user).pw_gid
-    for label, expected_type, expected_uid, expected_gid, expected_mode in (
-        ("directory", "directory", owner_uid, vm_gid, "2710"),
-        ("socket", "socket", owner_uid, vm_gid, "0660"),
-    ):
-        item = socket_metadata.get(label)
-        require(isinstance(item, dict)
-                and item.get("type") == expected_type
-                and item.get("uid") == expected_uid
-                and item.get("gid") == expected_gid
-                and item.get("permissions") == expected_mode,
-                f"workspace {label} metadata differs from its fixed identity: {item}")
+    verify_profile_workspace_socket_metadata(
+        socket_metadata, owner_uid=owner_uid, vm_gid=vm_gid,
+        control_gid=grp.getgrnam("lm-vm-control").gr_gid)
     pid_file = socket_metadata.get("pid_file")
     require(pid_file is None, "FD-based workspace daemon unexpectedly created a PID sidecar")
     return {**evidence, "proc_exposure": proc_exposure,

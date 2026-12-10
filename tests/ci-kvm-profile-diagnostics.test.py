@@ -20,7 +20,6 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
     "ci_kvm_profile_diagnostics", ROOT / "tests/ci-kvm-profile.py")
@@ -1902,6 +1901,52 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
                                 return_value=SimpleNamespace(pw_name="lm-vm")),
               self.assertRaisesRegex(RuntimeError, "singleton service account")):
             PROFILE.verify_profile_host_preparation()
+
+
+class ProfileWorkspaceSocketMetadataTests(unittest.TestCase):
+    OWNER_UID = 1234
+    VM_GID = 2345
+    CONTROL_GID = 3456
+
+    def metadata(self):
+        return {
+            "directory": {
+                "type": "directory", "uid": 0, "gid": self.CONTROL_GID,
+                "permissions": "0750",
+            },
+            "socket": {
+                "type": "socket", "uid": self.OWNER_UID, "gid": self.VM_GID,
+                "permissions": "0660",
+            },
+        }
+
+    def verify(self, metadata):
+        PROFILE.verify_profile_workspace_socket_metadata(
+            metadata, owner_uid=self.OWNER_UID, vm_gid=self.VM_GID,
+            control_gid=self.CONTROL_GID)
+
+    def test_accepts_root_controlled_directory_and_assigned_socket(self):
+        self.verify(self.metadata())
+
+    def test_rejects_wrong_and_legacy_directory_or_socket_metadata(self):
+        cases = (
+            ("directory type", "directory", "type", "symlink"),
+            ("directory owner", "directory", "uid", self.OWNER_UID),
+            ("directory group", "directory", "gid", self.VM_GID),
+            ("legacy directory mode", "directory", "permissions", "2710"),
+            ("directory mode", "directory", "permissions", "0700"),
+            ("socket type", "socket", "type", "regular"),
+            ("socket owner", "socket", "uid", 0),
+            ("socket group", "socket", "gid", self.CONTROL_GID),
+            ("socket mode", "socket", "permissions", "0666"),
+        )
+        for label, object_name, field, wrong_value in cases:
+            with self.subTest(metadata=label):
+                evidence = self.metadata()
+                evidence[object_name][field] = wrong_value
+                with self.assertRaisesRegex(
+                        RuntimeError, f"workspace {object_name} metadata differs"):
+                    self.verify(evidence)
 
 
 class ProfileCleanupTests(unittest.TestCase):

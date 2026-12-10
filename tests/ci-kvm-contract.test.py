@@ -3,20 +3,20 @@
 
 from __future__ import annotations
 
-import os
-import ast
 import hashlib
+import importlib.util
+import json
+import os
 import pathlib
 import pwd
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-import importlib.util
-
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests/ci-kvm-contract.sh"
@@ -48,16 +48,32 @@ class HostedKvmCommandTests(unittest.TestCase):
         self.assertIn("PRODUCTION_SYSTEMD_VM_UNIT=NOT_RUN", probe)
         self.assertIn("Probe shared QEMU builder with bounded disposable KVM launch", workflow)
 
-    def test_generated_nocloud_seed_has_ipv4_dhcp_and_no_ipv6_autoconfiguration(self):
+    def test_generated_nocloud_seed_separates_cloud_and_network_config(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
-        seed_source = stage.split("config = {", 1)[1].split(
-            '\nprint("#cloud-config', 1)[0]
-        parsed = ast.parse("config = {" + seed_source, mode="exec")
-        config = parsed.body[0].value
-        network_node = next(
-            value for key, value in zip(config.keys, config.values)
-            if isinstance(key, ast.Constant) and key.value == "network")
-        network = ast.literal_eval(network_node)
+        generator_start = 'python3 - <<\'PY\' >"$tmp/user-data"\n'
+        generator_end = '\nPY\ncat >"$tmp/meta-data"'
+        generator = stage.split(generator_start, 1)[1].split(generator_end, 1)[0]
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-nocloud-seed-") as temporary:
+            network_path = pathlib.Path(temporary) / "network-config"
+            environment = {
+                "LM_CI_REPO": str(ROOT),
+                "LM_CI_PUBLIC_KEY": (
+                    "ssh-ed25519 "
+                    "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+                    "synthetic-ci-schema-test"),
+                "LM_CI_NETWORK_CONFIG": str(network_path),
+            }
+            generated = subprocess.run(
+                [sys.executable, "-I", "-c", generator], cwd=ROOT, env=environment,
+                capture_output=True, text=True, timeout=10, check=True)
+            self.assertTrue(generated.stdout.startswith("#cloud-config\n"))
+            user_data = json.loads(generated.stdout.split("\n", 1)[1])
+            network = json.loads(network_path.read_text(encoding="utf-8"))
+
+        self.assertNotIn("network", user_data)
+        self.assertEqual(user_data["users"][0]["ssh_authorized_keys"],
+                         [environment["LM_CI_PUBLIC_KEY"]])
+        self.assertIn("runcmd", user_data)
         self.assertEqual(network["version"], 2)
         self.assertEqual(network["renderer"], "networkd")
         self.assertEqual(network["ethernets"], {
@@ -68,6 +84,11 @@ class HostedKvmCommandTests(unittest.TestCase):
                 "accept-ra": False,
             },
         })
+        iso_inputs = stage.split(
+            'genisoimage -quiet -output "$seed" -volid cidata -joliet -rock \\\n', 1)[1].split(
+                "\nbase_virtual_bytes", 1)[0]
+        for filename in ("user-data", "meta-data", "network-config"):
+            self.assertIn(f'"$tmp/{filename}"', iso_inputs)
 
     def test_boot_modes_share_loopback_forward_and_ssh_trust_options(self):
         command = f'''source {CONTRACT!s}
