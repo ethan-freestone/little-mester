@@ -102,8 +102,8 @@ def validate_context(state: dict, args: argparse.Namespace) -> None:
     prerequisites = {
         "boot": ("prepare",),
         "config-tmux": ("boot",),
-        "restricted-reboot-egress-persistence": ("config-tmux",),
-        "synthetic-oauth": ("restricted-reboot-egress-persistence",),
+        "restricted-reboot-persistence": ("config-tmux",),
+        "synthetic-oauth": ("restricted-reboot-persistence",),
     }
     for previous in prerequisites.get(getattr(args, "stage", ""), ()):
         result = state.get("stage_results", {}).get(previous)

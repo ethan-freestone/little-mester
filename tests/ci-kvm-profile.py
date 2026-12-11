@@ -1456,6 +1456,58 @@ def procfs_fd_directories_from_descriptors(paths):
 '''
 
 
+_PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER = r'''def proc_exposure(pid, proc_root):
+ views=[]
+ fd_directory=proc_root/str(pid)/"fd"
+ with os.scandir(fd_directory) as descriptors:
+  roots=procfs_fd_directories_from_descriptors(
+   fd_directory/entry.name for entry in descriptors)
+ mountinfo=(proc_root/str(pid)/"mountinfo").read_bytes()
+ if len(mountinfo)>1048576: raise SystemExit("workspace process mountinfo exceeds probe bound")
+ mount_ids={int(line.split(b" ",1)[0]) for line in mountinfo.splitlines()
+            if line and line.split(b" ",1)[0].isdigit()}
+ for descriptor_path,root_fd in roots:
+  try:
+   try: names=os.listdir(root_fd)
+   except OSError: names=[]
+   try: read_only=bool(os.fstatvfs(root_fd).f_flag & os.ST_RDONLY)
+   except OSError: read_only=None
+   number=int(pathlib.Path(descriptor_path).name)
+   identity=os.fstat(root_fd)
+   target_identity=os.stat(fd_directory/str(number))
+   if len(names)>512 or not names or any(not name.isdecimal() for name in names):
+    raise SystemExit("native proc FD directory entries are invalid or unbounded")
+   entries=sorted(int(name) for name in names)
+   try:
+    target=os.readlink(fd_directory/str(number))
+    target_kind=("proc-fd-directory" if re.fullmatch(
+     rf"/proc/(?:1|{pid})/fd(?: \(deleted\))?",target) else "other")
+   except OSError:
+    target_kind="unavailable"
+   try:
+    fdinfo=(proc_root/str(pid)/"fdinfo"/str(number)).read_bytes()
+    if len(fdinfo)>4096: raise SystemExit("workspace descriptor metadata exceeds probe bound")
+    mount_line=next(line for line in fdinfo.splitlines() if line.startswith(b"mnt_id:"))
+    mount_id=int(mount_line.split(b":",1)[1].strip())
+   except (OSError,StopIteration,ValueError):
+    mount_id=None
+   views.append({"filesystem":"proc",
+                  "process_pid":pid,"descriptor":number,
+                  "entries":entries,
+                  "directory_identity":[identity.st_dev,identity.st_ino],
+                  "target_identity":[target_identity.st_dev,target_identity.st_ino],
+                  "descriptor_identity_matches":(
+                   identity.st_dev==target_identity.st_dev
+                   and identity.st_ino==target_identity.st_ino),
+                  "descriptor_target_kind":target_kind,"mount_id":mount_id,
+                  "mount_id_visible":(mount_id in mount_ids if mount_id is not None else None),
+                  "read_only":read_only})
+  finally:
+   os.close(root_fd)
+ return {"descriptor_views":views}
+'''
+
+
 _PROFILE_WORKSPACE_NSENTER = _PROFILE_PROCFS_DESCRIPTOR_HELPER + r'''import errno,json,os,stat,sys
 target=int(sys.argv[1]); peer_pid=int(sys.argv[2]); probe=sys.argv[3]
 runtime_device=int(sys.argv[4]); runtime_inode=int(sys.argv[5])
@@ -1755,7 +1807,7 @@ def profile_workspace_process_evidence(
             workspace_path = mapping.get("workspace", {}).get("path")
         except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
             workspace_path = None
-    script = _PROFILE_PROCFS_DESCRIPTOR_HELPER + r'''import errno,fcntl,json,os,pathlib,re,sys
+    script = (_PROFILE_PROCFS_DESCRIPTOR_HELPER + r'''import errno,fcntl,json,os,pathlib,re,sys
 pid=int(sys.argv[1]); group=sys.argv[2]; workspace=sys.argv[3]
 cg=pathlib.PurePosixPath(group)
 if not cg.is_absolute() or ".." in cg.parts: raise SystemExit("unsafe unit cgroup")
@@ -1763,55 +1815,7 @@ procs=pathlib.Path("/sys/fs/cgroup")/str(cg).lstrip("/")/"cgroup.procs"
 if not procs.is_file(): raise SystemExit("unit cgroup process list unavailable")
 pids=[int(x) for x in procs.read_text().split()]
 if not 1 <= len(pids) <= 128: raise SystemExit("unexpected unit process count")
-def proc_exposure(pid):
- views=[]
- fd_directory=pathlib.Path("/proc")/str(pid)/"fd"
- with os.scandir(fd_directory) as descriptors:
-  roots=procfs_fd_directories_from_descriptors(
-   fd_directory/entry.name for entry in descriptors)
- mountinfo=(pathlib.Path("/proc")/str(pid)/"mountinfo").read_bytes()
- if len(mountinfo)>1048576: raise SystemExit("workspace process mountinfo exceeds probe bound")
- mount_ids={int(line.split(b" ",1)[0]) for line in mountinfo.splitlines()
-            if line and line.split(b" ",1)[0].isdecimal()}
- for descriptor_path,root_fd in roots:
-  try:
-   try: names=os.listdir(root_fd)
-   except OSError: names=[]
-   try: read_only=bool(os.fstatvfs(root_fd).f_flag & os.ST_RDONLY)
-   except OSError: read_only=None
-   number=int(pathlib.Path(descriptor_path).name)
-   identity=os.fstat(root_fd)
-   target_identity=os.stat(fd_directory/str(number))
-   if len(names)>512 or not names or any(not name.isdecimal() for name in names):
-    raise SystemExit("native proc FD directory entries are invalid or unbounded")
-   entries=sorted(int(name) for name in names)
-   try:
-    target=os.readlink(fd_directory/str(number))
-    target_kind=("proc-fd-directory" if re.fullmatch(
-     rf"/proc/(?:1|{pid})/fd(?: \(deleted\))?",target) else "other")
-   except OSError:
-    target_kind="unavailable"
-   try:
-    fdinfo=(pathlib.Path("/proc")/str(pid)/"fdinfo"/str(number)).read_bytes()
-    if len(fdinfo)>4096: raise SystemExit("workspace descriptor metadata exceeds probe bound")
-    mount_line=next(line for line in fdinfo.splitlines() if line.startswith(b"mnt_id:"))
-    mount_id=int(mount_line.split(b":",1)[1].strip())
-   except (OSError,StopIteration,ValueError):
-    mount_id=None
-   views.append({"filesystem":"proc",
-                  "process_pid":pid,"descriptor":number,
-                  "entries":entries,
-                 "directory_identity":[identity.st_dev,identity.st_ino],
-                 "target_identity":[target_identity.st_dev,target_identity.st_ino],
-                 "descriptor_identity_matches":(
-                  identity.st_dev==target_identity.st_dev
-                  and identity.st_ino==target_identity.st_ino),
-                 "descriptor_target_kind":target_kind,"mount_id":mount_id,
-                 "mount_id_visible":(mount_id in mount_ids if mount_id is not None else None),
-                 "read_only":read_only})
-  finally:
-   os.close(root_fd)
- return {"descriptor_views":views}
+''' + _PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER + r'''
 def record(number):
  proc=pathlib.Path("/proc")/str(number)
  status={line.split(":",1)[0]:line.split(":",1)[1].strip()
@@ -1847,13 +1851,13 @@ for number in pids:
 main=next((item for item in members if item["pid"]==pid),None)
 daemons=[item for item in members if any(pathlib.Path(arg).name=="virtiofsd" for arg in item["argv"])]
 for daemon in daemons:
- daemon["proc_exposure"]=proc_exposure(daemon["pid"])
+ daemon["proc_exposure"]=proc_exposure(daemon["pid"],pathlib.Path("/proc"))
 workspace_id=None
 if workspace:
  info=os.stat(workspace); workspace_id=[info.st_dev,info.st_ino]
 print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace_id,
  "host_userns":os.readlink("/proc/self/ns/user")},
- sort_keys=True,separators=(",",":")))'''
+ sort_keys=True,separators=(",",":")))''')
     process_result = SINGLETON_CI.bounded_diagnostic_command(
         ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
          pid_text, unit.get("ControlGroup", ""), str(workspace_path or "")])

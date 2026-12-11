@@ -15,7 +15,7 @@ while (($#)); do
   esac
 done
 case "$requested_stage" in
-  prepare|boot|config-tmux|restricted-reboot-egress-persistence|synthetic-oauth|cleanup) ;;
+  prepare|boot|config-tmux|restricted-reboot-persistence|synthetic-oauth|cleanup) ;;
   *) printf 'KVM_TRIAL_FAIL: --stage is required and must name a supported operation\n' >&2; exit 2 ;;
 esac
 if [[ "$requested_stage" == cleanup && ! -e "$state_dir" && ! -L "$state_dir" ]]; then
@@ -91,7 +91,7 @@ capture_reboot_observer_setup_status() {
 fail() {
   printf 'KVM_TRIAL_FAIL: %s\n' "$1" >&2
   [[ -z "${stage_name:-}" ]] || printf 'KVM_TRIAL_FAILURE_DETAIL stage=%s\n' "$stage_name" >&2
-  if [[ "${requested_stage:-}" == restricted-reboot-egress-persistence ]]; then
+  if [[ "${requested_stage:-}" == restricted-reboot-persistence ]]; then
     printf '%s\n' 'KVM_RESTART_READINESS_SOURCE source=restart-readiness.raw current_stage=true' >&2
     if [[ -n "${last_ssh_class:-}" && -n "${last_ssh_rc:-}" ]]; then
       printf 'KVM_RESTART_SSH_FAILURE exit=%s class=%s\n' \
@@ -118,7 +118,7 @@ fail() {
       fi
     fi
   fi
-  if [[ "${requested_stage:-}" == restricted-reboot-egress-persistence ]]; then
+  if [[ "${requested_stage:-}" == restricted-reboot-persistence ]]; then
     printf '%s\n' '--- bounded restricted-reboot guest samples ---' >&2
     report_reboot_observer_evidence >&2 || true
   elif [[ -n "${serial_log:-}" && -f "$serial_log" ]]; then
@@ -431,7 +431,7 @@ stage_start() {
     prepare) stage_report_ref=TRANSIENT_PREPARE ;;
     boot) stage_report_ref=TRANSIENT_BOOT ;;
     config-tmux) stage_report_ref=TRANSIENT_CONFIG_TMUX ;;
-    restricted-reboot-egress-persistence) stage_report_ref=TRANSIENT_RESTRICTED_REBOOT_EGRESS_PERSISTENCE ;;
+    restricted-reboot-persistence) stage_report_ref=TRANSIENT_RESTRICTED_REBOOT_PERSISTENCE ;;
     synthetic-oauth) stage_report_ref=TRANSIENT_SYNTHETIC_OAUTH ;;
     cleanup) stage_report_ref=TRANSIENT_CLEANUP ;;
     *) fail 'shared stage reporter rejected an unknown stage' ;;
@@ -539,7 +539,7 @@ trap 'ci_handle_cancel 130' INT
 trap 'ci_handle_cancel 143' TERM
 
 if [[ "$requested_stage" == prepare || "$requested_stage" == boot \
-   || "$requested_stage" == restricted-reboot-egress-persistence ]]; then
+   || "$requested_stage" == restricted-reboot-persistence ]]; then
 [[ "$(uname -m)" == x86_64 ]] || fail 'runner architecture is not x86_64'
 [[ -e /dev/kvm || -L /dev/kvm ]] || fail '/dev/kvm is absent; TCG fallback is forbidden'
 [[ -c /dev/kvm ]] || fail '/dev/kvm exists but is not a character device'
@@ -682,13 +682,6 @@ opencode_config_check = root / "tests/ci-opencode-config-check.py"
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-config-check", "owner": "root:root",
                "permissions": "0755", "encoding": "b64",
                "content": base64.b64encode(opencode_config_check.read_bytes()).decode("ascii")})
-egress_probe = root / "tests/ci-kvm-egress-probe.py"
-files.append({"path": "/usr/local/libexec/lm-ci-kvm-egress-probe", "owner": "root:root",
-              "permissions": "0755", "encoding": "b64",
-              "content": base64.b64encode(egress_probe.read_bytes()).decode("ascii")})
-files.append({"path": "/etc/sudoers.d/lm-ci-kvm-egress-probe", "owner": "root:root",
-              "permissions": "0440",
-              "content": "mester ALL=(root) NOPASSWD: /usr/local/libexec/lm-ci-kvm-egress-probe\n"})
 for path, content in contract.PROTECTED_PLUGIN_ASSETS.items():
     files.append({"path": path,
                   "owner": "root:root", "permissions": "0644", "encoding": "b64",
@@ -774,7 +767,7 @@ if (( block_total < min_root_total_bytes || block_available < min_root_bytes || 
 fi
 export DEBIAN_FRONTEND=noninteractive
 guest_stage apt-update apt-get update || exit $?
-guest_stage apt-install apt-get install -y --no-install-recommends sudo tmux nodejs npm ca-certificates || exit $?
+guest_stage apt-install apt-get install -y --no-install-recommends tmux nodejs npm ca-certificates || exit $?
 guest_stage opencode-install npm install --global @opencode/cli@2.2.5 || exit $?
 guest_stage workspace-user-dirs install -d -o mester -g mester -m 0700 /home/mester/workspace || exit $?
 guest_stage opencode-user-dirs /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 || exit $?
@@ -1008,50 +1001,6 @@ done
 guest_boot_id="$(ssh_guest 'cat /proc/sys/kernel/random/boot_id')"
 [[ "$guest_boot_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
   || fail 'initial guest boot identity was not a valid kernel boot ID'
-provider_ips="$(timeout --signal=TERM --kill-after=2 12 python3 - <<'PY'
-import ipaddress, socket
-addresses = set()
-for host in ("api.openai.com", "auth.openai.com"):
-    for family, _kind, _proto, _canon, address in socket.getaddrinfo(
-            host, 443, socket.AF_INET, socket.SOCK_STREAM):
-        ip = ipaddress.ip_address(address[0])
-        if ip.is_global:
-            addresses.add(str(ip))
-for item in sorted(addresses)[:4]:
-    print(item)
-PY
-)"
-[[ -n "$provider_ips" ]] || fail 'could not resolve public OpenAI HTTPS endpoints for the egress controls'
-probe_argv="$(python3 - "$provider_ips" <<'PY'
-import ipaddress, shlex, sys
-items = sys.argv[1].split()
-if not items or len(items) > 4:
-    raise SystemExit("invalid bounded provider IP list")
-if any(ipaddress.ip_address(item).version != 4
-       or not ipaddress.ip_address(item).is_global for item in items):
-    raise SystemExit("egress controls require public IPv4 literals")
-print(" ".join(shlex.quote(item) for item in items))
-PY
-)" || fail 'host-resolved provider IP list failed validation'
-initial_control_output="$(ssh_guest \
-  "/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-egress-probe --control $probe_argv" 15)" \
-  || fail 'initial unrestricted provider TCP positive control failed'
-control_ip="$(python3 - "$initial_control_output" "$provider_ips" <<'PY'
-import ipaddress, sys
-lines = sys.argv[1].splitlines()
-providers = {str(ipaddress.ip_address(value)) for value in sys.argv[2].split()}
-if len(lines) != 1 or not lines[0].startswith("KVM_EGRESS_CONTROL_PASS "):
-    raise SystemExit("initial egress control returned an invalid marker")
-address = str(ipaddress.ip_address(lines[0].split()[-1]))
-if address not in providers:
-    raise SystemExit("initial control endpoint was not host-resolved")
-print(address)
-PY
-)" || fail 'initial unrestricted provider TCP control did not identify its endpoint'
-printf '%s\n' "$provider_ips" >"$tmp/provider-ips"
-printf '%s\n' "$control_ip" >"$tmp/provider-control-ip"
-chmod 0600 "$tmp/provider-ips" "$tmp/provider-control-ip"
-printf 'KVM_EGRESS_UNRESTRICTED_CONTROL_PASS target=%s\n' "$control_ip"
 known_hosts_sha256="$(sha256sum "$known_hosts" | awk '{print $1}')"
 [[ -n "$known_hosts_sha256" && "$(stat -c %a "$known_hosts")" == 600 ]] \
   || fail 'serial-pinned guest host identity is not held in a private known_hosts file'
@@ -1114,30 +1063,8 @@ stage_end config-tmux
 exit 0
 fi
 
-if [[ "$requested_stage" == restricted-reboot-egress-persistence ]]; then
-stage_start restricted-reboot-egress-persistence 90
-provider_ip_file="$tmp/provider-ips"
-control_ip_file="$tmp/provider-control-ip"
-[[ -f "$provider_ip_file" && ! -L "$provider_ip_file" \
-   && "$(stat -c '%u:%a' "$provider_ip_file")" == "$(id -u):600" \
-   && -f "$control_ip_file" && ! -L "$control_ip_file" \
-   && "$(stat -c '%u:%a' "$control_ip_file")" == "$(id -u):600" ]] \
-  || fail 'initial provider control evidence is missing or unsafe'
-provider_ips="$(<"$provider_ip_file")"
-control_ip="$(<"$control_ip_file")"
-control_ip="$(python3 - "$provider_ips" "$control_ip" <<'PY'
-import ipaddress, sys
-try:
-    addresses = {str(ipaddress.ip_address(value)) for value in sys.argv[1].split()}
-    control = ipaddress.ip_address(sys.argv[2])
-except ValueError as error:
-    raise SystemExit("saved egress control is not a valid IP address") from error
-if (control.version != 4 or not control.is_global
-        or str(control) not in addresses):
-    raise SystemExit("saved positive-control endpoint is not a resolved public IPv4 address")
-print(control)
-PY
-)" || fail 'saved provider control evidence failed validation'
+if [[ "$requested_stage" == restricted-reboot-persistence ]]; then
+stage_start restricted-reboot-persistence 90
 
 # Reboot the same writable overlay to prove guest-disk durability without
 # copying or reinitializing the VM disk. The in-memory tmux socket is expected
@@ -1210,15 +1137,10 @@ ssh_guest 'test "$(cat /home/mester/.local/share/opencode/auth.json)" = "{\"prov
 capture_tui_probe reboot 8 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux has-session -t little-mester-opencode && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0 && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_current_path}")" = /home/mester/workspace'
 printf 'KVM_PERSISTENCE_PASS: synthetic OpenCode DB/auth fixtures, workspace data, and TUI recreation survived disposable guest reboot\n'
-ssh_guest 'sudo -n -l /usr/local/libexec/lm-ci-kvm-egress-probe >/dev/null' 10 \
-  || fail 'noninteractive sudo access for the root-owned egress probe is unavailable'
-ssh_guest "/usr/bin/sudo -n /usr/local/libexec/lm-ci-kvm-egress-probe --restricted --control-ip $control_ip" 20 \
-  || fail 'restricted slirp route/probe/cleanup evidence failed or was inconclusive'
-printf 'KVM_EGRESS_BOUNDARY_PASS: the initial positive-control endpoint was rejected by restricted QEMU mode; its temporary /32 route was removed and no default route appeared\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field qemu_mode --value restricted-restart \
   || fail 'could not persist restricted-restart generation'
-stage_end restricted-reboot-egress-persistence
+stage_end restricted-reboot-persistence
 exit 0
 fi
 

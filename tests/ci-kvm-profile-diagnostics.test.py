@@ -2331,6 +2331,47 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertNotIn("key=str", script)
         self.assertNotIn('endswith("/1/fd")', script)
 
+    def test_workspace_proc_exposure_handles_bytes_mountinfo_and_text_fd_names(self):
+        helper = (PROFILE._PROFILE_PROCFS_DESCRIPTOR_HELPER
+                  + "import pathlib,re\n"
+                  + PROFILE._PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER)
+        namespace = {}
+        exec(compile(helper, "workspace-proc-exposure-helper", "exec"), namespace)
+
+        pid = os.getpid()
+        mount_id = 731
+        with tempfile.TemporaryDirectory(prefix="workspace-proc-exposure-") as temporary:
+            proc_root = pathlib.Path(temporary)
+            process = proc_root / str(pid)
+            fd_directory = process / "fd"
+            fdinfo_directory = process / "fdinfo"
+            fd_directory.mkdir(parents=True)
+            fdinfo_directory.mkdir()
+            # scandir(Path) supplies text names; mountinfo and fdinfo are the
+            # byte streams consumed by the actual embedded observer helper.
+            (fd_directory / "64").symlink_to(f"/proc/{pid}/fd")
+            (process / "mountinfo").write_bytes(
+                f"{mount_id} 29 0:25 / /workspace rw,nosuid - virtiofs workspace rw\n"
+                .encode("ascii"))
+            (fdinfo_directory / "64").write_bytes(
+                f"pos:\t0\nflags:\t0100000\nmnt_id:\t{mount_id}\n".encode("ascii"))
+
+            with os.scandir(fd_directory) as entries:
+                fd_names = [entry.name for entry in entries]
+            self.assertEqual(fd_names, ["64"])
+            self.assertIs(type(fd_names[0]), str)
+
+            evidence = namespace["proc_exposure"](pid, proc_root)
+
+        self.assertEqual(len(evidence["descriptor_views"]), 1)
+        view = evidence["descriptor_views"][0]
+        self.assertEqual(view["descriptor"], 64)
+        self.assertTrue(view["descriptor_identity_matches"])
+        self.assertEqual(view["descriptor_target_kind"], "proc-fd-directory")
+        self.assertEqual(view["mount_id"], mount_id)
+        self.assertTrue(view["mount_id_visible"])
+        self.assertIs(type(view["read_only"]), bool)
+
     def test_hosted_security_check_uses_independent_daemon_capability_contract(self):
         expected = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
         self.assertEqual(PROFILE.EXPECTED_DAEMON_CAPS, expected)

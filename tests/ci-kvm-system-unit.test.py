@@ -464,7 +464,7 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_boot_readiness_has_nested_bounds_and_unchanged_strict_predicates(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
         boot = stage.split('if [[ "$requested_stage" == boot ]]; then', 1)[1].split(
-            'if [[ "$requested_stage" == "restricted-reboot-egress-persistence" ]]; then', 1
+            'if [[ "$requested_stage" == "restricted-reboot-persistence" ]]; then', 1
         )[0]
         helper = CI_CLOUD_INIT_STATUS_PATH.read_text()
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -568,7 +568,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         restart_body = stage.split(
             "build_restricted_restart_readiness_command() {", 1)[1].split("\n}\n", 1)[0]
         restricted_stage = stage.split(
-            'if [[ "$requested_stage" == restricted-reboot-egress-persistence ]]; then',
+            'if [[ "$requested_stage" == restricted-reboot-persistence ]]; then',
             1)[1].split('if [[ "$requested_stage" == "synthetic-oauth" ]]; then', 1)[0]
         self.assertIn(
             'restart_readiness_command="$(build_restricted_restart_readiness_command '
@@ -996,7 +996,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             selected = subprocess.run(
                 ["bash", "-c",
                  'source "$1"; ci_kvm_readiness_probe_path "$2" '
-                 'restricted-reboot-egress-persistence',
+                 'restricted-reboot-persistence',
                  "probe-source-test", str(operations), str(run_dir)],
                 check=False, capture_output=True, text=True, timeout=5)
             self.assertEqual(selected.returncode, 0, selected.stderr)
@@ -1012,8 +1012,8 @@ class HostedSystemUnitTests(unittest.TestCase):
             failure_script = (
                 "set +e\n"
                 f"tmp={str(run_dir)!r}\n"
-                "requested_stage=restricted-reboot-egress-persistence\n"
-                "stage_name=restricted-reboot-egress-persistence\n"
+                "requested_stage=restricted-reboot-persistence\n"
+                "stage_name=restricted-reboot-persistence\n"
                 f"active_readiness_file={str(restart)!r}\n"
                 f"serial_log={str(serial_log)!r}\n"
                 "restart_serial_offset=0\nlast_ssh_rc=255\n"

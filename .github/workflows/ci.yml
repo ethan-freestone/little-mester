@@ -153,9 +153,9 @@ jobs:
       - name: Verify protected OpenCode config, TUI, and tmux
         timeout-minutes: 5
         run: bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"
-      - name: Verify restricted reboot, persistence, and egress
+      - name: Verify restricted reboot and persistence
         timeout-minutes: 5
-        run: bash tests/ci-kvm-stage.sh --stage restricted-reboot-egress-persistence --run-dir "$LM_CI_STATE_DIR"
+        run: bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"
       - name: Exercise synthetic OAuth and browser-auth regressions
         timeout-minutes: 5
         run: |

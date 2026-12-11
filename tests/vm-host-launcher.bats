@@ -414,7 +414,7 @@ staged_invocations = [
     'bash tests/ci-kvm-stage.sh --stage prepare --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"',
-    'bash tests/ci-kvm-stage.sh --stage restricted-reboot-egress-persistence --run-dir "$LM_CI_STATE_DIR"',
+    'bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage synthetic-oauth --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage cleanup --run-dir "$LM_CI_STATE_DIR"',
 ]
@@ -445,7 +445,7 @@ assert 'stage_results' in state and 'deadline_monotonic' in state
 assert 'primary_status=$?' in text and 'cleanup_failed=0' in text
 assert 'status=$primary_status' in text and 'elif (( cleanup_failed )); then' in text
 assert '::group::KVM_STAGE_START' in text
-for stage in ('prepare', 'boot', 'config-tmux', 'restricted-reboot-egress-persistence', 'synthetic-oauth'):
+for stage in ('prepare', 'boot', 'config-tmux', 'restricted-reboot-persistence', 'synthetic-oauth'):
     assert f'stage_start {stage} ' in text
 assert 'qemu_identity_matches || fail' in text
 assert 'verify_overlay_identity || fail' in text

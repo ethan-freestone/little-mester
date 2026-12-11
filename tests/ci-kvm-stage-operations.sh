@@ -10,7 +10,7 @@ ci_kvm_readiness_probe_path() {
   local run_dir=$1 stage=$2
   case "$stage" in
     boot) printf '%s/readiness.log' "$run_dir" ;;
-    restricted-reboot-egress-persistence) printf '%s/restart-readiness.raw' "$run_dir" ;;
+    restricted-reboot-persistence) printf '%s/restart-readiness.raw' "$run_dir" ;;
     *) return 2 ;;
   esac
 }

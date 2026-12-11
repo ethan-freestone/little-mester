@@ -103,6 +103,22 @@ class StateTests(unittest.TestCase):
         with self.assertRaisesRegex(STATE.StateError, "prerequisite prepare"):
             STATE.validate_context(state, self.args)
 
+    def test_restricted_reboot_and_oauth_keep_the_stage_prerequisite_sequence(self):
+        STATE.init(self.args)
+        state = STATE.read_state(self.run_dir)
+        self.args.stage = "restricted-reboot-persistence"
+        with self.assertRaisesRegex(STATE.StateError, "prerequisite config-tmux"):
+            STATE.validate_context(state, self.args)
+        state["stage_results"] = {"config-tmux": {"status": 0}}
+        STATE.validate_context(state, self.args)
+
+        self.args.stage = "synthetic-oauth"
+        with self.assertRaisesRegex(
+                STATE.StateError, "prerequisite restricted-reboot-persistence"):
+            STATE.validate_context(state, self.args)
+        state["stage_results"]["restricted-reboot-persistence"] = {"status": 0}
+        STATE.validate_context(state, self.args)
+
     def test_initialization_accepts_approved_budget_and_rejects_overbound(self):
         self.args.overall_seconds = 2400
         STATE.init(self.args)
