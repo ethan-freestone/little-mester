@@ -84,6 +84,18 @@ class RuntimeRootTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "directory"):
             self.verify()
 
+    def test_pinned_virtiofsd_probe_chroots_then_execs_only_fixed_version_command(self):
+        with (mock.patch.object(verifier.os, "chroot") as chroot,
+              mock.patch.object(verifier.os, "chdir") as chdir,
+              mock.patch.object(verifier.os, "execve", side_effect=OSError("exec failed")) as execve):
+            self.assertEqual(verifier.main(["probe-virtiofsd"]), 126)
+        chroot.assert_called_once_with(verifier.ROOT)
+        chdir.assert_called_once_with("/")
+        execve.assert_called_once_with(
+            "/usr/bin/virtiofsd", ["/usr/bin/virtiofsd", "--version"],
+            {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        self.assertEqual(verifier.main(["probe-virtiofsd", "/tmp/other-root"]), 64)
+
     def test_default_install_builds_before_provision_and_workspace_imports_shared_api(self):
         installer = ast.parse((SOURCE / "tools/vm-system-install").read_text())
         inventory = next(node.value for node in installer.body if isinstance(node, ast.Assign)

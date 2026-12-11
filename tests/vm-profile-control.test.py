@@ -1290,10 +1290,8 @@ server.close()
     def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
         compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
                 "profile-namespace-probe", "exec")
-        compile(CI_PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE,
-                "profile-workspace-process-probe", "exec")
-        compile(CI_PROFILE._PROFILE_WORKSPACE_NSENTER,
-                "profile-workspace-nsenter", "exec")
+        observer_source = CI_PROFILE.PROFILE_OBSERVER_SOURCE.read_text(encoding="utf-8")
+        compile(observer_source, str(CI_PROFILE.PROFILE_OBSERVER_SOURCE), "exec")
         for required in (
                 "/proc/{pid}/root", "os.setgroups(groups)",
                 "client.connect(path if workspace_namespace",
@@ -1302,11 +1300,10 @@ server.close()
             self.assertIn(required, CI_PROFILE._PROFILE_NAMESPACE_PROBE)
         for required in (
                 "peer_pid in fd_numbers",
-                "os.open(f\"{peer_pid}/status\"",
-                "os.kill(peer_pid,0)", "error.errno!=errno.EPERM",
-                "libc.setns(namespace_fds[0],0)", 'for name in ("user","mnt")'):
-            self.assertIn(required, CI_PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE
-                          + CI_PROFILE._PROFILE_WORKSPACE_NSENTER)
+                'os.open(f"{peer_pid}/status"', "dir_fd=proc_fd_dir",
+                "kill(peer_pid, 0)", "error.errno != errno.EPERM",
+                "libc.setns(namespace_fds[0], 0)", 'for name in ("user", "mnt")'):
+            self.assertIn(required, observer_source)
         instance = CONTROL._instance("dev", 1000, "a" * 40)
         self.assertEqual(len(CI_PROFILE.profile_private_artifacts(instance)), 14)
 

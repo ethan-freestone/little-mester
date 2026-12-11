@@ -214,8 +214,7 @@ ci_kvm_restart_readiness_command() {
   local boot_id_file=${4:-/proc/sys/kernel/random/boot_id}
   local cloud_init_status_command=${5:-}
   [[ "$previous_boot_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 2
-  [[ "$cloud_init_status_command" == python3\ -I\ -c\ *
-     && "$cloud_init_status_command" != *$'\n'* ]] || return 2
+  [[ "$cloud_init_status_command" == "/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-cloud-init-status.py" ]] || return 2
   printf 'printf "%%s\\n" KVM_RESTART_REMOTE_AUTHENTICATED\n'
   # An authenticated SSH command is the readiness proof. Socket activation can
   # serve it while ssh.service itself is inactive, so unit state is diagnostic,
@@ -229,10 +228,10 @@ ci_kvm_restart_readiness_command() {
   # shellcheck disable=SC2016
   printf 'if [[ "$current_guest_boot_id" == %q ]]; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=guest-boot-id-unchanged; exit 44; fi\n' "$previous_boot_id"
   printf 'if ! test -f %q; then printf "%%s\\n" KVM_RESTART_REMOTE_CHECK=cloud-init-not-ready; exit 45; fi\n' "$boot_finished"
-  printf 'cloud_init_status_command=%q\n' "$cloud_init_status_command"
+  # shellcheck disable=SC2016
+  printf 'cloud_init_rc=0\ncloud_init_result=$(%s 2>/dev/null) || cloud_init_rc=$?\n' \
+    "$cloud_init_status_command"
   cat <<'REMOTE'
-cloud_init_rc=0
-cloud_init_result="$(eval "$cloud_init_status_command" 2>/dev/null)" || cloud_init_rc=$?
 if [[ "$cloud_init_rc" == 0 && "$cloud_init_result" == CLOUD_INIT_DONE ]]; then
   :
 elif [[ "$cloud_init_rc" == 10 && "$cloud_init_result" == CLOUD_INIT_RUNNING* ]]; then

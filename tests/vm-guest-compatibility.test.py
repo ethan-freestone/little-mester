@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import shlex
 import sys
 import unittest
 
@@ -289,6 +290,9 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
     def test_remote_command_is_fixed_python_inspection_not_runtime_launch(self):
         command = compatibility.build_inspection_command("/workspace")
         self.assertIsInstance(command, str)
+        argv = shlex.split(command)
+        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
+        compile(argv[3], "<fixed-guest-compatibility-inspection>", "exec")
         lowered = command.lower()
         self.assertIn("python3", lowered)
         self.assertIn("/workspace", command)

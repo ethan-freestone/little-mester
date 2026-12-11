@@ -15,8 +15,14 @@ import time
 
 _SHARED_POLICY = globals().get("CLOUD_INIT_STATUS_POLICY")
 if _SHARED_POLICY is None:
-    _SHARED_POLICY_PATH = (pathlib.Path(__file__).resolve().parents[1]
-                           / "lib/vm/cloud-init-status.py")
+    _HELPER_PATH = pathlib.Path(__file__).resolve()
+    if _HELPER_PATH == pathlib.Path(
+            "/usr/local/libexec/lm-ci-kvm-cloud-init-status.py"):
+        _SHARED_POLICY_PATH = pathlib.Path(
+            "/usr/local/libexec/mester-vm-cloud-init-status.py")
+    else:
+        _SHARED_POLICY_PATH = (_HELPER_PATH.parents[1]
+                               / "lib/vm/cloud-init-status.py")
     _SHARED_POLICY_SPEC = importlib.util.spec_from_file_location(
         "ci_kvm_cloud_init_status_policy", _SHARED_POLICY_PATH)
     if _SHARED_POLICY_SPEC is None or _SHARED_POLICY_SPEC.loader is None:

@@ -132,17 +132,10 @@ fail() {
 }
 
 build_guest_cloud_init_status_command() {
-  local checker_payload policy_payload
-  checker_payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
-    "$repo_root/tests/ci-kvm-cloud-init-status.py")" \
-    || fail 'could not prepare the fixed cloud-init readiness checker'
-  policy_payload="$(python3 -I -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii"))' \
-    "$repo_root/lib/vm/cloud-init-status.py")" \
-    || fail 'could not prepare the shared cloud-init status policy'
-  [[ "$checker_payload" =~ ^[A-Za-z0-9+/=]+$ && "$policy_payload" =~ ^[A-Za-z0-9+/=]+$ ]] \
-    || fail 'fixed cloud-init readiness checker encoding is invalid'
-  printf "python3 -I -c 'import base64, types; policy=types.ModuleType(\"cloud_init_status_policy\"); exec(compile(base64.b64decode(\"%s\"), \"<cloud-init-status-policy>\", \"exec\"), policy.__dict__); namespace={\"__name__\":\"__main__\", \"__file__\":\"<ci-cloud-init-status>\", \"CLOUD_INIT_STATUS_POLICY\":policy}; exec(compile(base64.b64decode(\"%s\"), \"<ci-cloud-init-status>\", \"exec\"), namespace)'" \
-    "$policy_payload" "$checker_payload"
+  [[ -r "$repo_root/tests/ci-kvm-cloud-init-status.py" \
+     && -r "$repo_root/lib/vm/cloud-init-status.py" ]] \
+    || fail 'checked-in cloud-init readiness helper or policy is unavailable'
+  printf '%s' '/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-cloud-init-status.py'
 }
 
 build_restricted_restart_readiness_command() {
@@ -682,6 +675,10 @@ opencode_config_check = root / "tests/ci-opencode-config-check.py"
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-config-check", "owner": "root:root",
                "permissions": "0755", "encoding": "b64",
                "content": base64.b64encode(opencode_config_check.read_bytes()).decode("ascii")})
+cloud_init_status_cli = root / "tests/ci-kvm-cloud-init-status.py"
+files.append({"path": "/usr/local/libexec/lm-ci-kvm-cloud-init-status.py",
+              "owner": "root:root", "permissions": "0755", "encoding": "b64",
+              "content": base64.b64encode(cloud_init_status_cli.read_bytes()).decode("ascii")})
 for path, content in contract.PROTECTED_PLUGIN_ASSETS.items():
     files.append({"path": path,
                   "owner": "root:root", "permissions": "0644", "encoding": "b64",

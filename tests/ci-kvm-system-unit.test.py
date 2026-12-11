@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -81,18 +82,11 @@ class HostedSystemUnitTests(unittest.TestCase):
                      "--system", DIAGNOSTIC_GROUP]
 
     def test_private_metrics_failure_metadata_script_is_bounded_path_only_evidence(self):
-        compile(unit.METRICS_PATH_METADATA_SCRIPT,
-                "metrics-path-metadata-diagnostic", "exec")
         with tempfile.TemporaryDirectory(prefix="metrics-path-diagnostic-") as temporary:
             path = pathlib.Path(temporary) / "metrics.sock"
             path.write_text("not socket contents", encoding="ascii")
             path.chmod(0o644)
-            result = subprocess.run(
-                [sys.executable, "-I", "-c", unit.METRICS_PATH_METADATA_SCRIPT,
-                 str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr.decode())
-            records = json.loads(result.stdout)
+            records = unit.SYSTEM_UNIT_HELPER.path_metadata(str(path))
             expected_paths = ["/"]
             current = pathlib.Path("/")
             for component in path.parts[1:]:
@@ -103,7 +97,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                 "path": str(path), "type": "-rw-r--r--", "uid": os.getuid(),
                 "gid": os.getgid(), "mode": "0644", "nlink": 1,
             })
-            self.assertNotIn("not socket contents", result.stdout.decode())
+            self.assertNotIn("not socket contents", json.dumps(records))
         self.assertEqual(unit.METRICS_SOCKET_PATH,
                          "/run/little-mester-vm-metrics/metrics.sock")
         source = pathlib.Path(unit.__file__).read_text(encoding="utf-8")
@@ -518,11 +512,15 @@ class HostedSystemUnitTests(unittest.TestCase):
         remote_command = subprocess.run(
             ["bash", "-c", builder_script], check=False, capture_output=True,
             text=True, timeout=5).stdout.strip()
-        embedded = re.findall(
-            r'base64\.b64decode\("([A-Za-z0-9+/=]+)"\)', remote_command)
-        self.assertEqual(len(embedded), 2)
-        self.assertEqual(base64.b64decode(embedded[0]), policy_source.encode())
-        self.assertEqual(base64.b64decode(embedded[1]), CI_CLOUD_INIT_STATUS_PATH.read_bytes())
+        self.assertEqual(
+            remote_command,
+            "/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-cloud-init-status.py")
+        self.assertNotIn("base64", builder_body)
+        self.assertNotIn("exec(", builder_body)
+        self.assertIn("lm-ci-kvm-cloud-init-status.py", stage)
+        guest_status_source = CI_CLOUD_INIT_STATUS_PATH.read_text()
+        self.assertIn("/usr/local/libexec/mester-vm-cloud-init-status.py", guest_status_source)
+        self.assertIn('"owner": "root:root", "permissions": "0755"', stage)
         syntax = subprocess.run(["bash", "-n", "-c", remote_command], check=False,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -591,7 +589,9 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertEqual(generated.returncode, 0, generated.stderr[:1000])
         self.assertTrue(
             "KVM_RESTART_REMOTE_READY" in generated.stdout
-            and 'cloud_init_result="$(eval "$cloud_init_status_command"' in generated.stdout,
+            and "cloud_init_result=$(/usr/bin/python3 -I "
+            "/usr/local/libexec/lm-ci-kvm-cloud-init-status.py 2>/dev/null)" in generated.stdout
+            and "eval" not in generated.stdout,
             "fresh-shell restart command omitted generated cloud-init readiness")
         guest_syntax = subprocess.run(
             ["bash", "-n", "-c", generated.stdout], capture_output=True,
@@ -1557,19 +1557,14 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_sudoers_preflight_uses_root_lstat_and_absence_is_the_only_allow(self):
         dest = unit.PROTECTED_PREFLIGHT_PATH
-        command = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                   unit.PROTECTED_LSTAT_SCRIPT, dest]
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
                 "GITHUB_SHA": "c" * 40, "RUNNER_TEMP": temp,
                 "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-        }), mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+        }), mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                 returncode=3, stdout="", stderr="")) as run:
             unit.fixed_name_preflight(paths=(dest,), users=(), groups=(),
                                       install_parent=pathlib.Path(temp) / "v3")
-        run.assert_called_once_with(command, stdin=unit.subprocess.DEVNULL,
-                                    stdout=unit.subprocess.PIPE,
-                                    stderr=unit.subprocess.PIPE, text=True,
-                                    timeout=10, check=False)
+        run.assert_called_once_with("path-lstat", {"path": dest}, timeout=10)
 
         # lstat succeeds for any directory entry, including a symlink; status 0
         # must always preserve it rather than treating it as absent.
@@ -1582,7 +1577,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {
                     "GITHUB_SHA": "c" * 40, "RUNNER_TEMP": temp,
                     "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-            }), mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+            }), mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                     returncode=code, stdout=stdout, stderr="")), \
                     self.assertRaisesRegex(RuntimeError, message):
                 unit.fixed_name_preflight(paths=(dest,), users=(), groups=(),
@@ -1611,30 +1606,26 @@ class HostedSystemUnitTests(unittest.TestCase):
         path = pathlib.Path("/etc/sudoers.d/protected-test")
         metadata = {"mode": stat.S_IFREG | 0o440, "uid": 0, "gid": 0,
                     "nlink": 1, "size": 7, "device": 1, "inode": 2}
-        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
-                returncode=0, stdout=json.dumps(metadata), stderr="")) as run:
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(metadata).encode(), stderr=b"")) as run:
             self.assertEqual(unit.protected_path_lstat(path), metadata)
-        run.assert_called_once_with(
-            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-             unit.PROTECTED_LSTAT_SCRIPT, str(path)],
-            stdin=unit.subprocess.DEVNULL, stdout=unit.subprocess.PIPE,
-            stderr=unit.subprocess.PIPE, text=True, timeout=10, check=False)
+        run.assert_called_once_with("path-lstat", {"path": str(path)}, timeout=10)
 
-        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                 returncode=0, stdout=b"raw\x00bytes", stderr=b"")) as run:
             self.assertEqual(unit.protected_file_bytes(path, limit=32), b"raw\x00bytes")
-        command = run.call_args.args[0]
-        self.assertEqual(command[:6], ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                                       unit.PROTECTED_READ_SCRIPT])
-        self.assertEqual(command[-2:], [str(path), "32"])
-        self.assertIn("O_NOFOLLOW", unit.PROTECTED_READ_SCRIPT)
-        self.assertIn("O_NONBLOCK", unit.PROTECTED_READ_SCRIPT)
-        self.assertIn("info.st_nlink != 1", unit.PROTECTED_READ_SCRIPT)
+        run.assert_called_once_with(
+            "protected-read", {"path": str(path), "limit": 32}, timeout=10)
+        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
+        self.assertIn("os.O_NOFOLLOW", helper_source)
+        self.assertIn("os.O_NONBLOCK", helper_source)
+        self.assertIn("os.O_EXCL", helper_source)
+        self.assertIn("info.st_nlink != 1", helper_source)
 
-        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
-                returncode=3, stdout="", stderr="")):
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=3, stdout=b"", stderr=b"")):
             self.assertIsNone(unit.protected_path_lstat(path))
-        with mock.patch.object(unit.subprocess, "run", return_value=SimpleNamespace(
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
                 returncode=1, stdout=b"", stderr=b"protected read refused")), \
                 self.assertRaisesRegex(RuntimeError, "privileged bounded read failed"):
             unit.protected_file_bytes(path, limit=32)
@@ -2031,9 +2022,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('(outside, "outside-home", "yes", True)', repro)
         self.assertIn('(outside, "outside-home", "tmpfs", True)', repro)
         self.assertIn("WORKSPACE_BIND_REPRO_TARGET", repro)
-        self.assertIn("WORKSPACE_BIND_REPRO_IDENTITY", repro)
-        self.assertIn("unrelated_home_hidden", repro)
-        self.assertIn("identity_matches", repro)
+        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
+        self.assertIn("WORKSPACE_BIND_REPRO_IDENTITY", helper_source)
+        self.assertIn("unrelated_home_hidden", helper_source)
+        self.assertIn("identity_matches", helper_source)
         self.assertIn("_require_runner_directory(source, source_stat)", repro)
         self.assertIn("controller_euid", repro)
         self.assertIn("tempfile.mkdtemp(", source)
@@ -2047,15 +2039,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("stat.S_IMODE(info.st_mode) == 0o700", source)
         self.assertIn("workspace_effective_systemd=", source)
         self.assertIn("workspace_production_prestart_paths=", source)
-        module = ast.parse(source)
-        bind_case = next(node for node in module.body
-                         if isinstance(node, ast.FunctionDef) and node.name == "_bind_repro_case")
-        code_assignment = next(node for node in ast.walk(bind_case)
-                               if isinstance(node, ast.Assign)
-                               and any(isinstance(target, ast.Name) and target.id == "code"
-                                       for target in node.targets))
-        code = textwrap.dedent(ast.literal_eval(code_assignment.value.args[0]))
-        compile(code, "<workspace-bind-reproduction>", "exec")
+        bind_case = source[source.index("def _bind_repro_case"):
+                           source.index("def run_workspace_bind_reproductions")]
+        self.assertIn('"workspace-bind-reproduction"', bind_case)
+        self.assertIn("_system_unit_helper_path()", bind_case)
+        self.assertIn("workspace_bind_reproduction_probe",
+                      pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text())
         self.assertIn('if sys.argv[1:] == ["--namespace-diagnostics"]:', source)
         diagnostics_entry = source[source.index("def namespace_diagnostics_only"):
                                    source.index("def main()")]
@@ -2073,52 +2062,25 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,BindReadOnlyPaths,PartOf,"', source)
 
     def test_namespace_runtime_root_fixture_is_protected_and_identity_safe(self):
-        production_prepare = unit.diagnostic_runtime_root_fixture_script("prepare")
-        production_cleanup = unit.diagnostic_runtime_root_fixture_script("cleanup")
-        compile(production_prepare, "<runtime-root-fixture-production-prepare>", "exec")
-        compile(production_cleanup, "<runtime-root-fixture-production-cleanup>", "exec")
-        self.assertIn("root=pathlib.Path('/usr/lib/little-mester-vm/virtiofs-root')",
-                      production_prepare)
-        self.assertIn("expected_uid=0", production_prepare)
-        self.assertIn("expected_gid=0", production_prepare)
-        self.assertIn("('/', '/usr', '/usr/lib')", production_prepare)
-        self.assertIn("stat.S_IMODE(info.st_mode)==mode", production_prepare)
-        self.assertIn("0o555", production_prepare)
-        self.assertIn("runtime-root fixture source was not absent at entry", production_prepare)
-        self.assertIn("identity(current)!=expected['root']", production_cleanup)
-        self.assertIn("any(root.iterdir())", production_cleanup)
-        self.assertIn("root.rmdir()", production_cleanup)
-        self.assertIn("any(parent.iterdir())", production_cleanup)
-        self.assertIn("parent.rmdir()", production_cleanup)
-        self.assertNotIn("rmtree", production_cleanup)
+        helper = unit.SYSTEM_UNIT_HELPER
+        production = unit._runtime_root_fixture_request("prepare")
+        self.assertEqual(production["root"], "/usr/lib/little-mester-vm/virtiofs-root")
+        self.assertEqual(production["expected_uid"], 0)
+        self.assertEqual(production["expected_gid"], 0)
+        self.assertEqual(production["protected_ancestry"], ["/", "/usr", "/usr/lib"])
+        self.assertNotIn("python3 -I -c", SCRIPT.read_text())
 
         with tempfile.TemporaryDirectory(prefix="runtime-root-fixture-contract-") as temporary:
             protected_parent = pathlib.Path(temporary)
             root = protected_parent / "fixture-parent" / "virtiofs-root"
-            parameters = {
-                "root_path": root,
-                "expected_uid": os.getuid(),
-                "expected_gid": os.getgid(),
-                "protected_ancestry": (protected_parent,),
-            }
-            prepare = unit.diagnostic_runtime_root_fixture_script("prepare", **parameters)
-            cleanup = unit.diagnostic_runtime_root_fixture_script("cleanup", **parameters)
-
-            def run_fixture(script, action, identity=None):
-                command = [sys.executable, "-I", "-c", script, action]
-                if identity is not None:
-                    command.append(json.dumps(identity, sort_keys=True, separators=(",", ":")))
-                return subprocess.run(command, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      text=True, timeout=5, check=False)
-
+            ancestry = (protected_parent,)
+            parameters = {"root": root, "expected_uid": os.getuid(),
+                          "expected_gid": os.getgid(), "protected_ancestry": ancestry}
             self.assertFalse(root.exists())
             self.assertFalse(root.parent.exists())
-            created = run_fixture(prepare, "prepare")
-            self.assertEqual(created.returncode, 0, created.stderr)
-            identity = json.loads(created.stdout)
-            self.assertTrue(identity["root_created"])
-            self.assertTrue(identity["parent_created"])
+            fixture = helper.diagnostic_runtime_root_fixture("prepare", **parameters)
+            self.assertTrue(fixture["root_created"])
+            self.assertTrue(fixture["parent_created"])
             root_info = os.lstat(root)
             parent_info = os.lstat(root.parent)
             self.assertTrue(stat.S_ISDIR(root_info.st_mode))
@@ -2128,52 +2090,49 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertEqual((parent_info.st_uid, parent_info.st_gid,
                               stat.S_IMODE(parent_info.st_mode)),
                              (os.getuid(), os.getgid(), 0o755))
-            self.assertEqual(identity["root"]["inode"], root_info.st_ino)
-            self.assertEqual(identity["parent"]["inode"], parent_info.st_ino)
+            self.assertEqual(fixture["root"]["inode"], root_info.st_ino)
+            self.assertEqual(fixture["parent"]["inode"], parent_info.st_ino)
 
             original_root = root.with_name("virtiofs-root-original")
             root.rename(original_root)
             root.mkdir(mode=0o555)
             os.chown(root, os.getuid(), os.getgid())
             root.chmod(0o555)
-            replaced = run_fixture(cleanup, "cleanup", identity)
-            self.assertNotEqual(replaced.returncode, 0)
-            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
-                          replaced.stderr)
+            with self.assertRaisesRegex(RuntimeError, "preserving changed or non-empty fixture-owned runtime root"):
+                helper.diagnostic_runtime_root_fixture(
+                    "cleanup", **parameters, expected=fixture)
             self.assertTrue(root.is_dir())
             self.assertTrue(original_root.is_dir())
             root.rmdir()
             original_root.rename(root)
 
             root.chmod(0o755)
-            changed = run_fixture(cleanup, "cleanup", identity)
-            self.assertNotEqual(changed.returncode, 0)
-            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
-                          changed.stderr)
-            self.assertTrue(root.is_dir())
+            with self.assertRaisesRegex(RuntimeError, "preserving changed or non-empty fixture-owned runtime root"):
+                helper.diagnostic_runtime_root_fixture(
+                    "cleanup", **parameters, expected=fixture)
             root.chmod(0o555)
 
             root.chmod(0o755)
             unexpected = root / "preserve-me"
             unexpected.write_text("fixture-owned test sentinel", encoding="utf-8")
             root.chmod(0o555)
-            nonempty = run_fixture(cleanup, "cleanup", identity)
-            self.assertNotEqual(nonempty.returncode, 0)
-            self.assertIn("preserving changed or non-empty fixture-owned runtime root",
-                          nonempty.stderr)
+            with self.assertRaisesRegex(RuntimeError, "preserving changed or non-empty fixture-owned runtime root"):
+                helper.diagnostic_runtime_root_fixture(
+                    "cleanup", **parameters, expected=fixture)
             self.assertTrue(unexpected.is_file())
             self.assertTrue(root.parent.is_dir())
 
             root.chmod(0o755)
             unexpected.unlink()
             root.chmod(0o555)
-            cleaned = run_fixture(cleanup, "cleanup", identity)
-            self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
+            helper.diagnostic_runtime_root_fixture("cleanup", **parameters, expected=fixture)
             self.assertFalse(root.exists())
             self.assertFalse(root.parent.exists())
 
-        with self.assertRaisesRegex(RuntimeError, "invalid diagnostic runtime-root fixture action"):
-            unit.diagnostic_runtime_root_fixture_script("other")
+        with self.assertRaisesRegex(ValueError, "invalid diagnostic runtime-root fixture parameters"):
+            helper.diagnostic_runtime_root_fixture(
+                "other", root=pathlib.Path("/tmp/root"), expected_uid=0, expected_gid=0,
+                protected_ancestry=(pathlib.Path("/"),))
 
     def test_production_dependency_reproduction_uses_exact_bind_and_sandbox_before_vm_start(self):
         source = SCRIPT.read_text()
@@ -2201,19 +2160,21 @@ class HostedSystemUnitTests(unittest.TestCase):
             "PartOf=little-mester-vm.service", "Before=little-mester-vm.service",
         ):
             self.assertIn(directive, template)
-        for directive in ("systemctl", "daemon-reload", "O_EXCL", "O_NOFOLLOW"):
+        for directive in ("systemctl", "daemon-reload"):
             self.assertIn(directive, repro)
-        module = ast.parse(source)
-        function = next(node for node in module.body
-                        if isinstance(node, ast.FunctionDef)
-                        and node.name == "run_production_dependency_reproduction")
-        for name in ("writer", "remover"):
-            assignment = next(node for node in ast.walk(function)
-                              if isinstance(node, ast.Assign)
-                              and any(isinstance(target, ast.Name) and target.id == name
-                                      for target in node.targets))
-            code = textwrap.dedent(ast.literal_eval(assignment.value.args[0]))
-            compile(code, f"<{name}>", "exec")
+        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
+        for directive in ("O_EXCL", "O_NOFOLLOW"):
+            self.assertIn(directive, helper_source)
+        function = source[source.index("def run_production_dependency_reproduction"):
+                          source.index("def remove_disposable_workspace")]
+        self.assertIn('_run_system_unit_helper("remove-units", payload, timeout=10)', function)
+        self.assertIn("def remove_systemd_units", helper_source)
+        self.assertIn("preserving changed disposable unit evidence", helper_source)
+        helper_tree = ast.parse(pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text())
+        writer_function = next(node for node in helper_tree.body
+                               if isinstance(node, ast.FunctionDef)
+                               and node.name == "write_systemd_units")
+        compile(ast.Module(body=[writer_function], type_ignores=[]), "<writer>", "exec")
         for directive in ("PartOf={vm_unit}", "Before={vm_unit}", "Requires={proxy_unit}",
                           "BindsTo={proxy_unit}", "After={proxy_unit}"):
             self.assertIn(directive, repro)
@@ -2585,24 +2546,66 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("unit_executable_from_text(workspace_text, key)", reproduction)
         self.assertNotIn('("ExecStart", "/usr/bin/sleep")', reproduction)
 
-    def test_generated_namespace_probe_is_valid_python_and_quoted_as_one_systemd_argument(self):
-        command = unit.workspace_bind_probe_exec(
-            pathlib.Path("/var/tmp/source workspace"),
-            "/run/little-mester-vm-workspace-share")
-        match = re.fullmatch(
-            r"/usr/bin/python3 -I -c 'import base64;exec\(base64\.b64decode\(\"([A-Za-z0-9+/=]+)\"\)\)'",
-            command)
-        self.assertIsNotNone(match)
-        probe_code = base64.b64decode(match.group(1)).decode("utf-8")
-        compile(probe_code, "<workspace-bind-probe>", "exec")
-        self.assertIn("exact_destination_mountpoint", probe_code)
-        self.assertIn("unrelated_home_hidden", probe_code)
-        self.assertIn("service_identity_matches", probe_code)
-        self.assertNotIn("expected_group", probe_code)
-        self.assertNotIn("identity['groups']", probe_code)
-        probe_gate = probe_code.split("valid = all(", 1)[1].split("if not valid:", 1)[0]
-        self.assertNotIn("unrelated_home_hidden", probe_gate)
-        self.assertIn("target_matches_prestart_source", SCRIPT.read_text())
+    def test_generated_namespace_probe_uses_checked_in_helper_and_reports_behavior(self):
+        helper_path = pathlib.Path("/run/lm-ci-system-unit-probe.test.py")
+        with mock.patch.object(unit, "_system_unit_helper_path", return_value=helper_path):
+            command = unit.workspace_bind_probe_exec(
+                pathlib.Path("/var/tmp/source workspace"),
+                "/run/little-mester-vm-workspace-share")
+        argv = shlex.split(command)
+        self.assertEqual(argv[:4], ["/usr/bin/python3", "-I", str(helper_path),
+                                    "workspace-bind-probe"])
+        self.assertEqual(argv[4], "/run/little-mester-vm-workspace-share")
+        self.assertNotIn("-c", argv)
+        helper = unit.SYSTEM_UNIT_HELPER
+        destination = pathlib.Path("/run/little-mester-vm-workspace-share")
+        home = pathlib.Path("/home/ci-owner")
+        source = pathlib.Path("/var/tmp/source workspace")
+        target_info = SimpleNamespace(st_dev=8, st_ino=42, st_uid=os.getuid(), st_gid=os.getgid())
+        output = io.StringIO()
+        def fake_stat(path, **_kwargs):
+            if pathlib.Path(path) == destination:
+                return target_info
+            raise OSError(errno.EACCES, "hidden")
+
+        with (mock.patch.object(helper.os, "stat", side_effect=fake_stat),
+              mock.patch.object(helper, "_mountpoints", return_value={str(destination)}),
+              mock.patch.object(helper.os, "getuid", return_value=os.getuid()),
+              mock.patch.object(helper.os, "geteuid", return_value=os.getuid()),
+              mock.patch.object(helper.os, "getgid", return_value=os.getgid()),
+              mock.patch.object(helper.os, "getegid", return_value=os.getgid()),
+              mock.patch.object(helper.os, "getgroups", return_value=[]),
+              mock.patch.object(helper.time, "sleep"),
+              contextlib.redirect_stdout(output)):
+            result = helper.workspace_bind_probe(
+                destination, home, source, os.getuid(), os.getgid())
+        self.assertEqual(result, 0)
+        self.assertIn("WORKSPACE_FILE_BIND_PROBE ", output.getvalue())
+        evidence = json.loads(output.getvalue().split("WORKSPACE_FILE_BIND_PROBE ", 1)[1])
+        self.assertEqual(evidence["evidence"]["source"]["path"], str(source))
+        self.assertTrue(evidence["evidence"]["exact_destination_mountpoint"])
+        self.assertTrue(evidence["evidence"]["unrelated_home_hidden"])
+        self.assertTrue(evidence["evidence"]["service_identity_matches"])
+        self.assertNotIn("expected_group", json.dumps(evidence))
+        self.assertEqual(evidence["identity"]["groups"], [])
+
+    def test_security_sensitive_command_builders_dispatch_checked_in_helpers(self):
+        sources = {
+            "parent state": (ROOT / "lib/vm/parent-state.py").read_text(),
+            "workspace gate": (ROOT / "lib/vm/system-vm-workspace.py").read_text(),
+            "system-unit probe": SCRIPT.read_text(),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                self.assertNotRegex(source, r"python3(?:\s+-[A-Za-z]+)*\s+-c(?:\s|$)")
+                self.assertNotIn("exec(base64.b64decode", source)
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        self.assertNotIn("exec(compile(base64.b64decode", stage)
+        self.assertNotIn("build_guest_cloud_init_status_command() {\n  local checker_payload", stage)
+        self.assertIn(
+            '"/usr/local/libexec/lm-ci-kvm-cloud-init-status.py"', stage)
+        self.assertIn('"probe-virtiofsd"', sources["workspace gate"])
+        self.assertIn("os.chroot(ROOT)", (ROOT / "lib/vm/runtime-root.py").read_text())
 
     def test_installed_workspace_unit_marker_contract_matches_current_template(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
@@ -3302,22 +3305,10 @@ class HostedSystemUnitTests(unittest.TestCase):
             unit.remove_runtime_directories({str(second): expected[str(second)]})
             self.assertFalse(second.exists())
 
-    def test_embedded_privileged_writer_rolls_back_owned_files_and_directories(self):
-        source = SCRIPT.read_text()
-        module = ast.parse(source)
-        function = next(node for node in module.body
-                        if isinstance(node, ast.FunctionDef)
-                        and node.name == "run_production_dependency_reproduction")
-        assignment = next(node for node in ast.walk(function)
-                          if isinstance(node, ast.Assign)
-                          and any(isinstance(target, ast.Name) and target.id == "writer"
-                                  for target in node.targets))
-        writer = textwrap.dedent(ast.literal_eval(assignment.value.args[0]))
-        self.assertIn("import json, os, pathlib, stat, sys", writer)
+    def test_protected_privileged_writer_rolls_back_owned_files_and_directories(self):
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
-            writer = writer.replace("root = pathlib.Path('/run/systemd/system')",
-                                    f"root = pathlib.Path({str(root)!r})")
             payload = {
                 "units": {
                     "lm-vm-workspace-repro-test.service": "unit content",
@@ -3334,10 +3325,9 @@ class HostedSystemUnitTests(unittest.TestCase):
                     raise failure
                 return original_open(path, *args, **kwargs)
 
-            with mock.patch.object(unit.sys, "stdin", io.StringIO(json.dumps(payload))), \
-                    mock.patch.object(unit.os, "open", side_effect=fail_dropin_open):
+            with mock.patch.object(helper.os, "open", side_effect=fail_dropin_open):
                 with self.assertRaises(OSError) as raised:
-                    exec(compile(writer, "<privileged-writer>", "exec"), {})
+                    helper.write_systemd_units(payload, root=root)
             self.assertIs(raised.exception, failure)
             self.assertEqual(list(root.iterdir()), [])
 
@@ -3347,7 +3337,13 @@ class HostedSystemUnitTests(unittest.TestCase):
             template, user="ci-owner", group="ci-group", vm_unit="sample-vm.service",
             workspace=pathlib.Path("/tmp/ci-workspace"),
             destination="/run/little-mester-vm-workspace-share")
-        self.assertIn("ExecStart=/usr/bin/python3 -I -c '", unit_text)
+        match = re.search(r"^ExecStart=(.*)$", unit_text, re.MULTILINE)
+        self.assertIsNotNone(match)
+        argv = shlex.split(match.group(1))
+        self.assertEqual(argv[:4], ["/usr/bin/python3", "-I",
+                                    str(unit._system_unit_helper_path()),
+                                    "workspace-bind-probe"])
+        self.assertNotIn("-c", argv)
         self.assertNotIn("BindPaths=", unit_text)
         self.assertEqual(dropin_text, unit.WORKSPACE_MODULE._systemd_bind_path(
             pathlib.Path("/tmp/ci-workspace")))
@@ -3448,9 +3444,9 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn('"runtime_directories_after_stop": after_stop', reproduction)
         self.assertIn('"RuntimeDirectoryPreserve=yes intentionally retains service runtime paths"',
                       reproduction)
-        generated = unit.runtime_cleanup_script(pathlib.Path("/tmp/root"), {})
-        self.assertIn("preserving changed or foreign runtime directory identity mismatch", generated)
-        self.assertIn("preserving non-empty runtime directory", generated)
+        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
+        self.assertIn("preserving changed or foreign runtime directory identity mismatch", helper_source)
+        self.assertIn("preserving non-empty runtime directory", helper_source)
         self.assertIn('"lifetime_probe": "NOT_EXERCISED"', reproduction)
         self.assertIn('classification == "NOT_REPRODUCED"', reproduction)
         self.assertNotIn("reset_failed_and_verify((start_unit,))", reproduction)
@@ -3490,16 +3486,13 @@ class HostedSystemUnitTests(unittest.TestCase):
         ])
         self.assertNotIn("-u", unit.journal_cursor_command())
 
-    def test_generated_privileged_runtime_cleanup_preflights_before_deleting(self):
+    def test_protected_runtime_cleanup_preflights_before_deleting(self):
+        helper = unit.SYSTEM_UNIT_HELPER
+
         def identity(path):
             info = os.lstat(path)
             return {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid,
-                    "gid": info.st_gid, "mode": unit.stat.S_IMODE(info.st_mode)}
-
-        def execute(root, expected):
-            script = unit.runtime_cleanup_script(root, expected)
-            return unit.subprocess.run([unit.sys.executable, "-I", "-c", script],
-                                       capture_output=True, text=True, check=False)
+                    "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}
 
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -3508,15 +3501,12 @@ class HostedSystemUnitTests(unittest.TestCase):
             valid.mkdir()
             replacement.mkdir()
             expected = {"a-valid": identity(valid), "z-replacement": identity(replacement)}
-            preflight = unit.runtime_directory_preflight_script(root, expected)
-            checked = unit.subprocess.run([unit.sys.executable, "-I", "-c", preflight],
-                                          capture_output=True, text=True, check=False)
-            self.assertEqual(checked.returncode, 0, checked.stderr)
+            helper.runtime_directory_cleanup(root, expected, remove=False)
             self.assertTrue(valid.is_dir(), "preflight must not remove runtime paths")
             replacement.rename(root / "z-original-inode")
             replacement.mkdir()
-            result = execute(root, expected)
-            self.assertNotEqual(result.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                helper.runtime_directory_cleanup(root, expected)
             self.assertTrue(valid.is_dir(), "valid path was deleted before identity preflight completed")
             self.assertTrue(replacement.is_dir())
 
@@ -3528,10 +3518,14 @@ class HostedSystemUnitTests(unittest.TestCase):
             nonempty.mkdir()
             (nonempty / "unexpected").write_text("preserve")
             expected = {"a-valid": identity(valid), "z-nonempty": identity(nonempty)}
-            result = execute(root, expected)
-            self.assertNotEqual(result.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "non-empty runtime directory"):
+                helper.runtime_directory_cleanup(root, expected)
             self.assertTrue(valid.is_dir(), "valid path was deleted before emptiness preflight completed")
             self.assertTrue((nonempty / "unexpected").is_file())
+            (nonempty / "unexpected").unlink()
+            helper.runtime_directory_cleanup(root, expected)
+            self.assertFalse(valid.exists())
+            self.assertFalse(nonempty.exists())
 
     def test_bind_reproduction_separates_controller_source_from_systemd_runtime_lifetime(self):
         source = SCRIPT.read_text()
@@ -3597,8 +3591,10 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertNotIn(forbidden, source)
         repro = source[source.index("def run_production_dependency_reproduction"):
                        source.index("def remove_disposable_workspace")]
-        self.assertIn("actual != text.encode()", repro)
-        self.assertIn("os.unlink(path)", repro)
+        helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
+        self.assertIn('_run_system_unit_helper("remove-units", payload, timeout=10)', repro)
+        self.assertIn("actual != expected", helper_source)
+        self.assertIn("os.unlink(path)", helper_source)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         production = workflow_job(workflow, "production-systemd-vm-acceptance")
         host_dependencies = (ROOT / "tests/ci-kvm-host-dependencies.sh").read_text()
@@ -3836,13 +3832,11 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
     def test_diagnostic_lock_fixture_is_exclusive_and_identity_checked(self):
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-fixture-") as temporary:
             parent = pathlib.Path(temporary) / "little-mester-vm"
-            script = unit.diagnostic_lock_fixture_script(
+            identity = helper.diagnostic_lock_fixture(
                 "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            created = subprocess.run(["/usr/bin/python3", "-I", "-c", script],
-                                     check=True, capture_output=True, text=True)
-            identity = json.loads(created.stdout)
             lock = parent / "code-update.lock"
             self.assertEqual(identity["parent"]["inode"], parent.stat().st_ino)
             self.assertEqual(identity["lock"]["inode"], lock.stat().st_ino)
@@ -3850,101 +3844,89 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o660)
             self.assertEqual(lock.read_bytes(), b"")
 
-            collision = subprocess.run(["/usr/bin/python3", "-I", "-c", script],
-                                       check=False, capture_output=True, text=True)
-            self.assertNotEqual(collision.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "pre-existing"):
+                helper.diagnostic_lock_fixture(
+                    "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
             self.assertEqual(lock.stat().st_ino, identity["lock"]["inode"])
 
-            cleanup = unit.diagnostic_lock_fixture_script(
+            helper.diagnostic_lock_fixture(
                 "cleanup", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid(),
                 expected=identity)
-            subprocess.run(["/usr/bin/python3", "-I", "-c", cleanup], check=True,
-                           capture_output=True, text=True)
             self.assertFalse(parent.exists())
 
     def test_diagnostic_lock_fixture_preserves_replaced_or_nonempty_paths(self):
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-preserve-") as temporary:
             parent = pathlib.Path(temporary) / "little-mester-vm"
-            script = unit.diagnostic_lock_fixture_script(
+            identity = helper.diagnostic_lock_fixture(
                 "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            created = subprocess.run(["/usr/bin/python3", "-I", "-c", script],
-                                     check=True, capture_output=True, text=True)
-            identity = json.loads(created.stdout)
             (parent / "unexpected").touch()
-            cleanup = unit.diagnostic_lock_fixture_script(
-                "cleanup", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid(),
-                expected=identity)
-            result = subprocess.run(["/usr/bin/python3", "-I", "-c", cleanup],
-                                    check=False, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "unexpected"):
+                helper.diagnostic_lock_fixture(
+                    "cleanup", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid(),
+                    expected=identity)
             self.assertTrue((parent / "code-update.lock").exists())
             self.assertTrue((parent / "unexpected").exists())
 
     def test_diagnostic_lock_fixture_refuses_symlink_collision_and_lock_replacement(self):
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-collision-") as temporary:
             root = pathlib.Path(temporary)
             parent = root / "little-mester-vm"
             target = root / "target"
             target.mkdir()
             parent.symlink_to(target, target_is_directory=True)
-            symlink_setup = unit.diagnostic_lock_fixture_script(
-                "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            refused = subprocess.run(["/usr/bin/python3", "-I", "-c", symlink_setup],
-                                     check=False, capture_output=True, text=True)
-            self.assertNotEqual(refused.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "pre-existing"):
+                helper.diagnostic_lock_fixture(
+                    "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
             self.assertTrue(parent.is_symlink())
             parent.unlink()
 
-            setup = unit.diagnostic_lock_fixture_script(
+            identity = helper.diagnostic_lock_fixture(
                 "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            identity = json.loads(subprocess.run(
-                ["/usr/bin/python3", "-I", "-c", setup], check=True,
-                capture_output=True, text=True).stdout)
             lock = parent / "code-update.lock"
             replacement = root / "replacement"
             replacement.write_bytes(b"")
             os.chmod(replacement, 0o660)
             os.replace(replacement, lock)
-            cleanup = unit.diagnostic_lock_fixture_script(
-                "cleanup", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid(),
-                expected=identity)
-            refused = subprocess.run(["/usr/bin/python3", "-I", "-c", cleanup],
-                                     check=False, capture_output=True, text=True)
-            self.assertNotEqual(refused.returncode, 0)
+            with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                helper.diagnostic_lock_fixture(
+                    "cleanup", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid(),
+                    expected=identity)
             self.assertTrue(lock.exists())
 
     def test_diagnostic_lock_fixture_cleans_its_partial_setup_after_injected_failure(self):
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-partial-") as temporary:
             parent = pathlib.Path(temporary) / "little-mester-vm"
-            script = unit.diagnostic_lock_fixture_script(
-                "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            with mock.patch.object(unit.os, "chown", side_effect=OSError("injected chown failure")), \
+            with mock.patch.object(
+                    helper.os, "chown",
+                    side_effect=OSError("injected chown failure")), \
                     self.assertRaisesRegex(OSError, "injected chown failure"):
-                exec(compile(script, "<diagnostic-lock-fixture>", "exec"), {})
+                helper.diagnostic_lock_fixture(
+                    "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
             self.assertFalse(parent.exists())
 
     def test_diagnostic_lock_fixture_cleanup_refuses_a_held_lock(self):
+        import fcntl
+
+        helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-held-") as temporary:
             parent = pathlib.Path(temporary) / "little-mester-vm"
-            setup = unit.diagnostic_lock_fixture_script(
+            identity = helper.diagnostic_lock_fixture(
                 "create", parent=parent, group_gid=os.getgid(), owner_uid=os.getuid())
-            identity = json.loads(subprocess.run(
-                ["/usr/bin/python3", "-I", "-c", setup], check=True,
-                capture_output=True, text=True).stdout)
             lock = parent / "code-update.lock"
             with lock.open("r+b") as held:
-                import fcntl
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                cleanup = unit.diagnostic_lock_fixture_script(
-                    "cleanup", parent=parent, group_gid=os.getgid(),
-                    owner_uid=os.getuid(), expected=identity)
-                refused = subprocess.run(["/usr/bin/python3", "-I", "-c", cleanup],
-                                         check=False, capture_output=True, text=True)
-                self.assertNotEqual(refused.returncode, 0)
+                with self.assertRaisesRegex(RuntimeError, "still held"):
+                    helper.diagnostic_lock_fixture(
+                        "cleanup", parent=parent, group_gid=os.getgid(),
+                        owner_uid=os.getuid(), expected=identity)
                 self.assertTrue(lock.exists())
                 fcntl.flock(held, fcntl.LOCK_UN)
-            subprocess.run(["/usr/bin/python3", "-I", "-c", cleanup], check=True,
-                           capture_output=True, text=True)
+            helper.diagnostic_lock_fixture(
+                "cleanup", parent=parent, group_gid=os.getgid(),
+                owner_uid=os.getuid(), expected=identity)
 
     def test_workspace_candidate_rendering_requires_exact_owner_and_group_markers(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
@@ -3974,7 +3956,22 @@ class HostedSystemUnitTests(unittest.TestCase):
                                   and any(isinstance(target, ast.Name)
                                           and target.id == "fixture_files"
                                           for target in node.targets))
-        fixture_files = ast.literal_eval(fixture_assignment.value)
+        fixture_value = fixture_assignment.value
+        self.assertIsInstance(fixture_value, ast.List)
+        self.assertEqual(ast.literal_eval(fixture_value.elts[0]), "lab-vm")
+        self.assertEqual(len(fixture_value.elts), 2)
+        dependency_expansion = fixture_value.elts[1]
+        self.assertIsInstance(dependency_expansion, ast.Starred)
+        self.assertEqual(
+            ast.unparse(dependency_expansion.value),
+            "executable_policy.HOST_INSTALLATION_DEPENDENCIES")
+
+        policy_spec = importlib.util.spec_from_file_location(
+            "ci_system_unit_executable_policy", ROOT / "lib/vm/executable-policy.py")
+        policy = importlib.util.module_from_spec(policy_spec)
+        self.assertIsNotNone(policy_spec.loader)
+        policy_spec.loader.exec_module(policy)
+        fixture_files = {"lab-vm", *policy.HOST_INSTALLATION_DEPENDENCIES}
         required = {
             "lib/vm/guest-compatibility.py", "lib/vm/code-update-transaction.py",
             "systemd/little-mester-vm.service.d/90-code-update-guard.conf",

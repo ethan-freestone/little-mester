@@ -2263,19 +2263,9 @@ def _verify_runtime_root() -> None:
     # Run the version probe with the same root-relative ELF interpreter and
     # library resolution as production. A host /usr/bin/virtiofsd is never
     # consulted, even when present.
-    probe = (
-        "import os,sys\n"
-        "try:\n"
-        " os.chroot(sys.argv[1])\n"
-        " os.chdir('/')\n"
-        " os.execve('/usr/bin/virtiofsd', ['/usr/bin/virtiofsd','--version'], "
-        "{'PATH':'/usr/bin','LANG':'C','LC_ALL':'C'})\n"
-        "except OSError:\n"
-        " os._exit(126)\n"
-    )
     try:
         result = subprocess.run(
-            ["/usr/bin/python3", "-I", "-c", probe, str(RUNTIME_ROOT)],
+            ["/usr/bin/python3", "-I", path, "probe-virtiofsd"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=5, check=False,
             env={"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})

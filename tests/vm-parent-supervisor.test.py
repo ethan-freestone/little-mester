@@ -3,6 +3,7 @@
 
 import ast
 import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -35,43 +36,46 @@ PROTECTED_FIXTURE_ROOT = pathlib.Path(
 SPEC = importlib.util.spec_from_file_location("parent_state", ROOT / "lib/vm/parent-state.py")
 parent_state = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parent_state)
+STATUS_SPEC = importlib.util.spec_from_file_location(
+    "cloud_init_status", ROOT / "lib/vm/cloud-init-status.py")
+cloud_init_status = importlib.util.module_from_spec(STATUS_SPEC)
+STATUS_SPEC.loader.exec_module(cloud_init_status)
 SUPERVISOR = ROOT / "lib/vm/parent-supervisor.py"
 SUPERVISOR_SPEC = importlib.util.spec_from_file_location("parent_supervisor", SUPERVISOR)
 parent_supervisor = importlib.util.module_from_spec(SUPERVISOR_SPEC)
 SUPERVISOR_SPEC.loader.exec_module(parent_supervisor)
+POLICY_SPEC = importlib.util.spec_from_file_location(
+    "parent_supervisor_executable_policy", ROOT / "lib/vm/executable-policy.py")
+executable_policy = importlib.util.module_from_spec(POLICY_SPEC)
+POLICY_SPEC.loader.exec_module(executable_policy)
 
 
 class SupervisorHandoffTests(unittest.TestCase):
     def test_fixed_live_inspection_command_is_shell_roundtrippable_and_read_only(self):
-        import shlex
+        command = parent_state.PARENT_INSPECT_COMMAND
+        self.assertIn(parent_state.PARENT_GUEST_PROBE_HELPER, command)
+        self.assertIn(parent_state.PARENT_GUEST_PROBE_SHA256, command)
+        self.assertEqual(
+            parent_state._parent_guest_probe_arguments(command, "inspect"), [])
+        self.assertNotIn("python3 -I -c", command)
+        self.assertNotIn("base64", command)
+        self.assertNotIn("exec(", command)
+        guest_source = (ROOT / "lib/vm/parent-guest-probes.py").read_text()
+        self.assertIn("os.O_NOFOLLOW", guest_source)
+        self.assertIn("/usr/local/libexec/lm-opencode-auth", guest_source)
+        self.assertNotIn("subprocess.run", guest_source.split("def inspect_guest", 1)[1]
+                         .split("def _open_workspace", 1)[0])
 
-        argv = shlex.split(parent_state.PARENT_INSPECT_COMMAND)
-        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
-        compile(argv[3], "<fixed-guest-inspection>", "exec")
-        source = base64.b64decode(argv[3].split("'", 2)[1]).decode()
-        compile(source, "<decoded-fixed-guest-inspection>", "exec")
-        self.assertIn("os.O_NOFOLLOW", source)
-        self.assertNotIn("subprocess", source)
-        self.assertIn("/usr/local/libexec/lm-opencode-auth", source)
-
-    def test_parent_ready_command_uses_shared_bounded_clean_cloud_init_policy(self):
-        gate = parent_state.PARENT_READY_COMMAND.split(" || exit 41;", 1)[0]
-        argv = shlex.split(gate)
-        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
-        wrapper = argv[3]
-        compile(wrapper, "<parent-cloud-init-wrapper>", "exec")
-        source = base64.b64decode(wrapper.split("'", 2)[1]).decode("utf-8")
-        compile(source, "<parent-cloud-init-adapter>", "exec")
-        self.assertIn('["/usr/bin/cloud-init","status","--format=json"]', source)
-        self.assertIn('policy["MAX_STATUS_OUTPUT"]', source)
-        self.assertIn('policy["classify_status"](return_code,bytes(output))!="DONE"', source)
-        self.assertNotIn("status --long", source)
-        self.assertNotIn("print(", source)
-        embedded_policy = source.split("base64.b64decode(", 1)[1].split(
-            ",validate=True", 1)[0].strip()
-        embedded_policy = ast.literal_eval(embedded_policy)
-        self.assertEqual(base64.b64decode(embedded_policy),
-                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
+    def test_parent_ready_command_calls_the_protected_guest_status_cli(self):
+        command = parent_state.PARENT_READY_COMMAND
+        helper = "/usr/local/libexec/mester-vm-cloud-init-status.py"
+        self.assertIn("/usr/bin/stat --format='%u:%g:%a:%h:%F'", command)
+        self.assertIn("0:0:644:1:regular file", command)
+        self.assertLess(command.index("/usr/bin/sha256sum -c -"),
+                        command.index(f"/usr/bin/python3 -I {helper} parent-ready"))
+        self.assertIn("sha256sum -c", parent_state.PARENT_READY_COMMAND)
+        self.assertNotIn("python3 -I -c", command)
+        self.assertNotIn("base64", command)
 
         class FakeStatusProcess:
             def __init__(self, return_code, output):
@@ -89,16 +93,15 @@ class SupervisorHandoffTests(unittest.TestCase):
             def kill(self):
                 raise AssertionError("completed synthetic cloud-init process was killed")
 
-        def run_adapter(return_code, output):
+        def run_cli(return_code, output, mode="parent-ready"):
             process = FakeStatusProcess(return_code, output)
-            adapter = source.replace(
-                "process=subprocess.Popen(", "process=_test_process(", 1)
-            namespace = {"_test_process": lambda *_args, **_kwargs: process}
+            stdout = io.StringIO()
             try:
-                exec(compile(adapter, "<parent-cloud-init-test-adapter>", "exec"), namespace)
-                return 0
-            except SystemExit as error:
-                return error.code
+                with (mock.patch.object(cloud_init_status.subprocess, "Popen",
+                                        return_value=process) as popen,
+                      contextlib.redirect_stdout(stdout)):
+                    status = cloud_init_status.main([mode])
+                return status, stdout.getvalue(), popen.call_args.args[0]
             finally:
                 process.stdout.close()
 
@@ -118,11 +121,17 @@ class SupervisorHandoffTests(unittest.TestCase):
             "status": "done", "extended_status": "done", "errors": ["private"],
             "recoverable_errors": {},
         }).encode("utf-8")
-        self.assertEqual(run_adapter(0, clean_done), 0)
-        self.assertEqual(run_adapter(0, running), 41)
-        self.assertEqual(run_adapter(0, degraded), 41)
-        self.assertEqual(run_adapter(0, failed), 41)
-        self.assertEqual(run_adapter(2, clean_done), 41)
+        for output in (clean_done, running, degraded, failed):
+            with self.subTest(parent_output=output[:30]):
+                status, emitted, command = run_cli(0, output)
+                self.assertEqual(status, 0 if output == clean_done else 41)
+                self.assertEqual(emitted, "")
+                self.assertEqual(command, ["/usr/bin/cloud-init", "status", "--format=json"])
+        self.assertEqual(run_cli(2, clean_done)[0], 41)
+        wait_status, wait_output, wait_command = run_cli(0, running, mode="wait")
+        self.assertEqual((wait_status, wait_output), (10, "CLOUD_INIT_RUNNING\n"))
+        self.assertEqual(wait_command, [
+            "/usr/bin/cloud-init", "status", "--wait", "--format=json"])
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -528,7 +537,8 @@ class SupervisorHandoffTests(unittest.TestCase):
                     home=self.home, remote_command=parent_state.PARENT_INSPECT_COMMAND, tty=False)
             try:
                 self.assertEqual(inspect_argv[-1], parent_state.PARENT_INSPECT_COMMAND)
-                self.assertIn("base64.b64decode", inspect_argv[-1])
+                self.assertIn(parent_state.PARENT_GUEST_PROBE_HELPER, inspect_argv[-1])
+                self.assertNotIn("base64", inspect_argv[-1])
             finally:
                 for descriptor in inspect_descriptors:
                     os.close(descriptor)
@@ -732,51 +742,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
 
         with tempfile.TemporaryDirectory() as source_temp:
             source_root = pathlib.Path(source_temp)
-            fixture_files = [
-                "lab-vm",
-                "lib/vm/host-launcher.sh", "lib/vm/desktop-session-env.sh",
-                "lib/vm/cloud-init.sh", "lib/vm/cloud-init-status.py", "lib/vm/proxy.py",
-                "lib/vm/bounded-log.py", "lib/vm/executable-policy.py",
-                "lib/vm/browser-auth-session.py", "lib/vm/callback-listener.py", "lib/vm/virtiofs-socket.py",
-                "lib/vm/guest-user-dirs.py", "lib/vm/guest-opencode-preferences.py",
-                "lib/vm/parent-session-contract.py", "lib/vm/parent-state.py",
-                "lib/vm/parent-launcher.py", "lib/vm/parent-gate.py",
-                 "lib/vm/parent-supervisor.py", "lib/vm/parent-qemu.py",
-                 "lib/vm/parent-provision.py", "lib/vm/profile-control-core.py",
-                 "lib/vm/profile-control.py", "lib/vm/profile-virtiofs-root.json",
-                 "lib/vm/runtime-root.py",
-                 "lib/vm/system-vm.py",
-                 "lib/vm/vm-code-lock.py",
-                 "lib/vm/vm-stage-reporting.py", "lib/vm/vm-instance.py",
-                "lib/vm/guest-compatibility.py", "lib/vm/code-update-transaction.py",
-                "lib/vm/system-vm-workspace.py",
-                "lib/vm/system-vm-metrics.py", "lib/vm/parent-metrics.py",
-                "lib/vm/parent-metrics-collect.py",
-                "lib/vm/system-acceptance.py", "lib/vm/host-dependencies.py", "lib/vm/guest-bootstrap.py",
-                "scripts/parent-readonly-safety-gate.py",
-                "tools/vm-owner-acceptance",
-                "tools/vm-system-install", "systemd/little-mester-vm.service",
-                "systemd/little-mester-vm-proxy.service", "systemd/little-mester-vm-workspace.service",
-                "systemd/little-mester-vm-metrics.service",
-                "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
-                 "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
-                 "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
-                 "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf",
-                 "systemd/little-mester-vm.service.d/95-profile-exclusion.conf",
-                 "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf",
-                 "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf",
-                 "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf",
-                 "systemd-tmpfiles/little-mester-vm-control.conf",
-                  "sudoers/little-mester-vm", "sudoers/little-mester-vm-profile-control",
-                "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-                "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-                "agent/opencode/plugins/host-metrics-tui/package.json",
-                "agent/opencode/plugins/host-metrics-tui/tui.tsx",
-                "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
-                "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
-                "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
-                "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
-            ]
+            fixture_files = ["lab-vm", *executable_policy.HOST_INSTALLATION_DEPENDENCIES]
             for relative in fixture_files:
                 destination = source_root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -787,6 +753,9 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                     shutil.copyfile(ROOT / relative, destination)
                     destination.chmod(0o644)
                 elif relative == "lib/vm/cloud-init-status.py":
+                    shutil.copyfile(ROOT / relative, destination)
+                    destination.chmod(0o644)
+                elif relative == "lib/vm/executable-policy.py":
                     shutil.copyfile(ROOT / relative, destination)
                     destination.chmod(0o644)
                 elif relative == "lib/vm/parent-state.py":

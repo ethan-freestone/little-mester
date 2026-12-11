@@ -8,6 +8,7 @@ after the fixed production installer has enrolled its unprivileged owner.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import grp
 import hashlib
@@ -127,6 +128,7 @@ PROFILE_PROC_WRITE_CONTROLS = (
     "irq/default_smp_affinity",
 )
 PROFILE_HOST_ROOT_WITNESS = pathlib.Path("/etc/hostname")
+PROFILE_OBSERVER_SOURCE = pathlib.Path(__file__).with_name("ci-kvm-profile-observer.py")
 PROFILE_WORKSPACE_UNIT_RE = re.compile(
     r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service\Z")
 SYSTEMD_INVOCATION_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
@@ -212,6 +214,7 @@ PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-
 OWNER_ACCEPTANCE = load_module(
     "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
+PROFILE_OBSERVER = load_module("ci_kvm_profile_observer", PROFILE_OBSERVER_SOURCE)
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 Stage = STAGE_REPORTING.Stage
@@ -1321,244 +1324,6 @@ print(json.dumps({"denied":denied,"workspace_marker":"own-only" if marker else N
 '''
 
 
-_PROFILE_PROC_WITNESS_HELPER = r'''import errno,os
-_proc_witness_unavailable=(errno.EACCES,errno.EPERM,errno.ENOENT,errno.ENOTDIR,
-                           errno.EROFS,errno.ELOOP,errno.ENXIO,errno.EBADF,errno.ESPIPE)
-def proc_path_identity(path,proc_root):
- try: fd=os.open(path,os.O_PATH|os.O_CLOEXEC,dir_fd=proc_root)
- except OSError as error:
-  if error.errno not in _proc_witness_unavailable: raise
-  return None
- try:
-  info=os.fstat(fd)
-  return (info.st_dev,info.st_ino)
- finally:
-  os.close(fd)
-def proc_path_matches_witness(path,proc_root,witness):
- return proc_path_identity(path,proc_root)==witness
-'''
-
-
-_PROFILE_WORKSPACE_PROCESS_PROBE = _PROFILE_PROC_WITNESS_HELPER + r'''import errno,json,os,sys
-peer_pid=int(sys.argv[1])
-runtime_witness=(int(sys.argv[2]),int(sys.argv[3]))
-host_witness=(int(sys.argv[4]),int(sys.argv[5]))
-control_witnesses=[(int(sys.argv[index]),int(sys.argv[index+1]))
-                   for index in range(6,len(sys.argv),2)]
-if (os.getuid()!=0 or os.getgid()!=0 or peer_pid<=1
-        or not 0<runtime_witness[0]<2**63 or not 0<runtime_witness[1]<2**63
-        or not 0<host_witness[0]<2**63 or not 0<host_witness[1]<2**63
-        or len(control_witnesses)!=4
-        or any(not 0<device<2**63 or not 0<inode<2**63
-               for device,inode in control_witnesses)):
- raise SystemExit("workspace process or protected-witness identity is invalid")
-fd_entries=os.listdir(proc_fd_dir)
-if (len(fd_entries)>512 or not fd_entries
-        or any(not name.isdecimal() for name in fd_entries)):
- raise SystemExit("native virtiofsd proc descriptor is not a bounded FD directory")
-fd_numbers={int(name) for name in fd_entries}
-if peer_pid in fd_numbers:
- raise SystemExit("peer host PID unexpectedly appears in the native FD directory")
-try:
- fd=os.open(f"{peer_pid}/status",os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC,
-            dir_fd=proc_fd_dir)
- os.close(fd)
-except OSError as error:
- if error.errno not in (errno.ENOENT,errno.ENOTDIR,errno.EBADF):
-  raise SystemExit("peer process visibility probe failed unexpectedly")
-else:
- raise SystemExit("native proc FD directory exposes a peer process status path")
-try:
- os.kill(peer_pid,0)
-except OSError as error:
- if error.errno!=errno.EPERM:
-  raise SystemExit("peer process signal denial was not proved by EPERM")
-else:
- raise SystemExit("workspace service can signal another profile process")
-denied_errnos=_proc_witness_unavailable
-def reject_witness(path,label,witness,root=proc_fd_dir):
- try: exposed=proc_path_matches_witness(path,root,witness)
- except OSError:
-  raise SystemExit(label+" confinement probe failed unexpectedly") from None
- if exposed: raise SystemExit(label+" exposes a protected filesystem witness")
-def reject_all_witnesses(path,label):
- reject_witness(path,label,runtime_witness)
- reject_witness(path,label,host_witness)
-def require_path_unavailable(path,label):
- if proc_path_identity(path,proc_fd_dir) is not None:
-  raise SystemExit(label+" unexpectedly exposed a path outside the workspace")
-def reject_proc_write_open(path):
- try:
-  fd=os.open(path,os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC,
-             dir_fd=proc_fd_dir)
- except OSError as error:
-  if error.errno not in denied_errnos:
-   raise SystemExit("proc write-control probe failed unexpectedly")
- else:
-  os.close(fd)
-  raise SystemExit("native proc FD directory permits write-open of a kernel control")
-require_path_unavailable("../../../../../../etc/passwd","proc parent traversal")
-for path in ("../../../../../../usr/bin/virtiofsd",
-              "../../../../../../etc/hostname"):
- reject_all_witnesses(path,"proc parent traversal")
-proc_parent_escape_blocked=True
-for number in fd_numbers:
- for path in (str(number),f"{number}/usr/bin/virtiofsd",
-              f"{number}/etc/hostname",
-              f"{number}/../../../../../../usr/bin/virtiofsd",
-              f"{number}/../../../../../../etc/hostname"):
-  reject_all_witnesses(path,"proc descriptor magic-link traversal")
-proc_magic_link_escape_blocked=True
-proc_write_controls_blocked=("sys/kernel/hostname","sys/kernel/core_pattern",
-                              "sysrq-trigger","irq/default_smp_affinity")
-if len(control_witnesses)!=len(proc_write_controls_blocked):
- raise SystemExit("protected kernel-control witnesses are incomplete")
-for number in fd_numbers:
- for witness in control_witnesses:
-  reject_witness(str(number),"proc descriptor magic link",witness)
-for path,witness in zip(proc_write_controls_blocked,control_witnesses):
- reject_proc_write_open(path)
- reject_witness(path,"native proc FD directory",witness)
- reject_witness("proc/"+path,"workspace-root kernel control",witness,root_fd)
- parts=path.split("/")
- for number in fd_numbers:
-  for offset in range(len(parts)):
-   reject_witness(str(number)+"/"+"/".join(parts[offset:]),
-                  "proc descriptor kernel-control path",witness)
-print(json.dumps({"peer_process_hidden":True,"peer_signal_blocked":True,
-                  "proc_parent_escape_blocked":proc_parent_escape_blocked,
-                  "proc_magic_link_escape_blocked":proc_magic_link_escape_blocked,
-                  "proc_write_controls_blocked":list(proc_write_controls_blocked)},
-                  sort_keys=True,separators=(",",":")))
-'''
-
-
-_PROFILE_PROCFS_DESCRIPTOR_HELPER = r'''import ctypes,os
-_procfs_libc=ctypes.CDLL(None,use_errno=True)
-_procfs_libc.fstatfs.argtypes=[ctypes.c_int,ctypes.c_void_p]
-_procfs_libc.fstatfs.restype=ctypes.c_int
-def is_procfs(fd):
- info=ctypes.create_string_buffer(256)
- return (_procfs_libc.fstatfs(fd,ctypes.byref(info))==0
-         and ctypes.c_long.from_buffer(info).value==0x9fa0)
-def procfs_fd_directory_from_descriptor(path):
- try: root_fd=os.open(os.fspath(path),os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
- except OSError: return None
- if is_procfs(root_fd): return root_fd
- os.close(root_fd)
- return None
-def procfs_fd_directories_from_descriptors(paths):
- roots=[]
- for path in paths:
-  root_fd=procfs_fd_directory_from_descriptor(path)
-  if root_fd is not None: roots.append((os.fspath(path),root_fd))
- return roots
-'''
-
-
-_PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER = r'''def proc_exposure(pid, proc_root):
- views=[]
- fd_directory=proc_root/str(pid)/"fd"
- with os.scandir(fd_directory) as descriptors:
-  roots=procfs_fd_directories_from_descriptors(
-   fd_directory/entry.name for entry in descriptors)
- mountinfo=(proc_root/str(pid)/"mountinfo").read_bytes()
- if len(mountinfo)>1048576: raise SystemExit("workspace process mountinfo exceeds probe bound")
- mount_ids={int(line.split(b" ",1)[0]) for line in mountinfo.splitlines()
-            if line and line.split(b" ",1)[0].isdigit()}
- for descriptor_path,root_fd in roots:
-  try:
-   try: names=os.listdir(root_fd)
-   except OSError: names=[]
-   try: read_only=bool(os.fstatvfs(root_fd).f_flag & os.ST_RDONLY)
-   except OSError: read_only=None
-   number=int(pathlib.Path(descriptor_path).name)
-   identity=os.fstat(root_fd)
-   target_identity=os.stat(fd_directory/str(number))
-   if len(names)>512 or not names or any(not name.isdecimal() for name in names):
-    raise SystemExit("native proc FD directory entries are invalid or unbounded")
-   entries=sorted(int(name) for name in names)
-   try:
-    target=os.readlink(fd_directory/str(number))
-    target_kind=("proc-fd-directory" if re.fullmatch(
-     rf"/proc/(?:1|{pid})/fd(?: \(deleted\))?",target) else "other")
-   except OSError:
-    target_kind="unavailable"
-   try:
-    fdinfo=(proc_root/str(pid)/"fdinfo"/str(number)).read_bytes()
-    if len(fdinfo)>4096: raise SystemExit("workspace descriptor metadata exceeds probe bound")
-    mount_line=next(line for line in fdinfo.splitlines() if line.startswith(b"mnt_id:"))
-    mount_id=int(mount_line.split(b":",1)[1].strip())
-   except (OSError,StopIteration,ValueError):
-    mount_id=None
-   views.append({"filesystem":"proc",
-                  "process_pid":pid,"descriptor":number,
-                  "entries":entries,
-                  "directory_identity":[identity.st_dev,identity.st_ino],
-                  "target_identity":[target_identity.st_dev,target_identity.st_ino],
-                  "descriptor_identity_matches":(
-                   identity.st_dev==target_identity.st_dev
-                   and identity.st_ino==target_identity.st_ino),
-                  "descriptor_target_kind":target_kind,"mount_id":mount_id,
-                  "mount_id_visible":(mount_id in mount_ids if mount_id is not None else None),
-                  "read_only":read_only})
-  finally:
-   os.close(root_fd)
- return {"descriptor_views":views}
-'''
-
-
-_PROFILE_WORKSPACE_NSENTER = _PROFILE_PROCFS_DESCRIPTOR_HELPER + r'''import errno,json,os,stat,sys
-target=int(sys.argv[1]); peer_pid=int(sys.argv[2]); probe=sys.argv[3]
-runtime_device=int(sys.argv[4]); runtime_inode=int(sys.argv[5])
-host_device=int(sys.argv[6]); host_inode=int(sys.argv[7])
-if (not 1<target<2**31 or not 1<peer_pid<2**31
-        or not 0<runtime_device<2**63 or not 0<runtime_inode<2**63
-        or not 0<host_device<2**63 or not 0<host_inode<2**63
-        or not isinstance(probe,str) or len(probe)>8192):
- raise SystemExit("invalid workspace process namespace probe input")
-libc=ctypes.CDLL(None,use_errno=True)
-root_fd=os.open(f"/proc/{target}/root",os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
-proc_fds=procfs_fd_directories_from_descriptors(
- f"/proc/{target}/fd/{value}" for value in os.listdir(f"/proc/{target}/fd"))
-if len(proc_fds)!=1: raise SystemExit("actual workspace native proc-FD directory is unavailable or ambiguous")
-proc_fd_dir=proc_fds[0][1]
-namespace_fds=[os.open(f"/proc/{target}/ns/{name}",os.O_RDONLY|os.O_CLOEXEC)
-               for name in ("user","mnt")]
-open_fds=[int(value) for value in os.listdir("/proc/self/fd")]
-try:
- if libc.setns(namespace_fds[0],0)!=0:
-  raise SystemExit("cannot enter actual workspace user namespace")
- if libc.setns(namespace_fds[1],0)!=0:
-  raise SystemExit("cannot enter actual workspace mount namespace")
-finally:
- for fd in namespace_fds: os.close(fd)
-os.setgroups([]); os.setresgid(0,0,0); os.setresuid(0,0,0)
-os.fchdir(root_fd); os.chroot("."); os.chdir("/")
-for fd in open_fds:
- if fd not in (0,1,2,root_fd,proc_fd_dir):
-  try: os.close(fd)
-  except OSError as error:
-   if error.errno!=errno.EBADF: raise
-# Scope the observer to virtiofsd's effective/permitted capabilities and
-# no-new-privileges before running filesystem, process, and kernel-control probes.
-class Header(ctypes.Structure):
- _fields_=[("version",ctypes.c_uint32),("pid",ctypes.c_int)]
-class Data(ctypes.Structure):
- _fields_=[("effective",ctypes.c_uint32),("permitted",ctypes.c_uint32),("inheritable",ctypes.c_uint32)]
-for cap in range(64):
- if libc.prctl(24,cap,0,0,0)!=0 and ctypes.get_errno()!=errno.EINVAL:
-  raise SystemExit("cannot drop observer bounding capabilities")
-mask=sum(1<<cap for cap in (0,1,3,4,6,7,27,31))
-header=Header(0x20080522,0); data=(Data*2)(Data(mask,mask,0),Data(0,0,0))
-if libc.capset(ctypes.byref(header),ctypes.byref(data))!=0 or libc.prctl(38,1,0,0,0)!=0:
- raise SystemExit("cannot scope observer credentials")
-sys.argv=["probe",str(peer_pid),str(runtime_device),str(runtime_inode),
-          str(host_device),str(host_inode),*sys.argv[8:]]
-exec(probe)
-'''
-
-
 def probe_service_namespace(instance, role: str, target_instance,
                             *, workspace_marker: tuple[str, str] | None = None,
                             peer_pid: int | None = None,
@@ -1612,23 +1377,24 @@ def probe_service_namespace(instance, role: str, target_instance,
         require(host_witness_info is not None
                 and stat.S_ISREG(host_witness_info["mode"]),
                 "host-root witness identity is unavailable for proc confinement probe")
-        control_witnesses = []
+        control_witnesses: list[list[int]] = []
         for path in PROFILE_PROC_WRITE_CONTROLS:
             info = SINGLETON_CI.protected_path_lstat(pathlib.Path("/proc") / path)
             require(info is not None and stat.S_ISREG(info["mode"]),
                     "protected kernel-control witness identity is unavailable")
-            control_witnesses.extend((str(info["device"]), str(info["inode"])))
-        process_result = run(
-            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-             _PROFILE_WORKSPACE_NSENTER, str(pid), str(peer_pid),
-             _PROFILE_WORKSPACE_PROCESS_PROBE,
-             str(runtime_executable_info["device"]),
-             str(runtime_executable_info["inode"]),
-             str(host_witness_info["device"]),
-             str(host_witness_info["inode"]), *control_witnesses],
-            timeout=20, capture_diagnostics=True)
+            control_witnesses.append([int(info["device"]), int(info["inode"])])
+        process_output = _invoke_profile_observer({
+            "operation": "process-namespace",
+            "target_pid": pid,
+            "peer_pid": peer_pid,
+            "runtime_identity": [int(runtime_executable_info["device"]),
+                                 int(runtime_executable_info["inode"])],
+            "host_identity": [int(host_witness_info["device"]),
+                              int(host_witness_info["inode"])],
+            "control_identities": control_witnesses,
+        })
         try:
-            process_evidence = json.loads(process_result.stdout)
+            process_evidence = json.loads(process_output)
         except (TypeError, json.JSONDecodeError) as error:
             raise RuntimeError("same-owner workspace process evidence is malformed") from error
         require(type(process_evidence) is dict
@@ -1772,6 +1538,69 @@ def _profile_shutdown_progress(instance):
     return collect
 
 
+@contextlib.contextmanager
+def _installed_profile_observer():
+    """Run only an exact checked-in observer copy protected from owner writes."""
+    source = PROFILE_OBSERVER_SOURCE
+    source_info = os.lstat(source)
+    if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+            or source_info.st_size > 512 * 1024):
+        raise RuntimeError("checked-in profile observer has unsafe source metadata")
+    source_bytes = source.read_bytes()
+    if len(source_bytes) != source_info.st_size:
+        raise RuntimeError("checked-in profile observer changed while it was read")
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    run_directory = os.lstat("/run")
+    if (not stat.S_ISDIR(run_directory.st_mode) or run_directory.st_uid != 0
+            or run_directory.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise RuntimeError("root-owned observer installation directory is not protected")
+    destination = pathlib.Path(
+        f"/run/lm-ci-profile-observer-{os.getpid()}-{uuid.uuid4().hex}.py")
+    installed = False
+    try:
+        run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
+             "-m", "0555", "--", str(source), str(destination)],
+            timeout=10, capture_diagnostics=True)
+        installed = True
+        metadata = SINGLETON_CI.bounded_diagnostic_command(
+            ["/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%h:%F",
+             "--", str(destination)])
+        metadata_rc, metadata_output, metadata_truncated = metadata
+        require(not metadata_rc and not metadata_truncated
+                and metadata_output.strip() == "0:0:555:1:regular file",
+                "privileged profile observer is not a protected root-owned regular file")
+        digest_result = SINGLETON_CI.bounded_diagnostic_command(
+            ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", "--", str(destination)])
+        digest_rc, digest_output, digest_truncated = digest_result
+        require(not digest_rc and not digest_truncated
+                and digest_output.split(maxsplit=1)[0] == source_digest,
+                "privileged profile observer does not match the checked-in source bytes")
+        if source.read_bytes() != source_bytes:
+            raise RuntimeError("checked-in profile observer changed during protected installation")
+        yield destination
+    finally:
+        if installed:
+            result = SINGLETON_CI.bounded_diagnostic_command(
+                ["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(destination)])
+            return_code, _output, truncated = result
+            require(not return_code and not truncated,
+                    "protected temporary profile observer could not be removed")
+
+
+def _invoke_profile_observer(request: dict[str, object], *, timeout: int = 20) -> str:
+    payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    require(len(payload) <= 4096, "profile observer request exceeds its fixed bound")
+    with _installed_profile_observer() as observer:
+        return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(
+            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", str(observer)],
+            input_data=payload, timeout=timeout)
+    if return_code or truncated:
+        detail = SINGLETON_CI.sanitize_diagnostic_output(output)[-1000:]
+        raise RuntimeError("fixed profile observer failed "
+                           f"(exit={return_code}, truncated={truncated}): {detail}")
+    return output
+
+
 def profile_workspace_process_evidence(
         instance, workspace_path: pathlib.Path | str | None = None,
         *, unit_name: str | None = None) -> dict[str, object]:
@@ -1807,65 +1636,12 @@ def profile_workspace_process_evidence(
             workspace_path = mapping.get("workspace", {}).get("path")
         except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
             workspace_path = None
-    script = (_PROFILE_PROCFS_DESCRIPTOR_HELPER + r'''import errno,fcntl,json,os,pathlib,re,sys
-pid=int(sys.argv[1]); group=sys.argv[2]; workspace=sys.argv[3]
-cg=pathlib.PurePosixPath(group)
-if not cg.is_absolute() or ".." in cg.parts: raise SystemExit("unsafe unit cgroup")
-procs=pathlib.Path("/sys/fs/cgroup")/str(cg).lstrip("/")/"cgroup.procs"
-if not procs.is_file(): raise SystemExit("unit cgroup process list unavailable")
-pids=[int(x) for x in procs.read_text().split()]
-if not 1 <= len(pids) <= 128: raise SystemExit("unexpected unit process count")
-''' + _PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER + r'''
-def record(number):
- proc=pathlib.Path("/proc")/str(number)
- status={line.split(":",1)[0]:line.split(":",1)[1].strip()
-         for line in (proc/"status").read_text().splitlines() if ":" in line}
- uid=list(map(int,status["Uid"].split())); gid=list(map(int,status["Gid"].split()))
- argv=[part.decode("utf-8","replace") for part in (proc/"cmdline").read_bytes().split(b"\0") if part]
- info=os.stat(proc/"root")
- limits=next(line.split()[3:5] for line in (proc/"limits").read_text().splitlines()
-             if line.startswith("Max open files"))
- namespaces={name:os.readlink(proc/"ns"/name) for name in ("user","mnt","pid","net")}
- pid_namespace_fd=os.open(proc/"ns"/"pid",os.O_RDONLY|os.O_CLOEXEC)
- try:
-  owner_userns_fd=fcntl.ioctl(pid_namespace_fd,0xB701)
-  try: pid_namespace_owner_userns=os.readlink(f"/proc/self/fd/{owner_userns_fd}")
-  finally: os.close(owner_userns_fd)
- finally: os.close(pid_namespace_fd)
- return {"pid":number,"effective_uid":uid[1],"effective_gid":gid[1],
-          "root":os.readlink(proc/"root"),"root_device":info.st_dev,
-            "root_inode":info.st_ino,"argv":argv,"namespaces":namespaces,
-            "pid_namespace_owner_userns":pid_namespace_owner_userns,
-           "uid_map":(proc/"uid_map").read_text().split(),
-           "gid_map":(proc/"gid_map").read_text().split(),
-           "supplementary_groups":status.get("Groups","").split(),
-            "no_new_privs":status.get("NoNewPrivs")=="1",
-            "namespace_pid":int(status["NSpid"].split()[-1]),
-            "capabilities":{key:int(status[key],16) for key in ("CapEff","CapPrm","CapBnd","CapAmb","CapInh")},
-            "seccomp":status.get("Seccomp"),
-           "max_open_files":list(map(int,limits))}
-members=[]
-for number in pids:
- try: members.append(record(number))
- except (OSError,KeyError,ValueError): pass
-main=next((item for item in members if item["pid"]==pid),None)
-daemons=[item for item in members if any(pathlib.Path(arg).name=="virtiofsd" for arg in item["argv"])]
-for daemon in daemons:
- daemon["proc_exposure"]=proc_exposure(daemon["pid"],pathlib.Path("/proc"))
-workspace_id=None
-if workspace:
- info=os.stat(workspace); workspace_id=[info.st_dev,info.st_ino]
-print(json.dumps({"main":main,"virtiofsd":daemons,"workspace_identity":workspace_id,
- "host_userns":os.readlink("/proc/self/ns/user")},
- sort_keys=True,separators=(",",":")))''')
-    process_result = SINGLETON_CI.bounded_diagnostic_command(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
-         pid_text, unit.get("ControlGroup", ""), str(workspace_path or "")])
-    process_rc, process_output, process_truncated = process_result
-    if process_rc or process_truncated:
-        detail = SINGLETON_CI.sanitize_diagnostic_output(process_output)[-1000:]
-        raise RuntimeError("live workspace process evidence is unavailable "
-                           f"(exit={process_rc}, truncated={process_truncated}): {detail}")
+    process_output = _invoke_profile_observer({
+        "operation": "process-evidence",
+        "pid": int(pid_text),
+        "cgroup": unit.get("ControlGroup", ""),
+        "workspace": str(workspace_path or ""),
+    })
     try:
         process = json.loads(process_output)
     except (TypeError, json.JSONDecodeError) as error:
@@ -2077,7 +1853,7 @@ def verify_profile_workspace_service(
 
 def verify_profile_workspace_proc_exposure(
         proc: object, *, pid: object) -> dict:
-    """Require the native procfs FD directory to identify this daemon's FD table."""
+    """Require a live bounded proc-FD handle in this daemon's exact PID table."""
     require(type(proc) is dict,
             f"live workspace proc exposure evidence is malformed: {proc}")
     views = proc.get("descriptor_views")
@@ -2091,18 +1867,23 @@ def verify_profile_workspace_proc_exposure(
             and len(views[0].get("entries", [])) <= 512
             and views[0].get("entries") == sorted(set(views[0].get("entries", [])))
             and views[0].get("descriptor") in views[0].get("entries", [])
-            and type(views[0].get("directory_identity")) is list
-            and len(views[0].get("directory_identity")) == 2
-            and all(type(number) is int and number > 0
-                    for number in views[0].get("directory_identity", []))
-            and views[0].get("target_identity") == views[0].get("directory_identity")
-            and views[0].get("descriptor_identity_matches") is True
-            and views[0].get("descriptor_target_kind") == "proc-fd-directory"
+            and type(views[0].get("fdinfo_flags")) is int
+            and views[0].get("fdinfo_flags") & os.O_PATH != 0
+            and type(views[0].get("table_owner_tgid")) is int
+            and type(views[0].get("target_proc_view_tgid")) is int
+            and views[0].get("table_owner_tgid")
+            == views[0].get("target_proc_view_tgid")
+            and type(views[0].get("owner_pid_namespace")) is list
+            and len(views[0].get("owner_pid_namespace", [])) == 2
+            and all(type(number) is int and number >= 0
+                    for number in views[0].get("owner_pid_namespace", []))
+            and views[0].get("owner_pid_namespace", [0, 0])[1] > 0
+            and views[0].get("owner_pid_namespace")
+            == views[0].get("target_pid_namespace")
             and type(views[0].get("mount_id")) is int
-            and views[0].get("mount_id") > 0
-            and views[0].get("mount_id_visible") is False
-            and type(views[0].get("read_only")) is bool,
-            f"live workspace native proc descriptor is not its exact bounded FD directory: {proc}")
+             and views[0].get("mount_id") > 0
+             and type(views[0].get("read_only")) is bool,
+            f"live workspace proc descriptor is not a bounded self-member FD directory: {proc}")
     return proc
 
 
@@ -3364,13 +3145,18 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 ("proxy-listener", ["/usr/bin/ss", "-ltnH", f"sport = :{instance.proxy_port}"]),
                 # Root-only metadata inspection is for failure evidence only;
                 # profile service readiness remains the production socket gate.
-                ("metrics-socket-ancestry", ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
-                 "-c", SINGLETON_CI.METRICS_PATH_METADATA_SCRIPT,
-                 str(instance.metrics_socket)]),
+                ("metrics-socket-ancestry", None),
             )
             for label, argv in commands:
                 try:
-                    return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(argv)
+                    if argv is None:
+                        result = SINGLETON_CI._run_system_unit_helper(
+                            "path-metadata", {"path": str(instance.metrics_socket)}, timeout=10)
+                        return_code = result.returncode
+                        output = result.stdout.decode("utf-8", "replace")
+                        truncated = len(result.stdout) > SINGLETON_CI.DIAGNOSTIC_CAPTURE_LIMIT
+                    else:
+                        return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(argv)
                     output = SINGLETON_CI.sanitize_diagnostic_output(output)
                     suffix = " truncated=true" if truncated else ""
                     lines.append(f"--- {label} exit={return_code}{suffix} ---")

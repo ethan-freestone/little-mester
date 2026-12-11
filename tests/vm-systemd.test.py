@@ -8,7 +8,6 @@ import contextlib
 import datetime
 import errno
 import hashlib
-import http.client
 import importlib.machinery
 import importlib.util
 import inspect
@@ -30,7 +29,6 @@ import tempfile
 import textwrap
 import time
 import unittest
-import urllib.request
 from types import SimpleNamespace
 from unittest import mock
 
@@ -51,6 +49,8 @@ system_installer = load("vm_system_install", ROOT / "tools/vm-system-install")
 contract = load("parent_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 bootstrap = load("guest_bootstrap", ROOT / "lib/vm/guest-bootstrap.py")
 acceptance = load("system_acceptance", ROOT / "lib/vm/system-acceptance.py")
+host_metrics_contract = load(
+    "host_metrics_contract", ROOT / "lib/vm/host-metrics-contract.py")
 
 
 def cloud_init_result(status, *, return_code=0, extended_status=None,
@@ -421,29 +421,36 @@ class SystemdPolicyTests(unittest.TestCase):
                 destination.chmod(stat.S_IMODE(source.stat().st_mode))
 
             probe = textwrap.dedent('''\
-                import os, pathlib, sys, types
+                import importlib.machinery, importlib.util, os, pathlib, sys, types
 
                 root = pathlib.Path(sys.argv[1])
                 entry = root / "tools/vm-system-install"
-                namespace = {"__name__": "vm_system_install_bytecode_probe",
-                             "__file__": str(entry)}
-                exec(compile(entry.read_bytes(), str(entry), "exec"), namespace)
+                loader = importlib.machinery.SourceFileLoader(
+                    "vm_system_install_bytecode_probe", str(entry))
+                # Importing the entrypoint as a fixture would otherwise cache
+                # its own bytecode before its main() guard runs.
+                loader.set_data = lambda *_args, **_kwargs: None
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                assert spec is not None
+                namespace = importlib.util.module_from_spec(spec)
+                sys.modules[loader.name] = namespace
+                loader.exec_module(namespace)
                 assert not sys.dont_write_bytecode, "-I unexpectedly disabled bytecode writes"
-                namespace["source_root"] = lambda: root
-                namespace["verify_source"] = lambda _root: None
-                namespace["refuse"] = lambda _message: None
-                namespace["pwd"].getpwnam = lambda _name: types.SimpleNamespace(pw_uid=1)
+                namespace.source_root = lambda: root
+                namespace.verify_source = lambda _root: None
+                namespace.refuse = lambda _message: None
+                namespace.pwd.getpwnam = lambda _name: types.SimpleNamespace(pw_uid=1)
 
                 def exercise_signed_loader(*_args, **_kwargs):
-                    namespace["_system_acceptance_module"]()
+                    namespace._system_acceptance_module()
 
-                namespace["install_profile_control"] = exercise_signed_loader
+                namespace.install_profile_control = exercise_signed_loader
                 os.environ["SUDO_USER"] = "fixture-owner"
                 sys.argv = [str(entry), "--install-profile-control", "--bundle", "/dev/null",
                             "--signature", "/dev/null"]
-                assert namespace["main"]() == 0
+                assert namespace.main() == 0
                 assert sys.dont_write_bytecode
-                loaded = namespace["_SYSTEM_ACCEPTANCE_MODULE"]
+                loaded = namespace._SYSTEM_ACCEPTANCE_MODULE
                 assert pathlib.Path(loaded.__file__).resolve() == (
                     root / "lib/vm/system-acceptance.py").resolve()
                 assert not list(root.rglob("*.pyc")), "pinned installer source gained bytecode"
@@ -506,6 +513,24 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("KVM_CHECK_CALLED", result.stdout)
         self.assertNotIn("VM_COMMANDS_CHECK_CALLED", result.stdout)
+
+    def test_host_launcher_cloud_init_command_uses_the_installed_fixed_cli(self):
+        script = textwrap.dedent(f"""\
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_cloud_init_status_command
+        """)
+        result = subprocess.run(
+            ["/usr/bin/bash", "-c", script], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/usr/bin/stat --format=%u:%g:%a:%h:%F", result.stdout)
+        self.assertIn("/usr/bin/sha256sum -c -", result.stdout)
+        self.assertIn(hashlib.sha256(
+            (ROOT / "lib/vm/cloud-init-status.py").read_bytes()).hexdigest(), result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith(
+            "/usr/bin/python3 -I /usr/local/libexec/mester-vm-cloud-init-status.py wait"))
+        self.assertNotIn("python3 -I -c", result.stdout)
 
     def test_profile_control_bootstrap_accepts_only_the_pre_enrolled_trust_key(self):
         with tempfile.TemporaryDirectory(prefix="profile-control-substrate-") as temporary:
@@ -1226,7 +1251,14 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py"', installer)
         self.assertEqual(system_installer.FILES["lib/vm/executable-policy.py"],
                          ("/usr/lib/little-mester-vm/executable-policy.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/host-metrics-contract.py"],
+                         ("/usr/lib/little-mester-vm/host-metrics-contract.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/parent-guest-probes.py"],
+                         ("/usr/lib/little-mester-vm/parent-guest-probes.py", 0o644))
         self.assertIn("lib/vm/executable-policy.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/guest-bootstrap.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/host-metrics-contract.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/parent-guest-probes.py", system_installer.UPDATE_ADDITIONALS)
         self.assertIn("lib/vm/executable-policy.py",
                       system_installer.PERMANENT_INTERLOCK_RELATIVES)
         self.assertIn('Parse the exact pinned policy before creating accounts', installer)
@@ -2257,6 +2289,25 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertNotIn("/dev/vda", script)
         self.assertNotIn("mkdir", script)
 
+    def test_system_acceptance_guest_probe_sources_are_fixed_and_syntax_checked(self):
+        commands = (
+            acceptance._guest_persistence_marker_command(
+                "verify", ".lm-system-accept-testnonce", "systemd-owner-testnonce"),
+            acceptance.direct_egress_blocked_command(),
+        )
+        for index, command in enumerate(commands):
+            with self.subTest(command=index):
+                argv = shlex.split(command)
+                if argv[:2] == ["python3", "-c"]:
+                    source_index = 2
+                elif argv[:3] == ["python3", "-I", "-c"]:
+                    source_index = 3
+                else:
+                    self.fail(f"unexpected guest probe interpreter argv: {argv[:3]}")
+                self.assertGreaterEqual(len(argv), source_index + 1)
+                compile(argv[source_index], f"<fixed-system-acceptance-probe-{index}>", "exec")
+                self.assertNotIn("base64", argv[source_index])
+
     def test_guest_persistence_marker_script_accepts_virtio_blk_and_uses_verified_dirfd(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = pathlib.Path(temporary)
@@ -2371,6 +2422,16 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("/usr/local/bin/lm-opencode", files)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", files)
         self.assertIn("/usr/local/libexec/lm-guest-user-dirs.py", files)
+        cloud_init_status = files[bootstrap.CLOUD_INIT_STATUS_HELPER]
+        self.assertEqual(cloud_init_status["owner"], "root:root")
+        self.assertEqual(cloud_init_status["permissions"], "0644")
+        self.assertEqual(base64.b64decode(cloud_init_status["content"], validate=True),
+                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
+        guest_probes = files["/usr/local/libexec/lm-parent-guest-probes.py"]
+        self.assertEqual((guest_probes["owner"], guest_probes["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(guest_probes["content"],
+                         (ROOT / "lib/vm/parent-guest-probes.py").read_text())
         self.assertIn("/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.js", files)
@@ -2409,6 +2470,18 @@ class SystemdPolicyTests(unittest.TestCase):
         legacy = contract.parent_cloud_init_data(
             host_private="private-key\n", host_public="ssh-ed25519 AAAA host\n",
             control_public="ssh-ed25519 AAAA control\n")
+        legacy_status = next(item for item in legacy["write_files"]
+                             if item["path"] == bootstrap.CLOUD_INIT_STATUS_HELPER)
+        self.assertEqual((legacy_status["owner"], legacy_status["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(legacy_status["content"],
+                         (ROOT / "lib/vm/cloud-init-status.py").read_text())
+        legacy_probes = next(item for item in legacy["write_files"]
+                             if item["path"] == "/usr/local/libexec/lm-parent-guest-probes.py")
+        self.assertEqual((legacy_probes["owner"], legacy_probes["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(legacy_probes["content"],
+                         (ROOT / "lib/vm/parent-guest-probes.py").read_text())
         legacy_launcher = next(item["content"] for item in legacy["write_files"]
                                if item.get("path") == "/usr/local/bin/lm-opencode")
         self.assertIn("cd /home/mester/workspace", legacy_launcher)
@@ -2462,6 +2535,16 @@ class SystemdPolicyTests(unittest.TestCase):
         embedded_source = base64.b64decode(bootstrap_match.group(1)).decode("utf-8")
         self.assertIn('NPM_CHANNEL_URL = "https://registry.npmjs.org/npm/next-10"',
                       embedded_source)
+        status_start = smoke_yaml.index(
+            f"  - path: {bootstrap.CLOUD_INIT_STATUS_HELPER}\n")
+        status_end = smoke_yaml.find("\n  - path:", status_start + 1)
+        status_block = smoke_yaml[status_start:status_end]
+        self.assertIn("owner: root:root", status_block)
+        self.assertIn("permissions: '0644'", status_block)
+        status_match = re.search(r"(?m)^    content: ([A-Za-z0-9+/=]+)$", status_block)
+        self.assertIsNotNone(status_match)
+        self.assertEqual(base64.b64decode(status_match.group(1), validate=True),
+                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
         generated = bootstrap.build_foundation(
             name="system-test", uid=1000, ssh_key="ssh-ed25519 AAAA test",
             workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
@@ -2713,6 +2796,10 @@ class SystemdPolicyTests(unittest.TestCase):
             shutil.copyfile(ROOT / "lib/vm/guest-opencode-preferences.py",
                             installed / "guest-opencode-preferences.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
+            shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
+                            installed / "cloud-init-status.py")
+            shutil.copyfile(ROOT / "lib/vm/parent-guest-probes.py",
+                            installed / "parent-guest-probes.py")
             shutil.copyfile(ROOT / "lib/vm/parent-session-contract.py",
                             installed / "parent-session-contract.py")
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
@@ -2966,27 +3053,17 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             "temperatures": None,
         }
 
-    def setUp(self):
-        with mock.patch.object(acceptance, "_guest_ssh") as guest_ssh:
-            acceptance._host_metrics_check()
-        guest_ssh.assert_called_once()
-        self.command = guest_ssh.call_args.args[0]
-        self.operation = guest_ssh.call_args.kwargs["operation"]
-        argv = shlex.split(self.command)
-        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
-        self.assertEqual(len(argv), 4)
-        self.script = argv[3]
-        self.last_events = []
-
-    def execute_captured_script(self, payload, *, body=None, headers=None,
-                                history=None, history_body=None, history_headers=None,
-                                post_status=405):
-        if body is None:
-            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        if headers is None:
-            headers = {
+    def execute_contract(self, payload=None, *, metrics_body=None, metrics_headers=None,
+                         history=None, history_body=None, history_headers=None,
+                         post_status=405):
+        if payload is None:
+            payload = self.valid_payload()
+        if metrics_body is None:
+            metrics_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if metrics_headers is None:
+            metrics_headers = {
                 "Cache-Control": "no-store",
-                "Content-Length": str(len(body)),
+                "Content-Length": str(len(metrics_body)),
             }
         if history is None:
             availability = payload.get("availability", {}) if isinstance(payload, dict) else {}
@@ -2999,86 +3076,116 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             history_body = json.dumps(history, separators=(",", ":")).encode("utf-8")
         if history_headers is None:
             history_headers = {"Cache-Control": "no-store"}
-        events = self.last_events = []
+        events = []
+        self.last_events = events
 
         class GetResponse:
-            def __init__(self, response_headers, response_body, label):
-                self.headers = response_headers
-                self.body = response_body
+            def __init__(self, label, headers, body):
                 self.label = label
+                self.headers = headers
+                self.body = body
 
             def read(self, limit=-1):
                 events.append((self.label + "-read", limit))
                 return self.body if limit < 0 else self.body[:limit]
 
             def close(self):
-                events.append(self.label + "-close")
+                events.append((self.label + "-close",))
 
-        metrics_response = GetResponse(headers, body, "metrics")
-        history_response = GetResponse(history_headers, history_body, "history")
+        responses = {
+            host_metrics_contract.METRICS_URL: GetResponse(
+                "metrics", metrics_headers, metrics_body),
+            host_metrics_contract.HISTORY_URL: GetResponse(
+                "history", history_headers, history_body),
+        }
 
         def urlopen(url, *, timeout):
-            self.assertEqual(timeout, 3)
-            if url == "http://10.0.2.100:19532/metrics":
-                events.append("metrics-request")
-                return metrics_response
-            if url == "http://10.0.2.100:19532/history?n=60":
-                events.append("history-request")
-                return history_response
-            raise AssertionError("unexpected host metrics GET endpoint")
+            label = "metrics" if url == host_metrics_contract.METRICS_URL else "history"
+            events.append((label + "-request", url, timeout))
+            if url not in responses:
+                raise AssertionError("unexpected host metrics GET endpoint")
+            return responses[url]
 
         class PostResponse:
             status = post_status
 
         class Connection:
             def __init__(self, host, port, *, timeout):
-                if (host, port, timeout) != ("10.0.2.100", 19532, 3):
-                    raise AssertionError("unexpected host metrics POST endpoint")
-                events.append("post-connection")
+                events.append(("post-connection", host, port, timeout))
 
             def request(self, method, target):
-                if (method, target) != ("POST", "/metrics"):
-                    raise AssertionError("unexpected host metrics POST request")
-                events.append("post-request")
+                events.append(("post-request", method, target))
 
             def getresponse(self):
-                events.append("post-response")
+                events.append(("post-response",))
                 return PostResponse()
 
             def close(self):
-                events.append("post-close")
+                events.append(("post-close",))
 
-        with mock.patch.object(urllib.request, "urlopen", side_effect=urlopen), \
-                mock.patch.object(http.client, "HTTPConnection", Connection):
-            exec(compile(self.script, "<captured-host-metrics-command>", "exec"), {})
+        with (mock.patch.object(host_metrics_contract.urllib.request,
+                                "urlopen", side_effect=urlopen),
+              mock.patch.object(host_metrics_contract.http.client,
+                                "HTTPConnection", Connection)):
+            host_metrics_contract.verify_host_metrics_contract()
         return events
 
-    def assert_rejected(self, payload, *, body=None, headers=None, history=None,
+    def assert_rejected(self, payload=None, *, metrics_body=None, metrics_headers=None,
+                        history=None, history_body=None, history_headers=None,
                         post_status=405, post_expected=False):
-        with self.assertRaises((AssertionError, TypeError, ValueError)):
-            self.execute_captured_script(payload, body=body, headers=headers,
-                                         history=history,
-                                         post_status=post_status)
-        self.assertIn("metrics-close", self.last_events)
-        self.assertEqual("post-request" in self.last_events, post_expected)
+        with self.assertRaises(host_metrics_contract.HostMetricsContractError):
+            self.execute_contract(
+                payload, metrics_body=metrics_body, metrics_headers=metrics_headers,
+                history=history, history_body=history_body,
+                history_headers=history_headers, post_status=post_status)
+        self.assertIn(("metrics-close",), self.last_events)
+        self.assertEqual(("post-request", "POST", "/metrics") in self.last_events,
+                         post_expected)
         if post_expected:
-            self.assertIn("post-close", self.last_events)
+            self.assertIn(("post-close",), self.last_events)
 
-    def test_captured_command_checks_contract_and_consumes_post_405(self):
-        self.assertEqual(self.operation, "verify_host_metrics_transport")
-        events = self.execute_captured_script(self.valid_payload())
-        self.assertEqual(events, [
-            "metrics-request", ("metrics-read", 16385), "metrics-close",
-            "history-request", ("history-read", 32769), "history-close",
-            "post-connection", "post-request", "post-response", "post-close",
+    def test_production_guest_command_uses_the_installed_fixed_cli(self):
+        with mock.patch.object(acceptance, "_guest_ssh") as guest_ssh:
+            acceptance._host_metrics_check()
+        guest_ssh.assert_called_once()
+        self.assertEqual(
+            guest_ssh.call_args.args[0],
+            "/usr/bin/python3 -I /usr/local/libexec/"
+            "mester-vm-host-metrics-contract.py")
+        self.assertEqual(guest_ssh.call_args.kwargs["operation"],
+                         "verify_host_metrics_transport")
+        self.assertEqual(shlex.split(guest_ssh.call_args.args[0]), [
+            "/usr/bin/python3", "-I",
+            "/usr/local/libexec/mester-vm-host-metrics-contract.py",
         ])
-        for sequence in (1, 2**63 - 1):
-            with self.subTest(sequence=sequence):
-                payload = self.valid_payload()
-                payload["sequence"] = sequence
-                self.execute_captured_script(payload)
 
-    def test_allowed_availability_statuses_and_unavailable_nulls_are_accepted(self):
+    def test_guest_bootstrap_installs_exact_read_only_metrics_contract_asset(self):
+        user_data = bootstrap.build_foundation(
+            name="metrics-test", uid=1000, ssh_key="ssh-ed25519 AAAA test",
+            workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
+        asset = next(item for item in user_data["write_files"]
+                     if item["path"] == bootstrap.HOST_METRICS_CONTRACT_HELPER)
+        self.assertEqual((asset["owner"], asset["permissions"]), ("root:root", "0555"))
+        self.assertEqual(base64.b64decode(asset["content"], validate=True),
+                         (ROOT / "lib/vm/host-metrics-contract.py").read_bytes())
+
+    def test_valid_payload_checks_request_read_close_order_and_bounded_arguments(self):
+        events = self.execute_contract()
+        self.assertEqual(events, [
+            ("metrics-request", host_metrics_contract.METRICS_URL, 3),
+            ("metrics-read", 16_385), ("metrics-close",),
+            ("history-request", host_metrics_contract.HISTORY_URL, 3),
+            ("history-read", 32_769), ("history-close",),
+            ("post-connection", "10.0.2.100", 19532, 3),
+            ("post-request", "POST", "/metrics"), ("post-response",),
+            ("post-close",),
+        ])
+        self.assertEqual(host_metrics_contract.METRICS_READ_LIMIT, 16_384)
+        self.assertEqual(host_metrics_contract.HISTORY_READ_LIMIT, 32_768)
+        self.assertEqual(host_metrics_contract.HISTORY_ROW_LIMIT, 60)
+        self.assertEqual(host_metrics_contract.REQUEST_TIMEOUT_SECONDS, 3)
+
+    def test_availability_statuses_and_unavailable_null_values_are_accepted(self):
         statuses = (
             "available", "unsupported", "no_device", "no_sensors", "timeout",
             "permission_denied", "collector_failed", "malformed",
@@ -3088,44 +3195,49 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             with self.subTest(status=status):
                 payload = self.valid_payload()
                 payload["availability"][categories[index % len(categories)]] = status
-                self.execute_captured_script(payload)
+                self.execute_contract(payload)
 
-    def test_exact_schema_rejects_legacy_missing_and_extra_fields(self):
+        payload = self.valid_payload()
+        payload.update({"cpu": 0.5, "memory": 0.75, "gpu": [{"name": "gpu0"}],
+                        "temperatures": {"cpu": 40}})
+        payload["availability"] = {
+            "cpu": "available", "memory": "available", "gpus": "available",
+            "temperatures": "available",
+        }
+        self.execute_contract(payload)
+
+    def test_exact_metrics_schema_rejects_legacy_missing_and_extra_fields(self):
         legacy = self.valid_payload()
         legacy.pop("run_id")
         legacy.pop("sequence")
-        with self.subTest(case="legacy seven-field"):
-            self.assert_rejected(legacy)
-
+        self.assert_rejected(legacy)
         for key in ("run_id", "sequence"):
             with self.subTest(missing=key):
                 payload = self.valid_payload()
                 del payload[key]
                 self.assert_rejected(payload)
-
         payload = self.valid_payload()
         payload["unexpected"] = True
         self.assert_rejected(payload)
 
-    def test_invalid_run_ids_and_sequences_are_rejected(self):
+    def test_invalid_metrics_run_ids_and_sequences_are_rejected(self):
         for run_id in ("", None, 123, "a" * 31, "a" * 33,
                        "A" * 32, "g" * 32, "a" * 31 + "!"):
             with self.subTest(run_id=run_id):
                 payload = self.valid_payload()
                 payload["run_id"] = run_id
                 self.assert_rejected(payload)
-
         for sequence in (True, None, "9", 9.0, 0, -1, 2**63):
             with self.subTest(sequence=sequence):
                 payload = self.valid_payload()
                 payload["sequence"] = sequence
                 self.assert_rejected(payload)
 
-    def test_existing_transport_source_gpu_availability_and_method_gates_remain(self):
+    def test_response_size_source_gpu_and_availability_policy_are_enforced(self):
         body = json.dumps(self.valid_payload(), separators=(",", ":")).encode()
-        oversized = body + b" " * (16385 - len(body))
-        self.assertEqual(len(oversized), 16385)
-        self.assert_rejected(self.valid_payload(), body=oversized)
+        oversized = body + b" " * (16_385 - len(body))
+        self.assertEqual(len(oversized), 16_385)
+        self.assert_rejected(self.valid_payload(), metrics_body=oversized)
 
         cases = []
         payload = self.valid_payload()
@@ -3143,37 +3255,55 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         payload = self.valid_payload()
         payload["availability"]["cpu"] = "unknown"
         cases.append(("unknown status", payload))
+        payload = self.valid_payload()
+        payload["availability"]["cpu"] = []
+        cases.append(("non-string status", payload))
+        payload = self.valid_payload()
+        payload["cpu"] = 0.5
+        cases.append(("unavailable CPU not null", payload))
+        payload = self.valid_payload()
+        payload["memory"] = 0.5
+        cases.append(("unavailable memory not null", payload))
+        payload = self.valid_payload()
+        payload["temperatures"] = {}
+        cases.append(("unavailable temperatures not null", payload))
+        payload = self.valid_payload()
+        payload["gpu"] = [{"name": "gpu0"}]
+        cases.append(("unavailable GPUs not empty", payload))
         for label, invalid in cases:
             with self.subTest(case=label):
                 self.assert_rejected(invalid)
 
-        self.assert_rejected(self.valid_payload(), post_status=200, post_expected=True)
-
-    def test_get_cache_and_content_length_headers_are_enforced(self):
+    def test_metrics_cache_control_and_content_length_headers_are_required(self):
         body = json.dumps(self.valid_payload(), separators=(",", ":")).encode()
         invalid_headers = (
-            ("missing Cache-Control", {"Content-Length": str(len(body))}),
-            ("wrong Cache-Control", {"Cache-Control": "private", "Content-Length": str(len(body))}),
-            ("missing Content-Length", {"Cache-Control": "no-store"}),
-            ("malformed Content-Length", {"Cache-Control": "no-store", "Content-Length": "not-a-length"}),
-            ("mismatched Content-Length", {"Cache-Control": "no-store", "Content-Length": str(len(body) + 1)}),
+            {"Content-Length": str(len(body))},
+            {"Cache-Control": "private", "Content-Length": str(len(body))},
+            {"Cache-Control": "no-store"},
+            {"Cache-Control": "no-store", "Content-Length": "not-a-length"},
+            {"Cache-Control": "no-store", "Content-Length": str(len(body) + 1)},
         )
-        for label, headers in invalid_headers:
-            with self.subTest(case=label):
-                self.assert_rejected(self.valid_payload(), headers=headers)
+        for headers in invalid_headers:
+            with self.subTest(headers=headers):
+                self.assert_rejected(self.valid_payload(), metrics_headers=headers)
 
-    def test_history_schema_and_identity_are_checked(self):
+    def test_history_schema_run_identity_uniqueness_and_gpu_nulls_are_checked(self):
+        payload = self.valid_payload()
         history = [{
-            "run_id": "a" * 32, "sequence": 9,
-            "timestamp": "2026-11-20T00:00:00.000Z", "gpu_util": None,
+            "run_id": payload["run_id"], "sequence": payload["sequence"],
+            "timestamp": payload["timestamp"], "gpu_util": None,
             "vram_pct": None, "gpu_temp": None,
-            "availability": self.valid_payload()["availability"],
+            "availability": payload["availability"],
         }]
-        self.execute_captured_script(self.valid_payload(), history=history)
+        self.execute_contract(payload, history=history)
+
         invalid_cases = []
         invalid = json.loads(json.dumps(history))
         invalid[0]["unexpected"] = True
         invalid_cases.append(("extra field", invalid))
+        invalid = json.loads(json.dumps(history))
+        del invalid[0]["gpu_util"]
+        invalid_cases.append(("missing field", invalid))
         invalid = json.loads(json.dumps(history))
         invalid[0]["run_id"] = "b" * 32
         invalid_cases.append(("foreign run", invalid))
@@ -3183,9 +3313,26 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         invalid[0]["availability"]["gpus"] = "no_device"
         invalid[0]["gpu_util"] = 4
         invalid_cases.append(("unavailable GPU value", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["sequence"] = True
+        invalid_cases.append(("boolean sequence", invalid))
         for label, invalid_history in invalid_cases:
             with self.subTest(case=label):
-                self.assert_rejected(self.valid_payload(), history=invalid_history)
+                self.assert_rejected(payload, history=invalid_history)
+
+        too_many_rows = json.loads(json.dumps(history)) * 61
+        self.assert_rejected(payload, history=too_many_rows)
+        body = json.dumps(history, separators=(",", ":")).encode()
+        oversized = body + b" " * (32_769 - len(body))
+        self.assertEqual(len(oversized), 32_769)
+        self.assert_rejected(payload, history_body=oversized)
+        self.assert_rejected(
+            payload, history_headers={"Cache-Control": "private"})
+
+    def test_post_must_be_rejected_with_405_and_connection_is_closed(self):
+        self.assert_rejected(post_status=200, post_expected=True)
+        self.assertIn(("post-response",), self.last_events)
+        self.assertIn(("post-close",), self.last_events)
 
 
 class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):

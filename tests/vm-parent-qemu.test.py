@@ -12,6 +12,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("parent_qemu", ROOT / "lib/vm/parent-qemu.py")
 parent_qemu = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parent_qemu)
+POLICY_SPEC = importlib.util.spec_from_file_location(
+    "parent_qemu_executable_policy", ROOT / "lib/vm/executable-policy.py")
+executable_policy = importlib.util.module_from_spec(POLICY_SPEC)
+POLICY_SPEC.loader.exec_module(executable_policy)
 
 
 class ParentQemuArgvTests(unittest.TestCase):
@@ -231,8 +235,8 @@ class ParentQemuArgvTests(unittest.TestCase):
                          "unix:/private/parent/qmp.sock,server=on,wait=off")
 
     def test_qemu_builder_is_a_protected_launcher_dependency(self):
-        lab = (ROOT / "lab-vm").read_text()
-        self.assertIn('root / "lib/vm/parent-qemu.py"', lab)
+        self.assertIn("lib/vm/parent-qemu.py",
+                      executable_policy.HOST_INSTALLATION_DEPENDENCIES)
         self.assertEqual(os.lstat(ROOT / "lib/vm/parent-qemu.py").st_mode & 0o170000, 0o100000)
 
     def test_refuses_untrusted_executable_paths_seed_option_injection_and_invalid_ports(self):

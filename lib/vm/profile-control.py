@@ -16,6 +16,7 @@ import errno
 import fcntl
 import grp
 import hashlib
+import importlib.abc
 import importlib.util
 import json
 import os
@@ -30,7 +31,6 @@ import struct
 import subprocess
 import sys
 import time
-import types
 import uuid
 from typing import Any, TypedDict
 
@@ -88,6 +88,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/guest-user-dirs.py": 0o644,
     "lib/vm/guest-compatibility.py": 0o644,
     "lib/vm/parent-session-contract.py": 0o644,
+    "lib/vm/parent-guest-probes.py": 0o644,
     "lib/vm/guest-opencode-preferences.py": 0o644,
     "lib/vm/executable-policy.py": 0o644,
     "lib/vm/vm-stage-reporting.py": 0o644,
@@ -106,6 +107,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/parent-qemu.py": 0o644,
     "lib/vm/parent-provision.py": 0o644,
     "lib/vm/guest-bootstrap.py": 0o644,
+    "lib/vm/host-metrics-contract.py": 0o644,
     "tools/vm-owner-acceptance": 0o755,
     "lib/vm/host-launcher.sh": 0o644,
     "lib/vm/desktop-session-env.sh": 0o644,
@@ -295,6 +297,34 @@ def _validate_provisioner_base_declaration(source: bytes, path: pathlib.Path,
         raise Refused("selected profile provisioner base contract differs from signed policy")
 
 
+class _VerifiedRuntimeSourceLoader(importlib.abc.SourceLoader):
+    """Import only the exact source bytes already checked against a pinned SHA."""
+
+    def __init__(self, name: str, path: pathlib.Path, source: bytes):
+        self._name = name
+        self._path = path
+        self._source = source
+
+    def get_filename(self, fullname: str) -> str:
+        if fullname != self._name:
+            raise ImportError("verified runtime loader received a different module name")
+        return str(self._path)
+
+    def get_data(self, path: str) -> bytes:
+        if pathlib.Path(path) != self._path:
+            raise OSError("verified runtime loader refuses uncaptured source paths")
+        return self._source
+
+    def path_stats(self, path: str) -> dict[str, int]:
+        if pathlib.Path(path) != self._path:
+            raise OSError("verified runtime loader refuses uncaptured module paths")
+        return {"mtime": 0, "size": len(self._source)}
+
+    def set_data(self, path: str, data: bytes, *, _mode: int = 0o666) -> None:
+        # Pinned runtime imports must not create bytecode next to immutable assets.
+        return None
+
+
 def _load_profile_provisioner(instance, expected_manifest_sha256: str,
                               base_sha256: str):
     path, source = _runtime_module_source(
@@ -306,14 +336,14 @@ def _load_profile_provisioner(instance, expected_manifest_sha256: str,
         if pathlib.Path(getattr(module, "__file__", "")) != path:
             raise Refused("cached profile provisioner is not from its selected runtime SHA")
     else:
-        module = types.ModuleType(name)
-        module.__file__ = str(path)
-        module.__package__ = ""
-        module.__spec__ = importlib.util.spec_from_file_location(name, path)
-        module.__loader__ = None if module.__spec__ is None else module.__spec__.loader
+        loader = _VerifiedRuntimeSourceLoader(name, path, source)
+        spec = importlib.util.spec_from_file_location(name, path, loader=loader)
+        if spec is None:
+            raise Refused("selected profile provisioner could not be assigned an import spec")
+        module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
-            exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
+            loader.exec_module(module)
         except BaseException as error:
             sys.modules.pop(name, None)
             raise Refused("selected profile provisioner could not be loaded") from error

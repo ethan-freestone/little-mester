@@ -30,7 +30,8 @@ SYSTEM_RUNTIME_ASSETS = (
     "system-vm.py", "cloud-init-status.py", "guest-compatibility.py",
     "system-vm-workspace.py", "system-vm-metrics.py", "parent-metrics.py",
     "parent-metrics-collect.py", "guest-opencode-preferences.py",
-    "guest-bootstrap.py", "parent-qemu.py", "parent-provision.py",
+    "guest-bootstrap.py", "host-metrics-contract.py",
+    "parent-qemu.py", "parent-provision.py",
     "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
     "browser-auth-session.py", "callback-listener.py",
 )
@@ -1345,59 +1346,10 @@ def _metrics_socket_check(path: str = "/run/little-mester-vm-metrics/metrics.soc
 
 
 def host_metrics_contract_command() -> str:
-    """Build the fixed guest-side /metrics and /history transport assertions."""
-    script = (
-        "import http.client,json,re,urllib.request\n"
-        "u=\"http://10.0.2.100:19532/metrics\"\n"
-        "r=urllib.request.urlopen(u,timeout=3)\n"
-        "try:\n"
-        " b=r.read(16385)\n"
-        " assert len(b)<=16384\n"
-        " assert r.headers.get(\"Cache-Control\")==\"no-store\"\n"
-        " assert r.headers.get(\"Content-Length\")==str(len(b))\n"
-        " d=json.loads(b)\n"
-        " assert set(d)=={\"source\",\"run_id\",\"sequence\",\"timestamp\",\"cpu\",\"memory\",\"gpu\",\"availability\",\"temperatures\"}\n"
-        " assert d[\"source\"]==\"host\" and isinstance(d[\"gpu\"],list)\n"
-        " assert isinstance(d[\"run_id\"],str) and re.fullmatch(r\"[0-9a-f]{32}\",d[\"run_id\"])\n"
-        " assert type(d[\"sequence\"]) is int and 1<=d[\"sequence\"]<=2**63-1\n"
-        " assert isinstance(d[\"availability\"],dict)\n"
-        " assert set(d[\"availability\"])=={\"cpu\",\"memory\",\"gpus\",\"temperatures\"}\n"
-        " allowed={\"available\",\"unsupported\",\"no_device\",\"no_sensors\",\"timeout\",\"permission_denied\",\"collector_failed\",\"malformed\"}\n"
-        " assert all(v in allowed for v in d[\"availability\"].values())\n"
-        " assert d[\"availability\"][\"cpu\"]==\"available\" or d[\"cpu\"] is None\n"
-        " assert d[\"availability\"][\"memory\"]==\"available\" or d[\"memory\"] is None\n"
-        " assert d[\"availability\"][\"temperatures\"]==\"available\" or d[\"temperatures\"] is None\n"
-        " assert d[\"availability\"][\"gpus\"]==\"available\" or d[\"gpu\"]==[]\n"
-        "finally:\n"
-        " r.close()\n"
-        "h=urllib.request.urlopen(\"http://10.0.2.100:19532/history?n=60\",timeout=3)\n"
-        "try:\n"
-        " b=h.read(32769)\n"
-        " assert len(b)<=32768 and h.headers.get(\"Cache-Control\")==\"no-store\"\n"
-        " rows=json.loads(b)\n"
-        " assert isinstance(rows,list) and len(rows)<=60\n"
-        " seen=set()\n"
-        " for row in rows:\n"
-        "  assert set(row)=={\"run_id\",\"sequence\",\"timestamp\",\"gpu_util\",\"vram_pct\",\"gpu_temp\",\"availability\"}\n"
-        "  assert re.fullmatch(r\"[0-9a-f]{32}\",row[\"run_id\"]) and row[\"run_id\"]==d[\"run_id\"]\n"
-        "  assert type(row[\"sequence\"]) is int and 0<row[\"sequence\"]<=d[\"sequence\"]\n"
-        "  assert isinstance(row[\"availability\"],dict) and set(row[\"availability\"])=={\"cpu\",\"memory\",\"gpus\",\"temperatures\"}\n"
-        "  assert all(value in allowed for value in row[\"availability\"].values())\n"
-        "  key=(row[\"run_id\"],row[\"sequence\"])\n"
-        "  assert key not in seen\n"
-        "  seen.add(key)\n"
-        "  if row[\"availability\"][\"gpus\"]!=\"available\": assert row[\"gpu_util\"] is None and row[\"vram_pct\"] is None and row[\"gpu_temp\"] is None\n"
-        "finally:\n"
-        " h.close()\n"
-        "c=http.client.HTTPConnection(\"10.0.2.100\",19532,timeout=3)\n"
-        "try:\n"
-        " c.request(\"POST\",\"/metrics\")\n"
-        " p=c.getresponse()\n"
-        " assert p.status==405\n"
-        "finally:\n"
-        " c.close()\n"
-    )
-    return f"python3 -I -c {shlex.quote(script)}"
+    """Run the protected, checked-in guest metrics contract CLI."""
+    return ("/usr/bin/python3 -I "
+            "/usr/local/libexec/mester-vm-host-metrics-contract.py")
+
 
 
 def direct_egress_blocked_command() -> str:

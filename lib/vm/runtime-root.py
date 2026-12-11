@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import stat
+import sys
 
 RECIPE_SHA256 = "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97"
 LEGACY_RECIPE_SHA256 = "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f"
@@ -127,3 +128,22 @@ def verify(root=ROOT, recipe=RECIPE):
             actual.add(logical)
     if actual != set(expected):
         raise RuntimeError("minimal-root inventory differs from manifest")
+
+
+def main(arguments=None):
+    """Run the version probe only inside the exact pinned minimal root."""
+    arguments = sys.argv[1:] if arguments is None else arguments
+    if arguments != ["probe-virtiofsd"]:
+        return 64
+    try:
+        os.chroot(ROOT)
+        os.chdir("/")
+        os.execve("/usr/bin/virtiofsd", ["/usr/bin/virtiofsd", "--version"],
+                  {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+    except OSError:
+        return 126
+    return 126
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

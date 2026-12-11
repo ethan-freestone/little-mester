@@ -30,6 +30,8 @@ NPM_INSTALL_ROOT = "/usr/local/lib/node_modules"
 NPM_BIN_DIR = "/usr/local/bin"
 NPM_PREFIX = "/usr/local"
 NPM_GUEST_HELPER = "/usr/local/libexec/mester-vm-guest-bootstrap.py"
+CLOUD_INIT_STATUS_HELPER = "/usr/local/libexec/mester-vm-cloud-init-status.py"
+HOST_METRICS_CONTRACT_HELPER = "/usr/local/libexec/mester-vm-host-metrics-contract.py"
 OPENCODE_PACKAGE_JSON = pathlib.Path(
     "/usr/local/lib/node_modules/@opencode/cli/package.json")
 
@@ -601,6 +603,36 @@ def bootstrap_payload() -> str:
     return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def cloud_init_status_payload() -> str:
+    """Return the exact protected shared cloud-init readiness CLI bytes."""
+    path = pathlib.Path(__file__).with_name("cloud-init-status.py")
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.getuid())
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or info.st_size > 64 * 1024):
+        raise ValueError("cloud-init status CLI is not a protected bounded regular file")
+    payload = path.read_bytes()
+    if len(payload) != info.st_size:
+        raise ValueError("cloud-init status CLI changed while it was read")
+    return base64.b64encode(payload).decode("ascii")
+
+
+def host_metrics_contract_payload() -> str:
+    """Return the exact protected guest host-metrics contract CLI bytes."""
+    path = pathlib.Path(__file__).with_name("host-metrics-contract.py")
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in (0, os.getuid())
+            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or info.st_size > 64 * 1024):
+        raise ValueError("host metrics contract CLI is not a protected bounded regular file")
+    payload = path.read_bytes()
+    if len(payload) != info.st_size:
+        raise ValueError("host metrics contract CLI changed while it was read")
+    return base64.b64encode(payload).decode("ascii")
+
+
 def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helper: str) -> dict:
     """Build common proxy, rootless Docker, user-directory and OpenCode setup."""
     _safe(name, uid, ssh_key, workspace, helper)
@@ -624,6 +656,10 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
              "content": 'Acquire::http::Proxy "http://10.0.2.100:3128";\nAcquire::https::Proxy "http://10.0.2.100:3128";\n'},
             {"path": NPM_GUEST_HELPER, "owner": "root:root", "permissions": "0755",
              "encoding": "b64", "content": bootstrap_payload()},
+            {"path": CLOUD_INIT_STATUS_HELPER, "owner": "root:root", "permissions": "0644",
+             "encoding": "b64", "content": cloud_init_status_payload()},
+            {"path": HOST_METRICS_CONTRACT_HELPER, "owner": "root:root", "permissions": "0555",
+             "encoding": "b64", "content": host_metrics_contract_payload()},
             {"path": "/usr/local/sbin/mester-v3-provision", "owner": "root:root", "permissions": "0750",
              "content": provision_script(uid, workspace, helper)},
             {"path": helper, "owner": "root:root", "permissions": "0644", "encoding": "b64", "content": helper_payload()},
@@ -698,6 +734,16 @@ write_files:
     permissions: '0755'
     encoding: b64
     content: {bootstrap_payload()}
+  - path: {CLOUD_INIT_STATUS_HELPER}
+    owner: root:root
+    permissions: '0644'
+    encoding: b64
+    content: {cloud_init_status_payload()}
+  - path: {HOST_METRICS_CONTRACT_HELPER}
+    owner: root:root
+    permissions: '0555'
+    encoding: b64
+    content: {host_metrics_contract_payload()}
   - path: /usr/local/sbin/mester-v3-provision
     owner: root:root
     permissions: '0750'

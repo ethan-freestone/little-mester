@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import errno
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -2048,16 +2050,16 @@ class ProfileCleanupTests(unittest.TestCase):
             "profile_workspace_unit_only_start")
         self.assertIn("profile_workspace_socket_evidence", source)
 
-    def test_workspace_proc_assertion_requires_the_exact_native_fd_directory(self):
-        identity = [23, 200]
+    def test_workspace_proc_assertion_requires_the_live_self_member_fd_directory(self):
         view = {
             "filesystem": "proc", "process_pid": 123, "descriptor": 64,
             # Numeric ordering matters: lexicographic ordering puts 10 before 2.
             "entries": [0, 1, 2, 10, 64],
-            "directory_identity": identity, "target_identity": identity,
-            "descriptor_identity_matches": True, "read_only": False,
-            "descriptor_target_kind": "proc-fd-directory",
-            "mount_id": 901, "mount_id_visible": False,
+            "fdinfo_flags": os.O_PATH | os.O_CLOEXEC,
+            "table_owner_tgid": 123, "target_proc_view_tgid": 123,
+            "owner_pid_namespace": [4, 4026531836],
+            "target_pid_namespace": [4, 4026531836],
+            "read_only": False, "mount_id": 901,
         }
         evidence = {"descriptor_views": [view]}
         self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
@@ -2071,11 +2073,15 @@ class ProfileCleanupTests(unittest.TestCase):
             [{**view, "entries": list(range(513))}],
             [{**view, "filesystem": "tmpfs"}],
             [{**view, "process_pid": 124}],
-            [{**view, "target_identity": [23, 201]}],
-            [{**view, "descriptor_identity_matches": False}],
-            [{**view, "descriptor_target_kind": "other"}],
+            [{**view, "fdinfo_flags": 0}],
+            # O_DIRECTORY does not prove that the retained descriptor is the
+            # upstream O_PATH handle.
+            [{**view, "fdinfo_flags": os.O_DIRECTORY | os.O_CLOEXEC}],
+            [{**view, "table_owner_tgid": 124}],
+            [{**view, "target_proc_view_tgid": 124}],
+            [{**view, "target_proc_view_tgid": True}],
+            [{**view, "target_pid_namespace": [4, 4026531837]}],
             [{**view, "mount_id": None}],
-            [{**view, "mount_id_visible": True}],
             [{**view, "entries": [0, 1, "64"]}],
             [{**view, "read_only": None}],
             # A plausible PID-root listing does not contain the retained FD.
@@ -2084,7 +2090,7 @@ class ProfileCleanupTests(unittest.TestCase):
         for views in invalid_views:
             with self.subTest(descriptor_views=views):
                 with self.assertRaisesRegex(
-                        RuntimeError, "not its exact bounded FD directory"):
+                        RuntimeError, "not a bounded self-member FD directory"):
                     PROFILE.verify_profile_workspace_proc_exposure(
                         {"descriptor_views": views}, pid=123)
         transient_fd_scan = {
@@ -2092,14 +2098,33 @@ class ProfileCleanupTests(unittest.TestCase):
         }
         self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
             transient_fd_scan, pid=123), transient_fd_scan)
-        with self.assertRaisesRegex(RuntimeError, "not its exact bounded FD directory"):
+        with self.assertRaisesRegex(RuntimeError, "not a bounded self-member FD directory"):
             PROFILE.verify_profile_workspace_proc_exposure(
                 evidence, pid=124)
 
+    def test_proc_view_identity_rejects_outer_pid_colliding_with_nested_tgid(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        target_group_ids = (420, 7)
+        target_pid_namespace = (4, 4026532999)
+
+        self.assertTrue(observer._proc_view_identifies_target(
+            target_group_ids, target_pid_namespace, 420, (420, 7),
+            target_pid_namespace))
+        self.assertTrue(observer._proc_view_identifies_target(
+            target_group_ids, target_pid_namespace, 7, (7,), target_pid_namespace))
+
+        # In the ancestor proc view, an unrelated process may have TGID 7,
+        # numerically matching the target's nested namespace TGID. Its active
+        # PID namespace identity and ordered NStgid chain do not identify the
+        # target process at that view.
+        self.assertFalse(observer._proc_view_identifies_target(
+            target_group_ids, target_pid_namespace, 7, (7,), (4, 4026531836)))
+        self.assertFalse(observer._proc_view_identifies_target(
+            target_group_ids, target_pid_namespace, 7, (7, 8),
+            target_pid_namespace))
+
     def test_native_proc_fd_directory_discovery_uses_the_retained_descriptor(self):
-        namespace = {}
-        exec(compile(PROFILE._PROFILE_PROCFS_DESCRIPTOR_HELPER,
-                     "workspace-procfs-descriptor-helper", "exec"), namespace)
+        observer = PROFILE.PROFILE_OBSERVER
         proc_descriptor = os.open(
             "/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
@@ -2111,21 +2136,17 @@ class ProfileCleanupTests(unittest.TestCase):
                     paths = (proc_descriptor_path,
                              f"/proc/self/fd/{directory_fd}",
                              "/proc/self/fd/invalid")
-                    roots = namespace["procfs_fd_directories_from_descriptors"](paths)
+                    roots = observer.procfs_fd_directories_from_descriptors(paths)
                     self.assertEqual(len(roots), 1)
                     target_path, root_fd = roots[0]
                     self.assertEqual(target_path, proc_descriptor_path)
-                    self.assertTrue(namespace["is_procfs"](root_fd))
-                    self.assertEqual(
-                        (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino),
-                        (os.stat(proc_descriptor_path).st_dev,
-                         os.stat(proc_descriptor_path).st_ino))
+                    self.assertTrue(observer._is_procfs(root_fd))
                     self.assertTrue(all(name.isdecimal() for name in os.listdir(root_fd)))
                     self.assertIs(type(bool(
                         os.fstatvfs(root_fd).f_flag & os.ST_RDONLY)), bool)
                     for _target_path, root_fd in roots:
                         os.close(root_fd)
-                    ambiguous = namespace["procfs_fd_directories_from_descriptors"](
+                    ambiguous = observer.procfs_fd_directories_from_descriptors(
                         (proc_descriptor_path, proc_descriptor_path))
                     self.assertEqual(len(ambiguous), 2)
                     for _target_path, root_fd in ambiguous:
@@ -2136,7 +2157,7 @@ class ProfileCleanupTests(unittest.TestCase):
             os.close(proc_descriptor)
         status_fd = os.open("/proc/self/status", os.O_RDONLY | os.O_CLOEXEC)
         try:
-            self.assertIsNone(namespace["procfs_fd_directory_from_descriptor"](
+            self.assertIsNone(observer.procfs_fd_directory_from_descriptor(
                 f"/proc/self/fd/{status_fd}"))
         finally:
             os.close(status_fd)
@@ -2154,9 +2175,7 @@ class ProfileCleanupTests(unittest.TestCase):
             os.close(fd_directory)
 
     def test_proc_witness_probe_detects_runtime_and_host_root_magic_links_safely(self):
-        namespace = {}
-        exec(compile(PROFILE._PROFILE_PROC_WITNESS_HELPER,
-                     "workspace-proc-witness-helper", "exec"), namespace)
+        observer = PROFILE.PROFILE_OBSERVER
         with tempfile.TemporaryDirectory(prefix="workspace-proc-witness-") as temporary:
             root = pathlib.Path(temporary)
             proc_root = root / "proc"
@@ -2177,19 +2196,19 @@ class ProfileCleanupTests(unittest.TestCase):
             runtime_identity = (runtime_binary.stat().st_dev, runtime_binary.stat().st_ino)
             proc_fd = os.open(proc_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
-                matches = namespace["proc_path_matches_witness"]
+                matches = observer.proc_path_matches_witness
                 self.assertTrue(matches("1/root/etc/hostname", proc_fd, host_identity))
                 self.assertTrue(matches("1/cwd/usr/bin/virtiofsd", proc_fd, runtime_identity))
                 self.assertTrue(matches("1/fd/7/etc/hostname", proc_fd, host_identity))
                 self.assertTrue(matches("1/fd/8", proc_fd, host_identity))
                 self.assertFalse(matches("1/root/etc/hostname", proc_fd, runtime_identity))
                 self.assertFalse(matches("1/cwd/usr/bin/virtiofsd", proc_fd, host_identity))
-                self.assertIsNone(namespace["proc_path_identity"](
-                    "1/fd/99/etc/hostname", proc_fd))
+                self.assertIsNone(observer.proc_path_identity("1/fd/99/etc/hostname", proc_fd))
             finally:
                 os.close(proc_fd)
-        self.assertIn("os.O_PATH", PROFILE._PROFILE_PROC_WITNESS_HELPER)
-        self.assertNotIn("os.O_RDONLY", PROFILE._PROFILE_PROC_WITNESS_HELPER)
+        observer_source = pathlib.Path(observer.__file__).read_text()
+        self.assertIn("os.O_PATH", observer_source)
+        self.assertNotIn("os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_root_fd", observer_source)
 
     def test_native_fd_directory_behavior_probe_checks_witnesses_controls_and_signal(self):
         with tempfile.TemporaryDirectory(prefix="workspace-native-fd-probe-") as temporary:
@@ -2219,12 +2238,13 @@ class ProfileCleanupTests(unittest.TestCase):
             self.addCleanup(os.close, proc_fd_handle)
             self.addCleanup(os.close, root_handle)
 
-            def arguments():
-                identities = [
-                    value for path in (runtime_witness, host_witness, *control_witnesses)
-                    for value in (path.stat().st_dev, path.stat().st_ino)
-                ]
-                return ["probe", "999999", *(str(value) for value in identities)]
+            identities = lambda path: [path.stat().st_dev, path.stat().st_ino]
+            request = {
+                "peer_pid": 999999,
+                "runtime_identity": identities(runtime_witness),
+                "host_identity": identities(host_witness),
+                "control_identities": [identities(path) for path in control_witnesses],
+            }
 
             native_open = os.open
 
@@ -2234,21 +2254,20 @@ class ProfileCleanupTests(unittest.TestCase):
                     raise FileNotFoundError(errno.ENOENT, "detached proc view boundary")
                 return native_open(path, flags, mode, dir_fd=dir_fd)
 
-            def run_probe():
-                namespace = {"proc_fd_dir": proc_fd_handle, "root_fd": root_handle}
-                output = io.StringIO()
-                with (mock.patch.object(os, "getuid", return_value=0),
-                      mock.patch.object(os, "getgid", return_value=0),
-                      mock.patch.object(os, "open", side_effect=detached_proc_open),
-                      mock.patch.object(os, "kill",
-                                        side_effect=PermissionError(errno.EPERM, "denied")),
-                      mock.patch.object(sys, "argv", arguments()),
-                      contextlib.redirect_stdout(output)):
-                    exec(compile(PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE,
-                                 "native-fd-directory-behavior-probe", "exec"), namespace)
-                return output.getvalue()
+            def denied_signal(_pid, _signal):
+                raise PermissionError(errno.EPERM, "denied")
 
-            evidence = json.loads(run_probe())
+            def run_probe():
+                with (mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "open",
+                                        side_effect=detached_proc_open),
+                      mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "getuid", return_value=0),
+                      mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "getgid", return_value=0),
+                      mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "kill",
+                                        side_effect=denied_signal)):
+                    return PROFILE.PROFILE_OBSERVER.workspace_process_probe(
+                        request, proc_fd_dir=proc_fd_handle, root_fd=root_handle)
+
+            evidence = run_probe()
             self.assertTrue(evidence["peer_process_hidden"])
             self.assertTrue(evidence["peer_signal_blocked"])
             self.assertTrue(evidence["proc_parent_escape_blocked"])
@@ -2257,12 +2276,12 @@ class ProfileCleanupTests(unittest.TestCase):
                              list(PROFILE.PROFILE_PROC_WRITE_CONTROLS))
 
             (proc_fd / "7").symlink_to(host_witness)
-            with self.assertRaisesRegex(SystemExit, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
                 run_probe()
             (proc_fd / "7").unlink()
 
             (proc_fd / "8").symlink_to(control_witnesses[0])
-            with self.assertRaisesRegex(SystemExit, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
                 run_probe()
             (proc_fd / "8").unlink()
 
@@ -2270,7 +2289,7 @@ class ProfileCleanupTests(unittest.TestCase):
             kernel_directory.mkdir()
             os.link(control_witnesses[0], kernel_directory / "hostname")
             (proc_fd / "9").symlink_to(kernel_directory, target_is_directory=True)
-            with self.assertRaisesRegex(SystemExit, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
                 run_probe()
             (proc_fd / "9").unlink()
 
@@ -2279,104 +2298,233 @@ class ProfileCleanupTests(unittest.TestCase):
             proc_sys_kernel.mkdir(parents=True)
             os.link(control_witnesses[0], proc_sys_kernel / "hostname")
             (proc_fd / "10").symlink_to(proc_root_directory, target_is_directory=True)
-            with self.assertRaisesRegex(SystemExit, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
                 run_probe()
 
-    def test_native_proc_descriptor_observation_qualifies_fd_identity_not_a_proc_root(self):
-        source = pathlib.Path(PROFILE.__file__).read_text()
-        self.assertNotIn('endswith("/1/fd")', source)
-        self.assertNotIn('"/../.."', PROFILE._PROFILE_PROCFS_DESCRIPTOR_HELPER)
-        self.assertIn("_procfs_libc.fstatfs", source)
-        self.assertIn("0x9fa0", source)  # Linux PROC_SUPER_MAGIC
+    def test_native_proc_descriptor_observation_uses_fdinfo_not_proc_mount_spelling(self):
+        source = pathlib.Path(PROFILE.PROFILE_OBSERVER.__file__).read_text()
+        self.assertIn("fstatfs", source)
+        self.assertIn("PROC_SUPER_MAGIC = 0x9FA0", source)
+        self.assertIn("procfs_fd_directories_from_descriptors", source)
+        self.assertIn("_process_fd_directory_view", source)
+        self.assertIn("_fdinfo", source)
+        self.assertIn('("user", "mnt")', source)
+        self.assertIn("proc_parent_escape_blocked", source)
+        self.assertNotIn("descriptor_target_kind", source)
+        self.assertNotIn("_mount_ids", source)
 
-        namespace_probe = PROFILE._PROFILE_WORKSPACE_NSENTER
-        compile(namespace_probe, "workspace-native-proc-namespace-probe", "exec")
-        self.assertIn("procfs_fd_directories_from_descriptors(", namespace_probe)
-        self.assertIn("len(proc_fds)!=1", namespace_probe)
-        self.assertIn('("user","mnt")', namespace_probe)
-        self.assertNotIn('("user","mnt","pid","net")', namespace_probe)
+    def test_fixed_observer_runs_as_a_regular_data_driven_script(self):
+        payload = json.dumps({"operation": "not-an-operation"}).encode("utf-8")
+        result = subprocess.run(
+            [sys.executable, "-I", str(PROFILE.PROFILE_OBSERVER_SOURCE)],
+            input=payload, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"unknown fixed observer operation", result.stderr)
+        self.assertNotIn(b"SyntaxError", result.stderr)
 
-        behavioral_probe = PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE
-        compile(behavioral_probe, "workspace-native-proc-behavior-probe", "exec")
-        for required_behavior in (
-                "peer_process_hidden", "peer_signal_blocked",
-                "peer_pid in fd_numbers", "os.kill(peer_pid,0)",
-                "error.errno!=errno.EPERM", "proc_parent_escape_blocked",
-                "proc_magic_link_escape_blocked", "proc_write_controls_blocked",
-                "proc descriptor kernel-control path",
-                "../../../../../../etc/passwd", "sys/kernel/hostname",
-                "../../../../../../etc/hostname", "workspace-root kernel control",
-                "sys/kernel/core_pattern", "sysrq-trigger", "irq/default_smp_affinity"):
-            self.assertIn(required_behavior, behavioral_probe)
-        self.assertNotIn("1/root/", behavioral_probe)
-        self.assertNotIn("1/cwd/", behavioral_probe)
-        self.assertNotIn("os.write(", behavioral_probe)
-        self.assertNotIn("O_TRUNC", behavioral_probe)
-        self.assertIn(str(PROFILE.PROFILE_HOST_ROOT_WITNESS), source)
+    def test_profile_observer_uses_the_requested_twenty_second_runner_deadline(self):
+        request = {"operation": "process-evidence", "pid": 123}
+        observer_path = pathlib.Path("/run/lm-ci-profile-observer-test.py")
+        with (mock.patch.object(
+                PROFILE, "_installed_profile_observer",
+                return_value=contextlib.nullcontext(observer_path)),
+              mock.patch.object(
+                  PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                  return_value=(0, "{}\n", False)) as run):
+            self.assertEqual(PROFILE._invoke_profile_observer(request), "{}\n")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 20)
+        self.assertEqual(json.loads(run.call_args.kwargs["input_data"]), request)
+        self.assertEqual(run.call_args.args[0][-1], str(observer_path))
 
-    def test_workspace_process_observation_script_compiles(self):
+    def test_workspace_process_observation_uses_fixed_observer_and_structured_data(self):
         unit = ("ActiveState=active\nMainPID=123\n"
                 "ControlGroup=/system.slice/profile-workspace.service\n")
         process = json.dumps({"main": {}, "virtiofsd": [], "workspace_identity": None}) + "\n"
-        with mock.patch.object(
+        with (mock.patch.object(
                 PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
-                side_effect=[(0, unit, False), (0, process, False)]) as command:
+                return_value=(0, unit, False)) as command,
+              mock.patch.object(PROFILE, "_invoke_profile_observer", return_value=process)
+              as observer):
             PROFILE.profile_workspace_process_evidence(
                 SimpleNamespace(workspace_unit="profile-workspace.service"), "/tmp")
-        script_argv = command.call_args_list[1].args[0]
-        script = script_argv[script_argv.index("-c") + 1]
-        compile(script, "profile-workspace-process-observation", "exec")
-        self.assertIn("procfs_fd_directories_from_descriptors(", script)
-        self.assertIn("entries=sorted(int(name) for name in names)", script)
-        self.assertNotIn("key=str", script)
-        self.assertNotIn('endswith("/1/fd")', script)
+        command.assert_called_once()
+        request = observer.call_args.args[0]
+        self.assertEqual(request, {
+            "operation": "process-evidence", "pid": 123,
+            "cgroup": "/system.slice/profile-workspace.service", "workspace": "/tmp",
+        })
 
-    def test_workspace_proc_exposure_handles_bytes_mountinfo_and_text_fd_names(self):
-        helper = (PROFILE._PROFILE_PROCFS_DESCRIPTOR_HELPER
-                  + "import pathlib,re\n"
-                  + PROFILE._PROFILE_WORKSPACE_PROC_EXPOSURE_HELPER)
-        namespace = {}
-        exec(compile(helper, "workspace-proc-exposure-helper", "exec"), namespace)
-
+    def test_workspace_proc_exposure_requires_actual_opath_fd_table_handle(self):
+        observer = PROFILE.PROFILE_OBSERVER
         pid = os.getpid()
-        mount_id = 731
-        with tempfile.TemporaryDirectory(prefix="workspace-proc-exposure-") as temporary:
-            proc_root = pathlib.Path(temporary)
-            process = proc_root / str(pid)
-            fd_directory = process / "fd"
-            fdinfo_directory = process / "fdinfo"
-            fd_directory.mkdir(parents=True)
-            fdinfo_directory.mkdir()
-            # scandir(Path) supplies text names; mountinfo and fdinfo are the
-            # byte streams consumed by the actual embedded observer helper.
-            (fd_directory / "64").symlink_to(f"/proc/{pid}/fd")
-            (process / "mountinfo").write_bytes(
-                f"{mount_id} 29 0:25 / /workspace rw,nosuid - virtiofs workspace rw\n"
-                .encode("ascii"))
-            (fdinfo_directory / "64").write_bytes(
-                f"pos:\t0\nflags:\t0100000\nmnt_id:\t{mount_id}\n".encode("ascii"))
+        retained_fd = os.open("/proc/self/fd", os.O_PATH | os.O_CLOEXEC)
+        fdinfo_fd = os.open("/proc/self/fdinfo", os.O_PATH | os.O_CLOEXEC)
+        self.addCleanup(os.close, retained_fd)
+        self.addCleanup(os.close, fdinfo_fd)
 
-            with os.scandir(fd_directory) as entries:
-                fd_names = [entry.name for entry in entries]
-            self.assertEqual(fd_names, ["64"])
-            self.assertIs(type(fd_names[0]), str)
-
-            evidence = namespace["proc_exposure"](pid, proc_root)
-
-        self.assertEqual(len(evidence["descriptor_views"]), 1)
-        view = evidence["descriptor_views"][0]
-        self.assertEqual(view["descriptor"], 64)
-        self.assertTrue(view["descriptor_identity_matches"])
-        self.assertEqual(view["descriptor_target_kind"], "proc-fd-directory")
-        self.assertEqual(view["mount_id"], mount_id)
-        self.assertTrue(view["mount_id_visible"])
+        retained_path = f"/proc/self/fd/{retained_fd}"
+        root_fd = observer.procfs_fd_directory_from_descriptor(retained_path)
+        self.assertIsNotNone(root_fd)
+        self.addCleanup(os.close, root_fd)
+        self.assertTrue(observer._is_procfs(root_fd))
+        view = observer._process_fd_directory_view(
+            pid, retained_fd, root_fd, pathlib.Path("/proc"))
+        self.assertIsNotNone(view)
+        self.assertEqual(view["descriptor"], retained_fd)
+        self.assertEqual(view["process_pid"], pid)
+        self.assertIn(retained_fd, view["entries"])
+        self.assertTrue(view["fdinfo_flags"] & os.O_PATH)
+        self.assertFalse(view["fdinfo_flags"] & os.O_DIRECTORY)
+        self.assertIs(type(view["mount_id"]), int)
+        self.assertGreater(view["mount_id"], 0)
+        self.assertEqual(observer._fdinfo(pid, retained_fd, pathlib.Path("/proc")),
+                         (view["fdinfo_flags"], view["mount_id"]))
         self.assertIs(type(view["read_only"]), bool)
+        evidence = observer.proc_exposure(pid, pathlib.Path("/proc"))
+        self.assertEqual(len(evidence["descriptor_views"]), 1)
+        self.assertEqual(evidence["descriptor_views"][0]["descriptor"], retained_fd)
+
+        fdinfo_root_fd = observer.procfs_fd_directory_from_descriptor(
+            f"/proc/self/fd/{fdinfo_fd}")
+        self.assertIsNotNone(fdinfo_root_fd)
+        try:
+            # fdinfo children are regular metadata files, not FD-table magic links.
+            self.assertTrue(stat.S_ISREG(os.stat(
+                str(fdinfo_fd), dir_fd=fdinfo_root_fd,
+                follow_symlinks=False).st_mode))
+            self.assertIsNone(observer._process_fd_directory_view(
+                pid, fdinfo_fd, fdinfo_root_fd, pathlib.Path("/proc")))
+        finally:
+            os.close(fdinfo_root_fd)
+
+        child = subprocess.Popen(["/usr/bin/sleep", "30"], close_fds=True)
+        try:
+            # A parent's real handle cannot be attributed to a different PID;
+            # that process has no retained /proc/self/fd handle of its own.
+            self.assertIsNone(observer._process_fd_directory_view(
+                child.pid, retained_fd, root_fd, pathlib.Path("/proc")))
+            with self.assertRaisesRegex(
+                    observer.ObserverError,
+                    "native proc FD-directory descriptor is unavailable or ambiguous"):
+                observer.proc_exposure(child.pid, pathlib.Path("/proc"))
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+        inherited = subprocess.Popen(
+            ["/usr/bin/sleep", "30"], close_fds=True, pass_fds=(retained_fd,))
+        try:
+            # The child has the same numeric descriptor, but its handle still
+            # names the parent's proc FD table. Verify ownership independently
+            # through the process status reached from the handle's own parent.
+            inherited_root_fd = observer.procfs_fd_directory_from_descriptor(
+                f"/proc/{inherited.pid}/fd/{retained_fd}")
+            self.assertIsNotNone(inherited_root_fd)
+            try:
+                self.assertIn(str(retained_fd), os.listdir(f"/proc/{inherited.pid}/fd"))
+                self.assertIsNone(observer._process_fd_directory_view(
+                    inherited.pid, retained_fd, inherited_root_fd,
+                    pathlib.Path("/proc")))
+                with self.assertRaisesRegex(
+                        observer.ObserverError,
+                        "native proc FD-directory descriptor is unavailable or ambiguous"):
+                    observer.proc_exposure(inherited.pid, pathlib.Path("/proc"))
+            finally:
+                os.close(inherited_root_fd)
+        finally:
+            inherited.terminate()
+            inherited.wait(timeout=5)
 
     def test_hosted_security_check_uses_independent_daemon_capability_contract(self):
         expected = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
         self.assertEqual(PROFILE.EXPECTED_DAEMON_CAPS, expected)
         self.assertEqual(PROFILE.WORKSPACE_POLICY.DAEMON_CAPS, expected)
         self.assertEqual(sum(1 << capability for capability in expected), 0x880000DB)
+
+
+class FixedGuestCommandSourceTests(unittest.TestCase):
+    def _compile_command(self, command: str, label: str) -> str:
+        argv = shlex.split(command)
+        self.assertGreaterEqual(len(argv), 4)
+        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+        compile(argv[3], f"<{label}>", "exec")
+        return argv[3]
+
+    def test_workspace_fixture_guest_commands_are_valid_fixed_python(self):
+        expected = "A1B2C3D4E5F6"
+        with tempfile.TemporaryDirectory(prefix="profile-command-source-") as temporary:
+            workspace = pathlib.Path(temporary)
+            instance = SimpleNamespace(owner_uid=os.getuid())
+            captured = []
+
+            def capture_workspace_write(_instance, command):
+                captured.append(command)
+                guest_output = workspace / ".profile-guest-fixture"
+                guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
+                guest_output.chmod(0o600)
+
+            with (mock.patch.object(PROFILE, "profile_guest_ssh",
+                                    side_effect=capture_workspace_write),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid")):
+                PROFILE.verify_profile_workspace(instance, workspace, expected)
+            self.assertEqual(len(captured), 1)
+            self._compile_command(captured.pop(), "workspace-fixture-write")
+
+            self._compile_command(PROFILE.profile_workspace_export_absence_command("safe-file"),
+                                  "workspace-export-absence")
+            with self.assertRaises(RuntimeError):
+                PROFILE.profile_workspace_export_absence_command("../unsafe")
+
+            source = PROFILE.profile_workspace_secondary_gid_script(expected, 1001)
+            compile(source, "<workspace-secondary-gid-write>", "exec")
+
+            with (mock.patch.object(PROFILE, "profile_workspace_secondary_gid",
+                                    return_value=(1002, 1001)),
+                  mock.patch.object(PROFILE, "profile_guest_ssh",
+                                    side_effect=lambda _instance, command: captured.append(command))):
+                PROFILE.verify_profile_workspace_secondary_gid_readback(instance, expected)
+            self._compile_command(captured.pop(), "workspace-secondary-gid-readback")
+
+            path = workspace / ".profile-guest-fixture"
+            path.write_text("guest-workspace-" + expected, encoding="ascii")
+            with (mock.patch.object(PROFILE, "profile_guest_ssh",
+                                    side_effect=lambda _instance, command: captured.append(command)),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid_readback")):
+                PROFILE.verify_profile_workspace_readback(instance, path, expected)
+            self._compile_command(captured.pop(), "workspace-fixture-readback")
+
+    def test_profile_metrics_commands_are_fixed_and_syntactically_valid(self):
+        commands = []
+        responses = iter((
+            json.dumps({"run_id": "a" * 32, "sequence": 1}).encode(),
+            b"[{}]",
+        ))
+        with mock.patch.object(
+                PROFILE, "profile_guest_ssh",
+                side_effect=lambda _instance, command: (commands.append(command),
+                                                        next(responses))[1]):
+            self.assertEqual(PROFILE.profile_metrics_identity(SimpleNamespace()),
+                             ("a" * 32, 1))
+            self.assertEqual(PROFILE.profile_metrics_history(SimpleNamespace()), [{}])
+
+        self.assertEqual(len(commands), 2)
+        for index, command in enumerate(commands):
+            source = self._compile_command(command, f"profile-metrics-{index}")
+            self.assertIn("timeout=3", source)
+
+    def test_privileged_workspace_preparation_source_is_static_and_compiles(self):
+        function_source = inspect.getsource(PROFILE.prepare_profile_workspace_for_unit_only)
+        function = ast.parse(function_source).body[0]
+        script_assignment = next(
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "script"
+                    for target in node.targets))
+        script = ast.literal_eval(script_assignment.value)
+        compile(script, "<profile-workspace-unit-only-preparation>", "exec")
+        self.assertIn("control._prepare_profile_workspace(", script)
+        self.assertIn('sys.argv[6] not in ("true","false")', script)
 
 if __name__ == "__main__":
     unittest.main()

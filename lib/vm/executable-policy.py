@@ -11,6 +11,81 @@ class UntrustedExecutablePath(ValueError):
     pass
 
 
+class UntrustedHostInstallation(ValueError):
+    pass
+
+
+HOST_INSTALLATION_DEPENDENCIES = (
+    "lib/vm/host-launcher.sh",
+    "lib/vm/desktop-session-env.sh",
+    "lib/vm/cloud-init.sh",
+    "lib/vm/proxy.py",
+    "lib/vm/bounded-log.py",
+    "lib/vm/executable-policy.py",
+    "lib/vm/browser-auth-session.py",
+    "lib/vm/callback-listener.py",
+    "lib/vm/virtiofs-socket.py",
+    "lib/vm/guest-user-dirs.py",
+    "lib/vm/parent-session-contract.py",
+    "lib/vm/parent-guest-probes.py",
+    "lib/vm/guest-compatibility.py",
+    "lib/vm/code-update-transaction.py",
+    "lib/vm/parent-state.py",
+    "lib/vm/parent-launcher.py",
+    "lib/vm/parent-gate.py",
+    "lib/vm/parent-supervisor.py",
+    "lib/vm/parent-qemu.py",
+    "lib/vm/parent-provision.py",
+    "lib/vm/system-vm.py",
+    "lib/vm/cloud-init-status.py",
+    "lib/vm/vm-code-lock.py",
+    "lib/vm/vm-stage-reporting.py",
+    "lib/vm/vm-instance.py",
+    "lib/vm/profile-control-core.py",
+    "lib/vm/profile-control.py",
+    "lib/vm/profile-virtiofs-root.json",
+    "sudoers/little-mester-vm-profile-control",
+    "lib/vm/runtime-root.py",
+    "lib/vm/system-vm-workspace.py",
+    "lib/vm/system-vm-metrics.py",
+    "lib/vm/parent-metrics.py",
+    "lib/vm/parent-metrics-collect.py",
+    "lib/vm/guest-opencode-preferences.py",
+    "lib/vm/system-acceptance.py",
+    "lib/vm/host-dependencies.py",
+    "lib/vm/guest-bootstrap.py",
+    "lib/vm/host-metrics-contract.py",
+    "scripts/parent-readonly-safety-gate.py",
+    "tools/vm-owner-acceptance",
+    "tools/vm-system-install",
+    "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
+    "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
+    "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
+    "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf",
+    "systemd/little-mester-vm.service.d/95-profile-exclusion.conf",
+    "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf",
+    "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf",
+    "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf",
+    "systemd-tmpfiles/little-mester-vm-control.conf",
+    "systemd/little-mester-vm.service",
+    "systemd/little-mester-vm-proxy.service",
+    "systemd/little-mester-vm-workspace.service",
+    "systemd/little-mester-vm-metrics.service",
+    "sudoers/little-mester-vm",
+    "agent/opencode/plugins/little-mester-exit-confirm/package.json",
+    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+    "agent/opencode/plugins/host-metrics-tui/package.json",
+    "agent/opencode/plugins/host-metrics-tui/tui.tsx",
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
+)
+BOOTSTRAP_EXECUTABLES = (
+    "/usr/bin/env", "/usr/bin/bash", "/usr/bin/python3", "/usr/bin/timeout",
+)
+
+
 def validate_executable(
     raw_path,
     *,
@@ -71,16 +146,78 @@ def validate_executable(
     raise UntrustedExecutablePath("executable path does not name a regular executable")
 
 
-def main(arguments):
-    if len(arguments) != 1:
-        print("usage: executable-policy.py PATH", file=sys.stderr)
-        return 2
+def validate_host_installation(raw_entry):
+    """Validate lab-vm's exact protected installation and bootstrap tools."""
+    raw = pathlib.Path(raw_entry)
+    if not raw.is_absolute():
+        raw = pathlib.Path.cwd() / raw
+    if ".." in raw.parts:
+        raise UntrustedHostInstallation(
+            "host installation path must not contain parent traversal")
+    entry = pathlib.Path(os.path.normpath(raw))
+    root = entry.parent
+    dependencies = (entry, *(root / relative for relative in HOST_INSTALLATION_DEPENDENCIES))
+
+    # Inspect original lexical components before applying ownership checks;
+    # symlinked installation paths are refused even when their targets are safe.
+    facts = {}
     try:
-        validate_executable(arguments[0])
+        for path in dependencies:
+            current = pathlib.Path(path.anchor)
+            for component in path.parts[1:]:
+                current = current / component
+                info = os.lstat(current)
+                if stat.S_ISLNK(info.st_mode):
+                    raise UntrustedHostInstallation(
+                        "protected host installation contains a symlinked path component")
+                facts[current] = info
+
+        for path in dependencies:
+            for current in (path, *path.parents):
+                info = facts.get(current)
+                if info is None:
+                    info = os.lstat(current)
+                if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    raise UntrustedHostInstallation(
+                        "host installation and every ancestor must be root-owned and not group/world writable")
+                if current == path:
+                    if not stat.S_ISREG(info.st_mode):
+                        raise UntrustedHostInstallation(
+                            "protected host installation contains a non-regular dependency")
+                elif not stat.S_ISDIR(info.st_mode):
+                    raise UntrustedHostInstallation(
+                        "protected host installation path contains a non-directory component")
+    except OSError as error:
+        raise UntrustedHostInstallation(
+            "incomplete protected host installation") from error
+
+    # This entry point is documented for owner use from a protected, root-owned
+    # installation, never through sudo from a mutable checkout.
+    root_info = os.lstat("/")
+    if (root_info.st_uid != 0
+            or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or not stat.S_ISDIR(root_info.st_mode)):
+        raise UntrustedExecutablePath(
+            "bootstrap executable and every ancestor must be root-owned and not group/world writable")
+    for raw_tool in BOOTSTRAP_EXECUTABLES:
+        validate_executable(raw_tool)
+    return root
+
+
+def main(arguments):
+    try:
+        if len(arguments) == 2 and arguments[0] == "validate-host-installation":
+            print(validate_host_installation(arguments[1]))
+            return 0
+        if len(arguments) == 1:
+            validate_executable(arguments[0])
+            return 0
+        print("usage: executable-policy.py PATH | validate-host-installation ENTRY",
+              file=sys.stderr)
+        return 2
     except (OSError, ValueError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

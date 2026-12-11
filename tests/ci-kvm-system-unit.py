@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-import base64
+import atexit
 import contextlib
 import grp
+import hashlib
 import importlib.util
 import json
 import os
@@ -38,6 +39,12 @@ if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
 WORKSPACE_MODULE = importlib.util.module_from_spec(_WORKSPACE_MODULE_SPEC)
 sys.modules[_WORKSPACE_MODULE_SPEC.name] = WORKSPACE_MODULE
 _WORKSPACE_MODULE_SPEC.loader.exec_module(WORKSPACE_MODULE)
+_SYSTEM_UNIT_HELPER_SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_system_unit_helper", REPO / "tests/ci-kvm-system-unit-helper.py")
+if _SYSTEM_UNIT_HELPER_SPEC is None or _SYSTEM_UNIT_HELPER_SPEC.loader is None:
+    raise RuntimeError("could not load the checked-in system-unit helper")
+SYSTEM_UNIT_HELPER = importlib.util.module_from_spec(_SYSTEM_UNIT_HELPER_SPEC)
+_SYSTEM_UNIT_HELPER_SPEC.loader.exec_module(SYSTEM_UNIT_HELPER)
 CI_INSTALL_PREFIX = pathlib.Path("/srv/little-mester-ci")
 CI_INSTALL_PARENT = CI_INSTALL_PREFIX / "v3"
 UNIT = "little-mester-vm.service"
@@ -46,26 +53,6 @@ WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
 DIAGNOSTIC_RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 METRICS_SOCKET_PATH = "/run/little-mester-vm-metrics/metrics.sock"
-METRICS_PATH_METADATA_SCRIPT = (
-    "import json,os,pathlib,stat,sys\n"
-    "target=sys.argv[1]\n"
-    "if (not target.startswith('/') or str(pathlib.PurePosixPath(target))!=target "
-    "or '..' in pathlib.PurePosixPath(target).parts): raise SystemExit(2)\n"
-    "current='/'\nroot_info=os.lstat(current)\n"
-    "rows=[{'path':current,'type':stat.filemode(root_info.st_mode),"
-    "'uid':root_info.st_uid,'gid':root_info.st_gid,"
-    "'mode':format(stat.S_IMODE(root_info.st_mode),'04o'),'nlink':root_info.st_nlink}]\n"
-    "for component in target.split('/')[1:]:\n"
-    " current=os.path.join(current,component)\n"
-    " try: info=os.lstat(current)\n"
-    " except OSError as error:\n"
-    "  rows.append({'path':current,'unavailable':type(error).__name__}); break\n"
-    " rows.append({'path':current,'type':stat.filemode(info.st_mode),"
-    "'uid':info.st_uid,'gid':info.st_gid,"
-    "'mode':format(stat.S_IMODE(info.st_mode),'04o'),'nlink':info.st_nlink})\n"
-    " if current != target and not stat.S_ISDIR(info.st_mode): break\n"
-    "print(json.dumps(rows,sort_keys=True,separators=(',',':')))\n"
-)
 PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm.py": ("lib/vm/system-vm.py", 0o644),
     "/usr/lib/little-mester-vm/cloud-init-status.py":
@@ -165,39 +152,9 @@ FIXED_GROUPS = ("lm-vm", "lm-vm-proxy", "lm-vm-control")
 PROTECTED_PREFLIGHT_PATH = "/etc/sudoers.d/little-mester-vm"
 DIAGNOSTIC_CAPTURE_LIMIT = 256 * 1024
 DIAGNOSTIC_OUTPUT_LIMIT = 24 * 1024
-PROTECTED_LSTAT_SCRIPT = (
-    "import json, os, sys\n"
-    "try:\n"
-    "    info = os.lstat(sys.argv[1])\n"
-    "except FileNotFoundError:\n"
-    "    raise SystemExit(3)\n"
-    "except OSError as error:\n"
-    "    print(f'{type(error).__name__}: {error}', file=sys.stderr)\n"
-    "    raise SystemExit(2)\n"
-    "print(json.dumps({'mode': info.st_mode, 'uid': info.st_uid, 'gid': info.st_gid, "
-    "'nlink': info.st_nlink, 'size': info.st_size, 'device': info.st_dev, "
-    "'inode': info.st_ino}))\n"
-)
-PROTECTED_READ_SCRIPT = (
-    "import os, stat, sys\n"
-    "limit = int(sys.argv[2])\n"
-    "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)\n"
-    "try:\n"
-    "    info = os.fstat(fd)\n"
-    "    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:\n"
-    "        raise SystemExit('protected file is not a bounded regular file')\n"
-    "    data = bytearray()\n"
-    "    while True:\n"
-    "        block = os.read(fd, min(65536, limit + 1 - len(data)))\n"
-    "        if not block: break\n"
-    "        data.extend(block)\n"
-    "        if len(data) > limit:\n"
-    "            raise SystemExit('protected file exceeds its read bound')\n"
-    "    sys.stdout.buffer.write(data)\n"
-    "finally:\n"
-    "    os.close(fd)\n"
-)
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_SYSTEM_UNIT_HELPER_SOURCE = REPO / "tests/ci-kvm-system-unit-helper.py"
+_SYSTEM_UNIT_HELPER_INSTALLED: pathlib.Path | None = None
 
 
 def run(argv: list[str], *, timeout: int = 30, check: bool = True,
@@ -221,21 +178,98 @@ def run(argv: list[str], *, timeout: int = 30, check: bool = True,
     return result
 
 
+def _remove_system_unit_helper() -> None:
+    global _SYSTEM_UNIT_HELPER_INSTALLED
+    path = _SYSTEM_UNIT_HELPER_INSTALLED
+    _SYSTEM_UNIT_HELPER_INSTALLED = None
+    if path is not None:
+        subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(path)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+
+
+def _system_unit_helper_path() -> pathlib.Path:
+    global _SYSTEM_UNIT_HELPER_INSTALLED
+    if _SYSTEM_UNIT_HELPER_INSTALLED is not None:
+        return _SYSTEM_UNIT_HELPER_INSTALLED
+    source = _SYSTEM_UNIT_HELPER_SOURCE
+    source_info = os.lstat(source)
+    if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+            or source_info.st_size > 512 * 1024):
+        raise RuntimeError("checked-in system-unit helper has unsafe source metadata")
+    source_bytes = source.read_bytes()
+    if len(source_bytes) != source_info.st_size:
+        raise RuntimeError("checked-in system-unit helper changed while it was read")
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    run_info = os.lstat("/run")
+    if (not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != 0
+            or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise RuntimeError("root-owned helper installation directory is not protected")
+    destination = pathlib.Path(
+        f"/run/lm-ci-system-unit-helper-{os.getpid()}-{secrets.token_hex(16)}.py")
+    installed = False
+    try:
+        install = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
+             "-m", "0555", "--", str(source), str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=10, check=False)
+        if install.returncode:
+            raise RuntimeError("could not install the protected checked-in system-unit helper")
+        installed = True
+        metadata = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%h:%F",
+             "--", str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+        checksum = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", "--", str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+        if (metadata.returncode or metadata.stdout.strip() != "0:0:555:1:regular file"
+                or checksum.returncode or checksum.stdout.split(maxsplit=1)[0] != digest
+                or source.read_bytes() != source_bytes):
+            raise RuntimeError("privileged system-unit helper failed protected identity verification")
+        _SYSTEM_UNIT_HELPER_INSTALLED = destination
+        atexit.register(_remove_system_unit_helper)
+        return destination
+    except BaseException:
+        if installed:
+            subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(destination)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+        raise
+
+
+def _run_system_unit_helper(operation: str, request: dict[str, object] | None = None,
+                            *, timeout: int = 30) -> subprocess.CompletedProcess:
+    payload = b"" if request is None else json.dumps(
+        request, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 1024 * 1024:
+        raise ValueError("system-unit helper data exceeds its fixed request bound")
+    command = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+               str(_system_unit_helper_path()), operation]
+    if request is None:
+        return subprocess.run(command, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, check=False)
+    return subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout, check=False)
+
+
 def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
     """Inspect protected path metadata with a fixed read-only root probe."""
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-         PROTECTED_LSTAT_SCRIPT, str(path)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=10, check=False)
+    result = _run_system_unit_helper("path-lstat", {"path": str(path)}, timeout=10)
     if result.returncode == 3:
         return None
     if result.returncode != 0:
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
         raise RuntimeError(f"privileged path inspection failed for {pathlib.Path(path).name}: "
-                           f"{result.stderr.strip()}")
+                           f"{detail}")
     try:
         info = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
+    except (UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError("privileged path inspection returned malformed metadata") from error
     fields = {"mode", "uid", "gid", "nlink", "size", "device", "inode"}
     require(isinstance(info, dict) and set(info) == fields
@@ -248,13 +282,11 @@ def protected_file_bytes(path: pathlib.Path | str, *, limit: int) -> bytes:
     """Read one bounded protected regular file without following its final path."""
     require(type(limit) is int and 0 < limit <= 2 * 1024 * 1024,
             "protected file read limit is outside its fixed bound")
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-         PROTECTED_READ_SCRIPT, str(path), str(limit)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=10, check=False)
+    result = _run_system_unit_helper(
+        "protected-read", {"path": str(path), "limit": limit}, timeout=10)
     if result.returncode:
-        detail = result.stderr.decode(errors="replace").strip()
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
         raise RuntimeError(f"privileged bounded read failed for {pathlib.Path(path).name}: {detail}")
     require(len(result.stdout) <= limit, "privileged protected-file read exceeded its fixed bound")
     return result.stdout
@@ -519,11 +551,15 @@ def fixed_disk_identity() -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def bounded_diagnostic_command(argv: list[str]) -> tuple[int, str, bool]:
+def bounded_diagnostic_command(argv: list[str], *,
+                               input_data: bytes | None = None,
+                               timeout: float = 5) -> tuple[int, str, bool]:
+    if type(timeout) not in (int, float) or not 0 < timeout <= 20:
+        raise ValueError("diagnostic command timeout is outside its fixed bound")
     try:
         result = STAGE_REPORTING.run_process(
-            argv, timeout=5, capture=True, output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
-            kill_on_output_limit=True, merge_stderr=True)
+            argv, timeout=timeout, capture=True, output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
+            kill_on_output_limit=True, merge_stderr=True, input_data=input_data)
         output = result.stdout or b""
         return result.returncode, output.decode("utf-8", errors="replace"), result.output_truncated
     except subprocess.TimeoutExpired as error:
@@ -556,13 +592,19 @@ def report_startup_diagnostics() -> None:
           "-n", "120", "-o", "short-iso"]),
         # Root-only metadata inspection is diagnostic evidence, not an
         # acceptance shortcut; production ExecStartPost remains the socket gate.
-        ("metrics-socket-ancestry", ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
-          "-c", METRICS_PATH_METADATA_SCRIPT, METRICS_SOCKET_PATH]),
+        ("metrics-socket-ancestry", None),
     )
     print("production_unit_failure_diagnostics=BEGIN", flush=True)
     for label, argv in commands:
         try:
-            return_code, output, truncated = bounded_diagnostic_command(argv)
+            if argv is None:
+                result = _run_system_unit_helper(
+                    "path-metadata", {"path": METRICS_SOCKET_PATH}, timeout=10)
+                return_code = result.returncode
+                output = result.stdout.decode("utf-8", "replace")
+                truncated = len(result.stdout) > DIAGNOSTIC_CAPTURE_LIMIT
+            else:
+                return_code, output, truncated = bounded_diagnostic_command(argv)
             output = sanitize_diagnostic_output(output)
             suffix = " truncated=true" if truncated else ""
             print(f"--- {label} exit={return_code}{suffix} ---", flush=True)
@@ -935,42 +977,7 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
             "destination_before_start": _host_path_evidence(destination),
             "destination_lifecycle": "transient systemd RuntimeDirectory; no preserve",
         }, sort_keys=True, separators=(",", ":")), flush=True)
-        code = textwrap.dedent("""\
-            import errno, json, os, pathlib, sys, time
-            identity = {'uid': os.getuid(), 'euid': os.geteuid(), 'gid': os.getgid(),
-                        'egid': os.getegid(), 'groups': os.getgroups()}
-            try:
-                os.stat(sys.argv[6])
-                home_hidden = False
-            except OSError as error:
-                home_hidden = error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT)
-            target = pathlib.Path(sys.argv[1])
-            item = target / sys.argv[2]
-            source_stat = os.stat(target, follow_symlinks=False)
-            mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
-            exact = any((lambda fields: len(fields) > 4 and
-                         fields[4].replace('\\\\040', ' ') == str(target))(line.split())
-                        for line in mounts)
-            evidence = {
-                'device': source_stat.st_dev, 'inode': source_stat.st_ino,
-                'uid': source_stat.st_uid, 'gid': source_stat.st_gid,
-                'mode': source_stat.st_mode & 0o777, 'exact_mountpoint': exact,
-                'marker_matches': item.read_bytes() == sys.argv[5].encode(),
-                'unrelated_home_hidden': home_hidden,
-                'identity_matches': identity['uid'] == int(sys.argv[7])
-                    and identity['euid'] == int(sys.argv[7])
-                    and identity['gid'] == int(sys.argv[8])
-                    and identity['egid'] == int(sys.argv[8]),
-            }
-            print('WORKSPACE_BIND_REPRO_IDENTITY ' + json.dumps(identity, sort_keys=True), flush=True)
-            print('WORKSPACE_BIND_REPRO_TARGET ' + json.dumps(evidence, sort_keys=True), flush=True)
-            time.sleep(1.5)
-            valid = ((source_stat.st_dev, source_stat.st_ino) ==
-                     (int(sys.argv[3]), int(sys.argv[4])) and exact
-                     and evidence['marker_matches'] and home_hidden
-                     and evidence['identity_matches'])
-            raise SystemExit(0 if valid else 43)
-            """)
+        probe_path = _system_unit_helper_path()
         exec_paths = "/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64"
         argv = [
             "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--wait", "--pipe",
@@ -985,7 +992,8 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
             f"--property=ExecPaths={exec_paths}", "--property=ProtectControlGroups=yes",
             f"--property=ReadWritePaths={' '.join(map(str, runtime_directories))}",
             f"--property=BindPaths={source}:{destination}",
-            "/usr/bin/python3", "-I", "-c", code, str(destination), marker_name,
+            "/usr/bin/python3", "-I", str(probe_path), "workspace-bind-reproduction",
+            str(destination), marker_name,
             str(source_stat.st_dev), str(source_stat.st_ino), marker.decode("ascii"),
             pwd.getpwuid(os.getuid()).pw_dir, str(os.getuid()), str(os.getgid()),
         ]
@@ -1522,43 +1530,6 @@ def remove_runtime_directories(expected: dict[str, dict[str, int]]) -> None:
         path.rmdir()
 
 
-def runtime_cleanup_script(root: pathlib.Path,
-                           expected: dict[str, dict[str, int]], *, remove: bool = True) -> str:
-    """Generate the exact privileged cleanup script; root is an explicit safety boundary."""
-    require(root.is_absolute(), "runtime cleanup root must be absolute")
-    require(all(pathlib.PurePosixPath(name).name == name and name not in ("", ".", "..")
-                for name in expected), "runtime cleanup identities must be direct children of root")
-    payload = json.dumps(expected, sort_keys=True, separators=(",", ":"))
-    return textwrap.dedent("""\
-        import json, os, pathlib, stat
-        root = pathlib.Path(ROOT)
-        expected = json.loads(EXPECTED)
-        remove = []
-        for relative, identity in expected.items():
-            path = root / relative
-            try:
-                info = os.lstat(path)
-            except FileNotFoundError:
-                continue
-            actual = {'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid,
-                      'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or actual != identity):
-                raise SystemExit('preserving changed or foreign runtime directory identity mismatch')
-            if any(path.iterdir()):
-                raise SystemExit('preserving non-empty runtime directory')
-            remove.append(path)
-        REMOVE_PATHS
-        """).replace("ROOT", repr(str(root))).replace(
-            "EXPECTED", repr(payload)).replace(
-                "REMOVE_PATHS", "for path in remove:\n    path.rmdir()" if remove else "pass")
-
-
-def runtime_directory_preflight_script(root: pathlib.Path,
-                                       expected: dict[str, dict[str, int]]) -> str:
-    return runtime_cleanup_script(root, expected, remove=False)
-
-
 def production_workspace_reproduction_config(template: str, *, user: str, group: str,
                                                vm_unit: str, workspace: pathlib.Path,
                                                destination: str) -> tuple[str, str]:
@@ -1600,55 +1571,12 @@ def unit_executable_from_text(unit_text: str, property_name: str) -> str:
 
 
 def workspace_bind_probe_exec(workspace: pathlib.Path, destination: str) -> str:
-    """Build a disposable in-namespace probe as one systemd-quoted argv item."""
+    """Call the protected checked-in probe as one systemd-quoted argv."""
+    helper = _system_unit_helper_path()
     home = pwd.getpwuid(os.getuid()).pw_dir
-    probe = textwrap.dedent(f"""\
-        import errno, json, os, pathlib, sys, time
-        target = pathlib.Path({destination!r})
-        unrelated_home = pathlib.Path({home!r})
-        expected_uid, expected_gid = {os.getuid()}, {os.getgid()}
-        target_info = os.stat(target, follow_symlinks=False)
-        mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
-        mountpoints = set()
-        for line in mounts:
-            fields = line.split()
-            if len(fields) > 4:
-                point = fields[4]
-                for sequence, character in ((chr(92) + '040', ' '),
-                                            (chr(92) + '011', chr(9)),
-                                            (chr(92) + '012', chr(10)),
-                                            (chr(92) + '134', chr(92))):
-                    point = point.replace(sequence, character)
-                mountpoints.add(point)
-        try:
-            os.stat(unrelated_home)
-            home_hidden = False
-        except OSError as error:
-            home_hidden = error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT)
-        identity = {{'uid': os.getuid(), 'euid': os.geteuid(), 'gid': os.getgid(),
-                    'egid': os.getegid(), 'groups': os.getgroups()}}
-        evidence = {{
-            'source': {{'path': {str(workspace)!r}}},
-            'target': {{'device': target_info.st_dev, 'inode': target_info.st_ino,
-                        'uid': target_info.st_uid, 'gid': target_info.st_gid}},
-            'exact_destination_mountpoint': str(target) in mountpoints,
-            'unrelated_home_hidden': home_hidden,
-            'service_identity_matches': identity['uid'] == expected_uid
-                and identity['euid'] == expected_uid and identity['gid'] == expected_gid
-                and identity['egid'] == expected_gid,
-        }}
-        print('WORKSPACE_FILE_BIND_PROBE ' + json.dumps(
-            {{'identity': identity, 'evidence': evidence}}, sort_keys=True), flush=True)
-        # Home visibility is policy-dependent: production/quote controls require
-        # it hidden, while the one-variable ProtectHome=no case expects visible.
-        valid = all((evidence['exact_destination_mountpoint'],
-                     evidence['service_identity_matches']))
-        if not valid:
-            raise SystemExit(43)
-        time.sleep(90)
-    """)
-    encoded = base64.b64encode(probe.encode("utf-8")).decode("ascii")
-    return f"/usr/bin/python3 -I -c 'import base64;exec(base64.b64decode(\"{encoded}\"))'"
+    argv = ["/usr/bin/python3", "-I", str(helper), "workspace-bind-probe",
+            destination, home, str(workspace), str(os.getuid()), str(os.getgid())]
+    return shlex.join(argv)
 
 
 def workspace_bind_probe_evidence(journal: str) -> dict | None:
@@ -1825,84 +1753,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
     for label, name in variant_units.items():
         dropins[f"{name}.d/20-workspace.conf"] = workspace_dropin
         dropins[f"{name}.d/30-{label}.conf"] = variant_dropins[label]
-    payload = json.dumps({"units": units, "dropins": dropins},
-                         sort_keys=True, separators=(",", ":"))
-    writer = textwrap.dedent("""\
-        import json, os, pathlib, stat, sys
-        root = pathlib.Path('/run/systemd/system')
-        payload = json.loads(sys.stdin.read())
-        units, dropins = payload['units'], payload['dropins']
-        if not root.is_dir():
-            raise SystemExit('system unit directory unavailable')
-        created = []
-        created_dirs = []
-        try:
-            for name, text in units.items():
-                if not name.startswith('lm-vm-workspace-repro-') or '/' in name:
-                    raise SystemExit('invalid disposable unit name')
-                path = root / name
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                created.append((path, text.encode()))
-                try:
-                    data = memoryview(text.encode())
-                    while data:
-                        written = os.write(fd, data)
-                        if written <= 0:
-                            raise OSError('unit file write made no progress')
-                        data = data[written:]
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            for relative, text in dropins.items():
-                parts = pathlib.PurePosixPath(relative).parts
-                if (len(parts) != 2 or not parts[0].startswith('lm-vm-workspace-repro-')
-                        or not parts[0].endswith('.service.d')
-                        or not (parts[1] == '20-workspace.conf'
-                                or parts[1].startswith('30-') and parts[1].endswith('.conf'))):
-                    raise SystemExit('invalid disposable unit drop-in path')
-                directory = root / parts[0]
-                if directory not in created_dirs:
-                    directory.mkdir(mode=0o755)
-                    created_dirs.append(directory)
-                path = directory / parts[1]
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                created.append((path, text.encode()))
-                try:
-                    data = memoryview(text.encode())
-                    while data:
-                        written = os.write(fd, data)
-                        if written <= 0:
-                            raise OSError('drop-in write made no progress')
-                        data = data[written:]
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        except BaseException:
-            for path, expected in reversed(created):
-                try:
-                    info = os.lstat(path)
-                    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                        continue
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                    try:
-                        actual = os.read(fd, len(expected) + 1)
-                    finally:
-                        os.close(fd)
-                    if actual == expected:
-                        path.unlink()
-                except OSError:
-                    pass
-            for directory in reversed(created_dirs):
-                try:
-                    directory.rmdir()
-                except OSError:
-                    pass
-            raise
-        """)
-    create = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", writer],
-                            input=payload, text=True, capture_output=True,
-                            timeout=10, check=False)
-    require(create.returncode == 0, "could not safely install disposable systemd reproduction units")
+    payload = {"units": units, "dropins": dropins}
+    create = _run_system_unit_helper("write-units", payload, timeout=10)
+    require(create.returncode == 0,
+            "could not safely install disposable systemd reproduction units: "
+            + create.stderr.decode("utf-8", "replace")[-1024:])
     cleanup_ready = False
     observed_runtime: dict[str, dict[str, int]] = {}
     retained_runtime: dict[str, dict[str, int]] = {}
@@ -2454,82 +2309,26 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 print("workspace_bind_reproduction_runtime_capture=FAIL "
                       f"error={type(error).__name__}; runtime_and_unit_evidence_preserved=true",
                       flush=True)
-        remover = textwrap.dedent("""\
-            import json, os, pathlib, stat, sys
-            root = pathlib.Path('/run/systemd/system')
-            payload = json.loads(sys.stdin.read())
-            units, dropins = payload['units'], payload['dropins']
-            remove_files = []
-            for name, text in units.items():
-                path = root / name
-                info = os.lstat(path)
-                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644):
-                    raise SystemExit('preserving changed disposable unit file')
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    actual = os.read(fd, len(text.encode()) + 1)
-                finally:
-                    os.close(fd)
-                if actual != text.encode():
-                    raise SystemExit('preserving changed disposable unit file')
-                remove_files.append(path)
-            dropin_dirs = set()
-            expected_by_directory = {}
-            for relative, text in dropins.items():
-                path = root / relative
-                directory_info = os.lstat(path.parent)
-                if (not stat.S_ISDIR(directory_info.st_mode) or stat.S_ISLNK(directory_info.st_mode)
-                        or directory_info.st_uid != 0
-                        or stat.S_IMODE(directory_info.st_mode) != 0o755):
-                    raise SystemExit('preserving changed disposable unit drop-in directory')
-                expected_by_directory.setdefault(path.parent, set()).add(path.name)
-                info = os.lstat(path)
-                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644):
-                    raise SystemExit('preserving changed disposable unit drop-in')
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    actual = os.read(fd, len(text.encode()) + 1)
-                finally:
-                    os.close(fd)
-                if actual != text.encode():
-                    raise SystemExit('preserving changed disposable unit drop-in')
-                remove_files.append(path)
-                dropin_dirs.add(path.parent)
-            for directory, expected_names in expected_by_directory.items():
-                if set(os.listdir(directory)) != expected_names:
-                    raise SystemExit('preserving unexpected disposable unit drop-in evidence')
-            for path in remove_files:
-                os.unlink(path)
-            for directory in dropin_dirs:
-                directory.rmdir()
-            """)
         runtime_identities = observed_runtime | retained_runtime
         runtime_relative = {pathlib.Path(raw).name: identity
                             for raw, identity in runtime_identities.items()}
 
         def cleanup_runtime():
             # First preflight every retained directory without deleting anything.
-            preflight = runtime_directory_preflight_script(pathlib.Path("/run"), runtime_relative)
-            checked = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                                      preflight], text=True, capture_output=True,
-                                     timeout=10, check=False)
-            require(checked.returncode == 0,
+            preflight = _run_system_unit_helper(
+                "runtime-cleanup", {"root": "/run", "expected": runtime_relative,
+                                    "remove": False}, timeout=10)
+            require(preflight.returncode == 0,
                     "preserving unexpected retained RuntimeDirectory evidence")
-            # The exact destructive helper repeats the complete preflight atomically
-            # before removing any path; unit/drop-in diagnostics still exist here.
-            runtime_cleanup = runtime_cleanup_script(pathlib.Path("/run"), runtime_relative)
-            cleaned = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                                      runtime_cleanup], text=True, capture_output=True,
-                                     timeout=10, check=False)
+            # The protected helper repeats the full preflight before removing any path.
+            cleaned = _run_system_unit_helper(
+                "runtime-cleanup", {"root": "/run", "expected": runtime_relative,
+                                    "remove": True}, timeout=10)
             require(cleaned.returncode == 0,
                     "preserving unexpected retained RuntimeDirectory evidence")
 
         def remove_unit_evidence():
-            removed = subprocess.run(
-                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", remover],
-                input=payload, text=True, capture_output=True, timeout=10, check=False)
+            removed = _run_system_unit_helper("remove-units", payload, timeout=10)
             require(removed.returncode == 0,
                     "preserving changed or unavailable disposable unit files")
 
@@ -3002,293 +2801,46 @@ def _ensure_diagnostic_control_group() -> None:
     # the coherent NSS entry just validated is the required evidence.
 
 
-def diagnostic_lock_fixture_script(action: str, *, parent: pathlib.Path,
-                                   group_gid: int, owner_uid: int,
-                                   expected: dict | None = None) -> str:
-    """Build the narrowly scoped lock-fixture operation for the disposable diagnostic."""
-    require(action in ("create", "cleanup"), "invalid diagnostic lock fixture action")
-    require(parent.is_absolute() and ".." not in parent.parts,
-            "diagnostic lock fixture parent must be an absolute normalized path")
-    if action == "cleanup":
-        require(isinstance(expected, dict), "cleanup requires captured fixture identities")
-    payload = json.dumps(expected, sort_keys=True, separators=(",", ":"))
-    return textwrap.dedent(f"""\
-        import fcntl, json, os, pathlib, stat
-        parent = pathlib.Path({str(parent)!r})
-        group_gid = {int(group_gid)!r}
-        owner_uid = {int(owner_uid)!r}
-        action = {action!r}
-        expected = json.loads({payload!r})
-        name = 'code-update.lock'
-
-        def facts(info):
-            return {{'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid,
-                    'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}}
-
-        def validate_parent(info):
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != owner_uid or info.st_gid != group_gid
-                    or stat.S_IMODE(info.st_mode) != 0o750):
-                raise RuntimeError('diagnostic lock fixture parent identity or metadata changed')
-
-        def validate_lock(info):
-            if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != owner_uid or info.st_gid != group_gid
-                    or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1
-                    or info.st_size != 0):
-                raise RuntimeError('diagnostic lock fixture file is unsafe or changed')
-
-        if action == 'create':
-            if parent.exists() or parent.is_symlink():
-                raise RuntimeError('preserving pre-existing diagnostic lock fixture path')
-            os.mkdir(parent, 0o750)
-            parent_created = os.lstat(parent)
-            lock_created = False
-            lock_identity = None
-            try:
-                os.chown(parent, owner_uid, group_gid, follow_symlinks=False)
-                os.chmod(parent, 0o750, follow_symlinks=False)
-                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    pinfo = os.fstat(parent_fd)
-                    validate_parent(pinfo)
-                    lock_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL |
-                                      os.O_NOFOLLOW | os.O_CLOEXEC, 0o660, dir_fd=parent_fd)
-                    lock_created = True
-                    try:
-                        lock_identity = os.fstat(lock_fd)
-                        os.fchown(lock_fd, owner_uid, group_gid)
-                        os.fchmod(lock_fd, 0o660)
-                        linfo = os.fstat(lock_fd)
-                        validate_lock(linfo)
-                        result = {{'parent': facts(pinfo), 'lock': facts(linfo)}}
-                    finally:
-                        os.close(lock_fd)
-                finally:
-                    os.close(parent_fd)
-            except BaseException:
-                # Partial setup is removed only when both objects still match
-                # identities created by this invocation; otherwise preserve it.
-                try:
-                    now_parent = os.lstat(parent)
-                    if (stat.S_ISDIR(now_parent.st_mode) and not stat.S_ISLNK(now_parent.st_mode)
-                            and (now_parent.st_dev, now_parent.st_ino) ==
-                                (parent_created.st_dev, parent_created.st_ino)
-                            and now_parent.st_uid == owner_uid and now_parent.st_gid == group_gid
-                            and stat.S_IMODE(now_parent.st_mode) == 0o750):
-                        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                        try:
-                            if lock_created and lock_identity is not None:
-                                try:
-                                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                                    if ((current.st_dev, current.st_ino) ==
-                                            (lock_identity.st_dev, lock_identity.st_ino)
-                                            and stat.S_ISREG(current.st_mode)
-                                            and current.st_nlink == 1 and current.st_size == 0
-                                            and current.st_uid == owner_uid
-                                            and current.st_gid == group_gid
-                                            and stat.S_IMODE(current.st_mode) == 0o660):
-                                        os.unlink(name, dir_fd=fd)
-                                except FileNotFoundError:
-                                    pass
-                        finally:
-                            os.close(fd)
-                        if not any(parent.iterdir()):
-                            os.rmdir(parent)
-                except OSError:
-                    pass
-                raise
-            print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-        else:
-            if set(expected) != {{'parent', 'lock'}}:
-                raise RuntimeError('diagnostic lock fixture identity record is malformed')
-            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                pinfo = os.fstat(parent_fd)
-                validate_parent(pinfo)
-                if facts(pinfo) != expected['parent']:
-                    raise RuntimeError('diagnostic lock fixture parent identity mismatch')
-                entries = os.listdir(parent_fd)
-                if entries != [name]:
-                    raise RuntimeError('preserving unexpected diagnostic lock fixture contents')
-                lock_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
-                try:
-                    linfo = os.fstat(lock_fd)
-                    validate_lock(linfo)
-                    if facts(linfo) != expected['lock']:
-                        raise RuntimeError('diagnostic lock fixture file identity mismatch')
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError as error:
-                        raise RuntimeError('diagnostic code-update lock is still held') from error
-                    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    if facts(current) != expected['lock']:
-                        raise RuntimeError('diagnostic lock fixture changed before unlink')
-                    os.unlink(name, dir_fd=parent_fd)
-                finally:
-                    os.close(lock_fd)
-                if os.listdir(parent_fd):
-                    raise RuntimeError('preserving unexpected diagnostic lock fixture contents')
-            finally:
-                os.close(parent_fd)
-            current_parent = os.lstat(parent)
-            if facts(current_parent) != expected['parent']:
-                raise RuntimeError('diagnostic lock fixture parent changed before removal')
-            os.rmdir(parent)
-    """)
-
-
 def _run_diagnostic_lock_fixture(action: str, *, expected: dict | None = None) -> dict:
     """Create/remove only the standalone diagnostic's protected update-lock fixture."""
-    parent = pathlib.Path("/etc/little-mester-vm")
-    group_gid = grp.getgrnam("lm-vm-control").gr_gid
-    script = diagnostic_lock_fixture_script(
-        action, parent=parent, group_gid=group_gid, owner_uid=0, expected=expected)
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=30, check=False)
+    result = _run_system_unit_helper(
+        "lock-fixture", {"action": action, "expected": expected}, timeout=30)
+    stderr = result.stderr.decode("utf-8", "replace")
     require(result.returncode == 0,
             f"diagnostic lock fixture {action} failed (exit={result.returncode}; "
-            f"stderr={result.stderr[:2048]!r})")
+            f"stderr={stderr[:2048]!r})")
     if action == "cleanup":
         require(not result.stdout.strip(), "diagnostic lock fixture cleanup returned unexpected output")
         return {}
     try:
         identity = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError) as error:
-        raise RuntimeError("diagnostic lock fixture returned invalid identity evidence") from error
-    require(set(identity) == {"parent", "lock"}, "diagnostic lock fixture identity is incomplete")
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("diagnostic lock fixture identity output is malformed") from error
+    require(isinstance(identity, dict) and set(identity) == {"parent", "lock"}
+            and all(isinstance(identity[key], dict) for key in ("parent", "lock")),
+            "diagnostic lock fixture identity output is malformed")
     return identity
 
-
-def diagnostic_runtime_root_fixture_script(
-        action: str, *, root_path: pathlib.Path = DIAGNOSTIC_RUNTIME_ROOT,
-        expected_uid: int = 0, expected_gid: int = 0,
-        protected_ancestry: tuple[pathlib.Path, ...] = (
-            pathlib.Path("/"), pathlib.Path("/usr"), pathlib.Path("/usr/lib"),
-        )) -> str:
-    """Build the fixture script; production defaults stay fixed at root:root/0555."""
-    require(action in ("prepare", "cleanup"), "invalid diagnostic runtime-root fixture action")
-    require(isinstance(root_path, pathlib.Path) and root_path.is_absolute()
-            and root_path != root_path.parent
-            and type(expected_uid) is int and expected_uid >= 0
-            and type(expected_gid) is int and expected_gid >= 0
-            and type(protected_ancestry) is tuple and bool(protected_ancestry)
-            and all(isinstance(path, pathlib.Path) and path.is_absolute()
-                    and path in root_path.parents for path in protected_ancestry)
-            and len(set(protected_ancestry)) == len(protected_ancestry),
-            "invalid diagnostic runtime-root fixture parameters")
-    script = textwrap.dedent("""\
-        import json,os,pathlib,stat,sys
-        root=pathlib.Path(__FIXTURE_ROOT__)
-        parent=root.parent
-        expected_uid=__FIXTURE_UID__
-        expected_gid=__FIXTURE_GID__
-        protected_ancestry=tuple(pathlib.Path(path) for path in __FIXTURE_ANCESTRY__)
-        action=sys.argv[1]
-        expected=json.loads(sys.argv[2]) if len(sys.argv)>2 else None
-        def identity(info):
-         return {'device':info.st_dev,'inode':info.st_ino,'uid':info.st_uid,
-                 'gid':info.st_gid,'mode':stat.S_IMODE(info.st_mode)}
-        def protected_directory(path, info, mode=None):
-         return (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
-                 and info.st_uid==expected_uid and info.st_gid==expected_gid
-                 and not info.st_mode & (stat.S_IWGRP|stat.S_IWOTH)
-                 and (mode is None or stat.S_IMODE(info.st_mode)==mode))
-        if action=='prepare':
-         for path in protected_ancestry:
-          info=os.lstat(path)
-          if not protected_directory(path,info):
-           raise SystemExit('runtime-root parent ancestry is not protected')
-         try: os.lstat(root)
-         except FileNotFoundError: pass
-         else: raise SystemExit('runtime-root fixture source was not absent at entry')
-         parent_created=False
-         parent_identity=None
-         root_created=False
-         root_identity=None
-         try:
-          try: parent_info=os.lstat(parent)
-          except FileNotFoundError:
-           os.mkdir(parent,0o755)
-           parent_created=True
-           parent_info=os.lstat(parent)
-           parent_identity={'device':parent_info.st_dev,'inode':parent_info.st_ino}
-           os.chown(parent,expected_uid,expected_gid)
-           os.chmod(parent,0o755)
-           parent_info=os.lstat(parent)
-          if not protected_directory(parent,parent_info):
-           raise SystemExit('runtime-root fixture parent is not protected')
-          try: os.lstat(root)
-          except FileNotFoundError: pass
-          else: raise SystemExit('runtime-root fixture source appeared during setup')
-          os.mkdir(root,0o700)
-          root_created=True
-          root_info=os.lstat(root)
-          root_identity={'device':root_info.st_dev,'inode':root_info.st_ino}
-          os.chown(root,expected_uid,expected_gid)
-          os.chmod(root,0o555)
-          root_info=os.lstat(root)
-          if not protected_directory(root,root_info,0o555):
-           raise SystemExit('runtime-root BindReadOnlyPaths prerequisite is not protected')
-          print(json.dumps({'root_created':True,'parent_created':parent_created,
-                            'root':identity(root_info),'parent':identity(parent_info)},
-                           sort_keys=True,separators=(',',':')))
-         except BaseException:
-          if root_created:
-           try:
-            current=os.lstat(root)
-            if (root_identity=={'device':current.st_dev,'inode':current.st_ino}
-                and protected_directory(root,current) and not any(root.iterdir())):
-             root.rmdir()
-           except OSError: pass
-          if parent_created:
-           try:
-            current=os.lstat(parent)
-            if (parent_identity=={'device':current.st_dev,'inode':current.st_ino}
-                and protected_directory(parent,current) and not any(parent.iterdir())):
-             parent.rmdir()
-           except OSError: pass
-          raise
-        elif action=='cleanup':
-         if type(expected) is not dict or set(expected)!={'root_created','parent_created','root','parent'}:
-          raise SystemExit('runtime-root fixture cleanup identity is malformed')
-         if type(expected['root_created']) is not bool or type(expected['parent_created']) is not bool:
-          raise SystemExit('runtime-root fixture cleanup ownership is malformed')
-         if expected['root_created']:
-          current=os.lstat(root)
-          if (not protected_directory(root,current,0o555)
-              or identity(current)!=expected['root'] or any(root.iterdir())):
-           raise SystemExit('preserving changed or non-empty fixture-owned runtime root')
-          root.rmdir()
-         if expected['parent_created']:
-          current=os.lstat(parent)
-          if (not protected_directory(parent,current,0o755)
-              or identity(current)!=expected['parent'] or any(parent.iterdir())):
-           raise SystemExit('preserving changed or non-empty fixture-owned runtime parent')
-          parent.rmdir()
-        else:
-         raise SystemExit('invalid runtime-root fixture action')
-    """)
-    return (script.replace("__FIXTURE_ROOT__", repr(str(root_path)))
-            .replace("__FIXTURE_UID__", str(expected_uid))
-            .replace("__FIXTURE_GID__", str(expected_gid))
-            .replace("__FIXTURE_ANCESTRY__",
-                     repr(tuple(str(path) for path in protected_ancestry))))
+def _runtime_root_fixture_request(action: str, fixture: dict | None = None) -> dict[str, object]:
+    root = DIAGNOSTIC_RUNTIME_ROOT
+    ancestry = (pathlib.Path("/"), pathlib.Path("/usr"), pathlib.Path("/usr/lib"))
+    request: dict[str, object] = {
+        "action": action, "root": str(root), "expected_uid": 0, "expected_gid": 0,
+        "protected_ancestry": [str(path) for path in ancestry],
+    }
+    if fixture is not None:
+        request["expected"] = fixture
+    return request
 
 
 def _prepare_diagnostic_runtime_root_fixture() -> dict:
-    script = diagnostic_runtime_root_fixture_script("prepare")
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script, "prepare"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=10, check=False)
+    result = _run_system_unit_helper(
+        "runtime-root-fixture", _runtime_root_fixture_request("prepare"), timeout=10)
     require(result.returncode == 0,
             "invalid namespace fixture: protected runtime-root prerequisite unavailable")
     try:
         fixture = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError) as error:
+    except (TypeError, UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError("invalid namespace fixture: runtime-root identity evidence malformed") from error
     require(type(fixture) is dict
             and set(fixture) == {"root_created", "parent_created", "root", "parent"}
@@ -3313,12 +2865,8 @@ def _prepare_diagnostic_runtime_root_fixture() -> dict:
 def _cleanup_diagnostic_runtime_root_fixture(fixture: dict) -> None:
     if not fixture.get("root_created") and not fixture.get("parent_created"):
         return
-    script = diagnostic_runtime_root_fixture_script("cleanup")
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script,
-         "cleanup", json.dumps(fixture, sort_keys=True, separators=(",", ":"))],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=10, check=False)
+    result = _run_system_unit_helper(
+        "runtime-root-fixture", _runtime_root_fixture_request("cleanup", fixture), timeout=10)
     require(result.returncode == 0,
             "preserving changed namespace runtime-root fixture objects")
     require(not result.stdout, "runtime-root fixture cleanup returned unexpected output")

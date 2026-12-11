@@ -23,6 +23,12 @@ loader = importlib.machinery.SourceFileLoader("vm_owner_acceptance", str(ENTRY))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 acceptance = importlib.util.module_from_spec(spec)
 loader.exec_module(acceptance)
+policy_path = ROOT / "lib/vm/executable-policy.py"
+policy_loader = importlib.machinery.SourceFileLoader(
+    "vm_owner_executable_policy", str(policy_path))
+policy_spec = importlib.util.spec_from_loader(policy_loader.name, policy_loader)
+executable_policy = importlib.util.module_from_spec(policy_spec)
+policy_loader.exec_module(executable_policy)
 
 
 class TTYBuffer(io.StringIO):
@@ -1089,11 +1095,10 @@ class OwnerAcceptanceTests(unittest.TestCase):
 
     def test_installer_manifest_and_lab_vm_bootstrap_dependencies_stay_in_sync(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")
-        for relative in acceptance.INSTALL_FILES:
-            if relative == "lab-vm":
-                continue
-            self.assertIn(f'root / "{relative}"', source,
-                          f"installed runtime dependency missing from lab-vm bootstrap: {relative}")
+        self.assertEqual(
+            set(acceptance.INSTALL_FILES) - {"lab-vm"},
+            set(executable_policy.HOST_INSTALLATION_DEPENDENCIES))
+        self.assertIn("validate-host-installation", source)
         self.assertIn("accept)", source)
         self.assertIn("--parent-accept", source)
         self.assertIn("--milestone M2", source)

@@ -118,6 +118,8 @@ INSTALL_DIRS = _runtime_directories(INSTALL_FILES)
 M1_ACCEPTED_SHA = "9a98f0c93ff65d38b181ecb9ab91df0633c1d280"
 PARENT_GUEST_ASSETS = (
     "lib/vm/guest-user-dirs.py",
+    "lib/vm/cloud-init-status.py",
+    "lib/vm/parent-guest-probes.py",
     "lib/vm/parent-session-contract.py",
     "agent/opencode/plugins/little-mester-exit-confirm/package.json",
     "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",

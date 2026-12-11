@@ -215,10 +215,9 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
             source_loader.assert_called_with(
                 "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
             argv = run.call_args.args[0]
-            self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
-            self.assertEqual(argv[4], str(workspace.RUNTIME_ROOT))
-            self.assertIn("os.chroot(sys.argv[1])", argv[3])
-            self.assertIn("os.execve('/usr/bin/virtiofsd'", argv[3])
+            self.assertEqual(argv, ["/usr/bin/python3", "-I",
+                                    "/usr/lib/little-mester-vm/runtime-root.py",
+                                    "probe-virtiofsd"])
             self.assertEqual(run.call_args.kwargs["env"], {
                 "PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
             self.assertNotEqual(argv[0], "/usr/bin/virtiofsd")
@@ -237,9 +236,12 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[0], "/usr/bin/python3")
         self.assertNotIn("/usr/bin/virtiofsd", argv[:1])
-        self.assertIn("os.chroot(sys.argv[1])", argv[3])
-        self.assertIn("os.execve('/usr/bin/virtiofsd'", argv[3])
-        self.assertEqual(argv[4], str(workspace.RUNTIME_ROOT))
+        self.assertEqual(argv[2:], ["/usr/lib/little-mester-vm/runtime-root.py",
+                                    "probe-virtiofsd"])
+        helper = (ROOT / "lib/vm/runtime-root.py").read_text()
+        self.assertIn('os.chroot(ROOT)', helper)
+        self.assertIn('os.execve("/usr/bin/virtiofsd"', helper)
+        self.assertNotIn('python3", "-I", "-c"', (ROOT / "lib/vm/system-vm-workspace.py").read_text())
 
     def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
         loader = mock.Mock()

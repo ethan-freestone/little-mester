@@ -1127,47 +1127,24 @@ vm_host_wait_ssh() {
 }
 
 vm_host_cloud_init_status_command() {
-  local policy_path="$VM_HOST_SCRIPT_ROOT/lib/vm/cloud-init-status.py"
-  /usr/bin/python3 -I - "$policy_path" <<'PY'
-import base64
-import pathlib
-import shlex
-import sys
-
-policy = base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode("ascii")
-remote = r'''import base64,os,subprocess,sys
-namespace={}
-exec(compile(base64.b64decode(sys.argv[1],validate=True),"<cloud-init-status-policy>","exec"),namespace)
-argv=sys.argv[2:]
-if argv != ["/usr/bin/cloud-init","status","--wait","--format=json"]: raise SystemExit(41)
-process=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True)
-output=bytearray(); oversized=False
-try:
- while True:
-  chunk=os.read(process.stdout.fileno(),min(4096,namespace["MAX_STATUS_OUTPUT"]+1-len(output)))
-  if not chunk: break
-  output.extend(chunk)
-  if len(output)>namespace["MAX_STATUS_OUTPUT"]:
-   oversized=True; process.kill(); break
- return_code=process.wait()
-except (OSError,ValueError,subprocess.SubprocessError):
- oversized=True
- if process.poll() is None: process.kill()
- process.wait()
-state=("INCONCLUSIVE" if oversized else namespace["classify_status"](return_code,bytes(output)))
-result={"DONE":("CLOUD_INIT_DONE",0),"RUNNING":("CLOUD_INIT_RUNNING",10)}.get(state,("CLOUD_INIT_FAILED",41))
-print(result[0]); raise SystemExit(result[1])'''
-command = ["/usr/bin/python3", "-I", "-c", remote, policy,
-           "/usr/bin/cloud-init", "status", "--wait", "--format=json"]
-print(" ".join(shlex.quote(value) for value in command))
-PY
+  local guest_helper=/usr/local/libexec/mester-vm-cloud-init-status.py
+  local source_helper="$VM_HOST_SCRIPT_ROOT/lib/vm/cloud-init-status.py"
+  local digest_line digest
+  [[ -f "$source_helper" && ! -L "$source_helper" ]] || return 1
+  digest_line="$(/usr/bin/sha256sum -- "$source_helper")" || return 1
+  digest="${digest_line%% *}"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf 'if [ ! -f %q ] || [ -L %q ] || [ "$(/usr/bin/stat --format=%%u:%%g:%%a:%%h:%%F -- %q 2>/dev/null)" != "0:0:644:1:regular file" ]; then exit 41; fi; ' \
+    "$guest_helper" "$guest_helper" "$guest_helper"
+  printf 'printf "%%s  %%s\\n" %q %q | /usr/bin/sha256sum -c - >/dev/null || exit 41; /usr/bin/python3 -I %q wait\n' \
+    "$digest" "$guest_helper" "$guest_helper"
 }
 
 vm_host_provisioning_ready() {
   local run_dir="$1" security_output="$1/docker-security.raw" security status cloud_init_command
   printf 'stage: waiting for cloud-init and rootless guest readiness\n'
   cloud_init_command="$(vm_host_cloud_init_status_command)" || {
-    vm_host_error 'could not prepare the fixed cloud-init status policy'
+    vm_host_error 'could not prepare the fixed cloud-init status command'
     return 1
   }
   if vm_host_ssh "$run_dir" "$cloud_init_command" "$VM_HOST_PROVISION_TIMEOUT"; then

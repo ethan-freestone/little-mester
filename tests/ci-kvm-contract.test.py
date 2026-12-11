@@ -339,11 +339,12 @@ class LocalSshReadinessTests(unittest.TestCase):
         systemd_bin.mkdir()
         (systemd_bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")
         (systemd_bin / "systemctl").chmod(0o755)
-        (systemd_bin / "python3").write_text(
-            "#!/bin/sh\nprintf '%s' " + shlex.quote(cloud_init_output)
-            + f"\nexit {cloud_init_exit}\n"
-        )
-        (systemd_bin / "python3").chmod(0o755)
+        cloud_init_helper = root / "cloud_init_status.py"
+        cloud_init_helper.write_text(
+            "import sys\n"
+            f"sys.stdout.write({cloud_init_output!r})\n"
+            f"raise SystemExit({cloud_init_exit})\n",
+            encoding="utf-8")
         ip_script = (
             "#!/bin/sh\n"
             'case "$*" in\n'
@@ -364,9 +365,11 @@ class LocalSshReadinessTests(unittest.TestCase):
               f"{shlex.quote(previous_boot_id)} {shlex.quote(str(binary))} "
               f"{shlex.quote(str(boot_finished))} "
               f"{shlex.quote(str(boot_id_file or pathlib.Path('/proc/sys/kernel/random/boot_id')))} "
-              "'python3 -I -c fixed-cloud-init-status-adapter'"],
+              "'/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-cloud-init-status.py'"],
             cwd=ROOT, capture_output=True, text=True, timeout=5, check=True,
         ).stdout
+        generated = generated.replace(
+            "/usr/local/libexec/lm-ci-kvm-cloud-init-status.py", str(cloud_init_helper))
         return f"PATH={shlex.quote(str(systemd_bin))}:$PATH; export PATH; {generated}", boot_finished
 
     def test_authenticated_ssh_readiness_is_independent_of_persistence(self):
@@ -529,31 +532,47 @@ class LocalSshReadinessTests(unittest.TestCase):
     def test_persistence_flush_is_bounded_contract_and_failure_is_classified(self):
         with tempfile.TemporaryDirectory(prefix="ci-kvm-persistence-flush-") as directory:
             root = pathlib.Path(directory)
-            fixture = root / "flush-proof"
+            fixture = root / "flush proof"
             fixture.write_text("synthetic flush fixture")
             fixture.chmod(0o600)
             command = self.generated_persistence_flush(fixture)
-            success = self.run_remote(command)
-            self.assertEqual(success.returncode, 0, success.stderr.decode(errors="replace"))
-            self.assertEqual(self.classify(success), "persistence-flush-pass")
-            self.assertIn(b"KVM_PERSISTENCE_FLUSH=PASS", success.stdout)
-
-            missing = self.run_remote(
-                self.generated_persistence_flush(root / "missing-fixture")
-            )
-            self.assertEqual(missing.returncode, 50)
-            self.assertEqual(self.classify(missing), "persistence-fixture-not-regular")
-
+            self.assertIn('sync -f -- "$path"', command)
             fake_bin = root / "bin"
             fake_bin.mkdir()
             fake_sync = fake_bin / "sync"
-            fake_sync.write_text("#!/bin/sh\nexit 1\n")
-            fake_sync.chmod(0o755)
+            sync_log = root / "sync-argv"
+
+            def install_fake_sync(return_code: int) -> None:
+                fake_sync.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\0' \"$@\" > {shlex.quote(str(sync_log))}\n"
+                    f"exit {return_code}\n")
+                fake_sync.chmod(0o755)
+
+            install_fake_sync(0)
+            expected_argv = b"-f\0--\0" + os.fsencode(fixture) + b"\0"
+            success = self.run_remote(command, path_prefix=fake_bin)
+            self.assertEqual(success.returncode, 0, success.stderr.decode(errors="replace"))
+            self.assertEqual(self.classify(success), "persistence-flush-pass")
+            self.assertIn(b"KVM_PERSISTENCE_FLUSH=PASS", success.stdout)
+            self.assertEqual(sync_log.read_bytes(), expected_argv)
+
+            sync_log.unlink()
+            missing = self.run_remote(
+                self.generated_persistence_flush(root / "missing-fixture"),
+                path_prefix=fake_bin,
+            )
+            self.assertEqual(missing.returncode, 50)
+            self.assertEqual(self.classify(missing), "persistence-fixture-not-regular")
+            self.assertFalse(sync_log.exists(), "sync ran for a missing persistence fixture")
+
+            install_fake_sync(1)
             failed_flush = self.run_remote(command, path_prefix=fake_bin)
             self.assertEqual(failed_flush.returncode, 50)
             self.assertEqual(
                 self.classify(failed_flush), "persistence-filesystem-flush-failed"
             )
+            self.assertEqual(sync_log.read_bytes(), expected_argv)
 
     def test_persistence_creator_is_private_and_refuses_preexisting_symlinks(self):
         content = "synthetic create contract content"

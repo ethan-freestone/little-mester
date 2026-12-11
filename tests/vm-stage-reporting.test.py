@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -18,6 +19,12 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("shared stage contract checker is unavailable")
 CHECKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECKER)
+REPORTING_PATH = ROOT / "lib/vm/vm-stage-reporting.py"
+REPORTING_SPEC = importlib.util.spec_from_file_location("vm_stage_reporting", REPORTING_PATH)
+if REPORTING_SPEC is None or REPORTING_SPEC.loader is None:
+    raise RuntimeError("shared stage reporter is unavailable")
+STAGE_REPORTING = importlib.util.module_from_spec(REPORTING_SPEC)
+REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
 
 
 class StageReferenceContractTests(unittest.TestCase):
@@ -164,6 +171,25 @@ _timed_ci_stage('not-a-stage')
                 self.assertIn(f"invalid {description}", rendered)
         self.assertIn("Stage.NOT_REGISTERED is not registered", rendered)
         self.assertIn("must use a registered Stage member", rendered)
+
+
+class ProcessInputTests(unittest.TestCase):
+    def test_run_process_delivers_the_maximum_bounded_stdin_payload(self):
+        payload = bytes(range(256)) * 16
+        result = STAGE_REPORTING.run_process(
+            ["/usr/bin/cat"], timeout=2, input_data=payload, output_limit=len(payload))
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, payload)
+        self.assertEqual(result.stderr, b"")
+
+    def test_run_process_rejects_oversized_stdin_before_spawning_child(self):
+        with mock.patch.object(STAGE_REPORTING.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "subprocess bounds or argv are invalid"):
+                STAGE_REPORTING.run_process(
+                    ["/usr/bin/true"], timeout=2, input_data=b"x" * 4097)
+
+        popen.assert_not_called()
 
 
 if __name__ == "__main__":

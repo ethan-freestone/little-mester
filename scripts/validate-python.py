@@ -17,9 +17,14 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-RUFF_RULES = "F821"
-MYPY_CHECK_UNTYPED_SCOPE = ("lib/vm/profile-control-core.py", "lib/vm/profile-control.py")
-MYPY_STRICT_SCOPE = ("lib/vm/profile-control-core.py",)
+RUFF_RULES = "F821,S102,S307"
+MYPY_CHECK_UNTYPED_SCOPE = (
+    "lib/vm/profile-control-core.py", "lib/vm/profile-control.py",
+    "tests/ci-kvm-profile-observer.py",
+)
+MYPY_STRICT_SCOPE = (
+    "lib/vm/profile-control-core.py", "tests/ci-kvm-profile-observer.py",
+)
 PYTHON_SHEBANG = re.compile(rb"^#!.*\b(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?:\b|$)",
                             re.IGNORECASE)
 
@@ -49,7 +54,7 @@ def discover_python_sources(root: pathlib.Path) -> list[pathlib.Path]:
 
 def validate_sources(root: pathlib.Path, sources: list[pathlib.Path],
                      ruff: str) -> list[str]:
-    """Compile sources and run Ruff's stable undefined-name rule on each one."""
+    """Compile sources and run the repository's selected Ruff rules on each one."""
     diagnostics = []
     regular_sources = []
     shebang_sources = []
@@ -114,6 +119,36 @@ def check_extensionless_f821_regression(ruff: str) -> str | None:
     return None
 
 
+def check_dynamic_execution_regression(ruff: str) -> str | None:
+    """Require Ruff to reject eval/exec but allow explicit process APIs."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="lm-python-dynamic-execution-") as temporary:
+            root = pathlib.Path(temporary)
+            (root / "dynamic_exec.py").write_text(
+                'exec("pass")\n', encoding="utf-8")
+            (root / "dynamic_eval.py").write_text(
+                'eval("1 + 1")\n', encoding="utf-8")
+            blocked = validate_sources(
+                root, [pathlib.Path("dynamic_exec.py"), pathlib.Path("dynamic_eval.py")],
+                ruff)
+            if not any("S102" in diagnostic for diagnostic in blocked):
+                return f"S102 dynamic-execution regression was not rejected: {blocked}"
+            if not any("S307" in diagnostic for diagnostic in blocked):
+                return f"S307 dynamic-evaluation regression was not rejected: {blocked}"
+
+            (root / "process_apis.py").write_text(
+                "import os, subprocess\n"
+                "subprocess.run(['/usr/bin/true'], check=True)\n"
+                "os.execve('/usr/bin/true', ['/usr/bin/true'], {})\n",
+                encoding="utf-8")
+            allowed = validate_sources(root, [pathlib.Path("process_apis.py")], ruff)
+    except (OSError, subprocess.CalledProcessError) as error:
+        return f"Dynamic-execution Ruff regression could not run: {error}"
+    if allowed:
+        return f"Allowed subprocess/os.execve APIs were rejected: {allowed}"
+    return None
+
+
 def main() -> int:
     try:
         sources = discover_python_sources(ROOT)
@@ -132,6 +167,9 @@ def main() -> int:
     regression_failure = check_extensionless_f821_regression(ruff)
     if regression_failure:
         diagnostics.append(regression_failure)
+    dynamic_execution_failure = check_dynamic_execution_regression(ruff)
+    if dynamic_execution_failure:
+        diagnostics.append(dynamic_execution_failure)
     stage_contract = subprocess.run(
         [sys.executable, "-I", str(ROOT / "scripts/check-stage-contract.py")],
         cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -167,6 +205,7 @@ def main() -> int:
 
     print(f"Python validation passed: {len(sources)} sources compiled and Ruff {RUFF_RULES} checked.")
     print("Extensionless Python F821 regression passed.")
+    print("Python exec/eval denial regression passed; subprocess/os.execve remain allowed.")
     print(f"mypy --check-untyped-defs passed for: {', '.join(MYPY_CHECK_UNTYPED_SCOPE)}")
     print(f"mypy --disallow-untyped-defs passed for: {', '.join(MYPY_STRICT_SCOPE)}")
     return 0

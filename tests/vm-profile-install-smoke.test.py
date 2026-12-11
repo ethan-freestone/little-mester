@@ -923,27 +923,31 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             destination.chmod(stat.S_IMODE(source.stat().st_mode))
 
         probe = textwrap.dedent('''\
-            import os, pathlib, sys, types
+            import importlib.machinery, importlib.util, os, pathlib, sys, types
 
             helper = pathlib.Path(sys.argv[1])
             runtime_root = pathlib.Path(sys.argv[2])
             sha = sys.argv[3]
-            namespace = {"__name__": "profile_control_bytecode_probe",
-                         "__file__": str(helper)}
-            exec(compile(helper.read_bytes(), str(helper), "exec"), namespace)
+            loader = importlib.machinery.SourceFileLoader(
+                "profile_control_bytecode_probe", str(helper))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            assert spec is not None
+            namespace = importlib.util.module_from_spec(spec)
+            sys.modules[loader.name] = namespace
+            loader.exec_module(namespace)
             assert not sys.dont_write_bytecode, "-I unexpectedly disabled bytecode writes"
-            namespace["_runtime_root"] = lambda: runtime_root
-            namespace["_check_protected_ancestry"] = lambda _path: None
-            namespace["_require_regular"] = lambda _path, **_kwargs: None
-            namespace["os"].geteuid = lambda: 0
+            namespace._runtime_root = lambda: runtime_root
+            namespace._check_protected_ancestry = lambda _path: None
+            namespace._require_regular = lambda _path, **_kwargs: None
+            namespace.os.geteuid = lambda: 0
 
             def exercise_pinned_runtime(name):
                 assert name == "ci-profile"
                 instance = types.SimpleNamespace(kind="profile", runtime_sha=sha)
-                namespace["_system_vm"](instance)
+                namespace._system_vm(instance)
 
-            namespace["_service_qemu"] = exercise_pinned_runtime
-            status = namespace["main"](["service", "qemu", "ci-profile"])
+            namespace._service_qemu = exercise_pinned_runtime
+            status = namespace.main(["service", "qemu", "ci-profile"])
             assert status == 2, f"unexpected service probe status: {status}"
             assert sys.dont_write_bytecode, "profile-control main left bytecode writes enabled"
             assert not list(runtime_root.rglob("*.pyc")), "pinned runtime gained bytecode"
@@ -968,6 +972,30 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             provision._validate_host_tool("/usr/bin/true")
         self.assertFalse(policy_path.exists())
         self.assertTrue((ROOT / "lib/vm/executable-policy.py").is_file())
+
+
+class WorktreeInstalledInventoryTests(unittest.TestCase):
+    def test_parent_guest_probe_is_in_the_pinned_and_actual_installed_inventories(self):
+        relative = "lib/vm/parent-guest-probes.py"
+        owner_name = f"worktree_inventory_owner_{id(self)}"
+        installer_name = f"worktree_inventory_installer_{id(self)}"
+        owner = load_extensionless(owner_name, ROOT / "tools/vm-owner-acceptance")
+        installer = load_extensionless(installer_name, ROOT / "tools/vm-system-install")
+        try:
+            self.assertEqual(owner._profile_runtime_files_from_source()[relative], 0o644)
+            self.assertEqual(
+                installer.FILES[relative],
+                ("/usr/lib/little-mester-vm/parent-guest-probes.py", 0o644))
+            self.assertIn(relative, installer.UPDATE_ADDITIONALS)
+            self.assertIn(relative, installer.PERMANENT_INTERLOCK_RELATIVES)
+            source = ROOT / relative
+            self.assertEqual(
+                installer.source_payload(
+                    ROOT, relative, pwd.getpwuid(os.getuid()).pw_name),
+                source.read_bytes())
+        finally:
+            sys.modules.pop(owner_name, None)
+            sys.modules.pop(installer_name, None)
 
 
 if __name__ == "__main__":

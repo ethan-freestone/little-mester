@@ -285,6 +285,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 stream: bool = False, output_limit: int = 256 * 1024,
                 stream_limit: int = 256 * 1024,
                 kill_on_output_limit: bool = False, merge_stderr: bool = False,
+                input_data: bytes | None = None,
                 stdout_stream=None, stderr_stream=None, env: dict[str, str] | None = None,
                 reporter: StageTimer | None = None, stage: Stage | None = None,
                 operation: str | None = None, progress_interval: float = 0,
@@ -305,6 +306,8 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or progress_interval < 0 or progress_interval > 3600
             or type(preserve_stdout) is not bool
             or type(preserve_capture_prefix) is not bool
+            or (input_data is not None
+                and (type(input_data) is not bytes or len(input_data) > 4096))
             or (preserve_stdout and (merge_stderr or not stream))):
         raise ValueError("subprocess bounds or argv are invalid")
     if stage is not None and not isinstance(stage, Stage):
@@ -335,12 +338,31 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             signal.signal(signum, interrupt)
     try:
         process = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, stdin=subprocess.DEVNULL if input_data is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             env=env, start_new_session=new_session)
     except OSError:
         restore_signal_handlers()
         raise
+    if input_data is not None:
+        try:
+            assert process.stdin is not None
+            process.stdin.write(input_data)
+            process.stdin.close()
+        except BaseException:
+            try:
+                if new_session:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if process.stdin is not None:
+                process.stdin.close()
+            restore_signal_handlers()
+            raise
     assert process.stdout is not None
     output_buffers = {"stdout": bytearray(), "stderr": bytearray()}
     output_truncated = {"stdout": False, "stderr": False}
@@ -385,6 +407,11 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
         for pipe, _name, _target in streams:
             try:
                 pipe.close()
+            except OSError:
+                pass
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
             except OSError:
                 pass
         restore_signal_handlers()
