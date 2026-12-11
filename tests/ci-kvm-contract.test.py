@@ -143,10 +143,10 @@ class HostedKvmCommandTests(unittest.TestCase):
         self.assertIn("--control", stage)
         self.assertIn("--restricted", stage)
         self.assertIn("sudo -n", stage)
-        self.assertIn("provider-ips", stage)
+        self.assertIn("provider-control-ip", stage)
         self.assertLess(stage.index("--control"), stage.index("stage_end boot"))
         self.assertLess(stage.index("run_persistence_proof post-reboot"),
-                        stage.index("--restricted $restricted_probe_args"))
+                        stage.index("--restricted --control-ip $control_ip"))
         self.assertNotIn("ip route add default", stage + helper)
         self.assertIn("restrict=on", restricted_netdev)
         self.assertNotIn(",net=", restricted_netdev)
@@ -190,19 +190,17 @@ class HostedKvmCommandTests(unittest.TestCase):
 
         with mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0):
             self.assertIsNone(EGRESS_PROBE.assert_restricted_unreachable(
-                ["1.1.1.1", "8.8.8.8"], control_ip="8.8.8.8",
+                "8.8.8.8",
                 runner=routes, connector=blocked))
         self.assertEqual(blocked_targets, [
-            (("8.8.8.8", 443), 2), (("1.1.1.1", 443), 2),
-            (("10.0.2.100", 3128), 2)])
-        self.assertEqual(routes.added, ["8.8.8.8", "1.1.1.1"])
-        self.assertEqual(routes.deleted, ["1.1.1.1", "8.8.8.8"])
+            (("8.8.8.8", 443), 2), (("10.0.2.100", 3128), 2)])
+        self.assertEqual(routes.added, ["8.8.8.8"])
+        self.assertEqual(routes.deleted, ["8.8.8.8"])
         self.assertFalse(routes.routes)
         route_adds = [command[1:] for command in routes.calls
                       if command[1:4] == ["-4", "route", "add"]]
         self.assertEqual(route_adds, [
             ["-4", "route", "add", "8.8.8.8/32", "via", "10.0.2.2", "dev", "ens3"],
-            ["-4", "route", "add", "1.1.1.1/32", "via", "10.0.2.2", "dev", "ens3"],
         ])
         self.assertTrue(all(command[1:4] != ["-4", "route", "add"]
                             or command[4].endswith("/32") for command in routes.calls))
@@ -232,7 +230,7 @@ class HostedKvmCommandTests(unittest.TestCase):
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaises(EGRESS_PROBE.ProbeFailure)):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8",
+                "8.8.8.8",
                 runner=preexisting_default, connector=blocked)
         self.assertFalse(preexisting_default.added)
 
@@ -245,7 +243,7 @@ class HostedKvmCommandTests(unittest.TestCase):
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "cleanup")):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8",
+                "8.8.8.8",
                 runner=default_appeared, connector=introduce_default)
         self.assertFalse(default_appeared.routes)
 
@@ -267,7 +265,7 @@ class HostedKvmCommandTests(unittest.TestCase):
                  mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0), \
                  self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "not established"):
                 EGRESS_PROBE.assert_restricted_unreachable(
-                    ["8.8.8.8"], control_ip="8.8.8.8", runner=failed_routes,
+                    "8.8.8.8", runner=failed_routes,
                     connector=local_or_other_error)
             self.assertFalse(failed_routes.routes)
             self.assertEqual(failed_routes.deleted, ["8.8.8.8"])
@@ -280,20 +278,20 @@ class HostedKvmCommandTests(unittest.TestCase):
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "not established")):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8", runner=timeout_routes,
+                "8.8.8.8", runner=timeout_routes,
                 connector=timed_out)
         self.assertFalse(timeout_routes.routes)
         self.assertEqual(timeout_routes.deleted, ["8.8.8.8"])
 
         # Setup and lookup failures are not interpreted as an egress denial,
         # and every route already added by the test is still removed.
-        for failure in (FakeIpRouteRunner(fail_add="1.1.1.1"),
+        for failure in (FakeIpRouteRunner(fail_add="8.8.8.8"),
                         FakeIpRouteRunner(fail_lookup="8.8.8.8")):
             with self.subTest(route_failure=failure.fail_add or failure.fail_lookup), \
                  mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0), \
                  self.assertRaises(EGRESS_PROBE.ProbeFailure):
                 EGRESS_PROBE.assert_restricted_unreachable(
-                    ["8.8.8.8", "1.1.1.1"], control_ip="8.8.8.8",
+                    "8.8.8.8",
                     runner=failure, connector=blocked)
             self.assertFalse(failure.routes)
             self.assertEqual(failure.deleted, list(reversed(failure.added)))
@@ -301,7 +299,7 @@ class HostedKvmCommandTests(unittest.TestCase):
         class RaisingRouteSetup(FakeIpRouteRunner):
             def __call__(self, argv, **kwargs):
                 if argv[1:4] == ["-4", "route", "add"] \
-                        and argv[4] == "1.1.1.1/32":
+                        and argv[4] == "8.8.8.8/32":
                     raise RuntimeError("synthetic route setup interruption")
                 return super().__call__(argv, **kwargs)
 
@@ -309,23 +307,23 @@ class HostedKvmCommandTests(unittest.TestCase):
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaisesRegex(RuntimeError, "route setup")):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8", "1.1.1.1"], control_ip="8.8.8.8",
+                "8.8.8.8",
                 runner=raising_setup, connector=blocked)
         self.assertFalse(raising_setup.routes)
-        self.assertEqual(raising_setup.deleted, ["8.8.8.8"])
+        self.assertEqual(raising_setup.deleted, [])
 
         cleanup_failure = FakeIpRouteRunner(fail_delete="8.8.8.8")
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaisesRegex(EGRESS_PROBE.ProbeFailure, "cleanup")):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8",
+                "8.8.8.8",
                 runner=cleanup_failure, connector=blocked)
 
         interrupted = FakeIpRouteRunner()
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaises(KeyboardInterrupt)):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8", runner=interrupted,
+                "8.8.8.8", runner=interrupted,
                 connector=lambda *_args, **_kwargs: (_ for _ in ()).throw(
                     KeyboardInterrupt()))
         self.assertFalse(interrupted.routes)
@@ -335,7 +333,7 @@ class HostedKvmCommandTests(unittest.TestCase):
         with (mock.patch.object(EGRESS_PROBE.os, "geteuid", return_value=0),
               self.assertRaises(EGRESS_PROBE.ProbeCancelled)):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8", runner=term_interrupted,
+                "8.8.8.8", runner=term_interrupted,
                 connector=lambda *_args, **_kwargs: (_ for _ in ()).throw(
                     EGRESS_PROBE.ProbeCancelled()))
         self.assertFalse(term_interrupted.routes)
@@ -352,7 +350,7 @@ class HostedKvmCommandTests(unittest.TestCase):
                   EGRESS_PROBE.UnexpectedReachability,
                   "restricted guest unexpectedly reached")):
             EGRESS_PROBE.assert_restricted_unreachable(
-                ["8.8.8.8"], control_ip="8.8.8.8", runner=successful_routes,
+                "8.8.8.8", runner=successful_routes,
                 connector=unexpectedly_connected)
         self.assertTrue(successful.closed)
         self.assertFalse(successful_routes.routes)

@@ -561,6 +561,43 @@ class HostedSystemUnitTests(unittest.TestCase):
                 check=False, capture_output=True, text=True, timeout=5)
             self.assertEqual((ready.returncode, ready.stdout), (0, "CLOUD_INIT_DONE\n"))
 
+    def test_restricted_reboot_builds_cloud_init_readiness_in_a_fresh_shell(self):
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text(encoding="utf-8")
+        builder_body = stage.split(
+            "build_guest_cloud_init_status_command() {", 1)[1].split("\n}\n", 1)[0]
+        restart_body = stage.split(
+            "build_restricted_restart_readiness_command() {", 1)[1].split("\n}\n", 1)[0]
+        restricted_stage = stage.split(
+            'if [[ "$requested_stage" == restricted-reboot-egress-persistence ]]; then',
+            1)[1].split('if [[ "$requested_stage" == "synthetic-oauth" ]]; then', 1)[0]
+        self.assertIn(
+            'restart_readiness_command="$(build_restricted_restart_readiness_command '
+            '"$guest_boot_id")"', restricted_stage)
+
+        script = (
+            f"repo_root={shlex.quote(str(ROOT))}; "
+            "fail() { printf '%s\\n' \"$*\" >&2; exit 1; }; "
+            f"source {shlex.quote(str(ROOT / 'tests/ci-kvm-contract.sh'))}; "
+            "build_guest_cloud_init_status_command() {" + builder_body + "\n}; "
+            "build_restricted_restart_readiness_command() {" + restart_body + "\n}; "
+            "build_restricted_restart_readiness_command "
+            "00000000-0000-0000-0000-000000000000"
+        )
+        environment = os.environ.copy()
+        environment.pop("guest_cloud_init_status_command", None)
+        generated = subprocess.run(
+            ["bash", "-u", "-c", script], cwd=ROOT, env=environment,
+            capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(generated.returncode, 0, generated.stderr[:1000])
+        self.assertTrue(
+            "KVM_RESTART_REMOTE_READY" in generated.stdout
+            and 'cloud_init_result="$(eval "$cloud_init_status_command"' in generated.stdout,
+            "fresh-shell restart command omitted generated cloud-init readiness")
+        guest_syntax = subprocess.run(
+            ["bash", "-n", "-c", generated.stdout], capture_output=True,
+            text=True, timeout=5, check=False)
+        self.assertEqual(guest_syntax.returncode, 0, guest_syntax.stderr[:1000])
+
     def test_shared_cloud_init_status_policy_drives_ci_and_live_vm(self):
         def payload(status, *, extended=None, errors=None, recoverable=None):
             return {

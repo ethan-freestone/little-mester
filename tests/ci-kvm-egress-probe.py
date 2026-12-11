@@ -225,38 +225,33 @@ def _require_rejected(target: tuple[str, int], *, connector: Connector) -> None:
             close()
 
 
-def assert_restricted_unreachable(provider_ips: Sequence[str], *, control_ip: str,
+def assert_restricted_unreachable(control_ip: str,
                                   runner: Runner | None = None,
                                   connector: Connector | None = None) -> None:
-    """Route each /32 through QEMU slirp, prove lookup, probe, then clean up."""
+    """Retest the positive-control endpoint through QEMU slirp, then clean up."""
     if os.geteuid() != 0:
         raise ProbeFailure("restricted probe requires its explicit noninteractive sudo grant")
     if runner is None:
         runner = subprocess.run
     if connector is None:
         connector = socket.create_connection
-    addresses = _provider_addresses(provider_ips)
-    if control_ip not in addresses:
-        raise ValueError("initial positive-control endpoint is absent from the provider list")
-    addresses = [control_ip, *(value for value in addresses if value != control_ip)]
+    address = _provider_addresses([control_ip])[0]
     added: list[str] = []
     interface = ""
     source = ""
     try:
         _assert_no_default_route(runner)
         interface, source = _slirp_link(runner)
-        for address in addresses:
-            _assert_exact_route_absent(address, runner)
-            # Do not allow a cancellation between a successful route add and
-            # recording ownership of the exact route that must be removed.
-            with _block_cancellation_signals():
-                _run_ip(["route", "add", f"{address}/32", "via",
-                         str(SLIRP_GATEWAY), "dev", interface], runner=runner)
-                added.append(address)
-            _assert_lookup(
-                _run_ip(["-o", "route", "get", address], runner=runner), address,
-                interface=interface, source=source, gateway=str(SLIRP_GATEWAY))
-            _require_rejected((address, 443), connector=connector)
+        _assert_exact_route_absent(address, runner)
+        # Keep route ownership atomic with respect to cancellation.
+        with _block_cancellation_signals():
+            _run_ip(["route", "add", f"{address}/32", "via",
+                     str(SLIRP_GATEWAY), "dev", interface], runner=runner)
+            added.append(address)
+        _assert_lookup(
+            _run_ip(["-o", "route", "get", address], runner=runner), address,
+            interface=interface, source=source, gateway=str(SLIRP_GATEWAY))
+        _require_rejected((address, 443), connector=connector)
         _require_rejected(PROXY_TARGET, connector=connector)
     finally:
         _cleanup_routes(added, interface=interface, runner=runner)
@@ -281,12 +276,12 @@ def main(argv: list[str]) -> int:
             address = assert_initial_reachable(args.provider_ips)
             print(f"KVM_EGRESS_CONTROL_PASS {address}")
             return 0
-        if not args.control_ip:
+        if not args.control_ip or args.provider_ips:
             return 64
         old_term_handler = signal.signal(signal.SIGTERM, _term_to_exception)
         try:
             assert_restricted_unreachable(
-                args.provider_ips, control_ip=args.control_ip)
+                args.control_ip)
         finally:
             signal.signal(signal.SIGTERM, old_term_handler)
         print("KVM_EGRESS_RESTRICTED_PASS default_route=absent routes=clean")

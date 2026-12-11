@@ -186,6 +186,44 @@ class WorkspaceRuntimeProvenanceTests(unittest.TestCase):
                       f'"{PROFILE.CONTROL_HELPER}","service","workspace","ci-profile"]',
                       rendered)
 
+
+class WorkspaceMainDaemonSelectionTests(unittest.TestCase):
+    workspace_identity = [2049, 8532031]
+
+    @staticmethod
+    def daemon(pid, *, root=(2049, 8532031), namespace_pid=1):
+        return {"pid": pid, "root_device": root[0], "root_inode": root[1],
+                "namespace_pid": namespace_pid}
+
+    def test_selects_acknowledged_mainpid_independent_of_process_order(self):
+        parent = self.daemon(4205, namespace_pid=4205)
+        worker = self.daemon(4209)
+        unit = {"MainPID": "4209"}
+        for daemons in ([parent, worker], [worker, parent]):
+            with self.subTest(order=[item["pid"] for item in daemons]):
+                selected = PROFILE.select_profile_workspace_daemon(
+                    unit, {"main": worker, "virtiofsd": daemons},
+                    self.workspace_identity)
+                self.assertIs(selected, worker)
+
+    def test_rejects_non_daemon_mainpid_wrong_workspace_and_non_pid1(self):
+        worker = self.daemon(4209)
+        cases = (
+            ({"MainPID": "4261"},
+             {"main": self.daemon(4261), "virtiofsd": [worker]},
+             self.workspace_identity, "MainPID is not exactly one"),
+            ({"MainPID": "4209"}, {"main": worker, "virtiofsd": [worker]},
+             [2049, 999], "root differs"),
+            ({"MainPID": "4209"},
+             {"main": self.daemon(4209, namespace_pid=4209),
+              "virtiofsd": [self.daemon(4209, namespace_pid=4209)]},
+             self.workspace_identity, "not namespace PID 1"),
+        )
+        for unit, processes, identity, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                PROFILE.select_profile_workspace_daemon(unit, processes, identity)
+
+
 class EarlyProfileDiagnosticTests(unittest.TestCase):
     WORKSPACE_UNIT = "little-mester-vm-profile-0123456789ab-workspace.service"
     INVOCATION_ID = "b" * 32

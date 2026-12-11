@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Read-only, bounded GitHub Actions evidence collection for subagents.
+"""Read-only, bounded GitHub Actions evidence collection.
 
-The script reads only GH_TOKEN from the configured secrets.env file. Raw log and
-artifact archives are downloaded into an unlinked temporary file, then rewritten
-as private archives containing only text entries with URLs, known credentials,
-and token-like values redacted. It never dispatches, reruns, cancels, or edits a
-workflow.
+Online operations read only GH_TOKEN from an explicitly supplied absolute
+secrets.env path. Offline archive-list, archive-extract, and search operations
+do not access credentials. Raw log and artifact archives are downloaded into an
+unlinked temporary file, then rewritten as private archives containing only
+text entries with URLs, known credentials, and token-like values redacted. It
+never dispatches, reruns, cancels, or edits a workflow.
+
+Examples:
+  gh-actions-evidence.py --secrets-file /workspace/secrets.env runs --pr 25
+  gh-actions-evidence.py --secrets-file /workspace/secrets.env inspect --run-id 123
+  gh-actions-evidence.py archive-list --archive run-123/job-456-logs-sanitized.zip
 """
 
 from __future__ import annotations
@@ -30,7 +36,6 @@ from collections.abc import Iterable
 from typing import Any
 
 DEFAULT_REPO = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_SECRET_FILE = pathlib.Path("/workspace/secrets.env")
 DEFAULT_EVIDENCE_ROOT = pathlib.Path("/tmp/opencode/vm-profiles-ci-48586802287")
 APPROVED_EVIDENCE_ROOT = DEFAULT_EVIDENCE_ROOT
 API_ROOT = "https://api.github.com"
@@ -123,21 +128,18 @@ def output_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Pat
     return resolved
 
 
-def discover_secret_file(repo: pathlib.Path, explicit: pathlib.Path | None) -> pathlib.Path | None:
-    if explicit is not None:
-        path = explicit.expanduser().resolve(strict=False)
-        return path if path.is_file() else None
-    candidates = (
-        DEFAULT_SECRET_FILE,
-        repo / "secrets.env",
-        repo.parent / "secrets.env",
-        repo.parent.parent / "secrets.env",
-    )
-    for candidate in candidates:
-        path = candidate.expanduser().resolve(strict=False)
-        if path.is_file():
-            return path
-    return None
+def resolve_secret_file(explicit: pathlib.Path | None) -> pathlib.Path:
+    if explicit is None:
+        raise EvidenceError("online commands require --secrets-file with an absolute path")
+    if not explicit.is_absolute():
+        raise EvidenceError("--secrets-file must be an absolute path")
+    try:
+        path = explicit.resolve(strict=True)
+    except OSError:
+        raise EvidenceError("the explicitly configured secrets file is unavailable") from None
+    if not path.is_file():
+        raise EvidenceError("the explicitly configured secrets path is not a regular file")
+    return path
 
 
 def parse_gh_token(secret_file: pathlib.Path) -> str:
@@ -728,7 +730,7 @@ def command_artifact_download(api: GitHubAPI, root: pathlib.Path,
         if artifact.get("expired"):
             raise EvidenceError("selected artifact has expired")
         artifact_id = validate_id(str(artifact.get("id")), "artifact ID")
-        directory = run_dir(root, args.run_id, args.attempt or 1)
+        directory = ensure_private_dir(root / f"run-{args.run_id}" / "artifacts")
         temp_dir = ensure_private_dir(directory / ".download-tmp")
         downloaded, host, content_type = api.download_archive(
             f"/actions/artifacts/{artifact_id}/zip", temp_dir, MAX_ARCHIVE_BYTES)
@@ -750,6 +752,7 @@ def command_artifact_download(api: GitHubAPI, root: pathlib.Path,
             "members": len(manifest),
             "text_members": sum(item["status"] == "saved_sanitized_text" for item in manifest),
             "skipped_members": sum(item["status"] != "saved_sanitized_text" for item in manifest),
+            "attempt_attribution": "not provided by artifact metadata",
         })
     print(json.dumps({"downloaded_artifacts": output}, separators=(",", ":")))
     return 0
@@ -903,10 +906,6 @@ def command_search(root: pathlib.Path, args: argparse.Namespace,
     return 0
 
 
-def get_current_pr(api: GitHubAPI, number: int) -> dict[str, Any]:
-    return api.get_json(f"/pulls/{number}")
-
-
 def provenance_log_values(paths: list[pathlib.Path], root: pathlib.Path,
                           secrets: Iterable[str]) -> dict[str, list[str]]:
     keys = {"source_head_sha", "workflow_sha", "event", "pr_merge_commit_second_parent"}
@@ -955,26 +954,34 @@ def workflow_assertion(repo: pathlib.Path) -> dict[str, Any]:
 def command_provenance(api: GitHubAPI, repo: pathlib.Path, root: pathlib.Path,
                        args: argparse.Namespace) -> int:
     run = api.get_json(f"/actions/runs/{args.run_id}")
-    pr = get_current_pr(api, args.pr)
     jobs = get_jobs(api, args.run_id)
-    pr_head = (pr.get("head") or {}).get("sha")
-    pr_base = (pr.get("base") or {}).get("sha")
-    pr_head_ref = (pr.get("head") or {}).get("ref")
-    pr_base_ref = (pr.get("base") or {}).get("ref")
-    run_pr = next((item for item in run.get("pull_requests") or [] if item.get("number") == args.pr), None)
+    run_pr = next((item for item in run.get("pull_requests") or []
+                   if item.get("number") == args.pr), None)
+    pr_head_ref = ((run_pr or {}).get("head") or {}).get("ref")
+    pr_base_ref = ((run_pr or {}).get("base") or {}).get("ref")
     run_pr_head = ((run_pr or {}).get("head") or {}).get("sha")
     run_pr_base = ((run_pr or {}).get("base") or {}).get("sha")
-    merge_sha = pr.get("merge_commit_sha")
-    merge_parents: list[str] = []
-    if merge_sha and SHA_RE.fullmatch(str(merge_sha)):
-        commit = api.get_json(f"/commits/{merge_sha}")
-        merge_parents = [str(parent.get("sha")) for parent in commit.get("parents") or []]
     log_values = provenance_log_values(args.log or [], root, api.secrets)
-    source_expected = args.sha or pr_head
+    source_expected = args.sha or run_pr_head
     logged_source = log_values["source_head_sha"]
     logged_workflow = log_values["workflow_sha"]
     logged_second_parent = log_values["pr_merge_commit_second_parent"]
     run_source = run.get("head_sha")
+    historical_merge_sha = logged_workflow[0] if len(logged_workflow) == 1 else None
+    historical_merge_parents: list[str] = []
+    historical_merge_commit_matches = None
+    if historical_merge_sha is not None:
+        try:
+            commit = api.get_json(f"/commits/{historical_merge_sha}")
+        except EvidenceError:
+            pass
+        else:
+            historical_merge_commit_matches = (
+                str(commit.get("sha", "")).lower() == historical_merge_sha.lower())
+            historical_merge_parents = [
+                str(parent.get("sha")) for parent in commit.get("parents") or []
+                if isinstance(parent, dict) and SHA_RE.fullmatch(str(parent.get("sha", "")))
+            ]
     provenance_steps = []
     for job in jobs:
         for step in job.get("steps") or []:
@@ -996,19 +1003,18 @@ def command_provenance(api: GitHubAPI, repo: pathlib.Path, root: pathlib.Path,
             "created_at": run.get("created_at"),
         },
         "pr": {
-            "number": args.pr, "state": pr.get("state"),
-            "head_ref": pr_head_ref, "head_sha": pr_head,
-            "base_ref": pr_base_ref, "base_sha": pr_base,
-            "merge_commit_sha": merge_sha,
-            "merge_commit_parents": merge_parents,
+            "number": args.pr, "recorded_in_run": run_pr is not None,
+            "head_ref": pr_head_ref, "head_sha": run_pr_head,
+            "base_ref": pr_base_ref, "base_sha": run_pr_base,
         },
         "run_pull_request_refs": {
             "head_sha": run_pr_head, "base_sha": run_pr_base,
         },
         "expected_source_sha": source_expected,
-        "source_sha_matches_pr_head": bool(pr_head and run_source == pr_head and (not source_expected or pr_head == source_expected)),
-        "run_pr_head_matches_live_pr_head": bool(run_pr_head and run_pr_head == pr_head),
-        "live_merge_second_parent_matches_pr_head": bool(len(merge_parents) >= 2 and merge_parents[1] == pr_head),
+        "run_head_sha_matches_expected_source": bool(
+            source_expected and run_source == source_expected),
+        "recorded_pr_head_matches_expected_source": bool(
+            source_expected and run_pr_head == source_expected),
         "workflow_provenance_step_status": provenance_steps,
         "logged_provenance": {
             "source_head_sha": logged_source,
@@ -1016,26 +1022,36 @@ def command_provenance(api: GitHubAPI, repo: pathlib.Path, root: pathlib.Path,
             "event": log_values["event"],
             "pr_merge_commit_second_parent": logged_second_parent,
         },
-        "logged_second_parent_matches_logged_source": (
-            logged_second_parent[0] == logged_source[0]
-            if len(logged_second_parent) == 1 and len(logged_source) == 1 else None
+        "historical_workflow_sha": historical_merge_sha,
+        "historical_workflow_commit_matches": historical_merge_commit_matches,
+        "historical_workflow_commit_parents": historical_merge_parents,
+        "historical_merge_second_parent_matches_source": (
+            None if historical_merge_commit_matches is None else bool(
+                historical_merge_commit_matches
+                and len(historical_merge_parents) >= 2
+                and source_expected is not None
+                and historical_merge_parents[1] == source_expected)),
+        "logged_second_parent_matches_expected_source": (
+            logged_second_parent[0] == source_expected
+            if len(logged_second_parent) == 1 and source_expected else None
         ),
-        "logged_workflow_sha_matches_live_merge_sha": (
-            logged_workflow[0] == merge_sha if len(logged_workflow) == 1 and merge_sha else None
+        "logged_workflow_sha_matches_historical_commit": (
+            historical_merge_commit_matches if historical_merge_sha else None
         ),
-        "workflow_definition": workflow_assertion(repo),
+        "local_workflow_definition": workflow_assertion(repo),
         "logs_inspected": len(args.log or []),
     }
     fully_logged = (
         run.get("event") == "pull_request"
         and source_expected is not None
         and run_source == source_expected
-        and pr_head == source_expected
+        and run_pr_head == source_expected
         and len(logged_source) == 1 and logged_source[0] == source_expected
         and len(logged_second_parent) == 1 and logged_second_parent[0] == source_expected
         and len(logged_workflow) == 1 and bool(SHA_RE.fullmatch(logged_workflow[0]))
-        and bool(merge_sha and logged_workflow[0] == merge_sha)
-        and len(merge_parents) >= 2 and merge_parents[1] == source_expected
+        and historical_merge_commit_matches is True
+        and len(historical_merge_parents) >= 2
+        and historical_merge_parents[1] == source_expected
         and len(log_values["event"]) == 1 and log_values["event"][0] == "pull_request"
     )
     report["logged_provenance_exact"] = fully_logged
@@ -1048,7 +1064,7 @@ def add_common_options(parser: argparse.ArgumentParser, *, child: bool = False) 
     parser.add_argument("--repo", type=pathlib.Path, default=default,
                         help="repository root (default: parent of this script)")
     parser.add_argument("--secrets-file", type=pathlib.Path, default=default,
-                        help="secrets.env path (default discovery starts at /workspace/secrets.env)")
+                        help="explicit absolute secrets.env path (required for online commands)")
     parser.add_argument("--evidence-root", type=pathlib.Path, default=default,
                         help="private output root (default: approved /tmp/opencode directory)")
     parser.add_argument("--allow-outside", action="store_true", default=default,
@@ -1098,7 +1114,6 @@ def build_parser() -> argparse.ArgumentParser:
     artifact.add_argument("--name", required=True, action="append", help="exact artifact name")
     artifact.add_argument("--artifact-id", type=lambda v: validate_id(v, "artifact ID"),
                           help="disambiguate duplicate names")
-    artifact.add_argument("--attempt", type=int, default=None, help="optional output folder attempt label")
 
     archive_list = sub.add_parser("archive-list", help="list members of sanitized ZIP archives")
     add_common_options(archive_list, child=True)
@@ -1126,7 +1141,8 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--max-output-chars", type=int, default=120000,
                         help="maximum total JSON output characters (1000..500000)")
 
-    provenance = sub.add_parser("provenance", help="compare run, PR, merge parents, and selected provenance logs")
+    provenance = sub.add_parser(
+        "provenance", help="compare recorded run PR refs, historical merge parents, and selected logs")
     add_common_options(provenance, child=True)
     provenance.add_argument("--run-id", required=True, type=lambda v: validate_id(v, "run ID"))
     provenance.add_argument("--pr", required=True, type=int)
@@ -1155,54 +1171,34 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--interval must be between 5 and 300 seconds")
     if getattr(args, "timeout", 0) < 0 or getattr(args, "timeout", 0) > 5400:
         parser.error("--timeout must be between 0 and 5400 seconds")
-    if getattr(args, "attempt", None) is not None and args.attempt < 1:
-        parser.error("--attempt must be positive")
-
     repo_arg = getattr(args, "repo", None) or DEFAULT_REPO
     repo = validate_repo(repo_arg)
     evidence_arg = getattr(args, "evidence_root", None) or DEFAULT_EVIDENCE_ROOT
     allow_outside = bool(getattr(args, "allow_outside", False))
     evidence_root = prepare_evidence_root(evidence_arg, allow_outside)
+
+    command = args.command
+    if command in {"archive-list", "archive-extract", "search"}:
+        if command == "archive-list":
+            return command_archive_list(evidence_root, args, ())
+        if command == "archive-extract":
+            return command_archive_extract(evidence_root, args, ())
+        return command_search(evidence_root, args, ())
+
     explicit_secret = getattr(args, "secrets_file", None)
-    secret_file = discover_secret_file(repo, explicit_secret)
-    process_env_token = os.environ.get("GH_TOKEN", "")
-    if secret_file is None:
-        print(json.dumps({
-            "credential_metadata": {
-                "secret_file": None,
-                "secret_file_present": False,
-                "GH_TOKEN_assignment_status": "unavailable",
-                "process_GH_TOKEN_present": bool(process_env_token),
-                "process_GH_TOKEN_used": False,
-            }
-        }, separators=(",", ":")))
-        raise EvidenceError("no configured secrets.env file was found")
+    secret_file = resolve_secret_file(explicit_secret)
     try:
         token = parse_gh_token(secret_file)
     except EvidenceError:
-        print(json.dumps({
-            "credential_metadata": {
-                "secret_file": str(secret_file),
-                "secret_file_present": True,
-                "GH_TOKEN_assignment_status": "unavailable_or_invalid",
-                "process_GH_TOKEN_present": bool(process_env_token),
-                "process_GH_TOKEN_used": False,
-            }
-        }, separators=(",", ":")))
         raise
     print(json.dumps({
         "credential_metadata": {
             "secret_file": str(secret_file),
             "secret_file_present": True,
             "GH_TOKEN_assignment_status": "present",
-            "process_GH_TOKEN_present": bool(process_env_token),
-            "process_GH_TOKEN_used": False,
         }
     }, separators=(",", ":")))
-    # The current process token is never an authorization source; it is retained
-    # only as a redaction value so it cannot appear in extracted evidence.
-    api = GitHubAPI("ethan-freestone/little-mester", token, (token, process_env_token))
-    command = args.command
+    api = GitHubAPI("ethan-freestone/little-mester", token, (token,))
     if command == "runs":
         return list_runs(api, args)
     if command == "inspect":
@@ -1215,12 +1211,6 @@ def main(argv: list[str] | None = None) -> int:
         return command_artifacts(api, args)
     if command == "artifact-download":
         return command_artifact_download(api, evidence_root, args)
-    if command == "archive-list":
-        return command_archive_list(evidence_root, args, api.secrets)
-    if command == "archive-extract":
-        return command_archive_extract(evidence_root, args, api.secrets)
-    if command == "search":
-        return command_search(evidence_root, args, api.secrets)
     if command == "provenance":
         return command_provenance(api, repo, evidence_root, args)
     raise EvidenceError("unknown command")

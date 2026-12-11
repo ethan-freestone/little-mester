@@ -635,7 +635,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         expected_dynamic_files = {
             "profile-control-core.py", "vm-instance.py",
             "parent-qemu.py", "system-vm.py",
-            "vm-stage-reporting.py", "vm-code-lock.py",
+            "vm-stage-reporting.py", "vm-code-lock.py", "cloud-init-status.py",
         }
         if not hasattr(core, "APPROVED_BASE_IMAGE_SHA256"):
             expected_dynamic_files.add("parent-provision.py")

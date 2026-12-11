@@ -1764,6 +1764,29 @@ def verify_profile_workspace_socket_metadata(
                 f"workspace {label} metadata differs from its fixed identity: {item}")
 
 
+def select_profile_workspace_daemon(
+        unit: dict[str, str], processes: dict[str, object],
+        workspace_identity: list[int]) -> dict[str, object]:
+    """Select the acknowledged native daemon, then verify its assigned root."""
+    main_pid = unit.get("MainPID", "")
+    main = processes.get("main")
+    require(re.fullmatch(r"[1-9][0-9]{0,8}", main_pid) is not None
+            and isinstance(main, dict) and str(main.get("pid")) == main_pid,
+            "effective workspace MainPID process evidence is unavailable")
+    daemons = processes.get("virtiofsd", [])
+    require(isinstance(daemons, list), "live virtiofsd process evidence is malformed")
+    matches = [process for process in daemons
+               if isinstance(process, dict) and str(process.get("pid")) == main_pid]
+    require(len(matches) == 1,
+            "effective workspace MainPID is not exactly one live virtiofsd process")
+    daemon = matches[0]
+    require(daemon.get("namespace_pid") == 1,
+            "effective workspace virtiofsd MainPID is not namespace PID 1")
+    require([daemon.get("root_device"), daemon.get("root_inode")] == workspace_identity,
+            "live virtiofsd process root differs from the assigned workspace identity")
+    return daemon
+
+
 def verify_profile_workspace_service(
         instance, owner_uid: int, workspace_path: pathlib.Path) -> dict[str, object]:
     unit_name = instance.workspace_unit
@@ -1822,20 +1845,13 @@ def verify_profile_workspace_service(
             and set(unit.get("ReadWritePaths", "").split()) == expected_read_write_paths,
             "effective workspace staging/read-write policy differs from its fixed unit")
     workspace_identity = processes.get("workspace_identity")
-    daemons = processes.get("virtiofsd", [])
     require(isinstance(workspace_identity, list) and len(workspace_identity) == 2,
             "assigned workspace identity is unavailable to process qualification")
-    daemon = next((process for process in daemons
-                   if [process.get("root_device"), process.get("root_inode")]
-                   == workspace_identity), None)
-    require(daemon is not None,
-            "live virtiofsd process root differs from the assigned workspace identity")
+    daemon = select_profile_workspace_daemon(unit, processes, workspace_identity)
     service = pwd.getpwnam(instance.workspace_user)
     require(daemon.get("effective_uid") == service.pw_uid
-            and daemon.get("effective_gid") == service.pw_gid
-            and daemon.get("namespace_pid") == 1 and str(daemon.get("pid")) == unit.get("MainPID")
-            and processes.get("main", {}).get("pid") == daemon.get("pid"),
-            "live virtiofsd is not the dedicated mapped PID1/MainPID")
+            and daemon.get("effective_gid") == service.pw_gid,
+            "live virtiofsd effective identity differs from its dedicated service account")
     argv = daemon.get("argv", [])
     require(argv == WORKSPACE_POLICY.build_virtiofsd_argv(),
             "live virtiofsd invocation differs from the shared FD/chroot policy")

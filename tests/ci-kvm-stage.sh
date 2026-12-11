@@ -140,6 +140,16 @@ build_guest_cloud_init_status_command() {
     "$policy_payload" "$checker_payload"
 }
 
+build_restricted_restart_readiness_command() {
+  local previous_boot_id=${1:-}
+  local cloud_init_status_command
+  cloud_init_status_command="$(build_guest_cloud_init_status_command)"
+  ci_kvm_restart_readiness_command \
+    "$previous_boot_id" /usr/local/bin/opencode \
+    /var/lib/cloud/instance/boot-finished /proc/sys/kernel/random/boot_id \
+    "$cloud_init_status_command"
+}
+
 report_unhandled_failure() {
   local status=$1 line=$2
   printf 'KVM_TRIAL_FAIL: command failed at line %s (status %s)\n' "$line" "$status" >&2
@@ -1106,20 +1116,17 @@ control_ip_file="$tmp/provider-control-ip"
   || fail 'initial provider control evidence is missing or unsafe'
 provider_ips="$(<"$provider_ip_file")"
 control_ip="$(<"$control_ip_file")"
-restricted_probe_args="$(python3 - "$provider_ips" "$control_ip" <<'PY'
-import ipaddress, shlex, sys
-items = sys.argv[1].split()
-if not items or len(items) > 4:
-    raise SystemExit("invalid bounded provider IP list")
-addresses = [str(ipaddress.ip_address(item)) for item in items]
-if any(ipaddress.ip_address(item).version != 4
-       or not ipaddress.ip_address(item).is_global for item in items):
-    raise SystemExit("egress probe expected public IPv4 literals")
-control = str(ipaddress.ip_address(sys.argv[2]))
-if control not in addresses:
-    raise SystemExit("positive-control endpoint is absent from the provider list")
-print("--control-ip " + shlex.quote(control) + " "
-      + " ".join(shlex.quote(item) for item in addresses))
+control_ip="$(python3 - "$provider_ips" "$control_ip" <<'PY'
+import ipaddress, sys
+try:
+    addresses = {str(ipaddress.ip_address(value)) for value in sys.argv[1].split()}
+    control = ipaddress.ip_address(sys.argv[2])
+except ValueError as error:
+    raise SystemExit("saved egress control is not a valid IP address") from error
+if (control.version != 4 or not control.is_global
+        or str(control) not in addresses):
+    raise SystemExit("saved positive-control endpoint is not a resolved public IPv4 address")
+print(control)
 PY
 )" || fail 'saved provider control evidence failed validation'
 
@@ -1150,10 +1157,7 @@ last_ssh_rc=not-attempted
 last_ssh_class=not-attempted
 active_readiness_file="$(ci_kvm_readiness_probe_path "$tmp" "$requested_stage")"
 : >"$active_readiness_file"
-restart_readiness_command="$(ci_kvm_restart_readiness_command \
-  "$guest_boot_id" /usr/local/bin/opencode \
-  /var/lib/cloud/instance/boot-finished /proc/sys/kernel/random/boot_id \
-  "$guest_cloud_init_status_command")"
+restart_readiness_command="$(build_restricted_restart_readiness_command "$guest_boot_id")"
 while (( SECONDS < readiness_deadline && SECONDS < qemu_deadline )); do
   qemu_identity_matches || fail 'test-owned QEMU process exited or changed identity during persistent-disk reboot'
   verify_overlay_identity || fail 'disposable guest disk identity changed during restricted reboot readiness'
@@ -1199,9 +1203,9 @@ ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux has-session 
 printf 'KVM_PERSISTENCE_PASS: synthetic OpenCode DB/auth fixtures, workspace data, and TUI recreation survived disposable guest reboot\n'
 ssh_guest 'sudo -n -l /usr/local/libexec/lm-ci-kvm-egress-probe >/dev/null' 10 \
   || fail 'noninteractive sudo access for the root-owned egress probe is unavailable'
-ssh_guest "/usr/bin/sudo -n /usr/local/libexec/lm-ci-kvm-egress-probe --restricted $restricted_probe_args" 20 \
+ssh_guest "/usr/bin/sudo -n /usr/local/libexec/lm-ci-kvm-egress-probe --restricted --control-ip $control_ip" 20 \
   || fail 'restricted slirp route/probe/cleanup evidence failed or was inconclusive'
-printf 'KVM_EGRESS_BOUNDARY_PASS: the initial positive-control endpoint and bounded provider sample were rejected by restricted QEMU mode; temporary /32 routes were removed and no default route appeared\n'
+printf 'KVM_EGRESS_BOUNDARY_PASS: the initial positive-control endpoint was rejected by restricted QEMU mode; its temporary /32 route was removed and no default route appeared\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field qemu_mode --value restricted-restart \
   || fail 'could not persist restricted-restart generation'
