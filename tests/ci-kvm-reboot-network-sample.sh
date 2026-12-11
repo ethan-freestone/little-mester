@@ -40,12 +40,23 @@ ssh_listener_state() {
   fi
 }
 
+nologin_file_state() {
+  if [ -e /run/nologin ] || [ -L /run/nologin ]; then
+    printf 'present'
+  else
+    printf 'absent'
+  fi
+}
+
 sample() {
   label=$1
-  printf 'KVM_GUEST_REBOOT_SAMPLE sample=%s ipv4_address=%s ipv4_default_route=%s networkd=%s networkd_wait_online=%s ssh_service=%s ssh_socket=%s ssh_listener=%s\n' \
+  printf 'KVM_GUEST_REBOOT_SAMPLE sample=%s ipv4_address=%s ipv4_default_route=%s networkd=%s networkd_wait_online=%s cloud_init_network=%s user_sessions=%s nologin_file=%s ssh_service=%s ssh_socket=%s ssh_listener=%s\n' \
     "$label" "$(ipv4_address_state)" "$(ipv4_default_route_state)" \
     "$(unit_state systemd-networkd.service)" \
     "$(unit_state systemd-networkd-wait-online.service)" \
+    "$(unit_state cloud-init-network.service)" \
+    "$(unit_state systemd-user-sessions.service)" \
+    "$(nologin_file_state)" \
     "$(unit_state ssh.service)" "$(unit_state ssh.socket)" \
     "$(ssh_listener_state)"
 }

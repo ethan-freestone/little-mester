@@ -830,6 +830,10 @@ network = {
             "dhcp4": True,
             "dhcp6": False,
             "accept-ra": False,
+            # Restricted slirp intentionally omits a default route. This
+            # interface still acquires DHCP when available, but its online
+            # wait must not hold systemd-user-sessions behind cloud-init.
+            "optional": True,
         },
     },
 }

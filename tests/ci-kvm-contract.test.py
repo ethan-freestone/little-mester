@@ -414,6 +414,7 @@ class HostedKvmCommandTests(unittest.TestCase):
                 "dhcp4": True,
                 "dhcp6": False,
                 "accept-ra": False,
+                "optional": True,
             },
         })
         iso_inputs = stage.split(

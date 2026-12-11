@@ -1301,9 +1301,10 @@ server.close()
                 "workspace service cannot read only its assigned marker"):
             self.assertIn(required, CI_PROFILE._PROFILE_NAMESPACE_PROBE)
         for required in (
-                "os.readlink(\"1/ns/pid\",dir_fd=proc_root)",
+                "peer_pid in fd_numbers",
                 "os.open(f\"{peer_pid}/status\"",
-                "os.kill(peer_pid,0)", "libc.setns(fd,0)", 'for name in ("user","mnt","pid","net")'):
+                "os.kill(peer_pid,0)", "error.errno!=errno.EPERM",
+                "libc.setns(namespace_fds[0],0)", 'for name in ("user","mnt")'):
             self.assertIn(required, CI_PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE
                           + CI_PROFILE._PROFILE_WORKSPACE_NSENTER)
         instance = CONTROL._instance("dev", 1000, "a" * 40)

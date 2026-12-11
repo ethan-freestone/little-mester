@@ -1124,7 +1124,9 @@ class HostedSystemUnitTests(unittest.TestCase):
                 line,
                 rf"^KVM_GUEST_REBOOT_SAMPLE sample={label} ipv4_address=present "
                 r"ipv4_default_route=present networkd=active "
-                r"networkd_wait_online=active ssh_service=active ssh_socket=active "
+                r"networkd_wait_online=active cloud_init_network=active "
+                r"user_sessions=active nologin_file=(present|absent) "
+                r"ssh_service=active ssh_socket=active "
                 r"ssh_listener=present$")
         for canary in ("private-iface", "198.51.100.7", "203.0.113.44", "0.0.0.0:22"):
             self.assertNotIn(canary, result.stdout)
@@ -1134,6 +1136,9 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("RuntimeMaxSec=50s", service)
         self.assertIn("After=systemd-networkd.service", service)
         self.assertNotIn("network-online.target", service)
+        self.assertIn("systemd-user-sessions.service", script.read_text(encoding="utf-8"))
+        self.assertIn("cloud-init-network.service", script.read_text(encoding="utf-8"))
+        self.assertIn("/run/nologin", script.read_text(encoding="utf-8"))
         self.assertIn("reboot_sample.read_bytes()", stage)
         self.assertIn("reboot_observer_setup_status=daemon-reload-failed", stage)
         self.assertIn("reboot_observer_setup_status=enable-failed", stage)
@@ -1189,6 +1194,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             stale = (
                 "KVM_GUEST_REBOOT_SAMPLE sample=early ipv4_address=present "
                 "ipv4_default_route=present networkd=active networkd_wait_online=active "
+                "cloud_init_network=active user_sessions=active nologin_file=absent "
                 "ssh_service=active ssh_socket=active ssh_listener=present\n")
             serial_log.write_text(
                 stale + "KVM_GUEST_REBOOT_OBSERVER_SETUP status=enable-failed\n",
@@ -1196,6 +1202,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             restart_fixture.write_text(
                 "KVM_GUEST_REBOOT_SAMPLE sample=middle ipv4_address=missing "
                 "ipv4_default_route=present networkd=active networkd_wait_online=inactive "
+                "cloud_init_network=inactive user_sessions=inactive nologin_file=present "
                 "ssh_service=active ssh_socket=active ssh_listener=missing\n",
                 encoding="utf-8")
             script = (
@@ -1240,10 +1247,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         valid = (
             b"KVM_GUEST_REBOOT_SAMPLE sample=late ipv4_address=present "
             b"ipv4_default_route=present networkd=active networkd_wait_online=active "
+            b"cloud_init_network=active user_sessions=active nologin_file=absent "
             b"ssh_service=active ssh_socket=active ssh_listener=present\n")
         stale = (
             b"KVM_GUEST_REBOOT_SAMPLE sample=early ipv4_address=present "
             b"ipv4_default_route=present networkd=active networkd_wait_online=active "
+            b"cloud_init_network=active user_sessions=active nologin_file=absent "
             b"ssh_service=active ssh_socket=active ssh_listener=present\n")
         with tempfile.TemporaryDirectory() as temporary:
             serial_log = pathlib.Path(temporary) / "serial.log"
