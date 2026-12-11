@@ -4242,6 +4242,12 @@
     "hash": "3ce0de97aa8e709178e0464db4c8c32a67698d9d0b99c84d28a5a9e681bdc61b"
   },
   {
+    "timestamp": "2026-11-28T00:12:48.251Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "279fb44c1cc4ed92c5293191407ebf877757cc6503c94405065547375df59612"
+  },
+  {
     "timestamp": "2026-12-03T21:03:14.238Z",
     "operation": "update",
     "ticket_number": 67,
@@ -4284,6 +4290,12 @@
     "hash": "5b856d83086217bad905540f99b736b14c7bfbb1b96f3715fbfb340d8cf743d8"
   },
   {
+    "timestamp": "2026-12-04T00:17:38.619Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "6e1576480206963b5dce286e585ed41002b87c4f56fb60513d5a92aa67aa79dd"
+  },
+  {
     "timestamp": "2026-12-05T14:55:46.704Z",
     "operation": "create",
     "ticket_number": 71,
@@ -4300,5 +4312,347 @@
     "operation": "update",
     "ticket_number": 67,
     "hash": "86f2f977308c5326d764c559f3d1a956e4068e496fe0b85af2ef951da6addb65"
+  },
+  {
+    "timestamp": "2026-12-07T17:07:49.338Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "d60158b9489a3b5ff6dd3f9600837ae7f0bcd2847f81895cb9c9eb7696e03ca1"
+  },
+  {
+    "timestamp": "2026-12-07T17:31:20.132Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "f229aabe6a43651d5fc884c9a9816b7e8e5fcd41d29fdee15b1d693cdc48f926"
+  },
+  {
+    "timestamp": "2026-12-07T17:43:31.540Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "ff699be9b4394db3ef8fd4307b684c06008d80cef5ca92ee201ccd841de8d4b2"
+  },
+  {
+    "timestamp": "2026-12-07T17:49:15.303Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "778aa950a26086346e556dac7f5cbd5c143e2c1fca17dc0130f49fdf2e327b61"
+  },
+  {
+    "timestamp": "2026-12-07T17:49:47.816Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "530413f781a3578c85fe0a224c143ff315deffeee687ea461a1dec56ff23485e"
+  },
+  {
+    "timestamp": "2026-12-07T18:30:26.285Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "a5642d4fd730dbe45125313b374bf4fcffeb6741e381be490a525417eaecfc3b"
+  },
+  {
+    "timestamp": "2026-12-07T18:45:18.771Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "1385b09900acdd5f9be782accf0082e9b39bb10f4b7b4cc89b6d3ca2d543977d"
+  },
+  {
+    "timestamp": "2026-12-07T18:57:37.332Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "78fc39504bcac70674e494b686d50b0e86f7746d17cbcc7a7561f9db5f5eee46"
+  },
+  {
+    "timestamp": "2026-12-08T02:22:19.154Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "a26d64909423d0ec2e605b8e89eedaed97d9fd7f47b28330c2d6858b51d3beb0"
+  },
+  {
+    "timestamp": "2026-12-08T02:25:28.223Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "7d9e50ac3b07b7c4546fae1604e3a9270439fea84879d107b57622525db31e03"
+  },
+  {
+    "timestamp": "2026-12-08T18:22:35.465Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "5f9b0eeb038f677c1717ec94816c769fa0bd41e47a35c52fe55229c47583c58e"
+  },
+  {
+    "timestamp": "2026-12-08T19:31:13.667Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "265905ded99ac3ec6c91d3765472f0c6ab11ee4d8e1a9a2c721e986eee1b865a"
+  },
+  {
+    "timestamp": "2026-12-08T19:32:31.314Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "d829c306c6c274f24491101da7102c0e12010a4ff98e4af2df8b8dc811d5bd12"
+  },
+  {
+    "timestamp": "2026-12-08T19:41:28.099Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "60382594590bde3ecebdef22e3c3506b18e3ccd6587dd3c55b67ce3cde0369b2"
+  },
+  {
+    "timestamp": "2026-12-08T23:54:19.636Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "3e0eb89c4e6cbbd5640376b0152e1c0d7e88976763f6c9d8b3cad964b6c4cc11"
+  },
+  {
+    "timestamp": "2026-12-09T00:08:48.900Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "16948a9b9fc8161bdb46e74f50c611f91ef9da4cc6c7ac4c5f61e2723d375a02"
+  },
+  {
+    "timestamp": "2026-12-09T00:10:02.290Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "b183d0fd21f73a2b1a8a38ab88fbb01eef8c07032d86614965aeaf5b779fb1f2"
+  },
+  {
+    "timestamp": "2026-12-09T00:16:44.267Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "fbf393647ab2033ce9cd0309e473cdefc5d55bf826478a5ba40c68661a6da604"
+  },
+  {
+    "timestamp": "2026-12-09T10:08:26.220Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "50a6473d4b8ba6793bc5be1870ae690ef0ff12af2292f667dd57bcfec595bb6b"
+  },
+  {
+    "timestamp": "2026-12-09T11:28:40.127Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "36a3939dbdc16cedc0d0af68621fd776b37f554f35e34e8276a87f7d85987f5c"
+  },
+  {
+    "timestamp": "2026-12-09T11:40:21.534Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "70d020e7a19ea9ae2f9bad6fed2d6c047692a04c8cf14cff1e7cb90a6394e565"
+  },
+  {
+    "timestamp": "2026-12-09T11:50:06.451Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "c6e9966efcc69efe0e721ba2e9b7175480c7bf0dc6c372273ab7b9cc20890467"
+  },
+  {
+    "timestamp": "2026-12-09T11:55:11.898Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "a29690f182d4db0aa3ad0dfb4a6212a76211c2e27332ee4cd40d22ebb538547e"
+  },
+  {
+    "timestamp": "2026-12-09T12:03:56.333Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "e56295396835180f7b2b530530ac17272a97d43cbfddce374c43375516ce0fae"
+  },
+  {
+    "timestamp": "2026-12-09T12:14:31.567Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "26662f615d05362e23b873ef786fd9ff21d4f958bfb46db64ee5e1a618e57fb1"
+  },
+  {
+    "timestamp": "2026-12-09T12:37:55.451Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "17be17a690ff920f0086fb8d35a1c0d0e0fd5931b2abf3ee288a0c549373f197"
+  },
+  {
+    "timestamp": "2026-12-09T12:40:09.264Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "3c24e622a67510fd6f05e53ddc39b2b35da563581078dc731c513162897abc51"
+  },
+  {
+    "timestamp": "2026-12-09T14:19:19.482Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "6d26526dfeb4a9b5e606e1c091b3f2989d336bae81e72f5a5ac13b4351eb6d22"
+  },
+  {
+    "timestamp": "2026-12-09T16:26:31.668Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "f855d884e58dbece395b07b876fa500a18f7748b89ef36b136c76ac0532d06a1"
+  },
+  {
+    "timestamp": "2026-12-09T16:26:53.253Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "11d577c25196139d717bc273120c6b0fbc0a907abfc1bcb1a46d86a986c83272"
+  },
+  {
+    "timestamp": "2026-12-09T18:11:56.442Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "54e69e185a46a832005935df7fedaa3c4304eb66492f427d18715da3a55fcd8b"
+  },
+  {
+    "timestamp": "2026-12-10T10:39:12.151Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "ac28b00e25c25606c54ea0209db34c004b3a5ab499c85f3b835b6067ccec9299"
+  },
+  {
+    "timestamp": "2026-12-10T13:23:22.958Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "6dac050847a839478cec603ddced598831294a490cfd830cdb92267246a7d753"
+  },
+  {
+    "timestamp": "2026-12-10T13:59:40.234Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "59cdb1dfafc1c55d84eb7e35731f55020bb7c597428c4103022f7c785edf49f4"
+  },
+  {
+    "timestamp": "2026-12-10T15:18:34.745Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "24d099ea0170960a29046a2974cd98ca396fe63674f8ccb3322a5c09a817ae4d"
+  },
+  {
+    "timestamp": "2026-12-10T16:31:30.820Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "46e7be2aa07452248bd04bf7a95d26e18d8f21327a0a9d094e6a446243184ea7"
+  },
+  {
+    "timestamp": "2026-12-10T19:04:11.813Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "0f7ab472fd64818e7f2e4b947d83d7a1d1d227926f12fe1d76306db44c7c9be6"
+  },
+  {
+    "timestamp": "2026-12-10T19:47:18.762Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "f8db5840cb7001cb86431e8b02a6733e0baaa89b68b9d1e14926ee7f690598ac"
+  },
+  {
+    "timestamp": "2026-12-10T23:01:31.000Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "fb0a97825797b128f2d0b5f1dc633447e5a9ecb4d76ee15db368e18ab39bdc31"
+  },
+  {
+    "timestamp": "2026-12-10T23:59:47.646Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "10ae04e1f2e38692bec2ef4bb7baf6f9fdb9345c9fd54f3b18d9a22fba0a5c06"
+  },
+  {
+    "timestamp": "2026-12-11T09:26:44.317Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "5a555abfcef0a52236fd25eabc87685bc10301f8d92991eaf9a5ad58cc604a1d"
+  },
+  {
+    "timestamp": "2026-12-11T09:30:41.725Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "3f925f61d661693608269dd5874df47adeabc4fcf3c3e3e519ede7625c0302e2"
+  },
+  {
+    "timestamp": "2026-12-11T09:55:47.885Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "1c842992fd5045f50fe490774346dd4a04d16743107f03275ba6af8250784d42"
+  },
+  {
+    "timestamp": "2026-12-11T11:12:20.948Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "f25327bfbee393b4b3c50eabc33e19547e8ddc7a6fa64517c867aee82be547a4"
+  },
+  {
+    "timestamp": "2026-12-11T13:25:46.339Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "eca967505807338c448c047d0b64baab16f0288a6b0c103fff1b54add6039e85"
+  },
+  {
+    "timestamp": "2026-12-11T13:27:47.717Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "508c0562965993105047bbd589afc5597b28d773c64f17288b92d1b1336ced21"
+  },
+  {
+    "timestamp": "2026-12-11T14:43:29.550Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "9e253e1d3ba2e0ac30704398eee5302e26fc05f84be5ee1f61357b2914595427"
+  },
+  {
+    "timestamp": "2026-12-11T15:28:51.839Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "ef5660016faab6740fef527fc2cc33640e2230fae2dc5e075be98bffc729ed0a"
+  },
+  {
+    "timestamp": "2026-12-11T16:44:23.145Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "cf9b9423758c88bcd461e44298db50a062f5209c39c5b0cd97c890cf8cc2c719"
+  },
+  {
+    "timestamp": "2026-12-11T17:32:59.236Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "6ac22bd802bad3e82cf0097a5ce829aa271dffff90955c973258e96d5f98cdba"
+  },
+  {
+    "timestamp": "2026-12-11T18:37:50.041Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "215529b7bf77fac1b01009c04870f77ffe417f891d531d8321151e30241656a7"
+  },
+  {
+    "timestamp": "2026-12-11T20:06:20.858Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "bd8bb1212ec1c0ef8215e7c607639140e864ace7d341befb08b68e71c1901fe8"
+  },
+  {
+    "timestamp": "2026-12-11T21:09:35.325Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "a74f90020e762b5ee266c91187289941ac365dda452549150cf3dba2811f40b8"
+  },
+  {
+    "timestamp": "2026-12-11T21:15:38.922Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "65544c122483fbb197d6df3b68c37cb15c7ff6d80d472ae793cd307f245ea5aa"
+  },
+  {
+    "timestamp": "2026-12-11T22:11:12.560Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "9038b4238a53a3663982f9f4db04193837427781b238e8e4f24600f4f6a6a0fb"
+  },
+  {
+    "timestamp": "2026-12-11T22:39:16.438Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "e5977b4b427b14827abe8d2c78dad3a2d552cd47f71ea632827419040eb93eef"
+  },
+  {
+    "timestamp": "2026-12-11T22:58:05.020Z",
+    "operation": "update",
+    "ticket_number": 67,
+    "hash": "6fa5df7643903318b06f1ae44977ae870b63d708d6f4c2738b8324be121b6253"
   }
 ]

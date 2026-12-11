@@ -3,19 +3,21 @@
 
 from __future__ import annotations
 
-import os
 import hashlib
+import importlib.util
+import json
+import os
 import pathlib
 import pwd
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-import importlib.util
-
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tests/ci-kvm-contract.sh"
@@ -33,6 +35,34 @@ def free_port() -> int:
 
 
 class HostedKvmCommandTests(unittest.TestCase):
+    def test_transient_guest_reboot_contract_keeps_restriction_and_restart_evidence(self):
+        restricted_netdev = QEMU_BUILDER.build_user_netdev(
+            ssh_port=2222, restricted=True)
+        self.assertIn("restrict=on", restricted_netdev)
+        self.assertIn("hostfwd=tcp:127.0.0.1:2222-:22", restricted_netdev)
+        self.assertNotIn(",net=", restricted_netdev)
+
+        operations = ROOT / "tests/ci-kvm-stage-operations.sh"
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-restart-probe-path-") as temporary:
+            selected = subprocess.run(
+                ["bash", "-c",
+                 'source "$1"; ci_kvm_readiness_probe_path "$2" '
+                 'restricted-reboot-persistence',
+                 "restart-probe-path-test", str(operations), temporary],
+                check=False, capture_output=True, text=True, timeout=5)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            self.assertEqual(
+                selected.stdout.strip(),
+                str(pathlib.Path(temporary) / "restart-readiness.raw"))
+
+        # Reboot readiness and persistence remain separate, executable contracts.
+        contract = CONTRACT.read_text()
+        self.assertIn("ci_kvm_restart_readiness_command", contract)
+        self.assertIn("ci_kvm_persistence_check_command", contract)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("--stage restricted-reboot-persistence", workflow)
+        self.assertIn("- name: Verify restricted reboot and persistence", workflow)
+
     def test_ci_and_smoke_adapters_use_shared_full_argv_builder(self):
         adapter = CONTRACT.read_text()
         smoke_adapter = (ROOT / "lib/vm/host-launcher.sh").read_text()
@@ -46,6 +76,58 @@ class HostedKvmCommandTests(unittest.TestCase):
         self.assertIn("HOSTED_SYSTEMD_TRANSIENT_QEMU=NOT_RUN", probe)
         self.assertIn("PRODUCTION_SYSTEMD_VM_UNIT=NOT_RUN", probe)
         self.assertIn("Probe shared QEMU builder with bounded disposable KVM launch", workflow)
+
+    def test_generated_nocloud_seed_separates_cloud_and_network_config(self):
+        stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        generator_start = 'python3 - <<\'PY\' >"$tmp/user-data"\n'
+        generator_end = '\nPY\ncat >"$tmp/meta-data"'
+        generator = stage.split(generator_start, 1)[1].split(generator_end, 1)[0]
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-nocloud-seed-") as temporary:
+            network_path = pathlib.Path(temporary) / "network-config"
+            environment = {
+                "LM_CI_REPO": str(ROOT),
+                "LM_CI_PUBLIC_KEY": (
+                    "ssh-ed25519 "
+                    "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+                    "synthetic-ci-schema-test"),
+                "LM_CI_NETWORK_CONFIG": str(network_path),
+            }
+            generated = subprocess.run(
+                [sys.executable, "-I", "-c", generator], cwd=ROOT, env=environment,
+                capture_output=True, text=True, timeout=10, check=True)
+            self.assertTrue(generated.stdout.startswith("#cloud-config\n"))
+            user_data = json.loads(generated.stdout.split("\n", 1)[1])
+            network = json.loads(network_path.read_text(encoding="utf-8"))
+
+        self.assertNotIn("network", user_data)
+        self.assertEqual(user_data["users"][0]["ssh_authorized_keys"],
+                         [environment["LM_CI_PUBLIC_KEY"]])
+        self.assertIn("runcmd", user_data)
+        written_paths = {entry.get("path") for entry in user_data["write_files"]}
+        self.assertNotIn("/usr/local/libexec/lm-ci-kvm-egress-probe", written_paths)
+        self.assertNotIn("/etc/sudoers.d/lm-ci-kvm-egress-probe", written_paths)
+        install_script = user_data["runcmd"][0][2]
+        apt_install = next(
+            shlex.split(line) for line in install_script.splitlines()
+            if line.startswith("guest_stage apt-install apt-get install "))
+        package_start = apt_install.index("--no-install-recommends") + 1
+        self.assertNotIn("sudo", apt_install[package_start:])
+        self.assertEqual(network["version"], 2)
+        self.assertEqual(network["renderer"], "networkd")
+        self.assertEqual(network["ethernets"], {
+            "qemu-virtio": {
+                "match": {"driver": "virtio_net"},
+                "dhcp4": True,
+                "dhcp6": False,
+                "accept-ra": False,
+                "optional": True,
+            },
+        })
+        iso_inputs = stage.split(
+            'genisoimage -quiet -output "$seed" -volid cidata -joliet -rock \\\n', 1)[1].split(
+                "\nbase_virtual_bytes", 1)[0]
+        for filename in ("user-data", "meta-data", "network-config"):
+            self.assertIn(f'"$tmp/{filename}"', iso_inputs)
 
     def test_boot_modes_share_loopback_forward_and_ssh_trust_options(self):
         command = f'''source {CONTRACT!s}
@@ -245,29 +327,49 @@ class LocalSshReadinessTests(unittest.TestCase):
 
     @staticmethod
     def generated_readiness(root: pathlib.Path, previous_boot_id: str,
-                            binary: pathlib.Path,
-                            *, boot_id_file: pathlib.Path | None = None,
-                            cloud_init_output: str = "status: done\nextended_status: done\n",
-                            cloud_init_exit: int = 0) -> tuple[str, pathlib.Path]:
+                             binary: pathlib.Path,
+                             *, boot_id_file: pathlib.Path | None = None,
+                             cloud_init_output: str = "CLOUD_INIT_DONE\n",
+                             cloud_init_exit: int = 0,
+                            ipv4_address_output: str =
+                            "2: enp1s0 inet 192.0.2.2/24 scope global enp1s0\n",
+                            ipv4_route_output: str = "default via 192.0.2.1 dev enp1s0\n"
+                            ) -> tuple[str, pathlib.Path]:
         systemd_bin = root / "bin"
         systemd_bin.mkdir()
         (systemd_bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")
         (systemd_bin / "systemctl").chmod(0o755)
-        (systemd_bin / "cloud-init").write_text(
-            "#!/bin/sh\nprintf '%s' " + shlex.quote(cloud_init_output)
-            + f"\nexit {cloud_init_exit}\n"
+        cloud_init_helper = root / "cloud_init_status.py"
+        cloud_init_helper.write_text(
+            "import sys\n"
+            f"sys.stdout.write({cloud_init_output!r})\n"
+            f"raise SystemExit({cloud_init_exit})\n",
+            encoding="utf-8")
+        ip_script = (
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "-4 -o addr show scope global") printf "%s" '
+            + shlex.quote(ipv4_address_output) + ";;\n"
+            '  "-4 route show default") printf "%s" '
+            + shlex.quote(ipv4_route_output) + ";;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n"
         )
-        (systemd_bin / "cloud-init").chmod(0o755)
+        (systemd_bin / "ip").write_text(ip_script)
+        (systemd_bin / "ip").chmod(0o755)
         boot_finished = root / "boot-finished"
         boot_finished.touch()
         generated = subprocess.run(
             ["bash", "-c",
              f"source {CONTRACT!s}; ci_kvm_restart_readiness_command "
-             f"{shlex.quote(previous_boot_id)} {shlex.quote(str(binary))} "
-             f"{shlex.quote(str(boot_finished))} "
-             f"{shlex.quote(str(boot_id_file or pathlib.Path('/proc/sys/kernel/random/boot_id')))}"],
+              f"{shlex.quote(previous_boot_id)} {shlex.quote(str(binary))} "
+              f"{shlex.quote(str(boot_finished))} "
+              f"{shlex.quote(str(boot_id_file or pathlib.Path('/proc/sys/kernel/random/boot_id')))} "
+              "'/usr/bin/python3 -I /usr/local/libexec/lm-ci-kvm-cloud-init-status.py'"],
             cwd=ROOT, capture_output=True, text=True, timeout=5, check=True,
         ).stdout
+        generated = generated.replace(
+            "/usr/local/libexec/lm-ci-kvm-cloud-init-status.py", str(cloud_init_helper))
         return f"PATH={shlex.quote(str(systemd_bin))}:$PATH; export PATH; {generated}", boot_finished
 
     def test_authenticated_ssh_readiness_is_independent_of_persistence(self):
@@ -288,8 +390,34 @@ class LocalSshReadinessTests(unittest.TestCase):
         self.assertEqual(self.classify(remote), "ready")
         self.assertIn(b"KVM_RESTART_REMOTE_AUTHENTICATED", remote.stdout)
         self.assertIn(b"KVM_RESTART_REMOTE_READY", remote.stdout)
+        self.assertIn(b"KVM_RESTART_IPV4_READY", remote.stdout)
 
         self.assertIn(b"KVM_RESTART_REMOTE_NOTE=ssh-service-inactive", remote.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-ipv4-address-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                ipv4_address_output="")
+            result = self.run_remote(command)
+            self.assertEqual(result.returncode, 49)
+            self.assertIn(b"ipv4-address-missing", result.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-no-default-route-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                ipv4_route_output="")
+            result = self.run_remote(command)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual(self.classify(result), "ready")
+            self.assertIn(b"KVM_RESTART_REMOTE_READY", result.stdout)
 
         with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-boot-id-") as directory:
             root = pathlib.Path(directory)
@@ -322,12 +450,26 @@ class LocalSshReadinessTests(unittest.TestCase):
             binary.chmod(0o755)
             remote_command, _ = self.generated_readiness(
                 root, "00000000-0000-0000-0000-000000000000", binary,
-                cloud_init_output="status: done\nextended_status: degraded done\n",
-                cloud_init_exit=2,
+                cloud_init_output="CLOUD_INIT_FAILED\n",
+                cloud_init_exit=42,
             )
             degraded = self.run_remote(remote_command)
         self.assertEqual(degraded.returncode, 46)
         self.assertEqual(self.classify(degraded), "remote-cloud-init-error")
+
+        with tempfile.TemporaryDirectory(prefix="ci-kvm-remote-cloud-init-running-") as directory:
+            root = pathlib.Path(directory)
+            binary = root / "opencode"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            remote_command, _ = self.generated_readiness(
+                root, "00000000-0000-0000-0000-000000000000", binary,
+                cloud_init_output="CLOUD_INIT_RUNNING\\nCLOUD_INIT_DIAG result=RUNNING\\n",
+                cloud_init_exit=10,
+            )
+            running = self.run_remote(remote_command)
+        self.assertEqual(running.returncode, 45)
+        self.assertEqual(self.classify(running), "remote-cloud-init-not-ready")
 
         mismatch = self.known_hosts.parent / "wrong_known_hosts"
         wrong_type, wrong_key, *_ = self.client_key.with_suffix(".pub").read_text().split()
@@ -390,31 +532,47 @@ class LocalSshReadinessTests(unittest.TestCase):
     def test_persistence_flush_is_bounded_contract_and_failure_is_classified(self):
         with tempfile.TemporaryDirectory(prefix="ci-kvm-persistence-flush-") as directory:
             root = pathlib.Path(directory)
-            fixture = root / "flush-proof"
+            fixture = root / "flush proof"
             fixture.write_text("synthetic flush fixture")
             fixture.chmod(0o600)
             command = self.generated_persistence_flush(fixture)
-            success = self.run_remote(command)
-            self.assertEqual(success.returncode, 0, success.stderr.decode(errors="replace"))
-            self.assertEqual(self.classify(success), "persistence-flush-pass")
-            self.assertIn(b"KVM_PERSISTENCE_FLUSH=PASS", success.stdout)
-
-            missing = self.run_remote(
-                self.generated_persistence_flush(root / "missing-fixture")
-            )
-            self.assertEqual(missing.returncode, 50)
-            self.assertEqual(self.classify(missing), "persistence-fixture-not-regular")
-
+            self.assertIn('sync -f -- "$path"', command)
             fake_bin = root / "bin"
             fake_bin.mkdir()
             fake_sync = fake_bin / "sync"
-            fake_sync.write_text("#!/bin/sh\nexit 1\n")
-            fake_sync.chmod(0o755)
+            sync_log = root / "sync-argv"
+
+            def install_fake_sync(return_code: int) -> None:
+                fake_sync.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\0' \"$@\" > {shlex.quote(str(sync_log))}\n"
+                    f"exit {return_code}\n")
+                fake_sync.chmod(0o755)
+
+            install_fake_sync(0)
+            expected_argv = b"-f\0--\0" + os.fsencode(fixture) + b"\0"
+            success = self.run_remote(command, path_prefix=fake_bin)
+            self.assertEqual(success.returncode, 0, success.stderr.decode(errors="replace"))
+            self.assertEqual(self.classify(success), "persistence-flush-pass")
+            self.assertIn(b"KVM_PERSISTENCE_FLUSH=PASS", success.stdout)
+            self.assertEqual(sync_log.read_bytes(), expected_argv)
+
+            sync_log.unlink()
+            missing = self.run_remote(
+                self.generated_persistence_flush(root / "missing-fixture"),
+                path_prefix=fake_bin,
+            )
+            self.assertEqual(missing.returncode, 50)
+            self.assertEqual(self.classify(missing), "persistence-fixture-not-regular")
+            self.assertFalse(sync_log.exists(), "sync ran for a missing persistence fixture")
+
+            install_fake_sync(1)
             failed_flush = self.run_remote(command, path_prefix=fake_bin)
             self.assertEqual(failed_flush.returncode, 50)
             self.assertEqual(
                 self.classify(failed_flush), "persistence-filesystem-flush-failed"
             )
+            self.assertEqual(sync_log.read_bytes(), expected_argv)
 
     def test_persistence_creator_is_private_and_refuses_preexisting_symlinks(self):
         content = "synthetic create contract content"

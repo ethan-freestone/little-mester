@@ -26,6 +26,15 @@ OWNER_SPEC.loader.exec_module(owner_cli)
 
 
 class HostDependencyTests(unittest.TestCase):
+    def test_production_workspace_path_has_no_host_mapping_helper_dependency(self):
+        for profile, requirements in dependencies.REQUIREMENTS.items():
+            with self.subTest(profile=profile):
+                self.assertFalse(any(
+                    requirement.name == "user namespace ID mapping helpers"
+                    or requirement.capability == "uidmap"
+                    or any(package == "uidmap" for _backend, package in requirement.packages)
+                    for requirement in requirements))
+
     def test_kvm_capability_does_not_depend_on_sg_invokers_group_list(self):
         requirement = dependencies.Requirement("KVM", capability="kvm")
         device = type("Device", (), {
@@ -234,7 +243,7 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_apt_preview_reports_exact_install_versions(self):
         with mock.patch.object(dependencies, "_run", return_value=subprocess.CompletedProcess(
-                [], 0, "Inst curl (8.1.2-1 Ubuntu:24.04/noble-updates)\n")):
+                [], 0, "Inst curl (8.1.2-1 Ubuntu:26.04/resolute-updates)\n")):
             self.assertEqual(dependencies._apt_plan(["curl"]), ("curl=8.1.2-1",))
 
     def test_pacman_mapping_and_preview_reject_conflict_or_installed_target(self):
@@ -322,7 +331,9 @@ class HostDependencyTests(unittest.TestCase):
 
     def test_owner_verify_stays_read_only_and_accept_keeps_independent_lifecycle_gate(self):
         source = (ROOT / "tools/vm-owner-acceptance").read_text()
-        verify_branch = source.split('if args.system_vm not in ("verify", "accept"):', 1)[1].split("current_gate = \"candidate\"", 1)[0]
+        verify_branch = source.split(
+            'if args.system_vm not in ("verify", "accept", "workspace-accept"):', 1
+        )[1].split('current_gate = "candidate"', 1)[0]
         self.assertNotIn("ensure(\"acceptance\")", verify_branch)
         self.assertIn("if args.system_vm == \"accept\":", source)
         self.assertIn("--approve-system-vm-lifecycle", source)

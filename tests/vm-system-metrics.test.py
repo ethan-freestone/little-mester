@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Host metrics HTTP boundary tests with a real loopback listener."""
+"""Host metrics HTTP boundary tests with a real private Unix listener."""
 
 import importlib.util
 import errno
+import http.client
 import json
+import os
 import pathlib
 import socket
+import stat
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 import unittest
 from unittest import mock
 
@@ -23,16 +25,30 @@ sys.modules[SPEC.name] = metrics
 SPEC.loader.exec_module(metrics)
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path):
+        super().__init__("localhost", timeout=2)
+        self.socket_path = str(socket_path)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
 class MetricsHttpBoundaryTests(unittest.TestCase):
     def setUp(self):
-        self.old_port = metrics.PORT
+        self.temp = tempfile.TemporaryDirectory(prefix="lm-metrics-socket-")
+        self.addCleanup(self.temp.cleanup)
+        self.socket_path = pathlib.Path(self.temp.name) / "metrics.sock"
+        self.old_socket_path = metrics.SOCKET_PATH
         self.old_sample = metrics.sample
         self.old_run_id = metrics.RUN_ID
         self.old_sequence = metrics.SEQUENCE
         self.old_last_sample = metrics.LAST_SAMPLE
         self.old_min_sample_interval = metrics.MIN_SAMPLE_INTERVAL
         self.old_history = list(metrics.HISTORY)
-        metrics.PORT = 0
+        metrics.SOCKET_PATH = self.socket_path
         self.sample_payload = {
             "source": "host", "run_id": "a" * 32, "sequence": 1,
             "timestamp": "2026-11-20T00:00:00.000Z",
@@ -45,12 +61,11 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
         self.server = self.thread = None
         self.addCleanup(self._restore_globals)
         self.addCleanup(self._stop_fixture_server)
-        self.server, self.thread = self._start_server()
-        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.server, self.thread = self._start_server(self.socket_path)
 
     @staticmethod
-    def _start_server():
-        server = metrics.LoopbackServer()
+    def _start_server(socket_path):
+        server = metrics.UnixMetricsServer(socket_path)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return server, thread
@@ -64,7 +79,7 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
 
     def _restore_globals(self):
         metrics.sample = self.old_sample
-        metrics.PORT = self.old_port
+        metrics.SOCKET_PATH = self.old_socket_path
         metrics.RUN_ID = self.old_run_id
         metrics.SEQUENCE = self.old_sequence
         metrics.LAST_SAMPLE = self.old_last_sample
@@ -80,17 +95,19 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
         self.doCleanups()
 
     def request(self, path, method="GET", host="10.0.2.100:19532"):
-        request = urllib.request.Request(self.base + path, method=method,
-                                         headers={"Host": host})
+        connection = UnixHTTPConnection(self.socket_path)
         try:
-            response = urllib.request.urlopen(request, timeout=2)
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
-        with response:
+            connection.request(method, path, headers={"Host": host})
+            response = connection.getresponse()
             return response.status, json.loads(response.read())
+        finally:
+            connection.close()
 
     def test_only_fixed_get_routes_and_guest_host_are_served(self):
-        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        self.assertEqual(self.server.address_family, socket.AF_UNIX)
+        info = os.lstat(self.socket_path)
+        self.assertTrue(stat.S_ISSOCK(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
         status, data = self.request("/metrics")
         self.assertEqual(status, 200)
         self.assertEqual(set(data), {
@@ -128,12 +145,16 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
                 },
             })
 
-        request = urllib.request.Request(self.base + "/history?n=60",
-                                         headers={"Host": "10.0.2.100:19532"})
-        with urllib.request.urlopen(request, timeout=2) as response:
+        connection = UnixHTTPConnection(self.socket_path)
+        try:
+            connection.request("GET", "/history?n=60",
+                               headers={"Host": "10.0.2.100:19532"})
+            response = connection.getresponse()
             body = response.read()
             self.assertEqual(response.status, 200)
-            self.assertEqual(response.headers.get("Content-Length"), str(len(body)))
+            self.assertEqual(response.getheader("Content-Length"), str(len(body)))
+        finally:
+            connection.close()
         self.assertGreater(len(body), metrics.MAX_RESPONSE,
                            "a valid 60-row history can exceed the unchanged metrics budget")
         self.assertLessEqual(len(body), metrics.MAX_HISTORY_RESPONSE)
@@ -154,12 +175,15 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(data, {"source": "host", "unavailable": True})
 
-    def test_listener_port_override_is_bounded_for_profile_instances(self):
-        self.assertEqual(metrics.configured_port(None), metrics.DEFAULT_PORT)
-        self.assertEqual(metrics.configured_port("23456"), 23456)
-        for value in ("", "80", "0", "65536", "+23456", " 23456", "２３４５６"):
+    def test_unix_endpoint_path_is_normalized_and_bounded(self):
+        self.assertEqual(metrics.configured_socket_path(None), metrics.DEFAULT_SOCKET)
+        self.assertEqual(metrics.configured_socket_path("/run/profile/metrics.sock"),
+                         pathlib.Path("/run/profile/metrics.sock"))
+        for value in ("", "/", "relative.sock", "/run/../tmp/metrics.sock",
+                      "/" + "a" * 101, "/run/profile,other.sock",
+                      "/run/profile metrics.sock"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                metrics.configured_port(value)
+                metrics.configured_socket_path(value)
 
     def test_writes_and_arbitrary_paths_are_rejected(self):
         status, data = self.request("/metrics", method="POST")
@@ -168,23 +192,19 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
         self.assertEqual(self.request("/anything")[0], 404)
 
     def test_shutdown_releases_port_for_immediate_rebind(self):
-        port = self.server.server_address[1]
         self.assertEqual(self.request("/metrics")[0], 200)
         old_server, old_thread = self.server, self.thread
         self._stop_server(old_server, old_thread)
         self.server = self.thread = None
 
-        metrics.PORT = port
-        rebound, rebound_thread = self._start_server()
+        self.assertFalse(self.socket_path.exists())
+        rebound, rebound_thread = self._start_server(self.socket_path)
         self.server, self.thread = rebound, rebound_thread
-        self.base = f"http://127.0.0.1:{port}"
         self.assertEqual(self.request("/metrics")[0], 200)
 
     def test_live_listener_rejects_second_bind_and_remains_responsive(self):
-        address = self.server.server_address
-        metrics.PORT = address[1]
         with self.assertRaises(OSError) as raised:
-            metrics.LoopbackServer()
+            metrics.UnixMetricsServer(self.socket_path)
         self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
         self.assertEqual(self.request("/metrics")[0], 200)
 
@@ -269,12 +289,16 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
         })
 
         metrics.sample = self.old_sample
-        with urllib.request.urlopen(urllib.request.Request(
-                self.base + "/metrics", headers={"Host": "10.0.2.100:19532"}), timeout=2) as response:
-            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+        connection = UnixHTTPConnection(self.socket_path)
+        try:
+            connection.request("GET", "/metrics", headers={"Host": "10.0.2.100:19532"})
+            response = connection.getresponse()
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
             body = response.read()
-            self.assertEqual(response.headers.get("Content-Length"), str(len(body)))
+            self.assertEqual(response.getheader("Content-Length"), str(len(body)))
             self.assertEqual(json.loads(body), payload)
+        finally:
+            connection.close()
         status, history = self.request("/history?n=60")
         self.assertEqual(status, 200)
         self.assertEqual(history, [metrics.HISTORY[0]["history"]])

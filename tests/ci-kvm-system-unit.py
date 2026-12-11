@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-import base64
+import atexit
 import contextlib
 import grp
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,6 +25,13 @@ import time
 import traceback
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+_STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
+    "ci_vm_stage_reporting", REPO / "lib/vm/vm-stage-reporting.py")
+if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
+    raise RuntimeError("shared VM stage reporter is unavailable")
+STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
+_STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
+Stage = STAGE_REPORTING.Stage
 _WORKSPACE_MODULE_SPEC = importlib.util.spec_from_file_location(
     "system_vm_workspace", REPO / "lib/vm/system-vm-workspace.py")
 if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
@@ -31,16 +39,31 @@ if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
 WORKSPACE_MODULE = importlib.util.module_from_spec(_WORKSPACE_MODULE_SPEC)
 sys.modules[_WORKSPACE_MODULE_SPEC.name] = WORKSPACE_MODULE
 _WORKSPACE_MODULE_SPEC.loader.exec_module(WORKSPACE_MODULE)
+_SYSTEM_UNIT_HELPER_SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_system_unit_helper", REPO / "tests/ci-kvm-system-unit-helper.py")
+if _SYSTEM_UNIT_HELPER_SPEC is None or _SYSTEM_UNIT_HELPER_SPEC.loader is None:
+    raise RuntimeError("could not load the checked-in system-unit helper")
+SYSTEM_UNIT_HELPER = importlib.util.module_from_spec(_SYSTEM_UNIT_HELPER_SPEC)
+_SYSTEM_UNIT_HELPER_SPEC.loader.exec_module(SYSTEM_UNIT_HELPER)
 CI_INSTALL_PREFIX = pathlib.Path("/srv/little-mester-ci")
 CI_INSTALL_PARENT = CI_INSTALL_PREFIX / "v3"
 UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
 WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
+DIAGNOSTIC_RUNTIME_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
+METRICS_SOCKET_PATH = "/run/little-mester-vm-metrics/metrics.sock"
 PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm.py": ("lib/vm/system-vm.py", 0o644),
+    "/usr/lib/little-mester-vm/cloud-init-status.py":
+        ("lib/vm/cloud-init-status.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-instance.py": ("lib/vm/vm-instance.py", 0o644),
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
         ("lib/vm/system-vm-workspace.py", 0o644),
+    "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
+    "/usr/lib/little-mester-vm/profile-control-core.py":
+        ("lib/vm/profile-control-core.py", 0o644),
     "/usr/lib/little-mester-vm/parent-qemu.py": ("lib/vm/parent-qemu.py", 0o644),
     "/usr/lib/little-mester-vm/guest-bootstrap.py": ("lib/vm/guest-bootstrap.py", 0o644),
     "/usr/lib/little-mester-vm/guest-opencode-preferences.py":
@@ -74,7 +97,36 @@ PINNED_INSTALL_ASSETS = {
         ("agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts", 0o644),
     "/etc/sudoers.d/little-mester-vm": ("sudoers/little-mester-vm", 0o440),
 }
-PINNED_SOURCE_PATHS = frozenset(source for source, _mode in PINNED_INSTALL_ASSETS.values())
+PROFILE_CONTROL_INSTALL_ASSETS = {
+    "/usr/libexec/little-mester-vm/profile-control":
+        ("lib/vm/profile-control.py", 0o755),
+    "/usr/libexec/little-mester-vm/profile-control-core.py":
+        ("lib/vm/profile-control-core.py", 0o644),
+    "/usr/lib/little-mester-vm/profile-virtiofs-root.json":
+        ("lib/vm/profile-virtiofs-root.json", 0o644),
+    "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
+    "/etc/sudoers.d/little-mester-vm-profile-control":
+        ("sudoers/little-mester-vm-profile-control", 0o440),
+    "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-proxy.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-workspace.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf", 0o644),
+    "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf":
+        ("systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf", 0o644),
+    "/usr/lib/tmpfiles.d/little-mester-vm-control.conf":
+        ("systemd-tmpfiles/little-mester-vm-control.conf", 0o644),
+}
+CI_SUDOERS_PATHS = frozenset({
+    "/etc/sudoers.d/little-mester-vm",
+    "/etc/sudoers.d/little-mester-vm-profile-control",
+})
+PINNED_SOURCE_PATHS = (
+    frozenset(source for source, _mode in PINNED_INSTALL_ASSETS.values())
+    | frozenset(source for source, _mode in PROFILE_CONTROL_INSTALL_ASSETS.values())
+)
 FIXED_FILES = (
     "/etc/systemd/system/little-mester-vm.service",
     "/etc/systemd/system/little-mester-vm-proxy.service",
@@ -100,30 +152,144 @@ FIXED_GROUPS = ("lm-vm", "lm-vm-proxy", "lm-vm-control")
 PROTECTED_PREFLIGHT_PATH = "/etc/sudoers.d/little-mester-vm"
 DIAGNOSTIC_CAPTURE_LIMIT = 256 * 1024
 DIAGNOSTIC_OUTPUT_LIMIT = 24 * 1024
-PROTECTED_PREFLIGHT_CHECK = (
-    "import os, sys\n"
-    "try:\n"
-    "    os.lstat(sys.argv[1])\n"
-    "except FileNotFoundError:\n"
-    "    raise SystemExit(1)\n"
-    "except OSError:\n"
-    "    raise SystemExit(2)\n"
-)
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_SYSTEM_UNIT_HELPER_SOURCE = REPO / "tests/ci-kvm-system-unit-helper.py"
+_SYSTEM_UNIT_HELPER_INSTALLED: pathlib.Path | None = None
 
 
 def run(argv: list[str], *, timeout: int = 30, check: bool = True,
-        capture: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(
-        argv, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        text=True, timeout=timeout, check=False,
-    )
+        capture: bool = True, env: dict[str, str] | None = None,
+        stream: bool | None = None, reporter=None, stage: Stage | None = None,
+        progress_interval: float = 0, progress=None) -> subprocess.CompletedProcess:
+    result = STAGE_REPORTING.run_process(
+        argv, timeout=timeout, capture=capture,
+        stream=(not capture if stream is None else stream), output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
+        reporter=reporter, stage=stage, operation=pathlib.Path(argv[0]).name,
+        progress_interval=progress_interval, progress=progress, env=env)
+    if isinstance(result.stdout, bytes):
+        result.stdout = result.stdout.decode("utf-8", "replace")
+    if isinstance(result.stderr, bytes):
+        result.stderr = result.stderr.decode("utf-8", "replace")
+    if capture and result.output_truncated:
+        raise RuntimeError(f"command output exceeded the fixed {DIAGNOSTIC_CAPTURE_LIMIT}-byte bound")
     if check and result.returncode:
-        detail = (result.stderr or "").strip()[-1200:]
+        detail = STAGE_REPORTING.sanitize_output(result.stderr, limit=1200)
         raise RuntimeError(f"command failed ({result.returncode}): {argv[0]} {detail}")
     return result
+
+
+def _remove_system_unit_helper() -> None:
+    global _SYSTEM_UNIT_HELPER_INSTALLED
+    path = _SYSTEM_UNIT_HELPER_INSTALLED
+    _SYSTEM_UNIT_HELPER_INSTALLED = None
+    if path is not None:
+        subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(path)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+
+
+def _system_unit_helper_path() -> pathlib.Path:
+    global _SYSTEM_UNIT_HELPER_INSTALLED
+    if _SYSTEM_UNIT_HELPER_INSTALLED is not None:
+        return _SYSTEM_UNIT_HELPER_INSTALLED
+    source = _SYSTEM_UNIT_HELPER_SOURCE
+    source_info = os.lstat(source)
+    if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+            or source_info.st_size > 512 * 1024):
+        raise RuntimeError("checked-in system-unit helper has unsafe source metadata")
+    source_bytes = source.read_bytes()
+    if len(source_bytes) != source_info.st_size:
+        raise RuntimeError("checked-in system-unit helper changed while it was read")
+    digest = hashlib.sha256(source_bytes).hexdigest()
+    run_info = os.lstat("/run")
+    if (not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid != 0
+            or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        raise RuntimeError("root-owned helper installation directory is not protected")
+    destination = pathlib.Path(
+        f"/run/lm-ci-system-unit-helper-{os.getpid()}-{secrets.token_hex(16)}.py")
+    installed = False
+    try:
+        install = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
+             "-m", "0555", "--", str(source), str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=10, check=False)
+        if install.returncode:
+            raise RuntimeError("could not install the protected checked-in system-unit helper")
+        installed = True
+        metadata = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%h:%F",
+             "--", str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+        checksum = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/sha256sum", "--", str(destination)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=5, check=False)
+        if (metadata.returncode or metadata.stdout.strip() != "0:0:555:1:regular file"
+                or checksum.returncode or checksum.stdout.split(maxsplit=1)[0] != digest
+                or source.read_bytes() != source_bytes):
+            raise RuntimeError("privileged system-unit helper failed protected identity verification")
+        _SYSTEM_UNIT_HELPER_INSTALLED = destination
+        atexit.register(_remove_system_unit_helper)
+        return destination
+    except BaseException:
+        if installed:
+            subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unlink", "--", str(destination)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+        raise
+
+
+def _run_system_unit_helper(operation: str, request: dict[str, object] | None = None,
+                            *, timeout: int = 30) -> subprocess.CompletedProcess:
+    payload = b"" if request is None else json.dumps(
+        request, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 1024 * 1024:
+        raise ValueError("system-unit helper data exceeds its fixed request bound")
+    command = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+               str(_system_unit_helper_path()), operation]
+    if request is None:
+        return subprocess.run(command, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, check=False)
+    return subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=timeout, check=False)
+
+
+def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
+    """Inspect protected path metadata with a fixed read-only root probe."""
+    result = _run_system_unit_helper("path-lstat", {"path": str(path)}, timeout=10)
+    if result.returncode == 3:
+        return None
+    if result.returncode != 0:
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
+        raise RuntimeError(f"privileged path inspection failed for {pathlib.Path(path).name}: "
+                           f"{detail}")
+    try:
+        info = json.loads(result.stdout)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("privileged path inspection returned malformed metadata") from error
+    fields = {"mode", "uid", "gid", "nlink", "size", "device", "inode"}
+    require(isinstance(info, dict) and set(info) == fields
+            and all(type(value) is int for value in info.values()),
+            "privileged path inspection returned an unsupported metadata record")
+    return info
+
+
+def protected_file_bytes(path: pathlib.Path | str, *, limit: int) -> bytes:
+    """Read one bounded protected regular file without following its final path."""
+    require(type(limit) is int and 0 < limit <= 2 * 1024 * 1024,
+            "protected file read limit is outside its fixed bound")
+    result = _run_system_unit_helper(
+        "protected-read", {"path": str(path), "limit": limit}, timeout=10)
+    if result.returncode:
+        detail = (result.stderr.decode("utf-8", "replace")
+                  if isinstance(result.stderr, bytes) else result.stderr or "").strip()
+        raise RuntimeError(f"privileged bounded read failed for {pathlib.Path(path).name}: {detail}")
+    require(len(result.stdout) <= limit, "privileged protected-file read exceeded its fixed bound")
+    return result.stdout
 
 
 def _bounded_process_evidence(result: subprocess.CompletedProcess) -> dict[str, object]:
@@ -262,7 +428,7 @@ def hosted_runner_guard() -> None:
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "runner is not GitHub-hosted; refusing system installation")
     require(os.environ.get("RUNNER_OS") == "Linux" and os.environ.get("RUNNER_ARCH") == "X64",
-            "runner is not the ubuntu-24.04 Linux x64 hosted KVM job")
+            "runner is not the ubuntu-26.04 Linux x64 hosted KVM job")
     require(os.environ.get("GITHUB_WORKSPACE") == str(REPO),
             "checkout path differs from this script's repository")
     sha = os.environ.get("GITHUB_SHA", "")
@@ -286,15 +452,11 @@ def fixed_name_preflight(*, paths: tuple[str, ...] = FIXED_FILES,
     for raw in paths:
         path = pathlib.Path(raw)
         if raw == PROTECTED_PREFLIGHT_PATH:
-            result = subprocess.run(
-                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                 PROTECTED_PREFLIGHT_CHECK, PROTECTED_PREFLIGHT_PATH],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=5, check=False,
-            )
-            require(result.returncode in (0, 1),
-                    f"unable to safely inspect fixed system VM path: {raw}")
-            require(result.returncode == 1,
+            try:
+                info = protected_path_lstat(path)
+            except RuntimeError as error:
+                raise RuntimeError(f"unable to safely inspect fixed system VM path: {raw}") from error
+            require(info is None,
                     f"preserving pre-existing fixed system VM path: {raw}")
             continue
         require(not path.exists() and not path.is_symlink(),
@@ -363,11 +525,11 @@ def has_valid_start_marker(sha: str) -> bool:
     return True
 
 
-def service_state(unit: str) -> dict[str, str]:
+def service_state(unit: str, *, timeout: int = 30) -> dict[str, str]:
     result = run(["/usr/bin/systemctl", "show", "--no-pager",
                   "--property=LoadState", "--property=ActiveState",
                   "--property=SubState", "--property=MainPID",
-                  "--property=Result", "--property=TimeoutStopUSec", unit])
+                  "--property=Result", "--property=TimeoutStopUSec", unit], timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
@@ -389,64 +551,26 @@ def fixed_disk_identity() -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def bounded_diagnostic_command(argv: list[str]) -> tuple[int, str, bool]:
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-    assert process.stdout is not None
-    fd = process.stdout.fileno()
-    os.set_blocking(fd, False)
-    poller = select.poll()
-    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    deadline = time.monotonic() + 5
-    output = bytearray()
-    truncated = False
+def bounded_diagnostic_command(argv: list[str], *,
+                               input_data: bytes | None = None,
+                               timeout: float = 5) -> tuple[int, str, bool]:
+    if type(timeout) not in (int, float) or not 0 < timeout <= 20:
+        raise ValueError("diagnostic command timeout is outside its fixed bound")
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                truncated = True
-                process.kill()
-                break
-            events = poller.poll(max(1, min(100, int(remaining * 1000))))
-            if events:
-                chunk = os.read(fd, min(8192, DIAGNOSTIC_CAPTURE_LIMIT + 1 - len(output)))
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if len(output) > DIAGNOSTIC_CAPTURE_LIMIT:
-                    del output[DIAGNOSTIC_CAPTURE_LIMIT:]
-                    truncated = True
-                    process.kill()
-                    break
-            elif process.poll() is not None:
-                break
-        try:
-            return_code = process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            return_code = process.wait(timeout=1)
-    finally:
-        process.stdout.close()
-    return return_code, output.decode("utf-8", errors="replace"), truncated
+        result = STAGE_REPORTING.run_process(
+            argv, timeout=timeout, capture=True, output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
+            kill_on_output_limit=True, merge_stderr=True, input_data=input_data)
+        output = result.stdout or b""
+        return result.returncode, output.decode("utf-8", errors="replace"), result.output_truncated
+    except subprocess.TimeoutExpired as error:
+        output = error.output or b""
+        if isinstance(output, str):
+            output = output.encode("utf-8", "replace")
+        return -9, output.decode("utf-8", errors="replace"), True
 
 
 def sanitize_diagnostic_output(value: str) -> str:
-    redactions = (
-        (re.compile(r"-----BEGIN [^\r\n]*PRIVATE KEY-----.*?-----END [^\r\n]*PRIVATE KEY-----",
-                    re.DOTALL), "[REDACTED PRIVATE KEY BLOCK]"),
-        (re.compile(r"-----BEGIN [^\r\n]*PRIVATE KEY-----.*\Z", re.DOTALL),
-         "[REDACTED INCOMPLETE PRIVATE KEY BLOCK]"),
-        (re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
-        (re.compile(r"(?im)\b(password|passwd|token|secret|authorization|api[_-]?key)"
-                    r"\b(\s*[=:]\s*)(?:\".*?\"|'.*?'|[^\r\n,;]*)", re.DOTALL),
-         r"\1\2[REDACTED]"),
-        (re.compile(r"(?i)\bBearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
-        (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b"),
-         "[REDACTED TOKEN]"),
-    )
-    for pattern, replacement in redactions:
-        value = pattern.sub(replacement, value)
-    return value.encode("utf-8")[-DIAGNOSTIC_OUTPUT_LIMIT:].decode("utf-8", errors="ignore")
+    return STAGE_REPORTING.sanitize_output(value, limit=DIAGNOSTIC_OUTPUT_LIMIT)
 
 
 def report_startup_diagnostics() -> None:
@@ -454,7 +578,8 @@ def report_startup_diagnostics() -> None:
     properties = (
         "LoadState,ActiveState,SubState,Result,MainPID,ControlPID,ExecMainCode,"
         "ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,TimeoutStartUSec,"
-        "TimeoutStopUSec,ExecStartPre,ExecStart,ExecStartPost,ExecStop"
+        "TimeoutStopUSec,ExecStartPre,ExecStart,ExecStartPost,ExecStop,User,Group,"
+        "RuntimeDirectory,RuntimeDirectoryMode,ReadWritePaths,RestrictAddressFamilies"
     )
     commands = (
         ("unit-properties", ["/usr/bin/systemctl", "show", "--no-pager",
@@ -465,11 +590,21 @@ def report_startup_diagnostics() -> None:
         ("unit-and-guest-journal", ["/usr/bin/journalctl", "--no-pager", "-b",
           "-u", UNIT, "-u", PROXY_UNIT, "-u", WORKSPACE_UNIT, "-u", METRICS_UNIT,
           "-n", "120", "-o", "short-iso"]),
+        # Root-only metadata inspection is diagnostic evidence, not an
+        # acceptance shortcut; production ExecStartPost remains the socket gate.
+        ("metrics-socket-ancestry", None),
     )
     print("production_unit_failure_diagnostics=BEGIN", flush=True)
     for label, argv in commands:
         try:
-            return_code, output, truncated = bounded_diagnostic_command(argv)
+            if argv is None:
+                result = _run_system_unit_helper(
+                    "path-metadata", {"path": METRICS_SOCKET_PATH}, timeout=10)
+                return_code = result.returncode
+                output = result.stdout.decode("utf-8", "replace")
+                truncated = len(result.stdout) > DIAGNOSTIC_CAPTURE_LIMIT
+            else:
+                return_code, output, truncated = bounded_diagnostic_command(argv)
             output = sanitize_diagnostic_output(output)
             suffix = " truncated=true" if truncated else ""
             print(f"--- {label} exit={return_code}{suffix} ---", flush=True)
@@ -505,12 +640,32 @@ def assert_stopped(*, vm_result: str | None = None) -> None:
     print("production_unit_stopped=PASS")
 
 
-def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True):
+def _fixed_unit_progress(_elapsed: float) -> dict[str, object]:
+    fields: dict[str, object] = {"phase": "systemd-lifecycle"}
+    for key, unit_name in (("vm_state", UNIT), ("proxy_state", PROXY_UNIT),
+                           ("workspace_state", WORKSPACE_UNIT),
+                           ("metrics_state", METRICS_UNIT)):
+        try:
+            state = service_state(unit_name, timeout=2)
+            fields[key] = (state.get("ActiveState", "unknown") + "/"
+                           + state.get("SubState", "unknown"))
+            if key == "vm_state":
+                fields["main_pid"] = int(state.get("MainPID", "0"))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            fields[key] = "unavailable"
+    return fields
+
+
+def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool = True,
+               reporter=None, stage: Stage | None = None,
+               progress=None) -> subprocess.CompletedProcess:
     # The installer adds the runner to lm-vm-control. sg supplies that group to
     # this fresh process; it does not alter the runner account's persisted groups.
     return run(["/usr/bin/sg", "lm-vm-control", "-c",
                 f"{root}/lab-vm system {operation}"], timeout=timeout,
-               capture=False, check=check)
+               capture=False, check=check, reporter=reporter, stage=stage,
+               progress_interval=15 if reporter is not None else 0,
+               progress=_fixed_unit_progress if progress is None else progress)
 
 
 def invoke_verified_cleanup(sha: str) -> None:
@@ -520,13 +675,17 @@ def invoke_verified_cleanup(sha: str) -> None:
     run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=90, capture=False)
 
 
-def invoke_shared_acceptance(sha: str) -> None:
+def invoke_shared_acceptance(sha: str, *, reporter=None) -> None:
     """Run the exact installed owner-facing acceptance command."""
     installed = CI_INSTALL_PARENT / sha / "tools/vm-owner-acceptance"
     args = [str(installed), "--system-vm", "accept", "--approve-system-vm-lifecycle",
             "--sha", sha, "--repo", str(REPO), "--prefix", str(CI_INSTALL_PREFIX)]
     command = " ".join(shlex.quote(value) for value in args)
-    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60, capture=False)
+    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45 * 60,
+        capture=False, reporter=reporter,
+        stage=Stage.ACCEPTANCE_CHECKS if reporter is not None else None,
+        progress_interval=15 if reporter is not None else 0,
+        progress=_fixed_unit_progress if reporter is not None else None)
 
 
 def verify_workspace_startup_post() -> None:
@@ -538,10 +697,16 @@ def verify_workspace_startup_post() -> None:
     require(properties.get("ActiveState") == "active" and properties.get("SubState") == "running",
             "production workspace service is not active after VM acceptance")
     post = properties.get("ExecStartPost", "")
-    require("socket-permissions" in post and "code=exited" in post
+    unit_text = (REPO / "systemd/little-mester-vm-workspace.service").read_text(
+        encoding="utf-8")
+    matches = re.findall(r"^ExecStartPost=(.*)$", unit_text, flags=re.MULTILINE)
+    require(len(matches) == 1, "production workspace unit has no unique ExecStartPost")
+    expected_post = shlex.split(matches[0])
+    require(bool(expected_post) and "argv[]=" + " ".join(expected_post) in post
+            and "code=exited" in post
             and re.search(r"\bstatus=0(?:/|\s|;|})", post) is not None,
             "production workspace ExecStartPost did not complete socket readiness successfully")
-    print("production_workspace_exec_start_post=PASS socket_metadata=owner-normalized")
+    print("production_workspace_exec_start_post=PASS production_readiness=verified")
 
 
 def disposable_workspace_path() -> pathlib.Path:
@@ -706,7 +871,7 @@ def _run_transient_bind_case(argv: list[str], *, unit_name: str, source: pathlib
                     "LoadState": "loaded",
                     "User": pwd.getpwuid(os.getuid()).pw_name,
                     "Group": grp.getgrgid(os.getgid()).gr_name,
-                    "SupplementaryGroups": "lm-vm-control",
+                    "SupplementaryGroups": "",
                     "RuntimeDirectory": "little-mester-vm-workspace little-mester-vm-workspace-share",
                     "RuntimeDirectoryMode": "0750",
                     "RuntimeDirectoryPreserve": "no",
@@ -757,7 +922,7 @@ def report_workspace_unit_configuration() -> None:
         "FragmentPath,DropInPaths,Type,User,Group,SupplementaryGroups,RuntimeDirectory,"
         "RuntimeDirectoryMode,RuntimeDirectoryPreserve,UMask,ExecStart,ExecStartPost,Restart,"
         "KillMode,TimeoutStartUSec,TimeoutStopUSec,NoNewPrivileges,NoExecPaths,ExecPaths,"
-        "PrivateTmp,ProtectHome,ProtectSystem,ProtectControlGroups,BindPaths,ReadWritePaths,"
+        "PrivateTmp,ProtectHome,ProtectSystem,ProtectControlGroups,BindPaths,BindReadOnlyPaths,ReadWritePaths,"
         "PartOf,Before,After,Requires,BindsTo"
     )
     result = run(["/usr/bin/systemctl", "show", "--no-pager",
@@ -812,41 +977,7 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
             "destination_before_start": _host_path_evidence(destination),
             "destination_lifecycle": "transient systemd RuntimeDirectory; no preserve",
         }, sort_keys=True, separators=(",", ":")), flush=True)
-        code = textwrap.dedent("""\
-            import errno, json, os, pathlib, sys, time
-            identity = {'uid': os.getuid(), 'euid': os.geteuid(), 'gid': os.getgid(),
-                        'egid': os.getegid(), 'groups': os.getgroups()}
-            try:
-                os.stat(sys.argv[6])
-                home_hidden = False
-            except OSError as error:
-                home_hidden = error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT)
-            target = pathlib.Path(sys.argv[1])
-            item = target / sys.argv[2]
-            source_stat = os.stat(target, follow_symlinks=False)
-            mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
-            exact = any((lambda fields: len(fields) > 4 and
-                         fields[4].replace('\\\\040', ' ') == str(target))(line.split())
-                        for line in mounts)
-            evidence = {
-                'device': source_stat.st_dev, 'inode': source_stat.st_ino,
-                'uid': source_stat.st_uid, 'gid': source_stat.st_gid,
-                'mode': source_stat.st_mode & 0o777, 'exact_mountpoint': exact,
-                'marker_matches': item.read_bytes() == sys.argv[5].encode(),
-                'unrelated_home_hidden': home_hidden,
-                'identity_matches': identity['euid'] == int(sys.argv[7])
-                    and identity['egid'] == int(sys.argv[8])
-                    and int(sys.argv[9]) in identity['groups'],
-            }
-            print('WORKSPACE_BIND_REPRO_IDENTITY ' + json.dumps(identity, sort_keys=True), flush=True)
-            print('WORKSPACE_BIND_REPRO_TARGET ' + json.dumps(evidence, sort_keys=True), flush=True)
-            time.sleep(1.5)
-            valid = ((source_stat.st_dev, source_stat.st_ino) ==
-                     (int(sys.argv[3]), int(sys.argv[4])) and exact
-                     and evidence['marker_matches'] and home_hidden
-                     and evidence['identity_matches'])
-            raise SystemExit(0 if valid else 43)
-            """)
+        probe_path = _system_unit_helper_path()
         exec_paths = "/usr/bin /usr/lib -/usr/lib64 -/usr/libexec /lib -/lib64"
         argv = [
             "/usr/bin/sudo", "-n", "/usr/bin/systemd-run", "--wait", "--pipe",
@@ -859,13 +990,12 @@ def _bind_repro_case(*, source: pathlib.Path, source_kind: str,
             "--property=ProtectSystem=strict", "--property=PrivateTmp=yes",
             "--property=NoNewPrivileges=no", "--property=NoExecPaths=/",
             f"--property=ExecPaths={exec_paths}", "--property=ProtectControlGroups=yes",
-            "--property=SupplementaryGroups=lm-vm-control",
             f"--property=ReadWritePaths={' '.join(map(str, runtime_directories))}",
             f"--property=BindPaths={source}:{destination}",
-            "/usr/bin/python3", "-I", "-c", code, str(destination), marker_name,
+            "/usr/bin/python3", "-I", str(probe_path), "workspace-bind-reproduction",
+            str(destination), marker_name,
             str(source_stat.st_dev), str(source_stat.st_ino), marker.decode("ascii"),
             pwd.getpwuid(os.getuid()).pw_dir, str(os.getuid()), str(os.getgid()),
-            str(grp.getgrnam("lm-vm-control").gr_gid),
         ]
         _workspace_bind_checkpoint("before-systemd-run", paths, operation=operation)
         operation = "run-transient-systemd-case"
@@ -1016,7 +1146,11 @@ def run_workspace_bind_reproductions(workspace: pathlib.Path) -> None:
         require(all(outcomes), "real systemd workspace-bind comparison did not match the expected matrix")
         print("workspace_bind_repro_matrix=PASS home/yes=PASS home/tmpfs=PASS "
               "outside-home/yes=PASS outside-home/tmpfs=PASS unrelated_home=HIDDEN", flush=True)
-        run_production_dependency_reproduction(workspace)
+        runtime_root_fixture = _prepare_diagnostic_runtime_root_fixture()
+        try:
+            run_production_dependency_reproduction(workspace)
+        finally:
+            _cleanup_diagnostic_runtime_root_fixture(runtime_root_fixture)
     except BaseException as error:
         primary_error = error
         raise
@@ -1061,18 +1195,15 @@ def classify_namespace_reproduction(state: dict[str, str], diagnostics: str,
     return "INCONCLUSIVE"
 
 
-def expected_quoted_bind_negative_control(config_mismatches: dict, *,
-                                          merged_configuration_matches: bool,
-                                          raw_classification: str,
-                                          start_exit: int) -> bool:
-    """Recognize only the intended malformed-bind, fresh-226 quoted control."""
-    mismatch = config_mismatches.get("BindPaths", {})
-    return (set(config_mismatches) == {"BindPaths"}
-            and mismatch.get("baseline_semantic_match") is True
-            and mismatch.get("candidate_semantic_match") is False
-            and merged_configuration_matches
-            and raw_classification == "REPRODUCED_226_NAMESPACE"
-            and start_exit != 0)
+def expected_quoted_bind_equivalent_control(config_mismatches: dict, *,
+                                           merged_configuration_matches: bool,
+                                           raw_classification: str,
+                                           start_exit: int,
+                                           probe_valid: bool) -> bool:
+    """Recognize systemd's valid quoted spelling only after a healthy bind probe."""
+    return (not config_mismatches and merged_configuration_matches
+            and raw_classification == "NOT_REPRODUCED"
+            and start_exit == 0 and probe_valid)
 
 
 def parse_journal_cursor(output: str, exit_code: int) -> str:
@@ -1089,9 +1220,12 @@ def journal_cursor_command() -> list[str]:
             "--show-cursor", "-n", "0"]
 
 
-def journal_after_cursor_command(cursor: str, unit: str) -> list[str]:
-    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-            f"--after-cursor={cursor}", "-n", "40", "-u", unit]
+def journal_after_cursor_command(cursor: str, unit: str | None = None) -> list[str]:
+    argv = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "-n", "40"]
+    if unit is not None:
+        argv.extend(("-u", unit))
+    return argv
 
 
 def classify_namespace_diagnostic(classification: str, diagnostics: str) -> str:
@@ -1100,14 +1234,6 @@ def classify_namespace_diagnostic(classification: str, diagnostics: str) -> str:
             r"(denied|fail|not permitted).{0,80}(execpaths|execution)", diagnostics):
         return "EXECUTION_FAILURE_INCONCLUSIVE"
     return classification
-
-
-def require_reproduced_control(classification: str) -> None:
-    """Only advance from the standalone control after its expected 226 is proven."""
-    if classification != "REPRODUCED_226_NAMESPACE":
-        raise RuntimeError(
-            "standalone production-template control was not an explicit, "
-            f"configuration-matched 226/NAMESPACE: {classification}")
 
 
 def compare_effective_configuration(baseline: dict[str, str], candidate: dict[str, str],
@@ -1154,12 +1280,8 @@ def compare_effective_configuration(baseline: dict[str, str], candidate: dict[st
 
 
 def bind_paths_semantically_match(value: str, source: str, destination: str) -> bool:
-    """Accept only the observed one-bind, recursive effective systemd serialization.
-
-    The hosted owner experiment reports SOURCE:DESTINATION:rbind.  Do not accept
-    a two-field form until a hosted systemd experiment establishes its meaning.
-    """
-    return WORKSPACE_MODULE.effective_bind_paths_match(value, source, destination)
+    """Accept only one recursive bind with the exact requested endpoints."""
+    return WORKSPACE_MODULE.effective_bind_paths_match(value, [(source, destination)])
 
 
 SYSTEMD_DEPENDENCY_SET_PROPERTIES = frozenset({
@@ -1371,6 +1493,25 @@ def finalize_disposable_units(*, units: tuple[str, ...], stop_units, verify_stop
     daemon_reload()
 
 
+def finalize_disposable_units_after_runtime_capture(*, units: tuple[str, ...],
+                                                     stop_units, verify_stopped,
+                                                     finalize, capture_error: BaseException | None,
+                                                     active_error: BaseException | None,
+                                                     emit) -> str:
+    """Preserve all evidence if exact runtime identities could not be captured."""
+    if capture_error is None:
+        finalize()
+        return "CLEANED"
+    stop_units(units)
+    for name in units:
+        verify_stopped(name)
+    emit("workspace_bind_reproduction_cleanup=PARTIAL units_stopped=true "
+         "runtime_cleanup=SKIPPED evidence_removed=false")
+    if active_error is None:
+        raise capture_error
+    return "EVIDENCE_PRESERVED"
+
+
 def remove_runtime_directories(expected: dict[str, dict[str, int]]) -> None:
     """Preflight exact identities and emptiness before removing any retained path."""
     present = []
@@ -1389,54 +1530,18 @@ def remove_runtime_directories(expected: dict[str, dict[str, int]]) -> None:
         path.rmdir()
 
 
-def runtime_cleanup_script(root: pathlib.Path,
-                           expected: dict[str, dict[str, int]], *, remove: bool = True) -> str:
-    """Generate the exact privileged cleanup script; root is an explicit safety boundary."""
-    require(root.is_absolute(), "runtime cleanup root must be absolute")
-    require(all(pathlib.PurePosixPath(name).name == name and name not in ("", ".", "..")
-                for name in expected), "runtime cleanup identities must be direct children of root")
-    payload = json.dumps(expected, sort_keys=True, separators=(",", ":"))
-    return textwrap.dedent("""\
-        import json, os, pathlib, stat
-        root = pathlib.Path(ROOT)
-        expected = json.loads(EXPECTED)
-        remove = []
-        for relative, identity in expected.items():
-            path = root / relative
-            try:
-                info = os.lstat(path)
-            except FileNotFoundError:
-                continue
-            actual = {'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid,
-                      'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or actual != identity):
-                raise SystemExit('preserving changed or foreign runtime directory identity mismatch')
-            if any(path.iterdir()):
-                raise SystemExit('preserving non-empty runtime directory')
-            remove.append(path)
-        REMOVE_PATHS
-        """).replace("ROOT", repr(str(root))).replace(
-            "EXPECTED", repr(payload)).replace(
-                "REMOVE_PATHS", "for path in remove:\n    path.rmdir()" if remove else "pass")
-
-
-def runtime_directory_preflight_script(root: pathlib.Path,
-                                       expected: dict[str, dict[str, int]]) -> str:
-    return runtime_cleanup_script(root, expected, remove=False)
-
-
 def production_workspace_reproduction_config(template: str, *, user: str, group: str,
                                                vm_unit: str, workspace: pathlib.Path,
                                                destination: str) -> tuple[str, str]:
     """Render the disposable service from production template plus its generated drop-in."""
     substitutions = (
-        ("ExecStart=+/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
+        ("ExecStart=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py locked-service workspace --owner=@LM_VM_OWNER@",
          f"ExecStart={workspace_bind_probe_exec(workspace, destination)}"),
-        ("@LM_VM_OWNER@", user), ("@LM_VM_OWNER_GROUP@", group),
+        ("Type=notify\nNotifyAccess=all\nPrivateNetwork=no\nGroup=lm-vm-control",
+         f"Type=exec\nUser={user}\nGroup={group}\nPrivateNetwork=no"),
         ("PartOf=little-mester-vm.service", f"PartOf={vm_unit}"),
         ("Before=little-mester-vm.service", f"Before={vm_unit}"),
-        ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py socket-permissions",
+        ("ExecStartPost=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py default-ready",
          "ExecStartPost=/usr/bin/true"),
     )
     for original, replacement in substitutions:
@@ -1466,60 +1571,12 @@ def unit_executable_from_text(unit_text: str, property_name: str) -> str:
 
 
 def workspace_bind_probe_exec(workspace: pathlib.Path, destination: str) -> str:
-    """Build a disposable in-namespace probe as one systemd-quoted argv item."""
+    """Call the protected checked-in probe as one systemd-quoted argv."""
+    helper = _system_unit_helper_path()
     home = pwd.getpwuid(os.getuid()).pw_dir
-    try:
-        group_gid = grp.getgrnam("lm-vm-control").gr_gid
-    except KeyError:
-        # Local unit tests do not install the CI-only control group. The hosted
-        # reproduction requires it through the production unit properties.
-        group_gid = os.getgid()
-    probe = textwrap.dedent(f"""\
-        import errno, json, os, pathlib, sys, time
-        target = pathlib.Path({destination!r})
-        unrelated_home = pathlib.Path({home!r})
-        expected_uid, expected_gid, expected_group = {os.getuid()}, {os.getgid()}, {group_gid}
-        target_info = os.stat(target, follow_symlinks=False)
-        mounts = pathlib.Path('/proc/self/mountinfo').read_text().splitlines()
-        mountpoints = set()
-        for line in mounts:
-            fields = line.split()
-            if len(fields) > 4:
-                point = fields[4]
-                for sequence, character in ((chr(92) + '040', ' '),
-                                            (chr(92) + '011', chr(9)),
-                                            (chr(92) + '012', chr(10)),
-                                            (chr(92) + '134', chr(92))):
-                    point = point.replace(sequence, character)
-                mountpoints.add(point)
-        try:
-            os.stat(unrelated_home)
-            home_hidden = False
-        except OSError as error:
-            home_hidden = error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT)
-        identity = {{'uid': os.getuid(), 'euid': os.geteuid(), 'gid': os.getgid(),
-                    'egid': os.getegid(), 'groups': os.getgroups()}}
-        evidence = {{
-            'source': {{'path': {str(workspace)!r}}},
-            'target': {{'device': target_info.st_dev, 'inode': target_info.st_ino,
-                        'uid': target_info.st_uid, 'gid': target_info.st_gid}},
-            'exact_destination_mountpoint': str(target) in mountpoints,
-            'unrelated_home_hidden': home_hidden,
-            'service_identity_matches': identity['euid'] == expected_uid
-                and identity['egid'] == expected_gid and expected_group in identity['groups'],
-        }}
-        print('WORKSPACE_FILE_BIND_PROBE ' + json.dumps(
-            {{'identity': identity, 'evidence': evidence}}, sort_keys=True), flush=True)
-        # Home visibility is policy-dependent: production/quote controls require
-        # it hidden, while the one-variable ProtectHome=no case expects visible.
-        valid = all((evidence['exact_destination_mountpoint'],
-                     evidence['service_identity_matches']))
-        if not valid:
-            raise SystemExit(43)
-        time.sleep(90)
-    """)
-    encoded = base64.b64encode(probe.encode("utf-8")).decode("ascii")
-    return f"/usr/bin/python3 -I -c 'import base64;exec(base64.b64decode(\"{encoded}\"))'"
+    argv = ["/usr/bin/python3", "-I", str(helper), "workspace-bind-probe",
+            destination, home, str(workspace), str(os.getuid()), str(os.getgid())]
+    return shlex.join(argv)
 
 
 def workspace_bind_probe_evidence(journal: str) -> dict | None:
@@ -1639,7 +1696,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
     destination = "/run/little-mester-vm-workspace-share"
     user = pwd.getpwuid(os.getuid()).pw_name
     group = grp.getgrgid(os.getgid()).gr_name
-    runtime_paths = ("/run/little-mester-vm-workspace", destination, "/run/little-mester-vm")
+    runtime_paths = ("/run/little-mester-vm-workspace", destination,
+                     "/run/little-mester-vm-workspace-staging", "/run/little-mester-vm")
+    # The workspace service unit is authoritative for these three retained paths;
+    # the fourth belongs to the parent VM unit and is not part of this lifecycle.
+    workspace_runtime_paths = runtime_paths[:3]
     for raw in runtime_paths:
         path = pathlib.Path(raw)
         require(not path.exists() and not path.is_symlink(),
@@ -1692,94 +1753,22 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
     for label, name in variant_units.items():
         dropins[f"{name}.d/20-workspace.conf"] = workspace_dropin
         dropins[f"{name}.d/30-{label}.conf"] = variant_dropins[label]
-    payload = json.dumps({"units": units, "dropins": dropins},
-                         sort_keys=True, separators=(",", ":"))
-    writer = textwrap.dedent("""\
-        import json, os, pathlib, stat, sys
-        root = pathlib.Path('/run/systemd/system')
-        payload = json.loads(sys.stdin.read())
-        units, dropins = payload['units'], payload['dropins']
-        if not root.is_dir():
-            raise SystemExit('system unit directory unavailable')
-        created = []
-        created_dirs = []
-        try:
-            for name, text in units.items():
-                if not name.startswith('lm-vm-workspace-repro-') or '/' in name:
-                    raise SystemExit('invalid disposable unit name')
-                path = root / name
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                created.append((path, text.encode()))
-                try:
-                    data = memoryview(text.encode())
-                    while data:
-                        written = os.write(fd, data)
-                        if written <= 0:
-                            raise OSError('unit file write made no progress')
-                        data = data[written:]
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            for relative, text in dropins.items():
-                parts = pathlib.PurePosixPath(relative).parts
-                if (len(parts) != 2 or not parts[0].startswith('lm-vm-workspace-repro-')
-                        or not parts[0].endswith('.service.d')
-                        or not (parts[1] == '20-workspace.conf'
-                                or parts[1].startswith('30-') and parts[1].endswith('.conf'))):
-                    raise SystemExit('invalid disposable unit drop-in path')
-                directory = root / parts[0]
-                if directory not in created_dirs:
-                    directory.mkdir(mode=0o755)
-                    created_dirs.append(directory)
-                path = directory / parts[1]
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                created.append((path, text.encode()))
-                try:
-                    data = memoryview(text.encode())
-                    while data:
-                        written = os.write(fd, data)
-                        if written <= 0:
-                            raise OSError('drop-in write made no progress')
-                        data = data[written:]
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        except BaseException:
-            for path, expected in reversed(created):
-                try:
-                    info = os.lstat(path)
-                    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                        continue
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                    try:
-                        actual = os.read(fd, len(expected) + 1)
-                    finally:
-                        os.close(fd)
-                    if actual == expected:
-                        path.unlink()
-                except OSError:
-                    pass
-            for directory in reversed(created_dirs):
-                try:
-                    directory.rmdir()
-                except OSError:
-                    pass
-            raise
-        """)
-    create = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", writer],
-                            input=payload, text=True, capture_output=True,
-                            timeout=10, check=False)
-    require(create.returncode == 0, "could not safely install disposable systemd reproduction units")
-    cleanup_authorized = False
+    payload = {"units": units, "dropins": dropins}
+    create = _run_system_unit_helper("write-units", payload, timeout=10)
+    require(create.returncode == 0,
+            "could not safely install disposable systemd reproduction units: "
+            + create.stderr.decode("utf-8", "replace")[-1024:])
+    cleanup_ready = False
+    observed_runtime: dict[str, dict[str, int]] = {}
+    retained_runtime: dict[str, dict[str, int]] = {}
     try:
-        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=15)
         properties = ("LoadState,ActiveState,SubState,MainPID,Result,ExecMainCode,ExecMainStatus,"
                       "Type,User,Group,"
                       "SupplementaryGroups,RuntimeDirectory,RuntimeDirectoryMode,UMask,"
                       "RuntimeDirectoryPreserve,ExecStart,ExecStartPost,Restart,KillMode,"
                       "TimeoutStartUSec,TimeoutStopUSec,"
         "NoNewPrivileges,NoExecPaths,ExecPaths,PrivateTmp,ProtectHome,"
-        "ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,PartOf,"
+        "ProtectSystem,ProtectControlGroups,ReadWritePaths,BindPaths,BindReadOnlyPaths,PartOf,"
         "Before,After,Requires,Wants,BindsTo,Conflicts,Requisite,RequiresMountsFor,WantsMountsFor")
 
         config_fields = ("Type", "User", "Group", "SupplementaryGroups", "RuntimeDirectory",
@@ -1787,14 +1776,26 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                          "ExecStartPost", "Restart", "KillMode", "TimeoutStartUSec",
                          "TimeoutStopUSec", "NoNewPrivileges", "NoExecPaths", "ExecPaths",
                          "PrivateTmp", "ProtectHome", "ProtectSystem", "ProtectControlGroups",
-                         "ReadWritePaths", "BindPaths", "PartOf", "Before", "After", "Requires",
-                          "Wants", "BindsTo", "Conflicts", "Requisite", "RequiresMountsFor",
-                           "WantsMountsFor")
+                         "ReadWritePaths", "BindPaths", "BindReadOnlyPaths", "PartOf", "Before", "After", "Requires",
+                         "Wants", "BindsTo", "Conflicts", "Requisite", "RequiresMountsFor",
+                         "WantsMountsFor")
         private_tmp_topology = private_tmp_host_mount_topology()
         baseline_config: dict[str, str] | None = None
         preserve_cursor: str | None = None
         runtime_baseline = {raw: _host_path_evidence(pathlib.Path(raw)) for raw in runtime_paths}
-        retained_runtime: dict[str, dict[str, int]] = {}
+
+        def capture_runtime_directories() -> None:
+            """Track only absent-at-entry paths created with the unit's exact identity."""
+            for raw in runtime_paths:
+                path = pathlib.Path(raw)
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                expected_mode = 0o700 if raw == "/run/little-mester-vm" else 0o750
+                observed_runtime[raw] = runtime_directory_identity(
+                    info, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                    expected_mode=expected_mode)
 
         def unit_state(name: str) -> dict[str, str]:
             result = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "show", "--no-pager",
@@ -1823,7 +1824,6 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         def run_case(label: str, start_unit: str, effective_unit: str,
                      expected_unit_text: str, expected_dropins: list[str] | None,
                      *, allowed_setting: str | None = None,
-                     expected_negative_quoted_bind: bool = False,
                      fragment_bind_placement: bool = False,
                      allow_retained: bool = False,
                      keep_active: bool = False) -> dict[str, str]:
@@ -1867,6 +1867,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             state = dict(line.split("=", 1) for line in refreshed.stdout.splitlines() if "=" in line)
             require(state.get("LoadState") == "loaded",
                     f"diagnostic unit disappeared after probe collection for {label}: {state}")
+            require(WORKSPACE_MODULE.effective_bind_paths_match(
+                        state.get("BindReadOnlyPaths", ""),
+                        [(DIAGNOSTIC_RUNTIME_ROOT, DIAGNOSTIC_RUNTIME_ROOT)]),
+                    "effective read-only runtime-root bind differs from the protected fixture")
+            capture_runtime_directories()
             merged = run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "cat", "--no-pager",
                           effective_unit], check=False, timeout=10)
             merged_text = merged.stdout or ""
@@ -1895,15 +1900,15 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 state, diagnostic, start_exit=start.returncode,
                 merged_dropin_matches=merged_configuration_matches)
             classification = raw_classification
-            expected_negative_control = (
-                expected_negative_quoted_bind
-                and expected_quoted_bind_negative_control(
+            quoted_control_equivalent = (
+                label in ("dropin-standalone", "bind-quoted-reverse")
+                and expected_quoted_bind_equivalent_control(
                     config_mismatches,
                     merged_configuration_matches=merged_configuration_matches,
                     raw_classification=raw_classification,
-                    start_exit=start.returncode))
-            if expected_negative_control:
-                classification = "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
+                    start_exit=start.returncode, probe_valid=probe_valid))
+            if quoted_control_equivalent:
+                classification = "QUOTED_BIND_EQUIVALENT"
             elif config_mismatches:
                 classification = "INCONCLUSIVE"
             bind_semantics_only_unresolved = (
@@ -1931,13 +1936,13 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "merged_unit_configuration_matches": merged_configuration_matches,
                 "configuration_mismatches": config_mismatches,
                 "configuration_comparison": (
-                    "EXPECTED_NEGATIVE_BINDPATHS_MALFORMED" if expected_negative_control else
+                    "QUOTED_BIND_EQUIVALENT" if quoted_control_equivalent else
                     "INVALID_INCONCLUSIVE" if config_mismatches else "MATCH"),
                 "private_tmp_mount_topology": (private_tmp_topology if private_tmp_topology is not None
                                                 else "UNAVAILABLE; generated mount-edge comparison is INCONCLUSIVE"),
                 "classification": classify_namespace_diagnostic(classification, diagnostic),
                 "raw_namespace_evidence_classification": raw_classification,
-                "expected_negative_control": expected_negative_control,
+                "quoted_bind_equivalent_control": quoted_control_equivalent,
                 "expected_outcome": expected_outcome,
                 "in_namespace_bind_probe": probe_evidence or {
                     "status": "NOT_REACHED_BEFORE_NAMESPACE_FAILURE_OR_PROBE_UNAVAILABLE"},
@@ -1966,7 +1971,7 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 and int(state.get("MainPID", "0") or "0") > 1)
             if label == "runtime-directory-preserve" and lifetime_healthy:
                 # Capture the exact first healthy identity before systemd stops the service.
-                for raw in runtime_paths[:2]:
+                for raw in workspace_runtime_paths:
                     retained_runtime[raw] = runtime_directory_identity(
                         os.lstat(raw), expected_uid=os.getuid(), expected_gid=os.getgid(),
                         expected_mode=0o750)
@@ -2002,14 +2007,14 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                     return restarted.get("_lifetime_healthy") == "yes"
 
                 lifecycle = run_preserved_runtime_lifecycle(
-                    runtime_paths[:2], first_start_healthy=True,
+                    workspace_runtime_paths, first_start_healthy=True,
                     stop=stop_preserved_service, restart=restart_preserved_service,
                     expected_uid=os.getuid(), expected_gid=os.getgid(),
                     expected_mode=0o750)
                 print("workspace_bind_case_lifecycle=" + json.dumps({
                     "case": label, "lifetime_probe": lifecycle,
                     "runtime_directories_after_stop": [
-                        _host_path_evidence(pathlib.Path(raw)) for raw in runtime_paths[:2]],
+                        _host_path_evidence(pathlib.Path(raw)) for raw in workspace_runtime_paths],
                 }, sort_keys=True, separators=(",", ":")), flush=True)
                 return {**state, "_lifetime_healthy": "yes"}
 
@@ -2062,8 +2067,10 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         # The graph uses a separate, identically rendered workspace unit so
         # failed-state cleanup is not needed between independent attempts.
         # Establish the baseline from the exact writer-produced configuration.
-        # Quoted legacy syntax is an explicit expected-negative regression case,
-        # never the baseline against which production-equivalent cases are judged.
+        # Quoting is valid systemd syntax. Verify both spellings produce the
+        # same effective recursive bind and prove the actual mount identity.
+        cleanup_ready = True
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "daemon-reload"], timeout=15)
         unquoted = run_case("bind-unquoted", unquoted_workspace_unit,
                             unquoted_workspace_unit, workspace_text, [unquoted_dropin])
         require(unquoted["_raw_classification"] == "NOT_REPRODUCED"
@@ -2071,20 +2078,16 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "production-equivalent unquoted BindPaths did not prove identity and isolation")
         standalone = run_case("dropin-standalone", workspace_unit, workspace_unit,
                               workspace_text, [legacy_quoted_dropin],
-                              allowed_setting="BindPaths",
-                              expected_negative_quoted_bind=True)
-        # run_case returns only after effective configuration, stop, and
-        # runtime-baseline checks pass. A reproduced 226 is the expected
-        # diagnostic control outcome, not an acceptance pass or matrix abort.
-        require(standalone["_classification"] == "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
-                and standalone["_raw_classification"] == "REPRODUCED_226_NAMESPACE"
-                and set(standalone["_configuration_mismatches"]) == {"BindPaths"},
-                "standalone quoted control did not match its explicit malformed-BindPaths negative expectation")
+                              allowed_setting="BindPaths")
+        require(standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"
+                and standalone["_raw_classification"] == "NOT_REPRODUCED"
+                and not standalone["_configuration_mismatches"]
+                and standalone["_probe_valid"],
+                "standalone quoted BindPaths did not prove the same active recursive bind")
 
         quoted_reverse = run_case("bind-quoted-reverse", quoted_reverse_workspace_unit,
                                   quoted_reverse_workspace_unit, workspace_text,
-                                  [quoted_reverse_dropin], allowed_setting="BindPaths",
-                                  expected_negative_quoted_bind=True)
+                                  [quoted_reverse_dropin], allowed_setting="BindPaths")
         unquoted_worked = (unquoted["_raw_classification"] == "NOT_REPRODUCED"
                            and unquoted["_probe_valid"])
         quote_comparison = {
@@ -2096,6 +2099,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             "unquoted_in_namespace_bind_probe_valid": unquoted["_probe_valid"],
             "quoted_reverse": quoted_reverse["_classification"],
             "quoted_reverse_raw_namespace_evidence": quoted_reverse["_raw_classification"],
+            "quoted_spellings_are_semantically_equivalent": (
+                standalone["_classification"] == "QUOTED_BIND_EQUIVALENT"
+                and quoted_reverse["_classification"] == "QUOTED_BIND_EQUIVALENT"),
+            "quoted_in_namespace_bind_probe_valid": standalone["_probe_valid"],
+            "quoted_reverse_in_namespace_bind_probe_valid": quoted_reverse["_probe_valid"],
             "same_existing_source_destination_and_service_identity": True,
             "reverse_confirmation_required": unquoted_worked,
         }
@@ -2105,10 +2113,11 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
             require(unquoted["_probe_valid"],
                     "unquoted active service did not prove actual bind identity, mountpoint and home isolation")
             require(quoted_reverse["_classification"]
-                    == "EXPECTED_NEGATIVE_QUOTED_BIND_226_NAMESPACE"
-                    and quoted_reverse["_raw_classification"] == standalone["_raw_classification"]
-                    and set(quoted_reverse["_configuration_mismatches"]) == {"BindPaths"},
-                    "quoted reverse comparison did not reproduce initial quoted outcome")
+                    == "QUOTED_BIND_EQUIVALENT"
+                    and quoted_reverse["_raw_classification"] == "NOT_REPRODUCED"
+                    and not quoted_reverse["_configuration_mismatches"]
+                    and quoted_reverse["_probe_valid"],
+                    "quoted reverse comparison did not prove the quoted BindPaths equivalence")
 
         graph_prestart, graph_cursor, start = run_attempt_with_path_snapshot(
             lambda: {
@@ -2150,24 +2159,28 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         workspace_state = states[graph_workspace_unit]
         expected = {
             "Type": "exec", "User": user, "Group": group,
-            "RuntimeDirectory": "little-mester-vm-workspace little-mester-vm-workspace-share",
+            "RuntimeDirectory": (
+                "little-mester-vm-workspace little-mester-vm-workspace-share "
+                "little-mester-vm-workspace-staging"),
             "RuntimeDirectoryMode": "0750", "RuntimeDirectoryPreserve": "no",
             "UMask": "0077", "Restart": "no",
-            "KillMode": "control-group", "TimeoutStartUSec": "20s", "TimeoutStopUSec": "10s",
-            "NoNewPrivileges": "no", "NoExecPaths": "/", "PrivateTmp": "yes",
+            "KillMode": "control-group", "TimeoutStartUSec": "45s", "TimeoutStopUSec": "10s",
+            "NoNewPrivileges": "yes", "NoExecPaths": "/", "PrivateTmp": "yes",
             "ProtectHome": "tmpfs", "ProtectSystem": "strict", "ProtectControlGroups": "yes",
         }
         mismatches = {key: {"expected": value, "actual": workspace_state.get(key)}
                       for key, value in expected.items() if workspace_state.get(key) != value}
-        for key, value in (("SupplementaryGroups", "lm-vm-control"),
-                           ("ExecPaths", "/usr/bin"), ("ReadWritePaths", destination),
+        if workspace_state.get("SupplementaryGroups", "") != "":
+            mismatches["SupplementaryGroups"] = {
+                "expected": "", "actual": workspace_state.get("SupplementaryGroups")}
+        for key, value in (("ExecPaths", "/usr/bin"), ("ReadWritePaths", destination),
                            ("PartOf", vm_unit), ("Before", vm_unit),
                            ("After", "local-fs.target")):
             if value not in workspace_state.get(key, ""):
                 mismatches[key] = {"expected_contains": value,
                                     "actual": workspace_state.get(key)}
         if not WORKSPACE_MODULE.effective_bind_paths_match(
-                workspace_state.get("BindPaths", ""), workspace, destination):
+                workspace_state.get("BindPaths", ""), [(workspace, destination)]):
             mismatches["BindPaths"] = {
                 "expected_single_recursive_bind": [str(workspace), destination, "rbind"],
                 "actual": workspace_state.get("BindPaths"),
@@ -2278,95 +2291,44 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
                 "lifetime_probe": "NOT_EXERCISED",
             }, sort_keys=True, separators=(",", ":")), flush=True)
         verify_runtime_baseline(retained_allowed=True)
-        cleanup_authorized = True
     except BaseException as error:
-        if not cleanup_authorized:
-            print("workspace_bind_reproduction_cleanup=SKIPPED preserving units and evidence; "
-                  f"original_error={type(error).__name__}: {error}", flush=True)
+        print("workspace_bind_reproduction_cleanup=ATTEMPTING exact_identity_safe=true "
+              f"original_error={type(error).__name__}: {error}", flush=True)
         raise
     finally:
-        if not cleanup_authorized:
-            # Preserve diagnostics on an incomplete matrix. Re-raise an
-            # active failure unchanged; use the generic guard only if the
-            # matrix ended without an exception for an unexpected reason.
-            if sys.exc_info()[0] is None:
-                raise RuntimeError("diagnostic reproduction incomplete; preserving units and evidence")
-            raise
-        remover = textwrap.dedent("""\
-            import json, os, pathlib, stat, sys
-            root = pathlib.Path('/run/systemd/system')
-            payload = json.loads(sys.stdin.read())
-            units, dropins = payload['units'], payload['dropins']
-            remove_files = []
-            for name, text in units.items():
-                path = root / name
-                info = os.lstat(path)
-                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644):
-                    raise SystemExit('preserving changed disposable unit file')
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    actual = os.read(fd, len(text.encode()) + 1)
-                finally:
-                    os.close(fd)
-                if actual != text.encode():
-                    raise SystemExit('preserving changed disposable unit file')
-                remove_files.append(path)
-            dropin_dirs = set()
-            expected_by_directory = {}
-            for relative, text in dropins.items():
-                path = root / relative
-                directory_info = os.lstat(path.parent)
-                if (not stat.S_ISDIR(directory_info.st_mode) or stat.S_ISLNK(directory_info.st_mode)
-                        or directory_info.st_uid != 0
-                        or stat.S_IMODE(directory_info.st_mode) != 0o755):
-                    raise SystemExit('preserving changed disposable unit drop-in directory')
-                expected_by_directory.setdefault(path.parent, set()).add(path.name)
-                info = os.lstat(path)
-                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644):
-                    raise SystemExit('preserving changed disposable unit drop-in')
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    actual = os.read(fd, len(text.encode()) + 1)
-                finally:
-                    os.close(fd)
-                if actual != text.encode():
-                    raise SystemExit('preserving changed disposable unit drop-in')
-                remove_files.append(path)
-                dropin_dirs.add(path.parent)
-            for directory, expected_names in expected_by_directory.items():
-                if set(os.listdir(directory)) != expected_names:
-                    raise SystemExit('preserving unexpected disposable unit drop-in evidence')
-            for path in remove_files:
-                os.unlink(path)
-            for directory in dropin_dirs:
-                directory.rmdir()
-            """)
+        active_error = sys.exc_info()[1]
+        runtime_capture_error: BaseException | None = None
+        if not cleanup_ready:
+            print("workspace_bind_reproduction_cleanup=SKIPPED "
+                  "reason=cleanup_preflight_not_completed evidence_preserved=true", flush=True)
+        else:
+            try:
+                capture_runtime_directories()
+            except BaseException as error:  # noqa: BLE001 - preserve primary while retaining evidence
+                runtime_capture_error = error
+                print("workspace_bind_reproduction_runtime_capture=FAIL "
+                      f"error={type(error).__name__}; runtime_and_unit_evidence_preserved=true",
+                      flush=True)
+        runtime_identities = observed_runtime | retained_runtime
         runtime_relative = {pathlib.Path(raw).name: identity
-                            for raw, identity in retained_runtime.items()}
+                            for raw, identity in runtime_identities.items()}
 
         def cleanup_runtime():
             # First preflight every retained directory without deleting anything.
-            preflight = runtime_directory_preflight_script(pathlib.Path("/run"), runtime_relative)
-            checked = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                                      preflight], text=True, capture_output=True,
-                                     timeout=10, check=False)
-            require(checked.returncode == 0,
+            preflight = _run_system_unit_helper(
+                "runtime-cleanup", {"root": "/run", "expected": runtime_relative,
+                                    "remove": False}, timeout=10)
+            require(preflight.returncode == 0,
                     "preserving unexpected retained RuntimeDirectory evidence")
-            # The exact destructive helper repeats the complete preflight atomically
-            # before removing any path; unit/drop-in diagnostics still exist here.
-            runtime_cleanup = runtime_cleanup_script(pathlib.Path("/run"), runtime_relative)
-            cleaned = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                                      runtime_cleanup], text=True, capture_output=True,
-                                     timeout=10, check=False)
+            # The protected helper repeats the full preflight before removing any path.
+            cleaned = _run_system_unit_helper(
+                "runtime-cleanup", {"root": "/run", "expected": runtime_relative,
+                                    "remove": True}, timeout=10)
             require(cleaned.returncode == 0,
                     "preserving unexpected retained RuntimeDirectory evidence")
 
         def remove_unit_evidence():
-            removed = subprocess.run(
-                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", remover],
-                input=payload, text=True, capture_output=True, timeout=10, check=False)
+            removed = _run_system_unit_helper("remove-units", payload, timeout=10)
             require(removed.returncode == 0,
                     "preserving changed or unavailable disposable unit files")
 
@@ -2387,17 +2349,35 @@ def run_production_dependency_reproduction(workspace: pathlib.Path) -> None:
         def reset_final_failed(names):
             reset_failed_with_diagnostics(names, phase="final-cleanup")
 
-        finalize_disposable_units(
-            units=final_unit_names,
-            stop_units=stop_final_units, verify_stopped=verify_final_stopped,
-            reset_failed=reset_final_failed, runtime_cleanup=cleanup_runtime,
-            evidence_cleanup=remove_unit_evidence,
-            daemon_reload=lambda: run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl",
-                                       "daemon-reload"], timeout=15))
-        for raw in runtime_paths:
-            path = pathlib.Path(raw)
-            require(not path.exists() and not path.is_symlink(),
-                    f"systemd did not clean disposable RuntimeDirectory: {path}")
+        if cleanup_ready:
+            try:
+                def finalize_all_evidence() -> None:
+                    finalize_disposable_units(
+                        units=final_unit_names,
+                        stop_units=stop_final_units, verify_stopped=verify_final_stopped,
+                        reset_failed=reset_final_failed, runtime_cleanup=cleanup_runtime,
+                        evidence_cleanup=remove_unit_evidence,
+                        daemon_reload=lambda: run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl",
+                                                   "daemon-reload"], timeout=15))
+
+                cleanup_result = finalize_disposable_units_after_runtime_capture(
+                    units=final_unit_names, stop_units=stop_final_units,
+                    verify_stopped=verify_final_stopped, finalize=finalize_all_evidence,
+                    capture_error=runtime_capture_error, active_error=active_error,
+                    emit=lambda line: print(line, flush=True))
+                if cleanup_result == "CLEANED":
+                    for raw in runtime_paths:
+                        path = pathlib.Path(raw)
+                        require(not path.exists() and not path.is_symlink(),
+                                f"systemd did not clean disposable RuntimeDirectory: {path}")
+                    print("workspace_bind_reproduction_cleanup=PASS units_stopped=true "
+                          "runtime_identity_checked=true evidence_removed=true", flush=True)
+            except BaseException as cleanup_error:
+                print("workspace_bind_reproduction_cleanup=FAIL "
+                      f"error={type(cleanup_error).__name__}: {cleanup_error}; "
+                      "unexpected_evidence_preserved=true", flush=True)
+                if active_error is None:
+                    raise
 
 
 def remove_disposable_workspace() -> None:
@@ -2510,27 +2490,68 @@ def expected_installed_bytes(sha: str, source: str) -> bytes:
     payload = git_object_bytes(sha, source)
     if source == "systemd/little-mester-vm-workspace.service":
         owner = pwd.getpwuid(os.getuid())
-        for marker, value, count in ((b"@LM_VM_OWNER@", owner.pw_name, 2),
-                                     (b"@LM_VM_OWNER_GROUP@", grp.getgrgid(owner.pw_gid).gr_name, 1)):
+        for marker, value, count in ((b"@LM_VM_OWNER@", owner.pw_name, 1),
+                                     (b"@LM_VM_OWNER_GROUP@", grp.getgrgid(owner.pw_gid).gr_name, 0)):
             require(payload.count(marker) == count,
                     "pinned workspace unit identity marker is ambiguous")
             payload = payload.replace(marker, value.encode("ascii"))
     return payload
 
 
+def verify_installed_asset(sha: str, destination: str, source: str, mode: int,
+                          *, protected: bool = False) -> None:
+    expected = expected_installed_bytes(sha, source)
+    if protected:
+        require(PROFILE_CONTROL_INSTALL_ASSETS.get(destination) == (source, mode),
+                f"untrusted protected installed asset path: {destination}")
+        info = protected_path_lstat(destination)
+        require(info is not None and stat.S_ISREG(info["mode"])
+                and info["uid"] == 0 and info["gid"] == 0
+                and stat.S_IMODE(info["mode"]) == mode and info["nlink"] == 1,
+                f"protected installed asset metadata mismatch: {destination}")
+        installed = protected_file_bytes(destination, limit=2 * 1024 * 1024)
+    else:
+        installed_mode, installed_uid = installed_asset_metadata(destination)
+        require(stat.S_ISREG(installed_mode) and installed_uid == 0
+                and stat.S_IMODE(installed_mode) == mode,
+                f"installed production asset metadata mismatch: {destination}")
+        installed = installed_asset_bytes(destination)
+    require(installed == expected,
+            f"installed production asset bytes differ from exact candidate: {destination}")
+
+
+def verify_sudoers_file(destination: str) -> None:
+    require(destination in CI_SUDOERS_PATHS, f"untrusted CI sudoers path: {destination}")
+    run(["/usr/bin/sudo", "-n", "/usr/sbin/visudo", "-cf", destination])
+
+
+def verify_profile_control_assets(sha: str) -> None:
+    """Verify signed profile outputs through shared protected-path CI primitives."""
+    for destination, (source, mode) in PROFILE_CONTROL_INSTALL_ASSETS.items():
+        verify_installed_asset(sha, destination, source, mode, protected=True)
+    verify_sudoers_file("/etc/sudoers.d/little-mester-vm-profile-control")
+    print("profile_control_install=PASS pinned_bytes=true sudoers=PASS")
+
+
+def install_pinned_candidate(sha: str, *, timeout: int = 120,
+                            workspace_services_only: bool = False,
+                            command_runner=None) -> subprocess.CompletedProcess:
+    """Install one exact owner candidate through the shared CI command path."""
+    require(SHA_RE.fullmatch(sha) is not None, "candidate install requires a full exact commit SHA")
+    command_runner = run if command_runner is None else command_runner
+    command = [str(REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
+               "--prefix", str(CI_INSTALL_PREFIX), "--repo", str(REPO)]
+    if workspace_services_only:
+        command.append("--workspace-services-only")
+    return command_runner(command, timeout=timeout)
+
+
 def verify_installed_files() -> None:
     sha = os.environ.get("GITHUB_SHA", "")
     require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA is not a full exact commit SHA")
     for dest, (source, mode) in PINNED_INSTALL_ASSETS.items():
-        installed_mode, installed_uid = installed_asset_metadata(dest)
-        require(stat.S_ISREG(installed_mode) and installed_uid == 0
-                and stat.S_IMODE(installed_mode) == mode,
-                f"installed production asset metadata mismatch: {dest}")
-        installed = installed_asset_bytes(dest)
-        require(installed == expected_installed_bytes(sha, source),
-                f"installed production asset bytes differ from exact candidate: {dest}")
-    run(["/usr/bin/sudo", "-n", "/usr/sbin/visudo", "-cf",
-         "/etc/sudoers.d/little-mester-vm"])
+        verify_installed_asset(sha, dest, source, mode)
+    verify_sudoers_file("/etc/sudoers.d/little-mester-vm")
     print("production_unit_install=PASS pinned_bytes=true sudoers=PASS")
 
 
@@ -2598,7 +2619,7 @@ def unit_identity_checks() -> None:
             "control group is not a system group")
     data = pathlib.Path("/var/lib/little-mester-vm")
     config = pathlib.Path("/etc/little-mester-vm")
-    require(stat.S_IMODE(os.lstat(data).st_mode) == 0o750
+    require(stat.S_IMODE(os.lstat(data).st_mode) == 0o751
             and os.lstat(data).st_uid == 0
             and os.lstat(data).st_gid == grp.getgrnam("lm-vm").gr_gid,
             "fixed VM state directory ownership/mode mismatch")
@@ -2626,7 +2647,7 @@ def system_qemu_pids() -> list[int]:
     return matches
 
 
-def force_systemd_fallback(root: pathlib.Path) -> None:
+def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
     """Freeze only this unit's verified QEMU MainPID and prove systemd kills it."""
     state = service_state(UNIT)
     require(state.get("ActiveState") == "active", "forced-stop case requires the active fixed unit")
@@ -2655,7 +2676,8 @@ def force_systemd_fallback(root: pathlib.Path) -> None:
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill", "--signal=SIGSTOP",
              "--kill-whom=main", UNIT], timeout=5)
         print(f"production_unit_forced_stop_started=pidfd_bound_mainpid={pid} signal=SIGSTOP")
-        down_result = invoke_lab(root, "down", 60, check=False)
+        down_result = invoke_lab(root, "down", 60, check=False, reporter=reporter,
+                                 stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
         stopped = service_state(UNIT)
         require(stopped.get("ActiveState") == "failed" and stopped.get("MainPID") == "0",
                 f"systemd did not finish forced fallback stop: {stopped}")
@@ -2677,7 +2699,8 @@ def force_systemd_fallback(root: pathlib.Path) -> None:
         # shutdown. Reset only this test's expected failed state, then prove the
         # protected disk is still bootable and retains the canary.
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", UNIT], timeout=5)
-        invoke_lab(root, "up", 16 * 60 + 45)
+        invoke_lab(root, "up", 16 * 60 + 45, reporter=reporter,
+                   stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
         restarted = service_state(UNIT)
         require(restarted.get("ActiveState") == "active"
                 and int(restarted.get("MainPID", "0")) > 1,
@@ -2778,176 +2801,82 @@ def _ensure_diagnostic_control_group() -> None:
     # the coherent NSS entry just validated is the required evidence.
 
 
-def diagnostic_lock_fixture_script(action: str, *, parent: pathlib.Path,
-                                   group_gid: int, owner_uid: int,
-                                   expected: dict | None = None) -> str:
-    """Build the narrowly scoped lock-fixture operation for the disposable diagnostic."""
-    require(action in ("create", "cleanup"), "invalid diagnostic lock fixture action")
-    require(parent.is_absolute() and ".." not in parent.parts,
-            "diagnostic lock fixture parent must be an absolute normalized path")
-    if action == "cleanup":
-        require(isinstance(expected, dict), "cleanup requires captured fixture identities")
-    payload = json.dumps(expected, sort_keys=True, separators=(",", ":"))
-    return textwrap.dedent(f"""\
-        import fcntl, json, os, pathlib, stat
-        parent = pathlib.Path({str(parent)!r})
-        group_gid = {int(group_gid)!r}
-        owner_uid = {int(owner_uid)!r}
-        action = {action!r}
-        expected = json.loads({payload!r})
-        name = 'code-update.lock'
-
-        def facts(info):
-            return {{'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid,
-                    'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}}
-
-        def validate_parent(info):
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != owner_uid or info.st_gid != group_gid
-                    or stat.S_IMODE(info.st_mode) != 0o750):
-                raise RuntimeError('diagnostic lock fixture parent identity or metadata changed')
-
-        def validate_lock(info):
-            if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != owner_uid or info.st_gid != group_gid
-                    or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1
-                    or info.st_size != 0):
-                raise RuntimeError('diagnostic lock fixture file is unsafe or changed')
-
-        if action == 'create':
-            if parent.exists() or parent.is_symlink():
-                raise RuntimeError('preserving pre-existing diagnostic lock fixture path')
-            os.mkdir(parent, 0o750)
-            parent_created = os.lstat(parent)
-            lock_created = False
-            lock_identity = None
-            try:
-                os.chown(parent, owner_uid, group_gid, follow_symlinks=False)
-                os.chmod(parent, 0o750, follow_symlinks=False)
-                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    pinfo = os.fstat(parent_fd)
-                    validate_parent(pinfo)
-                    lock_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL |
-                                      os.O_NOFOLLOW | os.O_CLOEXEC, 0o660, dir_fd=parent_fd)
-                    lock_created = True
-                    try:
-                        lock_identity = os.fstat(lock_fd)
-                        os.fchown(lock_fd, owner_uid, group_gid)
-                        os.fchmod(lock_fd, 0o660)
-                        linfo = os.fstat(lock_fd)
-                        validate_lock(linfo)
-                        result = {{'parent': facts(pinfo), 'lock': facts(linfo)}}
-                    finally:
-                        os.close(lock_fd)
-                finally:
-                    os.close(parent_fd)
-            except BaseException:
-                # Partial setup is removed only when both objects still match
-                # identities created by this invocation; otherwise preserve it.
-                try:
-                    now_parent = os.lstat(parent)
-                    if (stat.S_ISDIR(now_parent.st_mode) and not stat.S_ISLNK(now_parent.st_mode)
-                            and (now_parent.st_dev, now_parent.st_ino) ==
-                                (parent_created.st_dev, parent_created.st_ino)
-                            and now_parent.st_uid == owner_uid and now_parent.st_gid == group_gid
-                            and stat.S_IMODE(now_parent.st_mode) == 0o750):
-                        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                        try:
-                            if lock_created and lock_identity is not None:
-                                try:
-                                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                                    if ((current.st_dev, current.st_ino) ==
-                                            (lock_identity.st_dev, lock_identity.st_ino)
-                                            and stat.S_ISREG(current.st_mode)
-                                            and current.st_nlink == 1 and current.st_size == 0
-                                            and current.st_uid == owner_uid
-                                            and current.st_gid == group_gid
-                                            and stat.S_IMODE(current.st_mode) == 0o660):
-                                        os.unlink(name, dir_fd=fd)
-                                except FileNotFoundError:
-                                    pass
-                        finally:
-                            os.close(fd)
-                        if not any(parent.iterdir()):
-                            os.rmdir(parent)
-                except OSError:
-                    pass
-                raise
-            print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-        else:
-            if set(expected) != {{'parent', 'lock'}}:
-                raise RuntimeError('diagnostic lock fixture identity record is malformed')
-            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                pinfo = os.fstat(parent_fd)
-                validate_parent(pinfo)
-                if facts(pinfo) != expected['parent']:
-                    raise RuntimeError('diagnostic lock fixture parent identity mismatch')
-                entries = os.listdir(parent_fd)
-                if entries != [name]:
-                    raise RuntimeError('preserving unexpected diagnostic lock fixture contents')
-                lock_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
-                try:
-                    linfo = os.fstat(lock_fd)
-                    validate_lock(linfo)
-                    if facts(linfo) != expected['lock']:
-                        raise RuntimeError('diagnostic lock fixture file identity mismatch')
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError as error:
-                        raise RuntimeError('diagnostic code-update lock is still held') from error
-                    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    if facts(current) != expected['lock']:
-                        raise RuntimeError('diagnostic lock fixture changed before unlink')
-                    os.unlink(name, dir_fd=parent_fd)
-                finally:
-                    os.close(lock_fd)
-                if os.listdir(parent_fd):
-                    raise RuntimeError('preserving unexpected diagnostic lock fixture contents')
-            finally:
-                os.close(parent_fd)
-            current_parent = os.lstat(parent)
-            if facts(current_parent) != expected['parent']:
-                raise RuntimeError('diagnostic lock fixture parent changed before removal')
-            os.rmdir(parent)
-    """)
-
-
 def _run_diagnostic_lock_fixture(action: str, *, expected: dict | None = None) -> dict:
     """Create/remove only the standalone diagnostic's protected update-lock fixture."""
-    parent = pathlib.Path("/etc/little-mester-vm")
-    group_gid = grp.getgrnam("lm-vm-control").gr_gid
-    script = diagnostic_lock_fixture_script(
-        action, parent=parent, group_gid=group_gid, owner_uid=0, expected=expected)
-    result = subprocess.run(
-        ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=30, check=False)
+    result = _run_system_unit_helper(
+        "lock-fixture", {"action": action, "expected": expected}, timeout=30)
+    stderr = result.stderr.decode("utf-8", "replace")
     require(result.returncode == 0,
             f"diagnostic lock fixture {action} failed (exit={result.returncode}; "
-            f"stderr={result.stderr[:2048]!r})")
+            f"stderr={stderr[:2048]!r})")
     if action == "cleanup":
         require(not result.stdout.strip(), "diagnostic lock fixture cleanup returned unexpected output")
         return {}
     try:
         identity = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError) as error:
-        raise RuntimeError("diagnostic lock fixture returned invalid identity evidence") from error
-    require(set(identity) == {"parent", "lock"}, "diagnostic lock fixture identity is incomplete")
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("diagnostic lock fixture identity output is malformed") from error
+    require(isinstance(identity, dict) and set(identity) == {"parent", "lock"}
+            and all(isinstance(identity[key], dict) for key in ("parent", "lock")),
+            "diagnostic lock fixture identity output is malformed")
     return identity
+
+def _runtime_root_fixture_request(action: str, fixture: dict | None = None) -> dict[str, object]:
+    root = DIAGNOSTIC_RUNTIME_ROOT
+    ancestry = (pathlib.Path("/"), pathlib.Path("/usr"), pathlib.Path("/usr/lib"))
+    request: dict[str, object] = {
+        "action": action, "root": str(root), "expected_uid": 0, "expected_gid": 0,
+        "protected_ancestry": [str(path) for path in ancestry],
+    }
+    if fixture is not None:
+        request["expected"] = fixture
+    return request
+
+
+def _prepare_diagnostic_runtime_root_fixture() -> dict:
+    result = _run_system_unit_helper(
+        "runtime-root-fixture", _runtime_root_fixture_request("prepare"), timeout=10)
+    require(result.returncode == 0,
+            "invalid namespace fixture: protected runtime-root prerequisite unavailable")
+    try:
+        fixture = json.loads(result.stdout)
+    except (TypeError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("invalid namespace fixture: runtime-root identity evidence malformed") from error
+    require(type(fixture) is dict
+            and set(fixture) == {"root_created", "parent_created", "root", "parent"}
+            and fixture.get("root_created") is True
+            and type(fixture.get("parent_created")) is bool
+            and type(fixture.get("root")) is dict and type(fixture.get("parent")) is dict
+            and set(fixture["root"]) == {"device", "inode", "uid", "gid", "mode"}
+            and set(fixture["parent"]) == {"device", "inode", "uid", "gid", "mode"}
+            and all(type(value) is int for value in fixture["root"].values())
+            and all(type(value) is int for value in fixture["parent"].values())
+            and fixture["root"]["uid"] == 0 and fixture["root"]["gid"] == 0
+            and fixture["root"]["mode"] == 0o555
+            and fixture["parent"]["uid"] == 0 and fixture["parent"]["gid"] == 0
+            and fixture["parent"]["mode"] & 0o022 == 0
+            and (not fixture["parent_created"] or fixture["parent"]["mode"] == 0o755),
+            "invalid namespace fixture: protected runtime-root identity evidence incomplete")
+    print("workspace_bind_runtime_root_fixture=PASS source=protected "
+          f"fixture_created={str(fixture['root_created']).lower()}", flush=True)
+    return fixture
+
+
+def _cleanup_diagnostic_runtime_root_fixture(fixture: dict) -> None:
+    if not fixture.get("root_created") and not fixture.get("parent_created"):
+        return
+    result = _run_system_unit_helper(
+        "runtime-root-fixture", _runtime_root_fixture_request("cleanup", fixture), timeout=10)
+    require(result.returncode == 0,
+            "preserving changed namespace runtime-root fixture objects")
+    require(not result.stdout, "runtime-root fixture cleanup returned unexpected output")
 
 
 @contextlib.contextmanager
-def _timed_ci_stage(label: str):
-    spec = importlib.util.spec_from_file_location(
-        "ci_system_acceptance_timing", REPO / "lib/vm/system-acceptance.py")
-    if spec is None or spec.loader is None:
-        raise RuntimeError("shared system acceptance timing helper is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with module.StageTimer().timed_stage(label):
-        yield
+def _timed_ci_stage(label: Stage):
+    timer = STAGE_REPORTING.StageTimer()
+    with timer.timed_stage(label):
+        yield timer
 
 
 def namespace_diagnostics_only() -> int:
@@ -3027,7 +2956,7 @@ def main() -> int:
                     "unexpected PR merge-parent evidence for a non-PR event")
         print(f"evidence_scope=production_systemd_unit candidate_sha={sha} "
               f"workflow_sha={sha} source_head_sha={source_sha} "
-              f"pr_merge_commit_second_parent={merge_parent} event={event} runner=ubuntu-24.04-kvm")
+              f"pr_merge_commit_second_parent={merge_parent} event={event} runner=ubuntu-26.04-kvm")
         # owner-acceptance's private report root requires the standard per-user
         # runtime directory. Create only this ephemeral runner-owned directory
         # when absent; reject any existing path that is not the exact safe form.
@@ -3039,12 +2968,16 @@ def main() -> int:
         require(stat.S_ISDIR(runtime_info.st_mode) and runtime_info.st_uid == os.getuid()
                 and stat.S_IMODE(runtime_info.st_mode) == 0o700,
                 "runner private runtime path is unsafe")
-        with _timed_ci_stage("candidate_install"):
-            run([str(REPO / "tools/vm-owner-acceptance"), "--install", "--sha", sha,
-                 "--prefix", str(CI_INSTALL_PREFIX), "--repo", str(REPO)], timeout=120)
+        with _timed_ci_stage(Stage.CANDIDATE_INSTALL) as stage_timer:
+            install_pinned_candidate(
+                sha, command_runner=lambda argv, **options: run(
+                    argv, reporter=stage_timer, stage=Stage.CANDIDATE_INSTALL,
+                    progress_interval=15, stream=True, capture=False, **options))
         installed_root = CI_INSTALL_PARENT / sha
-        with _timed_ci_stage("fresh_provisioning"):
-            run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")], timeout=300)
+        with _timed_ci_stage(Stage.FRESH_PROVISIONING) as stage_timer:
+            run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")],
+                timeout=300, capture=False, reporter=stage_timer,
+                stage=Stage.FRESH_PROVISIONING, progress_interval=15)
         verify_installed_files()
         require_fixed_units_loaded()
         unit_identity_checks()
@@ -3060,11 +2993,12 @@ def main() -> int:
             "target_creator": "systemd RuntimeDirectory before namespace setup",
         }, sort_keys=True, separators=(",", ":")), flush=True)
         escape_evidence = create_escape_sentinel(workspace_path)
-        invoke_shared_acceptance(sha)
+        with _timed_ci_stage(Stage.ACCEPTANCE_CHECKS) as stage_timer:
+            invoke_shared_acceptance(sha, reporter=stage_timer)
         verify_workspace_startup_post()
         verify_guest_cannot_read_escape()
-        with _timed_ci_stage("forced_stop_recovery"):
-            force_systemd_fallback(installed_root)
+        with _timed_ci_stage(Stage.FORCED_STOP_RECOVERY) as stage_timer:
+            force_systemd_fallback(installed_root, reporter=stage_timer)
     except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation
         failure = error
         print(f"production_unit_result=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
@@ -3073,8 +3007,9 @@ def main() -> int:
     finally:
         if start_attempted and installed_root is not None:
             try:
-                with _timed_ci_stage("final_cleanup"):
-                    invoke_lab(installed_root, "down", 45)
+                with _timed_ci_stage(Stage.FINAL_CLEANUP) as stage_timer:
+                    invoke_lab(installed_root, "down", 45, reporter=stage_timer,
+                               stage=Stage.FINAL_CLEANUP)
                     assert_stopped()
                     remove_escape_sentinel(escape_evidence)
                     remove_disposable_workspace()

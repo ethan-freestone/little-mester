@@ -6,8 +6,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import errno
 import hashlib
-import http.client
 import importlib.machinery
 import importlib.util
 import inspect
@@ -15,17 +15,21 @@ import io
 import json
 import os
 import pathlib
+import pwd
 import re
 import shlex
 import shutil
+import socket
 import stat
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
 import time
 import unittest
-import urllib.request
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -45,6 +49,8 @@ system_installer = load("vm_system_install", ROOT / "tools/vm-system-install")
 contract = load("parent_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 bootstrap = load("guest_bootstrap", ROOT / "lib/vm/guest-bootstrap.py")
 acceptance = load("system_acceptance", ROOT / "lib/vm/system-acceptance.py")
+host_metrics_contract = load(
+    "host_metrics_contract", ROOT / "lib/vm/host-metrics-contract.py")
 
 
 def cloud_init_result(status, *, return_code=0, extended_status=None,
@@ -58,14 +64,185 @@ def cloud_init_result(status, *, return_code=0, extended_status=None,
 
 
 class SystemdPolicyTests(unittest.TestCase):
-    def test_workspace_daemon_acceptance_checks_kernel_nnp_not_unit_property(self):
+    def test_metrics_ready_requires_a_live_private_unix_endpoint(self):
+        with tempfile.TemporaryDirectory(prefix="metrics-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            instance = SimpleNamespace(
+                vm_user="metrics-test", metrics_socket=path)
+            service = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+            try:
+                with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+                      mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid),
+                      mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+                      mock.patch.object(vm, "_validate_metrics_socket") as validate):
+                    vm.metrics_ready(instance, timeout_seconds=1)
+                validate.assert_called_once_with(
+                    path, service_uid=service.pw_uid, service_gid=service.pw_gid)
+            finally:
+                listener.close()
+
+    def test_metrics_ready_refuses_wrong_service_identity_or_socket_metadata(self):
+        instance = SimpleNamespace(vm_user="metrics-test",
+                                   metrics_socket=pathlib.Path("/missing/metrics.sock"))
+        service = SimpleNamespace(pw_uid=1234, pw_gid=1235)
+        with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+              mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid + 1),
+              mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+              self.assertRaisesRegex(vm.Refused, "must run as its service identity")):
+            vm.metrics_ready(instance)
+        with (mock.patch.object(vm.pwd, "getpwnam", return_value=service),
+              mock.patch.object(vm.os, "geteuid", return_value=service.pw_uid),
+              mock.patch.object(vm.os, "getegid", return_value=service.pw_gid),
+              mock.patch.object(vm, "_validate_metrics_socket",
+                                side_effect=vm.Refused("metrics socket identity is unsafe")),
+              self.assertRaisesRegex(vm.Refused, "identity is unsafe")):
+            vm.metrics_ready(instance)
+
+    def test_profile_metrics_ready_can_use_the_fixed_root_helper_for_private_metadata(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="metrics-root-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            instance = SimpleNamespace(kind="profile", vm_user=owner.pw_name,
+                                       metrics_socket=path)
+            try:
+                with mock.patch.object(vm.os, "geteuid", return_value=0), \
+                     mock.patch.object(vm.pwd, "getpwnam", return_value=owner), \
+                     mock.patch.object(vm, "_validate_metrics_socket") as validate:
+                    vm.metrics_ready(instance, root_inspection=True)
+                validate.assert_called_once_with(
+                    path, service_uid=owner.pw_uid, service_gid=owner.pw_gid)
+            finally:
+                listener.close()
+
+    def test_root_metrics_inspection_is_not_a_general_identity_bypass(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(kind="singleton", vm_user=owner.pw_name,
+                                   metrics_socket=pathlib.Path("/unused/metrics.sock"))
+        with (mock.patch.object(vm.os, "geteuid", return_value=0),
+              mock.patch.object(vm.pwd, "getpwnam", return_value=owner),
+              self.assertRaisesRegex(vm.Refused, "restricted to the fixed profile")):
+            vm.metrics_ready(instance, root_inspection=True)
+        profile = SimpleNamespace(kind="profile", vm_user=owner.pw_name,
+                                  metrics_socket=pathlib.Path("/unused/metrics.sock"))
+        with (mock.patch.object(vm.os, "geteuid", return_value=owner.pw_uid),
+              mock.patch.object(vm.pwd, "getpwnam", return_value=owner),
+              self.assertRaisesRegex(vm.Refused, "restricted to the fixed profile")):
+            vm.metrics_ready(profile, root_inspection=True)
+
+    def test_static_fixed_layout_accepts_only_a_truly_absent_workspace_assignment(self):
+        policy = SimpleNamespace(ASSIGNMENT=pathlib.Path("/absent/workspace.json"),
+                                 read_assignment=mock.Mock())
+        with mock.patch.object(acceptance.os, "lstat", side_effect=FileNotFoundError):
+            self.assertIsNone(acceptance._optional_workspace_assignment(
+                policy, uid=1000, required=False))
+            with self.assertRaisesRegex(acceptance.AcceptanceError,
+                                        "requires an explicit fixed-system workspace assignment"):
+                acceptance._optional_workspace_assignment(policy, uid=1000, required=True)
+        policy.read_assignment.assert_not_called()
+
+    def test_static_fixed_layout_rejects_malformed_or_uninspectable_workspace_assignment(self):
+        policy = SimpleNamespace(
+            ASSIGNMENT=pathlib.Path("/tmp/workspace.json"), Refused=RuntimeError,
+            read_assignment=mock.Mock(side_effect=RuntimeError("unsafe")))
+        with (mock.patch.object(acceptance.os, "lstat", return_value=object()),
+              self.assertRaisesRegex(acceptance.AcceptanceError,
+                                     "assignment is unavailable or invalid")):
+            acceptance._optional_workspace_assignment(policy, uid=1000, required=False)
+        with (mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError),
+              self.assertRaisesRegex(acceptance.AcceptanceError,
+                                     "cannot be inspected safely")):
+            acceptance._optional_workspace_assignment(policy, uid=1000, required=False)
+
+    def test_system_installer_migrates_only_the_exact_legacy_state_directory(self):
+        state = system_installer.VM_STATE_DIRECTORY
+        self.assertEqual(vm.STATE_DIRECTORY_MODE, system_installer.VM_STATE_DIRECTORY_MODE)
+        metadata = {str(state): [stat.S_IFDIR | 0o750, 0, 4242]}
+        chmod_calls = []
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            path = pathlib.Path(path)
+            if path == state:
+                mode, uid, gid = metadata[str(state)]
+                return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid)
+            if path in (pathlib.Path("/"), pathlib.Path("/var"), pathlib.Path("/var/lib")):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            return real_lstat(path, *args, **kwargs)
+
+        def fake_chmod(path, mode, *, follow_symlinks=True):
+            chmod_calls.append((pathlib.Path(path), mode, follow_symlinks))
+            metadata[str(state)][0] = stat.S_IFDIR | mode
+
+        with (mock.patch.object(system_installer.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(system_installer.os, "chmod", side_effect=fake_chmod),
+              mock.patch.object(system_installer.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=4242)),
+              mock.patch.object(pathlib.Path, "exists", autospec=True,
+                                side_effect=lambda path: path == state),
+              mock.patch.object(pathlib.Path, "is_symlink", autospec=True,
+                                return_value=False)):
+            system_installer.ensure_dir(
+                state, group="lm-vm", mode=system_installer.VM_STATE_DIRECTORY_MODE)
+
+        self.assertEqual(chmod_calls, [(state, 0o751, False)])
+        self.assertEqual(stat.S_IMODE(metadata[str(state)][0]), 0o751)
+
+    def test_system_installer_does_not_migrate_other_directories_or_state_modes(self):
+        state = system_installer.VM_STATE_DIRECTORY
+        for path, group, expected_mode, actual_mode, actual_gid in (
+                (pathlib.Path("/var/lib/little-mester-vm"), "lm-vm", 0o751, 0o740, 4242),
+                (pathlib.Path("/var/lib/other-state"), "lm-vm", 0o751, 0o750, 4242),
+                (state, "lm-vm", 0o751, 0o750, 4243)):
+            with self.subTest(path=path, mode=actual_mode, gid=actual_gid):
+                info = SimpleNamespace(st_mode=stat.S_IFDIR | actual_mode,
+                                       st_uid=0, st_gid=actual_gid)
+                with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                      mock.patch.object(system_installer.grp, "getgrnam",
+                                        return_value=SimpleNamespace(gr_gid=4242)),
+                      mock.patch.object(pathlib.Path, "exists", autospec=True,
+                                        side_effect=lambda candidate: candidate == path),
+                      mock.patch.object(pathlib.Path, "is_symlink", autospec=True,
+                                        return_value=False),
+                      mock.patch.object(system_installer.os, "chmod") as chmod,
+                      self.assertRaises(RuntimeError)):
+                    system_installer.ensure_dir(path, group=group, mode=expected_mode)
+                chmod.assert_not_called()
+
+    def test_system_update_accepts_only_the_exact_old_or_new_state_directory(self):
+        for mode in (0o750, 0o751):
+            with self.subTest(mode=mode):
+                info = SimpleNamespace(st_mode=stat.S_IFDIR | mode,
+                                       st_uid=0, st_gid=4242)
+                with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                      mock.patch.object(system_installer.grp, "getgrnam",
+                                        return_value=SimpleNamespace(gr_gid=4242))):
+                    system_installer._validate_existing_vm_state_directory()
+
+        for info in (
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=4242),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=1, st_gid=4242),
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=4243)):
+            with (mock.patch.object(system_installer.os, "lstat", return_value=info),
+                  mock.patch.object(system_installer.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=4242)),
+                  self.assertRaises(RuntimeError)):
+                system_installer._validate_existing_vm_state_directory()
+
+    def test_workspace_daemon_acceptance_requires_kernel_nnp_confinement(self):
         active = {"ActiveState": "active", "MainPID": "123"}
         with mock.patch.object(acceptance, "service_state", return_value=active), \
-                mock.patch.object(pathlib.Path, "read_text", return_value="Name:\tvirtiofsd\nNoNewPrivs:\t0\n"):
+                mock.patch.object(pathlib.Path, "read_text", return_value="Name:\tvirtiofsd\nNoNewPrivs:\t1\n"):
             acceptance._verify_workspace_daemon_privileges()
         with mock.patch.object(acceptance, "service_state", return_value=active), \
-                mock.patch.object(pathlib.Path, "read_text", return_value="NoNewPrivs:\t1\n"), \
-                self.assertRaisesRegex(acceptance.AcceptanceError, "effective NoNewPrivs"):
+                mock.patch.object(pathlib.Path, "read_text", return_value="NoNewPrivs:\t0\n"), \
+                self.assertRaisesRegex(acceptance.AcceptanceError, "required NoNewPrivs confinement"):
             acceptance._verify_workspace_daemon_privileges()
 
     def test_system_installer_discovers_root_from_protected_installed_location(self):
@@ -144,15 +321,18 @@ class SystemdPolicyTests(unittest.TestCase):
         rollback.assert_called_once_with(root, "owner", "a" * 40)
         update.assert_not_called()
 
-    def test_workspace_unit_owner_is_substituted_into_launcher_and_user(self):
+    def test_workspace_unit_owner_is_substituted_only_into_root_bootstrap_argument(self):
         relative = "systemd/little-mester-vm-workspace.service"
         with mock.patch.object(system_installer.pwd, "getpwnam",
                                return_value=type("Account", (), {"pw_gid": 42})()), \
              mock.patch.object(system_installer.grp, "getgrgid",
                                return_value=type("Group", (), {"gr_name": "owner-group"})()):
             payload = system_installer.source_payload(ROOT, relative, "owner").decode()
-        self.assertIn("User=owner\n", payload)
-        self.assertIn("Group=owner-group\n", payload)
+        self.assertNotIn("\nUser=", payload)
+        self.assertIn("\nGroup=lm-vm-control\n", payload)
+        self.assertIn("Type=notify\n", payload)
+        self.assertIn("NotifyAccess=all", payload)
+        self.assertIn("PrivateNetwork=no\n", payload)
         self.assertIn("locked-service workspace --owner=owner\n", payload)
         self.assertNotIn("@LM_VM_OWNER", payload)
 
@@ -169,7 +349,6 @@ class SystemdPolicyTests(unittest.TestCase):
                 "{ path=/usr/bin/flock ; argv[]=/usr/bin/flock --shared --nonblock "
                 "/etc/little-mester-vm/code-update.lock /usr/bin/true ; "
                 "ignore_errors=no ; start_time=[n/a] }"),
-            "ConditionPathExists": "!/etc/little-mester-vm/code-update.in-progress",
         }
 
         def show(command, **_kwargs):
@@ -177,16 +356,223 @@ class SystemdPolicyTests(unittest.TestCase):
                                  if arg.startswith("--property="))
             return subprocess.CompletedProcess(command, 0, stdout=values[property_name], stderr="")
 
-        with mock.patch.object(system_installer.subprocess, "run", side_effect=show), \
+        with mock.patch.object(system_installer.subprocess, "run", side_effect=show) as run, \
              mock.patch.object(system_installer.pwd, "getpwnam",
-                               return_value=type("Account", (), {"pw_name": "owner"})()):
+                               return_value=type("Account", (), {"pw_name": "owner"})()), \
+             mock.patch.object(system_installer, "_profile_control_guard_installed",
+                               return_value=False), \
+             mock.patch.object(system_installer, "_effective_maintenance_condition_state",
+                               return_value="present") as condition:
             system_installer._verify_effective_unit_guard(unit, "owner", require_locked_launcher=True)
+            condition.assert_called_once_with(unit, system_units=system_installer.SYSTEM_UNITS)
+            self.assertFalse(any("ConditionPathExists" in argument
+                                 for call in run.call_args_list for argument in call.args[0]))
+
+            # The signed profile-exclusion drop-in appends its start check after
+            # the existing fixed-system check and shared code-update flock.
+            values["DropInPaths"] += f" /etc/systemd/system/{unit}.d/95-profile-exclusion.conf"
+            values["ExecStartPre"] += (
+                " ; { path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+                "/usr/libexec/little-mester-vm/profile-control singleton-start-guard ; "
+                "ignore_errors=no ; start_time=[n/a] }")
+            with mock.patch.object(system_installer, "_profile_control_guard_installed",
+                                   return_value=True):
+                system_installer._verify_effective_unit_guard(
+                    unit, "owner", require_locked_launcher=True)
+
             values["ExecStart"] = "{ path=/usr/bin/qemu-system-x86_64 ; argv[]=/usr/bin/qemu-system-x86_64 ; ignore_errors=no }"
             # A legacy direct-exec unit is allowed during pre-replacement
             # guard installation, but not at successful completion.
-            system_installer._verify_effective_unit_guard(unit, "owner")
-            with self.assertRaisesRegex(RuntimeError, "locked-service launcher"):
-                system_installer._verify_effective_unit_guard(unit, "owner", require_locked_launcher=True)
+            with mock.patch.object(system_installer, "_profile_control_guard_installed",
+                                   return_value=True):
+                system_installer._verify_effective_unit_guard(unit, "owner")
+                with self.assertRaisesRegex(RuntimeError, "locked-service launcher"):
+                    system_installer._verify_effective_unit_guard(
+                        unit, "owner", require_locked_launcher=True)
+
+    def test_installer_uses_shared_system_acceptance_condition_primitive(self):
+        unit = "little-mester-vm.service"
+        shared = type("Shared", (), {
+            "effective_maintenance_condition": mock.Mock(return_value="present")})()
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", shared):
+            self.assertEqual(system_installer._effective_maintenance_condition_state(unit),
+                             "present")
+        shared.effective_maintenance_condition.assert_called_once_with(unit)
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", shared), \
+             self.assertRaisesRegex(RuntimeError, "unknown fixed unit"):
+            system_installer._effective_maintenance_condition_state("untrusted.service")
+
+    def test_installer_loads_the_shared_condition_primitive_from_its_pinned_source_tree(self):
+        with mock.patch.object(system_installer, "_SYSTEM_ACCEPTANCE_MODULE", None):
+            shared = system_installer._system_acceptance_module()
+        expected = ROOT / "lib/vm/system-acceptance.py"
+        self.assertEqual(pathlib.Path(shared.__file__).resolve(), expected.resolve())
+        self.assertTrue(callable(shared.effective_maintenance_condition))
+
+    def test_signed_installer_entrypoint_prevents_bytecode_for_shared_acceptance_loader(self):
+        with tempfile.TemporaryDirectory(prefix="vm-installer-bytecode-") as temporary:
+            root = pathlib.Path(temporary) / "candidate"
+            for relative in ("tools/vm-system-install", "lib/vm/system-acceptance.py",
+                             "lib/vm/vm-stage-reporting.py"):
+                source = ROOT / relative
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+
+            probe = textwrap.dedent('''\
+                import importlib.machinery, importlib.util, os, pathlib, sys, types
+
+                root = pathlib.Path(sys.argv[1])
+                entry = root / "tools/vm-system-install"
+                loader = importlib.machinery.SourceFileLoader(
+                    "vm_system_install_bytecode_probe", str(entry))
+                # Importing the entrypoint as a fixture would otherwise cache
+                # its own bytecode before its main() guard runs.
+                loader.set_data = lambda *_args, **_kwargs: None
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                assert spec is not None
+                namespace = importlib.util.module_from_spec(spec)
+                sys.modules[loader.name] = namespace
+                loader.exec_module(namespace)
+                assert not sys.dont_write_bytecode, "-I unexpectedly disabled bytecode writes"
+                namespace.source_root = lambda: root
+                namespace.verify_source = lambda _root: None
+                namespace.refuse = lambda _message: None
+                namespace.pwd.getpwnam = lambda _name: types.SimpleNamespace(pw_uid=1)
+
+                def exercise_signed_loader(*_args, **_kwargs):
+                    namespace._system_acceptance_module()
+
+                namespace.install_profile_control = exercise_signed_loader
+                os.environ["SUDO_USER"] = "fixture-owner"
+                sys.argv = [str(entry), "--install-profile-control", "--bundle", "/dev/null",
+                            "--signature", "/dev/null"]
+                assert namespace.main() == 0
+                assert sys.dont_write_bytecode
+                loaded = namespace._SYSTEM_ACCEPTANCE_MODULE
+                assert pathlib.Path(loaded.__file__).resolve() == (
+                    root / "lib/vm/system-acceptance.py").resolve()
+                assert not list(root.rglob("*.pyc")), "pinned installer source gained bytecode"
+            ''')
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", probe, str(root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(root.rglob("__pycache__")))
+
+    def test_direct_singleton_runtime_entrypoint_prevents_helper_bytecode(self):
+        with tempfile.TemporaryDirectory(prefix="system-vm-bytecode-") as temporary:
+            runtime = pathlib.Path(temporary) / "lib/vm"
+            runtime.mkdir(parents=True)
+            for name in ("system-vm.py", "vm-instance.py", "vm-stage-reporting.py",
+                         "vm-code-lock.py", "cloud-init-status.py"):
+                source = ROOT / "lib/vm" / name
+                destination = runtime / name
+                shutil.copyfile(source, destination)
+                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+            result = subprocess.run(
+                [sys.executable, "-I", str(runtime / "system-vm.py"), "--help"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(runtime.rglob("__pycache__")))
+
+    def test_workspace_services_host_preflight_does_not_require_kvm(self):
+        script = textwrap.dedent(f"""\
+            set -euo pipefail
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_require_kvm() {{ printf 'KVM_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_commands() {{ printf 'VM_COMMANDS_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_workspace_commands() {{ printf 'WORKSPACE_COMMANDS_CHECKED\\n'; return 0; }}
+            vm_host_preflight --workspace-services-only
+        """)
+        result = subprocess.run(["/usr/bin/bash", "-c", script],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WORKSPACE_COMMANDS_CHECKED", result.stdout)
+        self.assertIn("HOST_WORKSPACE_SERVICES_PREFLIGHT_PASS", result.stdout)
+        self.assertNotIn("KVM_CHECK_CALLED", result.stdout)
+        self.assertNotIn("VM_COMMANDS_CHECK_CALLED", result.stdout)
+
+    def test_full_host_preflight_still_requires_kvm_before_vm_commands(self):
+        script = textwrap.dedent(f"""\
+            set -euo pipefail
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_require_kvm() {{ printf 'KVM_CHECK_CALLED\\n'; return 1; }}
+            vm_host_require_commands() {{ printf 'VM_COMMANDS_CHECK_CALLED\\n'; return 0; }}
+            vm_host_preflight
+        """)
+        result = subprocess.run(["/usr/bin/bash", "-c", script],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("KVM_CHECK_CALLED", result.stdout)
+        self.assertNotIn("VM_COMMANDS_CHECK_CALLED", result.stdout)
+
+    def test_host_launcher_cloud_init_command_uses_the_installed_fixed_cli(self):
+        script = textwrap.dedent(f"""\
+            VM_HOST_SCRIPT_ROOT={shlex.quote(str(ROOT))}
+            source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+            vm_host_cloud_init_status_command
+        """)
+        result = subprocess.run(
+            ["/usr/bin/bash", "-c", script], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/usr/bin/stat --format=%u:%g:%a:%h:%F", result.stdout)
+        self.assertIn("/usr/bin/sha256sum -c -", result.stdout)
+        self.assertIn(hashlib.sha256(
+            (ROOT / "lib/vm/cloud-init-status.py").read_bytes()).hexdigest(), result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith(
+            "/usr/bin/python3 -I /usr/local/libexec/mester-vm-cloud-init-status.py wait"))
+        self.assertNotIn("python3 -I -c", result.stdout)
+
+    def test_profile_control_bootstrap_accepts_only_the_pre_enrolled_trust_key(self):
+        with tempfile.TemporaryDirectory(prefix="profile-control-substrate-") as temporary:
+            config = pathlib.Path(temporary) / "config"
+            config.mkdir(mode=0o750)
+            lock = config / "code-update.lock"
+            lock.write_bytes(b"")
+            lock.chmod(0o660)
+            trust_key = config / "profile-control-trust.pem"
+            trust_key.write_bytes(b"pre-enrolled public key")
+            trust_key.chmod(0o644)
+            control_gid = 4321
+            directory_info = SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=control_gid)
+            key_info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_nlink=1)
+            lock_info = SimpleNamespace(
+                st_size=0, st_mode=stat.S_IFREG | 0o660, st_nlink=1,
+                st_uid=0, st_gid=control_gid)
+            real_lstat = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                path = pathlib.Path(path)
+                if path == config:
+                    return directory_info
+                if path == trust_key:
+                    return key_info
+                return real_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
+                  mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
+                  mock.patch.object(system_installer.os, "fstat", return_value=lock_info)):
+                system_installer._ensure_profile_control_substrate(control_gid)
+
+            unexpected = config / "foreign.conf"
+            unexpected.write_text("preserve me")
+            with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
+                  mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
+                  self.assertRaisesRegex(RuntimeError, "unexpected config substrate entries")):
+                system_installer._ensure_profile_control_substrate(control_gid)
 
     def test_qemu_is_main_process_and_service_policy_has_bounded_cgroup_fallback(self):
         unit = (ROOT / "systemd/little-mester-vm.service").read_text()
@@ -200,6 +586,10 @@ class SystemdPolicyTests(unittest.TestCase):
             "/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "guest-ready"])
         self.assertEqual(system_installer.FILES["lib/vm/system-vm.py"],
                          ("/usr/lib/little-mester-vm/system-vm.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/vm-code-lock.py"],
+                         ("/usr/lib/little-mester-vm/vm-code-lock.py", 0o644))
+        self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES["lib/vm/vm-code-lock.py"],
+                         (pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"), 0o644))
         self.assertIn("def _locked_service_exec", (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn('if args.action == "guest-ready":\n            _qemu_guest_ready()',
                       (ROOT / "lib/vm/system-vm.py").read_text())
@@ -212,94 +602,377 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("SupplementaryGroups=kvm lm-vm-control", unit)
         self.assertIn("ReadWritePaths=/var/lib/little-mester-vm/disk.qcow2 /run/little-mester-vm", unit)
         self.assertNotIn("parent-supervisor", unit)
-        with mock.patch.object(vm, "_verify_kvm_access"), \
-             mock.patch.object(vm, "_require_fixed_file"), \
-             mock.patch.object(vm, "_validate_runtime_directory"), \
-             mock.patch.object(vm, "_verify_workspace_share"), \
-             mock.patch.object(vm, "read_proxy_port", return_value=vm.PROXY_PORT):
-            expected = vm.qemu_argv()
-        self.assertTrue(expected[0].endswith("qemu-system-x86_64"))
-        self.assertIn("-blockdev", expected)
+        helper = (ROOT / "lib/vm/system-vm.py").read_text()
+        self.assertIn("def prepare_qemu_launch", helper)
+        self.assertIn("def exec_qemu", helper)
 
     def test_fixed_service_launcher_holds_shared_lock_across_exec(self):
-        class ExecReached(Exception):
+        class LaunchReached(Exception):
             pass
 
-        def record_exec(*args):
-            events.append("exec")
-            raise ExecReached
-
-        def record_event(event):
-            return lambda *args: events.append(event)
-
         control_gid, kvm_gid = 5150, 5151
-        lock_stat = type("Stat", (), {
-            "st_mode": stat.S_IFREG | 0o660, "st_nlink": 1, "st_uid": 0,
-            "st_gid": control_gid,
-        })()
         group_ids = {"lm-vm-control": control_gid, "kvm": kvm_gid}
         account = type("Account", (), {"pw_uid": 1101, "pw_gid": 1101})()
-        events = []
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = pathlib.Path(tmp) / "update-marker"
-            with mock.patch.object(vm, "CODE_UPDATE_MARKER", marker), \
-                 mock.patch.object(vm.os, "geteuid", return_value=0), \
-                 mock.patch.object(vm.os, "open", return_value=41), \
-                 mock.patch.object(vm.os, "fstat", return_value=lock_stat), \
+        with mock.patch.object(vm.os, "geteuid", return_value=0), \
                  mock.patch.object(vm.grp, "getgrnam",
                                    side_effect=lambda name: type("Group", (), {
                                        "gr_gid": group_ids[name]})()), \
                  mock.patch.object(vm.pwd, "getpwnam", return_value=account), \
-                 mock.patch.object(vm.fcntl, "flock") as flock, \
-                 mock.patch.object(vm.os, "setgroups", side_effect=record_event("setgroups")) as setgroups, \
-                 mock.patch.object(vm.os, "setgid", side_effect=record_event("setgid")) as setgid, \
-                 mock.patch.object(vm.os, "setuid", side_effect=record_event("setuid")) as setuid, \
-                 mock.patch.object(vm, "_set_no_new_privs", side_effect=record_event("nnp")) as set_no_new_privs, \
-                 mock.patch.object(vm.os, "set_inheritable", side_effect=record_event("inheritable")) as inheritable, \
-                 mock.patch.object(vm.os, "execv", side_effect=record_exec), \
+                 mock.patch.object(vm, "take_code_lock", return_value=41) as take_lock, \
+                 mock.patch.object(vm, "exec_qemu", side_effect=LaunchReached) as exec_qemu, \
                  mock.patch.object(vm.os, "close") as close, \
-                 mock.patch.object(vm, "qemu_argv", return_value=["/usr/bin/qemu"]):
-                with self.assertRaises(ExecReached):
-                    vm._locked_service_exec("qemu")
-        flock.assert_called_once_with(41, vm.fcntl.LOCK_SH | vm.fcntl.LOCK_NB)
-        setgroups.assert_called_once_with([control_gid, kvm_gid])
-        setgid.assert_called_once_with(account.pw_gid)
-        setuid.assert_called_once_with(account.pw_uid)
-        set_no_new_privs.assert_called_once_with()
-        inheritable.assert_called_once_with(41, True)
+                 self.assertRaises(LaunchReached):
+            vm._locked_service_exec("qemu")
+        take_lock.assert_called_once_with()
+        exec_qemu.assert_called_once_with(vm.INSTANCE, lock_fd=41)
         close.assert_called_once_with(41)
-        self.assertLess(events.index("setgroups"), events.index("setgid"))
-        self.assertLess(events.index("setgid"), events.index("setuid"))
-        self.assertLess(events.index("setuid"), events.index("nnp"))
-        self.assertLess(events.index("nnp"), events.index("inheritable"))
-        self.assertLess(events.index("inheritable"), events.index("exec"))
+
+    def test_shared_qemu_launcher_drops_identity_before_preparation_for_both_instances(self):
+        class ExecReached(Exception):
+            pass
+
+        current = pwd.getpwuid(os.geteuid())
+        kvm_gid, control_gid = 5151, 5150
+        profile = SimpleNamespace(kind="profile", vm_user=current.pw_name,
+                                  vm_uid=current.pw_uid, vm_gid=current.pw_gid)
+        for instance, groups, profile_artifacts in (
+                (vm.INSTANCE, [control_gid, kvm_gid], None),
+                (profile, [kvm_gid], {"disk": {"inode": 1}})):
+            with self.subTest(kind=instance.kind):
+                events = []
+                descriptor = 52
+
+                def event(name):
+                    return lambda *_args: events.append(name)
+
+                def prepare(observed_instance, *, profile_artifacts=None):
+                    self.assertIs(observed_instance, instance)
+                    self.assertEqual(profile_artifacts, profile_artifacts_expected)
+                    events.append("prepare")
+                    return ["/usr/bin/qemu-system-x86_64"], (descriptor,)
+
+                profile_artifacts_expected = profile_artifacts
+                group_ids = {"kvm": kvm_gid, "lm-vm-control": control_gid}
+                with (mock.patch.object(vm.os, "geteuid", return_value=0),
+                      mock.patch.object(vm, "_validate_code_lock_fd") as validate_lock,
+                      mock.patch.object(vm.pwd, "getpwnam", return_value=current),
+                      mock.patch.object(vm.grp, "getgrnam", side_effect=lambda name:
+                                        SimpleNamespace(gr_gid=group_ids[name])),
+                      mock.patch.object(vm.os, "setgroups", side_effect=event("setgroups")) as setgroups,
+                      mock.patch.object(vm.os, "setgid", side_effect=event("setgid")),
+                      mock.patch.object(vm.os, "setuid", side_effect=event("setuid")),
+                      mock.patch.object(vm, "_set_no_new_privs", side_effect=event("nnp")),
+                      mock.patch.object(vm, "prepare_qemu_launch", side_effect=prepare),
+                      mock.patch.object(vm.os, "set_inheritable", side_effect=event("inherit")),
+                      mock.patch.object(vm.os, "execv", side_effect=ExecReached),
+                      mock.patch.object(vm.os, "close") as close,
+                      mock.patch.dict(vm.os.environ, {}, clear=True),
+                      self.assertRaises(ExecReached)):
+                    vm.exec_qemu(instance, lock_fd=41, profile_artifacts=profile_artifacts)
+
+                validate_lock.assert_called_once_with(41)
+                setgroups.assert_called_once_with(groups)
+                close.assert_called_once_with(descriptor)
+                self.assertLess(events.index("setgroups"), events.index("setgid"))
+                self.assertLess(events.index("setgid"), events.index("setuid"))
+                self.assertLess(events.index("setuid"), events.index("nnp"))
+                self.assertLess(events.index("nnp"), events.index("prepare"))
+                self.assertLess(events.index("prepare"), events.index("inherit"))
+
+    def test_profile_qemu_provisioner_cache_is_sha_scoped_and_path_bound(self):
+        sha_a, sha_b = "a" * 40, "b" * 40
+        names = (f"profile_control_provision_runtime_{sha_a}",
+                 f"profile_control_provision_runtime_{sha_b}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="profile-provisioner-cache-") as temporary:
+                root = pathlib.Path(temporary)
+                paths = {}
+                verified = {}
+                for sha, marker, name in ((sha_a, "runtime-a", names[0]),
+                                          (sha_b, "runtime-b", names[1])):
+                    lib_vm = root / sha / "lib/vm"
+                    lib_vm.mkdir(parents=True)
+                    provision_path = lib_vm / "parent-provision.py"
+                    provision_path.write_text("# provisioner fixture\n", encoding="ascii")
+                    paths[sha] = lib_vm / "system-vm.py"
+                    verified[name] = SimpleNamespace(
+                        __file__=str(provision_path), __name__=name, TEST_RUNTIME=marker)
+                    sys.modules[name] = verified[name]
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    first = vm._load_profile_provision(
+                        SimpleNamespace(kind="profile", runtime_sha=sha_a))
+                with mock.patch.object(vm, "__file__", str(paths[sha_b])):
+                    second = vm._load_profile_provision(
+                        SimpleNamespace(kind="profile", runtime_sha=sha_b))
+                self.assertIs(first, verified[names[0]])
+                self.assertIs(second, verified[names[1]])
+                self.assertNotEqual(first.__name__, second.__name__)
+                self.assertEqual(pathlib.Path(first.__file__),
+                                 paths[sha_a].with_name("parent-provision.py"))
+                self.assertEqual(pathlib.Path(second.__file__),
+                                 paths[sha_b].with_name("parent-provision.py"))
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    with self.assertRaisesRegex(vm.Refused, "selected runtime SHA"):
+                        vm._load_profile_provision(
+                            SimpleNamespace(kind="profile", runtime_sha=sha_b))
+                sys.modules.pop(names[0])
+                with mock.patch.object(vm, "__file__", str(paths[sha_a])):
+                    with self.assertRaisesRegex(vm.Refused, "verified selected-SHA lease"):
+                        vm._load_profile_provision(
+                            SimpleNamespace(kind="profile", runtime_sha=sha_a))
+        finally:
+            for name in names:
+                sys.modules.pop(name, None)
+
+    def test_shared_qemu_preparation_opens_multiple_instance_assets_as_service_user(self):
+        service = pwd.getpwuid(os.geteuid())
+        provision = load("system_vm_test_provision", ROOT / "lib/vm/parent-provision.py")
+        opened_policy = []
+
+        with tempfile.TemporaryDirectory(prefix="shared-qemu-launch-") as temporary:
+            root = pathlib.Path(temporary)
+            proxy_listeners = []
+            metrics_sockets = []
+
+            def listener_port():
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                proxy_listeners.append(listener)
+                return listener.getsockname()[1]
+
+            def runtime(root_dir, name):
+                directory = root_dir / name / "qmp"
+                directory.mkdir(parents=True, mode=0o700)
+                directory.chmod(0o700)
+                return directory
+
+            def metrics_socket(path):
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                listener.bind(str(path))
+                os.chmod(path, 0o600)
+                metrics_sockets.append(listener)
+                return path
+
+            singleton_root = root / "singleton"
+            singleton_root.mkdir()
+            singleton_disk = singleton_root / "disk.qcow2"
+            singleton_seed = singleton_root / "seed.iso"
+            singleton_disk.write_bytes(b"singleton disk")
+            singleton_seed.write_bytes(b"singleton seed")
+            singleton_disk.chmod(0o600)
+            singleton_seed.chmod(0o640)
+            singleton_qmp_runtime = runtime(singleton_root, "runtime")
+            singleton = SimpleNamespace(
+                kind="singleton", name="little-mester-system-vm", vm_user=service.pw_name,
+                vm_uid=None, vm_gid=None, disk=singleton_disk, seed=singleton_seed,
+                qmp_runtime=singleton_qmp_runtime,
+                metrics_socket=metrics_socket(singleton_qmp_runtime / "metrics.sock"),
+                ssh_port=22222, proxy_port=listener_port(), metrics_port=32129,
+                cpus=2, memory_mib=4096,
+                workspace_socket=singleton_root / "workspace/virtiofs.sock")
+            singleton.qmp_socket = singleton.qmp_runtime / "qmp.sock"
+
+            base_path = root / "approved-base.qcow2"
+            base_path.write_bytes(b"fixture base bytes")
+            base_path.chmod(0o444)
+            profiles = []
+            profile_disk_inodes = []
+            for name, ssh_port in (("profile-a", 22223), ("profile-b", 22226)):
+                vm_dir = root / name / "vm"
+                vm_dir.mkdir(parents=True, mode=0o700)
+                vm_dir.chmod(0o700)
+                profile_runtime = runtime(root, name)
+                disk_path = vm_dir / "disk.qcow2"
+                seed_path = vm_dir / "seed.iso"
+                host_key = vm_dir / "ssh_host_ed25519_key"
+                host_public = pathlib.Path(str(host_key) + ".pub")
+                seed_path.write_bytes(f"seed-{name}".encode())
+                host_key.write_bytes(b"private host key\n")
+                host_public.write_bytes(b"ssh-ed25519 AAAATEST\n")
+                seed_path.chmod(0o600)
+                host_key.chmod(0o600)
+                host_public.chmod(0o644)
+
+                backing = str(base_path).encode("utf-8")
+                backing_offset = 528
+                header = struct.pack(
+                    ">IIQI I Q I I Q Q I I Q Q Q Q I I",
+                    provision.PROFILE_QCOW_MAGIC, 3, backing_offset, len(backing), 16,
+                    provision.PROFILE_OVERLAY_SIZE, 0, 128, 196608, 65536, 1,
+                    0, 0, 0, 0, 0, 4, provision.PROFILE_QCOW_HEADER_LENGTH)
+                features = provision._profile_feature_table()
+                extensions = (
+                    struct.pack(">II", provision.PROFILE_QCOW_BACKING_FORMAT, 5)
+                    + b"qcow2" + b"\0" * 3
+                    + struct.pack(">II", provision.PROFILE_QCOW_FEATURE_TABLE, len(features))
+                    + features + struct.pack(">II", 0, 0))
+                self.assertEqual(len(extensions), backing_offset - 112)
+                disk_fd = os.open(disk_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                  0o600)
+                try:
+                    os.ftruncate(disk_fd, 262144)
+                    os.pwrite(disk_fd, header + b"\0" * 8, 0)
+                    os.pwrite(disk_fd, extensions, 112)
+                    os.pwrite(disk_fd, backing, backing_offset)
+                    disk_info = os.fstat(disk_fd)
+                finally:
+                    os.close(disk_fd)
+                profile_disk_inodes.append(disk_info.st_ino)
+                seed_info = seed_path.stat()
+                private_info = host_key.stat()
+                public_info = host_public.stat()
+                artifacts = {
+                    "disk": {"device": disk_info.st_dev, "inode": disk_info.st_ino,
+                             "virtual_size": provision.PROFILE_OVERLAY_SIZE,
+                             # Guest writes may grow the overlay after install;
+                             # the stored allocation is not an immutable pin.
+                             "allocated_bytes": max(1, disk_info.st_blocks * 256)},
+                    "seed": {"device": seed_info.st_dev, "inode": seed_info.st_ino,
+                             "sha256": hashlib.sha256(seed_path.read_bytes()).hexdigest()},
+                    "host_private": {"device": private_info.st_dev,
+                                     "inode": private_info.st_ino},
+                    "host_public": {"device": public_info.st_dev,
+                                    "inode": public_info.st_ino,
+                                    "sha256": hashlib.sha256(host_public.read_bytes()).hexdigest()},
+                }
+                instance = SimpleNamespace(
+                    kind="profile", name=f"little-mester-profile-{name}",
+                    vm_user=service.pw_name, vm_uid=service.pw_uid, vm_gid=service.pw_gid,
+                    disk=disk_path, seed=seed_path, base_path=base_path, host_key=host_key,
+                    qmp_runtime=profile_runtime, ssh_port=ssh_port,
+                    proxy_port=listener_port(), metrics_port=ssh_port + 2,
+                    metrics_socket=metrics_socket(profile_runtime / "metrics.sock"),
+                    cpus=2, memory_mib=4096,
+                    workspace_path=pathlib.Path("/workspace"),
+                    workspace_device=8, workspace_inode=19, workspace_mount_id=27,
+                    workspace_socket=profile_runtime / "virtiofs.sock")
+                instance.qmp_socket = profile_runtime / "qmp.sock"
+                profiles.append((instance, artifacts))
+
+            real_open_asset = vm._open_qemu_asset
+
+            def open_as_current_uid(path, **kwargs):
+                original_policy = (kwargs["uid"], kwargs["gid"], kwargs["mode"], kwargs["access"])
+                opened_policy.append((path, original_policy))
+                # Fixtures are created by the unprivileged test account. Keep
+                # the production owner/mode checks but bind them to that actual
+                # identity rather than requiring root-owned test files.
+                if path == singleton_seed or path == base_path:
+                    kwargs["uid"] = service.pw_uid
+                    kwargs["gid"] = service.pw_gid
+                return real_open_asset(path, **kwargs)
+
+            def verify_fixture_base(fd, *, expected_path):
+                info = os.fstat(fd)
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o444)
+                self.assertEqual(os.readlink(f"/proc/self/fd/{fd}"), expected_path)
+
+            with (mock.patch.object(vm, "_verify_kvm_access"),
+                  mock.patch.object(vm, "_verify_workspace_share"),
+                  mock.patch.object(vm, "_open_qemu_asset", side_effect=open_as_current_uid),
+                  mock.patch.object(vm, "_load_profile_provision", return_value=provision),
+                  mock.patch.object(provision, "verify_approved_profile_base_fd",
+                                    side_effect=verify_fixture_base)):
+                for instance, pins in ((singleton, None), *profiles):
+                    with self.subTest(instance=instance.name):
+                        argv, descriptors = vm.prepare_qemu_launch(
+                            instance, profile_artifacts=pins)
+                        try:
+                            self.assertEqual(len(descriptors), 2 if pins is None else 3)
+                            self.assertTrue(all(os.get_inheritable(fd) for fd in descriptors))
+                            for fd in descriptors:
+                                self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+                            joined = " ".join(argv)
+                            self.assertIn("filename=/dev/fdset/", joined)
+                            self.assertNotIn(str(instance.disk), joined)
+                            self.assertNotIn(str(instance.seed), joined)
+                            if pins is not None:
+                                self.assertIn("backing=profile-base-qcow2", joined)
+                                self.assertNotIn(str(instance.base_path), joined)
+                            else:
+                                self.assertIn("opaque=system-disk", joined)
+                        finally:
+                            for fd in descriptors:
+                                os.close(fd)
+
+            self.assertTrue(any(path == singleton_seed and policy[:3] == (0, service.pw_gid, 0o640)
+                                for path, policy in opened_policy))
+            self.assertEqual(sum(path == base_path for path, _policy in opened_policy), 2)
+            self.assertEqual(len(set(profile_disk_inodes)), 2,
+                             "separate profiles must retain distinct overlay files")
+            self.assertEqual(len(proxy_listeners), 3)
+            for listener in proxy_listeners:
+                listener.close()
+            for listener in metrics_sockets:
+                listener.close()
+
+    def test_qemu_asset_open_rejects_wrong_inode_and_symlink(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="qemu-asset-refusal-") as temporary:
+            root = pathlib.Path(temporary)
+            asset = root / "disk.qcow2"
+            asset.write_bytes(b"disk")
+            asset.chmod(0o600)
+            info = asset.stat()
+            with self.assertRaisesRegex(vm.Refused, "pin is unsafe"):
+                vm._open_qemu_asset(
+                    asset, uid=uid, gid=gid, mode=0o600, access=os.O_RDWR,
+                    identity=(info.st_dev, info.st_ino + 1))
+            alias = root / "alias.qcow2"
+            alias.symlink_to(asset)
+            with self.assertRaisesRegex(vm.Refused, "syscall=os.open.*errno=40:ELOOP"):
+                vm._open_qemu_asset(alias, uid=uid, gid=gid, mode=0o600,
+                                    access=os.O_RDWR)
+
+    def test_qemu_asset_open_diagnostic_names_first_denied_path_component(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="qemu-asset-diagnostic-") as temporary:
+            root = pathlib.Path(temporary)
+            state = root / "little-mester-vm"
+            profiles = state / "profiles"
+            profile_vm = profiles / "ci-profile" / "vm"
+            profile_vm.mkdir(parents=True)
+            asset = profile_vm / "disk.qcow2"
+            asset.write_bytes(b"disk")
+            real_open = os.open
+
+            def denied_open(path, flags, *args, **kwargs):
+                candidate = pathlib.Path(path)
+                if candidate == asset and not flags & getattr(os, "O_PATH", 0):
+                    raise OSError(errno.EACCES, "permission denied", str(candidate))
+                if candidate == profiles and flags & getattr(os, "O_PATH", 0):
+                    raise OSError(errno.EACCES, "permission denied", str(candidate))
+                return real_open(path, flags, *args, **kwargs)
+
+            with (mock.patch.object(vm.os, "open", side_effect=denied_open),
+                  self.assertRaises(vm.Refused) as caught):
+                vm._open_qemu_asset(
+                    asset, uid=uid, gid=gid, mode=0o600, access=os.O_RDWR)
+
+            message = str(caught.exception)
+            self.assertIn("syscall=os.open flags=O_RDWR|O_NOFOLLOW|O_CLOEXEC", message)
+            self.assertIn("errno=13:EACCES", message)
+            self.assertIn(f"first_failed_component={profiles} blocked_by={state}", message)
+            self.assertIn(f"euid={uid} egid={gid}", message)
+            self.assertIn("cap_eff=", message)
+            self.assertIn("mount_ns=", message)
 
     def test_locked_launcher_enforces_no_new_privs_for_roles_except_workspace(self):
         self.assertEqual(vm.NNP_REQUIRED_ROLES, frozenset({"qemu", "proxy", "metrics"}))
         account = type("Account", (), {"pw_uid": 1101, "pw_gid": 1101})()
-        lock_stat = type("Stat", (), {
-            "st_mode": stat.S_IFREG | 0o660, "st_nlink": 1, "st_uid": 0,
-            "st_gid": 5150,
-        })()
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = pathlib.Path(tmp) / "update-marker"
-            with mock.patch.object(vm, "CODE_UPDATE_MARKER", marker), \
-                 mock.patch.object(vm.os, "geteuid", return_value=0), \
-                 mock.patch.object(vm.os, "open", return_value=41), \
-                 mock.patch.object(vm.os, "fstat", return_value=lock_stat), \
+        with mock.patch.object(vm.os, "geteuid", return_value=0), \
+                 mock.patch.object(vm, "take_code_lock", return_value=41), \
                  mock.patch.object(vm.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 5150})()), \
                  mock.patch.object(vm.pwd, "getpwnam", return_value=account), \
-                 mock.patch.object(vm.fcntl, "flock"), \
                  mock.patch.object(vm.os, "setgroups"), \
                  mock.patch.object(vm.os, "setgid"), \
                  mock.patch.object(vm.os, "setuid"), \
                  mock.patch.object(vm, "_set_no_new_privs", side_effect=vm.Refused("prctl failed")), \
-                 mock.patch.object(vm.os, "set_inheritable"), \
-                 mock.patch.object(vm.os, "execv") as execv, \
                  mock.patch.object(vm.os, "close"):
                 with self.assertRaisesRegex(vm.Refused, "prctl failed"):
                     vm._locked_service_exec("proxy")
-        execv.assert_not_called()
 
     def test_set_no_new_privs_uses_checked_prctl_call(self):
         libc = mock.Mock()
@@ -340,6 +1013,17 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"--port", str(PROXY_PORT)', (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn("def _verify_kvm_access", (ROOT / "lib/vm/system-vm.py").read_text())
 
+    def test_proxy_listener_probe_accepts_a_derived_profile_port(self):
+        with mock.patch.object(vm.socket, "create_connection") as connect:
+            self.assertEqual(vm.read_proxy_port(), vm.PROXY_PORT)
+            connect.assert_called_once_with(("127.0.0.1", vm.PROXY_PORT), timeout=1)
+        with mock.patch.object(vm.socket, "create_connection") as connect:
+            self.assertEqual(vm.read_proxy_port(22224), 22224)
+            connect.assert_called_once_with(("127.0.0.1", 22224), timeout=1)
+        for invalid in (0, 1023, 65536, True):
+            with self.subTest(port=invalid), self.assertRaises(vm.Refused):
+                vm.read_proxy_port(invalid)
+
     def test_kvm_device_group_dac_is_checked_in_addition_to_deviceallow(self):
         device = type("Device", (), {"st_mode": stat.S_IFCHR | 0o660, "st_gid": 4242})()
         with mock.patch.object(vm.grp, "getgrnam", return_value=type("Group", (), {"gr_gid": 4242})()), \
@@ -377,7 +1061,9 @@ class SystemdPolicyTests(unittest.TestCase):
         entries = [line for line in sudoers if line.startswith("%")]
         self.assertEqual(entries, [
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl start little-mester-vm.service",
-            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl start little-mester-vm-workspace.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm-workspace.service",
+            "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/systemctl stop little-mester-vm.service little-mester-vm-proxy.service little-mester-vm-workspace.service little-mester-vm-metrics.service",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm-workspace.py configure",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/stat --format=%f\\:%d\\:%i -- /var/lib/little-mester-vm/disk.qcow2",
             "%lm-vm-control ALL=(root) NOPASSWD: /usr/bin/cat -- /etc/sudoers.d/little-mester-vm",
@@ -424,9 +1110,67 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertEqual(vm._fixed_exec_locked("tui"), 0)
             self.assertEqual(ssh.call_args.args[0], "/usr/local/bin/lm-opencode")
 
+    def test_shared_stop_transaction_waits_for_delayed_dependent_units(self):
+        units = vm.SYSTEM_UNITS
+        inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+        states = {unit: inactive for unit in units}
+        states[units[1]] = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+        events = []
+
+        def systemctl(argv, **_kwargs):
+            if argv[:5] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", units[0]]:
+                self.assertEqual(tuple(argv[4:]), units)
+                events.append("stop-transaction-start")
+                # Simulate the VM finishing before its dependent proxy.
+                time.sleep(0.02)
+                states[units[1]] = inactive
+                events.append("stop-transaction-complete")
+                return subprocess.CompletedProcess(argv, 0)
+            unit = argv[-1]
+            self.assertIn("stop-transaction-complete", events)
+            events.append("verify:" + unit)
+            return subprocess.CompletedProcess(argv, 0, states[unit], "")
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(vm.stop_systemd_units(units, privileged=True), 0)
+        self.assertEqual(events[:2], ["stop-transaction-start", "stop-transaction-complete"])
+        self.assertEqual(events[2:], ["verify:" + unit for unit in units])
+
+    def test_shared_stop_transaction_refuses_a_dependent_service_that_did_not_stop(self):
+        vm_unit = "little-mester-vm-profile-0123456789ab.service"
+        units = (vm_unit, vm_unit.removesuffix(".service") + "-proxy.service",
+                 vm_unit.removesuffix(".service") + "-workspace.service",
+                 vm_unit.removesuffix(".service") + "-metrics.service")
+        state = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+
+        def systemctl(argv, **_kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, state, "")
+            self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl), \
+                self.assertRaisesRegex(vm.Refused, "did not stop all VM services"):
+            vm.stop_systemd_units(units)
+
+    def test_shared_stop_transaction_preserves_forced_stop_failure_status(self):
+        units = vm.SYSTEM_UNITS
+        states = {unit: "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                  for unit in units}
+        states[units[0]] = "LoadState=loaded\nActiveState=failed\nMainPID=0\n"
+
+        def systemctl(argv, **_kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, states[argv[-1]], "")
+            return subprocess.CompletedProcess(argv, 1)
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(vm.stop_systemd_units(units, privileged=True), 1)
+
     def test_install_manifest_contains_all_fixed_assets(self):
         required = {
-            "lib/vm/system-vm.py", "systemd/little-mester-vm.service",
+            "lib/vm/system-vm.py", "lib/vm/cloud-init-status.py",
+            "systemd/little-mester-vm.service",
             "lib/vm/system-vm-workspace.py", "systemd/little-mester-vm-workspace.service",
             "systemd/little-mester-vm-metrics.service",
             "lib/vm/guest-opencode-preferences.py",
@@ -445,6 +1189,7 @@ class SystemdPolicyTests(unittest.TestCase):
             "lib/vm/desktop-session-env.sh",
         }
         self.assertTrue(required.issubset(owner.INSTALL_FILES))
+        self.assertIn("cloud-init-status.py", acceptance.SYSTEM_RUNTIME_ASSETS)
         self.assertIn("lib/vm/system-acceptance.py", owner.INSTALL_FILES)
         self.assertIn("lib/vm/host-dependencies.py", owner.INSTALL_FILES)
         self.assertEqual(owner.INSTALL_FILES["sudoers/little-mester-vm"], 0o444)
@@ -456,6 +1201,8 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/guest-bootstrap.py": ("/usr/lib/little-mester-vm/guest-bootstrap.py"',
                       installer)
         self.assertIn('"lib/vm/system-vm.py": ("/usr/lib/little-mester-vm/system-vm.py"', installer)
+        self.assertIn('"lib/vm/cloud-init-status.py":', installer)
+        self.assertIn('"lib/vm/vm-code-lock.py": ("/usr/lib/little-mester-vm/vm-code-lock.py"', installer)
         self.assertIn('"lib/vm/system-vm-workspace.py": ("/usr/lib/little-mester-vm/system-vm-workspace.py"', installer)
         self.assertIn('"lib/vm/system-vm-metrics.py":', installer)
         self.assertIn('"lib/vm/parent-metrics-collect.py":', installer)
@@ -489,8 +1236,31 @@ class SystemdPolicyTests(unittest.TestCase):
             "preserve_candidate_paths=frozenset(",
         ):
             self.assertIn(required, installer)
+        self.assertIn("if entry[0] != VM_STATE_DIRECTORY", installer)
+        update = installer[installer.index("def update_code_only("):
+                           installer.index("def rollback_code_only(")]
+        self.assertLess(update.index("_write_transaction_marker(marker)"),
+                        update.index("_install_transaction_guards(root"))
+        self.assertLess(update.index("_write_candidate_files(pending"),
+                        update.index("_install_profile_virtiofs_root("))
+        self.assertLess(update.index("_install_profile_virtiofs_root("),
+                        update.index("_finish_code_operation("))
+        self.assertLess(update.index('_take_profile_control_lock(\n        "maintenance.lock"'),
+                        update.index("_ensure_code_update_lock(control_gid)"))
         self.assertIn("--update-code-only", installer)
         self.assertIn('"lib/vm/host-dependencies.py": ("/usr/lib/little-mester-vm/host-dependencies.py"', installer)
+        self.assertEqual(system_installer.FILES["lib/vm/executable-policy.py"],
+                         ("/usr/lib/little-mester-vm/executable-policy.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/host-metrics-contract.py"],
+                         ("/usr/lib/little-mester-vm/host-metrics-contract.py", 0o644))
+        self.assertEqual(system_installer.FILES["lib/vm/parent-guest-probes.py"],
+                         ("/usr/lib/little-mester-vm/parent-guest-probes.py", 0o644))
+        self.assertIn("lib/vm/executable-policy.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/guest-bootstrap.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/host-metrics-contract.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/parent-guest-probes.py", system_installer.UPDATE_ADDITIONALS)
+        self.assertIn("lib/vm/executable-policy.py",
+                      system_installer.PERMANENT_INTERLOCK_RELATIVES)
         self.assertIn('Parse the exact pinned policy before creating accounts', installer)
         self.assertIn('preflight(root, owner)', installer)
         self.assertLess(installer.index('preflight(root, owner)'),
@@ -531,7 +1301,8 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertEqual(guest_ssh.call_count, 4)
         self.assertEqual(calls, ["cloud-init-running", "cloud-init-done", "provision-marker",
                                  "compat", "readiness"])
-        self.assertEqual(set(compatibility_context[0]), {"cloud_init_ready_wait_ms"})
+        self.assertEqual(set(compatibility_context[0]), {
+            "cloud_init_ready_wait_ms", "workspace_path", "guest_ssh_options", "timeout"})
         self.assertIsInstance(compatibility_context[0]["cloud_init_ready_wait_ms"], int)
         self.assertGreaterEqual(compatibility_context[0]["cloud_init_ready_wait_ms"], 0)
         status_calls = [call for call in guest_ssh.call_args_list
@@ -581,7 +1352,7 @@ class SystemdPolicyTests(unittest.TestCase):
              mock.patch.object(vm.time, "sleep", side_effect=clock.sleep), \
              mock.patch.object(vm, "_guest_ssh", return_value=cloud_init_result("running")) as ssh, \
              mock.patch.object(vm, "_check_guest_compatibility") as compatibility_check:
-            with self.assertRaisesRegex(vm.Refused, "did not complete before its bound"):
+            with self.assertRaisesRegex(vm.Refused, "GUEST_READINESS_DEADLINE_EXPIRED"):
                 vm._ensure_guest_ready()
         self.assertEqual(ssh.call_count, 2)
         compatibility_check.assert_not_called()
@@ -603,7 +1374,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 vm._ensure_guest_ready()
         ssh.assert_called_once_with(
             vm.CLOUD_INIT_STATUS_COMMAND, timeout=15.0,
-            capture_limit=vm.GUEST_COMPAT_MAX_OUTPUT)
+            capture_limit=vm.GUEST_COMPAT_MAX_OUTPUT, capture_stderr_limit=8192)
         compatibility_check.assert_not_called()
 
     def test_cloud_init_error_and_missing_provision_marker_block_compatibility(self):
@@ -713,11 +1484,87 @@ class SystemdPolicyTests(unittest.TestCase):
         with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
                 self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
             owner.owner_system_vm(pathlib.Path("/opt/fixed"), "accept")
+        with mock.patch.object(owner.sys.stdin, "isatty", return_value=False), \
+                self.assertRaisesRegex(owner.GateError, "requires --approve-system-vm-lifecycle"):
+            owner.owner_system_vm(pathlib.Path("/opt/fixed"), "workspace-accept")
 
     def test_owner_acceptance_cli_has_read_only_verify_and_explicit_accept_modes(self):
         cli = (ROOT / "tools/vm-owner-acceptance").read_text()
-        self.assertIn('choices=("verify", "accept", "up", "down", "status", "ssh", "auth", "tui")', cli)
+        self.assertIn('choices=("verify", "accept", "workspace-accept",', cli)
         self.assertIn('"--approve-system-vm-lifecycle"', cli)
+
+    def test_workspace_acceptance_starts_only_the_workspace_unit_then_cleans_it(self):
+        states = {unit: {"ActiveState": "inactive", "MainPID": "0"}
+                  for unit in acceptance.SYSTEM_UNITS}
+
+        def run_fixed(argv, **_kwargs):
+            self.assertEqual(argv[:4], ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", argv[3]])
+            if argv[3] == "start":
+                self.assertEqual(argv[4], acceptance.WORKSPACE_UNIT)
+                states[acceptance.WORKSPACE_UNIT] = {
+                    "ActiveState": "active", "MainPID": "1234"}
+            elif argv[3] == "stop":
+                self.assertEqual(argv[4], acceptance.WORKSPACE_UNIT)
+                states[acceptance.WORKSPACE_UNIT] = {
+                    "ActiveState": "inactive", "MainPID": "0"}
+            else:
+                self.fail(f"unexpected system lifecycle command: {argv}")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        policy = SimpleNamespace(verify_service_socket=mock.Mock(),
+                                 SOCKET=pathlib.Path("/missing/workspace.sock"))
+        progress = []
+        with (mock.patch.object(acceptance, "verify") as verify,
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run", side_effect=run_fixed) as run,
+              mock.patch.object(acceptance, "_wait_active", return_value={
+                  "ActiveState": "active", "MainPID": "1234"}),
+              mock.patch.object(acceptance, "_verify_workspace_daemon_privileges") as privileges,
+              mock.patch.object(acceptance, "_load_workspace_policy", return_value=policy)):
+            result = acceptance.accept_workspace(
+                pathlib.Path("/opt/candidate"),
+                progress=lambda name, **fields: progress.append((name, fields)))
+
+        self.assertEqual(result, 0)
+        verify.assert_called_once_with(pathlib.Path("/opt/candidate"),
+                                       progress=mock.ANY, require_workspace=True)
+        self.assertEqual([call.args[0][3] for call in run.call_args_list], ["start", "stop"])
+        self.assertTrue(all(call.args[0][4] == acceptance.WORKSPACE_UNIT
+                            for call in run.call_args_list))
+        privileges.assert_called_once_with()
+        policy.verify_service_socket.assert_called_once_with()
+        self.assertEqual([name for name, _fields in progress], ["workspace_unit_qualification"])
+        self.assertTrue(all(states[unit]["ActiveState"] == "inactive"
+                            for unit in acceptance.SYSTEM_UNITS))
+
+    def test_workspace_acceptance_preserves_an_already_running_vm(self):
+        states = {unit: {"ActiveState": "active", "MainPID": str(1000 + index)}
+                  for index, unit in enumerate(acceptance.SYSTEM_UNITS)}
+        before = {unit: dict(state) for unit, state in states.items()}
+        policy = SimpleNamespace(verify_service_socket=mock.Mock(), SOCKET=pathlib.Path("/unused"))
+        with (mock.patch.object(acceptance, "verify"),
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run") as run,
+              mock.patch.object(acceptance, "_verify_workspace_daemon_privileges"),
+              mock.patch.object(acceptance, "_load_workspace_policy", return_value=policy)):
+            self.assertEqual(acceptance.accept_workspace(pathlib.Path("/opt/candidate")), 0)
+        run.assert_not_called()
+        self.assertEqual(states, before)
+        policy.verify_service_socket.assert_called_once_with()
+
+    def test_workspace_acceptance_refuses_mixed_lifecycle_without_mutation(self):
+        states = {unit: {"ActiveState": "inactive", "MainPID": "0"}
+                  for unit in acceptance.SYSTEM_UNITS}
+        states[acceptance.UNIT] = {"ActiveState": "active", "MainPID": "1234"}
+        with (mock.patch.object(acceptance, "verify"),
+              mock.patch.object(acceptance, "service_state",
+                                side_effect=lambda unit, **_kwargs: dict(states[unit])),
+              mock.patch.object(acceptance, "run") as run):
+            with self.assertRaisesRegex(acceptance.AcceptanceError, "state is mixed"):
+                acceptance.accept_workspace(pathlib.Path("/opt/candidate"))
+        run.assert_not_called()
 
     def test_acceptance_refuses_ambiguous_start_states_without_stopping_vm(self):
         with mock.patch.object(acceptance, "service_state", return_value={
@@ -831,8 +1678,15 @@ class SystemdPolicyTests(unittest.TestCase):
     def test_owner_acceptance_no_longer_depends_on_sg_but_ci_group_activation_remains(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()
         ci_source = (ROOT / "tests/ci-kvm-system-unit.py").read_text()
+        unit_source = (ROOT / "systemd/little-mester-vm-workspace.service").read_text()
         self.assertNotIn("/usr/bin/sg", acceptance_source)
         self.assertIn('"/usr/bin/sg", "lm-vm-control", "-c"', ci_source)
+        self.assertIn('(\"User\", \"root bootstrap\"', acceptance_source)
+        self.assertIn('("SupplementaryGroups", "empty"', acceptance_source)
+        self.assertIn('("NoNewPrivileges", "yes"', acceptance_source)
+        self.assertIn("NoNewPrivileges=yes", unit_source)
+        self.assertIn('("Group", "lm-vm-control"', acceptance_source)
+        self.assertNotIn('("Group", "root bootstrap"', acceptance_source)
 
     def test_workspace_acceptance_requires_bind_compatible_home_isolation(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()
@@ -841,8 +1695,13 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("bind_matches = workspace_policy.effective_bind_paths_match(",
                       acceptance_source)
         self.assertIn('compare(WORKSPACE_UNIT, "BindPaths",', acceptance_source)
+        self.assertIn('("BindReadOnlyPaths", "fixed read-only recursive runtime root",',
+                      acceptance_source)
+        self.assertIn("WORKSPACE_POLICY.effective_bind_paths_match(",
+                      (ROOT / "tests/ci-kvm-profile.py").read_text())
         self.assertIn("ProtectHome=tmpfs", unit_source)
         self.assertIn("ProtectSystem=strict", unit_source)
+        self.assertIn("BindReadOnlyPaths=/usr/lib/little-mester-vm/virtiofs-root", unit_source)
 
     def test_normal_acceptance_stop_rejects_systemd_fallback_failure(self):
         with mock.patch.object(acceptance, "service_state", side_effect=[
@@ -1182,7 +2041,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 ]}).encode(), b""),
         ]
         with mock.patch.object(acceptance, "run", side_effect=replies) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(fixed_unit), "present")
+            self.assertEqual(acceptance.effective_maintenance_condition(fixed_unit), "present")
         self.assertEqual(run.call_args_list, [
             mock.call(load_call, operation="load effective systemd unit"),
             mock.call(identity_call, operation="read systemd unit Id"),
@@ -1196,7 +2055,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 outcomes = list(replies)
                 outcomes[failed_call] = acceptance.AcceptanceError("busctl failed")
                 with mock.patch.object(acceptance, "run", side_effect=outcomes) as run:
-                    self.assertEqual(acceptance._effective_maintenance_condition(fixed_unit),
+                    self.assertEqual(acceptance.effective_maintenance_condition(fixed_unit),
                                      expected_label)
                 self.assertEqual(run.call_count, failed_call + 1)
 
@@ -1210,7 +2069,7 @@ class SystemdPolicyTests(unittest.TestCase):
             with self.subTest(label=label):
                 replies[3] = subprocess.CompletedProcess(conditions_call, 0, payload, b"")
                 with mock.patch.object(acceptance, "run", side_effect=replies):
-                    result = acceptance._effective_maintenance_condition(fixed_unit)
+                    result = acceptance.effective_maintenance_condition(fixed_unit)
                 self.assertEqual(result, label)
 
     def test_effective_maintenance_condition_rejects_wrong_path_identity_and_load_state(self):
@@ -1225,25 +2084,25 @@ class SystemdPolicyTests(unittest.TestCase):
         wrong_path = subprocess.CompletedProcess([], 0,
             b'o "/org/freedesktop/systemd1/unit/other_2eservice"', b"")
         with mock.patch.object(acceptance, "run", return_value=wrong_path) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit),
+            self.assertEqual(acceptance.effective_maintenance_condition(unit),
                              "malformed/unsupported")
         run.assert_called_once()
 
         with mock.patch.object(acceptance, "run", side_effect=[load, string_reply("other.service")]) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit), "identity-mismatch")
+            self.assertEqual(acceptance.effective_maintenance_condition(unit), "identity-mismatch")
         self.assertEqual(run.call_count, 2)
 
         for state in ("not-found", "masked", "error"):
             with self.subTest(load_state=state), mock.patch.object(
                     acceptance, "run", side_effect=[load, string_reply(unit), string_reply(state)]) as run:
-                self.assertEqual(acceptance._effective_maintenance_condition(unit),
+                self.assertEqual(acceptance.effective_maintenance_condition(unit),
                                  "load-state-mismatch")
             self.assertEqual(run.call_count, 3)
 
         malformed_identity = subprocess.CompletedProcess([], 0,
             b'{"type":"u","data":"little-mester-vm.service"}', b"")
         with mock.patch.object(acceptance, "run", side_effect=[load, malformed_identity]) as run:
-            self.assertEqual(acceptance._effective_maintenance_condition(unit),
+            self.assertEqual(acceptance.effective_maintenance_condition(unit),
                              "malformed/unsupported")
         self.assertEqual(run.call_count, 2)
 
@@ -1265,7 +2124,7 @@ class SystemdPolicyTests(unittest.TestCase):
             self.skipTest("debug-shell.service is already resident; unloaded precondition unavailable")
         self.assertIn(b"Unit debug-shell.service not loaded", before.stderr)
 
-        result = acceptance._effective_maintenance_condition(unit)
+        result = acceptance.effective_maintenance_condition(unit)
         self.assertIn(result, {"present", "missing", "conflicting"})
 
         object_path = acceptance._expected_systemd_unit_object_path(unit)
@@ -1291,6 +2150,13 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("same_disk_persistence", report["gates"])
         self.assertIn("final_vm_state", report["gates"])
 
+    def test_workspace_acceptance_report_tracks_only_candidate_and_unit_qualification(self):
+        report = owner.report_template(
+            "a" * 40, "system_vm_workspace_accept", pathlib.Path("attempt"))
+        self.assertEqual(set(report["gates"]), {
+            "candidate", "deployed_candidate_verification", "workspace_unit_qualification"})
+        self.assertNotIn("restoration_outcome", report["evidence"])
+
     def test_acceptance_command_failure_has_bounded_sanitized_operation_diagnostic(self):
         result = subprocess.CompletedProcess(
             ["/fixed/command"], 17, b"", (
@@ -1304,7 +2170,8 @@ class SystemdPolicyTests(unittest.TestCase):
                 b"-----END OPENSSH PRIVATE KEY-----\n"
                 b"-----BEGIN OPENSSH PRIVATE KEY-----\nincomplete-private-key-material\n"
                 b"ghp_1234567890abcdefghijklmnop\n" + b"x" * 5000))
-        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+        result.output_truncated = False
+        with mock.patch.object(acceptance._STAGE_REPORTING, "run_process", return_value=result):
             with self.assertRaises(acceptance.AcceptanceError) as raised:
                 acceptance.run(["/fixed/command"], operation="verify_persistence_marker_after_restart")
         message = str(raised.exception)
@@ -1422,6 +2289,25 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertNotIn("/dev/vda", script)
         self.assertNotIn("mkdir", script)
 
+    def test_system_acceptance_guest_probe_sources_are_fixed_and_syntax_checked(self):
+        commands = (
+            acceptance._guest_persistence_marker_command(
+                "verify", ".lm-system-accept-testnonce", "systemd-owner-testnonce"),
+            acceptance.direct_egress_blocked_command(),
+        )
+        for index, command in enumerate(commands):
+            with self.subTest(command=index):
+                argv = shlex.split(command)
+                if argv[:2] == ["python3", "-c"]:
+                    source_index = 2
+                elif argv[:3] == ["python3", "-I", "-c"]:
+                    source_index = 3
+                else:
+                    self.fail(f"unexpected guest probe interpreter argv: {argv[:3]}")
+                self.assertGreaterEqual(len(argv), source_index + 1)
+                compile(argv[source_index], f"<fixed-system-acceptance-probe-{index}>", "exec")
+                self.assertNotIn("base64", argv[source_index])
+
     def test_guest_persistence_marker_script_accepts_virtio_blk_and_uses_verified_dirfd(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = pathlib.Path(temporary)
@@ -1536,6 +2422,16 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("/usr/local/bin/lm-opencode", files)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", files)
         self.assertIn("/usr/local/libexec/lm-guest-user-dirs.py", files)
+        cloud_init_status = files[bootstrap.CLOUD_INIT_STATUS_HELPER]
+        self.assertEqual(cloud_init_status["owner"], "root:root")
+        self.assertEqual(cloud_init_status["permissions"], "0644")
+        self.assertEqual(base64.b64decode(cloud_init_status["content"], validate=True),
+                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
+        guest_probes = files["/usr/local/libexec/lm-parent-guest-probes.py"]
+        self.assertEqual((guest_probes["owner"], guest_probes["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(guest_probes["content"],
+                         (ROOT / "lib/vm/parent-guest-probes.py").read_text())
         self.assertIn("/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.js", files)
@@ -1574,6 +2470,18 @@ class SystemdPolicyTests(unittest.TestCase):
         legacy = contract.parent_cloud_init_data(
             host_private="private-key\n", host_public="ssh-ed25519 AAAA host\n",
             control_public="ssh-ed25519 AAAA control\n")
+        legacy_status = next(item for item in legacy["write_files"]
+                             if item["path"] == bootstrap.CLOUD_INIT_STATUS_HELPER)
+        self.assertEqual((legacy_status["owner"], legacy_status["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(legacy_status["content"],
+                         (ROOT / "lib/vm/cloud-init-status.py").read_text())
+        legacy_probes = next(item for item in legacy["write_files"]
+                             if item["path"] == "/usr/local/libexec/lm-parent-guest-probes.py")
+        self.assertEqual((legacy_probes["owner"], legacy_probes["permissions"]),
+                         ("root:root", "0644"))
+        self.assertEqual(legacy_probes["content"],
+                         (ROOT / "lib/vm/parent-guest-probes.py").read_text())
         legacy_launcher = next(item["content"] for item in legacy["write_files"]
                                if item.get("path") == "/usr/local/bin/lm-opencode")
         self.assertIn("cd /home/mester/workspace", legacy_launcher)
@@ -1607,8 +2515,9 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn("/workspace virtiofs", smoke_script)
         self.assertIn("workspace /workspace virtiofs", system_script)
         self.assertNotIn("/home/mester/workspace", system_script)
-        self.assertIn("mountpoint -q /workspace", vm._guest_workspace_mount.__code__.co_consts[1])
-        self.assertNotIn("sudo -n", vm._guest_workspace_mount.__code__.co_consts[1])
+        guest_mount_source = inspect.getsource(vm._guest_workspace_mount)
+        self.assertIn("mountpoint -q /workspace", guest_mount_source)
+        self.assertNotIn("sudo -n", guest_mount_source)
         self.assertIn("export DOCKER_HOST=unix:///run/user/1234/docker.sock", smoke_yaml)
         self.assertIn("NO_PROXY=localhost,127.0.0.1,10.0.2.100", smoke_yaml)
         self.assertIn("disable_root: true", smoke_yaml)
@@ -1626,6 +2535,16 @@ class SystemdPolicyTests(unittest.TestCase):
         embedded_source = base64.b64decode(bootstrap_match.group(1)).decode("utf-8")
         self.assertIn('NPM_CHANNEL_URL = "https://registry.npmjs.org/npm/next-10"',
                       embedded_source)
+        status_start = smoke_yaml.index(
+            f"  - path: {bootstrap.CLOUD_INIT_STATUS_HELPER}\n")
+        status_end = smoke_yaml.find("\n  - path:", status_start + 1)
+        status_block = smoke_yaml[status_start:status_end]
+        self.assertIn("owner: root:root", status_block)
+        self.assertIn("permissions: '0644'", status_block)
+        status_match = re.search(r"(?m)^    content: ([A-Za-z0-9+/=]+)$", status_block)
+        self.assertIsNotNone(status_match)
+        self.assertEqual(base64.b64decode(status_match.group(1), validate=True),
+                         (ROOT / "lib/vm/cloud-init-status.py").read_bytes())
         generated = bootstrap.build_foundation(
             name="system-test", uid=1000, ssh_key="ssh-ed25519 AAAA test",
             workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
@@ -1877,6 +2796,10 @@ class SystemdPolicyTests(unittest.TestCase):
             shutil.copyfile(ROOT / "lib/vm/guest-opencode-preferences.py",
                             installed / "guest-opencode-preferences.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
+            shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
+                            installed / "cloud-init-status.py")
+            shutil.copyfile(ROOT / "lib/vm/parent-guest-probes.py",
+                            installed / "parent-guest-probes.py")
             shutil.copyfile(ROOT / "lib/vm/parent-session-contract.py",
                             installed / "parent-session-contract.py")
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
@@ -1925,6 +2848,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 time.sleep(0.01)
             try:
                 with mock.patch.object(vm, "QMP_SOCKET_PATH", path), \
+                     mock.patch.object(vm, "QMP_RUNTIME", path.parent), \
                      mock.patch.object(vm, "_validate_runtime_directory"):
                     vm.qmp_powerdown_and_wait(process.pid, timeout_seconds=3)
                 self.assertEqual(process.wait(timeout=2), 0)
@@ -1962,6 +2886,7 @@ class SystemdPolicyTests(unittest.TestCase):
                 time.sleep(0.01)
             try:
                 with mock.patch.object(vm, "QMP_SOCKET_PATH", path), \
+                     mock.patch.object(vm, "QMP_RUNTIME", path.parent), \
                      mock.patch.object(vm, "_validate_runtime_directory"):
                     with self.assertRaisesRegex(vm.Refused, "systemd KILL fallback required"):
                         vm.qmp_powerdown_and_wait(process.pid, timeout_seconds=0.2)
@@ -1971,12 +2896,11 @@ class SystemdPolicyTests(unittest.TestCase):
 
 
 class StageTimerTests(unittest.TestCase):
-    """Contract tests for the proposed safe, allowlisted stage timer API.
+    """Contract tests for the safe, allowlisted stage timer API.
 
-    Assumed API: StageTimer(stream, wall_clock=..., monotonic=...) exposes a
-    ``timed_stage(label)`` context manager. It emits compact JSON records as
-    ``system_vm_stage=<json>`` lines. The source implementation is intentionally
-    not part of this tests-only change.
+    StageTimer(stream, wall_clock=..., monotonic=...) exposes a
+    ``timed_stage(label)`` context manager and emits compact JSON records as
+    ``system_vm_stage=<json>`` lines.
     """
 
     class FlushRecordingStream(io.StringIO):
@@ -2008,9 +2932,9 @@ class StageTimerTests(unittest.TestCase):
         timer = acceptance.StageTimer(
             output, wall_clock=self.fixed_wall_clock(), monotonic=iter((4.0, 4.125, 8.0, 8.010)).__next__)
 
-        with timer.timed_stage("guest_readiness_ssh"):
+        with timer.timed_stage(acceptance.Stage.GUEST_READINESS_SSH):
             pass
-        with timer.timed_stage("guest_readiness_ssh"):
+        with timer.timed_stage(acceptance.Stage.GUEST_READINESS_SSH):
             pass
 
         expected = (
@@ -2039,7 +2963,7 @@ class StageTimerTests(unittest.TestCase):
             wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
             monotonic=iter((1.0, 3.5)).__next__)
         with self.assertRaises(KeyboardInterrupt) as raised:
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 raise failure
         self.assertIs(raised.exception, failure)
         self.assertEqual(output.getvalue(),
@@ -2058,10 +2982,10 @@ class StageTimerTests(unittest.TestCase):
     def test_default_clock_requests_utc_and_naive_injected_clock_is_rejected(self):
         output = io.StringIO()
         timestamp = datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc)
-        with mock.patch.object(acceptance.datetime, "datetime") as clock:
+        with mock.patch.object(acceptance._STAGE_REPORTING.datetime, "datetime") as clock:
             clock.now.return_value = timestamp
             timer = acceptance.StageTimer(output, monotonic=iter((0.0, 0.0)).__next__)
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 pass
             clock.now.assert_called_with(datetime.timezone.utc)
 
@@ -2069,7 +2993,7 @@ class StageTimerTests(unittest.TestCase):
         timer = acceptance.StageTimer(
             output, wall_clock=lambda: datetime.datetime(2026, 11, 21), monotonic=lambda: 0)
         with self.assertRaisesRegex(ValueError, "timezone-aware"):
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(acceptance.Stage.NETWORK_BOUNDARIES):
                 pass
         self.assertEqual(output.getvalue(), "")
 
@@ -2080,12 +3004,39 @@ class StageTimerTests(unittest.TestCase):
             wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
             monotonic=iter((0.0, 0.001)).__next__)
         with self.assertRaisesRegex(RuntimeError, "command-secret-value"):
-            with timer.timed_stage("persistence_fixture"):
+            with timer.timed_stage(acceptance.Stage.PERSISTENCE_FIXTURE):
                 raise RuntimeError("command-secret-value ghp_1234567890abcdefghijklmnop")
         rendered = output.getvalue()
         self.assertIn('"outcome":"FAIL"', rendered)
         for forbidden in ("command-secret-value", "ghp_1234567890", "RuntimeError", "secret"):
             self.assertNotIn(forbidden, rendered)
+
+    def test_progress_record_uses_registered_reference_and_safe_fields(self):
+        output = io.StringIO()
+        timer = acceptance.StageTimer(
+            output,
+            wall_clock=lambda: datetime.datetime(2026, 11, 21, tzinfo=datetime.timezone.utc),
+            monotonic=lambda: 0)
+        timer.progress(acceptance.Stage.NETWORK_BOUNDARIES, elapsed_ms=250,
+                       phase="probing", operation="bounded-check")
+        record = json.loads(output.getvalue().partition("=")[2])
+        self.assertEqual(record["event"], "PROGRESS")
+        self.assertEqual(record["label"], "network_boundaries")
+        self.assertEqual(record["elapsed_ms"], 250)
+        self.assertEqual(record["phase"], "probing")
+
+    def test_shared_process_runner_preserves_completed_process_result_semantics(self):
+        command = [sys.executable, "-c",
+                   "import sys; print('captured-out'); print('captured-err', file=sys.stderr); sys.exit(7)"]
+        result = acceptance._STAGE_REPORTING.run_process(
+            command, timeout=5, capture=True, reporter=acceptance.StageTimer(io.StringIO()),
+            stage=acceptance.Stage.CLEAN_VM_SHUTDOWN)
+        self.assertIsInstance(result, subprocess.CompletedProcess)
+        self.assertEqual(result.args, command)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"captured-out\n")
+        self.assertEqual(result.stderr, b"captured-err\n")
+        self.assertFalse(result.output_truncated)
 
 
 class HostMetricsAcceptanceTests(unittest.TestCase):
@@ -2102,97 +3053,139 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             "temperatures": None,
         }
 
-    def setUp(self):
-        with mock.patch.object(acceptance, "_guest_ssh") as guest_ssh:
-            acceptance._host_metrics_check()
-        guest_ssh.assert_called_once()
-        self.command = guest_ssh.call_args.args[0]
-        self.operation = guest_ssh.call_args.kwargs["operation"]
-        argv = shlex.split(self.command)
-        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
-        self.assertEqual(len(argv), 4)
-        self.script = argv[3]
-        self.last_events = []
-
-    def execute_captured_script(self, payload, *, body=None, headers=None, post_status=405):
-        if body is None:
-            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        if headers is None:
-            headers = {
+    def execute_contract(self, payload=None, *, metrics_body=None, metrics_headers=None,
+                         history=None, history_body=None, history_headers=None,
+                         post_status=405):
+        if payload is None:
+            payload = self.valid_payload()
+        if metrics_body is None:
+            metrics_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if metrics_headers is None:
+            metrics_headers = {
                 "Cache-Control": "no-store",
-                "Content-Length": str(len(body)),
+                "Content-Length": str(len(metrics_body)),
             }
-        events = self.last_events = []
+        if history is None:
+            availability = payload.get("availability", {}) if isinstance(payload, dict) else {}
+            history = [{
+                "run_id": payload.get("run_id"), "sequence": payload.get("sequence"),
+                "timestamp": payload.get("timestamp"), "gpu_util": None,
+                "vram_pct": None, "gpu_temp": None, "availability": availability,
+            }]
+        if history_body is None:
+            history_body = json.dumps(history, separators=(",", ":")).encode("utf-8")
+        if history_headers is None:
+            history_headers = {"Cache-Control": "no-store"}
+        events = []
+        self.last_events = events
 
         class GetResponse:
-            def __init__(self):
+            def __init__(self, label, headers, body):
+                self.label = label
                 self.headers = headers
+                self.body = body
 
             def read(self, limit=-1):
-                events.append(("get-read", limit))
-                return body if limit < 0 else body[:limit]
+                events.append((self.label + "-read", limit))
+                return self.body if limit < 0 else self.body[:limit]
 
             def close(self):
-                events.append("get-close")
+                events.append((self.label + "-close",))
 
-        get_response = GetResponse()
+        responses = {
+            host_metrics_contract.METRICS_URL: GetResponse(
+                "metrics", metrics_headers, metrics_body),
+            host_metrics_contract.HISTORY_URL: GetResponse(
+                "history", history_headers, history_body),
+        }
 
         def urlopen(url, *, timeout):
-            self.assertEqual(url, "http://10.0.2.100:19532/metrics")
-            self.assertEqual(timeout, 3)
-            events.append("get-request")
-            return get_response
+            label = "metrics" if url == host_metrics_contract.METRICS_URL else "history"
+            events.append((label + "-request", url, timeout))
+            if url not in responses:
+                raise AssertionError("unexpected host metrics GET endpoint")
+            return responses[url]
 
         class PostResponse:
             status = post_status
 
         class Connection:
             def __init__(self, host, port, *, timeout):
-                if (host, port, timeout) != ("10.0.2.100", 19532, 3):
-                    raise AssertionError("unexpected host metrics POST endpoint")
-                events.append("post-connection")
+                events.append(("post-connection", host, port, timeout))
 
             def request(self, method, target):
-                if (method, target) != ("POST", "/metrics"):
-                    raise AssertionError("unexpected host metrics POST request")
-                events.append("post-request")
+                events.append(("post-request", method, target))
 
             def getresponse(self):
-                events.append("post-response")
+                events.append(("post-response",))
                 return PostResponse()
 
             def close(self):
-                events.append("post-close")
+                events.append(("post-close",))
 
-        with mock.patch.object(urllib.request, "urlopen", side_effect=urlopen), \
-                mock.patch.object(http.client, "HTTPConnection", Connection):
-            exec(compile(self.script, "<captured-host-metrics-command>", "exec"), {})
+        with (mock.patch.object(host_metrics_contract.urllib.request,
+                                "urlopen", side_effect=urlopen),
+              mock.patch.object(host_metrics_contract.http.client,
+                                "HTTPConnection", Connection)):
+            host_metrics_contract.verify_host_metrics_contract()
         return events
 
-    def assert_rejected(self, payload, *, body=None, headers=None, post_status=405,
-                        post_expected=False):
-        with self.assertRaises((AssertionError, TypeError, ValueError)):
-            self.execute_captured_script(payload, body=body, headers=headers,
-                                         post_status=post_status)
-        self.assertIn("get-close", self.last_events)
-        self.assertEqual("post-request" in self.last_events, post_expected)
+    def assert_rejected(self, payload=None, *, metrics_body=None, metrics_headers=None,
+                        history=None, history_body=None, history_headers=None,
+                        post_status=405, post_expected=False):
+        with self.assertRaises(host_metrics_contract.HostMetricsContractError):
+            self.execute_contract(
+                payload, metrics_body=metrics_body, metrics_headers=metrics_headers,
+                history=history, history_body=history_body,
+                history_headers=history_headers, post_status=post_status)
+        self.assertIn(("metrics-close",), self.last_events)
+        self.assertEqual(("post-request", "POST", "/metrics") in self.last_events,
+                         post_expected)
         if post_expected:
-            self.assertIn("post-close", self.last_events)
+            self.assertIn(("post-close",), self.last_events)
 
-    def test_captured_command_checks_contract_and_consumes_post_405(self):
-        self.assertEqual(self.operation, "verify_host_metrics_transport")
-        events = self.execute_captured_script(self.valid_payload())
-        self.assertEqual(events, [
-            "get-request", ("get-read", 16385), "get-close",
-            "post-connection", "post-request", "post-response", "post-close",
+    def test_production_guest_command_uses_the_installed_fixed_cli(self):
+        with mock.patch.object(acceptance, "_guest_ssh") as guest_ssh:
+            acceptance._host_metrics_check()
+        guest_ssh.assert_called_once()
+        self.assertEqual(
+            guest_ssh.call_args.args[0],
+            "/usr/bin/python3 -I /usr/local/libexec/"
+            "mester-vm-host-metrics-contract.py")
+        self.assertEqual(guest_ssh.call_args.kwargs["operation"],
+                         "verify_host_metrics_transport")
+        self.assertEqual(shlex.split(guest_ssh.call_args.args[0]), [
+            "/usr/bin/python3", "-I",
+            "/usr/local/libexec/mester-vm-host-metrics-contract.py",
         ])
-        for sequence in (1, 2**63 - 1):
-            with self.subTest(sequence=sequence):
-                payload = self.valid_payload()
-                payload["sequence"] = sequence
-                self.execute_captured_script(payload)
 
-    def test_allowed_availability_statuses_and_unavailable_nulls_are_accepted(self):
+    def test_guest_bootstrap_installs_exact_read_only_metrics_contract_asset(self):
+        user_data = bootstrap.build_foundation(
+            name="metrics-test", uid=1000, ssh_key="ssh-ed25519 AAAA test",
+            workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
+        asset = next(item for item in user_data["write_files"]
+                     if item["path"] == bootstrap.HOST_METRICS_CONTRACT_HELPER)
+        self.assertEqual((asset["owner"], asset["permissions"]), ("root:root", "0555"))
+        self.assertEqual(base64.b64decode(asset["content"], validate=True),
+                         (ROOT / "lib/vm/host-metrics-contract.py").read_bytes())
+
+    def test_valid_payload_checks_request_read_close_order_and_bounded_arguments(self):
+        events = self.execute_contract()
+        self.assertEqual(events, [
+            ("metrics-request", host_metrics_contract.METRICS_URL, 3),
+            ("metrics-read", 16_385), ("metrics-close",),
+            ("history-request", host_metrics_contract.HISTORY_URL, 3),
+            ("history-read", 32_769), ("history-close",),
+            ("post-connection", "10.0.2.100", 19532, 3),
+            ("post-request", "POST", "/metrics"), ("post-response",),
+            ("post-close",),
+        ])
+        self.assertEqual(host_metrics_contract.METRICS_READ_LIMIT, 16_384)
+        self.assertEqual(host_metrics_contract.HISTORY_READ_LIMIT, 32_768)
+        self.assertEqual(host_metrics_contract.HISTORY_ROW_LIMIT, 60)
+        self.assertEqual(host_metrics_contract.REQUEST_TIMEOUT_SECONDS, 3)
+
+    def test_availability_statuses_and_unavailable_null_values_are_accepted(self):
         statuses = (
             "available", "unsupported", "no_device", "no_sensors", "timeout",
             "permission_denied", "collector_failed", "malformed",
@@ -2202,44 +3195,49 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
             with self.subTest(status=status):
                 payload = self.valid_payload()
                 payload["availability"][categories[index % len(categories)]] = status
-                self.execute_captured_script(payload)
+                self.execute_contract(payload)
 
-    def test_exact_schema_rejects_legacy_missing_and_extra_fields(self):
+        payload = self.valid_payload()
+        payload.update({"cpu": 0.5, "memory": 0.75, "gpu": [{"name": "gpu0"}],
+                        "temperatures": {"cpu": 40}})
+        payload["availability"] = {
+            "cpu": "available", "memory": "available", "gpus": "available",
+            "temperatures": "available",
+        }
+        self.execute_contract(payload)
+
+    def test_exact_metrics_schema_rejects_legacy_missing_and_extra_fields(self):
         legacy = self.valid_payload()
         legacy.pop("run_id")
         legacy.pop("sequence")
-        with self.subTest(case="legacy seven-field"):
-            self.assert_rejected(legacy)
-
+        self.assert_rejected(legacy)
         for key in ("run_id", "sequence"):
             with self.subTest(missing=key):
                 payload = self.valid_payload()
                 del payload[key]
                 self.assert_rejected(payload)
-
         payload = self.valid_payload()
         payload["unexpected"] = True
         self.assert_rejected(payload)
 
-    def test_invalid_run_ids_and_sequences_are_rejected(self):
+    def test_invalid_metrics_run_ids_and_sequences_are_rejected(self):
         for run_id in ("", None, 123, "a" * 31, "a" * 33,
                        "A" * 32, "g" * 32, "a" * 31 + "!"):
             with self.subTest(run_id=run_id):
                 payload = self.valid_payload()
                 payload["run_id"] = run_id
                 self.assert_rejected(payload)
-
         for sequence in (True, None, "9", 9.0, 0, -1, 2**63):
             with self.subTest(sequence=sequence):
                 payload = self.valid_payload()
                 payload["sequence"] = sequence
                 self.assert_rejected(payload)
 
-    def test_existing_transport_source_gpu_availability_and_method_gates_remain(self):
+    def test_response_size_source_gpu_and_availability_policy_are_enforced(self):
         body = json.dumps(self.valid_payload(), separators=(",", ":")).encode()
-        oversized = body + b" " * (16385 - len(body))
-        self.assertEqual(len(oversized), 16385)
-        self.assert_rejected(self.valid_payload(), body=oversized)
+        oversized = body + b" " * (16_385 - len(body))
+        self.assertEqual(len(oversized), 16_385)
+        self.assert_rejected(self.valid_payload(), metrics_body=oversized)
 
         cases = []
         payload = self.valid_payload()
@@ -2257,24 +3255,164 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
         payload = self.valid_payload()
         payload["availability"]["cpu"] = "unknown"
         cases.append(("unknown status", payload))
+        payload = self.valid_payload()
+        payload["availability"]["cpu"] = []
+        cases.append(("non-string status", payload))
+        payload = self.valid_payload()
+        payload["cpu"] = 0.5
+        cases.append(("unavailable CPU not null", payload))
+        payload = self.valid_payload()
+        payload["memory"] = 0.5
+        cases.append(("unavailable memory not null", payload))
+        payload = self.valid_payload()
+        payload["temperatures"] = {}
+        cases.append(("unavailable temperatures not null", payload))
+        payload = self.valid_payload()
+        payload["gpu"] = [{"name": "gpu0"}]
+        cases.append(("unavailable GPUs not empty", payload))
         for label, invalid in cases:
             with self.subTest(case=label):
                 self.assert_rejected(invalid)
 
-        self.assert_rejected(self.valid_payload(), post_status=200, post_expected=True)
-
-    def test_get_cache_and_content_length_headers_are_enforced(self):
+    def test_metrics_cache_control_and_content_length_headers_are_required(self):
         body = json.dumps(self.valid_payload(), separators=(",", ":")).encode()
         invalid_headers = (
-            ("missing Cache-Control", {"Content-Length": str(len(body))}),
-            ("wrong Cache-Control", {"Cache-Control": "private", "Content-Length": str(len(body))}),
-            ("missing Content-Length", {"Cache-Control": "no-store"}),
-            ("malformed Content-Length", {"Cache-Control": "no-store", "Content-Length": "not-a-length"}),
-            ("mismatched Content-Length", {"Cache-Control": "no-store", "Content-Length": str(len(body) + 1)}),
+            {"Content-Length": str(len(body))},
+            {"Cache-Control": "private", "Content-Length": str(len(body))},
+            {"Cache-Control": "no-store"},
+            {"Cache-Control": "no-store", "Content-Length": "not-a-length"},
+            {"Cache-Control": "no-store", "Content-Length": str(len(body) + 1)},
         )
-        for label, headers in invalid_headers:
+        for headers in invalid_headers:
+            with self.subTest(headers=headers):
+                self.assert_rejected(self.valid_payload(), metrics_headers=headers)
+
+    def test_history_schema_run_identity_uniqueness_and_gpu_nulls_are_checked(self):
+        payload = self.valid_payload()
+        history = [{
+            "run_id": payload["run_id"], "sequence": payload["sequence"],
+            "timestamp": payload["timestamp"], "gpu_util": None,
+            "vram_pct": None, "gpu_temp": None,
+            "availability": payload["availability"],
+        }]
+        self.execute_contract(payload, history=history)
+
+        invalid_cases = []
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["unexpected"] = True
+        invalid_cases.append(("extra field", invalid))
+        invalid = json.loads(json.dumps(history))
+        del invalid[0]["gpu_util"]
+        invalid_cases.append(("missing field", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["run_id"] = "b" * 32
+        invalid_cases.append(("foreign run", invalid))
+        invalid = json.loads(json.dumps(history)) * 2
+        invalid_cases.append(("duplicate sequence", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["availability"]["gpus"] = "no_device"
+        invalid[0]["gpu_util"] = 4
+        invalid_cases.append(("unavailable GPU value", invalid))
+        invalid = json.loads(json.dumps(history))
+        invalid[0]["sequence"] = True
+        invalid_cases.append(("boolean sequence", invalid))
+        for label, invalid_history in invalid_cases:
             with self.subTest(case=label):
-                self.assert_rejected(self.valid_payload(), headers=headers)
+                self.assert_rejected(payload, history=invalid_history)
+
+        too_many_rows = json.loads(json.dumps(history)) * 61
+        self.assert_rejected(payload, history=too_many_rows)
+        body = json.dumps(history, separators=(",", ":")).encode()
+        oversized = body + b" " * (32_769 - len(body))
+        self.assertEqual(len(oversized), 32_769)
+        self.assert_rejected(payload, history_body=oversized)
+        self.assert_rejected(
+            payload, history_headers={"Cache-Control": "private"})
+
+    def test_post_must_be_rejected_with_405_and_connection_is_closed(self):
+        self.assert_rejected(post_status=200, post_expected=True)
+        self.assertIn(("post-response",), self.last_events)
+        self.assertIn(("post-close",), self.last_events)
+
+
+class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
+    def test_profile_network_check_uses_private_metrics_socket_and_loopback_ports(self):
+        ports = {"ssh": 24321, "proxy": 34321, "metrics": 44321}
+        metrics_socket = "/run/little-mester-vm-profiles/dev/vm/metrics.sock"
+        command_line = (
+            b"qemu\0-netdev\0user,id=net0,restrict=on,"
+            b"hostfwd=tcp:127.0.0.1:24321-:22,"
+            b"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:34321,"
+            + f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode()
+            + b"\0")
+        listener_listing = (b"LISTEN 0 10 127.0.0.1:24321 0.0.0.0:*\n"
+                            b"LISTEN 0 10 127.0.0.1:34321 0.0.0.0:*\n")
+        reader = mock.Mock(return_value={"ActiveState": "active", "MainPID": "4243",
+                                        "Result": "success"})
+        connection = mock.MagicMock()
+        with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                side_effect=lambda _path: command_line),
+              mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError) as lstat,
+              mock.patch.object(acceptance.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                   stdout=listener_listing)) as run,
+              mock.patch.object(acceptance.socket, "create_connection",
+                                return_value=connection) as connect):
+            acceptance._network_checks(
+                {"MainPID": "4242"}, ssh_port=ports["ssh"],
+                proxy_port=ports["proxy"], metrics_port=ports["metrics"],
+                metrics_socket=metrics_socket, metrics_user="lmv-test",
+                metrics_unit="little-mester-vm-profile-a-metrics.service",
+                proxy_unit="little-mester-vm-profile-a-proxy.service",
+                state_reader=reader)
+        self.assertEqual(reader.call_args_list, [
+            mock.call("little-mester-vm-profile-a-proxy.service"),
+            mock.call("little-mester-vm-profile-a-metrics.service"),
+        ])
+        lstat.assert_not_called()
+        connect.assert_called_once_with(("127.0.0.1", ports["proxy"]), timeout=2)
+        self.assertEqual(run.call_args_list,
+                         [mock.call(["/usr/bin/ss", "-H", "-ltn"]),
+                          mock.call(["/usr/bin/ss", "-H", "-ltn"])])
+
+        missing_metrics = command_line.replace(
+            f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode(),
+            b"")
+        with (mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                side_effect=lambda _path: missing_metrics),
+              mock.patch.object(acceptance.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_uid=991, pw_gid=991)),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                  stdout=listener_listing)),
+              mock.patch.object(acceptance.socket, "create_connection",
+                                return_value=connection),
+              self.assertRaisesRegex(acceptance.AcceptanceError, "QEMU network restrictions")):
+            acceptance._network_checks(
+                {"MainPID": "4242"}, ssh_port=ports["ssh"], proxy_port=ports["proxy"],
+                metrics_port=ports["metrics"], metrics_socket=metrics_socket,
+                metrics_user="lmv-test", state_reader=reader)
+
+    def test_metrics_acceptance_uses_successful_service_readiness_not_private_path_access(self):
+        with (mock.patch.object(acceptance.os, "lstat", side_effect=PermissionError) as lstat,
+              mock.patch.object(acceptance.pwd, "getpwnam", return_value=object()),
+              mock.patch.object(acceptance, "run", return_value=SimpleNamespace(stdout=b"")) as run):
+            acceptance._metrics_socket_check(
+                "/run/little-mester-vm-metrics/metrics.sock",
+                service_unit="little-mester-vm-metrics.service",
+                state_reader=lambda _unit: {
+                    "ActiveState": "active", "MainPID": "4243", "Result": "success"})
+        lstat.assert_not_called()
+        run.assert_called_once_with(["/usr/bin/ss", "-H", "-ltn"])
+
+        with (mock.patch.object(acceptance.pwd, "getpwnam", return_value=object()),
+              mock.patch.object(acceptance, "run") as run,
+              self.assertRaisesRegex(acceptance.AcceptanceError, "readiness check has not passed")):
+            acceptance._metrics_socket_check(
+                "/run/little-mester-vm-metrics/metrics.sock",
+                state_reader=lambda _unit: {
+                    "ActiveState": "active", "MainPID": "4243", "Result": "exit-code"})
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

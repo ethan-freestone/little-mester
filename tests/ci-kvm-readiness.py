@@ -4,12 +4,32 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import sys
 
 
 MAX_BYTES = 8192
+MAX_REBOOT_SERIAL_WINDOW = 256 * 1024
+MAX_REBOOT_SERIAL_RECORD = 2048
+REBOOT_OBSERVER_SETUP_STATES = frozenset((
+    "ready", "daemon-reload-failed", "enable-failed", "not-observed", "unavailable"))
+REBOOT_SETUP_RECORD = re.compile(
+    rb"^.*(KVM_GUEST_REBOOT_OBSERVER_SETUP status="
+    rb"(ready|daemon-reload-failed|enable-failed))\s*$")
+REBOOT_SAMPLE_RECORD = re.compile(
+    rb"^.*(KVM_GUEST_REBOOT_SAMPLE sample=(early|middle|late) "
+    rb"ipv4_address=(present|missing|unavailable) "
+    rb"ipv4_default_route=(present|missing|unavailable) "
+    rb"networkd=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"networkd_wait_online=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"cloud_init_network=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"user_sessions=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"nologin_file=(present|absent) "
+    rb"ssh_service=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"ssh_socket=(active|inactive|failed|activating|deactivating|unknown) "
+    rb"ssh_listener=(present|missing|unavailable))\s*$")
 
 
 def classify(exit_status: int, output: bytes) -> str:
@@ -24,6 +44,7 @@ def classify(exit_status: int, output: bytes) -> str:
         "cloud-init-not-ready",
         "cloud-init-error",
         "opencode-binary-missing",
+        "ipv4-address-missing",
     )
     persistence_checks = (
         "identity-mismatch",
@@ -108,11 +129,164 @@ def classify(exit_status: int, output: bytes) -> str:
     return "unexpected-ssh-exit"
 
 
+def classify_forward_listener(exit_status: int, output: bytes, *,
+                              qemu_pid: int, port: int) -> str:
+    """Classify an observed listening socket without probing or echoing it."""
+    if (type(qemu_pid) is not int or qemu_pid <= 0
+            or qemu_pid > 2147483647
+            or type(port) is not int or not 1 <= port <= 65535):
+        return "forward-diagnostic-invalid"
+    if exit_status != 0:
+        return "forward-diagnostic-unavailable"
+    if len(output) > MAX_BYTES:
+        return "forward-diagnostic-overflow"
+    try:
+        text = output.decode("utf-8")
+    except UnicodeError:
+        return "forward-diagnostic-invalid"
+
+    matching_listener = False
+    matching_loopback = False
+    wrong_address_listener = False
+    observed_owner = False
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] != "LISTEN":
+            continue
+        local_address, separator, local_port = fields[3].rpartition(":")
+        if not separator:
+            continue
+        if local_port != str(port):
+            continue
+        matching_listener = True
+        if local_address != "127.0.0.1":
+            wrong_address_listener = True
+            continue
+        matching_loopback = True
+
+        expected_pid = str(qemu_pid)
+        pids = re.findall(r"(?<![A-Za-z0-9_])pid=([0-9]{1,10})(?![0-9])", line)
+        valid_pids = [value for value in pids
+                      if value != "0" and not value.startswith("0")
+                      and (len(value) < 10 or value <= "2147483647")]
+        if expected_pid in valid_pids:
+            observed_owner = True
+        elif valid_pids:
+            return "forward-present-other-owner"
+
+    if observed_owner:
+        return "forward-present-owned"
+    if matching_loopback:
+        return "forward-present-owner-unknown"
+    if wrong_address_listener:
+        return "forward-present-wrong-address"
+    if matching_listener:
+        return "forward-present-owner-unknown"
+    return "forward-absent"
+
+
+def _bounded_tail(path: pathlib.Path) -> bytes:
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        stream.seek(max(0, size - MAX_REBOOT_SERIAL_WINDOW))
+        return stream.read(MAX_REBOOT_SERIAL_WINDOW)
+
+
+def capture_reboot_observer_setup(path: pathlib.Path) -> str:
+    """Read only a fixed serial tail and return the last fixed setup enum."""
+    try:
+        data = _bounded_tail(path)
+    except (OSError, ValueError):
+        return "unavailable"
+    status = "not-observed"
+    for line in data.splitlines():
+        if len(line) > MAX_REBOOT_SERIAL_RECORD:
+            continue
+        match = REBOOT_SETUP_RECORD.fullmatch(line)
+        if match is not None:
+            status = match.group(2).decode("ascii")
+    return status
+
+
+def report_reboot_observer(path: pathlib.Path, offset: str | None,
+                           setup_status: str) -> list[str]:
+    """Emit only fixed reboot observer enums from a bounded restart serial window."""
+    if setup_status not in REBOOT_OBSERVER_SETUP_STATES:
+        setup_status = "not-observed"
+    lines = [f"KVM_GUEST_REBOOT_OBSERVER_SETUP status={setup_status}"]
+    if offset is None:
+        lines.append("KVM_GUEST_REBOOT_SAMPLE state=not-started")
+        return lines
+    if (not offset or len(offset) > 18 or not offset.isascii()
+            or not offset.isdecimal()):
+        lines.append("KVM_GUEST_REBOOT_SAMPLE state=unavailable")
+        return lines
+    start = int(offset)
+    try:
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if start > size:
+                lines.append("KVM_GUEST_REBOOT_SAMPLE state=unavailable")
+                return lines
+            if size - start > MAX_REBOOT_SERIAL_WINDOW:
+                lines.append("KVM_GUEST_REBOOT_SAMPLE state=overflow")
+                return lines
+            stream.seek(start)
+            data = stream.read(MAX_REBOOT_SERIAL_WINDOW + 1)
+    except (OSError, ValueError):
+        lines.append("KVM_GUEST_REBOOT_SAMPLE state=unavailable")
+        return lines
+    if len(data) > MAX_REBOOT_SERIAL_WINDOW:
+        lines.append("KVM_GUEST_REBOOT_SAMPLE state=overflow")
+        return lines
+
+    samples: list[bytes] = []
+    for record in data.splitlines():
+        if len(record) > MAX_REBOOT_SERIAL_RECORD:
+            lines.append("KVM_GUEST_REBOOT_SAMPLE state=overflow")
+            return lines
+        match = REBOOT_SAMPLE_RECORD.fullmatch(record)
+        if match is not None:
+            samples.append(match.group(1))
+    if not samples:
+        lines.append("KVM_GUEST_REBOOT_SAMPLE state=no-samples")
+        return lines
+    lines.extend(sample.decode("ascii") for sample in samples[-3:])
+    if len(samples) < 3:
+        lines.append(f"KVM_GUEST_REBOOT_SAMPLE state=partial count={len(samples)}")
+    return lines
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exit-status", required=True, type=int)
-    parser.add_argument("--input", required=True, type=pathlib.Path)
+    parser.add_argument("--exit-status", type=int)
+    parser.add_argument("--input", type=pathlib.Path)
+    parser.add_argument("--classify-forward-listener", action="store_true")
+    parser.add_argument("--qemu-pid", type=int)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--capture-reboot-observer-setup", action="store_true")
+    parser.add_argument("--report-reboot-observer", action="store_true")
+    parser.add_argument("--offset")
+    parser.add_argument("--setup-status", default="not-observed")
     args = parser.parse_args()
+    if args.classify_forward_listener:
+        output = sys.stdin.buffer.read(MAX_BYTES + 1)
+        print(classify_forward_listener(
+            0 if args.exit_status is None else args.exit_status, output,
+            qemu_pid=args.qemu_pid, port=args.port))
+        return 0
+    if args.capture_reboot_observer_setup:
+        if args.input is None:
+            parser.error("--input is required to capture reboot observer setup")
+        print(capture_reboot_observer_setup(args.input))
+        return 0
+    if args.report_reboot_observer:
+        if args.input is None:
+            parser.error("--input is required to report reboot observer evidence")
+        print("\n".join(report_reboot_observer(args.input, args.offset, args.setup_status)))
+        return 0
+    if args.exit_status is None or args.input is None:
+        parser.error("--exit-status and --input are required for SSH classification")
     try:
         with args.input.open("rb") as stream:
             output = stream.read(MAX_BYTES)

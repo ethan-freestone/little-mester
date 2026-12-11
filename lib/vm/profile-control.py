@@ -1,0 +1,6205 @@
+#!/usr/bin/python3 -I
+"""Small signed host control plane for named persistent VM profiles.
+
+The fixed helper owns profile metadata and lifecycle effects. Profile QEMU is
+started through the shared system VM launcher after the protected v2 mapping
+and each backing descriptor have been revalidated.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import ctypes
+import dataclasses
+import errno
+import fcntl
+import grp
+import hashlib
+import importlib.abc
+import importlib.util
+import json
+import os
+import pathlib
+import pwd
+import re
+import select
+import shlex
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any, TypedDict
+
+FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
+FIXED_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
+CONFIG = pathlib.Path("/etc/little-mester-vm")
+MAPPING_ROOT = CONFIG / "profiles"
+STATE_ROOT = pathlib.Path("/var/lib/little-mester-vm/profiles")
+RUNTIME_ROOT = pathlib.Path("/run/little-mester-vm-profiles")
+CONTROL_LOCK_ROOT = pathlib.Path("/run/little-mester-vm-control")
+HOST_ADMISSION_LOCK = CONTROL_LOCK_ROOT / "host-admission.lock"
+SHA_LOCK_PREFIX = "sha-"
+CODE_LOCK = CONFIG / "code-update.lock"
+CODE_MARKER = CONFIG / "code-update.in-progress"
+OWNER_RECORD = CONFIG / "profile-control-owner.json"
+MAX_REQUEST = 12 * 1024
+QMP_STOP_SECONDS = 18.0
+LEGACY_PROFILE_BASE_MANIFEST = hashlib.sha256(
+    b"little-mester-approved-noble-base-v1\0"
+    b"https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
+    b"ubuntu-24.04-server-cloudimg-amd64.img\0"
+    b"04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94\0"
+    b"3758096384\0qcow2\0read-only\n").hexdigest()
+PROFILE_BASE_MANIFEST = hashlib.sha256(
+    b"little-mester-approved-resolute-base-v1\0"
+    b"https://cloud-images.ubuntu.com/releases/resolute/release-20261129/"
+    b"ubuntu-26.04-server-cloudimg-amd64.img\0"
+    b"28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d\0"
+    b"3758096384\0qcow2\0read-only\n").hexdigest()
+PROFILE_BASE_MANIFESTS = {
+    "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94":
+        LEGACY_PROFILE_BASE_MANIFEST,
+    "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d":
+        PROFILE_BASE_MANIFEST,
+}
+PROFILE_CGROUP_OVERHEAD_MIB = 1024
+PROFILE_HOST_RESERVE_BYTES = 2048 * 1024 * 1024
+PROFILE_CONTROL_API = 3
+PROFILE_RUNTIME_API = 2
+PROFILE_CONTROL_API_MIN = 3
+PROFILE_CONTROL_API_MAX = 3
+# These are deployed filesystem modes. Manifest git_mode normalizes executable
+# versus non-executable; in particular deployed sudoers 0444 is git_mode 100644.
+PROFILE_RUNTIME_FILES = {
+    "lab-vm": 0o755,
+    "agent/opencode/plugins/little-mester-exit-confirm/package.json": 0o644,
+    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/package.json": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/tui.tsx": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.js": 0o644,
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts": 0o644,
+    "lib/vm/guest-user-dirs.py": 0o644,
+    "lib/vm/guest-compatibility.py": 0o644,
+    "lib/vm/parent-session-contract.py": 0o644,
+    "lib/vm/parent-guest-probes.py": 0o644,
+    "lib/vm/guest-opencode-preferences.py": 0o644,
+    "lib/vm/executable-policy.py": 0o644,
+    "lib/vm/vm-stage-reporting.py": 0o644,
+    "lib/vm/proxy.py": 0o644,
+    "lib/vm/browser-auth-session.py": 0o644,
+    "lib/vm/callback-listener.py": 0o644,
+    "lib/vm/system-vm.py": 0o644,
+    "lib/vm/cloud-init-status.py": 0o644,
+    "lib/vm/vm-code-lock.py": 0o644,
+    "lib/vm/system-vm-workspace.py": 0o644,
+    "lib/vm/system-vm-metrics.py": 0o644,
+    "lib/vm/parent-metrics.py": 0o644,
+    "lib/vm/parent-metrics-collect.py": 0o644,
+    "lib/vm/vm-instance.py": 0o644,
+    "lib/vm/profile-control-core.py": 0o644,
+    "lib/vm/parent-qemu.py": 0o644,
+    "lib/vm/parent-provision.py": 0o644,
+    "lib/vm/guest-bootstrap.py": 0o644,
+    "lib/vm/host-metrics-contract.py": 0o644,
+    "tools/vm-owner-acceptance": 0o755,
+    "lib/vm/host-launcher.sh": 0o644,
+    "lib/vm/desktop-session-env.sh": 0o644,
+    "lib/vm/cloud-init.sh": 0o644,
+    "lib/vm/bounded-log.py": 0o644,
+    "lib/vm/virtiofs-socket.py": 0o644,
+    "lib/vm/code-update-transaction.py": 0o644,
+    "lib/vm/parent-state.py": 0o644,
+    "lib/vm/parent-launcher.py": 0o644,
+    "lib/vm/parent-gate.py": 0o644,
+    "lib/vm/parent-supervisor.py": 0o644,
+    "lib/vm/profile-control.py": 0o644,
+    "lib/vm/profile-virtiofs-root.json": 0o644,
+    "lib/vm/runtime-root.py": 0o644,
+    "lib/vm/system-acceptance.py": 0o644,
+    "lib/vm/host-dependencies.py": 0o644,
+    "scripts/parent-readonly-safety-gate.py": 0o644,
+    "tools/vm-system-install": 0o755,
+    "systemd/little-mester-vm.service.d/90-code-update-guard.conf": 0o644,
+    "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf": 0o644,
+    "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf": 0o644,
+    "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf": 0o644,
+    "systemd/little-mester-vm.service": 0o644,
+    "systemd/little-mester-vm-proxy.service": 0o644,
+    "systemd/little-mester-vm-workspace.service": 0o644,
+    "systemd/little-mester-vm-metrics.service": 0o644,
+    "systemd/little-mester-vm.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-proxy.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-workspace.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd/little-mester-vm-metrics.service.d/95-profile-exclusion.conf": 0o644,
+    "systemd-tmpfiles/little-mester-vm-control.conf": 0o644,
+    "sudoers/little-mester-vm": 0o444,
+    "sudoers/little-mester-vm-profile-control": 0o444,
+}
+SHARED_RUNTIME_ROOT_API = 1
+PROFILE_RUNTIME_DIRECTORIES = tuple(sorted({
+    str(parent)
+    for relative in PROFILE_RUNTIME_FILES
+    for parent in pathlib.PurePosixPath(relative).parents
+    if str(parent) != "."
+}))
+PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
+PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
+    "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
+PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
+    "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
+PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
+    "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
+
+
+class Refused(RuntimeError):
+    """A host/profile identity or lifecycle check failed closed."""
+
+
+class OwnerEnrollment(TypedDict):
+    schema_version: int
+    uid: int
+    runtime_root: str
+
+
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise Refused(f"fixed VM helper is unavailable: {path.name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _lib_path(name: str, instance=None) -> pathlib.Path:
+    if instance is not None and getattr(instance, "kind", None) == "profile":
+        relative = f"lib/vm/{name}"
+        if relative not in PROFILE_RUNTIME_FILES:
+            raise Refused("profile runtime asset is outside its fixed inventory")
+        path = _runtime_root() / instance.runtime_sha / relative
+        _check_protected_ancestry(path.parent)
+        _require_regular(path, uid=0, gid=0,
+                        mode=PROFILE_RUNTIME_FILES[relative])
+        return path
+    local = pathlib.Path(__file__).resolve().parent / name
+    if local.is_file():
+        return local
+    return FIXED_LIB / name
+
+
+def _core():
+    # Keep the signed control core adjacent to this entrypoint. In production
+    # both are installed from the authenticated bundle under /usr/libexec;
+    # never fall back to the singleton VM's similarly named module.
+    path = pathlib.Path(__file__).resolve().parent / "profile-control-core.py"
+    core = _load_module("profile_control_core_runtime", path)
+    core.FIXED_LIB = FIXED_LIB
+    return core
+
+
+def _runtime_module_source(instance, relative: str,
+                           expected_manifest_sha256: str) -> tuple[pathlib.Path, bytes]:
+    """Read one manifest-listed runtime module without following its final path."""
+    runtime_root = _runtime_root()
+    root = runtime_root / instance.runtime_sha
+    if relative not in PROFILE_RUNTIME_FILES:
+        raise Refused("profile runtime asset is outside its fixed inventory")
+    manifest_path = root / "manifest.json"
+    raw_manifest = _read_bounded(manifest_path, uid=0, mode=0o444, limit=1024 * 1024)
+    if hashlib.sha256(raw_manifest).hexdigest() != expected_manifest_sha256:
+        raise Refused("pinned profile runtime manifest changed before module loading")
+    try:
+        manifest = json.loads(raw_manifest, object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError, Refused) as error:
+        raise Refused("pinned profile runtime manifest is malformed before module loading") from error
+    if type(manifest) is not dict or manifest.get("commit_sha") != instance.runtime_sha:
+        raise Refused("pinned profile runtime manifest selects a different SHA")
+    rows = manifest.get("files")
+    matches = ([row for row in rows if type(row) is dict and row.get("path") == relative]
+               if type(rows) is list else [])
+    if (len(matches) != 1 or set(matches[0]) != {"path", "git_mode", "sha256"}
+            or matches[0]["git_mode"] != "100644"
+            or not isinstance(matches[0]["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", matches[0]["sha256"]) is None):
+        raise Refused("selected profile provisioner is absent from its verified runtime inventory")
+
+    path = _lib_path(pathlib.PurePosixPath(relative).name, instance)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise Refused("selected profile provisioner is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != PROFILE_RUNTIME_FILES[relative]
+                or info.st_nlink != 1 or info.st_size < 0 or info.st_size > 4 * 1024 * 1024):
+            raise Refused("selected profile provisioner has unsafe metadata")
+        payload = bytearray()
+        while block := os.read(fd, min(65536, 4 * 1024 * 1024 + 1 - len(payload))):
+            payload.extend(block)
+            if len(payload) > 4 * 1024 * 1024:
+                raise Refused("selected profile provisioner exceeds its fixed bound")
+        current = os.stat(path, follow_symlinks=False)
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or hashlib.sha256(payload).hexdigest() != matches[0]["sha256"]):
+            raise Refused("selected profile provisioner digest or identity differs from its manifest")
+        return path, bytes(payload)
+    finally:
+        os.close(fd)
+
+
+def _validate_provisioner_base_declaration(source: bytes, path: pathlib.Path,
+                                           base_sha256: str) -> None:
+    """Check the provisioner's literal base contract before executing its code."""
+    core = _core()
+    base = core.APPROVED_BASE_IMAGES.get(base_sha256)
+    if base is None:
+        raise Refused("profile selects an unapproved base image")
+    expected = {
+        "IMAGE_URL": base["url"],
+        "IMAGE_SHA256": base_sha256,
+        "PROFILE_BASE_VIRTUAL_SIZE": base["virtual_size"],
+    }
+    try:
+        tree = ast.parse(source, filename=str(path), mode="exec")
+    except (SyntaxError, ValueError) as error:
+        raise Refused("selected profile provisioner source is invalid") from error
+    observed = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        names = [target.id for target in targets if isinstance(target, ast.Name)]
+        for name in names:
+            if name not in expected:
+                continue
+            if name in observed:
+                raise Refused("selected profile provisioner repeats its approved-base declaration")
+            value = node.value
+            if value is None:
+                raise Refused("selected profile provisioner base declaration is not literal")
+            try:
+                observed[name] = ast.literal_eval(value)
+            except (ValueError, TypeError) as error:
+                raise Refused("selected profile provisioner base declaration is not literal") from error
+    if observed != expected:
+        raise Refused("selected profile provisioner base contract differs from signed policy")
+
+
+class _VerifiedRuntimeSourceLoader(importlib.abc.SourceLoader):
+    """Import only the exact source bytes already checked against a pinned SHA."""
+
+    def __init__(self, name: str, path: pathlib.Path, source: bytes):
+        self._name = name
+        self._path = path
+        self._source = source
+
+    def get_filename(self, fullname: str) -> str:
+        if fullname != self._name:
+            raise ImportError("verified runtime loader received a different module name")
+        return str(self._path)
+
+    def get_data(self, path: str) -> bytes:
+        if pathlib.Path(path) != self._path:
+            raise OSError("verified runtime loader refuses uncaptured source paths")
+        return self._source
+
+    def path_stats(self, path: str) -> dict[str, int]:
+        if pathlib.Path(path) != self._path:
+            raise OSError("verified runtime loader refuses uncaptured module paths")
+        return {"mtime": 0, "size": len(self._source)}
+
+    def set_data(self, path: str, data: bytes, *, _mode: int = 0o666) -> None:
+        # Pinned runtime imports must not create bytecode next to immutable assets.
+        return None
+
+
+def _load_profile_provisioner(instance, expected_manifest_sha256: str,
+                              base_sha256: str):
+    path, source = _runtime_module_source(
+        instance, "lib/vm/parent-provision.py", expected_manifest_sha256)
+    _validate_provisioner_base_declaration(source, path, base_sha256)
+    name = f"profile_control_provision_runtime_{instance.runtime_sha}"
+    module = sys.modules.get(name)
+    if module is not None:
+        if pathlib.Path(getattr(module, "__file__", "")) != path:
+            raise Refused("cached profile provisioner is not from its selected runtime SHA")
+    else:
+        loader = _VerifiedRuntimeSourceLoader(name, path, source)
+        spec = importlib.util.spec_from_file_location(name, path, loader=loader)
+        if spec is None:
+            raise Refused("selected profile provisioner could not be assigned an import spec")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            loader.exec_module(module)
+        except BaseException as error:
+            sys.modules.pop(name, None)
+            raise Refused("selected profile provisioner could not be loaded") from error
+    core = _core()
+    base = core.APPROVED_BASE_IMAGES.get(base_sha256)
+    if (base is None
+            or getattr(module, "IMAGE_URL", None) != base["url"]
+            or getattr(module, "IMAGE_SHA256", None) != base_sha256
+            or type(getattr(module, "PROFILE_BASE_VIRTUAL_SIZE", None)) is not int
+            or module.PROFILE_BASE_VIRTUAL_SIZE != base["virtual_size"]):
+        sys.modules.pop(name, None)
+        raise Refused("selected profile provisioner base contract differs from signed policy")
+    return module
+
+
+@contextlib.contextmanager
+def _provision(instance, *, expected_manifest_sha256: str,
+               base_sha256: str | None = None):
+    """Lease and load only the provisioner selected by a profile's recorded SHA."""
+    if (getattr(instance, "kind", None) != "profile"
+            or not isinstance(getattr(instance, "runtime_sha", None), str)
+            or re.fullmatch(r"[0-9a-f]{40}", instance.runtime_sha) is None
+            or not isinstance(expected_manifest_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None):
+        raise Refused("profile provisioner context has no validated runtime identity")
+    sha_fd = _take_sha_lock(instance.runtime_sha, exclusive=False, create=False)
+    try:
+        manifest_sha256 = _runtime_manifest(instance.runtime_sha)
+        if manifest_sha256 != expected_manifest_sha256:
+            raise Refused("pinned profile runtime no longer matches its recorded manifest")
+        if base_sha256 is None:
+            base_sha256 = _core()._approved_base_digest()
+        provision = _load_profile_provisioner(
+            instance, manifest_sha256, base_sha256)
+        yield provision
+    finally:
+        os.close(sha_fd)
+
+
+def _system_vm(instance=None):
+    """Load the shared lifecycle implementation pinned by this profile, if any."""
+    name = ("profile_control_system_vm_lifecycle_" + instance.runtime_sha
+            if instance is not None and getattr(instance, "kind", None) == "profile"
+            else "profile_control_system_vm_lifecycle")
+    return _load_module(name, _lib_path("system-vm.py", instance))
+
+
+@contextlib.contextmanager
+def _system_vm_lease(instance, mapping: dict):
+    """Verify and lease a selected lifecycle module for its full import/use scope."""
+    runtime = mapping.get("runtime") if isinstance(mapping, dict) else None
+    if (getattr(instance, "kind", None) != "profile"
+            or not isinstance(runtime, dict)
+            or runtime.get("sha") != getattr(instance, "runtime_sha", None)
+            or not isinstance(runtime.get("manifest_sha256"), str)):
+        raise Refused("profile lifecycle implementation has no matching recorded runtime identity")
+    runtime_sha = runtime["sha"]
+    lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+    try:
+        manifest_sha256 = _runtime_manifest(runtime_sha)
+        if manifest_sha256 != runtime["manifest_sha256"]:
+            raise Refused("pinned profile runtime no longer matches its recorded manifest")
+        lifecycle = _system_vm(instance)
+        yield lifecycle
+    finally:
+        os.close(lock_fd)
+
+
+def _code_lock_policy():
+    """Load the shared lock primitive independently of singleton VM installation."""
+    path = FIXED_LIB / "vm-code-lock.py"
+    _check_protected_ancestry(path.parent)
+    _require_regular(path, uid=0, gid=0, mode=0o644)
+    return _load_module("profile_control_code_lock_policy", path)
+
+
+def _workspace_policy(instance):
+    name = ("profile_control_workspace_policy_" + instance.runtime_sha
+            if getattr(instance, "kind", None) == "profile"
+            else "profile_control_workspace_policy")
+    return _load_module(name, _lib_path("system-vm-workspace.py", instance))
+
+
+def _safe_root_dir(path: pathlib.Path, *, uid: int = 0, gid: int = 0,
+                   mode: int | None = None) -> os.stat_result:
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise Refused(f"protected profile directory is unavailable: {path.name}") from error
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != uid or info.st_gid != gid
+            or (mode is not None and stat.S_IMODE(info.st_mode) != mode)):
+        raise Refused(f"protected profile directory has unsafe identity or mode: {path.name}")
+    return info
+
+
+def _check_protected_ancestry(path: pathlib.Path) -> None:
+    if not path.is_absolute():
+        raise Refused("protected profile path is not absolute")
+    current = pathlib.Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise Refused(
+                f"protected profile path ancestry is unavailable at {current} "
+                f"(errno={error.errno if error.errno is not None else 'unknown'})") from error
+        fixed_state_parent = pathlib.Path("/var/lib/little-mester-vm")
+        if current == fixed_state_parent:
+            try:
+                fixed_state_gid = grp.getgrnam("lm-vm").gr_gid
+            except KeyError as error:
+                raise Refused("protected profile state parent group lm-vm is unavailable") from error
+            fixed_state_mode = stat.S_IMODE(info.st_mode)
+            fixed_state_ok = (info.st_gid == fixed_state_gid
+                              and fixed_state_mode in (0o750, 0o751))
+            if info.st_uid != 0:
+                try:
+                    legacy_uid = pwd.getpwnam("lm-vm").pw_uid
+                except KeyError:
+                    legacy_uid = -1
+                fixed_state_ok = (fixed_state_ok and info.st_uid == legacy_uid
+                                  and fixed_state_mode == 0o750)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or not fixed_state_ok):
+                raise Refused("protected profile state parent has unsafe identity or mode")
+            continue
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise Refused("protected profile path ancestry is not root-controlled")
+
+
+def _mount_id_for_path(path: pathlib.Path) -> int:
+    """Resolve a fixed absolute path against mountinfo without following links."""
+    path = pathlib.Path(path)
+    if not path.is_absolute() or ".." in path.parts or str(path) != os.path.normpath(str(path)):
+        raise Refused("profile removal mount path is not canonical")
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="ascii") as stream:
+            payload = stream.read(1024 * 1024 + 1)
+    except OSError as error:
+        raise Refused("host mount table is unavailable for profile removal") from error
+    if len(payload) > 1024 * 1024:
+        raise Refused("host mount table exceeds its fixed profile-removal bound")
+    best: tuple[int, int] | None = None
+    for line in payload.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or "-" not in fields:
+            raise Refused("host mount table is malformed during profile removal")
+        try:
+            mount_id = int(fields[0])
+        except ValueError as error:
+            raise Refused("host mount table has an invalid mount ID") from error
+        encoded = fields[4]
+        for sequence, character in (("\\040", " "), ("\\011", "\t"),
+                                    ("\\012", "\n"), ("\\134", "\\")):
+            encoded = encoded.replace(sequence, character)
+        mountpoint = pathlib.Path(encoded)
+        if path == mountpoint or mountpoint in path.parents:
+            if best is None or len(mountpoint.parts) > best[0]:
+                best = (len(mountpoint.parts), mount_id)
+    if best is None or best[1] <= 0:
+        raise Refused("profile removal mount identity is unavailable")
+    return best[1]
+
+
+def _require_same_mount(path: pathlib.Path, parent: pathlib.Path, *, label: str) -> None:
+    if _mount_id_for_path(path) != _mount_id_for_path(parent):
+        raise Refused(f"profile removal refuses a mount boundary at {label}")
+
+
+def _open_directory_nofollow(path: pathlib.Path) -> int:
+    """Open an absolute directory one component at a time without following links."""
+    if (not path.is_absolute() or ".." in path.parts
+            or str(path) != os.path.normpath(str(path))):
+        raise Refused("protected profile directory path is not canonical")
+    try:
+        current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("filesystem root is unavailable for protected path traversal") from error
+    try:
+        for component in path.parts[1:]:
+            try:
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                  | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except OSError as error:
+                raise Refused("protected profile directory path changed during traversal") from error
+            info = os.fstat(next_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(next_fd)
+                raise Refused("protected profile path component is not a directory")
+            os.close(current_fd)
+            current_fd = next_fd
+        result = current_fd
+        current_fd = -1
+        return result
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
+def _mkdir(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int = 0o700) -> None:
+    _check_protected_ancestry(path.parent)
+    try:
+        path.mkdir(mode=mode)
+    except FileExistsError as error:
+        raise Refused(f"preserving pre-existing profile path: {path.name}") from error
+    os.chown(path, uid, gid, follow_symlinks=False)
+    os.chmod(path, mode, follow_symlinks=False)
+    _safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+
+
+def _require_regular(path: pathlib.Path, *, uid: int, gid: int | None = None,
+                     mode: int, identity: tuple[int, int] | None = None,
+                     digest: str | None = None) -> os.stat_result:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"profile artifact is unavailable: {path.name}") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or (gid is not None and info.st_gid != gid)
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                or (identity is not None and (info.st_dev, info.st_ino) != identity)):
+            raise Refused(f"profile artifact identity or permissions are unsafe: {path.name}")
+        if digest is not None and _sha256_fd(fd) != digest:
+            raise Refused(f"profile artifact digest differs from its protected mapping: {path.name}")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _sha256_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while block := os.read(fd, 1024 * 1024):
+        digest.update(block)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return digest.hexdigest()
+
+
+def _file_record(path: pathlib.Path, *, uid: int, gid: int | None,
+                 mode: int, digest: bool) -> dict[str, int | str]:
+    info = _require_regular(path, uid=uid, gid=gid, mode=mode)
+    result: dict[str, int | str] = {"device": info.st_dev, "inode": info.st_ino}
+    if digest:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            result["sha256"] = _sha256_fd(fd)
+        finally:
+            os.close(fd)
+    return result
+
+
+def _read_bounded(path: pathlib.Path, *, uid: int, mode: int, limit: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"protected profile file is unavailable: {path.name}") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                or info.st_size < 0 or info.st_size > limit):
+            raise Refused(f"protected profile file has unsafe identity or size: {path.name}")
+        data = bytearray()
+        while block := os.read(fd, min(8192, limit + 1 - len(data))):
+            data.extend(block)
+            if len(data) > limit:
+                raise Refused(f"protected profile file exceeds its fixed bound: {path.name}")
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
+def _read_owner_record() -> OwnerEnrollment:
+    try:
+        info = os.lstat(OWNER_RECORD)
+    except OSError as error:
+        raise Refused("profile control is not enrolled for an owner") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1 or info.st_size > 8192):
+        raise Refused("profile-control owner enrollment is unsafe")
+    try:
+        record = json.loads(_read_bounded(OWNER_RECORD, uid=0, mode=0o600, limit=8192))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise Refused("profile-control owner enrollment is malformed") from error
+    if (not isinstance(record, dict)
+            or set(record) != {"schema_version", "uid", "runtime_root"}
+            or type(record["schema_version"]) is not int or record["schema_version"] != 2
+            or type(record["uid"]) is not int or not 1 <= record["uid"] < 2**32 - 1
+            or not isinstance(record["runtime_root"], str)):
+        raise Refused("profile-control owner enrollment has an unsupported schema")
+    runtime_root = pathlib.Path(record["runtime_root"])
+    if (not runtime_root.is_absolute() or runtime_root.name != "v3"
+            or str(runtime_root) != os.path.normpath(str(runtime_root))
+            or ".." in runtime_root.parts or os.path.realpath(runtime_root) != str(runtime_root)):
+        raise Refused("profile-control enrollment has an invalid protected runtime root")
+    return OwnerEnrollment(schema_version=record["schema_version"], uid=record["uid"],
+                           runtime_root=record["runtime_root"])
+
+
+def _runtime_root() -> pathlib.Path:
+    root = pathlib.Path(_read_owner_record()["runtime_root"])
+    _check_protected_ancestry(root)
+    return root
+
+
+def _require_owner(caller_uid: int) -> None:
+    if caller_uid == 0 or caller_uid != _read_owner_record()["uid"]:
+        raise Refused("profile control request is not from the enrolled owner")
+    try:
+        owner = pwd.getpwuid(caller_uid)
+        group = grp.getgrnam("lm-vm-control")
+    except KeyError as error:
+        raise Refused("profile-control owner group is unavailable") from error
+    if owner.pw_gid != group.gr_gid and owner.pw_name not in group.gr_mem:
+        raise Refused("profile control request lacks the enrolled owner group")
+    if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
+        raise Refused("profile control is blocked by an incomplete fixed-code update")
+
+
+def _take_code_lock(*, exclusive: bool = False) -> int:
+    policy = _code_lock_policy()
+    try:
+        return policy.take_code_lock(exclusive=exclusive)
+    except policy.Refused as error:
+        raise Refused(str(error)) from error
+
+
+def _take_control_lock(path: pathlib.Path, *, exclusive: bool, mode: int,
+                       create: bool = False) -> int:
+    if os.geteuid() != 0 or path.parent != CONTROL_LOCK_ROOT:
+        raise Refused("profile coordination lock requires a fixed root-owned path")
+    _ensure_control_lock_root()
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory_fd = _open_directory_nofollow(CONTROL_LOCK_ROOT)
+    try:
+        created = False
+        try:
+            fd = os.open(path.name, flags | os.O_CREAT | os.O_EXCL, mode,
+                         dir_fd=directory_fd) if create else os.open(
+                             path.name, flags, dir_fd=directory_fd)
+            created = create
+        except FileExistsError:
+            fd = os.open(path.name, flags, dir_fd=directory_fd)
+    except OSError as error:
+        os.close(directory_fd)
+        raise Refused("profile coordination lock is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if created:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            os.fsync(directory_fd)
+            info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("profile coordination lock has unsafe metadata")
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile coordination lock is busy") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+    finally:
+        os.close(directory_fd)
+
+
+def _take_host_admission_lock(*, exclusive: bool) -> int:
+    return _take_control_lock(HOST_ADMISSION_LOCK, exclusive=exclusive,
+                              mode=0o600, create=True)
+
+
+def _take_maintenance_lock(*, exclusive: bool) -> int:
+    return _take_control_lock(CONTROL_LOCK_ROOT / "maintenance.lock",
+                              exclusive=exclusive, mode=0o600, create=True)
+
+
+def _ensure_control_lock_root() -> None:
+    """Create only the fixed root-owned lock directory, without following links."""
+    try:
+        run_fd = _open_directory_nofollow(pathlib.Path("/run"))
+    except Refused as error:
+        raise Refused("profile coordination runtime root is unsafe") from error
+    try:
+        run_info = os.fstat(run_fd)
+        if (run_info.st_uid != 0 or stat.S_IMODE(run_info.st_mode) & 0o022):
+            raise Refused("profile coordination runtime root has unsafe ownership or mode")
+        try:
+            os.mkdir(CONTROL_LOCK_ROOT.name, 0o755, dir_fd=run_fd)
+            os.fsync(run_fd)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise Refused("profile coordination lock directory cannot be created") from error
+    finally:
+        os.close(run_fd)
+    _safe_root_dir(CONTROL_LOCK_ROOT, mode=0o755)
+
+
+def _take_sha_lock(runtime_sha: str, *, exclusive: bool, create: bool = True) -> int:
+    if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
+        raise Refused("runtime SHA lock selector is malformed")
+    return _take_control_lock(
+        CONTROL_LOCK_ROOT / f"{SHA_LOCK_PREFIX}{runtime_sha}.lock",
+        exclusive=exclusive, mode=0o644, create=create)
+
+
+def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> str:
+    if not isinstance(runtime_sha, str) or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
+        raise Refused("profile runtime pin must be a complete lowercase commit SHA")
+    runtime_root = _runtime_root()
+    root = runtime_root / runtime_sha if root is None else root
+    if root.parent != runtime_root or (root.name != runtime_sha
+                                       and re.fullmatch(
+                                           rf"\.gc-{runtime_sha}-[0-9a-f]{{32}}", root.name) is None):
+        raise Refused("profile runtime tree selector is outside its fixed SHA/quarantine namespace")
+    _check_protected_ancestry(root)
+    try:
+        root_fd = _open_directory_nofollow(root)
+    except Refused as error:
+        raise Refused("pinned profile runtime root is unsafe") from error
+    try:
+        root_info = os.fstat(root_fd)
+        if (root_info.st_uid != 0 or root_info.st_gid != 0
+                or stat.S_IMODE(root_info.st_mode) != 0o755):
+            raise Refused("pinned profile runtime root has unsafe metadata")
+        try:
+            manifest_fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=root_fd)
+        except OSError as error:
+            raise Refused("pinned profile runtime manager manifest is unavailable") from error
+        try:
+            manifest_info = os.fstat(manifest_fd)
+            if (not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_uid != 0
+                    or manifest_info.st_gid != 0 or stat.S_IMODE(manifest_info.st_mode) != 0o444
+                    or manifest_info.st_nlink != 1 or not 0 < manifest_info.st_size <= 1024 * 1024):
+                raise Refused("pinned profile runtime manager manifest has unsafe metadata")
+            raw_manifest = bytearray()
+            while block := os.read(manifest_fd, min(65536, 1024 * 1024 + 1 - len(raw_manifest))):
+                raw_manifest.extend(block)
+                if len(raw_manifest) > 1024 * 1024:
+                    raise Refused("pinned profile runtime manager manifest exceeds its fixed bound")
+            manifest_path_info = os.stat("manifest.json", dir_fd=root_fd, follow_symlinks=False)
+            if ((manifest_path_info.st_dev, manifest_path_info.st_ino)
+                    != (manifest_info.st_dev, manifest_info.st_ino)):
+                raise Refused("pinned profile runtime manager manifest changed while reading")
+        finally:
+            os.close(manifest_fd)
+        try:
+            manifest = json.loads(bytes(raw_manifest), object_pairs_hook=_reject_duplicate_pairs)
+        except (UnicodeError, json.JSONDecodeError, Refused) as error:
+            raise Refused("pinned profile runtime manager manifest is malformed") from error
+        required_keys = {"schema_version", "commit_sha", "profile_runtime_api",
+                         "control_helper_api_min", "control_helper_api_max", "files"}
+        if (type(manifest) is not dict or set(manifest) != required_keys
+                or type(manifest["schema_version"]) is not int
+                or manifest["schema_version"] != 1 or manifest["commit_sha"] != runtime_sha
+                or type(manifest["profile_runtime_api"]) is not int
+                or manifest["profile_runtime_api"] != PROFILE_RUNTIME_API
+                or type(manifest["control_helper_api_min"]) is not int
+                or type(manifest["control_helper_api_max"]) is not int
+                or manifest["control_helper_api_min"] > manifest["control_helper_api_max"]
+                or not manifest["control_helper_api_min"] <= PROFILE_CONTROL_API
+                <= manifest["control_helper_api_max"]
+                or not isinstance(manifest["files"], list)):
+            raise Refused("pinned profile runtime manager manifest has an unsupported schema")
+        expected_paths = sorted(PROFILE_RUNTIME_FILES)
+        # Preserve exact existing SHA manifests; never repin an older profile.
+        legacy_without_root_verifier = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
+        legacy_without_code_lock = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/vm-code-lock.py"})
+        if (all(type(row) is dict and type(row.get("path")) is str
+                for row in manifest["files"])
+                and sorted(row["path"] for row in manifest["files"])
+                in (legacy_without_root_verifier, legacy_without_code_lock)):
+            expected_paths = sorted(row["path"] for row in manifest["files"])
+        file_rows: dict[str, dict] = {}
+        normalized_rows = []
+        for row in manifest["files"]:
+            if (type(row) is not dict or set(row) != {"path", "git_mode", "sha256"}
+                    or not isinstance(row["path"], str)
+                    or row["path"] in file_rows
+                    or not isinstance(row["git_mode"], str)
+                    or not isinstance(row["sha256"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
+                raise Refused("pinned profile runtime file inventory is malformed")
+            expected_mode = PROFILE_RUNTIME_FILES.get(row["path"])
+            expected_git_mode = "100755" if expected_mode == 0o755 else "100644"
+            if expected_mode is None or row["git_mode"] != expected_git_mode:
+                raise Refused("pinned profile runtime file path or mode differs from policy")
+            file_rows[row["path"]] = row
+            normalized_rows.append(row)
+        if sorted(file_rows) != expected_paths:
+            raise Refused("pinned profile runtime file inventory is incomplete or has extras")
+        if manifest["files"] != sorted(normalized_rows, key=lambda row: row["path"]):
+            raise Refused("pinned profile runtime file inventory is not canonically ordered")
+        manifest_digest = hashlib.sha256(raw_manifest).hexdigest()
+        canonical_manifest = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                          ensure_ascii=True) + "\n").encode("ascii")
+        if bytes(raw_manifest) != canonical_manifest:
+            raise Refused("pinned profile runtime manager manifest is not canonically encoded")
+
+        actual_files: set[str] = set()
+        actual_directories: set[str] = set()
+
+        def walk(directory_fd: int, prefix: str) -> None:
+            try:
+                names = os.listdir(directory_fd)
+            except OSError as error:
+                raise Refused("pinned profile runtime tree cannot be fully enumerated") from error
+            for entry in names:
+                if entry in (".", "..") or "/" in entry or "\0" in entry:
+                    raise Refused("pinned profile runtime contains an unsafe name")
+                relative = f"{prefix}/{entry}" if prefix else entry
+                try:
+                    info = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as error:
+                    raise Refused("pinned profile runtime changed during inventory") from error
+                if stat.S_ISDIR(info.st_mode):
+                    failures = []
+                    if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                        failures.append("not-in-inventory")
+                    if info.st_uid != 0:
+                        failures.append("uid")
+                    if info.st_gid != 0:
+                        failures.append("gid")
+                    if stat.S_IMODE(info.st_mode) != 0o755:
+                        failures.append("mode")
+                    if failures:
+                        diagnostic_path = ascii(relative)
+                        if len(diagnostic_path) > 512:
+                            diagnostic_path = ascii(relative[:128])[:-1] + "...' (truncated)"
+                        expected_directory = "type=directory uid=0 gid=0 mode=0755"
+                        if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                            expected_directory = (
+                                "absent (not in fixed directory inventory); " + expected_directory)
+                        raise Refused(
+                            "pinned profile runtime directory differs: "
+                            f"path={diagnostic_path} failed={','.join(failures)} "
+                            f"observed[type={stat.filemode(info.st_mode)} uid={info.st_uid} "
+                            f"gid={info.st_gid} mode={stat.S_IMODE(info.st_mode):04o} "
+                            f"dev={info.st_dev} ino={info.st_ino}] "
+                            f"expected[{expected_directory}]")
+                    try:
+                        child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                           | os.O_CLOEXEC, dir_fd=directory_fd)
+                    except OSError as error:
+                        raise Refused("pinned profile runtime directory changed during inventory") from error
+                    try:
+                        child_info = os.fstat(child_fd)
+                        if (child_info.st_dev, child_info.st_ino) != (info.st_dev, info.st_ino):
+                            raise Refused("pinned profile runtime directory identity changed")
+                        actual_directories.add(relative)
+                        walk(child_fd, relative)
+                    finally:
+                        os.close(child_fd)
+                    continue
+                if relative == "manifest.json":
+                    actual_files.add(relative)
+                    continue
+                expected = file_rows.get(relative)
+                if (expected is None or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != PROFILE_RUNTIME_FILES[relative]
+                        or info.st_nlink != 1 or info.st_size > 4 * 1024 * 1024):
+                    raise Refused("pinned profile runtime has an unexpected or unsafe file")
+                try:
+                    fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 dir_fd=directory_fd)
+                except OSError as error:
+                    raise Refused("pinned profile runtime file changed during inventory") from error
+                try:
+                    opened = os.fstat(fd)
+                    if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or _sha256_fd(fd) != expected["sha256"]):
+                        raise Refused("pinned profile runtime file digest or identity changed")
+                    current = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+                    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)):
+                        raise Refused("pinned profile runtime file changed after hashing")
+                finally:
+                    os.close(fd)
+                actual_files.add(relative)
+
+        walk(root_fd, "")
+        if (actual_directories != set(PROFILE_RUNTIME_DIRECTORIES)
+                or actual_files != set(expected_paths) | {"manifest.json"}):
+            raise Refused("pinned profile runtime tree differs from its immutable manifest")
+        root_current = os.stat(root, follow_symlinks=False)
+        if (root_current.st_dev, root_current.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise Refused("pinned profile runtime root changed during verification")
+        return manifest_digest
+    finally:
+        os.close(root_fd)
+
+
+def _runtime_allocated_bytes(runtime_sha: str) -> int:
+    root = _runtime_root() / runtime_sha
+    root_fd = _open_directory_nofollow(root)
+    total = os.fstat(root_fd).st_blocks * 512
+
+    def walk(directory_fd: int, prefix: str) -> None:
+        nonlocal total
+        for entry in os.listdir(directory_fd):
+            relative = f"{prefix}/{entry}" if prefix else entry
+            info = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+            total += info.st_blocks * 512
+            if stat.S_ISDIR(info.st_mode):
+                child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                   | os.O_CLOEXEC, dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(child_fd)
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise Refused("runtime directory changed during allocated-size scan")
+                    walk(child_fd, relative)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(info.st_mode):
+                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(fd)
+                    if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or opened.st_nlink != 1):
+                        raise Refused("runtime file changed during allocated-size scan")
+                finally:
+                    os.close(fd)
+            else:
+                raise Refused("runtime contains a special file during allocated-size scan")
+
+    try:
+        walk(root_fd, "")
+        return total
+    finally:
+        os.close(root_fd)
+
+
+def _runtime_systemd_evidence(runtime_sha: str) -> tuple[str, str | None]:
+    """Return busy/idle/unknown from every fixed profile unit fragment and job."""
+    unit_root = pathlib.Path("/etc/systemd/system")
+    try:
+        _check_protected_ancestry(unit_root)
+        root_fd = os.open(unit_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                          | os.O_CLOEXEC)
+    except OSError:
+        return "unknown", "profile systemd directory is unavailable"
+    expected_fragment = os.fsencode(_runtime_root() / runtime_sha) + b"/"
+    matched: list[str] = []
+    try:
+        root_info = os.fstat(root_fd)
+        if root_info.st_uid != 0 or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return "unknown", "profile systemd directory is unsafe"
+        try:
+            names = os.listdir(root_fd)
+        except OSError:
+            return "unknown", "profile systemd directory cannot be enumerated"
+        for name in names:
+            if re.fullmatch(
+                    r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service",
+                    name) is None:
+                continue
+            try:
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                return "unknown", "profile unit changed during runtime liveness scan"
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or info.st_size > 65536):
+                return "unknown", "profile unit has unsafe metadata"
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=root_fd)
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        return "unknown", "profile unit changed during runtime liveness scan"
+                    payload = bytearray()
+                    while block := os.read(fd, 8192):
+                        payload.extend(block)
+                        if len(payload) > 65536:
+                            return "unknown", "profile unit exceeds the liveness scan bound"
+                finally:
+                    os.close(fd)
+            except OSError:
+                return "unknown", "profile unit cannot be read safely"
+            if expected_fragment in payload:
+                matched.append(name)
+    finally:
+        os.close(root_fd)
+    if matched:
+        return "busy", "generated profile unit still references this runtime"
+    jobs = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if jobs.returncode:
+        return "unknown", "systemd job state is unavailable"
+    profile_unit_pattern = (
+        r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
+    if any(re.fullmatch(profile_unit_pattern, word)
+           for line in jobs.stdout.splitlines() for word in line.split()):
+        return "unknown", "a generated profile unit has a pending systemd job"
+    units = subprocess.run(
+        ["/usr/bin/systemctl", "list-units", "--all", "--type=service",
+         "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if units.returncode:
+        return "unknown", "loaded profile unit state is unavailable"
+    for line in units.stdout.splitlines():
+        columns = line.split()
+        if len(columns) < 4 or re.fullmatch(profile_unit_pattern, columns[0]) is None:
+            continue
+        if columns[2] not in ("active", "activating", "deactivating", "reloading"):
+            continue
+        show = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=ExecStart",
+             "--value", columns[0]],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, check=False)
+        if show.returncode or not show.stdout.strip():
+            return "unknown", "active profile unit command is unavailable"
+        if os.fsdecode(expected_fragment) in show.stdout:
+            return "busy", "an active generated profile unit still executes this runtime"
+        return "unknown", "an active generated profile unit runtime cannot be ruled out"
+    return "idle", None
+
+
+def _runtime_inventory(*, include_identity: bool = False) -> dict:
+    root = _runtime_root()
+    try:
+        root_fd = _open_directory_nofollow(root)
+    except Refused:
+        return {"catalog_state": "unknown/incomplete", "runtimes": [],
+                "reason": "runtime root is unavailable"}
+    root_info = os.fstat(root_fd)
+    if (root_info.st_uid != 0 or root_info.st_gid != 0
+            or stat.S_IMODE(root_info.st_mode) != 0o755):
+        os.close(root_fd)
+        return {"catalog_state": "unknown/incomplete", "runtimes": [],
+                "reason": "runtime root has unsafe metadata"}
+    try:
+        catalog_fd = _take_existing_profile_catalog_lock()
+        try:
+            mappings = _profile_catalog_mappings()
+        finally:
+            if catalog_fd is not None:
+                os.close(catalog_fd)
+        catalog_state, catalog_error = "verified", None
+    except Refused as error:
+        mappings = {}
+        catalog_state, catalog_error = "unknown/incomplete", str(error)
+    references: dict[str, list[str]] = {}
+    for name, mapping in mappings.items():
+        references.setdefault(mapping["runtime"]["sha"], []).append(name)
+    rows: list[dict[str, Any]] = []
+    try:
+        names = sorted(os.listdir(root_fd))
+    except OSError:
+        names = []
+        catalog_state, catalog_error = "unknown/incomplete", "runtime root cannot be enumerated"
+    try:
+        for name in names:
+            row: dict[str, Any]
+            reason: str | None = None
+            sha_match = re.fullmatch(r"[0-9a-f]{40}", name)
+            try:
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                row = {"name": name, "reference_state": "unknown/incomplete",
+                             "integrity": "unknown/incomplete", "liveness": "unknown",
+                             "profiles": [], "allocated_bytes": None,
+                             "reason": "runtime entry changed during scan"}
+                if include_identity:
+                    row["identity"] = None
+                rows.append(row)
+                continue
+            if sha_match is None or not stat.S_ISDIR(info.st_mode):
+                reason = ("reserved staging or quarantine entry is preserved"
+                          if name == ".staging" or re.fullmatch(
+                              r"\.gc-[0-9a-f]{40}-[0-9a-f]{32}", name)
+                          else "unrecognized runtime-root entry is preserved")
+                row = {"name": name, "reference_state": "unknown/incomplete",
+                             "integrity": "unknown/incomplete", "liveness": "unknown",
+                             "profiles": [], "allocated_bytes": None, "reason": reason}
+                if include_identity:
+                    row["identity"] = [info.st_dev, info.st_ino]
+                rows.append(row)
+                continue
+            sha = name
+            profiles = sorted(references.get(sha, []))
+            reference_state = ("unknown/incomplete" if catalog_state != "verified"
+                               else "referenced" if profiles else "unused")
+            try:
+                sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
+            except Refused as error:
+                liveness = "busy" if "busy" in str(error) else "unknown"
+                row = {"sha": sha, "reference_state": reference_state,
+                             "integrity": "unknown/incomplete", "liveness": liveness,
+                             "profiles": profiles, "allocated_bytes": None,
+                             "reason": "runtime lock is unavailable" if liveness == "unknown"
+                             else "runtime is held by an active operation or service"}
+                if include_identity:
+                    row["identity"] = [info.st_dev, info.st_ino]
+                rows.append(row)
+                continue
+            try:
+                try:
+                    liveness, reason = _runtime_systemd_evidence(sha)
+                except (OSError, subprocess.SubprocessError):
+                    liveness, reason = "unknown", "systemd liveness query failed"
+                try:
+                    manifest_sha = _runtime_manifest(sha)
+                    allocated = _runtime_allocated_bytes(sha)
+                    integrity = "verified"
+                except Refused:
+                    manifest_sha = None
+                    allocated = None
+                    integrity = "unknown/incomplete"
+                    runtime_dir_fd = os.open(sha, os.O_RDONLY | os.O_DIRECTORY
+                                             | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                             dir_fd=root_fd)
+                    try:
+                        try:
+                            os.stat("manifest.json", dir_fd=runtime_dir_fd,
+                                    follow_symlinks=False)
+                        except FileNotFoundError:
+                            reference_state = ("unknown/legacy" if catalog_state == "verified"
+                                               else "unknown/incomplete")
+                            reason = reason or "runtime predates the verified manager manifest"
+                        else:
+                            reason = reason or "runtime manifest or file inventory is invalid"
+                    finally:
+                        os.close(runtime_dir_fd)
+                if catalog_state != "verified":
+                    integrity = "unknown/incomplete"
+                    reason = catalog_error or "profile catalog could not be verified"
+                row = {"sha": sha, "manifest_sha256": manifest_sha,
+                             "reference_state": reference_state, "integrity": integrity,
+                             "liveness": liveness, "profiles": profiles,
+                             "allocated_bytes": allocated, "reason": reason}
+                if include_identity:
+                    row["identity"] = [info.st_dev, info.st_ino]
+                rows.append(row)
+            finally:
+                os.close(sha_fd)
+    finally:
+        os.close(root_fd)
+    rows.sort(key=lambda row: row.get("sha", row.get("name", "")))
+    reclaimable = sum(row["allocated_bytes"] for row in rows
+                      if row.get("reference_state") == "unused"
+                      and row.get("integrity") == "verified"
+                      and row.get("liveness") == "idle"
+                      and isinstance(row.get("sha"), str))
+    return {"catalog_state": catalog_state, "catalog_reason": catalog_error,
+            "runtimes": rows, "reclaimable_bytes": reclaimable}
+
+
+def _runtime_candidates_from_rows(inventory: dict) -> list[dict]:
+    return sorted((row for row in inventory["runtimes"]
+                   if row.get("reference_state") == "unused"
+                   and row.get("integrity") == "verified"
+                   and row.get("liveness") == "idle"
+                   and isinstance(row.get("sha"), str)
+                   and type(row.get("allocated_bytes")) is int
+                   and isinstance(row.get("manifest_sha256"), str)),
+                  key=lambda row: row["sha"])
+
+
+def _display_runtime_prune_plan(candidates: list[dict], tty_fd: int) -> str:
+    shas = [row["sha"] for row in candidates]
+    lines = ["Eligible immutable runtimes:"]
+    if not candidates:
+        lines.append("  (none)")
+    else:
+        for row in candidates:
+            lines.append(f"  {row['sha']}  {row['allocated_bytes']} bytes")
+    total = sum(row["allocated_bytes"] for row in candidates)
+    lines.append(f"Total reclaimable: {total} bytes")
+    phrase = "DELETE " + " ".join(shas)
+    lines.append(f"Type exactly to prune this candidate set: {phrase}")
+    payload = ("\n".join(lines) + "\n").encode("ascii")
+    view = memoryview(payload)
+    while view:
+        written = os.write(tty_fd, view)
+        if written <= 0:
+            raise Refused("could not display the exact runtime prune confirmation")
+        view = view[written:]
+    return phrase
+
+
+def _read_exact_tty_line(fd: int) -> str:
+    payload = bytearray()
+    while len(payload) <= 512:
+        byte = os.read(fd, 1)
+        if not byte:
+            raise Refused("runtime prune confirmation terminal closed")
+        if byte == b"\n":
+            try:
+                return payload.decode("ascii")
+            except UnicodeError as error:
+                raise Refused("runtime prune confirmation is not ASCII") from error
+        payload.extend(byte)
+    raise Refused("runtime prune confirmation exceeds its fixed bound")
+
+
+def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
+    _require_owner(caller_uid)
+    inventory = _runtime_inventory(include_identity=True)
+    if inventory["catalog_state"] != "verified":
+        raise Refused("runtime pruning refuses an unscannable profile catalog")
+    candidates = _runtime_candidates_from_rows(inventory)
+    if not candidates:
+        print("No verified, unused, idle runtime trees are eligible for pruning.")
+        return
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refused("runtime pruning requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            raise Refused("runtime pruning requires an interactive controlling terminal")
+        expected_confirmation = _display_runtime_prune_plan(candidates, tty_fd)
+        if _read_exact_tty_line(tty_fd) != expected_confirmation:
+            raise Refused("runtime prune confirmation did not exactly match the displayed candidate set")
+    finally:
+        os.close(tty_fd)
+
+    try:
+        fcntl.flock(maintenance_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise Refused("runtime pruning is blocked by control maintenance") from error
+    catalog_fd = _take_profile_catalog_lock(exclusive=True, operation="runtime prune revalidation")
+    root_fd = None
+    held: dict[str, tuple[int, dict[str, Any]]] = {}
+    quarantined: list[tuple[str, str, int, dict[str, Any]]] = []
+    try:
+        mappings = _profile_catalog_mappings()
+        references: dict[str, list[str]] = {}
+        for name, mapping in mappings.items():
+            references.setdefault(mapping["runtime"]["sha"], []).append(name)
+        root = _runtime_root()
+        root_fd = _open_directory_nofollow(root)
+        root_info = os.fstat(root_fd)
+        if (root_info.st_uid != 0 or root_info.st_gid != 0
+                or stat.S_IMODE(root_info.st_mode) != 0o755):
+            raise Refused("runtime root changed to an unsafe identity during pruning")
+
+        current: list[dict[str, Any]] = []
+        names = sorted(os.listdir(root_fd))
+        for sha in names:
+            if re.fullmatch(r"[0-9a-f]{40}", sha) is None or references.get(sha):
+                continue
+            try:
+                info = os.stat(sha, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            row: dict[str, Any]
+            try:
+                sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
+            except Refused:
+                continue
+            try:
+                manifest_sha = _runtime_manifest(sha)
+                allocated = _runtime_allocated_bytes(sha)
+                liveness, _reason = _runtime_systemd_evidence(sha)
+                if liveness != "idle":
+                    os.close(sha_fd)
+                    continue
+                row = {"sha": sha, "manifest_sha256": manifest_sha,
+                       "allocated_bytes": allocated,
+                       "identity": [info.st_dev, info.st_ino]}
+                current.append(row)
+                held[sha] = (sha_fd, row)
+            except (OSError, Refused):
+                os.close(sha_fd)
+
+        expected = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
+                     row["identity"]) for row in candidates]
+        observed = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
+                     row["identity"]) for row in sorted(current, key=lambda item: item["sha"])]
+        if observed != expected:
+            raise Refused("runtime prune candidate set, size, identity, or manifest changed after confirmation")
+        for row in sorted(current, key=lambda item: item["sha"]):
+            sha = row["sha"]
+            info = os.stat(sha, dir_fd=root_fd, follow_symlinks=False)
+            if [info.st_dev, info.st_ino] != row["identity"]:
+                raise Refused(f"runtime changed immediately before quarantine ({sha})")
+            quarantine = f".gc-{sha}-{uuid.uuid4().hex}"
+            _rename_noreplace(root_fd, sha, root_fd, quarantine)
+            os.fsync(root_fd)
+            quarantined.append((sha, quarantine, held[sha][0], row))
+            del held[sha]
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+        os.close(catalog_fd)
+        for sha_fd, _row in held.values():
+            os.close(sha_fd)
+
+    deleted: list[tuple[str, int]] = []
+    for sha, quarantine, sha_fd, row in quarantined:
+        try:
+            _delete_quarantined_runtime(sha, quarantine, row["identity"])
+            deleted.append((sha, row["allocated_bytes"]))
+        finally:
+            os.close(sha_fd)
+    reclaimed = sum(size for _sha, size in deleted)
+    print("Pruned runtimes: " + ", ".join(sha for sha, _size in deleted))
+    print(f"Reclaimed allocated bytes: {reclaimed}")
+
+
+def _delete_quarantined_runtime(runtime_sha: str, quarantine: str,
+                                expected_identity: list[int]) -> None:
+    root = _runtime_root()
+    root_fd = _open_directory_nofollow(root)
+    try:
+        info = os.stat(quarantine, dir_fd=root_fd, follow_symlinks=False)
+        if (not stat.S_ISDIR(info.st_mode)
+                or [info.st_dev, info.st_ino] != expected_identity):
+            raise Refused("quarantined runtime identity changed; preserving it")
+        _runtime_manifest(runtime_sha, root=root / quarantine)
+        tree_fd = os.open(quarantine, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                          | os.O_CLOEXEC, dir_fd=root_fd)
+        try:
+            opened = os.fstat(tree_fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused("quarantined runtime changed while opening; preserving it")
+            _delete_runtime_tree_contents(tree_fd, "")
+        finally:
+            os.close(tree_fd)
+        os.rmdir(quarantine, dir_fd=root_fd)
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _delete_runtime_tree_contents(directory_fd: int, prefix: str) -> None:
+    for entry in os.listdir(directory_fd):
+        relative = f"{prefix}/{entry}" if prefix else entry
+        info = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            if (relative not in PROFILE_RUNTIME_DIRECTORIES or info.st_uid != 0
+                    or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o755):
+                raise Refused("quarantined runtime contains an unexpected directory; preserving remainder")
+            child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                               | os.O_CLOEXEC, dir_fd=directory_fd)
+            try:
+                opened = os.fstat(child_fd)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise Refused("quarantined runtime directory changed; preserving remainder")
+                _delete_runtime_tree_contents(child_fd, relative)
+            finally:
+                os.close(child_fd)
+            os.rmdir(entry, dir_fd=directory_fd)
+            continue
+        if relative == "manifest.json":
+            expected_mode: int | None = 0o444
+        else:
+            expected_mode = PROFILE_RUNTIME_FILES.get(relative)
+        if (expected_mode is None or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != expected_mode or info.st_nlink != 1):
+            raise Refused("quarantined runtime contains an unexpected file; preserving remainder")
+        fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=directory_fd)
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused("quarantined runtime file changed; preserving remainder")
+        finally:
+            os.close(fd)
+        os.unlink(entry, dir_fd=directory_fd)
+
+
+def _expected_singleton_guard_bytes() -> bytes:
+    return ("[Service]\n"
+            f"ExecStartPre=+/usr/bin/python3 -I {FIXED_HELPER} singleton-start-guard\n"
+            ).encode("ascii")
+
+
+def _expected_control_manifest(helper_digest: str) -> dict:
+    guard_digest = hashlib.sha256(_expected_singleton_guard_bytes()).hexdigest()
+    return {
+        "schema_version": 1,
+        "helper_api": PROFILE_CONTROL_API,
+        "helper": {"path": str(FIXED_HELPER), "sha256": helper_digest},
+        "guards": {
+            unit: {"path": str(path), "sha256": guard_digest}
+            for unit, path in sorted(SINGLETON_GUARDS.items())
+        },
+    }
+
+
+def _verify_control_manifest(*, required: bool) -> dict | None:
+    try:
+        info = os.lstat(CONTROL_MANIFEST)
+    except FileNotFoundError:
+        present = [str(path) for path in SINGLETON_GUARDS.values()
+                   if path.exists() or path.is_symlink()]
+        if required or present:
+            raise Refused("signed singleton guard manifest is missing or incomplete")
+        return None
+    except OSError as error:
+        raise Refused("signed singleton guard manifest cannot be inspected") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o644
+            or info.st_nlink != 1 or info.st_size > 16384):
+        raise Refused("signed singleton guard manifest has unsafe metadata")
+    _check_protected_ancestry(CONTROL_MANIFEST.parent)
+    raw = _read_bounded(CONTROL_MANIFEST, uid=0, mode=0o644, limit=16384)
+    try:
+        manifest = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError, Refused) as error:
+        raise Refused("signed singleton guard manifest is malformed") from error
+    if (type(manifest) is not dict
+            or set(manifest) != {"schema_version", "helper_api", "helper", "guards"}
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != 1
+            or type(manifest.get("helper_api")) is not int
+            or manifest["helper_api"] != PROFILE_CONTROL_API):
+        raise Refused("signed singleton guard manifest has an unsupported API")
+    helper = manifest.get("helper")
+    if (type(helper) is not dict or set(helper) != {"path", "sha256"}
+            or helper["path"] != str(FIXED_HELPER)
+            or not isinstance(helper["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", helper["sha256"]) is None):
+        raise Refused("signed singleton guard manifest has invalid helper identity")
+    helper_info = _require_regular(
+        FIXED_HELPER, uid=0, gid=0, mode=0o755, digest=helper["sha256"])
+    if helper_info.st_nlink != 1:
+        raise Refused("signed singleton helper has unsafe link count")
+    expected = _expected_control_manifest(helper["sha256"])
+    if manifest != expected:
+        raise Refused("signed singleton guard manifest differs from the fixed artifact")
+    for unit, path in SINGLETON_GUARDS.items():
+        _check_protected_ancestry(path.parent)
+        _require_regular(path, uid=0, gid=0, mode=0o644,
+                         digest=manifest["guards"][unit]["sha256"])
+        if path.read_bytes() != _expected_singleton_guard_bytes():
+            raise Refused(f"singleton start guard bytes differ from the signed manifest ({unit})")
+    return manifest
+
+
+def _instance(name: str, owner_uid: int, runtime_sha: str, *, vm_uid: int = 1,
+              vm_gid: int = 1, proxy_uid: int = 2, proxy_gid: int = 2,
+              workspace_uid: int = 3, workspace_gid: int = 3,
+              ssh_port: int = 22223,
+              workspace_path: str | None = None, workspace_device: int | None = None,
+              workspace_inode: int | None = None,
+              workspace_mount_id: int | None = None):
+    core = _core()
+    policy = core._instance_policy()
+    return policy.Instance.profile(
+        name=name, owner_uid=owner_uid, runtime_sha=runtime_sha,
+        vm_uid=vm_uid, vm_gid=vm_gid, proxy_uid=proxy_uid, proxy_gid=proxy_gid,
+        workspace_uid=workspace_uid, workspace_gid=workspace_gid,
+        base_source_sha256=core._approved_base_digest(),
+        base_manifest_sha256=PROFILE_BASE_MANIFEST, ssh_port=ssh_port,
+        cpus=2, memory_mib=4096, workspace_path=workspace_path,
+        workspace_device=workspace_device, workspace_inode=workspace_inode,
+        workspace_mount_id=workspace_mount_id)
+
+
+def _system_account_absent(name: str) -> None:
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        pass
+    else:
+        raise Refused(f"preserving pre-existing profile account: {name}")
+    try:
+        grp.getgrnam(name)
+    except KeyError:
+        return
+    raise Refused(f"preserving pre-existing profile group: {name}")
+
+
+def _profile_account_marker(owner_uid: int, profile: str, role: str) -> str:
+    if type(owner_uid) is not int or owner_uid <= 0 or role not in ("vm", "proxy", "workspace"):
+        raise Refused("profile account identity is invalid")
+    return f"little-mester-vm-profile-v1/{owner_uid}/{profile}/{role}"
+
+
+def _verify_profile_account_identity(name: str, uid: int, gid: int,
+                                     home: str, marker: str, *,
+                                     allow_blank_marker: bool = False
+                                     ) -> tuple[pwd.struct_passwd, grp.struct_group]:
+    """Require the complete private service-account identity from NSS."""
+    try:
+        user = pwd.getpwnam(name)
+    except (KeyError, OSError) as error:
+        raise Refused("profile service account identity is unavailable from NSS") from error
+    if user.pw_gecos != marker and not (allow_blank_marker and user.pw_gecos == ""):
+        raise Refused("profile service account marker is foreign")
+    try:
+        uid_user = pwd.getpwuid(uid)
+        group = grp.getgrnam(name)
+        gid_group = grp.getgrgid(gid)
+        primary_users = [item.pw_name for item in pwd.getpwall() if item.pw_gid == gid]
+        uid_users = [item.pw_name for item in pwd.getpwall() if item.pw_uid == uid]
+        groups = grp.getgrall()
+        gids = os.getgrouplist(user.pw_name, user.pw_gid)
+    except (KeyError, OSError) as error:
+        raise Refused("profile service account identity is unavailable from NSS") from error
+    if (user.pw_name != name or user.pw_uid != uid or uid_user.pw_name != name
+            or user.pw_gid != gid or group.gr_name != name or group.gr_gid != gid
+            or gid_group.gr_name != name or not 1 <= uid < 1000 or not 1 <= gid < 1000
+            or user.pw_shell != "/usr/sbin/nologin" or user.pw_dir != home):
+        raise Refused("profile service account differs from its protected identity")
+    if (primary_users != [name] or uid_users != [name] or group.gr_mem
+            or not isinstance(gids, list) or any(type(value) is not int for value in gids)
+            or set(gids) != {gid}
+            or any(name in item.gr_mem and item.gr_name != name for item in groups)):
+        raise Refused("profile service account has foreign primary or supplementary group use")
+    return user, group
+
+
+def _create_account(name: str, home: pathlib.Path, *, marker: str) -> tuple[int, int]:
+    _system_account_absent(name)
+    subprocess.run(["/usr/sbin/groupadd", "--system", name], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=20, check=True)
+    group = grp.getgrnam(name)
+    subprocess.run(["/usr/sbin/useradd", "--system", "--no-create-home",
+                    "--no-log-init", "--home-dir", str(home),
+                    "--shell", "/usr/sbin/nologin", "--comment", marker,
+                    "--gid", name, name],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=20, check=True)
+    user, verified_group = _verify_profile_account_identity(
+        name, pwd.getpwnam(name).pw_uid, group.gr_gid, str(home), marker)
+    if verified_group.gr_gid != group.gr_gid:
+        raise Refused("generated profile service group changed during account creation")
+    return user.pw_uid, group.gr_gid
+
+
+def _ensure_profile_catalog() -> None:
+    for root in (MAPPING_ROOT, STATE_ROOT):
+        if root.exists() or root.is_symlink():
+            _safe_root_dir(root, mode=0o700 if root == MAPPING_ROOT else 0o711)
+        else:
+            _mkdir(root, mode=0o700 if root == MAPPING_ROOT else 0o711)
+
+
+def _profile_catalog_mappings() -> dict[str, dict]:
+    """Read every existing profile mapping; never ignore unknown catalog objects."""
+    if not MAPPING_ROOT.exists() and not MAPPING_ROOT.is_symlink():
+        _check_protected_ancestry(MAPPING_ROOT.parent)
+        return {}
+    _safe_root_dir(MAPPING_ROOT, mode=0o700)
+    core = _core()
+    policy = core._instance_policy()
+    mappings: dict[str, dict] = {}
+    try:
+        names = sorted(os.listdir(MAPPING_ROOT))
+    except OSError as error:
+        raise Refused("could not safely inspect the named profile catalog") from error
+    used_ports: set[int] = set()
+    for name in names:
+        if not policy.PROFILE_NAME.fullmatch(name) or name in policy.RESERVED_NAMES:
+            raise Refused("profile catalog contains an unknown or reserved entry")
+        directory = MAPPING_ROOT / name
+        _safe_root_dir(directory, mode=0o700)
+        try:
+            contents = os.listdir(directory)
+        except OSError as error:
+            raise Refused("could not inspect a protected profile catalog entry") from error
+        # An empty root-owned directory is an in-progress install name reservation.
+        # It consumes no resources yet; any other incomplete entry fails closed.
+        if not contents:
+            continue
+        if contents == ["install.lock"]:
+            _verify_profile_install_lock(directory / "install.lock")
+            continue
+        if contents != ["profile.json"]:
+            raise Refused("profile catalog entry contains unknown files")
+        try:
+            mapping, _instance = core.load_mapping(name, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile catalog contains invalid protected metadata") from error
+        port = mapping["resources"]["ssh_port"]
+        if port in used_ports:
+            raise Refused("profile catalog contains colliding endpoint allocations")
+        used_ports.add(port)
+        mappings[name] = mapping
+    return mappings
+
+
+def _verify_profile_install_lock(path: pathlib.Path) -> os.stat_result:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile install reservation lock is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("profile install reservation lock has unsafe metadata")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _open_profile_install_lock(directory: pathlib.Path, *, create: bool) -> int:
+    path = directory / "install.lock"
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600) if create else os.open(path, flags)
+    except OSError as error:
+        raise Refused("profile install reservation lock is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if create:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise Refused("profile install reservation lock has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile installation is already in progress") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _take_profile_operation_lock(name: str) -> int:
+    """Serialize owner lifecycle mutations on the protected profile directory inode."""
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    path = MAPPING_ROOT / name
+    _safe_root_dir(path, mode=0o700)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile operation lock directory is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise Refused("profile operation lock directory has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("named profile is busy with another lifecycle operation") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _take_profile_catalog_lock(*, exclusive: bool, operation: str) -> int:
+    _ensure_profile_catalog()
+    try:
+        fd = os.open(MAPPING_ROOT, os.O_RDONLY | os.O_DIRECTORY
+                     | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile catalog lock directory is unavailable") from error
+    try:
+        _safe_root_dir(MAPPING_ROOT, mode=0o700)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused(f"profile catalog is busy during {operation}") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _take_existing_profile_catalog_lock() -> int | None:
+    """Take a read lock without creating catalog state during a systemd guard."""
+    if not MAPPING_ROOT.exists() and not MAPPING_ROOT.is_symlink():
+        _check_protected_ancestry(MAPPING_ROOT.parent)
+        return None
+    _safe_root_dir(MAPPING_ROOT, mode=0o700)
+    try:
+        fd = os.open(MAPPING_ROOT, os.O_RDONLY | os.O_DIRECTORY
+                     | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile catalog lock directory is unavailable") from error
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile catalog is busy during singleton admission") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _remove_profile_install_lock(name: str, lock_fd: int) -> None:
+    directory_fd = os.open(MAPPING_ROOT / name,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        lock_info = os.fstat(lock_fd)
+        current = os.stat("install.lock", dir_fd=directory_fd, follow_symlinks=False)
+        if ((lock_info.st_dev, lock_info.st_ino) != (current.st_dev, current.st_ino)
+                or not stat.S_ISREG(current.st_mode) or current.st_uid != 0
+                or current.st_gid != 0 or stat.S_IMODE(current.st_mode) != 0o600
+                or current.st_nlink != 1):
+            raise Refused("profile install reservation changed before mapping publication")
+        os.unlink("install.lock", dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except OSError as error:
+        raise Refused("profile install reservation could not be retired") from error
+    finally:
+        os.close(directory_fd)
+
+
+def _reserve_profile_port_block(used_ports: set[int]) -> tuple[int, list[socket.socket]]:
+    """Reserve one free loopback SSH/proxy/metrics block until its mapping is published."""
+    for ssh_port in range(22223, 23221, 3):
+        if ssh_port in used_ports:
+            continue
+        reservations: list[socket.socket] = []
+        try:
+            for port in (ssh_port, ssh_port + 1, ssh_port + 2):
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    listener.bind(("127.0.0.1", port))
+                except OSError:
+                    listener.close()
+                    raise
+                reservations.append(listener)
+        except OSError:
+            for listener in reservations:
+                listener.close()
+            continue
+        return ssh_port, reservations
+    raise Refused("no free named-profile loopback endpoint block is available")
+
+
+def _reserve_profile_install(
+        name: str, owner_uid: int
+        ) -> tuple[int | None, list[socket.socket], dict | None, int | None]:
+    """Serialize the catalog snapshot and reserve a name and endpoint block."""
+    policy = _core()._instance_policy()
+    if not policy.PROFILE_NAME.fullmatch(name) or name in policy.RESERVED_NAMES:
+        raise Refused("profile selector is outside its allowed grammar")
+    _ensure_profile_catalog()
+    try:
+        lock_fd = os.open(MAPPING_ROOT, os.O_RDONLY | os.O_DIRECTORY
+                          | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile catalog lock directory is unavailable") from error
+    try:
+        _safe_root_dir(MAPPING_ROOT, mode=0o700)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("profile catalog is busy with another install") from error
+        mappings = _profile_catalog_mappings()
+        if name in mappings:
+            return None, [], mappings[name], None
+        name_path = MAPPING_ROOT / name
+        reservation_exists = name_path.exists() or name_path.is_symlink()
+        if reservation_exists:
+            _safe_root_dir(name_path, mode=0o700)
+            try:
+                contents = os.listdir(name_path)
+                if contents not in ([], ["install.lock"]):
+                    raise Refused("preserving an incomplete profile name reservation")
+            except OSError as error:
+                raise Refused("could not inspect an incomplete profile name reservation") from error
+            install_lock_fd = _open_profile_install_lock(
+                name_path, create=not contents)
+            try:
+                provisional = _instance(name, owner_uid, "0" * 40)
+                _system_account_absent(provisional.vm_user)
+                _system_account_absent(provisional.proxy_user)
+                _system_account_absent(provisional.workspace_user)
+                if provisional.state_root.exists() or provisional.state_root.is_symlink():
+                    raise Refused("preserving incomplete profile state from an interrupted install")
+            except BaseException:
+                os.close(install_lock_fd)
+                raise
+        else:
+            _mkdir(name_path, mode=0o700)
+            install_lock_fd = _open_profile_install_lock(name_path, create=True)
+        try:
+            ssh_port, reservations = _reserve_profile_port_block(
+                {mapping["resources"]["ssh_port"] for mapping in mappings.values()})
+            return ssh_port, reservations, None, install_lock_fd
+        except BaseException:
+            os.close(install_lock_fd)
+            raise
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _ensure_base(instance, provision) -> dict[str, int | str]:
+    base_path = instance.base_path
+    assert base_path is not None
+    base_dir = base_path.parent
+    bases_root = base_dir.parent
+    if not bases_root.exists():
+        _mkdir(bases_root, mode=0o755)
+    else:
+        _safe_root_dir(bases_root, mode=0o755)
+    if not base_dir.exists():
+        _mkdir(base_dir, mode=0o755)
+    else:
+        _safe_root_dir(base_dir, mode=0o755)
+    if base_path.exists() or base_path.is_symlink():
+        fd = os.open(base_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            return provision.verify_approved_profile_base_fd(
+                fd, expected_path=str(base_path), qemu_img="/usr/bin/qemu-img")
+        finally:
+            os.close(fd)
+
+    partial = base_dir / "base-image.part"
+    try:
+        part_fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600)
+    except OSError as error:
+        raise Refused("preserving pre-existing approved-base download evidence") from error
+    try:
+        result = subprocess.run(
+            ["/usr/bin/curl", "-q", "--fail", "--location", "--silent", "--show-error",
+             "--max-time", "300", "--retry", "2", provision.IMAGE_URL],
+            stdin=subprocess.DEVNULL, stdout=part_fd, stderr=subprocess.DEVNULL,
+            timeout=310, check=False)
+        os.fsync(part_fd)
+        if result.returncode:
+            raise Refused("approved Resolute base download failed; partial evidence retained")
+    finally:
+        os.close(part_fd)
+    verify_fd = os.open(partial, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(verify_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or _sha256_fd(verify_fd) != provision.IMAGE_SHA256):
+            raise Refused("approved Resolute base download has an unsafe identity or digest")
+        result = subprocess.run(
+            ["/usr/bin/qemu-img", "info", "--output=json", "-f", "qcow2", str(partial)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, check=False)
+        if result.returncode:
+            raise Refused("qemu-img could not verify the approved Resolute base")
+        try:
+            provision.validate_profile_base_info(json.loads(result.stdout))
+        except (UnicodeError, json.JSONDecodeError, TypeError) as error:
+            raise Refused("approved Resolute base metadata is malformed") from error
+        os.fchmod(verify_fd, 0o444)
+        os.fchown(verify_fd, 0, 0)
+        os.fsync(verify_fd)
+        os.link(partial, base_path, follow_symlinks=False)
+        os.unlink(partial)
+        dir_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(verify_fd)
+    final_fd = os.open(base_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return provision.verify_approved_profile_base_fd(
+            final_fd, expected_path=str(base_path), qemu_img="/usr/bin/qemu-img")
+    finally:
+        os.close(final_fd)
+
+
+def _generate_key(path: pathlib.Path, *, uid: int, gid: int, label: str) -> None:
+    if path.exists() or path.is_symlink() or pathlib.Path(str(path) + ".pub").exists():
+        raise Refused(f"preserving pre-existing profile key evidence: {path.name}")
+    result = subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                             "-C", label, "-f", str(path)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused("profile SSH identity generation failed; evidence retained")
+    os.chown(path, uid, gid, follow_symlinks=False)
+    os.chmod(path, 0o600, follow_symlinks=False)
+    os.chown(pathlib.Path(str(path) + ".pub"), uid, gid, follow_symlinks=False)
+    os.chmod(pathlib.Path(str(path) + ".pub"), 0o644, follow_symlinks=False)
+    _require_regular(path, uid=uid, gid=gid, mode=0o600)
+    _require_regular(pathlib.Path(str(path) + ".pub"), uid=uid, gid=gid, mode=0o644)
+
+
+def _seed_profile(instance, *, owner_uid: int) -> None:
+    vm = pwd.getpwnam(instance.vm_user)
+    host_private = instance.host_key.read_text(encoding="ascii")
+    host_public_path = pathlib.Path(str(instance.host_key) + ".pub")
+    host_public = host_public_path.read_text(encoding="ascii").strip()
+    client_public = pathlib.Path(str(instance.control_key) + ".pub").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [A-Za-z0-9_.-]+)?", host_public):
+        raise Refused("generated profile host public key is malformed")
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [A-Za-z0-9_.-]+)?", client_public):
+        raise Refused("generated profile client public key is malformed")
+    if any(character in host_private for character in ("\0", "\r")):
+        raise Refused("generated profile host private key is malformed")
+    bootstrap = _load_module(
+        f"profile_guest_bootstrap_{instance.runtime_sha}",
+        _lib_path("guest-bootstrap.py", instance))
+    contract = _load_module(
+        f"profile_parent_session_contract_{instance.runtime_sha}",
+        _lib_path("parent-session-contract.py", instance))
+    user_data = bootstrap.build_foundation(
+        name=f"little-mester-profile-{instance.name}", uid=1000,
+        ssh_key=client_public, workspace="virtiofs",
+        helper="/usr/local/libexec/lm-guest-user-dirs.py")
+    contract.add_protected_session(
+        user_data, host_private=host_private, host_public=host_public,
+        control_public=client_public, workspace_path=contract.SYSTEM_WORKSPACE)
+    user_data_bytes = b"#cloud-config\n" + json.dumps(
+        user_data, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
+    meta_data = (f"instance-id: little-mester-profile-{instance.name}\n"
+                 f"local-hostname: little-mester-profile-{instance.name}\n").encode("ascii")
+    user_data_path = instance.vm_state / "user-data"
+    meta_data_path = instance.vm_state / "meta-data"
+    seed_part = instance.vm_state / "seed.iso.part"
+    for path in (user_data_path, meta_data_path, seed_part, instance.seed):
+        if path.exists() or path.is_symlink():
+            raise Refused(f"preserving pre-existing profile seed evidence: {path.name}")
+    user_data_path.write_bytes(user_data_bytes)
+    meta_data_path.write_bytes(meta_data)
+    for path in (user_data_path, meta_data_path):
+        os.chown(path, vm.pw_uid, vm.pw_gid, follow_symlinks=False)
+        os.chmod(path, 0o600, follow_symlinks=False)
+    result = subprocess.run(
+        ["/usr/bin/genisoimage", "-quiet", "-rock", "-joliet", "-output", str(seed_part),
+         "-V", "cidata", str(user_data_path), str(meta_data_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=60, check=False)
+    if result.returncode:
+        raise Refused("profile cloud-init seed creation failed; evidence retained")
+    os.chown(seed_part, vm.pw_uid, vm.pw_gid, follow_symlinks=False)
+    os.chmod(seed_part, 0o600, follow_symlinks=False)
+    os.link(seed_part, instance.seed, follow_symlinks=False)
+    os.unlink(seed_part)
+    user_data_path.unlink()
+    meta_data_path.unlink()
+    dir_fd = os.open(instance.vm_state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    _require_regular(instance.seed, uid=vm.pw_uid, gid=vm.pw_gid, mode=0o600)
+
+
+def _write_units(instance) -> None:
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for role, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
+                       ("workspace", instance.workspace_unit),
+                       ("metrics", instance.metrics_unit)):
+        payload = _expected_unit_text(instance, role=role)
+        path = unit_root / unit
+        if path.exists() or path.is_symlink():
+            raise Refused(f"preserving pre-existing profile unit: {unit}")
+        _write_new_root_file(path, payload, 0o644)
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=30, check=True)
+    for role, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
+                       ("workspace", instance.workspace_unit),
+                       ("metrics", instance.metrics_unit)):
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+
+
+def _write_new_root_file(path: pathlib.Path, payload: bytes, mode: int) -> None:
+    _check_protected_ancestry(path.parent)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     mode)
+    except OSError as error:
+        raise Refused(f"could not exclusively create protected profile file: {path.name}") from error
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise Refused("protected profile write made no progress")
+            view = view[count:]
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _publish_profile_dropin(path: pathlib.Path, payload: bytes,
+                            previous: bytes | None) -> None:
+    """Atomically create/replace one exact profile-owned systemd drop-in."""
+    parent = path.parent
+    _check_protected_ancestry(parent.parent)
+    if parent.exists() or parent.is_symlink():
+        _safe_root_dir(parent, mode=0o755)
+    else:
+        _mkdir(parent, mode=0o755)
+    current = None
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    except OSError as error:
+        raise Refused("profile workspace drop-in cannot be inspected") from error
+    if info is not None:
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+            raise Refused("preserving profile workspace drop-in with unsafe metadata")
+        try:
+            current = path.read_bytes()
+        except OSError as error:
+            raise Refused("profile workspace drop-in is unavailable") from error
+        if current == payload:
+            return
+        if previous is None or current != previous:
+            raise Refused("profile workspace drop-in differs from the mapping")
+    elif previous is not None:
+        raise Refused("profile workspace drop-in disappeared during assignment")
+    temp = parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o644)
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise Refused("profile workspace drop-in write made no progress")
+            view = view[count:]
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        if info is None:
+            os.link(temp, path, follow_symlinks=False)
+            os.unlink(temp)
+        else:
+            os.replace(temp, path)
+        directory_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _expected_unit_text(instance, *, role: str) -> bytes:
+    # Unit bytes are regenerated by the same fixed, signed renderer used at install.
+    helper = str(FIXED_HELPER)
+    if role == "vm":
+        return (
+            "[Unit]\n"
+            f"Description=Little Mester named VM profile {instance.name}\n"
+            f"Requires={instance.proxy_unit} {instance.workspace_unit} {instance.metrics_unit}\n"
+            f"After={instance.proxy_unit} {instance.workspace_unit} {instance.metrics_unit}\n"
+            f"BindsTo={instance.proxy_unit} {instance.workspace_unit} {instance.metrics_unit}\n\n"
+            "[Service]\nType=exec\n"
+            f"User={instance.owner_uid}\n"
+            f"ExecStart=!/usr/bin/python3 -I {helper} service qemu {instance.name}\n"
+            f"ExecStartPost=!/usr/bin/python3 -I {helper} service guest-ready {instance.name} $MAINPID\n"
+            f"ExecStop=!/usr/bin/python3 -I {helper} service qmp-stop {instance.name} $MAINPID\n"
+            "Restart=no\nKillMode=control-group\nKillSignal=SIGTERM\n"
+            "TimeoutStartSec=16min\nTimeoutStopSec=25s\nSendSIGKILL=yes\n"
+            f"MemoryMax={_profile_cgroup_cap_bytes(instance)}\n"
+            "DevicePolicy=closed\nDeviceAllow=/dev/kvm rw\nNoNewPrivileges=yes\n"
+            "CapabilityBoundingSet=CAP_SETUID CAP_SETGID\nPrivateTmp=yes\nPrivateDevices=no\n"
+            "ProtectHome=yes\nProtectSystem=strict\nProtectKernelTunables=yes\n"
+            "ProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\n"
+            "LockPersonality=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
+            f"ReadOnlyPaths={instance.base_path} {instance.seed} {instance.workspace_socket}\n"
+            f"ReadWritePaths={instance.disk} {instance.qmp_runtime} "
+            f"{_profile_readiness_runtime(instance)} {CODE_LOCK} {CONTROL_LOCK_ROOT}\n"
+        ).encode("ascii")
+    if role == "proxy":
+        return (
+            "[Unit]\n"
+            f"Description=Little Mester restricted egress proxy for profile {instance.name}\n"
+            "After=network-online.target\nWants=network-online.target\n"
+            f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
+            "[Service]\nType=exec\n"
+            f"ExecStart=/usr/bin/python3 -I {helper} service proxy {instance.name}\n"
+            f"ExecStartPost=/usr/bin/python3 -I {helper} service proxy-ready {instance.name}\n"
+            "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
+            "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
+            "PrivateTmp=yes\nPrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
+            "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+            "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
+            f"ReadWritePaths={instance.proxy_runtime} {CODE_LOCK} {CONTROL_LOCK_ROOT}\n"
+        ).encode("ascii")
+    if role == "workspace":
+        if instance.workspace_uid is None:
+            # This is a byte-for-byte compatibility renderer for pre-workspace-
+            # account mappings, used only to inspect/remove their old unit file.
+            # Legacy workspace execution is refused; never launch this older
+            # direct virtiofsd path from the updated helper.
+            owner = pwd.getpwuid(instance.owner_uid)
+            legacy_argv = (
+                "/usr/bin/virtiofsd", "--socket-path", "/run/profile/virtiofs.sock",
+                "--shared-dir", "/workspace", "--sandbox", "namespace",
+                "--no-announce-submounts", f"--uid-map=:1000:{instance.owner_uid}:1:",
+                f"--gid-map=:1000:{owner.pw_gid}:1:",
+            )
+            legacy_command = " ".join(shlex.quote(arg) for arg in legacy_argv)
+            return (
+                "[Unit]\n"
+                f"Description=Little Mester workspace export for profile {instance.name}\n"
+                f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
+                "[Service]\nType=exec\n"
+                f"User={instance.owner_uid}\nGroup={owner.pw_gid}\n"
+                f"SupplementaryGroups=lm-vm-control {instance.vm_user}\n"
+                "UMask=0007\n"
+                f"RootDirectory={PROFILE_VIRTIOFS_ROOT}\n"
+                "RootDirectoryStartOnly=yes\n"
+                f"ExecStartPre=+/usr/bin/python3 -I {helper} service workspace-check {instance.name}\n"
+                f"ExecStart={legacy_command}\n"
+                f"ExecStartPost=+/usr/bin/python3 -I {helper} service workspace-socket-ready {instance.name}\n"
+                "Restart=no\nKillMode=control-group\nTimeoutStopSec=10s\n"
+                "NoNewPrivileges=yes\n"
+                "CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
+                "AmbientCapabilities=CAP_SETUID CAP_SETGID\nPrivateUsers=yes\n"
+                "ProtectProc=invisible\nProcSubset=all\n"
+                "TemporaryFileSystem=/proc/sys/fs:ro\n"
+                "BindReadOnlyPaths=/etc/group:/etc/group "
+                "/etc/nsswitch.conf:/etc/nsswitch.conf "
+                "/etc/passwd:/etc/passwd /etc/subgid:/etc/subgid /etc/subuid:/etc/subuid "
+                "/proc/sys/fs/nr_open:/proc/sys/fs/nr_open\n"
+                "PrivateTmp=yes\n"
+                "PrivateDevices=yes\nProtectHome=yes\nProtectSystem=strict\n"
+                "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+                "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
+                "RestrictAddressFamilies=AF_UNIX\nDevicePolicy=closed\nDeviceAllow=/dev/null r\n"
+                "ReadWritePaths=/workspace /run/profile\n"
+            ).encode("ascii")
+        policy = _workspace_policy(instance)
+        return (
+            "[Unit]\n"
+            f"Description=Little Mester workspace export for profile {instance.name}\n"
+            f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
+            "[Service]\nType=notify\nNotifyAccess=all\n"
+            f"RuntimeDirectory={instance.workspace_unit.removesuffix('.service')}-staging\n"
+            "RuntimeDirectoryMode=0700\n"
+            "UMask=0007\n"
+            "PrivateNetwork=no\n"
+            f"ExecStart=/usr/bin/python3 -B -I {helper} service workspace {instance.name}\n"
+            f"ExecStartPost=/usr/bin/python3 -B -I {helper} service workspace-socket-ready {instance.name}\n"
+            "Restart=no\nKillMode=control-group\nTimeoutStartSec=45s\nTimeoutStopSec=10s\nSendSIGKILL=yes\n"
+            "NoNewPrivileges=yes\n"
+            f"CapabilityBoundingSet={policy.BOOTSTRAP_CAP_NAMES}\n"
+            "PrivateTmp=yes\n"
+            "ProtectHome=yes\nProtectSystem=strict\n"
+            f"BindReadOnlyPaths={PROFILE_VIRTIOFS_ROOT}\n"
+            "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+            "RestrictSUIDSGID=yes\nLockPersonality=yes\n"
+            "RestrictAddressFamilies=AF_UNIX\nDevicePolicy=closed\nDeviceAllow=/dev/null r\n"
+            f"ReadWritePaths=/workspace /run/profile /run/{instance.workspace_unit.removesuffix('.service')}-staging {CODE_LOCK} {CONTROL_LOCK_ROOT}\n"
+        ).encode("ascii")
+    if role == "metrics":
+        return (
+            "[Unit]\n"
+            f"Description=Little Mester isolated host metrics for profile {instance.name}\n"
+            f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
+            "[Service]\nType=exec\n"
+            f"User={instance.vm_user}\nGroup={instance.vm_user}\n"
+            f"ExecStart=+/usr/bin/python3 -B -I {helper} service metrics {instance.name}\n"
+            "Restart=no\nKillMode=control-group\nTimeoutStopSec=5s\n"
+            "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
+            "PrivateTmp=yes\nPrivateDevices=no\nProtectHome=yes\nProtectSystem=strict\n"
+            "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+            "RestrictSUIDSGID=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX\n"
+            "DevicePolicy=closed\nDeviceAllow=/dev/nvidiactl rw\n"
+            + "".join(f"DeviceAllow=/dev/nvidia{index} rw\n" for index in range(8))
+            + f"ReadWritePaths={instance.qmp_runtime}\n"
+            + f"ExecStartPost=+/usr/bin/python3 -B -I {helper} service metrics-ready {instance.name}\n"
+        ).encode("ascii")
+    raise Refused("unsupported profile unit renderer role")
+
+
+def _expected_workspace_dropin(instance) -> bytes:
+    if (instance.kind != "profile" or instance.workspace_path is None
+            or instance.workspace_device is None or instance.workspace_inode is None):
+        raise Refused("profile has no complete protected workspace assignment")
+    bind_workspace = _workspace_policy(instance)._systemd_bind_path(
+        instance.workspace_path, pathlib.Path("/workspace")).splitlines()[1]
+    bind_runtime = f"BindPaths={instance.workspace_runtime}:/run/profile"
+    root_only = "RootDirectoryStartOnly=yes\n" if instance.workspace_uid is None else ""
+    return ("[Service]\n" + root_only
+            + f"{bind_workspace}\n{bind_runtime}\n").encode("ascii")
+
+
+def _verify_unit_bytes(unit: str, expected: bytes) -> None:
+    path = pathlib.Path("/etc/systemd/system") / unit
+    try:
+        info = os.lstat(path)
+        actual = path.read_bytes()
+    except OSError as error:
+        raise Refused(f"protected profile unit is unavailable: {unit}") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+            or actual != expected):
+        raise Refused(f"protected profile unit differs from its fixed renderer: {unit}")
+
+
+def _verify_workspace_dropin(instance, expected: bytes | None) -> None:
+    path = instance.workspace_dropin
+    if expected is not None:
+        _check_protected_ancestry(path.parent)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if expected is None:
+            return
+        raise Refused("profile workspace service configuration is unavailable")
+    except OSError as error:
+        raise Refused("profile workspace service configuration cannot be inspected") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+        raise Refused("profile workspace service configuration has unsafe metadata")
+    try:
+        actual = path.read_bytes()
+    except OSError as error:
+        raise Refused("profile workspace service configuration is unavailable") from error
+    if expected is None or actual != expected:
+        raise Refused("profile workspace service configuration differs from its mapping")
+
+
+def _verify_profile_virtiofs_root() -> None:
+    path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
+    spec = importlib.util.spec_from_file_location("profile_runtime_root", path)
+    if spec is None or spec.loader is None:
+        raise Refused("shared minimal-root verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        module.verify(PROFILE_VIRTIOFS_ROOT, PROFILE_VIRTIOFS_ROOT_RECIPE)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise Refused(str(error)) from error
+
+
+def _service_workspace(name: str) -> None:
+    if os.geteuid() != 0:
+        raise Refused("profile workspace preflight requires its fixed systemd service")
+    maintenance_fd = _take_maintenance_lock(exclusive=False)
+    code_fd = None
+    sha_fd = None
+    try:
+        code_fd = _take_code_lock()
+        _core_mapping, mapping, instance = _load_profile(name)
+        _require_recorded_workspace_account(mapping)
+        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile workspace runtime changed before start")
+        if mapping["workspace"] is None:
+            raise Refused("profile workspace service has no assigned workspace")
+        _verify_profile_virtiofs_root()
+        _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
+        policy = _workspace_policy(instance)
+        _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
+        try:
+            policy.verify_profile_share(
+                pathlib.Path("/workspace"), device=mapping["workspace"]["device"],
+                inode=mapping["workspace"]["inode"])
+            runtime_info = os.lstat(pathlib.Path("/run/profile"))
+            runtime_mount = policy._mount_context(pathlib.Path("/run/profile"))
+        except (OSError, policy.Refused) as error:
+            if isinstance(error, Refused):
+                raise
+            raise Refused("profile workspace service binds are unavailable") from error
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+        if (not stat.S_ISDIR(runtime_info.st_mode) or stat.S_ISLNK(runtime_info.st_mode)
+                or runtime_info.st_uid != 0 or runtime_info.st_gid != control_gid
+                or stat.S_IMODE(runtime_info.st_mode) != 0o750
+                or not runtime_mount.get("is_exact_mountpoint")):
+            raise Refused("profile socket-directory bind differs from its protected identity")
+        try:
+            policy.bootstrap_workspace(
+                shared_dir=pathlib.Path("/workspace"),
+                socket_dir=pathlib.Path("/run/profile"),
+                owner_uid=instance.owner_uid, socket_uid=instance.owner_uid,
+                socket_gid=instance.vm_gid, service_name=instance.workspace_user,
+                device=mapping["workspace"]["device"],
+                inode=mapping["workspace"]["inode"],
+                lock_fds=(maintenance_fd, code_fd, sha_fd), unit=instance.workspace_unit)
+        except policy.Refused as error:
+            raise Refused(str(error)) from error
+    finally:
+        if code_fd is not None:
+            os.close(code_fd)
+        if sha_fd is not None:
+            os.close(sha_fd)
+        os.close(maintenance_fd)
+
+
+def _service_workspace_socket_ready(name: str) -> None:
+    if os.geteuid() != 0:
+        raise Refused("profile socket readiness requires its fixed systemd service")
+    _core_mapping, mapping, instance = _load_profile(name)
+    _require_recorded_workspace_account(mapping)
+    if mapping["workspace"] is None:
+        raise Refused("profile socket readiness has no assigned workspace")
+    _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
+    # Resolve the pinned policy while its root-only enrollment record is still
+    # readable. Verify virtiofsd has finished its namespace setup and reached
+    # its vhost-user accept loop before normalizing the socket path. A connect
+    # probe would consume virtiofsd's single-client listener.
+    policy = _workspace_policy(instance)
+    _verify_profile_workspace_started(instance, mapping, during_start=True)
+    policy.verify_profile_service_socket(
+        pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
+        owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
+
+
+def _verify_profile_workspace_started(instance, mapping: dict, *,
+                                      during_start: bool = False) -> None:
+    """Prove the fixed daemon completed confinement and initialized its listener."""
+    if os.geteuid() != 0:
+        raise Refused("profile workspace startup verification requires its fixed owner operation")
+    _require_recorded_workspace_account(mapping)
+    workspace = mapping.get("workspace")
+    if not isinstance(workspace, dict):
+        raise Refused("profile workspace startup verification has no assigned workspace")
+    policy = _workspace_policy(instance)
+    try:
+        policy.workspace_ready(unit=instance.workspace_unit, service_name=instance.workspace_user,
+                               owner_uid=instance.owner_uid, device=workspace["device"],
+                               inode=workspace["inode"])
+        policy.verify_profile_service_socket(
+            instance.workspace_runtime, instance.workspace_socket,
+            owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
+    except policy.Refused as error:
+        raise Refused(str(error)) from error
+
+
+def _profile_workspace_record(instance, raw_path: str, repository: str,
+                              *, unsafe_recurse: bool) -> dict:
+    if instance.workspace_uid is None or instance.workspace_gid is None:
+        raise Refused(
+            "legacy profile has no recorded workspace service identity; "
+            "workspace assignment is disabled without migrating its mapping")
+    if (not isinstance(raw_path, str) or not raw_path or len(raw_path.encode("utf-8")) > 4096
+            or not isinstance(repository, str) or not repository.startswith("/")
+            or type(unsafe_recurse) is not bool):
+        raise Refused("profile workspace request is malformed")
+    path = pathlib.Path(raw_path)
+    if not path.is_absolute() or str(path) != os.path.normpath(str(path)):
+        raise Refused("profile workspace must be a canonical absolute path")
+    owner = pwd.getpwuid(instance.owner_uid)
+    policy = _workspace_policy(instance)
+    fd = -1
+    try:
+        fd, opened = policy.open_directory_nofollow(path)
+        repository_path = pathlib.Path(repository).resolve(strict=True)
+        if not repository_path.is_dir():
+            raise Refused("profile workspace repository boundary is not a directory")
+        workspace = policy.validate_workspace(
+            str(path), uid=instance.owner_uid, home=pathlib.Path(owner.pw_dir),
+            repository=repository_path,
+            protected_roots=(pathlib.Path("/etc/little-mester-vm"),
+                             pathlib.Path("/var/lib/little-mester-vm"),
+                             pathlib.Path("/opt/little-mester"),
+                             _runtime_root(), instance.state_root, instance.config_root),
+            mountpoints=policy._mountpoints(), unsafe_recurse=unsafe_recurse)
+        mount_id = policy.mount_id_for(path)
+        final = os.fstat(fd)
+        current = os.stat(path, follow_symlinks=False)
+        if (workspace.path != path
+                or (opened.st_dev, opened.st_ino) != workspace.identity
+                or (final.st_dev, final.st_ino) != workspace.identity
+                or (current.st_dev, current.st_ino) != workspace.identity
+                or policy.mount_id_for(path) != mount_id):
+            raise Refused("profile workspace changed while its identity was validated")
+        policy._systemd_bind_path(path, pathlib.Path("/workspace"))
+        return {"path": str(path), "device": final.st_dev, "inode": final.st_ino,
+                "mount_id": mount_id}
+    except (OSError, policy.Refused) as error:
+        if isinstance(error, Refused):
+            raise
+        raise Refused(f"profile workspace validation failed: {error}") from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _verify_profile_workspace_record(instance, record: dict) -> None:
+    policy = _workspace_policy(instance)
+    path = pathlib.Path(record["path"])
+    fd = -1
+    try:
+        fd, info = policy.open_directory_nofollow(path)
+        current = os.fstat(fd)
+        owner = pwd.getpwuid(instance.owner_uid)
+        if (current.st_uid != instance.owner_uid
+                or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or (current.st_dev, current.st_ino) != (record["device"], record["inode"])
+                or policy.mount_id_for(path) != record["mount_id"]):
+            raise Refused("assigned profile workspace identity changed")
+        if info.st_uid != owner.pw_uid:
+            raise Refused("assigned profile workspace is not owned by its enrolled owner")
+    except (OSError, policy.Refused) as error:
+        if isinstance(error, Refused):
+            raise
+        raise Refused("assigned profile workspace is unavailable or unsafe") from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _workspace_chain_overlaps(policy, path: pathlib.Path, other: pathlib.Path) -> bool:
+    left = policy.directory_identity_chain(path)
+    right = policy.directory_identity_chain(other)
+    return left[-1] in right or right[-1] in left
+
+
+def _check_profile_workspace_overlap(core, instance, record: dict) -> None:
+    try:
+        entries = sorted(MAPPING_ROOT.iterdir(), key=lambda item: item.name)
+    except OSError as error:
+        raise Refused("profile catalog cannot be inspected for workspace overlap") from error
+    policy = _workspace_policy(instance)
+    selected = pathlib.Path(record["path"])
+    for entry in entries:
+        if entry.name == instance.name:
+            continue
+        if not entry.is_dir() or entry.is_symlink():
+            raise Refused("profile catalog contains an unsafe workspace reference")
+        other_mapping, other_instance = core.load_mapping(entry.name, require_ready=False)
+        other = other_mapping["workspace"]
+        if other is None:
+            continue
+        _verify_profile_workspace_record(other_instance, other)
+        if _workspace_chain_overlaps(policy, selected, pathlib.Path(other["path"])):
+            raise Refused("profile workspace overlaps another named profile assignment")
+
+
+def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
+    _require_recorded_workspace_account(mapping)
+    # The operation/catalog leases held by the caller serialize assignment
+    # with profile lifecycle requests. ActiveState alone is not revocation:
+    # a failed unit can still have descendants holding the old export. This
+    # barrier also applies to an unchanged assignment: up from failed must
+    # prove all old holders gone before later socket cleanup and restart.
+    units = _profile_unit_names(instance)
+    previous_cgroups = {}
+    for unit in units:
+        state = _query_systemd_unit(unit)
+        if state["LoadState"] != "loaded":
+            raise Refused("workspace assignment requires known loaded consumer units")
+        previous_cgroups[unit] = state["ControlGroup"]
+    with _system_vm_lease(instance, mapping) as lifecycle:
+        try:
+            returncode = lifecycle.stop_systemd_units(units)
+        except lifecycle.Refused as error:
+            raise Refused("workspace assignment could not stop old consumers") from error
+    if returncode:
+        raise Refused("workspace assignment could not stop old consumers")
+    try:
+        stopped_states = {unit: _query_systemd_unit(unit) for unit in units}
+        if any(state["LoadState"] != "loaded" or state["ActiveState"] not in ("inactive", "failed")
+               or state["MainPID"] != "0" for state in stopped_states.values()):
+            raise Refused("workspace consumers remain active or ambiguous after stop")
+        failed = [unit for unit, state in stopped_states.items() if state["ActiveState"] == "failed"]
+        if not failed:
+            _require_profile_units_stopped(instance)
+        # systemd may clear ControlGroup once inactive. Inspect the captured
+        # pre-stop path as well as the current renderer's fixed slice fallback.
+        # Do not assume an older effective unit could never use another slice.
+        for unit in units:
+            paths = {f"/system.slice/{unit}", previous_cgroups[unit],
+                     stopped_states[unit]["ControlGroup"]} - {""}
+            for path in sorted(paths):
+                _require_empty_cgroup_tree(path, unit=unit)
+        _check_profile_jobs(units)
+        if failed:
+            # A stop can leave a failed unit failed. Clear that state only
+            # after all old holders/jobs/ports have been proved gone, then
+            # independently require the same inactive postcondition as a
+            # normal stopped start. Never mask live failed-unit evidence.
+            _assert_profile_ports_unbound(instance)
+            reset = subprocess.run(["/usr/bin/systemctl", "reset-failed", *failed],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10, check=False)
+            if reset.returncode:
+                raise Refused("workspace consumer failure state could not be reset")
+            _require_profile_units_stopped(instance)
+            _check_profile_jobs(units)
+    except Refused as error:
+        raise Refused("workspace assignment requires all old consumers to be gone") from error
+    updated = json.loads(json.dumps(mapping))
+    updated["workspace"] = record
+    next_instance = core.instance_from_mapping(
+        updated, expected_name=instance.name, expected_owner_uid=instance.owner_uid,
+        require_ready=True)
+    expected = _expected_workspace_dropin(next_instance)
+    previous = (None if mapping["workspace"] is None
+                else _expected_workspace_dropin(instance))
+    _publish_profile_dropin(instance.workspace_dropin, expected, previous)
+    if updated != mapping:
+        mapping_path = MAPPING_ROOT / instance.name / "profile.json"
+        try:
+            info = os.lstat(mapping_path)
+        except OSError as error:
+            raise Refused("protected profile mapping disappeared during workspace assignment") from error
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1):
+            raise Refused("protected profile mapping changed during workspace assignment")
+        core.atomic_write_mapping(mapping_path, updated,
+                                  expected_existing=(info.st_dev, info.st_ino))
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"],
+                   stdin=subprocess.DEVNULL, timeout=30, check=True)
+    _verify_workspace_dropin(next_instance, expected)
+    return updated, next_instance
+
+
+def _prepare_profile_workspace(core, mapping: dict, instance, *,
+                               workspace_path: str | None, repository: str | None,
+                               unsafe_recurse: bool, reassign: bool):
+    _require_recorded_workspace_account(mapping)
+    if type(unsafe_recurse) is not bool or type(reassign) is not bool:
+        raise Refused("profile workspace flags are malformed")
+    if workspace_path is None:
+        if unsafe_recurse or reassign:
+            raise Refused("profile workspace flags require an explicit workspace path")
+        if mapping["workspace"] is None:
+            raise Refused("named profile has no workspace; pass --dir on its first up")
+        record = mapping["workspace"]
+        _verify_profile_workspace_record(instance, record)
+    else:
+        if repository is None:
+            raise Refused("profile workspace selection requires the repository boundary")
+        record = _profile_workspace_record(
+            instance, workspace_path, repository, unsafe_recurse=unsafe_recurse)
+        previous = mapping["workspace"]
+        if previous != record and previous is not None and not reassign:
+            raise Refused("profile workspace is already assigned; use --reassign while stopped")
+        if previous != record and reassign is False and previous is not None:
+            raise Refused("profile workspace identity changed; explicit --reassign is required")
+    _check_profile_workspace_overlap(core, instance, record)
+    return _commit_profile_workspace(core, mapping, instance, record)
+
+
+def _install_profile(name: str, runtime_sha: str, caller_uid: int) -> None:
+    _require_owner(caller_uid)
+    lock_fd = _take_code_lock()
+    try:
+        _install_profile_locked(name, runtime_sha, caller_uid)
+    finally:
+        os.close(lock_fd)
+
+
+def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> None:
+    _require_owner(caller_uid)
+    if caller_uid <= 0:
+        raise Refused("profile owner UID is outside the accepted range")
+    _verify_profile_virtiofs_root()
+    port, reservations, existing, install_lock_fd = _reserve_profile_install(name, caller_uid)
+    if existing is not None:
+        operation_fd = _take_profile_operation_lock(name)
+        sha_lock_fd = None
+        try:
+            sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+            runtime_manifest = _runtime_manifest(runtime_sha)
+            core = _core()
+            try:
+                current, instance = core.load_mapping(
+                    name, expected_owner_uid=caller_uid, require_ready=False)
+            except (core.Refused, OSError) as error:
+                raise Refused("profile metadata is unavailable or invalid during install") from error
+            if current != existing:
+                raise Refused("profile changed during install preflight; retry the explicit install")
+            if (current["owner_uid"] != caller_uid
+                    or current["runtime"]["sha"] != runtime_sha
+                    or current["runtime"]["manifest_sha256"] != runtime_manifest):
+                raise Refused("profile name is already pinned to a different owner or runtime SHA")
+            if current["state"] == "ready":
+                _load_profile(name, owner_uid=caller_uid)
+                print(f"Named profile {name} is already installed and remains pinned to {runtime_sha}.")
+            elif current["state"] == "unprovisioned":
+                with _provision(
+                        instance,
+                        expected_manifest_sha256=current["runtime"]["manifest_sha256"],
+                        base_sha256=current["base"]["source_sha256"]) as provision:
+                    _start_profile_reprovision(core, current, instance, provision)
+            elif (current["state"] == "installing"
+                  and current["transaction"]["operation"] == "install"
+                  and current["transaction"]["mode"] == "reprovision"):
+                with _provision(
+                        instance,
+                        expected_manifest_sha256=current["runtime"]["manifest_sha256"],
+                        base_sha256=current["base"]["source_sha256"]) as provision:
+                    _resume_profile_reprovision(current, instance, provision)
+            else:
+                raise Refused("preserving an incomplete or foreign profile lifecycle transaction")
+        finally:
+            if sha_lock_fd is not None:
+                os.close(sha_lock_fd)
+            os.close(operation_fd)
+        return
+    assert port is not None
+    sha_lock_fd = None
+    try:
+        assert install_lock_fd is not None
+        sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+        runtime_manifest = _runtime_manifest(runtime_sha)
+        _install_profile_new(name, runtime_sha, caller_uid, port,
+                             runtime_manifest, install_lock_fd)
+    finally:
+        if sha_lock_fd is not None:
+            os.close(sha_lock_fd)
+        for listener in reservations:
+            listener.close()
+        if install_lock_fd is not None:
+            os.close(install_lock_fd)
+
+
+def _install_profile_new(name: str, runtime_sha: str, caller_uid: int,
+                         ssh_port: int, runtime_manifest: str,
+                         install_lock_fd: int) -> None:
+    provisional = _instance(name, caller_uid, runtime_sha, ssh_port=ssh_port)
+    with _provision(provisional,
+                    expected_manifest_sha256=runtime_manifest) as provision:
+        _install_profile_new_with_provisioner(
+            name, runtime_sha, caller_uid, ssh_port, runtime_manifest,
+            install_lock_fd, provisional, provision)
+
+
+def _install_profile_new_with_provisioner(
+        name: str, runtime_sha: str, caller_uid: int, ssh_port: int,
+        runtime_manifest: str, install_lock_fd: int, provisional, provision) -> None:
+    if not (22223 <= provisional.ssh_port <= 23220):
+        raise Refused("fixed named-profile SSH port is outside its approved range")
+
+    vm_uid, vm_gid = _create_account(
+        provisional.vm_user, provisional.vm_state,
+        marker=_profile_account_marker(caller_uid, name, "vm"))
+    proxy_uid, proxy_gid = _create_account(
+        provisional.proxy_user, pathlib.Path("/var/empty"),
+        marker=_profile_account_marker(caller_uid, name, "proxy"))
+    workspace_uid, workspace_gid = _create_account(
+        provisional.workspace_user, pathlib.Path("/var/empty"),
+        marker=_profile_account_marker(caller_uid, name, "workspace"))
+    instance = _instance(name, caller_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
+                         workspace_uid=workspace_uid, workspace_gid=workspace_gid,
+                         ssh_port=ssh_port,
+                         proxy_uid=proxy_uid, proxy_gid=proxy_gid)
+    if instance != provisional:
+        # Account IDs are not part of any derived path/unit identity.
+        for field in ("name", "owner_uid", "runtime_sha", "vm_user", "proxy_user", "vm_unit",
+                      "proxy_unit", "workspace_unit", "metrics_unit", "disk", "seed", "base_path",
+                      "ssh_port", "proxy_port", "metrics_port"):
+            if getattr(instance, field) != getattr(provisional, field):
+                raise Refused("profile account allocation changed its derived identity")
+
+    _mkdir(instance.state_root, mode=0o711)
+    # Keep both writable credential directories root-only while root creates
+    # their initial files; hand each directory to its final owner only after
+    # all root writes are complete.
+    _mkdir(instance.vm_state, mode=0o700)
+    _mkdir(instance.client_state, mode=0o700)
+    base_info = _ensure_base(instance, provision)
+    if (base_info.get("sha256") != provision.IMAGE_SHA256
+            or base_info.get("virtual_size") != provision.PROFILE_BASE_VIRTUAL_SIZE):
+        raise Refused("approved profile base does not match the fixed v2 image contract")
+
+    transaction_id = str(uuid.uuid4())
+    generation = str(uuid.uuid4())
+    mapping = {
+        "schema_version": 2, "name": name, "owner_uid": caller_uid,
+        "state": "installing",
+        "transaction": {"schema_version": 2, "operation": "install",
+                        "transaction_id": transaction_id, "phase": "preparing",
+                        "mode": "fresh", "generation": generation},
+        "runtime": {"sha": runtime_sha, "manifest_sha256": runtime_manifest,
+                    "helper_api": PROFILE_CONTROL_API,
+                    "runtime_api": PROFILE_RUNTIME_API},
+        "base": {"source_sha256": provision.IMAGE_SHA256,
+                 "manifest_sha256": PROFILE_BASE_MANIFEST},
+        "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": instance.ssh_port},
+        "accounts": {
+            "vm": {"name": instance.vm_user, "uid": vm_uid, "gid": vm_gid},
+            "proxy": {"name": instance.proxy_user, "uid": proxy_uid, "gid": proxy_gid},
+            "workspace": {"name": instance.workspace_user, "uid": workspace_uid, "gid": workspace_gid},
+        },
+        "units": {"vm": instance.vm_unit, "proxy": instance.proxy_unit,
+                  "workspace": instance.workspace_unit, "metrics": instance.metrics_unit},
+        "workspace": None, "provisioning": None,
+    }
+    core = _core()
+    mapping_path = MAPPING_ROOT / name / "profile.json"
+    core.atomic_write_mapping(mapping_path, mapping)
+    _remove_profile_install_lock(name, install_lock_fd)
+    mapping_info = os.lstat(mapping_path)
+
+    _generate_key(instance.host_key, uid=vm_uid, gid=vm_gid,
+                  label=f"little-mester-profile-{name}-host")
+    _generate_key(instance.control_key, uid=caller_uid,
+                  gid=pwd.getpwuid(caller_uid).pw_gid,
+                  label=f"little-mester-profile-{name}-control")
+    _seed_profile(instance, owner_uid=caller_uid)
+    known = instance.known_hosts
+    host_public = pathlib.Path(str(instance.host_key) + ".pub").read_text(encoding="ascii").strip()
+    known.write_text(f"[127.0.0.1]:{instance.ssh_port} {host_public}\n", encoding="ascii")
+    os.chown(known, caller_uid, pwd.getpwuid(caller_uid).pw_gid, follow_symlinks=False)
+    os.chmod(known, 0o600, follow_symlinks=False)
+
+    os.chown(instance.vm_state, vm_uid, vm_gid, follow_symlinks=False)
+    os.chmod(instance.vm_state, 0o700, follow_symlinks=False)
+    os.chown(instance.client_state, caller_uid, pwd.getpwuid(caller_uid).pw_gid,
+             follow_symlinks=False)
+    os.chmod(instance.client_state, 0o700, follow_symlinks=False)
+
+    directory_fd = os.open(instance.vm_state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        disk_info = provision.create_profile_overlay(
+            base_path=str(instance.base_path), base_sha256=provision.IMAGE_SHA256,
+            base_virtual_size=provision.PROFILE_BASE_VIRTUAL_SIZE,
+            directory_fd=directory_fd, directory_uid=vm_uid, directory_gid=vm_gid)
+    finally:
+        os.close(directory_fd)
+
+    _write_units(instance)
+    artifacts = {
+        "disk": {"device": disk_info["device"], "inode": disk_info["inode"],
+                 "virtual_size": disk_info["virtual_size"],
+                 "allocated_bytes": disk_info["allocated_bytes"]},
+        "seed": _file_record(instance.seed, uid=vm_uid, gid=vm_gid, mode=0o600, digest=True),
+        "host_private": _file_record(instance.host_key, uid=vm_uid, gid=vm_gid,
+                                      mode=0o600, digest=False),
+        "host_public": _file_record(pathlib.Path(str(instance.host_key) + ".pub"),
+                                    uid=vm_uid, gid=vm_gid, mode=0o644, digest=True),
+        "client_private": _file_record(instance.control_key, uid=caller_uid,
+                                        gid=pwd.getpwuid(caller_uid).pw_gid,
+                                        mode=0o600, digest=False),
+        "client_public": _file_record(pathlib.Path(str(instance.control_key) + ".pub"),
+                                      uid=caller_uid, gid=pwd.getpwuid(caller_uid).pw_gid,
+                                      mode=0o644, digest=True),
+        "known_hosts": _file_record(known, uid=caller_uid,
+                                    gid=pwd.getpwuid(caller_uid).pw_gid,
+                                    mode=0o600, digest=True),
+    }
+    mapping["state"] = "ready"
+    mapping["transaction"] = None
+    mapping["provisioning"] = {"generation": generation, "artifacts": artifacts}
+    core.atomic_write_mapping(mapping_path, mapping,
+                              expected_existing=(mapping_info.st_dev, mapping_info.st_ino))
+    _ensure_runtime_dirs(instance)
+    print(f"Installed named VM profile {name} pinned to {runtime_sha}.")
+
+
+def _load_profile(name: str, *, owner_uid: int | None = None,
+                  verify_runtime: bool = True, require_ready: bool = True,
+                  allow_blank_account_marker: bool = False):
+    core = _core()
+    mapping, instance = core.load_mapping(
+        name, expected_owner_uid=owner_uid, require_ready=require_ready)
+    if mapping["state"] != "removing":
+        if allow_blank_account_marker:
+            _verify_profile_accounts(mapping, allow_blank_marker=True)
+        else:
+            _verify_profile_accounts(mapping)
+    expected_base_manifest = PROFILE_BASE_MANIFESTS.get(mapping["base"]["source_sha256"])
+    if (expected_base_manifest is None
+            or mapping["base"]["manifest_sha256"] != expected_base_manifest):
+        raise Refused("profile mapping does not identify the fixed approved-base manifest")
+    if verify_runtime:
+        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        try:
+            manifest = _runtime_manifest(mapping["runtime"]["sha"])
+            if manifest != mapping["runtime"]["manifest_sha256"]:
+                raise Refused("pinned profile runtime no longer matches its installed manifest")
+        finally:
+            os.close(sha_fd)
+    return core, mapping, instance
+
+
+def _verify_owner_ssh_artifacts(mapping: dict, instance) -> None:
+    """Verify owner-private SSH material outside the capability-limited VM unit."""
+    artifacts = mapping["provisioning"]["artifacts"]
+    owner_uid = mapping["owner_uid"]
+    owner = pwd.getpwuid(owner_uid)
+    _require_regular(instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+                     identity=(artifacts["client_private"]["device"],
+                               artifacts["client_private"]["inode"]))
+    _require_regular(pathlib.Path(str(instance.control_key) + ".pub"), uid=owner_uid,
+                     gid=owner.pw_gid, mode=0o644,
+                     identity=(artifacts["client_public"]["device"],
+                               artifacts["client_public"]["inode"]),
+                     digest=artifacts["client_public"]["sha256"])
+    _require_regular(instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+                     identity=(artifacts["known_hosts"]["device"],
+                               artifacts["known_hosts"]["inode"]),
+                     digest=artifacts["known_hosts"]["sha256"])
+
+
+def _ensure_runtime_dirs(instance) -> None:
+    def ensure(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int) -> None:
+        if path.exists() or path.is_symlink():
+            _safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+            return
+        try:
+            _mkdir(path, uid=uid, gid=gid, mode=mode)
+        except Refused:
+            # Multiple fixed dependencies may initialize this exact runtime
+            # tree concurrently after /run was recreated. Adopt only a path
+            # whose full metadata revalidates under the production checker;
+            # allow the winning creator to finish chown/chmod first.
+            if not (path.exists() or path.is_symlink()):
+                raise
+            for attempt in range(50):
+                try:
+                    _safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+                    return
+                except Refused:
+                    if not (path.exists() or path.is_symlink()) or attempt == 49:
+                        raise
+                    time.sleep(0.01)
+
+    ensure(RUNTIME_ROOT, mode=0o755)
+    profile_runtime = RUNTIME_ROOT / instance.name
+    ensure(profile_runtime, mode=0o711)
+    for path, username in ((instance.qmp_runtime, instance.vm_user),
+                           (instance.proxy_runtime, instance.proxy_user)):
+        user = pwd.getpwnam(username)
+        ensure(path, uid=user.pw_uid, gid=user.pw_gid, mode=0o700)
+    _ensure_workspace_runtime_dir(instance)
+    owner = pwd.getpwuid(instance.owner_uid)
+    readiness_runtime = _profile_readiness_runtime(instance)
+    ensure(readiness_runtime, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+
+
+def _ensure_workspace_runtime_dir(instance) -> None:
+    """Keep socket staging on a root-controlled mount with the public endpoint."""
+    path = instance.workspace_runtime
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    owner = pwd.getpwuid(instance.owner_uid)
+    wanted = (0, control_gid, 0o750)
+    legacy = (owner.pw_uid, instance.vm_gid, 0o2710)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        _mkdir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        return
+    observed = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    if observed == wanted:
+        _safe_root_dir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        return
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or observed != legacy):
+        raise Refused("profile workspace runtime directory has unsafe identity or mode")
+
+    # Older profile helpers made this directory owner-writable. The parent is
+    # root-controlled and the exact directory inode is retained while its
+    # metadata is migrated, so no path replacement or contents are discarded.
+    _safe_root_dir(path.parent, mode=0o711)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(opened.st_mode)
+                or (opened.st_uid, opened.st_gid, stat.S_IMODE(opened.st_mode)) != legacy):
+            raise Refused("profile workspace runtime directory changed during migration")
+        os.fchown(fd, wanted[0], wanted[1])
+        os.fchmod(fd, wanted[2])
+        verified = os.fstat(fd)
+        current = os.lstat(path)
+        if ((verified.st_dev, verified.st_ino) != (info.st_dev, info.st_ino)
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or (verified.st_uid, verified.st_gid, stat.S_IMODE(verified.st_mode)) != wanted
+                or (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != wanted):
+            raise Refused("profile workspace runtime directory migration did not verify")
+    finally:
+        os.close(fd)
+
+
+def _profile_readiness_runtime(instance) -> pathlib.Path:
+    """Profile-private /run directory for short-lived readiness credentials."""
+    return instance.qmp_runtime.parent / "readiness"
+
+
+def _read_profile_ssh_artifact(path: pathlib.Path, *, uid: int, gid: int,
+                               expected_identity: tuple[int, int], limit: int,
+                               expected_digest: str | None = None) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"profile SSH credential is unavailable: {path.name}") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != expected_identity
+                or info.st_size < 0 or info.st_size > limit):
+            raise Refused(f"profile SSH credential identity or size is unsafe: {path.name}")
+        data = bytearray()
+        while block := os.read(fd, min(4096, limit + 1 - len(data))):
+            data.extend(block)
+            if len(data) > limit:
+                raise Refused(f"profile SSH credential exceeds its fixed bound: {path.name}")
+        if expected_digest is not None and hashlib.sha256(data).hexdigest() != expected_digest:
+            raise Refused(f"profile SSH credential digest differs from its protected mapping: {path.name}")
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
+def _write_readiness_credential(path: pathlib.Path, payload: bytes, *, uid: int,
+                                gid: int) -> None:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as error:
+        raise Refused(f"preserving pre-existing readiness credential: {path.name}") from error
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise Refused("readiness credential write made no progress")
+            view = view[written:]
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _prepare_guest_readiness_credentials(instance, mapping: dict) -> None:
+    owner_uid = mapping["owner_uid"]
+    owner = pwd.getpwuid(owner_uid)
+    runtime = _profile_readiness_runtime(instance)
+    _safe_root_dir(runtime, uid=owner_uid, gid=owner.pw_gid, mode=0o700)
+    if os.listdir(runtime):
+        raise Refused("preserving pre-existing profile readiness credential evidence")
+    artifacts = mapping["provisioning"]["artifacts"]
+    client = artifacts["client_private"]
+    known_hosts = artifacts["known_hosts"]
+    identity_data = _read_profile_ssh_artifact(
+        instance.control_key, uid=owner_uid, gid=owner.pw_gid,
+        expected_identity=(client["device"], client["inode"]), limit=16 * 1024)
+    known_data = _read_profile_ssh_artifact(
+        instance.known_hosts, uid=owner_uid, gid=owner.pw_gid,
+        expected_identity=(known_hosts["device"], known_hosts["inode"]),
+        limit=4096, expected_digest=known_hosts["sha256"])
+    try:
+        _write_readiness_credential(runtime / "identity", identity_data,
+                                    uid=owner_uid, gid=owner.pw_gid)
+        _write_readiness_credential(runtime / "known_hosts", known_data,
+                                    uid=owner_uid, gid=owner.pw_gid)
+        directory_fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
+        _remove_readiness_credentials(runtime, expected_uid=owner_uid, expected_gid=owner.pw_gid)
+        raise
+
+
+def _remove_readiness_credentials(runtime: pathlib.Path, *, expected_uid: int,
+                                  expected_gid: int) -> None:
+    try:
+        _safe_root_dir(runtime, uid=expected_uid, gid=expected_gid, mode=0o700)
+        names = set(os.listdir(runtime))
+    except FileNotFoundError:
+        return
+    if names - {"identity", "known_hosts"}:
+        raise Refused("preserving unexpected profile readiness runtime evidence")
+    for name in ("identity", "known_hosts"):
+        path = runtime / name
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != expected_uid or info.st_gid != expected_gid
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise Refused("preserving changed profile readiness credential evidence")
+        os.unlink(path)
+
+
+def _proxy_port_ready(instance, lifecycle) -> None:
+    path = instance.proxy_port_file
+    try:
+        raw = _read_bounded(path, uid=pwd.getpwnam(instance.proxy_user).pw_uid,
+                            mode=0o600, limit=16)
+        value = raw.decode("ascii")
+    except (UnicodeError, OSError, Refused) as error:
+        raise Refused("profile restricted egress proxy has not published its listener") from error
+    if value != f"{instance.proxy_port}\n":
+        raise Refused("profile restricted egress proxy listener differs from its derived port")
+    _proxy_listener_ready(instance, lifecycle)
+
+
+def _proxy_listener_ready(instance, lifecycle) -> None:
+    try:
+        lifecycle.read_proxy_port(instance.proxy_port)
+    except (OSError, lifecycle.Refused) as error:
+        raise Refused("profile restricted egress proxy is not accepting connections") from error
+
+
+def _wait_proxy_ready(instance, lifecycle, *, check_port_file: bool = True) -> None:
+    deadline = time.monotonic() + 10.0
+    probe = _proxy_port_ready if check_port_file else _proxy_listener_ready
+    while time.monotonic() < deadline:
+        try:
+            probe(instance, lifecycle)
+            return
+        except Refused:
+            time.sleep(0.1)
+    raise Refused("profile restricted egress proxy did not become ready within its fixed bound")
+
+
+def _drop_privileges(user: pwd.struct_passwd, supplementary: list[int]) -> None:
+    os.setgroups(sorted(set(supplementary)))
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    libc = __import__("ctypes").CDLL(None, use_errno=True)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise Refused("profile service could not set no_new_privs after identity drop")
+
+
+def _service_qemu(name: str) -> None:
+    if os.geteuid() != 0:
+        raise Refused("profile QEMU service entrypoint must be invoked by its fixed systemd unit")
+    maintenance_fd = _take_maintenance_lock(exclusive=False)
+    code_lock_fd = None
+    sha_lock_fd = None
+    try:
+        code_lock_fd = _take_code_lock()
+        _core, mapping, instance = _load_profile(name, verify_runtime=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        manifest = _runtime_manifest(mapping["runtime"]["sha"])
+        if manifest != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile runtime no longer matches its installed manifest")
+        with _provision(
+                instance,
+                expected_manifest_sha256=mapping["runtime"]["manifest_sha256"],
+                base_sha256=mapping["base"]["source_sha256"]):
+            _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
+            _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
+            _verify_unit_bytes(instance.workspace_unit,
+                               _expected_unit_text(instance, role="workspace"))
+            _verify_unit_bytes(instance.metrics_unit,
+                               _expected_unit_text(instance, role="metrics"))
+            if mapping["workspace"] is None:
+                raise Refused("named profile QEMU has no assigned workspace")
+            _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
+            _ensure_runtime_dirs(instance)
+            lifecycle = _system_vm(instance)
+            # The verified provisioner module is in sys.modules under this
+            # SHA-specific name before system-vm drops to the VM identity.
+            # Keep both shared SHA leases open through descriptor validation.
+            os.set_inheritable(maintenance_fd, True)
+            os.set_inheritable(sha_lock_fd, True)
+            try:
+                lifecycle.exec_qemu(
+                    instance, lock_fd=code_lock_fd,
+                    profile_artifacts=mapping["provisioning"]["artifacts"])
+            except lifecycle.Refused as error:
+                raise Refused(str(error)) from error
+    except BaseException:
+        if code_lock_fd is not None:
+            os.close(code_lock_fd)
+        if sha_lock_fd is not None:
+            os.close(sha_lock_fd)
+        os.close(maintenance_fd)
+        raise
+
+
+def _service_guest_ready(name: str, pid_text: str) -> None:
+    """Run the singleton's bounded guest gate for this exact profile MainPID."""
+    if os.geteuid() != 0 or not re.fullmatch(r"[1-9][0-9]{0,8}", pid_text):
+        raise Refused("invalid fixed profile readiness request")
+    _core, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
+    owner_uid = mapping["owner_uid"]
+    owner = pwd.getpwuid(owner_uid)
+    readiness_runtime = _profile_readiness_runtime(instance)
+    ssh_options = {
+        "ssh_port": instance.ssh_port,
+        "identity_file": readiness_runtime / "identity",
+        "known_hosts": readiness_runtime / "known_hosts",
+        "expected_identity_uid": owner_uid,
+        "runtime_directory": readiness_runtime,
+        "expected_runtime_uid": owner_uid,
+    }
+    with _system_vm_lease(instance, mapping) as lifecycle:
+        pidfd: int | None = None
+        try:
+            pidfd = lifecycle._open_qemu_readiness_pidfd(
+                int(pid_text), expected_uid=None)
+            # $MAINPID is supplied by this fixed unit, whose ExecStart validated
+            # and launched the QEMU binary. Bind liveness to that pidfd, then drop
+            # to the enrolled owner before opening the staged SSH identity.
+            os.environ.clear()
+            os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                               "HOME": owner.pw_dir, "LANG": "C", "LC_ALL": "C"})
+            _drop_privileges(owner, [])
+            _safe_root_dir(readiness_runtime, uid=owner_uid, gid=owner.pw_gid, mode=0o700)
+            _require_regular(ssh_options["identity_file"], uid=owner_uid,
+                             gid=owner.pw_gid, mode=0o600)
+            _require_regular(ssh_options["known_hosts"], uid=owner_uid,
+                             gid=owner.pw_gid, mode=0o600)
+            lifecycle._ensure_guest_ready(
+                qemu_pidfd=pidfd, expected_qemu_uid=None,
+                guest_ssh_options=ssh_options, workspace_path="/workspace",
+                verify_workspace_mount=True,
+                timeout_seconds=lifecycle.SSH_READY_TIMEOUT)
+        except lifecycle.Refused as error:
+            raise Refused(str(error)) from error
+        finally:
+            try:
+                _remove_readiness_credentials(
+                    readiness_runtime, expected_uid=owner_uid, expected_gid=owner.pw_gid)
+            finally:
+                if pidfd is not None:
+                    os.close(pidfd)
+
+
+def _recv_profile_qmp_line(client: socket.socket, deadline: float,
+                           buffer: bytearray) -> dict:
+    while b"\n" not in buffer:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("QMP exchange exceeded its bounded deadline")
+        client.settimeout(remaining)
+        chunk = client.recv(min(4096, 65536 - len(buffer)))
+        if not chunk:
+            raise Refused("QMP peer closed before completing its response")
+        buffer.extend(chunk)
+        if len(buffer) > 65536:
+            raise Refused("QMP response exceeded its fixed size bound")
+    line, _, remainder = buffer.partition(b"\n")
+    buffer[:] = remainder
+    try:
+        value = json.loads(line)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise Refused("QMP peer returned malformed JSON") from error
+    if not isinstance(value, dict):
+        raise Refused("QMP peer returned an invalid message")
+    return value
+
+
+def _check_profile_qmp_pidfd(pidfd: int) -> None:
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    if poller.poll(0):
+        raise Refused("QEMU MainPID exited during identity-bound QMP operation")
+
+
+def _open_profile_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
+                           qmp_socket_path: pathlib.Path, service_uid: int,
+                           deadline: float, pidfd: int):
+    _check_profile_qmp_pidfd(pidfd)
+    try:
+        runtime_info = os.lstat(qmp_runtime)
+    except OSError as error:
+        raise Refused("private QMP RuntimeDirectory is unavailable") from error
+    if (not stat.S_ISDIR(runtime_info.st_mode) or stat.S_ISLNK(runtime_info.st_mode)
+            or runtime_info.st_uid != service_uid
+            or stat.S_IMODE(runtime_info.st_mode) != 0o700):
+        raise Refused("QMP RuntimeDirectory must be private to the dedicated VM service identity")
+    if qmp_socket_path != qmp_runtime / "qmp.sock":
+        raise Refused("QMP socket is outside its fixed private runtime directory")
+    try:
+        socket_info = os.lstat(qmp_socket_path)
+    except OSError as error:
+        raise Refused("private QMP socket is unavailable") from error
+    if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid != service_uid:
+        raise Refused("QMP socket has unsafe type or owner")
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(min(2.0, max(0.1, deadline - time.monotonic())))
+        client.connect(str(qmp_socket_path))
+        peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET,
+                                                      socket.SO_PEERCRED, 12))
+        if peer[0] != pid or peer[1] != service_uid:
+            raise Refused("QMP peer differs from the exact QEMU PID and service identity")
+        _check_profile_qmp_pidfd(pidfd)
+        buffer = bytearray()
+        if not isinstance(_recv_profile_qmp_line(client, deadline, buffer).get("QMP"), dict):
+            raise Refused("QMP peer did not send its protocol greeting")
+        client.settimeout(max(0.1, deadline - time.monotonic()))
+        client.sendall((json.dumps({"execute": "qmp_capabilities"}, separators=(",", ":"))
+                        + "\r\n").encode())
+        while True:
+            response = _recv_profile_qmp_line(client, deadline, buffer)
+            if "event" in response:
+                continue
+            if "error" in response or not isinstance(response.get("return"), dict):
+                raise Refused("QMP rejected its fixed capability negotiation")
+            break
+        return client, buffer
+    except (OSError, TimeoutError) as error:
+        client.close()
+        raise Refused("identity-bound QMP connection could not be completed") from error
+    except BaseException:
+        client.close()
+        raise
+
+
+def _fixed_profile_qmp_powerdown_and_wait(
+        pid: int, *, timeout_seconds: float, qmp_runtime: pathlib.Path,
+        qmp_socket_path: pathlib.Path, service_uid: int) -> None:
+    if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 20:
+        raise Refused("invalid fixed QMP stop request")
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return
+        raise Refused("could not bind shutdown to the systemd MainPID") from error
+    deadline = time.monotonic() + timeout_seconds
+    client = None
+    try:
+        client, buffer = _open_profile_qmp_peer(
+            pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
+            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("QMP exchange exceeded its bounded deadline")
+        client.settimeout(remaining)
+        client.sendall((json.dumps({"execute": "system_powerdown"}, separators=(",", ":"))
+                        + "\r\n").encode())
+        while True:
+            response = _recv_profile_qmp_line(client, deadline, buffer)
+            if "event" in response:
+                continue
+            if "error" in response or not isinstance(response.get("return"), dict):
+                raise Refused("QMP rejected fixed graceful-shutdown command")
+            break
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        if not poller.poll(remaining_ms):
+            raise Refused("QEMU did not exit after bounded QMP system_powerdown; systemd KILL fallback required")
+    except (OSError, TimeoutError) as error:
+        raise Refused("could not complete identity-bound bounded QMP shutdown") from error
+    finally:
+        if client is not None:
+            client.close()
+        os.close(pidfd)
+
+
+def _fixed_profile_qmp_query_status(
+        pid: int, *, qmp_runtime: pathlib.Path, qmp_socket_path: pathlib.Path,
+        service_uid: int, timeout_seconds: float = 2.0) -> dict[str, bool | str]:
+    if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 5:
+        raise Refused("invalid bounded QMP observation request")
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except OSError as error:
+        raise Refused("could not bind QMP observation to the exact QEMU PID") from error
+    try:
+        client, buffer = _open_profile_qmp_peer(
+            pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
+            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+    except BaseException:
+        os.close(pidfd)
+        raise
+    try:
+        client.settimeout(max(0.1, deadline - time.monotonic()))
+        client.sendall((json.dumps({"execute": "query-status"}, separators=(",", ":"))
+                        + "\r\n").encode())
+        while True:
+            response = _recv_profile_qmp_line(client, deadline, buffer)
+            if "event" in response:
+                continue
+            result = response.get("return")
+            if "error" in response or not isinstance(result, dict):
+                raise Refused("QMP status observation was rejected")
+            status = result.get("status")
+            running = result.get("running")
+            single_step = result.get("singlestep")
+            if (not isinstance(status, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", status)
+                    or type(running) is not bool or type(single_step) is not bool):
+                raise Refused("QMP status observation has an invalid fixed schema")
+            return {"status": status, "running": running, "singlestep": single_step}
+    finally:
+        client.close()
+        os.close(pidfd)
+
+
+def _service_qmp_stop(name: str, pid_text: str) -> None:
+    if os.geteuid() != 0 or not re.fullmatch(r"[1-9][0-9]{0,8}", pid_text):
+        raise Refused("invalid fixed profile QMP stop request")
+    _core, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
+    vm_user = pwd.getpwuid(mapping["accounts"]["vm"]["uid"])
+    _drop_privileges(vm_user, [])
+    _fixed_profile_qmp_powerdown_and_wait(
+        int(pid_text), timeout_seconds=QMP_STOP_SECONDS,
+        qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
+        service_uid=mapping["accounts"]["vm"]["uid"])
+
+
+def _service_qmp_status(name: str, pid_text: str) -> None:
+    """Emit only the fixed, allowlisted QMP status fields for CI diagnostics."""
+    if os.geteuid() != 0 or not re.fullmatch(r"[1-9][0-9]{0,8}", pid_text):
+        raise Refused("invalid fixed profile QMP observation request")
+    _core, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.vm_unit, _expected_unit_text(instance, role="vm"))
+    observation = _fixed_profile_qmp_query_status(
+        int(pid_text), qmp_runtime=instance.qmp_runtime,
+        qmp_socket_path=instance.qmp_socket,
+        service_uid=mapping["accounts"]["vm"]["uid"], timeout_seconds=2.0)
+    print("profile_qmp_status=" + json.dumps(observation, sort_keys=True,
+                                             separators=(",", ":")), flush=True)
+
+
+def _service_metrics(name: str) -> None:
+    if os.geteuid() != 0:
+        raise Refused("profile metrics entrypoint must be invoked by its fixed systemd unit")
+    maintenance_fd = _take_maintenance_lock(exclusive=False)
+    code_lock_fd = None
+    sha_lock_fd = None
+    try:
+        code_lock_fd = _take_code_lock()
+        _core, mapping, instance = _load_profile(name, verify_runtime=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile runtime no longer matches its installed manifest")
+        _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
+        if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
+            raise Refused("profile metrics start is blocked by an incomplete fixed-code update")
+        _ensure_runtime_dirs(instance)
+        _cleanup_metrics_socket(instance)
+        lifecycle = _system_vm(instance)
+        os.set_inheritable(maintenance_fd, True)
+        os.set_inheritable(sha_lock_fd, True)
+        try:
+            lifecycle.exec_metrics(instance, lock_fd=code_lock_fd)
+        except lifecycle.Refused as error:
+            raise Refused(str(error)) from error
+    except BaseException:
+        if code_lock_fd is not None:
+            os.close(code_lock_fd)
+        if sha_lock_fd is not None:
+            os.close(sha_lock_fd)
+        os.close(maintenance_fd)
+        raise
+
+
+def _service_metrics_ready(name: str) -> None:
+    """Wait for and validate the exact metrics endpoint before VM startup."""
+    if os.geteuid() != 0:
+        raise Refused("profile metrics readiness helper must be root-invoked")
+    _core, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
+    with _system_vm_lease(instance, mapping) as lifecycle:
+        try:
+            lifecycle.metrics_ready(instance, root_inspection=True)
+        except lifecycle.Refused as error:
+            raise Refused(str(error)) from error
+
+
+def _cleanup_workspace_socket(instance) -> None:
+    if instance.workspace_path is None:
+        return
+    owner = pwd.getpwuid(instance.owner_uid)
+    path = instance.workspace_socket
+    if path.parent != instance.workspace_runtime:
+        raise Refused("profile workspace socket path differs from its fixed runtime directory")
+    try:
+        directory_fd = os.open(
+            instance.workspace_runtime,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile workspace runtime directory is unavailable") from error
+    pid_name = path.name + ".pid"
+    pid_fd = None
+    pid_info = None
+    try:
+        directory_info = os.fstat(directory_fd)
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+        directory_identity = (directory_info.st_uid, directory_info.st_gid,
+                              stat.S_IMODE(directory_info.st_mode))
+        if (not stat.S_ISDIR(directory_info.st_mode)
+                or directory_identity not in {
+                    (0, control_gid, 0o750),
+                    (owner.pw_uid, instance.vm_gid, 0o2710),
+                }):
+            raise Refused("profile workspace runtime directory has unsafe metadata")
+
+        try:
+            pid_path_info = os.stat(pid_name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pid_path_info = None
+        if pid_path_info is not None:
+            try:
+                pid_fd = os.open(
+                    pid_name,
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=directory_fd)
+                pid_info = os.fstat(pid_fd)
+            except OSError as error:
+                raise Refused("preserving unexpected profile workspace pid-file evidence") from error
+            if (not stat.S_ISREG(pid_info.st_mode) or pid_info.st_uid != owner.pw_uid
+                    or pid_info.st_gid != instance.vm_gid
+                    or stat.S_IMODE(pid_info.st_mode) != 0o600
+                    or pid_info.st_nlink != 1 or not 0 < pid_info.st_size <= 64
+                    or (pid_path_info.st_dev, pid_path_info.st_ino)
+                    != (pid_info.st_dev, pid_info.st_ino)):
+                raise Refused("preserving unexpected profile workspace pid-file evidence")
+            try:
+                fcntl.flock(pid_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise Refused("preserving live profile workspace pid-file evidence") from error
+            except OSError as error:
+                raise Refused("profile workspace pid-file staleness could not be proven") from error
+            pid_payload = os.read(pid_fd, 65)
+            if (not re.fullmatch(rb"[1-9][0-9]{0,8}\n", pid_payload)
+                    or len(pid_payload) != pid_info.st_size):
+                raise Refused("preserving malformed profile workspace pid-file evidence")
+
+        try:
+            info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner.pw_uid
+                    or info.st_gid != instance.vm_gid
+                    or stat.S_IMODE(info.st_mode) not in (0o660, 0o770, 0o700)
+                    or info.st_nlink != 1):
+                raise Refused("preserving unexpected profile workspace socket evidence")
+            if stat.S_IMODE(info.st_mode) == 0o700:
+                # This is virtiofsd's known pre-normalization mode when its
+                # group option is intentionally omitted. Unlike a final 0660
+                # socket, accept it only with the daemon's unlocked PID record
+                # and proof that no unit start/stop job can still own it.
+                if pid_info is None:
+                    raise Refused(
+                        "preserving pre-normalization profile workspace socket without pid provenance")
+                state = _systemd_state(instance.workspace_unit)
+                if (state not in ("inactive", "failed")
+                        or _unit_has_pending_job(instance.workspace_unit)):
+                    raise Refused(
+                        "preserving pre-normalization profile workspace socket while its unit is not stopped")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(1.0)
+                probe.connect(str(path))
+            except OSError as error:
+                if error.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                    raise Refused("profile workspace socket is not provably stale") from error
+            else:
+                raise Refused("preserving live profile workspace socket evidence")
+            finally:
+                probe.close()
+            try:
+                current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                        or not stat.S_ISSOCK(current.st_mode)
+                        or current.st_uid != owner.pw_uid or current.st_gid != instance.vm_gid
+                        or stat.S_IMODE(current.st_mode) != stat.S_IMODE(info.st_mode)
+                        or current.st_nlink != 1):
+                    raise Refused("profile workspace socket changed during stale cleanup")
+                if pid_info is not None:
+                    if pid_fd is None:
+                        raise Refused(
+                            "profile workspace pid-file descriptor disappeared during stale cleanup")
+                    try:
+                        current_pid = os.stat(
+                            pid_name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        current_pid = None
+                    if (current_pid is None
+                            or (current_pid.st_dev, current_pid.st_ino)
+                            != (pid_info.st_dev, pid_info.st_ino)
+                            or not stat.S_ISREG(current_pid.st_mode)
+                            or current_pid.st_uid != owner.pw_uid
+                            or current_pid.st_gid != instance.vm_gid
+                            or stat.S_IMODE(current_pid.st_mode) != 0o600
+                            or current_pid.st_nlink != 1
+                            or os.pread(pid_fd, 65, 0) != pid_payload):
+                        raise Refused(
+                            "profile workspace pid file changed before stale socket cleanup")
+                os.unlink(path.name, dir_fd=directory_fd)
+
+        if pid_fd is not None and pid_info is not None:
+            try:
+                current = os.stat(pid_name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                if ((current.st_dev, current.st_ino) != (pid_info.st_dev, pid_info.st_ino)
+                        or not stat.S_ISREG(current.st_mode)
+                        or current.st_uid != owner.pw_uid or current.st_gid != instance.vm_gid
+                        or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
+                    raise Refused("profile workspace pid file changed during stale cleanup")
+                if os.pread(pid_fd, 65, 0) != pid_payload:
+                    raise Refused("profile workspace pid-file content changed during stale cleanup")
+                os.unlink(pid_name, dir_fd=directory_fd)
+    finally:
+        if pid_fd is not None:
+            os.close(pid_fd)
+        os.close(directory_fd)
+
+
+def _cleanup_qmp_socket(instance) -> None:
+    """Remove only a proven stale profile QMP socket after every unit stopped."""
+    vm_user = pwd.getpwnam(instance.vm_user)
+    _safe_root_dir(instance.qmp_runtime, uid=vm_user.pw_uid,
+                   gid=vm_user.pw_gid, mode=0o700)
+    path = instance.qmp_socket
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != vm_user.pw_uid or info.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(info.st_mode) not in (0o600, 0o700) or info.st_nlink != 1):
+        raise Refused("preserving unexpected profile QMP socket evidence")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(path))
+    except OSError as error:
+        if error.errno == errno.ENOENT:
+            return
+        if error.errno != errno.ECONNREFUSED:
+            raise Refused("profile QMP socket is not provably stale") from error
+    else:
+        raise Refused("preserving live profile QMP socket evidence")
+    finally:
+        probe.close()
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+            or not stat.S_ISSOCK(current.st_mode) or current.st_uid != vm_user.pw_uid
+            or current.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(current.st_mode) not in (0o600, 0o700)):
+        raise Refused("profile QMP socket changed during stale cleanup")
+    os.unlink(path)
+
+
+def _cleanup_metrics_socket(instance) -> None:
+    """Remove only a proven stale per-profile host-metrics Unix socket."""
+    vm_user = pwd.getpwnam(instance.vm_user)
+    _safe_root_dir(instance.qmp_runtime, uid=vm_user.pw_uid,
+                   gid=vm_user.pw_gid, mode=0o700)
+    path = instance.metrics_socket
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != vm_user.pw_uid or info.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise Refused("preserving unexpected profile metrics socket evidence")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(path))
+    except OSError as error:
+        if error.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+            raise Refused("profile metrics socket is not provably stale") from error
+    else:
+        raise Refused("preserving live profile metrics socket evidence")
+    finally:
+        probe.close()
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+            or not stat.S_ISSOCK(current.st_mode) or current.st_uid != vm_user.pw_uid
+            or current.st_gid != vm_user.pw_gid
+            or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1):
+        raise Refused("profile metrics socket changed during stale cleanup")
+    os.unlink(path)
+
+
+def _service_proxy(name: str) -> None:
+    if os.geteuid() != 0:
+        raise Refused("profile proxy service entrypoint must be invoked by its fixed systemd unit")
+    maintenance_fd = _take_maintenance_lock(exclusive=False)
+    code_lock_fd = None
+    sha_lock_fd = None
+    try:
+        code_lock_fd = _take_code_lock()
+        _core_mapping, mapping, instance = _load_profile(name, verify_runtime=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile runtime no longer matches its installed manifest")
+        _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
+        if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
+            raise Refused("profile proxy start is blocked by an incomplete fixed-code update")
+        _ensure_runtime_dirs(instance)
+        port_file = instance.proxy_port_file
+        proxy_user = pwd.getpwnam(instance.proxy_user)
+        proxy_path = _lib_path("proxy.py", instance)
+        _check_protected_ancestry(proxy_path.parent)
+        _require_regular(proxy_path, uid=0, gid=0, mode=0o644)
+        # The proxy keeps both the shared maintenance and per-SHA leases after
+        # dropping privileges; only the root-opened descriptors are inherited.
+        os.set_inheritable(code_lock_fd, True)
+        os.set_inheritable(sha_lock_fd, True)
+        os.set_inheritable(maintenance_fd, True)
+        _drop_privileges(proxy_user, [])
+        if port_file.exists() or port_file.is_symlink():
+            raise Refused("preserving pre-existing profile proxy port-file evidence")
+        os.environ.clear()
+        os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
+                           "LANG": "C", "LC_ALL": "C"})
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", str(proxy_path),
+                                       "--port-file", str(port_file),
+                                       "--port", str(instance.proxy_port)])
+    except BaseException:
+        if code_lock_fd is not None:
+            os.close(code_lock_fd)
+        if sha_lock_fd is not None:
+            os.close(sha_lock_fd)
+        os.close(maintenance_fd)
+        raise
+
+
+def _service_proxy_ready(name: str) -> None:
+    """Gate the profile proxy unit on its private marker and live listener."""
+    if os.geteuid() != 0:
+        raise Refused("profile proxy readiness entrypoint must be invoked by its fixed systemd unit")
+    _core_mapping, mapping, instance = _load_profile(name, verify_runtime=False)
+    _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
+    if CODE_MARKER.exists() or CODE_MARKER.is_symlink():
+        raise Refused("profile proxy readiness is blocked by an incomplete fixed-code update")
+    proxy_user = pwd.getpwnam(instance.proxy_user)
+    _safe_root_dir(instance.proxy_runtime, uid=proxy_user.pw_uid,
+                   gid=proxy_user.pw_gid, mode=0o700)
+    with _system_vm_lease(instance, mapping) as lifecycle:
+        _drop_privileges(proxy_user, [])
+        _wait_proxy_ready(instance, lifecycle)
+
+
+def _systemd_state(unit: str) -> str:
+    result = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+    if result.returncode:
+        raise Refused("could not verify named profile systemd state")
+    state = result.stdout.strip()
+    if state not in ("inactive", "failed", "active", "activating", "deactivating", "reloading"):
+        raise Refused("named profile systemd state is ambiguous")
+    return state
+
+
+PROFILE_UNIT_ROLES = ("vm", "proxy", "workspace", "metrics")
+SINGLETON_UNITS = (
+    "little-mester-vm.service", "little-mester-vm-proxy.service",
+    "little-mester-vm-workspace.service", "little-mester-vm-metrics.service",
+)
+SINGLETON_GUARDS = {
+    "little-mester-vm.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-proxy.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-proxy.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-workspace.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-workspace.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-metrics.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"),
+}
+
+
+def _rename_noreplace(source_fd: int, source_name: str,
+                       target_fd: int, target_name: str) -> None:
+    """Atomically move one journal-owned leaf without replacing existing evidence."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise Refused("safe no-replace rename is unavailable on this host") from error
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    result = renameat2(source_fd, os.fsencode(source_name),
+                       target_fd, os.fsencode(target_name), 1)
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise Refused(f"profile reset could not safely move an artifact (errno={error_number})")
+
+
+def _profile_unit_names(instance) -> tuple[str, ...]:
+    return tuple(getattr(instance, f"{role}_unit") for role in PROFILE_UNIT_ROLES)
+
+
+def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
+    """Stop the derived profile unit graph without importing runtime code."""
+    units = _profile_unit_names(instance)
+    if (type(timeout) not in (int, float) or not 0 < timeout <= 120
+            or len(units) != 4):
+        raise Refused("profile systemd shutdown bounds are invalid")
+    prefix = instance.vm_unit.removesuffix(".service")
+    if (not re.fullmatch(r"little-mester-vm-profile-[0-9a-f]{12}", prefix)
+            or units != (prefix + ".service", prefix + "-proxy.service",
+                         prefix + "-workspace.service", prefix + "-metrics.service")):
+        raise Refused("profile systemd shutdown unit set is not its fixed dependency graph")
+    deadline = time.monotonic() + timeout
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "stop", *units],
+            stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as error:
+        raise Refused("systemd did not complete the full profile stop transaction") from error
+    for unit in units:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("profile stop postconditions exceeded the fixed deadline")
+        state_result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+             "--property=ActiveState", "--property=MainPID", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=min(5, remaining), check=False)
+        state: dict[str, str] = {}
+        for line in state_result.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key in state:
+                raise Refused("systemd returned duplicate profile stop properties")
+            state[key] = value
+        if (state_result.returncode or state.get("LoadState") != "loaded"
+                or state.get("ActiveState") not in ("inactive", "failed")
+                or state.get("MainPID") != "0"):
+            raise Refused(f"systemd stop transaction did not stop all profile services: {unit}")
+    return result.returncode
+
+
+def _require_profile_units_stopped(instance) -> None:
+    units = _profile_unit_names(instance)
+    for unit in units:
+        try:
+            _systemd_removal_state(unit, missing_authorized=False)
+        except Refused as error:
+            raise Refused(f"profile reset requires known inactive, unmasked units ({unit})") from error
+    _check_profile_jobs(units)
+    _assert_profile_ports_unbound(instance)
+
+
+def _reset_artifact_specs(mapping: dict, instance) -> list[dict]:
+    artifacts = mapping["provisioning"]["artifacts"]
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    vm_uid, vm_gid = instance.vm_uid, instance.vm_gid
+    return [
+        {"key": "disk", "path": instance.disk, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["disk"], "disk": True,
+         "base_path": str(instance.base_path)},
+        {"key": "seed", "path": instance.seed, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["seed"]},
+        {"key": "host-private", "path": instance.host_key, "uid": vm_uid, "gid": vm_gid,
+         "mode": 0o600, "record": artifacts["host_private"]},
+        {"key": "host-public", "path": pathlib.Path(str(instance.host_key) + ".pub"),
+         "uid": vm_uid, "gid": vm_gid, "mode": 0o644, "record": artifacts["host_public"]},
+        {"key": "client-private", "path": instance.control_key,
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
+         "record": artifacts["client_private"]},
+        {"key": "client-public", "path": pathlib.Path(str(instance.control_key) + ".pub"),
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o644,
+         "record": artifacts["client_public"]},
+        {"key": "known-hosts", "path": instance.known_hosts,
+         "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
+         "record": artifacts["known_hosts"]},
+    ]
+
+
+def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_result:
+    flags = os.O_RDWR if spec.get("disk") else os.O_RDONLY
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"profile reset artifact is unavailable: {spec['key']}") from error
+    try:
+        info = os.fstat(fd)
+        record = spec["record"]
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != spec["uid"]
+                or info.st_gid != spec["gid"] or stat.S_IMODE(info.st_mode) != spec["mode"]
+                or info.st_nlink != 1 or (info.st_dev, info.st_ino)
+                != (record["device"], record["inode"])):
+            raise Refused(f"profile reset artifact identity changed: {spec['key']}")
+        if spec.get("disk"):
+            try:
+                observed = core.inspect_profile_overlay_fd(
+                    fd, expected_base=str(spec["base_path"]),
+                    expected_identity=(record["device"], record["inode"]),
+                    expected_uid=spec["uid"])
+            except core.Refused as error:
+                raise Refused("profile reset disk overlay is malformed or unsafe") from error
+            if (observed["virtual_size"] != record["virtual_size"]
+                    or observed["allocated_bytes"] != record["allocated_bytes"]):
+                raise Refused("profile reset disk geometry/allocation differs from its protected mapping")
+        elif "sha256" in record and _sha256_fd(fd) != record["sha256"]:
+            raise Refused(f"profile reset artifact digest changed: {spec['key']}")
+        return info
+    finally:
+        os.close(fd)
+
+
+def _profile_mapping_update(core, mapping: dict) -> dict:
+    path = MAPPING_ROOT / mapping["name"] / "profile.json"
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise Refused("profile mapping disappeared during a lifecycle transaction") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1):
+        raise Refused("profile mapping identity is unsafe during a lifecycle transaction")
+    core.atomic_write_mapping(path, mapping, expected_existing=(info.st_dev, info.st_ino))
+    return mapping
+
+
+def _reset_profile_mapping_update(core, mapping: dict) -> dict:
+    # Kept as a narrow compatibility name for reset/reprovision callers/tests.
+    return _profile_mapping_update(core, mapping)
+
+
+def _reset_phase(mapping: dict, phase: str) -> dict:
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = phase
+    return updated
+
+
+def _confirm_profile_reset(name: str) -> None:
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError as error:
+        raise Refused("profile reset requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            raise Refused("profile reset requires an interactive controlling terminal")
+        prompt = ("This resets the named profile's disk, seed, and SSH identities; "
+                  "workspace, runtime, base, allocation, and service identity are retained.\n"
+                  f"Type reset {name} to confirm: ").encode("ascii")
+        os.write(tty_fd, prompt)
+        answer = bytearray()
+        while len(answer) <= 64:
+            chunk = os.read(tty_fd, 1)
+            if not chunk or chunk == b"\n":
+                break
+            answer.extend(chunk)
+        if bytes(answer) != f"reset {name}".encode("ascii"):
+            raise Refused("profile reset was not confirmed")
+    finally:
+        os.close(tty_fd)
+
+
+def _confirm_profile_remove(name: str) -> None:
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError as error:
+        raise Refused("profile removal requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            raise Refused("profile removal requires an interactive controlling terminal")
+        prompt = ("This permanently removes this profile's units, private state, and service accounts; "
+                  "workspace, installed runtimes, and the shared base are retained.\n"
+                  f"Type remove {name} to confirm: ").encode("ascii")
+        os.write(tty_fd, prompt)
+        answer = bytearray()
+        while len(answer) <= 64:
+            chunk = os.read(tty_fd, 1)
+            if not chunk or chunk == b"\n":
+                break
+            answer.extend(chunk)
+        if bytes(answer) != f"remove {name}".encode("ascii"):
+            raise Refused("profile removal was not confirmed")
+    finally:
+        os.close(tty_fd)
+
+
+def _reset_profile(name: str, caller_uid: int) -> None:
+    core = _core()
+    try:
+        mapping, instance = core.load_mapping(
+            name, expected_owner_uid=caller_uid, require_ready=False)
+    except (core.Refused, OSError) as error:
+        raise Refused("profile metadata is unavailable or invalid") from error
+    if mapping["state"] == "unprovisioned":
+        print(f"Named profile {name} is already unprovisioned; persistent configuration was retained.")
+        return
+    if mapping["state"] not in ("ready", "resetting"):
+        raise Refused("profile reset cannot start during another lifecycle transaction")
+    if mapping["state"] == "resetting" and mapping["transaction"]["operation"] != "reset":
+        raise Refused("profile reset found a foreign lifecycle transaction")
+    _reset_profile_verified(core, mapping, instance)
+
+
+def _reset_profile_verified(core, mapping: dict, instance) -> None:
+    _require_profile_units_stopped(instance)
+    _verify_profile_accounts(mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+    expected_dropin = (None if mapping["workspace"] is None
+                       else _expected_workspace_dropin(instance))
+    _verify_workspace_dropin(instance, expected_dropin)
+    _verify_reset_layout(mapping, instance)
+    _confirm_profile_reset(mapping["name"])
+    specs = _reset_artifact_specs(mapping, instance)
+    if mapping["state"] == "ready":
+        for spec in specs:
+            _verify_reset_artifact(
+                spec["path"], {**spec, "base_path": instance.base_path}, core)
+        updated = json.loads(json.dumps(mapping))
+        transaction_id = str(uuid.uuid4())
+        updated["state"] = "resetting"
+        updated["transaction"] = {
+            "schema_version": 2, "operation": "reset", "transaction_id": transaction_id,
+            "phase": "prepared", "generation": mapping["provisioning"]["generation"],
+        }
+        mapping = _reset_profile_mapping_update(core, updated)
+    transaction_id = mapping["transaction"]["transaction_id"]
+    stage = instance.state_root / f".reset-{transaction_id}"
+    if not stage.exists() and not stage.is_symlink():
+        _mkdir(stage, mode=0o700)
+        _fsync_directory(instance.state_root)
+    else:
+        _safe_root_dir(stage, mode=0o700)
+    _resume_profile_reset(core, mapping, instance, specs, stage)
+
+
+def _fsync_directory(path: pathlib.Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_profile_accounts(mapping: dict, *, allow_blank_marker: bool = False) -> None:
+    for role in _profile_account_roles(mapping):
+        record = mapping["accounts"][role]
+        expected_home = (str(STATE_ROOT / mapping["name"] / "vm")
+                         if role == "vm" else "/var/empty")
+        _verify_profile_account_identity(
+            record["name"], record["uid"], record["gid"], expected_home,
+            _profile_account_marker(mapping["owner_uid"], mapping["name"], role),
+            allow_blank_marker=allow_blank_marker)
+
+
+def _profile_account_roles(mapping: dict) -> tuple[str, ...]:
+    """Keep pre-workspace-account v2 profiles readable/removable without migration."""
+    accounts = mapping.get("accounts")
+    if not isinstance(accounts, dict) or set(accounts) not in (
+            {"vm", "proxy"}, {"vm", "proxy", "workspace"}):
+        raise Refused("profile account inventory is malformed")
+    return tuple(role for role in ("vm", "proxy", "workspace") if role in accounts)
+
+
+def _require_recorded_workspace_account(mapping: dict) -> None:
+    if "workspace" not in _profile_account_roles(mapping):
+        raise Refused(
+            "legacy profile has no recorded workspace service identity; "
+            "workspace start/reassignment is disabled without migrating its mapping")
+
+
+def _verify_reset_layout(mapping: dict, instance) -> None:
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.state_root, mode=0o711)
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    expected_vm = {instance.disk.name, instance.seed.name, instance.host_key.name,
+                   pathlib.Path(str(instance.host_key) + ".pub").name}
+    expected_client = {instance.control_key.name,
+                       pathlib.Path(str(instance.control_key) + ".pub").name,
+                       instance.known_hosts.name}
+    try:
+        actual_vm = set(os.listdir(instance.vm_state))
+        actual_client = set(os.listdir(instance.client_state))
+    except OSError as error:
+        raise Refused("profile persistent artifact directories cannot be inspected") from error
+    if mapping["state"] == "ready":
+        valid = actual_vm == expected_vm and actual_client == expected_client
+    else:
+        valid = actual_vm <= expected_vm and actual_client <= expected_client
+    if not valid:
+        raise Refused("profile persistent state contains unknown reset artifacts")
+    expected_root = {"vm", "client"}
+    if mapping["state"] == "resetting":
+        stage_name = f".reset-{mapping['transaction']['transaction_id']}"
+        expected_with_stage = expected_root | {stage_name}
+    else:
+        expected_with_stage = expected_root
+    try:
+        root_entries = set(os.listdir(instance.state_root))
+    except OSError as error:
+        raise Refused("profile state root cannot be safely enumerated") from error
+    if root_entries not in (expected_root, expected_with_stage):
+        raise Refused("profile state root contains unknown persistent objects")
+
+
+def _resume_profile_reset(core, mapping: dict, instance, specs: list[dict],
+                          stage: pathlib.Path) -> None:
+    keys = tuple(spec["key"] for spec in specs)
+    phase = mapping["transaction"]["phase"]
+    if phase not in ({"prepared", "retiring", "finished"}
+                     | {f"{prefix}-{key}" for prefix in ("moving", "moved", "retire", "retired")
+                        for key in keys}):
+        raise Refused("profile reset journal phase is unsupported")
+    try:
+        stage_entries = set(os.listdir(stage))
+    except FileNotFoundError:
+        if phase != "finished":
+            raise Refused("profile reset journal stage disappeared before completion")
+        stage_entries = set()
+    except OSError as error:
+        raise Refused("profile reset journal stage cannot be inspected") from error
+    if not stage_entries <= set(keys):
+        raise Refused("profile reset journal stage contains unknown files")
+
+    retiring = phase in ("retiring", "finished") or phase.startswith(("retire-", "retired-"))
+    if not retiring:
+        for spec in specs:
+            source = spec["path"]
+            staged = stage / spec["key"]
+            source_exists = source.exists() or source.is_symlink()
+            staged_exists = staged.exists() or staged.is_symlink()
+            if source_exists and staged_exists:
+                raise Refused("profile reset found duplicate source and staged artifacts")
+            candidate = source if source_exists else staged
+            if not source_exists and not staged_exists:
+                raise Refused(f"profile reset lost an authorized artifact: {spec['key']}")
+            _verify_reset_artifact(
+                candidate, {**spec, "base_path": instance.base_path}, core)
+            if source_exists:
+                mapping = _reset_profile_mapping_update(
+                    core, _reset_phase(mapping, f"moving-{spec['key']}"))
+                source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC)
+                stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    _rename_noreplace(source_fd, source.name, stage_fd, spec["key"])
+                    os.fsync(source_fd)
+                    os.fsync(stage_fd)
+                    # The source directories are owned by the profile users.
+                    # Revalidate the object after the atomic move before any
+                    # later retirement so a concurrent replacement is retained.
+                    _verify_reset_artifact(
+                        stage / spec["key"],
+                        {**spec, "base_path": instance.base_path}, core)
+                finally:
+                    os.close(source_fd)
+                    os.close(stage_fd)
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"moved-{spec['key']}"))
+        mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "retiring"))
+        phase = "retiring"
+    else:
+        for spec in specs:
+            source = spec["path"]
+            if source.exists() or source.is_symlink():
+                raise Refused("profile reset found a live artifact after retirement began")
+
+    phase = mapping["transaction"]["phase"]
+    if phase == "finished":
+        completed = len(specs)
+        current = None
+    elif phase == "retiring":
+        completed = 0
+        current = None
+    else:
+        prefix, key = phase.split("-", 1)
+        if prefix == "retire":
+            completed, current = keys.index(key), key
+        else:
+            completed, current = keys.index(key) + 1, None
+    for index, spec in enumerate(specs):
+        staged = stage / spec["key"]
+        exists = staged.exists() or staged.is_symlink()
+        if index < completed:
+            if exists:
+                raise Refused("profile reset journal retained an already retired artifact")
+            continue
+        if index > completed and not exists:
+            raise Refused("profile reset journal lost a not-yet-retired artifact")
+        if index == completed and current is None and not exists:
+            raise Refused("profile reset journal lost its next artifact")
+        if exists:
+            _verify_reset_artifact(
+                staged, {**spec, "base_path": instance.base_path}, core)
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"retire-{spec['key']}"))
+            parent_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                current_info = os.stat(spec["key"], dir_fd=parent_fd, follow_symlinks=False)
+                expected_info = os.lstat(staged)
+                if ((current_info.st_dev, current_info.st_ino)
+                        != (expected_info.st_dev, expected_info.st_ino)):
+                    raise Refused("profile reset artifact changed before retirement")
+                os.unlink(spec["key"], dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        mapping = _reset_profile_mapping_update(
+            core, _reset_phase(mapping, f"retired-{spec['key']}"))
+    mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "finished"))
+    try:
+        os.rmdir(stage)
+        _fsync_directory(instance.state_root)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise Refused("profile reset could not retire its empty journal stage") from error
+    updated = json.loads(json.dumps(mapping))
+    updated["state"] = "unprovisioned"
+    updated["transaction"] = None
+    updated["provisioning"] = None
+    _reset_profile_mapping_update(core, updated)
+    print(f"Named profile {mapping['name']} is unprovisioned; workspace and runtime were retained.")
+
+
+def _profile_provisioning_specs(mapping: dict, instance) -> list[dict]:
+    if mapping["provisioning"] is None:
+        raise Refused("profile reprovision journal has no artifact identity record")
+    return _reset_artifact_specs(mapping, instance)
+
+
+def _remove_phase(mapping: dict, phase: str) -> dict:
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = phase
+    return updated
+
+
+def _remove_phase_order(mapping: dict, instance, specs: list[dict]) -> list[str]:
+    phases = ["prepared"]
+    for role in PROFILE_UNIT_ROLES:
+        phases.extend((f"unit-removing-{role}", f"unit-removed-{role}"))
+    if mapping["workspace"] is not None:
+        phases.extend(("dropin-removing", "dropin-removed"))
+    phases.extend(("units-reloading", "units-removed", "runtime-removing", "runtime-removed",
+                   "state-stage-creating", "state-stage-ready"))
+    for spec in specs:
+        key = spec["key"]
+        phases.extend((f"state-moving-{key}", f"state-moved-{key}",
+                       f"state-retiring-{key}", f"state-retired-{key}"))
+    phases.extend(("state-directories-removing", "state-removed"))
+    for role in _profile_account_roles(mapping):
+        phases.extend((f"account-marking-{role}", f"account-marked-{role}",
+                       f"account-removing-{role}-user", f"account-removed-{role}-user",
+                       f"account-removing-{role}-group", f"account-removed-{role}-group"))
+    phases.append("accounts-removed")
+    return phases
+
+
+def _remove_run_step(core, mapping: dict, order: list[str], before: str, after: str,
+                     action) -> dict:
+    phase = mapping["transaction"]["phase"]
+    try:
+        current_index = order.index(phase)
+        before_index, after_index = order.index(before), order.index(after)
+    except ValueError as error:
+        raise Refused("profile removal journal contains an unsupported phase") from error
+    if after_index != before_index + 1:
+        raise AssertionError("profile removal step phases must be adjacent")
+    if current_index >= after_index:
+        return mapping
+    if current_index < before_index:
+        if current_index != before_index - 1:
+            raise Refused("profile removal journal skipped a durable phase")
+        mapping = _profile_mapping_update(core, _remove_phase(mapping, before))
+    elif current_index != before_index:
+        raise Refused("profile removal journal phase is out of order")
+    action()
+    return _profile_mapping_update(core, _remove_phase(mapping, after))
+
+
+def _capture_remove_file_identity(path: pathlib.Path, *, expected: bytes,
+                                  allow_absent: bool = False) -> dict | None:
+    parent = path.parent
+    _check_protected_ancestry(parent)
+    _require_same_mount(path, parent, label=path.name)
+    try:
+        parent_fd = _open_directory_nofollow(parent)
+    except FileNotFoundError:
+        if allow_absent:
+            return None
+        raise Refused(f"profile-owned file directory is absent: {path.parent.name}")
+    except OSError as error:
+        raise Refused("profile-owned configuration directory is unsafe") from error
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=parent_fd)
+        except FileNotFoundError:
+            if allow_absent:
+                return None
+            raise Refused(f"profile-owned file is unexpectedly absent: {path.name}")
+        except OSError as error:
+            raise Refused(f"profile-owned file has an unsafe type: {path.name}") from error
+        try:
+            info = os.fstat(fd)
+            digest = hashlib.sha256()
+            actual = bytearray()
+            while block := os.read(fd, 65536):
+                actual.extend(block)
+                digest.update(block)
+                if len(actual) > 1024 * 1024:
+                    raise Refused("profile-owned unit file exceeds its fixed bound")
+            current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                    or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or bytes(actual) != expected):
+                raise Refused(f"preserving foreign or changed profile-owned file: {path.name}")
+            return {"device": info.st_dev, "inode": info.st_ino, "sha256": digest.hexdigest()}
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _capture_profile_unit_files(mapping: dict, instance, *, empty_install: bool) -> dict:
+    identities = {}
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for role in PROFILE_UNIT_ROLES:
+        identities[role] = _capture_remove_file_identity(
+            unit_root / getattr(instance, f"{role}_unit"),
+            expected=_expected_unit_text(instance, role=role), allow_absent=empty_install)
+        if empty_install and identities[role] is not None:
+            raise Refused("fresh profile install has an unjournaled generated unit file")
+    dropin = instance.workspace_dropin
+    if mapping["workspace"] is None:
+        if dropin.exists() or dropin.is_symlink() or dropin.parent.exists() or dropin.parent.is_symlink():
+            raise Refused("unassigned profile has unexpected workspace unit configuration")
+        identities["workspace_dropin"] = None
+    else:
+        identities["workspace_dropin"] = _capture_remove_file_identity(
+            dropin, expected=_expected_workspace_dropin(instance), allow_absent=empty_install)
+        if identities["workspace_dropin"] is None:
+            raise Refused("assigned profile workspace drop-in is unexpectedly absent")
+    return identities
+
+
+def _remove_unlink_exact(path: pathlib.Path, *, expected: bytes, identity: dict | None,
+                         allow_absent: bool) -> None:
+    parent = path.parent
+    _check_protected_ancestry(parent)
+    _require_same_mount(path, parent, label=path.name)
+    try:
+        parent_fd = _open_directory_nofollow(parent)
+    except OSError as error:
+        if allow_absent and isinstance(error, FileNotFoundError):
+            return
+        raise Refused("profile-owned configuration directory is unavailable") from error
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=parent_fd)
+        except FileNotFoundError:
+            if allow_absent:
+                return
+            raise Refused(f"profile-owned file is unexpectedly absent: {path.name}")
+        except OSError as error:
+            raise Refused(f"profile-owned file has an unsafe type: {path.name}") from error
+        try:
+            info = os.fstat(fd)
+            if identity is None:
+                raise Refused(f"preserving unexpected profile-owned file: {path.name}")
+            actual = bytearray()
+            while block := os.read(fd, 65536):
+                actual.extend(block)
+                if len(actual) > 1024 * 1024:
+                    raise Refused("profile-owned unit file exceeds its fixed bound")
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"])
+                    or hashlib.sha256(actual).hexdigest() != identity["sha256"]
+                    or bytes(actual) != expected):
+                raise Refused(f"preserving foreign or changed profile-owned file: {path.name}")
+            current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused(f"profile-owned file changed before removal: {path.name}")
+            os.unlink(path.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _remove_unit_file(instance, role: str, *, identity: dict | None,
+                      allow_absent: bool) -> None:
+    unit = getattr(instance, f"{role}_unit")
+    _remove_unlink_exact(pathlib.Path("/etc/systemd/system") / unit,
+                         expected=_expected_unit_text(instance, role=role),
+                         identity=identity,
+                         allow_absent=allow_absent)
+
+
+def _remove_workspace_dropin(instance, mapping: dict, *, identity: dict | None,
+                             allow_absent: bool) -> None:
+    path = instance.workspace_dropin
+    expected = _expected_workspace_dropin(instance)
+    if mapping["workspace"] is None:
+        if path.exists() or path.is_symlink() or path.parent.exists() or path.parent.is_symlink():
+            raise Refused("unassigned profile has unexpected workspace unit configuration")
+        return
+    if path.exists() or path.is_symlink():
+        _remove_unlink_exact(path, expected=expected, identity=identity,
+                             allow_absent=allow_absent)
+    elif not allow_absent:
+        raise Refused("profile workspace drop-in disappeared before removal intent")
+    if path.parent.exists() or path.parent.is_symlink():
+        _require_same_mount(path.parent, path.parent.parent, label=path.parent.name)
+        _safe_root_dir(path.parent, mode=0o755)
+        try:
+            entries = os.listdir(path.parent)
+        except OSError as error:
+            raise Refused("profile workspace unit directory cannot be enumerated") from error
+        if entries:
+            raise Refused("preserving unexpected workspace unit drop-in files")
+        os.rmdir(path.parent)
+        _fsync_directory(path.parent.parent)
+
+
+def _check_profile_jobs(units: tuple[str, ...]) -> None:
+    _check_unit_jobs(units, action="profile removal")
+
+
+def _check_unit_jobs(units: tuple[str, ...], *, action: str) -> None:
+    jobs = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if jobs.returncode:
+        raise Refused(f"cannot verify systemd jobs during {action}")
+    busy = sorted({unit for unit in units
+                   if any(unit in line.split() for line in jobs.stdout.splitlines())})
+    if busy:
+        raise Refused(f"{action} blocked by pending systemd jobs: {', '.join(busy)}")
+
+
+def _unit_has_pending_job(unit: str) -> bool:
+    jobs = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if jobs.returncode:
+        raise Refused("cannot verify pending systemd jobs during profile start handoff")
+    return any(unit in line.split() for line in jobs.stdout.splitlines())
+
+
+def _wait_profile_start_handoff(unit: str) -> tuple[str, bool]:
+    deadline = time.monotonic() + 10.0
+    while True:
+        state = _systemd_state(unit)
+        pending = _unit_has_pending_job(unit)
+        if state in ("active", "activating", "failed"):
+            return state, pending
+        if state == "inactive" and not pending:
+            return state, False
+        if time.monotonic() >= deadline:
+            return state, pending
+        time.sleep(0.05)
+
+
+def _systemd_removal_state(unit: str, *, missing_authorized: bool) -> None:
+    values = _query_systemd_unit(unit)
+    load_state = values.get("LoadState")
+    if load_state == "not-found":
+        if not missing_authorized:
+            raise Refused(f"profile unit was absent before its durable removal intent ({unit})")
+        _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+        return
+    if (load_state != "loaded" or values.get("ActiveState") != "inactive"
+            or values.get("MainPID") != "0"):
+        raise Refused(f"profile unit remains active, transitioning, or ambiguous ({unit})")
+    cgroup = values.get("ControlGroup", "")
+    if cgroup:
+        _require_empty_cgroup_tree(cgroup, unit=unit)
+
+
+def _query_systemd_unit(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        raise Refused(f"could not verify profile unit state ({unit})")
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in values:
+            raise Refused(f"profile unit state response is malformed ({unit})")
+        values[key] = value
+    if set(values) != {"LoadState", "ActiveState", "MainPID", "ControlGroup"}:
+        raise Refused(f"profile unit state response is incomplete ({unit})")
+    return values
+
+
+def _systemd_unit_absent(unit: str) -> None:
+    values = _query_systemd_unit(unit)
+    if values["LoadState"] != "not-found":
+        raise Refused(f"profile unit remains installed or is masked after removal ({unit})")
+    _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+
+
+def _profile_cgroup_cap_bytes(instance) -> int:
+    return (instance.memory_mib + PROFILE_CGROUP_OVERHEAD_MIB) * 1024 * 1024
+
+
+def _host_memory_bytes() -> tuple[int, int]:
+    try:
+        payload = pathlib.Path("/proc/meminfo").read_text(encoding="ascii")
+    except OSError as error:
+        raise Refused("host memory availability is unavailable for profile admission") from error
+    if len(payload) > 1024 * 1024:
+        raise Refused("host memory report exceeds its fixed profile-admission bound")
+    values: dict[str, int] = {}
+    for line in payload.splitlines():
+        key, separator, rest = line.partition(":")
+        if key not in ("MemTotal", "MemAvailable"):
+            continue
+        match = re.fullmatch(r"\s*([0-9]+)\s+kB\s*", rest)
+        if not separator or match is None or key in values:
+            raise Refused("host MemTotal/MemAvailable report is malformed")
+        kib = int(match.group(1))
+        if not 0 < kib <= 2**63 // 1024:
+            raise Refused("host MemTotal/MemAvailable value is outside its fixed range")
+        values[key] = kib * 1024
+    if set(values) != {"MemTotal", "MemAvailable"} or values["MemAvailable"] > values["MemTotal"]:
+        raise Refused("host MemTotal/MemAvailable data is missing or ambiguous")
+    return values["MemTotal"], values["MemAvailable"]
+
+
+def _open_cgroup_directory(cgroup: str, *, unit: str) -> int | None:
+    parsed = pathlib.PurePosixPath(cgroup)
+    if (not parsed.is_absolute() or ".." in parsed.parts
+            or any(part in ("", ".") for part in parsed.parts[1:])):
+        raise Refused(f"profile unit has an invalid memory cgroup ({unit})")
+    try:
+        current_fd = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY
+                             | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("host cgroup v2 hierarchy is unavailable") from error
+    try:
+        for component in parsed.parts[1:]:
+            try:
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                  | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                raise Refused(f"profile memory cgroup path is unsafe ({unit})") from error
+            os.close(current_fd)
+            current_fd = next_fd
+        result = current_fd
+        current_fd = -1
+        return result
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
+def _read_cgroup_integer(directory_fd: int, filename: str, *, unit: str) -> int:
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=directory_fd)
+    except OSError as error:
+        raise Refused(f"profile memory cgroup data is unavailable ({unit})") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused(f"profile memory cgroup data has an unsafe type ({unit})")
+        payload = os.read(fd, 129)
+        if len(payload) > 128:
+            raise Refused(f"profile memory cgroup data exceeds its bound ({unit})")
+    finally:
+        os.close(fd)
+    match = re.fullmatch(rb"([0-9]+)\n?", payload)
+    if match is None:
+        raise Refused(f"profile memory cgroup data is malformed ({unit})")
+    value = int(match.group(1))
+    if not 0 <= value <= 2**63 - 1:
+        raise Refused(f"profile memory cgroup value is outside its fixed range ({unit})")
+    return value
+
+
+def _profile_cgroup_memory(instance, *, expected_cap: int,
+                           state: str) -> tuple[int, int] | None:
+    unit = instance.vm_unit
+    values = _query_systemd_unit(unit)
+    if values["LoadState"] != "loaded":
+        raise Refused(f"profile VM unit is not loaded for memory admission ({unit})")
+    if state != values["ActiveState"]:
+        raise Refused(f"profile VM state changed during memory admission ({unit})")
+    cgroup = values["ControlGroup"]
+    if not cgroup:
+        if state == "failed":
+            return None
+        if state in ("inactive", "not-found"):
+            return None
+        raise Refused(f"profile VM cgroup is unavailable during memory admission ({unit})")
+    directory_fd = _open_cgroup_directory(cgroup, unit=unit)
+    if directory_fd is None:
+        if state == "failed":
+            return None
+        raise Refused(f"profile VM cgroup disappeared during memory admission ({unit})")
+    try:
+        cap = _read_cgroup_integer(directory_fd, "memory.max", unit=unit)
+        current = _read_cgroup_integer(directory_fd, "memory.current", unit=unit)
+    finally:
+        os.close(directory_fd)
+    if cap != expected_cap:
+        raise Refused(f"profile VM cgroup cap differs from its configuration ({unit})")
+    return cap, min(current, cap)
+
+
+def _singleton_start_blockers() -> list[str]:
+    blockers: list[str] = []
+    for unit in SINGLETON_UNITS:
+        values = _query_systemd_unit(unit)
+        if values["LoadState"] not in ("loaded", "not-found"):
+            blockers.append(f"{unit} ({values['LoadState']})")
+        elif values["ActiveState"] in ("active", "activating", "deactivating", "reloading"):
+            blockers.append(f"{unit} ({values['ActiveState']})")
+    try:
+        _check_unit_jobs(SINGLETON_UNITS, action="named-profile admission")
+    except Refused as error:
+        blockers.append(str(error))
+    return blockers
+
+
+def _singleton_start_guard() -> None:
+    """Reject a fixed singleton component start while any named profile is busy."""
+    if os.geteuid() != 0:
+        raise Refused("fixed singleton start guard requires the signed root helper")
+    _verify_control_manifest(required=True)
+    maintenance_fd = _take_maintenance_lock(exclusive=False)
+    catalog_fd = None
+    admission_fd = None
+    try:
+        catalog_fd = _take_existing_profile_catalog_lock()
+        admission_fd = _take_host_admission_lock(exclusive=False)
+        core = _core()
+        mappings = _profile_catalog_mappings()
+        active: list[str] = []
+        known_units: list[str] = []
+        for name, mapping in mappings.items():
+            if mapping["state"] not in ("ready", "unprovisioned"):
+                active.append(f"{name} ({mapping['state']})")
+                continue
+            try:
+                instance = core.instance_from_mapping(mapping, require_ready=False)
+            except core.Refused as error:
+                raise Refused("profile catalog contains an invalid admission identity") from error
+            units = _profile_unit_names(instance)
+            known_units.extend(units)
+            for unit in units:
+                state = _systemd_state(unit)
+                if state in ("active", "activating", "deactivating", "reloading"):
+                    active.append(f"{name} ({unit} {state})")
+        try:
+            _check_unit_jobs(tuple(known_units), action="fixed singleton admission")
+        except Refused as error:
+            active.append(str(error))
+        if active:
+            raise Refused("fixed singleton start blocked by named profiles: "
+                          + "; ".join(sorted(set(active))))
+        print("fixed_singleton_admission=PASS", flush=True)
+    finally:
+        for fd in (admission_fd, catalog_fd, maintenance_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _admit_profile_start(core, requested_mapping: dict, requested_instance) -> None:
+    blockers = _singleton_start_blockers()
+    if blockers:
+        raise Refused("named profile start blocked by fixed singleton: " + "; ".join(blockers))
+
+    mappings = _profile_catalog_mappings()
+    known_profile_units = list(_profile_unit_names(requested_instance))
+    for profile_name, profile_mapping in mappings.items():
+        if profile_name == requested_mapping["name"]:
+            continue
+        if profile_mapping["state"] not in ("ready", "unprovisioned"):
+            raise Refused(f"profile admission blocked by incomplete profile {profile_name}")
+        profile_instance = core.instance_from_mapping(profile_mapping, require_ready=False)
+        known_profile_units.extend(_profile_unit_names(profile_instance))
+    _check_unit_jobs(tuple(known_profile_units), action="named-profile admission")
+    try:
+        mem_total, mem_available = _host_memory_bytes()
+    except Refused:
+        raise
+    requested_cap = _profile_cgroup_cap_bytes(requested_instance)
+    active_caps = 0
+    active_headroom = 0
+    active_names: list[str] = []
+    for name, mapping in mappings.items():
+        if name == requested_mapping["name"]:
+            continue
+        if mapping["state"] not in ("ready", "unprovisioned"):
+            raise Refused(f"profile admission blocked by incomplete profile {name}")
+        instance = core.instance_from_mapping(mapping, require_ready=False)
+        values = _query_systemd_unit(instance.vm_unit)
+        if values["LoadState"] != "loaded":
+            raise Refused(f"profile admission cannot verify VM unit for {name}")
+        state = values["ActiveState"]
+        if state not in ("active", "activating", "deactivating", "failed"):
+            if state not in ("inactive",):
+                raise Refused(f"profile admission found ambiguous VM state for {name}: {state}")
+            continue
+        memory = _profile_cgroup_memory(
+            instance, expected_cap=_profile_cgroup_cap_bytes(instance), state=state)
+        if memory is None:
+            continue
+        cap, current = memory
+        active_caps += cap
+        active_headroom += cap - current
+        active_names.append(name)
+
+    if active_caps + requested_cap > mem_total:
+        names = ", ".join(active_names) or "none"
+        raise Refused(
+            f"profile memory admission exceeds MemTotal; active profiles: {names}; "
+            f"requested cap: {requested_cap} bytes")
+    required = requested_cap + active_headroom + PROFILE_HOST_RESERVE_BYTES
+    if mem_available < required:
+        names = ", ".join(active_names) or "none"
+        raise Refused(
+            f"profile memory admission needs {required} available bytes but MemAvailable is "
+            f"{mem_available}; active profiles: {names}")
+
+
+def _require_empty_cgroup_tree(cgroup: str, *, unit: str) -> None:
+    parsed = pathlib.PurePosixPath(cgroup)
+    if (not parsed.is_absolute() or ".." in parsed.parts
+            or any(part in ("", ".") for part in parsed.parts[1:])):
+        raise Refused(f"profile unit has an invalid cgroup ({unit})")
+    try:
+        root_fd = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY
+                          | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(f"cannot inspect profile unit cgroup ({unit})") from error
+    current_fd = root_fd
+    opened: list[int] = []
+    try:
+        for component in parsed.parts[1:]:
+            try:
+                current_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                     | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                raise Refused(f"profile unit cgroup has an unsafe path ({unit})") from error
+            opened.append(current_fd)
+        pending = [current_fd]
+        visited = 0
+        while pending:
+            directory_fd = pending.pop()
+            visited += 1
+            if visited > 4096:
+                raise Refused(f"profile unit cgroup tree exceeds its fixed bound ({unit})")
+            try:
+                procs_fd = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW
+                                   | os.O_CLOEXEC, dir_fd=directory_fd)
+            except FileNotFoundError:
+                raise Refused(f"profile unit cgroup process list is unavailable ({unit})")
+            except OSError as error:
+                raise Refused(f"profile unit cgroup process list is unsafe ({unit})") from error
+            try:
+                pids = os.read(procs_fd, 1024 * 1024 + 1)
+            finally:
+                os.close(procs_fd)
+            if len(pids) > 1024 * 1024 or pids.strip():
+                raise Refused(f"profile unit cgroup still has processes ({unit})")
+            try:
+                names = os.listdir(directory_fd)
+            except OSError as error:
+                raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+            for name in names:
+                try:
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as error:
+                    raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+                if stat.S_ISLNK(info.st_mode):
+                    raise Refused(f"profile unit cgroup contains a symbolic link ({unit})")
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                           | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+                    except OSError as error:
+                        raise Refused(f"profile unit cgroup changed during inspection ({unit})") from error
+                    opened.append(child_fd)
+                    pending.append(child_fd)
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+        os.close(root_fd)
+
+
+def _require_removal_units_stopped(mapping: dict, instance, order: list[str]) -> None:
+    current = order.index(mapping["transaction"]["phase"])
+    for role in PROFILE_UNIT_ROLES:
+        intent = order.index(f"unit-removing-{role}")
+        unit = getattr(instance, f"{role}_unit")
+        identity = mapping["transaction"]["unit_files"][role]
+        missing_authorized = (
+            mapping["transaction"]["source_state"] == "empty-install"
+            or identity is not None and current >= intent)
+        _systemd_removal_state(unit, missing_authorized=missing_authorized)
+    _check_profile_jobs(_profile_unit_names(instance))
+    _assert_profile_ports_unbound(instance)
+
+
+def _assert_profile_ports_unbound(instance) -> None:
+    expected_ports = {instance.ssh_port, instance.proxy_port, instance.metrics_port}
+    observed: set[int] = set()
+    for table in (pathlib.Path("/proc/net/tcp"), pathlib.Path("/proc/net/tcp6")):
+        try:
+            lines = table.read_text(encoding="ascii").splitlines()
+        except OSError as error:
+            raise Refused("cannot verify profile TCP endpoint listeners") from error
+        if not lines or not lines[0].lstrip().startswith("sl"):
+            raise Refused("profile TCP endpoint table is malformed")
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 4 or ":" not in fields[1]:
+                raise Refused("profile TCP endpoint table contains a malformed row")
+            try:
+                port = int(fields[1].rsplit(":", 1)[1], 16)
+            except ValueError as error:
+                raise Refused("profile TCP endpoint table contains an invalid port") from error
+            if port in expected_ports and fields[3] == "0A":
+                observed.add(port)
+    if observed:
+        port = min(observed)
+        raise Refused(f"profile endpoint {port} still has a listening TCP socket")
+
+
+def _remove_runtime_tree(mapping: dict, instance) -> None:
+    root = RUNTIME_ROOT / instance.name
+    if not (root.exists() or root.is_symlink()):
+        return
+    _safe_root_dir(RUNTIME_ROOT, mode=0o755)
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, RUNTIME_ROOT, label=instance.name)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    vm = pwd.getpwnam(instance.vm_user)
+    proxy = pwd.getpwnam(instance.proxy_user)
+    if instance.workspace_runtime.exists():
+        _ensure_workspace_runtime_dir(instance)
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    expected = {
+        "vm": (vm.pw_uid, vm.pw_gid, 0o700),
+        "proxy": (proxy.pw_uid, proxy.pw_gid, 0o700),
+        "workspace": (0, control_gid, 0o750),
+        "readiness": (owner.pw_uid, owner.pw_gid, 0o700),
+    }
+    try:
+        children = set(os.listdir(root))
+    except OSError as error:
+        raise Refused("profile runtime directory cannot be inspected") from error
+    if not children <= set(expected):
+        raise Refused("profile runtime contains unknown directories")
+    readiness = _profile_readiness_runtime(instance)
+    for name in children:
+        uid, gid, mode = expected[name]
+        _safe_root_dir(root / name, uid=uid, gid=gid, mode=mode)
+        _require_same_mount(root / name, root, label=f"runtime/{name}")
+    for path in (instance.qmp_socket, instance.metrics_socket, instance.proxy_port_file,
+                 instance.workspace_socket, pathlib.Path(str(instance.workspace_socket) + ".pid"),
+                 readiness / "identity", readiness / "known_hosts"):
+        if path.exists() or path.is_symlink():
+            _require_same_mount(path, path.parent, label=f"runtime/{path.name}")
+
+    if instance.proxy_runtime.exists():
+        _cleanup_proxy_port_file(instance)
+    if instance.qmp_runtime.exists():
+        _cleanup_metrics_socket(instance)
+        _cleanup_qmp_socket(instance)
+    if instance.workspace_runtime.exists():
+        _cleanup_workspace_socket(instance)
+    if readiness.exists():
+        _remove_readiness_credentials(readiness, expected_uid=owner.pw_uid,
+                                      expected_gid=owner.pw_gid)
+    for name in sorted(children):
+        directory = root / name
+        try:
+            if os.listdir(directory):
+                raise Refused(f"profile runtime directory contains unrecognized state: {name}")
+            os.rmdir(directory)
+        except OSError as error:
+            raise Refused(f"profile runtime directory could not be safely removed: {name}") from error
+    try:
+        os.rmdir(root)
+        _fsync_directory(RUNTIME_ROOT)
+    except OSError as error:
+        raise Refused("profile runtime root could not be safely removed") from error
+
+
+def _remove_state_stage(mapping: dict, instance, specs: list[dict], stage: pathlib.Path) -> None:
+    expected_stage = f".remove-{mapping['transaction']['transaction_id']}"
+    if stage.name != expected_stage:
+        raise Refused("profile removal stage name differs from its journal")
+    root = instance.state_root
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, STATE_ROOT, label=instance.name)
+    vm_user = pwd.getpwnam(instance.vm_user)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _require_same_mount(instance.vm_state, root, label=f"{instance.name}/vm")
+    _require_same_mount(instance.client_state, root, label=f"{instance.name}/client")
+    if stage.exists() or stage.is_symlink():
+        _safe_root_dir(stage, mode=0o700)
+        _require_same_mount(stage, root, label=f"{instance.name}/remove-stage")
+    else:
+        raise Refused("profile removal state stage is missing")
+    if set(os.listdir(root)) - {"vm", "client", expected_stage}:
+        raise Refused("profile state root contains unknown removal objects")
+    expected_vm = {spec["path"].name for spec in specs if spec["path"].parent == instance.vm_state}
+    expected_client = {spec["path"].name for spec in specs
+                       if spec["path"].parent == instance.client_state}
+    vm_entries = set(os.listdir(instance.vm_state))
+    client_entries = set(os.listdir(instance.client_state))
+    stage_entries = set(os.listdir(stage))
+    if (not vm_entries <= expected_vm or not client_entries <= expected_client
+            or not stage_entries <= {spec["key"] for spec in specs}):
+        raise Refused("profile state contains unknown removal artifacts")
+
+
+def _remove_state_artifact_move(mapping: dict, instance, spec: dict,
+                                specs: list[dict], stage: pathlib.Path,
+                                core) -> None:
+    _remove_state_stage(mapping, instance, specs, stage)
+    source = spec["path"]
+    staged = stage / spec["key"]
+    _require_same_mount(source, source.parent, label=spec["key"])
+    source_exists = source.exists() or source.is_symlink()
+    staged_exists = staged.exists() or staged.is_symlink()
+    if source_exists and staged_exists:
+        raise Refused("profile removal found duplicate source and staged artifacts")
+    if not source_exists and not staged_exists:
+        raise Refused(f"profile removal lost an authorized artifact: {spec['key']}")
+    candidate = source if source_exists else staged
+    _verify_reset_artifact(
+        candidate, {**spec, "base_path": instance.base_path}, core)
+    if source_exists:
+        _require_same_mount(source.parent, stage, label=spec["key"])
+        source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                           | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            _rename_noreplace(source_fd, source.name, stage_fd, spec["key"])
+            os.fsync(source_fd)
+            os.fsync(stage_fd)
+        finally:
+            os.close(source_fd)
+            os.close(stage_fd)
+    _verify_reset_artifact(staged, {**spec, "base_path": instance.base_path}, core)
+
+
+def _remove_state_artifact_retire(mapping: dict, instance, spec: dict,
+                                  stage: pathlib.Path, core) -> None:
+    staged = stage / spec["key"]
+    _require_same_mount(staged, stage, label=spec["key"])
+    if not (staged.exists() or staged.is_symlink()):
+        return  # The durable state-retiring-* intent permits post-unlink recovery.
+    _verify_reset_artifact(staged, {**spec, "base_path": instance.base_path}, core)
+    parent_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = os.stat(spec["key"], dir_fd=parent_fd, follow_symlinks=False)
+        expected = os.lstat(staged)
+        if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+            raise Refused("profile removal artifact changed before retirement")
+        os.unlink(spec["key"], dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _remove_state_directories(mapping: dict, instance, stage: pathlib.Path) -> None:
+    root = instance.state_root
+    if not (root.exists() or root.is_symlink()):
+        return  # The durable state-directories-removing intent permits recovery.
+    _safe_root_dir(root, mode=0o711)
+    _require_same_mount(root, STATE_ROOT, label=instance.name)
+    for directory in (instance.client_state, instance.vm_state, stage):
+        if not (directory.exists() or directory.is_symlink()):
+            continue
+        _require_same_mount(directory, root, label=directory.name)
+        if directory == stage:
+            _safe_root_dir(directory, mode=0o700)
+        else:
+            if directory == instance.client_state:
+                uid = mapping["owner_uid"]
+                gid = pwd.getpwuid(mapping["owner_uid"]).pw_gid
+            else:
+                uid, gid = instance.vm_uid, instance.vm_gid
+            _safe_root_dir(directory, uid=uid, gid=gid, mode=0o700)
+        if os.listdir(directory):
+            raise Refused("profile state directory contains files after journaled artifact removal")
+        os.rmdir(directory)
+        _fsync_directory(root)
+    try:
+        if os.listdir(root):
+            raise Refused("profile state root contains unexpected entries during removal")
+        os.rmdir(root)
+        _fsync_directory(STATE_ROOT)
+    except FileNotFoundError:
+        pass
+
+
+def _verify_removal_account(mapping: dict, instance, role: str, *, marker_only: bool,
+                            allow_blank_marker: bool = True) -> None:
+    record = mapping["accounts"][role]
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
+    expected_home = str(instance.vm_state) if role == "vm" else "/var/empty"
+    try:
+        pwd.getpwnam(record["name"])
+    except KeyError:
+        if marker_only:
+            raise Refused(f"profile {role} account disappeared before its removal intent")
+        return
+    _verify_profile_account_identity(
+        record["name"], record["uid"], record["gid"], expected_home, marker,
+        allow_blank_marker=allow_blank_marker)
+
+
+def _mark_removal_account(mapping: dict, instance, role: str) -> None:
+    _verify_removal_account(mapping, instance, role, marker_only=True)
+    record = mapping["accounts"][role]
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
+    user = pwd.getpwnam(record["name"])
+    if user.pw_gecos == marker:
+        return
+    if user.pw_gecos != "":
+        raise Refused(f"profile {role} account marker is foreign")
+    result = subprocess.run(
+        ["/usr/sbin/usermod", "--comment", marker, record["name"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not mark the verified generated {role} service account")
+    _verify_removal_account(mapping, instance, role, marker_only=True,
+                            allow_blank_marker=False)
+
+
+def _remove_service_user(mapping: dict, instance, role: str) -> None:
+    record = mapping["accounts"][role]
+    try:
+        user = pwd.getpwnam(record["name"])
+    except KeyError:
+        return
+    marker = _profile_account_marker(mapping["owner_uid"], mapping["name"], role)
+    _verify_removal_account(mapping, instance, role, marker_only=False,
+                            allow_blank_marker=False)
+    if user.pw_gecos != marker:
+        raise Refused(f"profile {role} account lacks its durable removal marker")
+    result = subprocess.run(["/usr/sbin/userdel", record["name"]],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not remove the verified generated {role} account")
+    try:
+        pwd.getpwnam(record["name"])
+    except KeyError:
+        return
+    raise Refused(f"generated {role} account remains after userdel")
+
+
+def _remove_service_group(mapping: dict, role: str) -> None:
+    record = mapping["accounts"][role]
+    try:
+        group = grp.getgrnam(record["name"])
+    except KeyError:
+        return
+    if group.gr_gid != record["gid"] or group.gr_gid < 1 or group.gr_gid >= 1000:
+        raise Refused(f"profile {role} service group was reassigned")
+    if any(item.pw_gid == record["gid"] for item in pwd.getpwall()):
+        raise Refused(f"profile {role} service group is still a primary group")
+    if set(group.gr_mem) - {record["name"]}:
+        raise Refused(f"profile {role} service group has foreign members")
+    result = subprocess.run(["/usr/sbin/groupdel", record["name"]],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=20, check=False)
+    if result.returncode:
+        raise Refused(f"could not remove the verified generated {role} group")
+    try:
+        grp.getgrnam(record["name"])
+    except KeyError:
+        return
+    raise Refused(f"generated {role} group remains after groupdel")
+
+
+def _remove_account_absent(mapping: dict) -> None:
+    for role in _profile_account_roles(mapping):
+        record = mapping["accounts"][role]
+        try:
+            pwd.getpwnam(record["name"])
+        except KeyError:
+            pass
+        else:
+            raise Refused(f"generated {role} service account remains after removal")
+        try:
+            grp.getgrnam(record["name"])
+        except KeyError:
+            pass
+        else:
+            raise Refused(f"generated {role} service group remains after removal")
+        for lookup, label in ((pwd.getpwuid, "UID"), (grp.getgrgid, "GID")):
+            try:
+                existing = lookup(record["uid"] if label == "UID" else record["gid"])
+            except KeyError:
+                continue
+            raise Refused(f"removed profile {role} service {label} was reassigned to {existing[0]}")
+
+
+def _remove_profile_components(core, mapping: dict, instance) -> dict:
+    specs = _profile_provisioning_specs(mapping, instance) if mapping["provisioning"] else []
+    order = _remove_phase_order(mapping, instance, specs)
+    if mapping["transaction"]["phase"] not in order:
+        raise Refused("profile removal journal contains an unsupported phase")
+    _require_removal_units_stopped(mapping, instance, order)
+
+    for role in PROFILE_UNIT_ROLES:
+        before, after = f"unit-removing-{role}", f"unit-removed-{role}"
+        mapping = _remove_run_step(
+            core, mapping, order, before, after,
+            lambda role=role, before=before: _remove_unit_file(
+                instance, role, identity=mapping["transaction"]["unit_files"][role],
+                allow_absent=mapping["transaction"]["phase"] == before))
+    if mapping["workspace"] is not None:
+        mapping = _remove_run_step(
+            core, mapping, order, "dropin-removing", "dropin-removed",
+            lambda: _remove_workspace_dropin(
+                instance, mapping,
+                identity=mapping["transaction"]["unit_files"]["workspace_dropin"],
+                allow_absent=(
+                    mapping["transaction"]["phase"] == "dropin-removing")))
+    def reload_units() -> None:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "daemon-reload"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False)
+        if result.returncode:
+            raise Refused("systemd daemon-reload failed during profile removal")
+
+    mapping = _remove_run_step(
+        core, mapping, order, "units-reloading", "units-removed",
+        reload_units)
+    if mapping["transaction"]["phase"] in ("units-removed",) or order.index(
+            mapping["transaction"]["phase"]) >= order.index("units-removed"):
+        _assert_profile_unit_files_absent(instance, mapping)
+        for role in PROFILE_UNIT_ROLES:
+            _systemd_unit_absent(getattr(instance, f"{role}_unit"))
+        _check_profile_jobs(_profile_unit_names(instance))
+
+    mapping = _remove_run_step(
+        core, mapping, order, "runtime-removing", "runtime-removed",
+        lambda: _remove_runtime_tree(mapping, instance))
+
+    transaction_id = mapping["transaction"]["transaction_id"]
+    stage = instance.state_root / f".remove-{transaction_id}"
+
+    def create_state_stage() -> None:
+        if stage.exists() or stage.is_symlink():
+            _safe_root_dir(stage, mode=0o700)
+        else:
+            _mkdir(stage, mode=0o700)
+            _fsync_directory(instance.state_root)
+
+    mapping = _remove_run_step(
+        core, mapping, order, "state-stage-creating", "state-stage-ready",
+        create_state_stage)
+    for spec in specs:
+        key = spec["key"]
+        mapping = _remove_run_step(
+            core, mapping, order, f"state-moving-{key}", f"state-moved-{key}",
+            lambda spec=spec: _remove_state_artifact_move(
+                mapping, instance, spec, specs, stage, core))
+        mapping = _remove_run_step(
+            core, mapping, order, f"state-retiring-{key}", f"state-retired-{key}",
+            lambda spec=spec: _remove_state_artifact_retire(
+                mapping, instance, spec, stage, core))
+    mapping = _remove_run_step(
+        core, mapping, order, "state-directories-removing", "state-removed",
+        lambda: _remove_state_directories(mapping, instance, stage))
+
+    account_roles = _profile_account_roles(mapping)
+    for role in account_roles:
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-marking-{role}", f"account-marked-{role}",
+            lambda role=role: _mark_removal_account(mapping, instance, role))
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-removing-{role}-user",
+            f"account-removed-{role}-user",
+            lambda role=role: _remove_service_user(mapping, instance, role))
+        mapping = _remove_run_step(
+            core, mapping, order, f"account-removing-{role}-group",
+            f"account-removed-{role}-group",
+            lambda role=role: _remove_service_group(mapping, role))
+    _remove_account_absent(mapping)
+    mapping = _remove_run_step(
+        core, mapping, order, f"account-removed-{account_roles[-1]}-group",
+        "accounts-removed", lambda: None)
+    return mapping
+
+
+def _remove_profile(name: str, caller_uid: int) -> None:
+    core = _core()
+    lock_fd = _take_profile_operation_lock(name)
+    try:
+        try:
+            mapping, instance = core.load_mapping(
+                name, expected_owner_uid=caller_uid, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile metadata is unavailable or invalid") from error
+        mapping = _remove_profile_transaction(core, mapping, instance, caller_uid)
+    finally:
+        os.close(lock_fd)
+
+    _commit_profile_removal(core, mapping, instance, caller_uid)
+    print(f"Removed named VM profile {name}; workspace, installed runtimes, and shared base were retained.")
+
+
+def _remove_profile_transaction(core, mapping: dict, instance,
+                                caller_uid: int) -> dict:
+    _verify_removal_mount_boundaries(mapping, instance)
+    empty_install = _is_empty_fresh_install(mapping)
+    if mapping["state"] in ("ready", "unprovisioned") or empty_install:
+        if not empty_install:
+            _require_profile_units_stopped(instance)
+        _verify_profile_accounts(mapping, allow_blank_marker=True)
+        if empty_install:
+            _verify_empty_fresh_install_layout(mapping, instance)
+            unit_files = _capture_profile_unit_files(
+                mapping, instance, empty_install=True)
+            for role in PROFILE_UNIT_ROLES:
+                _systemd_unit_absent(getattr(instance, f"{role}_unit"))
+            _check_profile_jobs(_profile_unit_names(instance))
+            _assert_profile_ports_unbound(instance)
+        else:
+            unit_files = _capture_profile_unit_files(
+                mapping, instance, empty_install=False)
+        if mapping["state"] == "ready":
+            for spec in _profile_provisioning_specs(mapping, instance):
+                _verify_reset_artifact(
+                    spec["path"], {**spec, "base_path": instance.base_path}, core)
+            _verify_reset_layout(mapping, instance)
+        elif mapping["state"] == "unprovisioned":
+            _verify_reprovision_layout(mapping, instance, None)
+        _confirm_profile_remove(mapping["name"])
+        current_generation = (None if mapping["provisioning"] is None
+                              else mapping["provisioning"]["generation"])
+        updated = json.loads(json.dumps(mapping))
+        updated["state"] = "removing"
+        updated["transaction"] = {
+            "schema_version": 2, "operation": "remove",
+            "transaction_id": str(uuid.uuid4()),
+            "phase": "units-reloading" if empty_install else "prepared",
+            "generation": current_generation,
+            "source_state": "empty-install" if empty_install else mapping["state"],
+            "unit_files": unit_files,
+        }
+        mapping = _profile_mapping_update(core, updated)
+    elif mapping["state"] == "removing":
+        _confirm_profile_remove(mapping["name"])
+    else:
+        raise Refused("profile removal cannot start during another lifecycle transaction; "
+                      "partial install evidence is retained")
+    if mapping["transaction"]["operation"] != "remove":
+        raise Refused("profile removal found a foreign lifecycle journal")
+    return _remove_profile_components(core, mapping, instance)
+
+
+def _is_empty_fresh_install(mapping: dict) -> bool:
+    transaction = mapping.get("transaction")
+    return (
+        mapping.get("state") == "installing"
+        and mapping.get("provisioning") is None
+        and isinstance(transaction, dict)
+        and transaction.get("operation") == "install"
+        and transaction.get("mode") == "fresh"
+        and transaction.get("phase") == "preparing"
+    )
+
+
+def _verify_removal_mount_boundaries(mapping: dict, instance) -> None:
+    _require_same_mount(MAPPING_ROOT / instance.name, MAPPING_ROOT,
+                        label=f"catalog/{instance.name}")
+    unit_root = pathlib.Path("/etc/systemd/system")
+    for role in PROFILE_UNIT_ROLES:
+        _require_same_mount(unit_root / getattr(instance, f"{role}_unit"), unit_root,
+                            label=f"unit/{role}")
+    dropin = instance.workspace_dropin
+    _require_same_mount(dropin.parent, unit_root, label="workspace-unit-directory")
+    _require_same_mount(dropin, dropin.parent, label="workspace-drop-in")
+
+    if instance.state_root.exists() or instance.state_root.is_symlink():
+        _require_same_mount(instance.state_root, STATE_ROOT, label=f"state/{instance.name}")
+        for directory in (instance.vm_state, instance.client_state):
+            if directory.exists() or directory.is_symlink():
+                _require_same_mount(directory, instance.state_root,
+                                    label=f"state/{instance.name}/{directory.name}")
+    runtime = RUNTIME_ROOT / instance.name
+    if runtime.exists() or runtime.is_symlink():
+        _require_same_mount(runtime, RUNTIME_ROOT, label=f"runtime/{instance.name}")
+        for directory in (instance.qmp_runtime, instance.proxy_runtime,
+                          instance.workspace_runtime, _profile_readiness_runtime(instance)):
+            if directory.exists() or directory.is_symlink():
+                _require_same_mount(directory, runtime,
+                                    label=f"runtime/{instance.name}/{directory.name}")
+        for path in (instance.qmp_socket, instance.metrics_socket, instance.proxy_port_file,
+                     instance.workspace_socket,
+                     pathlib.Path(str(instance.workspace_socket) + ".pid"),
+                     _profile_readiness_runtime(instance) / "identity",
+                     _profile_readiness_runtime(instance) / "known_hosts"):
+            if path.exists() or path.is_symlink():
+                _require_same_mount(path, path.parent, label=f"runtime/{path.name}")
+
+
+def _verify_empty_fresh_install_layout(mapping: dict, instance) -> None:
+    if not _is_empty_fresh_install(mapping):
+        raise Refused("incomplete profile install has no safely removable empty-state journal")
+    _safe_root_dir(instance.state_root, mode=0o711)
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _require_same_mount(instance.state_root, STATE_ROOT, label=instance.name)
+    _require_same_mount(instance.vm_state, instance.state_root, label=f"{instance.name}/vm")
+    _require_same_mount(instance.client_state, instance.state_root,
+                        label=f"{instance.name}/client")
+    if (set(os.listdir(instance.state_root)) != {"vm", "client"}
+            or os.listdir(instance.vm_state) or os.listdir(instance.client_state)):
+        raise Refused("partial profile installation contains unjournaled state; preserving evidence")
+    runtime = RUNTIME_ROOT / instance.name
+    if runtime.exists() or runtime.is_symlink():
+        raise Refused("partial profile installation contains unjournaled runtime state")
+    for role in PROFILE_UNIT_ROLES:
+        unit_path = pathlib.Path("/etc/systemd/system") / getattr(instance, f"{role}_unit")
+        if unit_path.exists() or unit_path.is_symlink():
+            raise Refused("partial profile installation contains an unjournaled unit file")
+    dropin = instance.workspace_dropin
+    if dropin.exists() or dropin.is_symlink() or dropin.parent.exists() or dropin.parent.is_symlink():
+        raise Refused("partial profile installation contains unjournaled workspace configuration")
+
+
+def _commit_profile_removal(core, mapping: dict, instance, caller_uid: int) -> None:
+    name = mapping["name"]
+    catalog_fd = _take_profile_catalog_lock(exclusive=True, operation="profile removal commit")
+    try:
+        lock_fd = _take_profile_operation_lock(name)
+        try:
+            try:
+                current, _instance = core.load_mapping(
+                    name, expected_owner_uid=caller_uid, require_ready=False)
+            except (core.Refused, OSError) as error:
+                raise Refused("profile mapping is unavailable at removal commit") from error
+            if (current["state"] != "removing"
+                    or current["transaction"]["operation"] != "remove"
+                    or current["transaction"]["phase"] != "accounts-removed"
+                    or current["transaction"]["transaction_id"]
+                    != mapping["transaction"]["transaction_id"]):
+                raise Refused("profile removal journal changed before final mapping unlink")
+            _remove_account_absent(current)
+            _remove_profile_final_units_absent(instance, current)
+            for path in (instance.state_root, RUNTIME_ROOT / instance.name):
+                if path.exists() or path.is_symlink():
+                    raise Refused("profile private state remains before final mapping unlink")
+            _require_same_mount(MAPPING_ROOT / name, MAPPING_ROOT, label=f"catalog/{name}")
+            locked_directory = os.fstat(lock_fd)
+            catalog_entry = os.stat(name, dir_fd=catalog_fd, follow_symlinks=False)
+            if ((locked_directory.st_dev, locked_directory.st_ino)
+                    != (catalog_entry.st_dev, catalog_entry.st_ino)
+                    or not stat.S_ISDIR(catalog_entry.st_mode)
+                    or catalog_entry.st_uid != 0 or catalog_entry.st_gid != 0
+                    or stat.S_IMODE(catalog_entry.st_mode) != 0o700):
+                raise Refused("profile catalog directory changed before final removal")
+            directory_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=catalog_fd)
+            try:
+                opened_directory = os.fstat(directory_fd)
+                if ((opened_directory.st_dev, opened_directory.st_ino)
+                        != (locked_directory.st_dev, locked_directory.st_ino)):
+                    raise Refused("profile catalog directory changed while opening final removal")
+                entries = set(os.listdir(directory_fd))
+                if entries != {"profile.json"}:
+                    raise Refused("profile catalog directory contains unknown removal state")
+                info = os.stat("profile.json", dir_fd=directory_fd, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise Refused("profile mapping identity is unsafe at final removal")
+                payload = os.open("profile.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                  dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(payload)
+                    if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                            or opened.st_uid != 0 or opened.st_gid != 0
+                            or stat.S_IMODE(opened.st_mode) != 0o600):
+                        raise Refused("profile mapping changed while opening final removal commit")
+                    mapping_bytes = b""
+                    while block := os.read(payload, 65536):
+                        mapping_bytes += block
+                        if len(mapping_bytes) > core.MAX_MAPPING_BYTES:
+                            raise Refused("profile mapping exceeds its fixed bound at removal")
+                finally:
+                    os.close(payload)
+                try:
+                    decoded = json.loads(mapping_bytes, object_pairs_hook=_reject_duplicate_pairs)
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise Refused("profile mapping is malformed at final removal commit") from error
+                if decoded != current:
+                    raise Refused("profile mapping changed before final removal commit")
+                os.unlink("profile.json", dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            try:
+                os.rmdir(name, dir_fd=catalog_fd)
+                os.fsync(catalog_fd)
+            except OSError as error:
+                raise Refused("profile mapping directory could not be retired") from error
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(catalog_fd)
+
+
+def _assert_profile_unit_files_absent(instance, mapping: dict) -> None:
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        path = pathlib.Path("/etc/systemd/system") / unit
+        if path.exists() or path.is_symlink():
+            raise Refused(f"profile unit file remains before final mapping unlink: {unit}")
+    dropin = instance.workspace_dropin
+    if dropin.exists() or dropin.is_symlink():
+        raise Refused("profile workspace drop-in remains before final mapping unlink")
+    if dropin.parent.exists() or dropin.parent.is_symlink():
+        if mapping["workspace"] is None:
+            raise Refused("unassigned profile has an unexpected workspace unit directory")
+        _require_same_mount(dropin.parent, dropin.parent.parent,
+                            label=dropin.parent.name)
+        _safe_root_dir(dropin.parent, mode=0o755)
+        if os.listdir(dropin.parent):
+            raise Refused("profile workspace unit directory has remaining files")
+        os.rmdir(dropin.parent)
+        _fsync_directory(dropin.parent.parent)
+
+
+def _remove_profile_final_units_absent(instance, mapping: dict) -> None:
+    _assert_profile_unit_files_absent(instance, mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _systemd_unit_absent(unit)
+    _check_profile_jobs(_profile_unit_names(instance))
+
+
+def _reprovision_stage_path(stage: pathlib.Path, spec: dict) -> pathlib.Path:
+    group = "vm" if spec["key"] in ("disk", "seed", "host-private", "host-public") else "client"
+    return stage / group / spec["path"].name
+
+
+def _write_profile_bytes(path: pathlib.Path, payload: bytes, *, uid: int,
+                          gid: int, mode: int) -> None:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    except OSError as error:
+        raise Refused(f"preserving pre-existing reprovision artifact: {path.name}") from error
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise Refused("profile artifact write made no progress")
+            view = view[count:]
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(path.parent)
+
+
+def _fsync_profile_file(path: pathlib.Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("reprovision artifact cannot be durably reopened") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Refused("reprovision artifact type/link count is unsafe before journaling")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_reprovision_layout(mapping: dict, instance, stage: pathlib.Path | None) -> None:
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _safe_root_dir(instance.state_root, mode=0o711)
+    _safe_root_dir(instance.vm_state, uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _safe_root_dir(instance.client_state, uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    try:
+        root_entries = set(os.listdir(instance.state_root))
+        vm_entries = set(os.listdir(instance.vm_state))
+        client_entries = set(os.listdir(instance.client_state))
+    except OSError as error:
+        raise Refused("profile reprovision state cannot be safely enumerated") from error
+    if mapping["state"] == "unprovisioned":
+        if root_entries != {"vm", "client"} or vm_entries or client_entries:
+            raise Refused("unprovisioned profile contains stale or unknown persistent artifacts")
+        return
+    if mapping["state"] != "installing" or stage is None:
+        raise Refused("profile reprovision layout has no active install journal")
+    stage_name = stage.name
+    phase = mapping["transaction"]["phase"]
+    allowed_root = {"vm", "client"}
+    if stage.exists() or stage.is_symlink():
+        allowed_root.add(stage_name)
+        _safe_root_dir(stage, mode=0o700)
+        try:
+            stage_entries = set(os.listdir(stage))
+        except OSError as error:
+            raise Refused("profile reprovision stage cannot be inspected") from error
+        if stage_entries != {"vm", "client"}:
+            raise Refused("profile reprovision stage has an unexpected layout")
+        _safe_root_dir(stage / "vm", uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+        _safe_root_dir(stage / "client", uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    elif phase != "published":
+        raise Refused("profile reprovision stage disappeared before publication completed")
+    if root_entries != allowed_root:
+        raise Refused("profile state root contains unknown reprovision objects")
+    expected_vm = {instance.disk.name, instance.seed.name, instance.host_key.name,
+                   pathlib.Path(str(instance.host_key) + ".pub").name}
+    expected_client = {instance.control_key.name,
+                       pathlib.Path(str(instance.control_key) + ".pub").name,
+                       instance.known_hosts.name}
+    if not vm_entries <= expected_vm or not client_entries <= expected_client:
+        raise Refused("profile reprovision found unknown live artifact names")
+    if stage.exists() or stage.is_symlink():
+        try:
+            staged_vm = set(os.listdir(stage / "vm"))
+            staged_client = set(os.listdir(stage / "client"))
+        except OSError as error:
+            raise Refused("profile reprovision staging directories cannot be enumerated") from error
+        if not staged_vm <= expected_vm or not staged_client <= expected_client:
+            raise Refused("profile reprovision stage contains unknown artifact names")
+    if mapping["provisioning"] is None:
+        if phase != "prepared" or vm_entries or client_entries:
+            raise Refused("incomplete reprovision has unjournaled artifacts")
+        if stage.exists() and any(os.listdir(stage / section) for section in ("vm", "client")):
+            raise Refused("incomplete reprovision stage contains unjournaled artifacts")
+
+
+def _start_profile_reprovision(core, mapping: dict, instance, provision) -> None:
+    if mapping["state"] != "unprovisioned" or mapping["provisioning"] is not None:
+        raise Refused("only an unprovisioned profile can begin reprovisioning")
+    if mapping["runtime"]["sha"] != instance.runtime_sha:
+        raise Refused("reprovision cannot change the profile's pinned runtime SHA")
+    _require_profile_units_stopped(instance)
+    _verify_profile_accounts(mapping)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+    expected_dropin = (None if mapping["workspace"] is None
+                       else _expected_workspace_dropin(instance))
+    _verify_workspace_dropin(instance, expected_dropin)
+    _verify_reprovision_layout(mapping, instance, None)
+    base_info = _ensure_base(instance, provision)
+    if (base_info.get("sha256") != provision.IMAGE_SHA256
+            or base_info.get("virtual_size") != provision.PROFILE_BASE_VIRTUAL_SIZE):
+        raise Refused("approved profile base does not match the fixed v2 image contract")
+    updated = json.loads(json.dumps(mapping))
+    generation = str(uuid.uuid4())
+    updated["state"] = "installing"
+    updated["transaction"] = {
+        "schema_version": 2, "operation": "install", "transaction_id": str(uuid.uuid4()),
+        "phase": "prepared", "mode": "reprovision", "generation": generation,
+    }
+    _reset_profile_mapping_update(core, updated)
+    _resume_profile_reprovision(updated, instance, provision, core=core)
+
+
+def _resume_profile_reprovision(mapping: dict, instance, provision, *, core=None) -> None:
+    core = _core() if core is None else core
+    transaction = mapping["transaction"]
+    if (mapping["state"] != "installing" or transaction["operation"] != "install"
+            or transaction["mode"] != "reprovision"):
+        raise Refused("profile does not contain an explicit reprovision transaction")
+    _verify_profile_accounts(mapping)
+    transaction_id = transaction["transaction_id"]
+    stage = instance.state_root / f".reprovision-{transaction_id}"
+    _verify_reprovision_layout(mapping, instance, stage)
+    if mapping["provisioning"] is None:
+        if transaction["phase"] != "prepared":
+            raise Refused("reprovision journal phase has no staged artifact identities")
+        if stage.exists() or stage.is_symlink():
+            raise Refused("preserving incomplete reprovision stage without artifact identities")
+        _build_profile_reprovision_stage(core, mapping, instance, stage, provision)
+        return
+
+    specs = _profile_provisioning_specs(mapping, instance)
+    keys = tuple(spec["key"] for spec in specs)
+    phase = transaction["phase"]
+    valid_phases = {"staged", "published"} | {
+        f"{prefix}-{key}" for prefix in ("moving", "moved") for key in keys}
+    if phase not in valid_phases:
+        raise Refused("reprovision journal phase is unsupported")
+    if phase != "published":
+        for spec in specs:
+            source = spec["path"]
+            staged = _reprovision_stage_path(stage, spec)
+            source_exists = source.exists() or source.is_symlink()
+            staged_exists = staged.exists() or staged.is_symlink()
+            if source_exists == staged_exists:
+                raise Refused("reprovision found a missing or duplicate authorized artifact")
+            candidate = source if source_exists else staged
+            _verify_reset_artifact(
+                candidate, {**spec, "base_path": instance.base_path}, core)
+            if staged_exists:
+                mapping = _reset_profile_mapping_update(
+                    core, _reset_phase(mapping, f"moving-{spec['key']}"))
+                stage_fd = os.open(staged.parent, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC)
+                source_fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    _rename_noreplace(stage_fd, staged.name, source_fd, source.name)
+                    os.fsync(source_fd)
+                    os.fsync(stage_fd)
+                    _verify_reset_artifact(
+                        source, {**spec, "base_path": instance.base_path}, core)
+                finally:
+                    os.close(source_fd)
+                    os.close(stage_fd)
+            mapping = _reset_profile_mapping_update(
+                core, _reset_phase(mapping, f"moved-{spec['key']}"))
+        mapping = _reset_profile_mapping_update(core, _reset_phase(mapping, "published"))
+    for spec in specs:
+        _verify_reset_artifact(
+            spec["path"], {**spec, "base_path": instance.base_path}, core)
+    _verify_reprovision_layout(mapping, instance, stage)
+    if stage.exists():
+        for section in ("vm", "client"):
+            path = stage / section
+            if os.listdir(path):
+                raise Refused("reprovision stage retained files after publication")
+            os.rmdir(path)
+        os.rmdir(stage)
+        _fsync_directory(instance.state_root)
+    updated = json.loads(json.dumps(mapping))
+    updated["state"] = "ready"
+    updated["transaction"] = None
+    _reset_profile_mapping_update(core, updated)
+    print(f"Reprovisioned named profile {mapping['name']} at its retained runtime SHA.")
+
+
+def _build_profile_reprovision_stage(core, mapping: dict, instance,
+                                     stage: pathlib.Path, provision) -> None:
+    transaction = mapping["transaction"]
+    vm_user = pwd.getpwuid(instance.vm_uid)
+    owner = pwd.getpwuid(mapping["owner_uid"])
+    _mkdir(stage, mode=0o700)
+    _fsync_directory(instance.state_root)
+    _mkdir(stage / "vm", uid=vm_user.pw_uid, gid=instance.vm_gid, mode=0o700)
+    _mkdir(stage / "client", uid=owner.pw_uid, gid=owner.pw_gid, mode=0o700)
+    _fsync_directory(stage)
+    staged_instance = dataclasses.replace(
+        instance, vm_state=stage / "vm", client_state=stage / "client",
+        disk=stage / "vm" / instance.disk.name, seed=stage / "vm" / instance.seed.name,
+        host_key=stage / "vm" / instance.host_key.name,
+        control_key=stage / "client" / instance.control_key.name,
+        known_hosts=stage / "client" / instance.known_hosts.name)
+    _generate_key(staged_instance.host_key, uid=vm_user.pw_uid, gid=instance.vm_gid,
+                  label=f"little-mester-profile-{instance.name}-host")
+    _generate_key(staged_instance.control_key, uid=owner.pw_uid, gid=owner.pw_gid,
+                  label=f"little-mester-profile-{instance.name}-control")
+    _seed_profile(staged_instance, owner_uid=mapping["owner_uid"])
+    host_public = pathlib.Path(str(staged_instance.host_key) + ".pub").read_text(
+        encoding="ascii").strip()
+    _write_profile_bytes(
+        staged_instance.known_hosts,
+        f"[127.0.0.1]:{instance.ssh_port} {host_public}\n".encode("ascii"),
+        uid=owner.pw_uid, gid=owner.pw_gid, mode=0o600)
+    directory_fd = os.open(staged_instance.vm_state,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        disk_info = provision.create_profile_overlay(
+            base_path=str(instance.base_path), base_sha256=provision.IMAGE_SHA256,
+            base_virtual_size=provision.PROFILE_BASE_VIRTUAL_SIZE,
+            directory_fd=directory_fd, directory_uid=vm_user.pw_uid,
+            directory_gid=instance.vm_gid)
+    finally:
+        os.close(directory_fd)
+    for path in (
+            staged_instance.disk, staged_instance.seed, staged_instance.host_key,
+            pathlib.Path(str(staged_instance.host_key) + ".pub"),
+            staged_instance.control_key,
+            pathlib.Path(str(staged_instance.control_key) + ".pub"),
+            staged_instance.known_hosts):
+        _fsync_profile_file(path)
+    _fsync_directory(staged_instance.vm_state)
+    _fsync_directory(staged_instance.client_state)
+    _fsync_directory(stage)
+    artifacts = {
+        "disk": {key: disk_info[key] for key in (
+            "device", "inode", "virtual_size", "allocated_bytes")},
+        "seed": _file_record(staged_instance.seed, uid=vm_user.pw_uid,
+                             gid=instance.vm_gid, mode=0o600, digest=True),
+        "host_private": _file_record(staged_instance.host_key, uid=vm_user.pw_uid,
+                                     gid=instance.vm_gid, mode=0o600, digest=False),
+        "host_public": _file_record(
+            pathlib.Path(str(staged_instance.host_key) + ".pub"), uid=vm_user.pw_uid,
+            gid=instance.vm_gid, mode=0o644, digest=True),
+        "client_private": _file_record(staged_instance.control_key, uid=owner.pw_uid,
+                                       gid=owner.pw_gid, mode=0o600, digest=False),
+        "client_public": _file_record(
+            pathlib.Path(str(staged_instance.control_key) + ".pub"), uid=owner.pw_uid,
+            gid=owner.pw_gid, mode=0o644, digest=True),
+        "known_hosts": _file_record(staged_instance.known_hosts, uid=owner.pw_uid,
+                                    gid=owner.pw_gid, mode=0o600, digest=True),
+    }
+    updated = json.loads(json.dumps(mapping))
+    updated["transaction"]["phase"] = "staged"
+    updated["provisioning"] = {
+        "generation": transaction["generation"], "artifacts": artifacts}
+    _reset_profile_mapping_update(core, updated)
+    _resume_profile_reprovision(updated, instance, provision, core=core)
+
+
+def _cleanup_proxy_port_file(instance) -> None:
+    path = instance.proxy_port_file
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    proxy_uid = pwd.getpwnam(instance.proxy_user).pw_uid
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != proxy_uid or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1 or info.st_size > 16):
+        raise Refused("preserving changed profile proxy port-file evidence")
+    if _read_bounded(path, uid=proxy_uid, mode=0o600, limit=16) != f"{instance.proxy_port}\n".encode():
+        raise Refused("preserving mismatched profile proxy port-file evidence")
+    os.unlink(path)
+
+
+def _profile_public_record(core, mapping: dict, caller_uid: int) -> dict:
+    """Return only stable owner-facing identity, lifecycle, and revision fields."""
+    if mapping.get("owner_uid") != caller_uid:
+        raise Refused("profile catalog contains metadata for a different owner")
+    try:
+        instance = core.instance_from_mapping(
+            mapping, expected_owner_uid=caller_uid, require_ready=False)
+    except core.Refused as error:
+        raise Refused("profile catalog contains invalid protected metadata") from error
+    record = {
+        "name": mapping["name"],
+        "state": mapping["state"],
+        "runtime_sha": mapping["runtime"]["sha"],
+        "workspace": "assigned" if mapping["workspace"] is not None else "unassigned",
+        "services": None,
+    }
+    if mapping["state"] in ("ready", "unprovisioned"):
+        record["services"] = {
+            "vm": _systemd_state(instance.vm_unit),
+            "proxy": _systemd_state(instance.proxy_unit),
+            "workspace": _systemd_state(instance.workspace_unit),
+            "metrics": _systemd_state(instance.metrics_unit),
+        }
+    return record
+
+
+def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str | None,
+                              caller_uid: int, workspace_path: str | None = None,
+                              repository: str | None = None, unsafe_recurse: bool = False,
+                              reassign: bool = False,
+                              catalog_lock_fd: int | None = None,
+                              maintenance_lock_fd: int | None = None) -> int:
+    _require_owner(caller_uid)
+    if operation == "install":
+        if name is None:
+            raise Refused("named profile install requires a profile name")
+        if runtime_sha is None:
+            raise Refused("named profile install requires a pinned runtime SHA")
+        _install_profile(name, runtime_sha, caller_uid)
+        return 0
+    if operation == "profiles-list":
+        core = _core()
+        rows = [_profile_public_record(core, mapping, caller_uid)
+                for _name, mapping in sorted(_profile_catalog_mappings().items())]
+        print(json.dumps({"profiles": rows}, sort_keys=True, separators=(",", ":")))
+        return 0
+    if operation == "profiles-show":
+        if name is None:
+            raise Refused("profile show requires a profile name")
+        core = _core()
+        try:
+            mapping, _instance = core.load_mapping(
+                name, expected_owner_uid=caller_uid, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile metadata is unavailable or invalid") from error
+        print(json.dumps(_profile_public_record(core, mapping, caller_uid),
+                         sort_keys=True, separators=(",", ":")))
+        return 0
+    if operation == "runtime-inventory":
+        print(json.dumps(_runtime_inventory(), sort_keys=True, separators=(",", ":")))
+        return 0
+    if operation == "runtime-prune-dry-run":
+        inventory = _runtime_inventory()
+        candidates = _runtime_candidates_from_rows(inventory)
+        print(json.dumps({"catalog_state": inventory["catalog_state"],
+                          "candidates": candidates,
+                          "reclaimable_bytes": sum(row["allocated_bytes"]
+                                                   for row in candidates)},
+                         sort_keys=True, separators=(",", ":")))
+        return 0
+    if operation == "runtime-prune":
+        if maintenance_lock_fd is None:
+            raise Refused("runtime pruning has no maintenance lease")
+        _runtime_prune(caller_uid, maintenance_lock_fd)
+        return 0
+    if name is None:
+        raise Refused("named profile operation requires a profile name")
+    if operation == "reset":
+        _reset_profile(name, caller_uid)
+        return 0
+    if operation == "remove":
+        _remove_profile(name, caller_uid)
+        return 0
+    if operation == "down":
+        core, mapping, instance = _load_profile(
+            name, owner_uid=caller_uid, verify_runtime=False,
+            require_ready=True, allow_blank_account_marker=True)
+    else:
+        core, mapping, instance = _load_profile(
+            name, owner_uid=caller_uid,
+            verify_runtime=operation != "status",
+            require_ready=operation != "status")
+    if operation == "status" and mapping["state"] not in ("ready", "unprovisioned"):
+        raise Refused("named profile has an incomplete lifecycle transaction")
+    unit_states = {unit: _systemd_state(unit) for unit in (
+        instance.vm_unit, instance.proxy_unit,
+        instance.workspace_unit, instance.metrics_unit)}
+    vm_state = unit_states[instance.vm_unit]
+    if operation == "up":
+        _require_recorded_workspace_account(mapping)
+        if any(state not in ("inactive", "failed") for state in unit_states.values()):
+            raise Refused("named profile services are active or transitioning")
+        mapping, instance = _prepare_profile_workspace(
+            core, mapping, instance, workspace_path=workspace_path,
+            repository=repository, unsafe_recurse=unsafe_recurse, reassign=reassign)
+    if operation == "status":
+        workspace_state = "assigned" if mapping["workspace"] is not None else "unassigned"
+        print(f"Profile: {name}\nState: {mapping['state']}\n"
+              f"Runtime: {mapping['runtime']['sha']}\n"
+              f"VM: {vm_state}\nProxy: {unit_states[instance.proxy_unit]}\n"
+              f"Workspace service: {unit_states[instance.workspace_unit]}\n"
+              f"Metrics service: {unit_states[instance.metrics_unit]}\n"
+              f"Workspace: {workspace_state}")
+        return 0
+    if operation == "up":
+        admission_fd = _take_host_admission_lock(exclusive=True)
+        handoff_state = "inactive"
+        handoff_pending = False
+        try:
+            # Revalidate all mutable state only after the exclusive admission
+            # lease is held. Singleton component guards take this lock shared.
+            core, current, current_instance = _load_profile(
+                name, owner_uid=caller_uid, verify_runtime=True, require_ready=True)
+            if current != mapping or current_instance != instance:
+                raise Refused("profile changed before host admission; retry the start")
+            unit_states = {unit: _systemd_state(unit) for unit in _profile_unit_names(instance)}
+            if any(state not in ("inactive", "failed") for state in unit_states.values()):
+                raise Refused("named profile services became active or transitioning before admission")
+            _admit_profile_start(core, mapping, instance)
+            if catalog_lock_fd is not None:
+                fcntl.flock(catalog_lock_fd, fcntl.LOCK_UN)
+            _ensure_runtime_dirs(instance)
+            _verify_profile_virtiofs_root()
+            for role, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
+                               ("workspace", instance.workspace_unit),
+                               ("metrics", instance.metrics_unit)):
+                _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+            _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
+            _verify_owner_ssh_artifacts(mapping, instance)
+            _cleanup_proxy_port_file(instance)
+            _cleanup_workspace_socket(instance)
+            _cleanup_qmp_socket(instance)
+            _prepare_guest_readiness_credentials(instance, mapping)
+            try:
+                workspace_result = subprocess.run(
+                    ["/usr/bin/systemctl", "start", instance.workspace_unit],
+                    stdin=subprocess.DEVNULL, timeout=45, check=False)
+                if workspace_result.returncode:
+                    raise Refused(
+                        "named profile workspace service failed to start; profile evidence was retained")
+                _verify_profile_workspace_started(instance, mapping)
+                start_request = subprocess.run(
+                    ["/usr/bin/systemctl", "start", "--no-block", instance.vm_unit],
+                    stdin=subprocess.DEVNULL, timeout=45, check=False)
+                if start_request.returncode:
+                    raise Refused("named profile VM start request failed; profile evidence was retained")
+                handoff_state, handoff_pending = _wait_profile_start_handoff(instance.vm_unit)
+                if handoff_state == "inactive" and not handoff_pending:
+                    _remove_readiness_credentials(
+                        _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+                        expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+                    raise Refused("named profile VM start did not enter systemd; evidence was retained")
+            except BaseException:
+                try:
+                    state = _systemd_state(instance.vm_unit)
+                    pending = _unit_has_pending_job(instance.vm_unit)
+                    if state in ("inactive", "failed") and not pending:
+                        _remove_readiness_credentials(
+                            _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+                            expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+                except (OSError, Refused, subprocess.SubprocessError):
+                    pass
+                raise
+        finally:
+            os.close(admission_fd)
+
+        if handoff_state == "failed":
+            _remove_readiness_credentials(
+                _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+                expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+            raise Refused("named profile VM failed before activation; profile evidence was retained")
+        try:
+            result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
+                                    stdin=subprocess.DEVNULL, timeout=1000, check=False)
+        except subprocess.TimeoutExpired as error:
+            state = _systemd_state(instance.vm_unit)
+            pending = _unit_has_pending_job(instance.vm_unit)
+            if state in ("inactive", "failed") and not pending:
+                _remove_readiness_credentials(
+                    _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+                    expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+            raise Refused("named profile readiness wait timed out; pending service evidence was retained") from error
+        if result.returncode:
+            state = _systemd_state(instance.vm_unit)
+            pending = _unit_has_pending_job(instance.vm_unit)
+            if state in ("inactive", "failed") and not pending:
+                _remove_readiness_credentials(
+                    _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+                    expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+            raise Refused("named profile VM failed to start; profile evidence was retained")
+        print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
+        return 0
+    if operation == "down":
+        returncode = _stop_profile_systemd_units(instance)
+        if returncode:
+            raise Refused("named profile graceful stop failed; evidence was retained")
+        _cleanup_proxy_port_file(instance)
+        _cleanup_workspace_socket(instance)
+        _cleanup_qmp_socket(instance)
+        print(f"Named profile {name} is stopped; persistent state was retained.")
+        return 0
+    if operation in ("ssh", "tui"):
+        if vm_state != "active":
+            raise Refused("named profile VM must be active before SSH or TUI")
+        _verify_owner_ssh_artifacts(mapping, instance)
+        owner = pwd.getpwuid(caller_uid)
+        with _system_vm_lease(instance, mapping) as lifecycle:
+            try:
+                tty = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
+            except OSError as error:
+                raise Refused("profile SSH/TUI requires an interactive controlling terminal") from error
+            for target in (0, 1, 2):
+                os.dup2(tty, target, inheritable=True)
+            if tty > 2:
+                os.close(tty)
+            if not all(os.isatty(descriptor) for descriptor in (0, 1, 2)):
+                raise Refused("profile SSH/TUI requires a terminal on stdin, stdout, and stderr")
+            term = os.environ.get("TERM", "")
+            os.environ.clear()
+            os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+            if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
+                os.environ["TERM"] = term
+            if maintenance_lock_fd is not None:
+                fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
+            _drop_privileges(owner, [])
+            ssh_argv = lifecycle.guest_ssh_argv(
+                ssh_port=instance.ssh_port, identity_file=instance.control_key,
+                known_hosts=instance.known_hosts, tty=True)
+            remote_command = "/usr/local/bin/lm-opencode" if operation == "tui" else "/bin/bash -l"
+            return subprocess.run([*ssh_argv, remote_command], stdin=None, check=False).returncode
+    raise Refused("unsupported named profile owner operation")
+
+
+def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
+                     caller_uid: int, workspace_path: str | None = None,
+                     repository: str | None = None, unsafe_recurse: bool = False,
+                     reassign: bool = False,
+                     maintenance_lock_fd: int | None = None) -> int:
+    if operation in ("profiles-list", "profiles-show") or name is None:
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign,
+            maintenance_lock_fd=maintenance_lock_fd)
+    _require_owner(caller_uid)
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    if operation == "remove":
+        code_lock_fd = _take_code_lock()
+        try:
+            return _owner_operation_unlocked(
+                operation, name, runtime_sha, caller_uid, workspace_path,
+                repository, unsafe_recurse, reassign,
+                maintenance_lock_fd=maintenance_lock_fd)
+        finally:
+            os.close(code_lock_fd)
+    if operation == "install":
+        # Install owns its catalog reservation and takes the profile lock only
+        # after the catalog snapshot, preserving the global lock order.
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign,
+            maintenance_lock_fd=maintenance_lock_fd)
+    if operation == "up":
+        catalog_fd = _take_profile_catalog_lock(
+            exclusive=workspace_path is not None, operation="profile start snapshot")
+        profile_fd = None
+        try:
+            profile_fd = _take_profile_operation_lock(name)
+            return _owner_operation_unlocked(
+                operation, name, runtime_sha, caller_uid, workspace_path,
+                repository, unsafe_recurse, reassign, catalog_lock_fd=catalog_fd,
+                maintenance_lock_fd=maintenance_lock_fd)
+        finally:
+            if profile_fd is not None:
+                os.close(profile_fd)
+            os.close(catalog_fd)
+    # First install is serialized by its catalog reservation and install.lock.
+    # Other profile operations share the directory-inode lifecycle lock.
+    lock_fd = _take_profile_operation_lock(name)
+    try:
+        return _owner_operation_unlocked(
+            operation, name, runtime_sha, caller_uid, workspace_path, repository,
+            unsafe_recurse, reassign,
+            maintenance_lock_fd=maintenance_lock_fd)
+    finally:
+        os.close(lock_fd)
+
+
+def _read_request() -> dict:
+    data = bytearray()
+    while block := sys.stdin.buffer.read(min(1024, MAX_REQUEST + 1 - len(data))):
+        data.extend(block)
+        if len(data) > MAX_REQUEST:
+            raise Refused("profile control request exceeds its fixed bound")
+    try:
+        request = json.loads(data, object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise Refused("profile control request is malformed JSON") from error
+    fields = {"schema_version", "operation", "name", "runtime_sha",
+              "workspace_path", "repository", "unsafe_recurse", "reassign"}
+    if not isinstance(request, dict) or set(request) - fields:
+        raise Refused("profile control request has unknown fields")
+    if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
+        raise Refused("profile control request protocol version is unsupported")
+    if request.get("operation") not in (
+            "install", "up", "down", "status", "ssh", "tui", "reset",
+            "profiles-list", "profiles-show", "remove", "runtime-inventory",
+            "runtime-prune-dry-run", "runtime-prune"):
+        raise Refused("profile control operation is not allowlisted")
+    if request["operation"] == "profiles-list":
+        if set(request) != {"schema_version", "operation"}:
+            raise Refused("profile list request has an incomplete schema")
+        return {"operation": request["operation"], "name": None, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
+    if request["operation"] in ("runtime-inventory", "runtime-prune-dry-run",
+                                 "runtime-prune"):
+        if set(request) != {"schema_version", "operation"}:
+            raise Refused("runtime inventory/prune request has an incomplete schema")
+        return {"operation": request["operation"], "name": None, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
+    name = request.get("name")
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    if request["operation"] == "profiles-show":
+        if set(request) != {"schema_version", "operation", "name"}:
+            raise Refused("profile show request has an incomplete schema")
+        return {"operation": request["operation"], "name": name, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
+    workspace_path = repository = None
+    unsafe_recurse = reassign = False
+    if request["operation"] == "install":
+        if set(request) != {"schema_version", "operation", "name", "runtime_sha"}:
+            raise Refused("profile install request has an incomplete schema")
+        runtime_sha = request["runtime_sha"]
+        if not isinstance(runtime_sha, str) or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
+            raise Refused("profile runtime pin must be a complete lowercase commit SHA")
+    elif request["operation"] == "up":
+        required = {"schema_version", "operation", "name"}
+        workspace_fields = {"workspace_path", "repository", "unsafe_recurse", "reassign"}
+        if set(request) not in (required, required | workspace_fields):
+            raise Refused("profile up request has an incomplete workspace schema")
+        if set(request) == required:
+            workspace_path = repository = None
+            unsafe_recurse = reassign = False
+        else:
+            workspace_path = request["workspace_path"]
+            repository = request["repository"]
+            unsafe_recurse = request["unsafe_recurse"]
+            reassign = request["reassign"]
+            if (not isinstance(workspace_path, str) or not isinstance(repository, str)
+                    or type(unsafe_recurse) is not bool or type(reassign) is not bool):
+                raise Refused("profile up workspace request has invalid field types")
+        runtime_sha = None
+    else:
+        if set(request) != {"schema_version", "operation", "name"}:
+            raise Refused("profile lifecycle request has an incomplete schema")
+        runtime_sha = None
+        workspace_path = repository = None
+        unsafe_recurse = reassign = False
+    return {"operation": request["operation"], "name": name, "runtime_sha": runtime_sha,
+            "workspace_path": workspace_path, "repository": repository,
+            "unsafe_recurse": unsafe_recurse, "reassign": reassign}
+
+
+def _reject_duplicate_pairs(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise Refused("profile control request contains a duplicate JSON key")
+        record[key] = value
+    return record
+
+
+def main(argv: list[str] | None = None) -> int:
+    # This root-owned entrypoint loads modules from immutable pinned runtimes.
+    # -I isolates imports/environment but still permits bytecode-cache writes.
+    sys.dont_write_bytecode = True
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if os.geteuid() != 0:
+            raise Refused("profile control requires its fixed root-owned sudo entrypoint")
+        if argv:
+            if argv == ["singleton-start-guard"]:
+                _singleton_start_guard()
+                return 0
+            if (len(argv) == 3 and argv[0] == "service"
+                    and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics", "metrics-ready",
+                                    "workspace", "workspace-socket-ready")
+                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
+                if argv[1] == "qemu":
+                    _service_qemu(argv[2])
+                    return 2
+                if argv[1] == "proxy":
+                    _service_proxy(argv[2])
+                    return 2
+                if argv[1] == "metrics":
+                    _service_metrics(argv[2])
+                    return 2
+                if argv[1] == "metrics-ready":
+                    _service_metrics_ready(argv[2])
+                    return 0
+                if argv[1] == "workspace":
+                    _service_workspace(argv[2])
+                    return 0
+                if argv[1] == "workspace-socket-ready":
+                    _service_workspace_socket_ready(argv[2])
+                    return 0
+                _service_proxy_ready(argv[2])
+                return 0
+            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-stop"
+                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
+                _service_qmp_stop(argv[2], argv[3])
+                return 0
+            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "guest-ready"
+                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
+                _service_guest_ready(argv[2], argv[3])
+                return 0
+            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-status"
+                    and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
+                _service_qmp_status(argv[2], argv[3])
+                return 0
+            raise Refused("unsupported fixed profile service invocation")
+        request = _read_request()
+        raw_uid = os.environ.get("SUDO_UID", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_uid):
+            raise Refused("profile control request has no valid sudo invoking UID")
+        caller_uid = int(raw_uid)
+        if caller_uid >= 2**32 - 1:
+            raise Refused("profile control request has an out-of-range sudo invoking UID")
+        maintenance_fd = _take_maintenance_lock(exclusive=False)
+        try:
+            return _owner_operation(
+                request["operation"], request["name"], request["runtime_sha"], caller_uid,
+                request["workspace_path"], request["repository"],
+                request["unsafe_recurse"], request["reassign"],
+                maintenance_lock_fd=maintenance_fd)
+        finally:
+            os.close(maintenance_fd)
+    except (OSError, KeyError, Refused, ValueError, subprocess.SubprocessError) as error:
+        print(f"REFUSED: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

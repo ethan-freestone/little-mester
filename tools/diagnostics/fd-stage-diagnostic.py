@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import os
 import pathlib
@@ -20,9 +22,6 @@ import stat
 import sys
 import time
 import types
-
-sys.stderr = open(os.devnull, "w")
-sys.excepthook = lambda _type, _value, _traceback: None
 
 # scripts/parent-readonly-safety-gate.py at bfff3c202794fcbfcfd135447de8a89c446a6a2e
 EXPECTED_SHA256 = "8d585c91494aeb48b19108a960a614d54e2b1d7c56f8395082dd7cb3fd5bb1f7"
@@ -86,12 +85,41 @@ def _protected_source(path: pathlib.Path) -> bytes:
         os.close(directory_fd)
 
 
+class _ProtectedHelperLoader(importlib.abc.SourceLoader):
+    """Expose only bytes read from the digest-pinned protected helper."""
+
+    def __init__(self, source: bytes):
+        self.source = source
+
+    def get_filename(self, fullname: str) -> str:
+        if fullname != "_installed_parent_readonly_safety_gate":
+            raise ImportError("protected helper module name changed")
+        return str(EXPECTED_HELPER)
+
+    def get_data(self, path: str) -> bytes:
+        if pathlib.Path(path) != EXPECTED_HELPER:
+            raise OSError("protected helper loader refuses another source path")
+        return self.source
+
+    def path_stats(self, path: str) -> dict[str, int]:
+        if pathlib.Path(path) != EXPECTED_HELPER:
+            raise OSError("protected helper loader refuses another module path")
+        return {"mtime": 0, "size": len(self.source)}
+
+    def set_data(self, path: str, data: bytes, *, _mode: int = 0o666) -> None:
+        return None
+
+
 def _load_exact_helper():
     source = _protected_source(EXPECTED_HELPER)
-    namespace = {"__name__": "_installed_parent_readonly_safety_gate",
-                 "__file__": str(EXPECTED_HELPER), "__package__": None, "__cached__": None}
-    exec(compile(source, str(EXPECTED_HELPER), "exec", dont_inherit=True), namespace)
-    return namespace
+    loader = _ProtectedHelperLoader(source)
+    spec = importlib.util.spec_from_file_location(
+        "_installed_parent_readonly_safety_gate", EXPECTED_HELPER, loader=loader)
+    if spec is None:
+        raise ValueError("protected helper import spec could not be created")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.__dict__
 
 
 def _apply_limits() -> None:
@@ -283,6 +311,9 @@ def _instrument(module):
 
 
 def main() -> int:
+    sys.stderr = open(os.devnull, "w")
+    sys.excepthook = lambda _type, _value, _traceback: None
+
     class SanitizedParser(argparse.ArgumentParser):
         def error(self, _message):
             _emit({"result": "USAGE_ERROR", "clearance": False})

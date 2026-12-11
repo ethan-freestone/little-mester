@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Behavioral contracts for the read-only GitHub Actions evidence CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/gh-actions-evidence.py"
+SPEC = importlib.util.spec_from_file_location("gh_actions_evidence", SCRIPT)
+assert SPEC and SPEC.loader
+EVIDENCE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(EVIDENCE)
+
+SOURCE_SHA = "c" * 40
+BASE_SHA = "b" * 40
+MERGE_SHA = "d" * 40
+
+
+class EvidenceCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="gh-actions-evidence-")
+        self.root = pathlib.Path(self.temporary.name)
+        self.evidence_root = self.root / "evidence"
+        self.evidence_root.mkdir(mode=0o700)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_offline_archive_commands_work_without_credentials_or_environment_fallback(self):
+        archive = self.evidence_root / "selected.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("job/log.txt", "candidate evidence\n")
+        text_file = self.evidence_root / "selected/log.txt"
+        text_file.parent.mkdir(mode=0o700)
+        text_file.write_text("candidate evidence\n", encoding="utf-8")
+        environment = os.environ.copy()
+        environment.pop("GH_TOKEN", None)
+
+        commands = (
+            ["archive-list", "--archive", str(archive)],
+            ["archive-extract", "--archive", str(archive), "--member", "job/log.txt"],
+            ["search", "--path", str(text_file), "--term", "candidate"],
+        )
+        for command in commands:
+            with self.subTest(command=command[0]):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--evidence-root", str(self.evidence_root),
+                     "--allow-outside", *command],
+                    cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        environment["GH_TOKEN"] = "synthetic-environment-token-must-not-be-used"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--evidence-root", str(self.evidence_root),
+             "--allow-outside", "archive-list", "--archive", str(archive)],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(environment["GH_TOKEN"], result.stdout + result.stderr)
+
+    def test_online_commands_require_explicit_absolute_secrets_file(self):
+        with mock.patch.object(EVIDENCE, "GitHubAPI") as api:
+            with self.assertRaisesRegex(EVIDENCE.EvidenceError, "require --secrets-file"):
+                EVIDENCE.main([
+                    "--evidence-root", str(self.evidence_root), "--allow-outside", "runs"])
+            relative = pathlib.Path("relative-secrets.env")
+            with self.assertRaisesRegex(EVIDENCE.EvidenceError, "absolute path"):
+                EVIDENCE.main([
+                    "--evidence-root", str(self.evidence_root), "--allow-outside",
+                    "--secrets-file", str(relative), "runs"])
+        api.assert_not_called()
+
+    def test_online_token_is_read_only_from_explicit_file_and_never_printed(self):
+        secret = "synthetic-gh-token-that-must-not-be-output"
+        secrets_file = self.root / "secrets.env"
+        secrets_file.write_text(f"GH_TOKEN='{secret}'\n", encoding="utf-8")
+        api_instance = SimpleNamespace(secrets=(secret,))
+        output = io.StringIO()
+        environment = {**os.environ, "GH_TOKEN": "ignored-environment-token"}
+        with (mock.patch.object(EVIDENCE, "GitHubAPI", return_value=api_instance) as api,
+              mock.patch.object(EVIDENCE, "list_runs", return_value=0),
+              mock.patch.dict(os.environ, environment),
+              contextlib.redirect_stdout(output)):
+            result = EVIDENCE.main([
+                "--evidence-root", str(self.evidence_root), "--allow-outside",
+                "--secrets-file", str(secrets_file), "runs"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(api.call_args.args[1], secret)
+        self.assertEqual(api.call_args.args[2], (secret,))
+        self.assertNotIn(secret, output.getvalue())
+        self.assertNotIn(environment["GH_TOKEN"], output.getvalue())
+
+    def test_historical_provenance_uses_run_refs_and_logged_merge_not_live_pr(self):
+        log = self.evidence_root / "provenance.txt"
+        log.write_text(
+            f"source_head_sha={SOURCE_SHA}\nworkflow_sha={MERGE_SHA}\n"
+            "event=pull_request\n"
+            f"pr_merge_commit_second_parent={SOURCE_SHA}\n",
+            encoding="utf-8")
+
+        class API:
+            secrets = ()
+
+            def __init__(self):
+                self.paths = []
+
+            def get_json(self, path):
+                self.paths.append(path)
+                if path == "/actions/runs/123":
+                    return {
+                        "id": 123, "run_number": 385, "run_attempt": 1,
+                        "event": "pull_request", "status": "completed",
+                        "conclusion": "failure", "head_sha": SOURCE_SHA,
+                        "pull_requests": [{
+                            "number": 25,
+                            "head": {"ref": "feature", "sha": SOURCE_SHA},
+                            "base": {"ref": "main", "sha": BASE_SHA},
+                        }],
+                    }
+                if path == f"/commits/{MERGE_SHA}":
+                    return {"sha": MERGE_SHA, "parents": [
+                        {"sha": BASE_SHA}, {"sha": SOURCE_SHA}]}
+                raise AssertionError(f"unexpected historical API path: {path}")
+
+        api = API()
+        args = SimpleNamespace(run_id="123", pr=25, sha=SOURCE_SHA, log=[log])
+        stdout = io.StringIO()
+        with (mock.patch.object(EVIDENCE, "get_jobs", return_value=[]),
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(EVIDENCE.command_provenance(
+                api, self.root, self.evidence_root, args), 0)
+
+        result = json.loads(stdout.getvalue())
+        self.assertTrue(result["logged_provenance_exact"])
+        self.assertEqual(result["historical_workflow_sha"], MERGE_SHA)
+        self.assertEqual(result["historical_workflow_commit_parents"], [BASE_SHA, SOURCE_SHA])
+        self.assertIn(f"/commits/{MERGE_SHA}", api.paths)
+        self.assertFalse(any(path.startswith("/pulls/") for path in api.paths))
+
+    def test_artifact_download_does_not_claim_attempt_without_artifact_metadata(self):
+        archive_data = io.BytesIO()
+        with zipfile.ZipFile(archive_data, "w") as output:
+            output.writestr("diagnostic.txt", "bounded evidence\n")
+
+        class API:
+            secrets = ()
+
+            def get_json(self, path):
+                if path != "/actions/runs/123/artifacts?per_page=100&page=1":
+                    raise AssertionError(f"unexpected artifact API path: {path}")
+                return {"artifacts": [{
+                    "id": 456, "name": "diagnostic", "expired": False,
+                    "workflow_run": {"id": 123, "head_sha": SOURCE_SHA},
+                }]}
+
+            def download_archive(self, path, _temp_dir, _max_bytes):
+                if path != "/actions/artifacts/456/zip":
+                    raise AssertionError(f"unexpected artifact download path: {path}")
+                return archive_data.getvalue(), "objects.githubusercontent.com", "application/zip"
+
+        args = EVIDENCE.build_parser().parse_args([
+            "artifact-download", "--run-id", "123", "--name", "diagnostic"])
+        self.assertFalse(hasattr(args, "attempt"))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            EVIDENCE.command_artifact_download(API(), self.evidence_root, args)
+        result = json.loads(output.getvalue())["downloaded_artifacts"][0]
+        self.assertEqual(result["attempt_attribution"], "not provided by artifact metadata")
+        self.assertIn("run-123/artifacts/artifact-456-", result["sanitized_archive"])
+        self.assertNotIn("attempt-", result["sanitized_archive"])
+
+    def test_historical_commit_lookup_failure_is_reported_as_unknown(self):
+        log = self.evidence_root / "provenance.txt"
+        log.write_text(
+            f"source_head_sha={SOURCE_SHA}\nworkflow_sha={MERGE_SHA}\n"
+            "event=pull_request\n"
+            f"pr_merge_commit_second_parent={SOURCE_SHA}\n",
+            encoding="utf-8")
+
+        class API:
+            secrets = ()
+
+            def get_json(self, path):
+                if path == "/actions/runs/123":
+                    return {
+                        "id": 123, "event": "pull_request", "head_sha": SOURCE_SHA,
+                        "pull_requests": [{
+                            "number": 25, "head": {"sha": SOURCE_SHA},
+                            "base": {"sha": BASE_SHA},
+                        }],
+                    }
+                raise EVIDENCE.EvidenceError("historical commit unavailable")
+
+        output = io.StringIO()
+        args = SimpleNamespace(run_id="123", pr=25, sha=SOURCE_SHA, log=[log])
+        with (mock.patch.object(EVIDENCE, "get_jobs", return_value=[]),
+              contextlib.redirect_stdout(output)):
+            EVIDENCE.command_provenance(API(), self.root, self.evidence_root, args)
+        result = json.loads(output.getvalue())
+        self.assertIsNone(result["historical_workflow_commit_matches"])
+        self.assertIsNone(result["historical_merge_second_parent_matches_source"])
+        self.assertFalse(result["logged_provenance_exact"])
+
+
+if __name__ == "__main__":
+    unittest.main()

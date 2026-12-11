@@ -6,6 +6,15 @@
 persistence_fixture_content='persistent-fixture'
 persistence_content_sha256="$(printf '%s' "$persistence_fixture_content" | sha256sum | awk '{print $1}')"
 
+ci_kvm_readiness_probe_path() {
+  local run_dir=$1 stage=$2
+  case "$stage" in
+    boot) printf '%s/readiness.log' "$run_dir" ;;
+    restricted-reboot-persistence) printf '%s/restart-readiness.raw' "$run_dir" ;;
+    *) return 2 ;;
+  esac
+}
+
 ssh_tty_guest() {
   local remaining=$((qemu_deadline - SECONDS)) limit=15 stage_left
   (( remaining > 0 )) || fail 'QEMU integration exceeded its overall bounded deadline'

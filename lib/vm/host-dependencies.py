@@ -43,8 +43,6 @@ PRODUCTION_REQUIREMENTS = (
             ("apt", "qemu-system-x86"), ("pacman", "qemu-desktop"))),
         Requirement("virtiofs daemon", capability="virtiofsd", packages=(
             ("apt", "virtiofsd"), ("pacman", "virtiofsd"))),
-        Requirement("user namespace ID mapping helpers", capability="uidmap", packages=(
-            ("apt", "uidmap"), ("pacman", "shadow"))),
         Requirement("ISO creator", "/usr/bin/genisoimage", packages=(
             ("apt", "genisoimage"), ("pacman", "cdrtools"))),
         Requirement("SSH client", "/usr/bin/ssh", packages=(
@@ -155,12 +153,6 @@ def _capability(requirement: Requirement) -> tuple[bool, str]:
             if _executable(path):
                 return True, path
         return False, "virtiofsd must exist at one of the fixed supported paths"
-    if requirement.capability == "uidmap":
-        missing_helpers = [path for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap")
-                           if not _executable(path)]
-        if missing_helpers:
-            return False, "required namespace mapping helpers are unavailable: " + ", ".join(missing_helpers)
-        return True, "/usr/bin/newuidmap and /usr/bin/newgidmap"
     if requirement.capability == "systemd-manager":
         if not pathlib.Path("/run/systemd/system").is_dir() or not _executable("/usr/bin/systemctl"):
             return False, "responsive systemd system manager"

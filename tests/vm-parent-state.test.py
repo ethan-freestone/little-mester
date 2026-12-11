@@ -2,7 +2,6 @@
 """Unprivileged REAL_PROCESS tests for persistent-parent state primitives."""
 
 import contextlib
-import base64
 import hashlib
 import importlib.util
 import io
@@ -10,7 +9,6 @@ import json
 import os
 import pathlib
 import re
-import sqlite3
 import signal
 import stat
 import subprocess
@@ -25,17 +23,12 @@ MODULE = ROOT / "lib/vm/parent-state.py"
 SPEC = importlib.util.spec_from_file_location("parent_state", MODULE)
 parent_state = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parent_state)
-
-
-def _script_for_fixture_uid(source: str, uid: int | None = None) -> str:
-    """Adapt only the guest's fixed mester UID for host-owned temp fixtures."""
-    fixture_uid = os.getuid() if uid is None else uid
-    source_uids = [int(value) for value in re.findall(r"(?:s\.st_uid==|st\.st_uid!=)(\d+)", source)]
-    if not source_uids or any(value != 1000 for value in source_uids):
-        raise AssertionError("extracted guest source no longer pins mester UID 1000")
-    adapted = re.sub(r"(s\.st_uid==)\d+", rf"\g<1>{fixture_uid}", source)
-    adapted = re.sub(r"(st\.st_uid!=)\d+", rf"\g<1>{fixture_uid}", adapted)
-    return adapted
+GUEST_PROBE_SPEC = importlib.util.spec_from_file_location(
+    "parent_guest_probes", ROOT / "lib/vm/parent-guest-probes.py")
+if GUEST_PROBE_SPEC is None or GUEST_PROBE_SPEC.loader is None:
+    raise RuntimeError("protected parent guest probe helper is unavailable")
+parent_guest_probes = importlib.util.module_from_spec(GUEST_PROBE_SPEC)
+GUEST_PROBE_SPEC.loader.exec_module(parent_guest_probes)
 
 
 class ParentStateTests(unittest.TestCase):
@@ -51,22 +44,34 @@ class ParentStateTests(unittest.TestCase):
     def parent_dir(self):
         return self.home / ".local/state/little-mester/parent-v3/default"
 
-    def test_fixed_m2_guest_probe_scripts_are_valid_python(self):
-        for name in (
-            "PARENT_CANARY_CREATE_COMMAND", "PARENT_CANARY_CHECK_COMMAND",
-            "PARENT_CANARY_REMOVE_COMMAND", "PARENT_AUTH_CHECK_COMMAND",
-            "PARENT_NETWORK_CHECK_COMMAND", "PARENT_TUI_STATE_COMMAND",
-            "PARENT_PROTECTION_PREPARE_COMMAND", "PARENT_PROTECTION_CHECK_COMMAND",
-            "PARENT_PROTECTION_CLEANUP_COMMAND",
-        ):
+    def test_parent_guest_diagnostics_use_pinned_checked_helper_commands(self):
+        command_names = (
+            "PARENT_INSPECT_COMMAND", "PARENT_CANARY_CREATE_COMMAND",
+            "PARENT_CANARY_CHECK_COMMAND", "PARENT_CANARY_REMOVE_COMMAND",
+            "PARENT_AUTH_CHECK_COMMAND", "PARENT_NETWORK_CHECK_COMMAND",
+            "PARENT_TUI_STATE_COMMAND", "PARENT_PROTECTION_PREPARE_COMMAND",
+            "PARENT_PROTECTION_CHECK_COMMAND", "PARENT_PROTECTION_CLEANUP_COMMAND",
+            "PARENT_TELEMETRY_BEHAVIOR_COMMAND",
+        )
+        for name in command_names:
             with self.subTest(command=name):
                 command = getattr(parent_state, name)
-                wrapper = shlex.split(command)[3]
-                encoded = re.search(r"b64decode\('([^']+)'\)", wrapper).group(1)
-                compile(base64.b64decode(encoded), name, "exec")
-        compile(parent_state._M2_HISTORY_PROBE_SCRIPT, "history-probe", "exec")
-        compile(parent_state._M2_MODELS_PROBE_SCRIPT, "models-probe", "exec")
-        compile(parent_state._M2_TELEMETRY_BEHAVIOR_SCRIPT, "telemetry-behavior", "exec")
+                self.assertIn(parent_state.PARENT_GUEST_PROBE_HELPER, command)
+                self.assertIn(parent_state.PARENT_GUEST_PROBE_SHA256, command)
+                self.assertNotIn("python3 -I -c", command)
+                self.assertNotIn("base64", command)
+                self.assertNotIn("exec(", command)
+
+        history = parent_state.parent_history_probe_command(
+            "AB12CD34EF56", "openai/gpt-test", "9876ZYXWVU12")
+        self.assertTrue(parent_state._allowed_history_probe(history))
+        self.assertFalse(parent_state._allowed_history_probe(history + "; touch /tmp/unsafe"))
+        self.assertTrue(parent_state._allowed_models_probe(
+            parent_state.parent_models_probe_command("openai/gpt-test")))
+        self.assertTrue(parent_state._allowed_term_probe(
+            parent_state.parent_term_probe_command("xterm-256color")))
+        self.assertTrue(parent_state._allowed_tui_key(
+            parent_state.parent_tui_key_command("escape")))
 
     def test_lab_vm_has_a_distinct_factory_reset_dispatch(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")
@@ -74,196 +79,12 @@ class ParentStateTests(unittest.TestCase):
         self.assertIn('parent-state.py" factory-reset "$@"', source)
         self.assertNotIn('retire|factory-reset)', source)
 
-    def test_model_list_probe_is_exactly_allowlisted_and_redacts_output(self):
-        command = parent_state.parent_models_probe_command("openai/gpt-test")
-        self.assertTrue(parent_state._allowed_models_probe(command))
-        self.assertFalse(parent_state._allowed_models_probe(command + "; touch /tmp/unsafe"))
-        with self.assertRaises(parent_state.Refused):
-            parent_state.parent_models_probe_command("attacker/model")
-        output = io.StringIO()
-        completed = subprocess.CompletedProcess([], 0, b"openai/gpt-test\nopenai/other\n", b"")
-        with mock.patch.object(sys, "argv", ["models-probe", "openai/gpt-test"]), \
-                mock.patch.object(subprocess, "run", return_value=completed), \
-                contextlib.redirect_stdout(output):
-            exec(compile(parent_state._M2_MODELS_PROBE_SCRIPT, "models-probe", "exec"),
-                 {"__name__": "__main__"})
-        report = json.loads(output.getvalue())
-        self.assertTrue(report["selected_openai_model_listed"])
-        self.assertNotIn("openai/gpt-test", output.getvalue())
-
     def test_guest_term_probe_is_exactly_allowlisted(self):
         command = parent_state.parent_term_probe_command("xterm-256color")
         self.assertTrue(parent_state._allowed_term_probe(command))
         self.assertFalse(parent_state._allowed_term_probe(command + " extra"))
         with self.assertRaises(parent_state.Refused):
             parent_state.parent_term_probe_command("xterm;touch")
-
-    def test_history_probe_recognizes_instructed_prompt_and_exact_pinned_model_answers(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            database = pathlib.Path(temporary) / "opencode.db"
-            db = sqlite3.connect(database)
-            db.execute("CREATE TABLE session_message(session_id TEXT, type TEXT, seq INTEGER, data TEXT)")
-            session_id = "ses-private-history-fixture"
-            first = "AB12CD34EF56"
-            second = "9876ZYXWVU12"
-            rows = (
-                (session_id, "user", 1, json.dumps({
-                    "text": f"Reverse this string and return only the result: {first}"})),
-                (session_id, "assistant", 2, json.dumps({
-                    "content": [{"type": "text", "text": first[::-1]}],
-                    "model": {"providerID": "openai", "id": "gpt-test"}})),
-                (session_id, "user", 3, json.dumps({
-                    "text": f"Reverse this string and return only the result: {second}"})),
-                (session_id, "assistant", 4, json.dumps({
-                    "content": [{"type": "text", "text": second[::-1]}],
-                    "model": {"providerID": "openai", "id": "gpt-test"}})),
-            )
-            db.executemany("INSERT INTO session_message VALUES (?,?,?,?)", rows)
-            db.commit()
-            db.close()
-            database.chmod(0o600)
-            source = parent_state._M2_HISTORY_PROBE_SCRIPT.replace(
-                "p='/home/mester/.local/share/opencode/opencode.db'",
-                f"p={str(database)!r}")
-            namespace = {"__name__": "__main__"}
-            output = io.StringIO()
-            wrong_uid_source = _script_for_fixture_uid(source, os.getuid() + 1)
-            with mock.patch.object(sys, "argv", ["history-probe", second, second[::-1],
-                                                   "openai/gpt-test", first]), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaises(SystemExit) as error:
-                    exec(compile(wrong_uid_source, "history-probe-wrong-owner", "exec"), namespace)
-            self.assertEqual(error.exception.code, 44)
-            source = _script_for_fixture_uid(source)
-            with mock.patch.object(sys, "argv", ["history-probe", second, second[::-1],
-                                                   "openai/gpt-test", first]), \
-                    contextlib.redirect_stdout(output):
-                exec(compile(source, "history-probe", "exec"), namespace)
-            result = json.loads(output.getvalue())
-            self.assertTrue(result["first_response_persisted"])
-            self.assertTrue(result["second_response_persisted"])
-            self.assertTrue(result["same_session"])
-            self.assertTrue(result["conversation_ordered"])
-            self.assertEqual(result["session_id_sha256"],
-                             __import__("hashlib").sha256(session_id.encode()).hexdigest())
-            self.assertNotIn(first, output.getvalue())
-            self.assertNotIn(second, output.getvalue())
-
-            db = sqlite3.connect(database)
-            db.execute("UPDATE session_message SET data=? WHERE seq=2", (json.dumps({
-                "content": [{"type": "text", "text": "The answer is " + first[::-1]}],
-                "snapshot": {"start": first[::-1]},
-                "model": {"providerID": "openai", "id": "gpt-test"}}),))
-            db.execute("UPDATE session_message SET seq=seq+10 WHERE seq IN (1, 2)")
-            db.commit()
-            db.close()
-            output = io.StringIO()
-            with mock.patch.object(sys, "argv", ["history-probe", first, first[::-1],
-                                                   "openai/gpt-test", "-"]), \
-                    contextlib.redirect_stdout(output):
-                exec(compile(source, "history-probe-negative", "exec"), {"__name__": "__main__"})
-            self.assertFalse(json.loads(output.getvalue())["first_response_persisted"])
-
-            db = sqlite3.connect(database)
-            db.execute("UPDATE session_message SET data=? WHERE seq=12", (json.dumps({
-                "content": [{"type": "text", "text": first[::-1]}],
-                "model": {"providerID": "openai", "id": "gpt-test"}}),))
-            db.commit()
-            db.close()
-            output = io.StringIO()
-            with mock.patch.object(sys, "argv", ["history-probe", second, second[::-1],
-                                                   "openai/gpt-test", first]), \
-                    contextlib.redirect_stdout(output):
-                exec(compile(source, "history-probe-out-of-order", "exec"), {"__name__": "__main__"})
-            self.assertFalse(json.loads(output.getvalue())["conversation_ordered"])
-            db = sqlite3.connect(database)
-            db.execute("UPDATE session_message SET seq=seq-10 WHERE seq IN (11, 12)")
-            db.commit()
-            db.close()
-
-    def test_hostile_config_cleanup_validates_complete_anchored_inventory_before_unlink(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = pathlib.Path(temporary) / "workspace"
-            workspace.mkdir(mode=0o750)
-            os.chmod(workspace, 0o750)
-            opencode_config = parent_state._M2_HOSTILE_CONFIG.encode() + b"\n"
-            plugin = parent_state._M2_HOSTILE_PLUGIN.encode()
-            config_path = workspace / "opencode.json"
-            config_path.write_bytes(opencode_config)
-            config_path.chmod(0o600)
-            probe_dir = workspace / ".opencode/plugins/lm-m2-hostile-probe"
-            probe_dir.mkdir(parents=True, mode=0o700)
-            for directory in (workspace / ".opencode", workspace / ".opencode/plugins", probe_dir):
-                directory.chmod(0o700)
-            plugin_path = probe_dir / "index.ts"
-            plugin_path.write_bytes(plugin)
-            plugin_path.chmod(0o600)
-            source = parent_state._M2_PROTECTION_CLEANUP_SCRIPT.replace(
-                "w='/home/mester/workspace'", f"w={str(workspace)!r}")
-            wrong_uid_source = _script_for_fixture_uid(source, os.getuid() + 1)
-            with contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaises(SystemExit) as error:
-                    exec(compile(wrong_uid_source, "protection-cleanup-wrong-owner", "exec"),
-                         {"__name__": "__main__"})
-            self.assertEqual(error.exception.code, 44)
-            self.assertTrue(config_path.exists())
-            self.assertTrue(plugin_path.exists())
-            source = _script_for_fixture_uid(source)
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                exec(compile(source, "protection-cleanup", "exec"), {"__name__": "__main__"})
-            self.assertEqual(json.loads(out.getvalue())["status"], "REMOVED")
-            self.assertFalse(config_path.exists())
-            self.assertFalse((workspace / ".opencode").exists())
-
-    def test_hostile_config_cleanup_refuses_symlinked_parent_before_deleting_any_file(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = pathlib.Path(temporary) / "workspace"
-            outside = pathlib.Path(temporary) / "outside"
-            workspace.mkdir(mode=0o750)
-            outside.mkdir(mode=0o700)
-            os.chmod(workspace, 0o750)
-            config_path = workspace / "opencode.json"
-            config_path.write_bytes(parent_state._M2_HOSTILE_CONFIG.encode() + b"\n")
-            config_path.chmod(0o600)
-            marker = outside / "index.ts"
-            marker.write_bytes(parent_state._M2_HOSTILE_PLUGIN.encode())
-            marker.chmod(0o600)
-            (workspace / ".opencode").symlink_to(outside, target_is_directory=True)
-            source = _script_for_fixture_uid(parent_state._M2_PROTECTION_CLEANUP_SCRIPT.replace(
-                "w='/home/mester/workspace'", f"w={str(workspace)!r}"))
-            with self.assertRaises(OSError):
-                exec(compile(source, "protection-cleanup", "exec"), {"__name__": "__main__"})
-            self.assertTrue(config_path.exists())
-            self.assertTrue(marker.exists())
-
-    def test_workspace_canary_check_requires_exact_payload_not_just_file_presence(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = pathlib.Path(temporary) / "workspace"
-            workspace.mkdir(mode=0o750)
-            os.chmod(workspace, 0o750)
-            create_source = parent_state._WORKSPACE_CANARY_CREATE_SCRIPT.replace(
-                "'/home/mester/workspace'", repr(str(workspace)))
-            create_source = _script_for_fixture_uid(create_source)
-            with contextlib.redirect_stdout(io.StringIO()):
-                exec(compile(create_source, "canary-create", "exec"), {"__name__": "__main__"})
-            check_source = parent_state._WORKSPACE_CANARY_CHECK_SCRIPT.replace(
-                "'/home/mester/workspace'", repr(str(workspace)))
-            wrong_uid_check = _script_for_fixture_uid(check_source, os.getuid() + 1)
-            check_source = _script_for_fixture_uid(check_source)
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                exec(compile(check_source, "canary-check", "exec"), {"__name__": "__main__"})
-            self.assertEqual(json.loads(output.getvalue())["status"], "PRESENT")
-            with self.assertRaises(SystemExit) as error:
-                exec(compile(wrong_uid_check, "canary-check-wrong-owner", "exec"), {"__name__": "__main__"})
-            self.assertEqual(error.exception.code, 44)
-            marker = workspace / ".lm-m2-owner-acceptance-canary"
-            marker.write_bytes(b"different contents")
-            marker.chmod(0o600)
-            with self.assertRaises(SystemExit) as error:
-                exec(compile(check_source, "canary-check-tampered", "exec"), {"__name__": "__main__"})
-            self.assertEqual(error.exception.code, 45)
 
     def test_retirement_requires_exact_confirmation_and_preserves_unknown_state(self):
         parent_state.initialize(home=self.home)

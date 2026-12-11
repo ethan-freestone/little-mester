@@ -23,8 +23,8 @@ VM_HOST_MAX_RETAINED_RUNS=8
 VM_HOST_WORKSPACE_MAX_BYTES=8589934592
 VM_HOST_BROWSER_AUTH_TIMEOUT=600
 VM_HOST_VIRTIOFS_ALLOCATED=0
-VM_HOST_IMAGE_URL='https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img'
-VM_HOST_IMAGE_SHA256='04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94'
+VM_HOST_IMAGE_URL='https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img'
+VM_HOST_IMAGE_SHA256='28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d'
 VM_HOST_DOCKER_IMAGE='busybox:1.36.1'
 VM_HOST_TRUSTED_PATH='/usr/sbin:/usr/bin:/sbin:/bin'
 VM_HOST_VIRTIOFSD_PATHS=(/usr/lib/virtiofsd /usr/libexec/virtiofsd /usr/lib/qemu/virtiofsd)
@@ -265,6 +265,26 @@ vm_host_resolve_virtiofsd() {
   return 1
 }
 
+vm_host_require_workspace_commands() {
+  local command executable
+  for command in python3 systemctl; do
+    executable="$(command -v "$command" 2>/dev/null || true)"
+    [[ -n "$executable" ]] || {
+      vm_host_error "required workspace host command missing: $command (host installation is never performed automatically)"
+      return 1
+    }
+    python3 -I "$VM_HOST_SCRIPT_ROOT/lib/vm/executable-policy.py" "$executable" >/dev/null || {
+      vm_host_error "workspace host command is not from a protected root-owned path: $command"
+      return 1
+    }
+  done
+  systemctl show --property=Version --value >/dev/null 2>&1 || {
+    vm_host_error 'systemd system manager is unavailable for workspace services'
+    return 1
+  }
+  vm_host_resolve_virtiofsd || return 1
+}
+
 vm_host_require_commands() {
   local command
   for command in qemu-system-x86_64 qemu-img curl cat mv ssh ssh-keygen ssh-keyscan socat python3 timeout sha256sum date mktemp mkdir chmod stat id grep rm sleep readlink; do
@@ -293,10 +313,13 @@ vm_host_require_commands() {
 }
 
 vm_host_preflight() {
-  local selected_workspace="" arg home state_root workspace
+  local selected_workspace="" workspace_services_only=0 arg home state_root workspace
   while (($#)); do
     arg="$1"; shift
     case "$arg" in
+      --workspace-services-only)
+        (( workspace_services_only == 0 )) || { vm_host_error '--workspace-services-only may appear only once'; return 2; }
+        workspace_services_only=1 ;;
       --workspace)
         (($#)) || { vm_host_error '--workspace requires a value'; return 2; }
         [[ -z "$selected_workspace" ]] || { vm_host_error '--workspace may appear only once'; return 2; }
@@ -304,15 +327,23 @@ vm_host_preflight() {
       *) vm_host_error "unsupported preflight argument: $arg"; return 2 ;;
     esac
   done
-  vm_host_require_kvm || return 1
-  vm_host_require_commands || return 1
+  if (( workspace_services_only )); then
+    vm_host_require_workspace_commands || return 1
+  else
+    vm_host_require_kvm || return 1
+    vm_host_require_commands || return 1
+  fi
   if [[ -n "$selected_workspace" ]]; then
     home="$(vm_host_account_home)" || { vm_host_error 'could not resolve invoking account home'; return 1; }
     state_root="$home/.local/state/little-mester/v3-smoke"
     workspace="$(vm_host_validate_workspace "$selected_workspace" "$VM_HOST_SCRIPT_ROOT" "$state_root")" || return 1
     vm_host_check_workspace_filesystem "$workspace" || return 1
   fi
-  printf 'HOST_PREFLIGHT_PASS\n'
+  if (( workspace_services_only )); then
+    printf 'HOST_WORKSPACE_SERVICES_PREFLIGHT_PASS\n'
+  else
+    printf 'HOST_PREFLIGHT_PASS\n'
+  fi
 }
 
 vm_host_is_under() {
@@ -1095,10 +1126,28 @@ vm_host_wait_ssh() {
   vm_host_error "guest SSH did not become ready within ${VM_HOST_BOOT_TIMEOUT}s"
 }
 
+vm_host_cloud_init_status_command() {
+  local guest_helper=/usr/local/libexec/mester-vm-cloud-init-status.py
+  local source_helper="$VM_HOST_SCRIPT_ROOT/lib/vm/cloud-init-status.py"
+  local digest_line digest
+  [[ -f "$source_helper" && ! -L "$source_helper" ]] || return 1
+  digest_line="$(/usr/bin/sha256sum -- "$source_helper")" || return 1
+  digest="${digest_line%% *}"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf 'if [ ! -f %q ] || [ -L %q ] || [ "$(/usr/bin/stat --format=%%u:%%g:%%a:%%h:%%F -- %q 2>/dev/null)" != "0:0:644:1:regular file" ]; then exit 41; fi; ' \
+    "$guest_helper" "$guest_helper" "$guest_helper"
+  printf 'printf "%%s  %%s\\n" %q %q | /usr/bin/sha256sum -c - >/dev/null || exit 41; /usr/bin/python3 -I %q wait\n' \
+    "$digest" "$guest_helper" "$guest_helper"
+}
+
 vm_host_provisioning_ready() {
-  local run_dir="$1" security_output="$1/docker-security.raw" security status
+  local run_dir="$1" security_output="$1/docker-security.raw" security status cloud_init_command
   printf 'stage: waiting for cloud-init and rootless guest readiness\n'
-  if vm_host_ssh "$run_dir" 'cloud-init status --wait --long >/dev/null 2>&1' "$VM_HOST_PROVISION_TIMEOUT"; then
+  cloud_init_command="$(vm_host_cloud_init_status_command)" || {
+    vm_host_error 'could not prepare the fixed cloud-init status command'
+    return 1
+  }
+  if vm_host_ssh "$run_dir" "$cloud_init_command" "$VM_HOST_PROVISION_TIMEOUT"; then
     :
   else
     status=$?

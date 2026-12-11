@@ -73,68 +73,54 @@ not receive access by broadening host permissions.
 
 ### Service and socket boundary
 
-Keep QEMU under the dedicated `lm-vm` system service identity. Add a separate systemd
-workspace service running `virtiofsd` as the invoking owner, not as root and not as
-`lm-vm`. Systemd binds the selected host source onto the pre-created, owner-scoped
-`/run/little-mester-vm-workspace-share` runtime directory. That host-side target is
-deliberately distinct from guest `/workspace`: virtiofsd serves the runtime target and
-the guest mounts that export at `/workspace`. The service uses `ProtectHome=tmpfs` to
-hide the host home hierarchy while allowing systemd's explicit workspace bind; systemd
-does not support `BindPaths=` sources nested under `/home` with `ProtectHome=yes`.
-It uses `ProtectSystem=strict`, `ReadWritePaths` limited to the runtime share and socket
-directories, private temp, and a `NoExecPaths=/` execution boundary. `NoNewPrivileges` is disabled
-only because virtiofsd 1.10 creates its user namespace through the setuid
-`newuidmap`/`newgidmap` helpers. Sandboxing options that systemd uses to force
-`NoNewPrivileges` (including `PrivateDevices`, `RestrictSUIDSGID`, and
-`RestrictAddressFamilies`) are intentionally omitted; the daemon's own namespace
-sandbox and the unit's filesystem namespace remain in force. `ExecPaths=` permits only
-the system executable/library trees needed by Python, virtiofsd, its loader, and mapping
-helpers; these trees must remain root-controlled.
-Pass the explicit virtiofsd namespace sandbox option; do not enable submount announcing.
+The old virtiofsd 1.10/setuid-helper design described in earlier versions of this
+document is superseded. The current production source requires upstream virtiofsd
+1.13.2 and does not require host `newuidmap`/`newgidmap` or disable
+`NoNewPrivileges`. A root-owned, systemd-confined adapter validates the assigned
+workspace, creates the listener, forks a direct child into a user namespace, and
+parent-writes and verifies exact UID/GID maps. The maps cover the private workspace
+service identity, the selected owner's UID and primary GID, and a bounded snapshot of
+the owner's supplementary GIDs; mapping IDs does not add supplementary group
+membership or change host file modes. The adapter then execs upstream
+`virtiofsd --sandbox namespace --no-announce-submounts` with a scrubbed environment.
+Upstream virtiofsd owns the remaining namespace, proc view, pivot, seccomp, and
+capability setup. The production path does not use the former custom namespace/proc
+bootstrap, which remains candidate-diagnostic-only. These are implementation contracts,
+not hosted security or file-operation qualification results.
 
-The fixed `ExecStart=+` prefix is used only so the launcher can open and validate the
-root-owned code-update lock before dropping to the fixed service identity. Because `+`
-also bypasses systemd's per-command `NoNewPrivileges=` setting, the locked launcher
-explicitly sets `PR_SET_NO_NEW_PRIVS` after dropping identity for QEMU, proxy, and metrics
-services. Workspace is the deliberate exception: it preserves the documented
-virtiofsd 1.10 `newuidmap`/`newgidmap` privilege-transition requirement above. Whether
-every supported installed virtiofsd actually invokes those helpers, and how those helpers
-are configured on a host, is not verified by source inspection or the dependency-presence
-check; do not treat workspace as having the same no-new-privileges boundary.
+The workspace unit retains `NoNewPrivileges=yes`, a fixed capability bound, private
+temporary storage, `ProtectHome=tmpfs`, `ProtectSystem=strict`, closed device access,
+and narrow writable runtime paths. The adapter verifies the exec'd daemon identity and
+promotes its PID to systemd `MainPID`; the readiness post-step separately checks that
+the exact daemon invocation reached its vhost-user accept loop before QEMU starts.
+Keep `ProtectKernelTunables=yes` on the other existing VM services; no policy change is
+authorized by the earlier diagnostic interaction, which did not establish causation.
 
-The root installer creates a dedicated runtime socket directory owned by the workspace
-owner and group `lm-vm-control`, with mode `0750`; the workspace service starts with the
-owner's primary group so virtiofsd's supported user-namespace ID maps work. virtiofsd is
-given the fixed `lm-vm-control` socket group, and its owner-identity `ExecStartPost`
-waits for the socket and normalizes its mode to `0660` without root-side ownership
-changes. Systemd creates the private runtime directory before starting commands; the
-owner-side post step changes only that owner-controlled directory's group to
-`lm-vm-control`. The daemon sets the socket group during its own startup. The directory
-is not writable by the QEMU group, so QEMU can connect but cannot replace the socket.
-The installed account policy must limit `lm-vm-control` to the owner and `lm-vm`. The
-socket path and every ancestor are checked for type, owner/group, mode, and symlinks
-before QEMU starts. No socket is placed under the owner's `0700` `/run/user/<uid>`
-directory, and no service
-opens a TCP listener for filesystem access.
+The installer creates the root-owned runtime and share directories. The virtiofs
+listener is published under `/run/little-mester-vm-workspace`, with its assigned owner,
+VM group, and mode verified before QEMU starts; QEMU may connect but cannot replace
+the socket. The selected host directory is presented inside the daemon namespace as
+`/workspace`. No TCP listener is opened for filesystem access. Hosted confirmation of
+socket lifecycle, DAC behavior, guest reads/writes, and cleanup remains outstanding.
 
 The VM unit requires and follows the workspace unit; the workspace unit is part of the
-VM unit and stops after QEMU. This gives startup order `validated assignment → share
-socket ready → QEMU → guest cloud-init/mount/readiness`, and stop order `QMP guest
-shutdown → QEMU exit → virtiofsd stop/socket removal`. If QEMU shutdown fails, the share
-is retained until QEMU exit is proven. `up` confirms `/workspace` is a virtiofs mount and
+VM unit and stops after QEMU. The intended order is `validated assignment → verified
+daemon accept loop/socket → QEMU → guest cloud-init/mount/readiness`, then QMP shutdown,
+QEMU exit, daemon stop, and socket cleanup. If QEMU shutdown fails, the share must be
+retained until QEMU exit is proven. `up` confirms `/workspace` is a virtiofs mount and
 performs a nonce-based host→guest read and guest→host write probe, removing only its own
 temporary marker by identity. `status` reports the canonical host path and
-`/workspace`; it never reports credentials.
+`/workspace`; it never reports credentials. Full hosted lifecycle confirmation remains
+pending.
 
-Systemd's dynamic `BindPaths=` value must be generated only by the fixed root-owned
-workspace configurator after validating the invoking UID, canonical path, repository
-opt-in, and mount table. It must be escaped as a systemd unit value, never interpolated
-into a shell command. The serving process checks the assigned source inode through the
-visible bind mount and rejects nested mounts in that same sandbox before executing
-virtiofsd. Tests must cover spaces and systemd-special characters in paths,
-symlink argument resolution, nested bind-mount rejection, source replacement between
-validation/start, and escape-symlink reads from the guest. If any of these cannot be
-proved on the supported virtiofsd/systemd versions, sharing fails closed.
+The fixed root-owned workspace configurator validates the invoking UID, canonical path,
+repository opt-in, and mount table before publishing the assignment and its path identity.
+The service rechecks the assigned source identity and mount boundaries before starting
+the daemon; the dynamic systemd value is not interpolated into a shell command. Tests
+cover spaces and systemd-special characters in paths, symlink argument resolution,
+nested bind-mount rejection, source replacement between validation/start, and escape-
+symlink reads from the guest. These local checks do not replace the pending hosted
+systemd/KVM and guest file-operation qualification.
 
 ### Repository self-development
 
@@ -157,9 +143,10 @@ restart the currently running parent VM.
   browser handoff, callback, provider exchange, and credential persistence.
 - **Metrics:** reuse the repository's bounded schema/collector. The guest gets one fixed
   read-only host metrics endpoint over an explicit QEMU `guestfwd` mapping to a
-  host-loopback listener; only fixed GET paths and bounded JSON responses are accepted.
-  This is a new host→guest data channel and must be documented, loopback-only, absent
-  from generic proxy policy, and tested for rejection of arbitrary paths/methods/hosts.
+  mode-0600 Unix socket private to the VM service identity; only fixed GET paths and bounded
+  JSON responses are accepted. This host→guest data channel must stay behind restricted
+  `guestfwd`, create no host TCP listener, remain absent from generic proxy policy, and reject
+  arbitrary paths/methods/hosts.
   Every display labels source as host; missing sensors/channel render an explicit
   unavailable state, never guest metrics labelled as host.
 - **TUI exit:** preserve the custom confirmation policy. Exercise Ctrl+C, Esc, N, Y, Q,

@@ -1,0 +1,6004 @@
+#!/usr/bin/env python3
+"""Focused protocol and signed-artifact tests for the named-profile control path."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import dataclasses
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import pty
+import pwd
+import re
+import shlex
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXPECTED_BOOTSTRAP_CAP_NAMES = (
+    "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
+    "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
+
+
+def load(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=importlib.machinery.SourceFileLoader(name, str(path)))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
+SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
+SYSTEM_WORKSPACE = load(
+    "test_profile_control_system_workspace", ROOT / "lib/vm/system-vm-workspace.py")
+INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
+CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
+
+
+@contextlib.contextmanager
+def real_sha_lock_fixture(directory: pathlib.Path, sha: str):
+    """Use the production lock implementation against a root-owned temp lock."""
+    if os.geteuid() != 0:
+        raise unittest.SkipTest("real SHA lease metadata checks require root")
+    lock_root = directory / "sha-locks"
+    lock_root.mkdir(mode=0o755)
+    path = lock_root / f"sha-{sha}.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+    with (mock.patch.object(CONTROL, "CONTROL_LOCK_ROOT", lock_root),
+          mock.patch.object(CONTROL, "_ensure_control_lock_root")):
+        yield lock_root
+
+
+@contextlib.contextmanager
+def use_lifecycle(lifecycle):
+    yield lifecycle
+
+
+def make_probe_layout(directory: pathlib.Path,
+                     state_directory: pathlib.Path | None = None, *,
+                     config_directory: pathlib.Path | None = None,
+                     systemd_unit_directory: pathlib.Path | None = None):
+    unit_directory = systemd_unit_directory or directory / "systemd"
+    unit_directory.mkdir(mode=0o755, exist_ok=True)
+    os.chmod(unit_directory, 0o755)
+    unit = "vm-fixture.service"
+    guard = unit_directory / f"{unit}.d" / "profile-guard.conf"
+    return INSTALLER.ProfileControlLayout(
+        state_directory=state_directory or directory / "state",
+        config_directory=config_directory or directory / "config",
+        systemd_unit_directory=unit_directory,
+        system_units=(unit,),
+        manifest=directory / "control-manifest.json",
+        guard_targets=((unit, guard),),
+    )
+
+
+@contextlib.contextmanager
+def root_owned_fixture_metadata(directory: pathlib.Path, layouts, overrides=None):
+    """Use real fixture objects while supplying the host's root/group identities."""
+    overrides = {} if overrides is None else overrides
+    state_directories = {layout.state_directory for layout in layouts}
+    config_directories = {layout.config_directory for layout in layouts}
+    external_ancestors = set(directory.parents)
+    real_lstat = os.lstat
+    real_getgrnam = INSTALLER.grp.getgrnam
+
+    class FixtureStat:
+        def __init__(self, original, *, uid, gid, explicit_overrides):
+            self._original = original
+            self.st_uid = uid
+            self.st_gid = gid
+            for name, value in explicit_overrides.items():
+                setattr(self, name, value)
+
+        def __getattr__(self, name):
+            return getattr(self._original, name)
+
+    def fake_lstat(raw, *args, **kwargs):
+        path = pathlib.Path(raw)
+        result = real_lstat(path, *args, **kwargs)
+        in_fixture_tree = path == directory or directory in path.parents
+        if not in_fixture_tree and path not in external_ancestors:
+            return result
+        gid = 0
+        if path in state_directories:
+            gid = 998
+        if path in config_directories:
+            gid = 997
+        return FixtureStat(result, uid=0, gid=gid,
+                           explicit_overrides=overrides.get(path, {}))
+
+    def fake_getgrnam(name):
+        if name == "lm-vm":
+            return SimpleNamespace(gr_gid=998)
+        if name == "lm-vm-control":
+            return SimpleNamespace(gr_gid=997)
+        return real_getgrnam(name)
+
+    with (mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+          mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=fake_getgrnam)):
+        yield
+
+
+class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
+    def test_service_only_assignment_holds_production_lifecycle_leases(self):
+        with mock.patch.object(CI_PROFILE, "run") as run:
+            CI_PROFILE.prepare_profile_workspace_for_unit_only(
+                SimpleNamespace(name="dev", owner_uid=1000),
+                pathlib.Path("/workspace-fixture"), pathlib.Path("/repository"))
+        argv = run.call_args.args[0]
+        script = argv[argv.index("-c") + 1]
+        compile(script, "workspace-only-assignment", "exec")
+        names = ("_require_owner", "_take_maintenance_lock", "_take_profile_catalog_lock",
+                 "_take_profile_operation_lock", "_load_profile", "_prepare_profile_workspace")
+        positions = [script.index(name) for name in names]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("with contextlib.ExitStack() as leases:", script)
+        self.assertIn("exclusive=True", script)
+        self.assertEqual(script.count("leases.callback(os.close,"), 3)
+
+    def test_fixture_uses_enrolled_order_not_inherited_group_order(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        with (mock.patch.object(CI_PROFILE.pwd, "getpwuid", return_value=owner),
+              mock.patch.object(CI_PROFILE.os, "getgrouplist", return_value=[1000, 44, 27, 44]),
+              mock.patch.object(CI_PROFILE.os, "getgroups", return_value=[44, 1000])):
+            # 27 still occupies mapping row 1001 even though this host process
+            # cannot chgrp a fixture to it. Choosing 44 must retain row 1002.
+            self.assertEqual(CI_PROFILE.profile_workspace_secondary_gid(1000), (44, 1002))
+
+    def test_fixture_refuses_missing_inherited_secondary_group(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        with (mock.patch.object(CI_PROFILE.pwd, "getpwuid", return_value=owner),
+              mock.patch.object(CI_PROFILE.os, "getgrouplist", return_value=[1000, 27]),
+              mock.patch.object(CI_PROFILE.os, "getgroups", return_value=[1000])):
+            with self.assertRaisesRegex(RuntimeError, "requires an inherited"):
+                CI_PROFILE.profile_workspace_secondary_gid(1000)
+
+    def test_fixture_reuses_production_snapshot_bound_and_validation(self):
+        owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
+        for gids in ([True], list(range(100, 165))):
+            with (self.subTest(gids=gids),
+                  mock.patch.object(CI_PROFILE.pwd, "getpwuid", return_value=owner),
+                  mock.patch.object(CI_PROFILE.os, "getgrouplist", return_value=gids),
+                  mock.patch.object(CI_PROFILE.os, "getgroups", return_value=gids)):
+                with self.assertRaises(CI_PROFILE.WORKSPACE_POLICY.Refused):
+                    CI_PROFILE.profile_workspace_secondary_gid(1000)
+
+    def test_guest_script_exercises_owner_bits_without_membership_sync(self):
+        script = CI_PROFILE.profile_workspace_secondary_gid_script("fixture-token", 1002)
+        compile(script, "secondary-gid-guest-fixture", "exec")
+        self.assertIn("st.st_uid==1000 and st.st_gid==1002", script)
+        self.assertIn("stat.S_IMODE(st.st_mode)==0o600", script)
+        self.assertIn("os.O_RDWR|os.O_NOFOLLOW", script)
+        self.assertIn("os.rename(source,root+'/renamed')", script)
+        self.assertIn("os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600", script)
+        self.assertNotIn("setgroups", script)
+        self.assertNotIn("chown", script)
+        self.assertNotIn("chmod", script)
+        self.assertNotIn("0o060", script)
+
+    def test_restart_readback_requires_host_edit_and_mapped_gid(self):
+        with (mock.patch.object(CI_PROFILE, "profile_workspace_secondary_gid", return_value=(44, 1002)),
+              mock.patch.object(CI_PROFILE, "profile_guest_ssh") as ssh):
+            CI_PROFILE.verify_profile_workspace_secondary_gid_readback(
+                SimpleNamespace(owner_uid=1000), "fixture")
+        argv = shlex.split(ssh.call_args.args[1])
+        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+        compile(argv[3], "secondary-gid-restart-readback", "exec")
+        self.assertIn("st.st_gid==1002", argv[3])
+        self.assertIn("secondary-guest-fixture-host-edit", argv[3])
+
+
+class WorkspaceCommitRevocationTests(unittest.TestCase):
+    def setUp(self):
+        self.instance = SimpleNamespace(
+            name="dev", owner_uid=1000, workspace_dropin=pathlib.Path("/unused/dropin"),
+            vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
+            workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service")
+        self.old = {"path": "/old"}
+        self.new = {"path": "/new"}
+        self.mapping = {"workspace": self.old,
+                        "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        self.core = mock.Mock()
+        self.core.instance_from_mapping.return_value = self.instance
+        self.lifecycle = SimpleNamespace(stop_systemd_units=mock.Mock(return_value=0),
+                                         Refused=RuntimeError)
+        self.events = []
+        stack = self.enterContext(contextlib.ExitStack())
+        self.query = stack.enter_context(mock.patch.object(
+            CONTROL, "_query_systemd_unit", side_effect=lambda unit: {
+                "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
+                "ControlGroup": f"/system.slice/{unit}"}))
+        stack.enter_context(mock.patch.object(
+            CONTROL, "_system_vm_lease",
+            side_effect=lambda *_args: use_lifecycle(self.lifecycle)))
+        self.stopped = stack.enter_context(mock.patch.object(
+            CONTROL, "_require_profile_units_stopped",
+            side_effect=lambda _: self.events.append("stopped")))
+        self.empty = stack.enter_context(mock.patch.object(
+            CONTROL, "_require_empty_cgroup_tree",
+            side_effect=lambda *a, **kw: self.events.append("empty")))
+        self.jobs = stack.enter_context(mock.patch.object(
+            CONTROL, "_check_profile_jobs", side_effect=lambda _: self.events.append("jobs")))
+        stack.enter_context(mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value="bind"))
+        self.publish = stack.enter_context(mock.patch.object(
+            CONTROL, "_publish_profile_dropin",
+            side_effect=lambda *a: self.events.append("publish")))
+        stack.enter_context(mock.patch.object(CONTROL, "_verify_workspace_dropin"))
+        stack.enter_context(mock.patch.object(CONTROL.os, "lstat", return_value=SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o600, st_uid=0, st_nlink=1, st_dev=1, st_ino=2)))
+        self.run = stack.enter_context(mock.patch.object(
+            CONTROL.subprocess, "run", return_value=SimpleNamespace(returncode=0)))
+        stack.enter_context(mock.patch.object(CONTROL, "_assert_profile_ports_unbound"))
+
+    def commit(self, record=None):
+        return CONTROL._commit_profile_workspace(
+            self.core, self.mapping, self.instance, self.new if record is None else record)
+
+    def assert_unpublished(self):
+        self.publish.assert_not_called()
+        self.core.atomic_write_mapping.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_replacement_proves_revocation_before_publication(self):
+        updated, _ = self.commit()
+        self.assertEqual(updated["workspace"], self.new)
+        self.assertEqual(self.mapping["workspace"], self.old)
+        self.lifecycle.stop_systemd_units.assert_called_once_with(
+            CONTROL._profile_unit_names(self.instance))
+        self.assertEqual(self.events, ["stopped", "empty", "empty", "empty", "empty", "jobs", "publish"])
+        self.assertEqual(self.empty.call_args_list, [
+            mock.call(f"/system.slice/{unit}", unit=unit)
+            for unit in CONTROL._profile_unit_names(self.instance)])
+        self.core.atomic_write_mapping.assert_called_once()
+
+    def test_first_assignment_also_proves_no_consumers(self):
+        self.mapping["workspace"] = None
+        self.commit()
+        self.stopped.assert_called_once_with(self.instance)
+
+    def test_pre_stop_cgroups_survive_a_cleared_control_group_property(self):
+        self.query.side_effect = lambda unit: {
+            "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0",
+            "ControlGroup": f"/old.slice/{unit}"}
+        self.commit()
+        for unit in CONTROL._profile_unit_names(self.instance):
+            self.empty.assert_any_call(f"/old.slice/{unit}", unit=unit)
+            self.empty.assert_any_call(f"/system.slice/{unit}", unit=unit)
+        self.assertEqual(self.empty.call_count, 8)
+
+    def test_unknown_consumer_unit_cannot_publish_or_stop_other_units(self):
+        self.query.return_value = {"LoadState": "not-found", "ControlGroup": ""}
+        self.query.side_effect = None
+        with self.assertRaisesRegex(CONTROL.Refused, "known loaded"):
+            self.commit()
+        self.lifecycle.stop_systemd_units.assert_not_called()
+        self.assert_unpublished()
+
+    def test_failed_restart_clears_failure_only_after_empty_cgroups_and_jobs(self):
+        self.query.side_effect = lambda unit: {
+            "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
+        self.commit(self.old)
+        self.assertEqual(self.run.call_args_list[0].args[0],
+                         ["/usr/bin/systemctl", "reset-failed", *CONTROL._profile_unit_names(self.instance)])
+        self.assertEqual(self.events, ["empty"] * 4 + ["jobs", "stopped", "jobs", "publish"])
+
+    def test_failed_unit_with_old_holders_cannot_hide_its_failure_evidence(self):
+        self.query.side_effect = lambda unit: {
+            "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
+        self.empty.side_effect = CONTROL.Refused("old holder remains")
+        with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
+            self.commit(self.old)
+        self.assert_unpublished()
+
+    def test_failed_reset_error_prevents_assignment_publication(self):
+        self.query.side_effect = lambda unit: {
+            "LoadState": "loaded", "ActiveState": "failed", "MainPID": "0", "ControlGroup": ""}
+        self.run.return_value.returncode = 1
+        with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
+            self.commit(self.old)
+        self.publish.assert_not_called()
+        self.core.atomic_write_mapping.assert_not_called()
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_unchanged_assignment_proves_revocation_before_restart(self):
+        self.commit(self.old)
+        self.lifecycle.stop_systemd_units.assert_called_once_with(
+            CONTROL._profile_unit_names(self.instance))
+        self.stopped.assert_called_once_with(self.instance)
+        self.assertEqual(self.empty.call_count, 4)
+        self.jobs.assert_called_once()
+        self.core.atomic_write_mapping.assert_not_called()
+
+    def test_stop_failure_preserves_old_assignment(self):
+        self.lifecycle.stop_systemd_units.return_value = 1
+        with self.assertRaisesRegex(CONTROL.Refused, "could not stop"):
+            self.commit()
+        self.assert_unpublished()
+
+    def test_stop_refusal_preserves_old_assignment(self):
+        self.lifecycle.stop_systemd_units.side_effect = RuntimeError("stop refused")
+        with self.assertRaisesRegex(CONTROL.Refused, "could not stop"):
+            self.commit()
+        self.assert_unpublished()
+
+    def test_live_process_or_pending_job_preserves_old_assignment(self):
+        for barrier in (self.stopped, self.empty, self.jobs):
+            with self.subTest(barrier=barrier):
+                previous = barrier.side_effect
+                barrier.side_effect = CONTROL.Refused("old consumer remains")
+                try:
+                    with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
+                        self.commit()
+                    self.assert_unpublished()
+                finally:
+                    barrier.side_effect = previous
+
+    def test_unchanged_assignment_with_old_holders_cannot_publish_or_restart(self):
+        for barrier in (self.stopped, self.empty, self.jobs):
+            with self.subTest(barrier=barrier):
+                previous = barrier.side_effect
+                barrier.side_effect = CONTROL.Refused("old consumer remains")
+                try:
+                    with self.assertRaisesRegex(CONTROL.Refused, "all old consumers"):
+                        self.commit(self.old)
+                    self.assert_unpublished()
+                finally:
+                    barrier.side_effect = previous
+
+
+class WorkspaceServiceAccountTests(unittest.TestCase):
+    def test_workspace_account_allocation_uses_only_its_derived_identity_and_marker(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        marker = CONTROL._profile_account_marker(1000, "dev", "workspace")
+        user = SimpleNamespace(pw_uid=500, pw_gid=501)
+        group = SimpleNamespace(gr_gid=501)
+        with (mock.patch.object(CONTROL, "_system_account_absent") as absent,
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL, "_verify_profile_account_identity", return_value=(user, group)) as verify,
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            self.assertEqual(CONTROL._create_account(
+                instance.workspace_user, pathlib.Path("/var/empty"), marker=marker), (500, 501))
+        absent.assert_called_once_with(instance.workspace_user)
+        self.assertEqual(run.call_args_list[0].args[0],
+                         ["/usr/sbin/groupadd", "--system", instance.workspace_user])
+        self.assertIn(marker, run.call_args_list[1].args[0])
+        verify.assert_called_once_with(instance.workspace_user, 500, 501, "/var/empty", marker)
+
+    def test_foreign_account_collision_does_not_allocate_or_modify_anything(self):
+        with (mock.patch.object(CONTROL, "_system_account_absent", side_effect=CONTROL.Refused("foreign account")),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            with self.assertRaisesRegex(CONTROL.Refused, "foreign account"):
+                CONTROL._create_account("lmw-test", pathlib.Path("/var/empty"), marker="marker")
+        run.assert_not_called()
+
+    def test_workspace_account_participates_in_identity_validation_and_durable_removal(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        accounts = {role: {"name": getattr(instance, f"{role}_user"), "uid": 400 + index,
+                           "gid": 500 + index}
+                    for index, role in enumerate(("vm", "proxy", "workspace"))}
+        mapping = {"name": "dev", "owner_uid": 1000, "accounts": accounts,
+                   "workspace": None, "provisioning": None}
+        with mock.patch.object(CONTROL, "_verify_profile_account_identity") as verify:
+            CONTROL._verify_profile_accounts(mapping)
+        self.assertEqual([call.args[0] for call in verify.call_args_list],
+                         [accounts[role]["name"] for role in ("vm", "proxy", "workspace")])
+        order = CONTROL._remove_phase_order(mapping, instance, [])
+        self.assertLess(order.index("account-removed-proxy-group"), order.index("account-marking-workspace"))
+        self.assertLess(order.index("account-removed-workspace-group"), order.index("accounts-removed"))
+
+    def test_legacy_v2_mapping_remains_readable_and_removable_without_workspace_account(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40,
+                                     workspace_uid=None, workspace_gid=None)
+        accounts = {role: {"name": getattr(instance, f"{role}_user"),
+                           "uid": 400 + index, "gid": 500 + index}
+                    for index, role in enumerate(("vm", "proxy"))}
+        mapping = {"name": "dev", "owner_uid": 1000, "accounts": accounts,
+                   "workspace": None, "provisioning": None}
+        with mock.patch.object(CONTROL, "_verify_profile_account_identity") as verify:
+            CONTROL._verify_profile_accounts(mapping)
+        self.assertEqual([call.args[0] for call in verify.call_args_list],
+                         [accounts[role]["name"] for role in ("vm", "proxy")])
+        order = CONTROL._remove_phase_order(mapping, instance, [])
+        self.assertIn("account-removed-proxy-group", order)
+        self.assertNotIn("account-marking-workspace", order)
+        self.assertEqual(order[-1], "accounts-removed")
+        with self.assertRaisesRegex(CONTROL.Refused, "without migrating its mapping"):
+            CONTROL._require_recorded_workspace_account(mapping)
+
+    def test_legacy_workspace_renderer_is_for_old_file_removal_only(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40,
+                                     workspace_uid=None, workspace_gid=None,
+                                     workspace_path="/home/mester/project",
+                                     workspace_device=8, workspace_inode=19,
+                                     workspace_mount_id=27)
+        rendered = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
+        self.assertIn("Type=exec\n", rendered)
+        self.assertIn(f"User={instance.owner_uid}\n", rendered)
+        self.assertIn("--sandbox namespace", rendered)
+        self.assertIn("service workspace-check dev", rendered)
+        self.assertNotIn("Type=notify", rendered)
+        policy = SimpleNamespace(_systemd_bind_path=mock.Mock(
+            return_value="[Service]\nBindPaths=/home/mester/project:/workspace\n"))
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            dropin = CONTROL._expected_workspace_dropin(instance).decode("ascii")
+        self.assertEqual(dropin, "[Service]\nRootDirectoryStartOnly=yes\n"
+                         "BindPaths=/home/mester/project:/workspace\n"
+                         f"BindPaths={instance.workspace_runtime}:/run/profile\n")
+
+    def test_workspace_user_and_group_removal_require_the_recorded_marker_and_ids(self):
+        name = "lmw-test"
+        mapping = {"name": "dev", "owner_uid": 1000,
+                   "accounts": {"workspace": {"name": name, "uid": 500, "gid": 501}}}
+        marker = CONTROL._profile_account_marker(1000, "dev", "workspace")
+        with (mock.patch.object(CONTROL, "_verify_removal_account"),
+              mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=[SimpleNamespace(pw_gecos=marker), KeyError(name)]),
+              mock.patch.object(CONTROL.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run):
+            CONTROL._remove_service_user(mapping, SimpleNamespace(), "workspace")
+        self.assertEqual(run.call_args.args[0], ["/usr/sbin/userdel", name])
+        with (mock.patch.object(CONTROL.grp, "getgrnam", side_effect=[SimpleNamespace(gr_gid=501, gr_mem=[]), KeyError(name)]),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[]),
+              mock.patch.object(CONTROL.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run):
+            CONTROL._remove_service_group(mapping, "workspace")
+        self.assertEqual(run.call_args.args[0], ["/usr/sbin/groupdel", name])
+
+
+class RequestTests(unittest.TestCase):
+    def read_request(self, payload: bytes) -> dict:
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        with mock.patch.object(CONTROL.sys, "stdin", stdin):
+            return CONTROL._read_request()
+
+    def test_lifecycle_protocol_has_only_name_and_operation(self):
+        request = self.read_request(b'{"schema_version":1,"operation":"status","name":"dev"}\n')
+        self.assertEqual(request, {
+            "operation": "status", "name": "dev", "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False})
+
+    def test_reset_protocol_is_exact_and_typed(self):
+        request = self.read_request(
+            b'{"schema_version":1,"operation":"reset","name":"dev"}\n')
+        self.assertEqual((request["operation"], request["name"]), ("reset", "dev"))
+        for payload in (
+                b'{"schema_version":1,"operation":"reset"}',
+                b'{"schema_version":1,"operation":"reset","name":"dev",'
+                b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
+                b'{"schema_version":1,"operation":"reset","name":"system"}'):
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
+
+class RuntimeInventoryTests(unittest.TestCase):
+    def make_runtime(self, parent: pathlib.Path, sha: str) -> tuple[pathlib.Path, str]:
+        root = parent / sha
+        root.mkdir(mode=0o755)
+        file_rows = []
+        for relative, mode in sorted(CONTROL.PROFILE_RUNTIME_FILES.items()):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            path.parent.chmod(0o755)
+            payload = f"fixture runtime asset: {relative}\n".encode()
+            path.write_bytes(payload)
+            path.chmod(mode)
+            file_rows.append({
+                "path": relative,
+                "git_mode": "100755" if mode == 0o755 else "100644",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            })
+        for relative in CONTROL.PROFILE_RUNTIME_DIRECTORIES:
+            (root / relative).chmod(0o755)
+        manifest = {
+            "schema_version": 1,
+            "commit_sha": sha,
+            "profile_runtime_api": CONTROL.PROFILE_RUNTIME_API,
+            "control_helper_api_min": CONTROL.PROFILE_CONTROL_API_MIN,
+            "control_helper_api_max": CONTROL.PROFILE_CONTROL_API_MAX,
+            "files": file_rows,
+        }
+        payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=True) + "\n").encode("ascii")
+        manifest_path = root / "manifest.json"
+        manifest_path.write_bytes(payload)
+        manifest_path.chmod(0o444)
+        root.chmod(0o755)
+        return root, hashlib.sha256(payload).hexdigest()
+
+    def root_owned_stats(self, root: pathlib.Path):
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def synthetic(info):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_ino=info.st_ino, st_dev=info.st_dev,
+                st_nlink=info.st_nlink, st_uid=0, st_gid=0, st_size=info.st_size,
+                st_blocks=getattr(info, "st_blocks", 1), st_atime=info.st_atime,
+                st_mtime=info.st_mtime, st_ctime=info.st_ctime,
+            )
+
+        def is_runtime_fd(fd):
+            try:
+                return pathlib.Path(os.readlink(f"/proc/self/fd/{fd}")).is_relative_to(root)
+            except (OSError, ValueError):
+                return False
+
+        def fake_stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            dir_fd = kwargs.get("dir_fd")
+            if (dir_fd is not None and is_runtime_fd(dir_fd)) or (
+                    isinstance(path, (str, os.PathLike))
+                    and pathlib.Path(path).is_absolute()
+                    and pathlib.Path(path).is_relative_to(root)):
+                return synthetic(info)
+            return info
+
+        def fake_fstat(fd):
+            info = real_fstat(fd)
+            return synthetic(info) if is_runtime_fd(fd) else info
+
+        return (mock.patch.object(CONTROL.os, "stat", side_effect=fake_stat),
+                mock.patch.object(CONTROL.os, "fstat", side_effect=fake_fstat))
+
+    def test_runtime_manifest_walks_exact_tree_and_binds_api_compatibility(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-manifest-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            _tree, expected_digest = self.make_runtime(runtime_root, sha)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), expected_digest)
+                extra = runtime_root / sha / "unexpected"
+                extra.write_text("unexpected", encoding="ascii")
+                with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
+                    CONTROL._runtime_manifest(sha)
+
+    def test_pre_shared_verifier_runtime_keeps_its_exact_manifest_and_sha(self):
+        sha = "b" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-legacy-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            path = tree / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["files"] = [row for row in manifest["files"]
+                                 if row["path"] not in {
+                                     "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"}]
+            (tree / "lib/vm/runtime-root.py").unlink()
+            (tree / "lib/vm/vm-code-lock.py").unlink()
+            payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True) + "\n").encode("ascii")
+            path.chmod(0o644)
+            path.write_bytes(payload)
+            path.chmod(0o444)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), hashlib.sha256(payload).hexdigest())
+                self.assertEqual(path.read_bytes(), payload)
+                (tree / "lib/vm/system-vm.py").unlink()
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._runtime_manifest(sha)
+
+    def test_runtime_without_the_shared_lock_keeps_its_exact_manifest_and_sha(self):
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-legacy-lock-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            path = tree / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["files"] = [row for row in manifest["files"]
+                                 if row["path"] != "lib/vm/vm-code-lock.py"]
+            (tree / "lib/vm/vm-code-lock.py").unlink()
+            payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True) + "\n").encode("ascii")
+            path.chmod(0o644)
+            path.write_bytes(payload)
+            path.chmod(0o444)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), hashlib.sha256(payload).hexdigest())
+
+    def test_runtime_manifest_directory_refusal_reports_path_metadata_and_predicate(self):
+        sha = "f" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-directory-diagnostic-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            unexpected = tree / "lib/vm/__pycache__"
+            unexpected.mkdir(mode=0o755)
+            unexpected.chmod(0o755)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                with self.assertRaises(CONTROL.Refused) as refused:
+                    CONTROL._runtime_manifest(sha)
+                message = str(refused.exception)
+                self.assertIn("path='lib/vm/__pycache__'", message)
+                self.assertIn("failed=not-in-inventory", message)
+                self.assertIn("observed[type=drwxr-xr-x uid=0 gid=0 mode=0755", message)
+                self.assertIn("expected[absent (not in fixed directory inventory); "
+                              "type=directory uid=0 gid=0 mode=0755]", message)
+
+                unexpected.rmdir()
+                allowed = tree / "lib"
+                allowed.chmod(0o700)
+                with self.assertRaises(CONTROL.Refused) as refused:
+                    CONTROL._runtime_manifest(sha)
+                message = str(refused.exception)
+                self.assertIn("path='lib'", message)
+                self.assertIn("failed=mode", message)
+                self.assertIn("observed[type=drwx------ uid=0 gid=0 mode=0700", message)
+                self.assertIn("expected[type=directory uid=0 gid=0 mode=0755]", message)
+
+    def test_inventory_marks_references_legacy_and_corrupt_trees_without_pruning(self):
+        sha, legacy, corrupt = "b" * 40, "c" * 40, "d" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-inventory-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            runtime_root.chmod(0o755)
+            self.make_runtime(runtime_root, sha)
+            (runtime_root / legacy).mkdir()
+            damaged, _digest = self.make_runtime(runtime_root, corrupt)
+            (damaged / "unknown").write_text("preserve", encoding="ascii")
+            locks = []
+
+            def take_sha(_sha, **_kwargs):
+                fd = os.open(os.devnull, os.O_RDONLY)
+                locks.append(fd)
+                return fd
+
+            mappings = {"dev": {"runtime": {"sha": sha}}}
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock", return_value=None),
+                  mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value=mappings),
+                  mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha),
+                  mock.patch.object(CONTROL, "_runtime_systemd_evidence", return_value=("idle", None)),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                inventory = CONTROL._runtime_inventory()
+            rows = {row.get("sha", row.get("name")): row for row in inventory["runtimes"]}
+            self.assertEqual(rows[sha]["reference_state"], "referenced")
+            self.assertEqual(rows[sha]["integrity"], "verified")
+            self.assertEqual(rows[legacy]["reference_state"], "unknown/legacy")
+            self.assertEqual(rows[corrupt]["integrity"], "unknown/incomplete")
+            self.assertEqual(inventory["reclaimable_bytes"], 0)
+
+    def test_prune_requires_exact_tty_confirmation_then_quarantines_and_deletes_only_candidate(self):
+        sha = "e" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-prune-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "runtimes"
+            runtime_root.mkdir(mode=0o755)
+            self.make_runtime(runtime_root, sha)
+            lock_root = pathlib.Path(temporary) / "locks"
+            lock_root.mkdir()
+
+            def take_sha(runtime_sha, **_kwargs):
+                path = lock_root / f"{runtime_sha}.lock"
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+
+            catalog_lock = os.open(lock_root / "catalog.lock",
+                                   os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            maintenance_lock = os.open(lock_root / "maintenance.lock",
+                                       os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            master_fd, slave_fd = pty.openpty()
+            os.write(master_fd, f"DELETE {sha}\n".encode("ascii"))
+            real_open = os.open
+
+            def fake_open(path, *args, **kwargs):
+                if os.fspath(path) == "/dev/tty":
+                    return os.dup(slave_fd)
+                return real_open(path, *args, **kwargs)
+
+            try:
+                with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                      mock.patch.object(CONTROL, "_require_owner"),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                      mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock", return_value=None),
+                      mock.patch.object(CONTROL, "_take_profile_catalog_lock", return_value=catalog_lock),
+                      mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                      mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha),
+                      mock.patch.object(CONTROL, "_runtime_systemd_evidence", return_value=("idle", None)),
+                      mock.patch.object(CONTROL.os, "open", side_effect=fake_open),
+                      self.root_owned_stats(runtime_root)[0],
+                      self.root_owned_stats(runtime_root)[1],
+                      mock.patch.object(CONTROL, "_rename_noreplace",
+                                        wraps=CONTROL._rename_noreplace),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    CONTROL._runtime_prune(os.getuid(), maintenance_lock)
+                self.assertFalse((runtime_root / sha).exists())
+                self.assertEqual(list(runtime_root.iterdir()), [])
+            finally:
+                os.close(master_fd)
+                os.close(slave_fd)
+                try:
+                    os.close(catalog_lock)
+                except OSError:
+                    pass
+                os.close(maintenance_lock)
+
+class ProfileCatalogRequestTests(unittest.TestCase):
+    def read_request(self, payload: bytes) -> dict:
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        with mock.patch.object(CONTROL.sys, "stdin", stdin):
+            return CONTROL._read_request()
+
+    def test_profile_catalog_protocol_is_closed_and_owner_scoped(self):
+        listing = self.read_request(b'{"schema_version":1,"operation":"profiles-list"}\n')
+        self.assertEqual(listing, {
+            "operation": "profiles-list", "name": None, "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False})
+        shown = self.read_request(
+            b'{"schema_version":1,"operation":"profiles-show","name":"docs"}\n')
+        self.assertEqual(shown["operation"], "profiles-show")
+        self.assertEqual(shown["name"], "docs")
+        for payload in (
+                b'{"schema_version":1,"operation":"profiles-list","name":"docs"}',
+                b'{"schema_version":1,"operation":"profiles-list","runtime_sha":"a"}',
+                b'{"schema_version":1,"operation":"profiles-show"}',
+                b'{"schema_version":1,"operation":"profiles-show","name":"system"}',
+                b'{"schema_version":1,"operation":"profiles-show","name":"docs",'
+                b'"runtime_sha":"a"}'):
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
+    def test_installed_helper_lists_an_absent_first_install_catalog(self):
+        payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-empty-catalog-") as temporary:
+            catalog = pathlib.Path(temporary) / "profiles"
+            maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+            try:
+                with (mock.patch.object(CONTROL.sys, "stdin", stdin),
+                      contextlib.redirect_stdout(stdout),
+                      mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(os.getuid())}),
+                      mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                        return_value=maintenance_fd),
+                      mock.patch.object(CONTROL, "_require_owner"),
+                      mock.patch.object(CONTROL, "_core", return_value=SimpleNamespace()),
+                      mock.patch.object(CONTROL, "MAPPING_ROOT", catalog),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry")):
+                    self.assertEqual(CONTROL.main([]), 0)
+            finally:
+                try:
+                    os.close(maintenance_fd)
+                except OSError:
+                    pass
+        self.assertEqual(json.loads(stdout.getvalue()), {"profiles": []})
+        self.assertFalse(catalog.exists())
+
+    def test_profile_public_record_contains_only_owner_safe_fields(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            instance_from_mapping=mock.Mock(return_value=instance))
+        mapping = {
+            "name": "dev", "owner_uid": owner_uid, "state": "ready",
+            "runtime": {"sha": "a" * 40}, "workspace": {"path": "/private/workspace"},
+            "client_secret": "must-not-be-emitted",
+        }
+        with mock.patch.object(CONTROL, "_systemd_state", return_value="inactive") as state:
+            record = CONTROL._profile_public_record(core, mapping, owner_uid)
+        core.instance_from_mapping.assert_called_once_with(
+            mapping, expected_owner_uid=owner_uid, require_ready=False)
+        self.assertEqual(record, {
+            "name": "dev", "state": "ready", "runtime_sha": "a" * 40,
+            "workspace": "assigned",
+            "services": {"vm": "inactive", "proxy": "inactive",
+                         "workspace": "inactive", "metrics": "inactive"},
+        })
+        self.assertEqual(state.call_count, 4)
+        with self.assertRaisesRegex(CONTROL.Refused, "different owner"):
+            CONTROL._profile_public_record(core, mapping, owner_uid + 1)
+
+    def test_profile_list_operation_emits_sorted_secret_free_catalog(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            instance_from_mapping=mock.Mock(return_value=instance))
+        mappings = {
+            name: {"name": name, "owner_uid": owner_uid, "state": "unprovisioned",
+                   "runtime": {"sha": sha * 40}, "workspace": None,
+                   "private_path": "/must/not/be-emitted"}
+            for name, sha in (("zeta", "b"), ("alpha", "a"))
+        }
+        output = io.StringIO()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value=mappings),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(
+                CONTROL._owner_operation("profiles-list", None, None, owner_uid), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([row["name"] for row in result["profiles"]], ["alpha", "zeta"])
+        self.assertTrue(all(row["services"]["vm"] == "inactive"
+                            for row in result["profiles"]))
+        self.assertNotIn("private_path", output.getvalue())
+        self.assertNotIn("must/not/be-emitted", output.getvalue())
+
+    def test_status_reports_unprovisioned_without_allowing_guest_operations(self):
+        owner_uid = os.getuid()
+        instance = SimpleNamespace(
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        mapping = {"state": "unprovisioned", "workspace": None,
+                   "runtime": {"sha": "a" * 40}}
+        core = SimpleNamespace()
+        output = io.StringIO()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+              mock.patch.object(CONTROL, "_load_profile",
+                                 return_value=(core, mapping, instance)) as load_profile,
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              mock.patch.object(CONTROL, "_runtime_manifest",
+                                side_effect=AssertionError("status touched the runtime tree")),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("status imported runtime code")),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(
+                CONTROL._owner_operation("status", "dev", None, owner_uid), 0)
+        load_profile.assert_called_once_with(
+            "dev", owner_uid=owner_uid, verify_runtime=False, require_ready=False)
+        self.assertIn("State: unprovisioned", output.getvalue())
+        self.assertIn("Runtime: " + "a" * 40, output.getvalue())
+
+        with mock.patch.object(CONTROL, "_require_owner"), \
+             mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                               side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)), \
+             mock.patch.object(CONTROL, "_load_profile",
+                               side_effect=CONTROL.Refused("profile is not ready")) as load_profile:
+            with self.assertRaisesRegex(CONTROL.Refused, "not ready"):
+                CONTROL._owner_operation("ssh", "dev", None, owner_uid)
+        self.assertEqual(load_profile.call_args.kwargs["require_ready"], True)
+
+    def test_profile_up_workspace_request_is_typed_and_closed(self):
+        request = self.read_request((json.dumps({
+            "schema_version": 1, "operation": "up", "name": "dev",
+            "workspace_path": "/tmp/work", "repository": "/tmp/repo",
+            "unsafe_recurse": False, "reassign": True,
+        }) + "\n").encode())
+        self.assertEqual(request["workspace_path"], "/tmp/work")
+        self.assertTrue(request["reassign"])
+        for update in (
+                {"repository": "/tmp/repo"},
+                {"workspace_path": "/tmp/work"},
+                {"workspace_path": "/tmp/work", "repository": "/tmp/repo",
+                 "unsafe_recurse": "false", "reassign": False},
+                {"workspace_path": "/tmp/work", "repository": "/tmp/repo",
+                 "unsafe_recurse": False, "reassign": False, "extra": 1}):
+            payload = {"schema_version": 1, "operation": "up", "name": "dev", **update}
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request((json.dumps(payload) + "\n").encode())
+
+    def test_profile_tui_uses_the_canonical_key_and_fixed_remote_entrypoint(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            ssh_port=22223, control_key=pathlib.Path("/profile/client/control_ed25519"),
+            known_hosts=pathlib.Path("/profile/client/known_hosts"),
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        mapping = {"runtime": {"sha": "a" * 40}}
+        ssh_argv = ["/usr/bin/ssh", "-tt", "-p", "22223", "mester@127.0.0.1"]
+        lifecycle = SimpleNamespace(guest_ssh_argv=mock.Mock(return_value=ssh_argv))
+        result = SimpleNamespace(returncode=37)
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                return_value=99),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
+              mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
+              mock.patch.object(CONTROL, "_system_vm_lease",
+                                side_effect=lambda *_args: use_lifecycle(lifecycle)),
+              mock.patch.object(CONTROL.os, "open", return_value=20),
+              mock.patch.object(CONTROL.os, "dup2") as dup2,
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL, "_drop_privileges") as drop,
+              mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run,
+               mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
+            self.assertEqual(CONTROL._owner_operation("tui", "dev", None, owner.pw_uid), 37)
+            self.assertEqual(set(CONTROL.os.environ),
+                             {"PATH", "HOME", "LANG", "LC_ALL", "TERM"})
+        lifecycle.guest_ssh_argv.assert_called_once_with(
+            ssh_port=22223, identity_file=instance.control_key,
+            known_hosts=instance.known_hosts, tty=True)
+        run.assert_called_once_with([*ssh_argv, "/usr/local/bin/lm-opencode"],
+                                    stdin=None, check=False)
+        self.assertEqual(dup2.call_count, 3)
+        self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
+        drop.assert_called_once_with(owner, [])
+
+    def test_install_protocol_requires_complete_sha(self):
+        request = self.read_request((json.dumps({
+            "schema_version": 1, "operation": "install", "name": "dev",
+            "runtime_sha": "a" * 40,
+        }) + "\n").encode())
+        self.assertEqual(request["runtime_sha"], "a" * 40)
+        for sha in ("a" * 39, "A" * 40, "../" + "a" * 37):
+            with self.subTest(sha=sha), self.assertRaises(CONTROL.Refused):
+                self.read_request((json.dumps({
+                    "schema_version": 1, "operation": "install", "name": "dev",
+                    "runtime_sha": sha,
+                }) + "\n").encode())
+
+    def test_profile_port_reservations_allocate_distinct_three_port_blocks(self):
+        reserved: set[int] = set()
+
+        class FakeSocket:
+            def __init__(self, *_args):
+                self.port = None
+
+            def bind(self, address):
+                port = address[1]
+                if port in reserved:
+                    raise OSError("address already reserved")
+                reserved.add(port)
+                self.port = port
+
+            def close(self):
+                if self.port is not None:
+                    reserved.discard(self.port)
+                    self.port = None
+
+        with mock.patch.object(CONTROL.socket, "socket", side_effect=FakeSocket):
+            first, first_sockets = CONTROL._reserve_profile_port_block(set())
+            second, second_sockets = CONTROL._reserve_profile_port_block(set())
+        try:
+            self.assertEqual((first, first + 1, first + 2), tuple(sorted(
+                sock.port for sock in first_sockets)))
+            self.assertEqual((second, second + 1, second + 2), tuple(sorted(
+                sock.port for sock in second_sockets)))
+            self.assertNotEqual(first, second)
+            self.assertEqual(len(reserved), 6)
+        finally:
+            for sock in (*first_sockets, *second_sockets):
+                sock.close()
+        self.assertFalse(reserved)
+
+    def test_profile_catalog_accepts_multiple_valid_mappings_and_rejects_collisions(self):
+        class Core:
+            Refused = RuntimeError
+
+            @staticmethod
+            def _instance_policy():
+                return SimpleNamespace(
+                    PROFILE_NAME=re.compile(r"[a-z][a-z0-9-]{0,31}\Z"),
+                    RESERVED_NAMES={"system", "profiles"})
+
+            def __init__(self, ports):
+                self.ports = ports
+
+            def load_mapping(self, name, *, require_ready):
+                self.assert_ready = require_ready
+                return ({"name": name, "resources": {"ssh_port": self.ports[name]}}, None)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            for name in ("dev", "docs"):
+                (root / name).mkdir(mode=0o700)
+                (root / name / "profile.json").write_text("{}", encoding="ascii")
+            core = Core({"dev": 22223, "docs": 22226})
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_core", return_value=core)):
+                mappings = CONTROL._profile_catalog_mappings()
+                self.assertEqual(set(mappings), {"dev", "docs"})
+                self.assertFalse(core.assert_ready)
+                duplicate = Core({"dev": 22223, "docs": 22223})
+                with mock.patch.object(CONTROL, "_core", return_value=duplicate):
+                    with self.assertRaisesRegex(CONTROL.Refused, "colliding endpoint"):
+                        CONTROL._profile_catalog_mappings()
+
+    def test_profile_install_reserves_name_under_catalog_directory_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp) / "profiles"
+            root.mkdir(mode=0o700)
+
+            def mkdir(path, *, uid=0, gid=0, mode=0o700):
+                path.mkdir(mode=mode)
+
+            def open_lock(directory, *, create):
+                path = directory / "install.lock"
+                flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+                if create:
+                    flags |= os.O_CREAT | os.O_EXCL
+                fd = os.open(path, flags, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    os.close(fd)
+                    raise CONTROL.Refused("profile installation is already in progress") from error
+                return fd
+
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_ensure_profile_catalog"),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                  mock.patch.object(CONTROL, "_mkdir", side_effect=mkdir),
+                  mock.patch.object(CONTROL, "_open_profile_install_lock",
+                                    side_effect=open_lock)):
+                port, reservations, existing, install_lock_fd = \
+                    CONTROL._reserve_profile_install("dev", os.getuid())
+                try:
+                    self.assertIsNone(existing)
+                    self.assertTrue(22223 <= port <= 23220)
+                    self.assertTrue((root / "dev").is_dir())
+                    with self.assertRaisesRegex(CONTROL.Refused, "already in progress"):
+                        CONTROL._reserve_profile_install("dev", os.getuid())
+                finally:
+                    for listener in reservations:
+                        listener.close()
+                    os.close(install_lock_fd)
+
+    def test_request_rejects_duplicate_keys_unknown_fields_reserved_names_and_bounds(self):
+        bad = (
+            b'{"schema_version":1,"operation":"up","name":"dev","name":"other"}',
+            b'{"schema_version":1,"operation":"up","name":"dev","path":"/tmp"}',
+            b'{"schema_version":1,"operation":"up","name":"system"}',
+            b'{"schema_version":true,"operation":"up","name":"dev"}',
+            b'{"schema_version":1,"operation":"up","name":"../escape"}',
+            b"{" + b" " * CONTROL.MAX_REQUEST,
+        )
+        for payload in bad:
+            with self.subTest(payload=payload[:80]), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
+    def test_ssh_is_fixed_to_loopback_and_ed25519_without_remote_options(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        lifecycle = CONTROL._system_vm()
+        argv = lifecycle.guest_ssh_argv(
+            ssh_port=instance.ssh_port, identity_file=instance.control_key,
+            known_hosts=instance.known_hosts, tty=True)
+        self.assertIn("-tt", argv)
+        self.assertIn("mester@127.0.0.1", argv)
+        self.assertIn("HostKeyAlgorithms=ssh-ed25519", argv)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(argv[-1], "mester@127.0.0.1")
+        self.assertNotIn("-o", argv[argv.index("mester@127.0.0.1") + 1:])
+
+    def test_profile_vm_unit_uses_systemd_readiness_and_shared_shutdown(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        unit = CONTROL._expected_unit_text(instance, role="vm").decode("ascii")
+        self.assertIn("User=1000\n", unit)
+        self.assertIn("ExecStart=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service qemu dev\n",
+                      unit)
+        self.assertIn("ExecStartPost=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service guest-ready dev $MAINPID\n",
+                      unit)
+        self.assertIn("ExecStop=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service qmp-stop dev $MAINPID\n",
+                      unit)
+        readiness = CONTROL._profile_readiness_runtime(instance)
+        self.assertIn(
+            f"ReadWritePaths={instance.disk} {instance.qmp_runtime} {readiness} "
+            f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}\n", unit)
+        self.assertIn(f"MemoryMax={CONTROL._profile_cgroup_cap_bytes(instance)}\n", unit)
+        self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
+
+    def test_profile_metrics_unit_uses_only_its_private_unix_socket(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40,
+                                     vm_uid=410, vm_gid=411)
+        unit = CONTROL._expected_unit_text(instance, role="metrics").decode("ascii")
+        self.assertIn("RestrictAddressFamilies=AF_UNIX\n", unit)
+        self.assertIn(f"ReadWritePaths={instance.qmp_runtime}\n", unit)
+        self.assertIn("ExecStartPost=+/usr/bin/python3 -B -I "
+                      f"{CONTROL.FIXED_HELPER} service metrics-ready dev\n", unit)
+        self.assertNotIn("AF_INET", unit)
+
+    def test_profile_metrics_ready_gate_connects_only_after_socket_identity_check(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-metrics-ready-") as temporary:
+            path = pathlib.Path(temporary) / "metrics.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            instance = SimpleNamespace(
+                name="dev", vm_user=owner.pw_name, qmp_runtime=path.parent,
+                kind="profile", metrics_socket=path,
+                metrics_unit="profile-metrics.service",
+                vm_unit="profile-vm.service")
+            metrics_ready = mock.Mock()
+            lifecycle = SimpleNamespace(metrics_ready=metrics_ready, Refused=RuntimeError)
+            try:
+                with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.object(CONTROL, "_load_profile",
+                                        return_value=(None, {}, instance)),
+                      mock.patch.object(CONTROL, "_verify_unit_bytes") as verify_unit,
+                      mock.patch.object(CONTROL, "_system_vm_lease",
+                                        side_effect=lambda *_args: use_lifecycle(lifecycle)) as system_vm):
+                    CONTROL._service_metrics_ready("dev")
+                verify_unit.assert_called_once()
+                system_vm.assert_called_once_with(instance, {})
+                metrics_ready.assert_called_once_with(instance, root_inspection=True)
+            finally:
+                listener.close()
+
+    def test_qmp_service_entrypoints_use_fixed_code_without_runtime_imports(self):
+        service_uid = 410
+        instance = SimpleNamespace(
+            name="dev",
+            vm_unit="little-mester-vm-profile-0123456789ab.service",
+            qmp_runtime=pathlib.Path("/run/profile/vm"),
+            qmp_socket=pathlib.Path("/run/profile/vm/qmp.sock"))
+        mapping = {"accounts": {"vm": {"uid": service_uid}}}
+        user = SimpleNamespace(pw_uid=service_uid, pw_gid=411)
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, mapping, instance)) as load_profile,
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
+              mock.patch.object(CONTROL, "_drop_privileges") as drop,
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("QMP imported candidate system-vm")),
+              mock.patch.object(CONTROL, "_fixed_profile_qmp_powerdown_and_wait") as stop):
+            CONTROL._service_qmp_stop("dev", "123")
+        load_profile.assert_called_once_with("dev", verify_runtime=False)
+        drop.assert_called_once_with(user, [])
+        stop.assert_called_once_with(
+            123, timeout_seconds=CONTROL.QMP_STOP_SECONDS,
+            qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
+            service_uid=service_uid)
+
+        output = io.StringIO()
+        observation = {"status": "running", "running": True, "singlestep": False}
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("QMP status imported runtime")),
+              mock.patch.object(CONTROL, "_fixed_profile_qmp_query_status",
+                                return_value=observation) as query,
+              contextlib.redirect_stdout(output)):
+            CONTROL._service_qmp_status("dev", "123")
+        query.assert_called_once_with(
+            123, qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
+            service_uid=service_uid, timeout_seconds=2.0)
+        self.assertEqual(json.loads(output.getvalue().split("=", 1)[1]), observation)
+
+    def test_fixed_qmp_protocol_binds_to_peer_pid_and_returns_only_status_fields(self):
+        server_source = r"""
+import os, socket, sys
+path, operation, transcript = sys.argv[1:]
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+os.chmod(path, 0o600)
+server.listen(1)
+connection, _ = server.accept()
+connection.sendall(b'{"QMP":{"version":{},"capabilities":[]}}\r\n')
+stream = connection.makefile('rb')
+with open(transcript, 'w') as output:
+    for _ in range(2):
+        line = stream.readline()
+        output.write(line.decode())
+        output.flush()
+        if b'qmp_capabilities' in line:
+            response = b'{"return":{}}\r\n'
+        elif operation == 'query':
+            response = b'{"return":{"status":"running","running":true,"singlestep":false}}\r\n'
+        else:
+            response = b'{"return":{}}\r\n'
+        connection.sendall(response)
+connection.close()
+server.close()
+"""
+        for operation in ("query", "stop"):
+            with self.subTest(operation=operation), \
+                    tempfile.TemporaryDirectory(prefix="profile-fixed-qmp-") as temporary:
+                root = pathlib.Path(temporary)
+                socket_path = root / "qmp.sock"
+                transcript = root / "commands"
+                process = subprocess.Popen(
+                    ["/usr/bin/python3", "-c", server_source, str(socket_path),
+                     operation, str(transcript)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 3
+                while not socket_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                try:
+                    self.assertTrue(socket_path.exists(), "fixed QMP fixture did not listen")
+                    if operation == "query":
+                        self.assertEqual(CONTROL._fixed_profile_qmp_query_status(
+                            process.pid, qmp_runtime=root, qmp_socket_path=socket_path,
+                            service_uid=os.getuid()),
+                            {"status": "running", "running": True, "singlestep": False})
+                    else:
+                        CONTROL._fixed_profile_qmp_powerdown_and_wait(
+                            process.pid, timeout_seconds=3, qmp_runtime=root,
+                            qmp_socket_path=socket_path, service_uid=os.getuid())
+                    self.assertEqual(process.wait(timeout=2), 0)
+                    self.assertEqual(transcript.read_text().splitlines(), [
+                        '{"execute":"qmp_capabilities"}',
+                        ('{"execute":"query-status"}' if operation == "query"
+                         else '{"execute":"system_powerdown"}')])
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    if process.stderr is not None:
+                        process.stderr.close()
+
+    def test_fixed_down_stop_checks_every_derived_unit_and_rejects_foreign_graph(self):
+        prefix = "little-mester-vm-profile-0123456789ab"
+        instance = SimpleNamespace(
+            vm_unit=prefix + ".service", proxy_unit=prefix + "-proxy.service",
+            workspace_unit=prefix + "-workspace.service", metrics_unit=prefix + "-metrics.service")
+        inactive = subprocess.CompletedProcess(
+            [], 0, stdout="LoadState=loaded\nActiveState=inactive\nMainPID=0\n")
+        calls = []
+
+        def run(argv, **_kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess([], 0) if argv[1] == "stop" else inactive
+
+        with mock.patch.object(CONTROL.subprocess, "run", side_effect=run):
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+        units = CONTROL._profile_unit_names(instance)
+        self.assertEqual(calls[0], ["/usr/bin/systemctl", "stop", *units])
+        self.assertEqual({call[-1] for call in calls[1:]}, set(units))
+        self.assertEqual(len(calls), 1 + len(units))
+
+        foreign = SimpleNamespace(**{**vars(instance), "vm_unit": "not-a-profile.service"})
+        with mock.patch.object(CONTROL.subprocess, "run") as run:
+            with self.assertRaisesRegex(CONTROL.Refused, "fixed dependency graph"):
+                CONTROL._stop_profile_systemd_units(foreign)
+        run.assert_not_called()
+
+    def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
+        compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
+                "profile-namespace-probe", "exec")
+        observer_source = CI_PROFILE.PROFILE_OBSERVER_SOURCE.read_text(encoding="utf-8")
+        compile(observer_source, str(CI_PROFILE.PROFILE_OBSERVER_SOURCE), "exec")
+        for required in (
+                "/proc/{pid}/root", "os.setgroups(groups)",
+                "client.connect(path if workspace_namespace",
+                "shared immutable runtime manifest",
+                "workspace service cannot read only its assigned marker"):
+            self.assertIn(required, CI_PROFILE._PROFILE_NAMESPACE_PROBE)
+        for required in (
+                "peer_pid in fd_numbers",
+                'os.open(f"{peer_pid}/status"', "dir_fd=proc_fd_dir",
+                "kill(peer_pid, 0)", "error.errno != errno.EPERM",
+                "libc.setns(namespace_fds[0], 0)", 'for name in ("user", "mnt")'):
+            self.assertIn(required, observer_source)
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        self.assertEqual(len(CI_PROFILE.profile_private_artifacts(instance)), 14)
+
+    def test_failed_workspace_marker_creation_removes_only_its_partial_fixture(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-marker-failure-") as temporary:
+            identifiers = iter((SimpleNamespace(hex="a" * 32),
+                                SimpleNamespace(hex="b" * 32)))
+            with (mock.patch.object(CI_PROFILE.uuid, "uuid4", side_effect=lambda: next(identifiers)),
+                  mock.patch.object(CI_PROFILE.os, "write",
+                                    side_effect=OSError("fixture write failure")),
+                  self.assertRaisesRegex(OSError, "fixture write failure")):
+                CI_PROFILE.create_workspace_marker(
+                    pathlib.Path(temporary), name="ci-profile", owner_uid=owner.pw_uid)
+            self.assertEqual(list(pathlib.Path(temporary).iterdir()), [])
+
+    def test_runtime_directory_initializer_waits_for_concurrent_metadata_publication(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-race-") as temporary:
+            root = pathlib.Path(temporary) / "profiles"
+            profile = root / "dev"
+            qmp = profile / "vm"
+            instance = SimpleNamespace(
+                name="dev", owner_uid=owner.pw_uid, vm_gid=900,
+                vm_user="lm-vm-dev", proxy_user="lm-vm-dev-proxy",
+                qmp_runtime=qmp, proxy_runtime=profile / "proxy",
+                workspace_runtime=profile / "workspace")
+            service = SimpleNamespace(pw_uid=901, pw_gid=900)
+            validation_calls = []
+
+            def create_runtime_path(path, *, mode, **_kwargs):
+                path.mkdir(mode=mode)
+                if path == qmp:
+                    raise CONTROL.Refused("concurrent creator published this path")
+
+            def validate_runtime_path(path, *, uid=0, gid=0, mode=None):
+                if path == qmp:
+                    validation_calls.append((uid, gid, mode))
+                    if len(validation_calls) == 1:
+                        raise CONTROL.Refused("creator is still applying exact metadata")
+                return os.lstat(path)
+
+            with (mock.patch.object(CONTROL, "RUNTIME_ROOT", root),
+                  mock.patch.object(CONTROL, "_profile_readiness_runtime",
+                                    return_value=pathlib.Path(temporary) / "readiness"),
+                  mock.patch.object(CONTROL, "_mkdir", side_effect=create_runtime_path),
+                  mock.patch.object(CONTROL, "_safe_root_dir", side_effect=validate_runtime_path),
+                  mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service),
+                  mock.patch.object(CONTROL, "time") as clock):
+                clock.sleep = mock.Mock()
+                CONTROL._ensure_runtime_dirs(instance)
+            self.assertEqual(len(validation_calls), 2)
+            clock.sleep.assert_called_once_with(0.01)
+            self.assertTrue(qmp.is_dir())
+
+    def test_workspace_runtime_directory_migrates_legacy_identity_without_replacing_contents(self):
+        owner = pwd.getpwuid(os.getuid())
+        control_gid = 55
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-runtime-migration-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o2710)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            before = os.lstat(runtime)
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid, workspace_runtime=runtime)
+            migration = {"complete": False}
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            def observed_after_migration(info):
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=control_gid,
+                    st_dev=info.st_dev, st_ino=info.st_ino)
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path) == runtime and migration["complete"]:
+                    return observed_after_migration(info)
+                return info
+
+            def fstat(fd):
+                info = real_fstat(fd)
+                if ((info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+                        and migration["complete"]):
+                    return observed_after_migration(info)
+                return info
+
+            def chown(fd, uid, gid):
+                self.assertEqual((uid, gid), (0, control_gid))
+                migration["complete"] = True
+
+            def safe_parent(path, *, uid=0, gid=0, mode=None):
+                self.assertEqual(path, runtime.parent)
+                self.assertEqual((uid, gid, mode), (0, 0, 0o711))
+                return real_lstat(path)
+
+            with (mock.patch.object(CONTROL.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=control_gid)),
+                  mock.patch.object(CONTROL.os, "lstat", side_effect=lstat),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fstat),
+                  mock.patch.object(CONTROL.os, "fchown", side_effect=chown) as chown_call,
+                  mock.patch.object(CONTROL, "_safe_root_dir", side_effect=safe_parent)):
+                CONTROL._ensure_workspace_runtime_dir(instance)
+
+            chown_call.assert_called_once()
+            self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
+                             (before.st_dev, before.st_ino))
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o750)
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+
+    def test_workspace_runtime_directory_refuses_unknown_identity_without_mutation(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-runtime-refusal-") as temp:
+            runtime = pathlib.Path(temp) / "workspace"
+            runtime.mkdir(mode=0o700)
+            sentinel = runtime / "retained-evidence"
+            sentinel.write_text("preserve", encoding="ascii")
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid + 1,
+                workspace_runtime=runtime)
+            with (mock.patch.object(CONTROL.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=55)),
+                  mock.patch.object(CONTROL.os, "fchown") as chown):
+                with self.assertRaisesRegex(CONTROL.Refused, "unsafe identity or mode"):
+                    CONTROL._ensure_workspace_runtime_dir(instance)
+            chown.assert_not_called()
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
+            self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o700)
+
+    def test_profile_workspace_unit_uses_minimal_root_and_narrow_nr_open_bind(self):
+        instance = CONTROL._instance(
+            "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
+            proxy_uid=412, proxy_gid=413)
+        policy = SimpleNamespace(
+            Refused=RuntimeError,
+            BOOTSTRAP_CAP_NAMES=EXPECTED_BOOTSTRAP_CAP_NAMES,
+            build_virtiofsd_argv=SYSTEM_WORKSPACE.build_virtiofsd_argv,
+            _systemd_bind_path=SYSTEM_WORKSPACE._systemd_bind_path)
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            unit = CONTROL._expected_unit_text(instance, role="workspace").decode("ascii")
+        self.assertNotIn("RootDirectory=", unit)
+        self.assertNotIn("RootDirectoryStartOnly=", unit)
+        self.assertNotIn("\nUser=", unit)
+        self.assertNotIn("\nGroup=", unit)
+        self.assertNotIn("SupplementaryGroups=", unit)
+        self.assertIn("NoNewPrivileges=yes\n", unit)
+        self.assertIn(f"CapabilityBoundingSet={EXPECTED_BOOTSTRAP_CAP_NAMES}\n", unit)
+        for retained_policy in (
+                "ProtectHome=yes", "ProtectSystem=strict",
+                f"BindReadOnlyPaths={CONTROL.PROFILE_VIRTIOFS_ROOT}",
+                "ProtectKernelTunables=yes",
+                "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+                "RestrictSUIDSGID=yes", "LockPersonality=yes",
+                "RestrictAddressFamilies=AF_UNIX", "DevicePolicy=closed",
+                "DeviceAllow=/dev/null r"):
+            self.assertIn(retained_policy + "\n", unit)
+        self.assertNotIn("AmbientCapabilities=", unit)
+        self.assertNotIn("PrivateUsers=", unit)
+        self.assertIn("PrivateNetwork=no\n", unit)
+        self.assertNotIn("ExecStartPre=", unit)
+        self.assertIn(f"ExecStart=/usr/bin/python3 -B -I {CONTROL.FIXED_HELPER} service workspace dev\n", unit)
+        self.assertIn("Type=notify\nNotifyAccess=all\n", unit)
+        self.assertNotIn("--socket-group", unit)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -B -I "
+                      f"{CONTROL.FIXED_HELPER} service workspace-socket-ready dev\n", unit)
+        self.assertNotIn("TemporaryFileSystem=/proc/sys/fs", unit)
+        self.assertNotIn("/dev/nr_open", unit)
+        self.assertNotIn("/etc/login.defs", unit)
+        self.assertNotIn("PrivatePIDs=", unit)
+        self.assertNotIn("AppArmorProfile=", unit)
+        self.assertIn("ReadWritePaths=/workspace /run/profile ", unit)
+        self.assertEqual(unit.count("ExecStart="), 1)
+        self.assertNotIn("/usr/bin/false", unit)
+        self.assertNotIn("virtiofsd\n", unit)
+
+    def test_workspace_socket_readiness_loads_pinned_policy_before_dropping_privileges(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                                   workspace_unit="profile-workspace.service")
+        events = []
+        policy = SimpleNamespace(
+            Refused=RuntimeError,
+            verify_profile_service_socket=mock.Mock(
+                side_effect=lambda *_args, **_kwargs: events.append("socket")))
+        libc = SimpleNamespace(prctl=mock.Mock(return_value=0))
+
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, {"workspace": {"path": "/tmp"},
+                                                "accounts": {"vm": {}, "proxy": {},
+                                                             "workspace": {}}}, instance)),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_workspace_policy",
+                                side_effect=lambda _instance: events.append("policy") or policy),
+              mock.patch.object(CONTROL, "_verify_profile_workspace_started",
+                                side_effect=lambda *_args, **_kwargs:
+                                events.append("daemon-ready")),
+              mock.patch.object(CONTROL.os, "setgroups",
+                                side_effect=lambda _groups: events.append("setgroups")),
+              mock.patch.object(CONTROL.os, "setgid",
+                                side_effect=lambda _gid: events.append("setgid")),
+              mock.patch.object(CONTROL.os, "setuid",
+                                side_effect=lambda _uid: events.append("setuid")),
+              mock.patch("ctypes.CDLL", return_value=libc)):
+            CONTROL._service_workspace_socket_ready("dev")
+
+        self.assertEqual(events, ["policy", "daemon-ready", "socket"])
+        policy.verify_profile_service_socket.assert_called_once_with(
+            pathlib.Path("/run/profile"), pathlib.Path("/run/profile/virtiofs.sock"),
+            owner_uid=owner.pw_uid, vm_gid=instance.vm_gid)
+
+    def test_workspace_socket_ready_refuses_metadata_only_startup(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                                   workspace_unit="profile-workspace.service")
+        policy = SimpleNamespace(Refused=RuntimeError,
+                                 fix_profile_socket_permissions=mock.Mock())
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, {"workspace": {"path": "/tmp"},
+                                                "accounts": {"vm": {}, "proxy": {},
+                                                             "workspace": {}}}, instance)),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_verify_profile_workspace_started",
+                                side_effect=CONTROL.Refused("namespace setup failed")) as verify,
+              mock.patch.object(CONTROL.os, "setgroups") as setgroups,
+              mock.patch.object(CONTROL.os, "setgid") as setgid,
+              mock.patch.object(CONTROL.os, "setuid") as setuid):
+            with self.assertRaisesRegex(CONTROL.Refused, "namespace setup failed"):
+                CONTROL._service_workspace_socket_ready("dev")
+        verify.assert_called_once_with(
+            instance, {"workspace": {"path": "/tmp"},
+                       "accounts": {"vm": {}, "proxy": {}, "workspace": {}}},
+            during_start=True)
+        setgroups.assert_not_called()
+        setgid.assert_not_called()
+        setuid.assert_not_called()
+        policy.fix_profile_socket_permissions.assert_not_called()
+
+    def test_workspace_ready_log_is_bound_to_the_current_invocation_and_daemon_pid(self):
+        instance = SimpleNamespace(workspace_unit="profile-workspace.service")
+        invocation = "a" * 32
+
+        def journal_entry(*, invocation_id=invocation, pid="1234", message=(
+                "INFO virtiofsd: Waiting for vhost-user socket connection...")):
+            return json.dumps({"_SYSTEMD_INVOCATION_ID": invocation_id,
+                               "_PID": pid, "MESSAGE": message})
+
+        for lines, expected in (
+                ([journal_entry()], True),
+                ([journal_entry(invocation_id="b" * 32)], False),
+                ([journal_entry(pid="9999")], False),
+                ([journal_entry(message="newuidmap: mapping failed")], False)):
+            with self.subTest(lines=lines), mock.patch.object(
+                    SYSTEM_WORKSPACE.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["journalctl"], 0, "\n".join(lines), "")):
+                self.assertEqual(SYSTEM_WORKSPACE._accept_loop_log(
+                    instance.workspace_unit, invocation, 1234), expected)
+
+    def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            name="dev", owner_uid=owner.pw_uid, vm_unit="profile.service",
+            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
+            metrics_unit="profile-metrics.service", disk=pathlib.Path("/profile/disk"),
+            qmp_runtime=pathlib.Path("/run/profile/qmp"),
+            proxy_port_file=pathlib.Path("/run/profile/proxy/port"),
+            workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"))
+        mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"},
+                   "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        order = []
+        systemd_argv = []
+        lock_fd = os.open(os.devnull, os.O_RDONLY)
+
+        def systemd_run(argv, **_kwargs):
+            systemd_argv.append(argv)
+            order.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0)
+
+        def verify_workspace(_instance, _mapping):
+            order.append("workspace-verified-before-qemu")
+
+        try:
+            with contextlib.ExitStack() as patches:
+                for target, replacement in (
+                    ("_require_owner", {}),
+                    ("_take_profile_catalog_lock", {"return_value": lock_fd}),
+                    ("_take_profile_operation_lock",
+                     {"side_effect": lambda _name: os.open(os.devnull, os.O_RDONLY)}),
+                    ("_take_host_admission_lock",
+                     {"side_effect": lambda **_kwargs: os.open(os.devnull, os.O_RDONLY)}),
+                    ("_admit_profile_start", {}),
+                    ("_wait_profile_start_handoff", {"return_value": ("active", False)}),
+                    ("_load_profile", {"return_value": (object(), mapping, instance)}),
+                    ("_systemd_state", {"return_value": "inactive"}),
+                    ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
+                    ("_ensure_runtime_dirs", {}),
+                    ("_verify_profile_virtiofs_root", {}),
+                    ("_expected_unit_text", {"return_value": b"unit"}),
+                    ("_expected_workspace_dropin", {"return_value": b"dropin"}),
+                    ("_verify_unit_bytes", {}),
+                    ("_verify_workspace_dropin", {}),
+                    ("_verify_owner_ssh_artifacts", {}),
+                    ("_cleanup_proxy_port_file", {}),
+                    ("_cleanup_workspace_socket", {}),
+                    ("_cleanup_qmp_socket", {}),
+                    ("_prepare_guest_readiness_credentials", {}),
+                    ("_verify_profile_workspace_started", {"side_effect": verify_workspace}),
+                    ("_profile_readiness_runtime",
+                     {"return_value": pathlib.Path("/run/profile/readiness")}),
+                    ("_remove_readiness_credentials", {}),
+                ):
+                    patcher = mock.patch.object(CONTROL, target, **replacement)
+                    patches.enter_context(patcher)
+                patches.enter_context(mock.patch.object(
+                    CONTROL.subprocess, "run", side_effect=systemd_run))
+                patches.enter_context(mock.patch.object(CONTROL.fcntl, "flock"))
+                verify_started = CONTROL._verify_profile_workspace_started
+                self.assertEqual(CONTROL._owner_operation("up", "dev", None, owner.pw_uid), 0)
+        finally:
+            try:
+                os.fstat(lock_fd)
+            except OSError:
+                pass
+            else:
+                os.close(lock_fd)
+        self.assertEqual(order, [instance.workspace_unit,
+                                 "workspace-verified-before-qemu", instance.vm_unit,
+                                 instance.vm_unit])
+        self.assertIn("--no-block", systemd_argv[1])
+        self.assertNotIn("--no-block", systemd_argv[2])
+        verify_started.assert_called_once_with(instance, mapping)
+
+    def test_profile_workspace_dropin_contains_canonical_binds_and_host_helper_policy(self):
+        instance = CONTROL._instance(
+            "dev", 1000, "a" * 40, vm_uid=410, vm_gid=411,
+            proxy_uid=412, proxy_gid=413, workspace_path="/home/mester/project",
+            workspace_device=8, workspace_inode=19, workspace_mount_id=27)
+        policy = SimpleNamespace(_systemd_bind_path=mock.Mock(
+            return_value="[Service]\nBindPaths=/home/mester/project:/workspace\n"))
+        with mock.patch.object(CONTROL, "_workspace_policy", return_value=policy):
+            payload = CONTROL._expected_workspace_dropin(instance).decode("ascii")
+        self.assertEqual(payload,
+                         "[Service]\n"
+                         "BindPaths=/home/mester/project:/workspace\n"
+                         f"BindPaths={instance.workspace_runtime}:/run/profile\n")
+        self.assertNotIn("ExecStart", payload)
+        self.assertNotIn("ExecStartPost", payload)
+
+    def test_workspace_start_delegates_to_shared_production_readiness(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        mapping = {"workspace": {"device": 8, "inode": 19},
+                   "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        policy = SimpleNamespace(Refused=RuntimeError, workspace_ready=mock.Mock(),
+                                 verify_profile_service_socket=mock.Mock())
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_workspace_policy", return_value=policy)):
+            CONTROL._verify_profile_workspace_started(instance, mapping)
+        policy.workspace_ready.assert_called_once_with(
+            unit=instance.workspace_unit, service_name=instance.workspace_user,
+            owner_uid=1000, device=8, inode=19)
+        policy.verify_profile_service_socket.assert_called_once()
+
+    def test_forced_stop_qmp_recovery_removes_only_an_owned_dead_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-qmp-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "qmp"
+            runtime.mkdir(mode=0o700)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o700)
+            path = runtime / "qmp.sock"
+            instance = SimpleNamespace(
+                vm_user=owner.pw_name, qmp_runtime=runtime, qmp_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chmod(path, 0o700)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile QMP socket"):
+                CONTROL._cleanup_qmp_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_qmp_socket(instance)
+            self.assertFalse(path.exists())
+
+    def test_forced_stop_metrics_recovery_preserves_live_then_removes_only_owned_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-metrics-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "vm"
+            runtime.mkdir(mode=0o700)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o700)
+            path = runtime / "metrics.sock"
+            instance = SimpleNamespace(
+                vm_user=owner.pw_name, qmp_runtime=runtime, metrics_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chmod(path, 0o600)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile metrics socket"):
+                CONTROL._cleanup_metrics_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_metrics_socket(instance)
+            self.assertFalse(path.exists())
+
+    @staticmethod
+    def _pre_normalization_workspace_artifacts(
+            temporary: str, owner, *, pid_payload: bytes | None = b"4161\n",
+            listening: bool = False):
+        runtime = pathlib.Path(temporary) / "workspace"
+        runtime.mkdir(mode=0o2710)
+        os.chown(runtime, owner.pw_uid, owner.pw_gid)
+        os.chmod(runtime, 0o2710)
+        path = runtime / "virtiofs.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        if listening:
+            listener.listen(1)
+        else:
+            listener.close()
+        os.chmod(path, 0o700)
+        pid_path = pathlib.Path(str(path) + ".pid")
+        if pid_payload is not None:
+            pid_path.write_bytes(pid_payload)
+            os.chown(pid_path, owner.pw_uid, owner.pw_gid)
+            pid_path.chmod(0o600)
+        instance = SimpleNamespace(
+            owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+            workspace_path=pathlib.Path("/tmp"), workspace_runtime=runtime,
+            workspace_socket=path, workspace_unit="profile-workspace.service")
+        return instance, path, pid_path, listener if listening else None
+
+    def test_cleanup_recovers_stale_0700_socket_only_with_pid_and_stopped_unit(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-pre-ready-") as temporary:
+            instance, path, pid_path, _listener = (
+                self._pre_normalization_workspace_artifacts(temporary, owner))
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed") as state,
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False) as pending):
+                CONTROL._cleanup_workspace_socket(instance)
+            state.assert_called_once_with(instance.workspace_unit)
+            pending.assert_called_once_with(instance.workspace_unit)
+            self.assertFalse(path.exists())
+            self.assertFalse(pid_path.exists())
+
+    def test_cleanup_preserves_0700_socket_without_stopped_unit_and_pid_provenance(self):
+        owner = pwd.getpwuid(os.getuid())
+
+        for scenario, pid_payload, state_value, pending_value, expected in (
+                ("missing-pid", None, "failed", False, "without pid provenance"),
+                ("active-unit", b"4161\n", "active", False, "unit is not stopped"),
+                ("pending-job", b"4161\n", "inactive", True, "unit is not stopped"),
+                ("malformed-pid", b"unknown\n", "failed", False, "malformed")):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(
+                    prefix="profile-workspace-pre-ready-refusal-") as temporary:
+                instance, path, pid_path, _listener = (
+                    self._pre_normalization_workspace_artifacts(
+                        temporary, owner, pid_payload=pid_payload))
+                with (mock.patch.object(CONTROL, "_systemd_state",
+                                        return_value=state_value) as state,
+                      mock.patch.object(CONTROL, "_unit_has_pending_job",
+                                        return_value=pending_value) as pending):
+                    with self.assertRaisesRegex(CONTROL.Refused, expected):
+                        CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(path.exists())
+                self.assertEqual(pid_path.exists(), pid_payload is not None)
+                if scenario == "missing-pid":
+                    state.assert_not_called()
+                    pending.assert_not_called()
+                elif scenario == "malformed-pid":
+                    state.assert_not_called()
+                    pending.assert_not_called()
+                else:
+                    state.assert_called_once_with(instance.workspace_unit)
+                    if scenario == "active-unit":
+                        pending.assert_not_called()
+                    else:
+                        pending.assert_called_once_with(instance.workspace_unit)
+
+    def test_cleanup_checks_live_listener_for_0700_partial_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-live-pre-ready-") as temporary:
+            instance, path, pid_path, listener = (
+                self._pre_normalization_workspace_artifacts(
+                    temporary, owner, listening=True))
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace socket"):
+                    CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(path.exists())
+            self.assertTrue(pid_path.exists())
+            listener.close()
+            with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                  mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(path.exists())
+            self.assertFalse(pid_path.exists())
+
+    def test_cleanup_preserves_locked_pid_provenance_for_0700_socket(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-locked-pre-ready-") as temporary:
+            instance, path, pid_path, _listener = (
+                self._pre_normalization_workspace_artifacts(temporary, owner))
+            fd = os.open(pid_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (mock.patch.object(CONTROL, "_systemd_state", return_value="failed"),
+                      mock.patch.object(CONTROL, "_unit_has_pending_job", return_value=False)):
+                    with self.assertRaisesRegex(
+                            CONTROL.Refused, "live profile workspace pid-file"):
+                        CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(path.exists())
+                self.assertTrue(pid_path.exists())
+            finally:
+                os.close(fd)
+
+    def test_forced_stop_workspace_recovery_preserves_live_socket_evidence(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-recovery-") as temporary:
+            runtime = pathlib.Path(temporary) / "workspace"
+            runtime.mkdir(mode=0o2710)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o2710)
+            path = runtime / "virtiofs.sock"
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                workspace_path=pathlib.Path("/tmp"),
+                workspace_runtime=runtime, workspace_socket=path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o007)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            listener.listen(1)
+            os.chown(path, owner.pw_uid, owner.pw_gid)
+            os.chmod(path, 0o660)
+            with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace socket"):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(path.exists())
+            listener.close()
+            CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(path.exists())
+
+    def test_workspace_cleanup_removes_only_an_unlocked_owned_pid_file(self):
+        owner = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-pid-cleanup-") as temporary:
+            runtime = pathlib.Path(temporary) / "workspace"
+            runtime.mkdir(mode=0o2710)
+            os.chown(runtime, owner.pw_uid, owner.pw_gid)
+            os.chmod(runtime, 0o2710)
+            socket_path = runtime / "virtiofs.sock"
+            pid_path = pathlib.Path(str(socket_path) + ".pid")
+            instance = SimpleNamespace(
+                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                workspace_path=pathlib.Path("/tmp"),
+                workspace_runtime=runtime, workspace_socket=socket_path)
+
+            pid_path.write_text("999999999\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            CONTROL._cleanup_workspace_socket(instance)
+            self.assertFalse(pid_path.exists())
+
+            pid_path.write_text("999999999\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            fd = os.open(pid_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(CONTROL.Refused, "live profile workspace pid-file"):
+                    CONTROL._cleanup_workspace_socket(instance)
+                self.assertTrue(pid_path.exists())
+            finally:
+                os.close(fd)
+
+            pid_path.write_text("ambiguous\n", encoding="ascii")
+            pid_path.chmod(0o600)
+            with self.assertRaisesRegex(CONTROL.Refused, "malformed profile workspace pid-file"):
+                CONTROL._cleanup_workspace_socket(instance)
+            self.assertTrue(pid_path.exists())
+
+    def test_profile_down_uses_the_shared_full_dependency_stop_transaction(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            vm_unit="little-mester-vm-profile-0123456789ab.service",
+            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
+            workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+            metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
+            workspace_path=None)
+        mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state",
+                                side_effect=["inactive", "deactivating", "inactive", "inactive"]),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("fixed down imported candidate runtime")),
+              mock.patch.object(CONTROL, "_runtime_manifest",
+                                side_effect=AssertionError("down touched the runtime tree")),
+              mock.patch.object(CONTROL, "_stop_profile_systemd_units", return_value=0) as stop,
+              mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
+              mock.patch.object(CONTROL, "_cleanup_qmp_socket")):
+            self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
+        stop.assert_called_once_with(instance)
+        cleanup.assert_called_once_with(instance)
+
+    def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
+        if os.geteuid() == 0:
+            self.skipTest("exercise the proxy worker as an unprivileged service identity")
+        service_user = pwd.getpwuid(os.geteuid())
+        events = []
+        workers = []
+
+        class ObservedPath:
+            def __init__(self, path):
+                self.path = path
+
+            @property
+            def name(self):
+                return self.path.name
+
+            def __fspath__(self):
+                return os.fspath(self.path)
+
+            def __str__(self):
+                return str(self.path)
+
+            def exists(self):
+                if not events or events[-1] != "drop":
+                    raise AssertionError("private port path was probed before the proxy identity drop")
+                events.append("exists")
+                return self.path.exists()
+
+            def is_symlink(self):
+                if not events or events[-1] != "exists":
+                    raise AssertionError("port symlink probe did not follow the identity drop")
+                events.append("is_symlink")
+                return self.path.is_symlink()
+
+        with tempfile.TemporaryDirectory(prefix="lm-profile-proxy-runtime-") as temporary:
+            profile_runtime = pathlib.Path(temporary) / "ci-profile"
+            profile_runtime.mkdir(mode=0o711)
+            profile_runtime.chmod(0o711)
+            proxy_runtime = profile_runtime / "proxy"
+            proxy_runtime.mkdir(mode=0o700)
+            proxy_runtime.chmod(0o700)
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                proxy_port = reservation.getsockname()[1]
+            proxy_path = ROOT / "lib/vm/proxy.py"
+            instance = SimpleNamespace(
+                name="ci-profile", proxy_unit="little-mester-vm-profile-test-proxy.service",
+                vm_unit="little-mester-vm-profile-test.service",
+                proxy_user=service_user.pw_name,
+                proxy_runtime=proxy_runtime,
+                proxy_port=proxy_port,
+                proxy_port_file=ObservedPath(proxy_runtime / "port"))
+            runtime_sha = "a" * 40
+            mapping = {"runtime": {"sha": runtime_sha, "manifest_sha256": "b" * 64}}
+            lock_fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(3)]
+            marker = SimpleNamespace(exists=lambda: False, is_symlink=lambda: False)
+            unit = CONTROL._expected_unit_text(instance, role="proxy").decode("ascii")
+            self.assertIn(
+                "ExecStartPost=/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control "
+                "service proxy-ready ci-profile\n", unit)
+            self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", unit)
+            self.assertIn("ProtectSystem=strict\n", unit)
+            self.assertIn(
+                f"ReadWritePaths={proxy_runtime} {CONTROL.CODE_LOCK} "
+                f"{CONTROL.CONTROL_LOCK_ROOT}\n", unit)
+
+            def check_parent(path):
+                self.assertEqual(path, proxy_path.parent)
+                events.append("parent-ancestry")
+
+            def check_script(path, *, uid, gid, mode):
+                self.assertEqual(path, proxy_path)
+                self.assertEqual((uid, gid, mode), (0, 0, 0o644))
+                info = path.lstat()
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o644)
+                events.append("script-file")
+
+            def drop(user, supplementary):
+                self.assertEqual(user.pw_uid, service_user.pw_uid)
+                self.assertEqual(supplementary, [])
+                events.append("drop")
+
+            def set_no_new_privs():
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.prctl(38, 1, 0, 0, 0) != 0:
+                    os._exit(127)
+
+            def exec_proxy(_executable, argv):
+                workers.append(subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=dict(CONTROL.os.environ),
+                    preexec_fn=set_no_new_privs))
+                events.append("exec")
+
+            process = None
+            try:
+                with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                      mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                        return_value=lock_fds[0]),
+                      mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fds[1]),
+                      mock.patch.object(CONTROL, "_take_sha_lock", return_value=lock_fds[2]),
+                      mock.patch.object(CONTROL, "_runtime_manifest", return_value="b" * 64),
+                      mock.patch.object(CONTROL, "_load_profile",
+                                        return_value=(None, mapping, instance)),
+                      mock.patch.object(CONTROL, "_verify_unit_bytes"),
+                      mock.patch.object(CONTROL, "CODE_MARKER", marker),
+                      mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+                      mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service_user),
+                      mock.patch.object(CONTROL, "_lib_path", return_value=proxy_path),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry", side_effect=check_parent),
+                      mock.patch.object(CONTROL, "_require_regular", side_effect=check_script),
+                      mock.patch.object(CONTROL, "_drop_privileges", side_effect=drop),
+                       mock.patch.object(CONTROL, "_system_vm_lease",
+                                         side_effect=lambda *_args: use_lifecycle(SYSTEM_VM)),
+                      mock.patch.object(CONTROL.os, "execv", side_effect=exec_proxy),
+                      mock.patch.dict(CONTROL.os.environ, {}, clear=True)):
+                    CONTROL._service_proxy("ci-profile")
+                    process = workers[-1]
+
+                    deadline = time.monotonic() + 5
+                    port_file = proxy_runtime / "port"
+                    while not port_file.exists() and time.monotonic() < deadline:
+                        if process.poll() is not None:
+                            output = process.communicate()
+                            self.fail(f"proxy exited before publishing its port: {output!r}")
+                        time.sleep(0.02)
+                    self.assertTrue(port_file.exists(), "proxy did not publish its port file")
+                    info = port_file.stat()
+                    self.assertEqual(
+                        (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink),
+                        (service_user.pw_uid, service_user.pw_gid, 0o600, 1))
+                    self.assertEqual(port_file.read_bytes(), f"{proxy_port}\n".encode("ascii"))
+
+                    status = pathlib.Path(f"/proc/{process.pid}/status").read_text()
+                    properties = {line.split(":", 1)[0]: line.split()[1:]
+                                  for line in status.splitlines() if ":" in line}
+                    self.assertEqual(int(properties["Uid"][1]), service_user.pw_uid)
+                    self.assertEqual(int(properties["CapEff"][0], 16), 0)
+                    self.assertEqual(properties["NoNewPrivs"], ["1"])
+
+                    self.assertEqual(CONTROL.main(["service", "proxy-ready", "ci-profile"]), 0)
+                    self.assertEqual(events[:4], ["parent-ancestry", "script-file", "drop", "exists"])
+                    self.assertIsNone(process.poll(), "proxy exited after readiness passed")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                if process is not None:
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
+                for fd in lock_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def test_profile_vm_rechecks_listener_without_reading_proxy_private_marker(self):
+        instance = SimpleNamespace(proxy_port_file=pathlib.Path("/private/proxy/port"))
+        lifecycle = SimpleNamespace()
+        with (mock.patch.object(CONTROL, "_proxy_port_ready", side_effect=AssertionError),
+              mock.patch.object(CONTROL, "_proxy_listener_ready") as listener):
+            CONTROL._wait_proxy_ready(instance, lifecycle, check_port_file=False)
+        listener.assert_called_once_with(instance, lifecycle)
+
+    def test_readiness_credentials_are_verified_staged_private_and_removed(self):
+        with tempfile.TemporaryDirectory(prefix="lm-profile-readiness-") as temporary:
+            root = pathlib.Path(temporary)
+            owner = pwd.getpwuid(os.getuid())
+            profile_runtime = root / "runtime" / "dev"
+            profile_runtime.mkdir(parents=True, mode=0o711)
+            readiness = profile_runtime / "readiness"
+            readiness.mkdir(mode=0o700)
+            identity = root / "control_ed25519"
+            known_hosts = root / "known_hosts"
+            identity.write_bytes(b"private credential bytes\n")
+            known_hosts.write_bytes(b"[127.0.0.1]:22223 ssh-ed25519 AQIDBA==\n")
+            identity.chmod(0o600)
+            known_hosts.chmod(0o600)
+            identity_info = identity.stat()
+            known_info = known_hosts.stat()
+            instance = SimpleNamespace(
+                qmp_runtime=profile_runtime / "vm",
+                control_key=identity, known_hosts=known_hosts)
+            mapping = {
+                "owner_uid": owner.pw_uid,
+                "provisioning": {"artifacts": {
+                    "client_private": {"device": identity_info.st_dev,
+                                       "inode": identity_info.st_ino},
+                    "known_hosts": {"device": known_info.st_dev,
+                                    "inode": known_info.st_ino,
+                                    "sha256": hashlib.sha256(known_hosts.read_bytes()).hexdigest()},
+                }},
+            }
+            CONTROL._prepare_guest_readiness_credentials(instance, mapping)
+            for name, expected in (("identity", b"private credential bytes\n"),
+                                   ("known_hosts", known_hosts.read_bytes())):
+                staged = readiness / name
+                self.assertEqual(staged.read_bytes(), expected)
+                info = staged.stat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                                 (owner.pw_uid, owner.pw_gid, 0o600))
+            CONTROL._remove_readiness_credentials(
+                readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
+            self.assertEqual(list(readiness.iterdir()), [])
+
+    def test_profile_seed_uses_shared_foundation_and_protected_session_contract(self):
+        with tempfile.TemporaryDirectory(prefix="lm-profile-seed-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_state = root / "vm"
+            vm_state.mkdir()
+            host_key = vm_state / "ssh_host_ed25519_key"
+            control_key = root / "control_ed25519"
+            host_private = "-----BEGIN OPENSSH PRIVATE KEY-----\nseed-test\n-----END OPENSSH PRIVATE KEY-----\n"
+            host_public = "ssh-ed25519 AQIDBA== profile-host\n"
+            client_public = "ssh-ed25519 BQYHCA== profile-client\n"
+            host_key.write_text(host_private, encoding="ascii")
+            pathlib.Path(str(host_key) + ".pub").write_text(host_public, encoding="ascii")
+            pathlib.Path(str(control_key) + ".pub").write_text(client_public, encoding="ascii")
+            instance = SimpleNamespace(name="dev", vm_user="profile-vm", vm_state=vm_state,
+                                       host_key=host_key, control_key=control_key,
+                                       seed=vm_state / "seed.iso")
+            vm_user = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            captured = {}
+
+            def fake_genisoimage(argv, **_kwargs):
+                captured["userdata"] = pathlib.Path(argv[-2]).read_bytes()
+                captured["metadata"] = pathlib.Path(argv[-1]).read_bytes()
+                output = pathlib.Path(argv[argv.index("-output") + 1])
+                output.write_bytes(b"test-iso")
+                return SimpleNamespace(returncode=0)
+
+            instance.runtime_sha = "a" * 40
+            with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=vm_user),
+                  mock.patch.object(CONTROL, "_lib_path",
+                                    side_effect=lambda name, _instance=None:
+                                    ROOT / "lib/vm" / name),
+                  mock.patch.object(CONTROL.subprocess, "run", side_effect=fake_genisoimage)):
+                CONTROL._seed_profile(instance, owner_uid=os.getuid())
+
+            bootstrap = CONTROL._load_module(
+                "profile_seed_test_bootstrap", CONTROL._lib_path("guest-bootstrap.py"))
+            contract = CONTROL._load_module(
+                "profile_seed_test_contract", CONTROL._lib_path("parent-session-contract.py"))
+            expected = bootstrap.build_foundation(
+                name="little-mester-profile-dev", uid=1000,
+                ssh_key=client_public.strip(), workspace="virtiofs",
+                helper="/usr/local/libexec/lm-guest-user-dirs.py")
+            contract.add_protected_session(
+                expected, host_private=host_private, host_public=host_public.strip(),
+                control_public=client_public.strip(),
+                workspace_path=contract.SYSTEM_WORKSPACE)
+            self.assertEqual(captured["userdata"], b"#cloud-config\n" + json.dumps(
+                expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
+            self.assertIn(b"local-hostname: little-mester-profile-dev\n", captured["metadata"])
+            seed_info = instance.seed.stat()
+            self.assertEqual(stat.S_IMODE(seed_info.st_mode), 0o600)
+            self.assertEqual(instance.seed.read_bytes(), b"test-iso")
+
+    def test_profile_lock_uses_the_shared_lifecycle_lock_and_translates_refusal(self):
+        class PolicyRefused(RuntimeError):
+            pass
+
+        class Policy:
+            Refused = PolicyRefused
+
+            def __init__(self, error=None):
+                self.error = error
+                self.calls = []
+
+            def take_code_lock(self, *, exclusive=False):
+                self.calls.append(exclusive)
+                if self.error is not None:
+                    raise self.error
+                return 64
+
+        policy = Policy()
+        with (mock.patch.object(CONTROL, "_code_lock_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("singleton VM must not be loaded"))):
+            self.assertEqual(CONTROL._take_code_lock(exclusive=True), 64)
+        self.assertEqual(policy.calls, [True])
+
+        policy = Policy(PolicyRefused("code-update lock is busy"))
+        with (mock.patch.object(CONTROL, "_code_lock_policy", return_value=policy),
+              mock.patch.object(CONTROL, "_system_vm",
+                                side_effect=AssertionError("singleton VM must not be loaded")),
+              self.assertRaisesRegex(CONTROL.Refused, "code-update lock is busy")):
+            CONTROL._take_code_lock()
+        self.assertEqual(policy.calls, [False])
+
+    def test_qemu_service_acquires_shared_lifecycle_lock_before_loading_mapping(self):
+        order = []
+        lock_fd = os.open(os.devnull, os.O_RDONLY)
+        maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+
+        def take_lock(*, exclusive=False):
+            order.append(("lock", exclusive))
+            return lock_fd
+
+        def load_profile(_name, *, verify_runtime=True):
+            self.assertFalse(verify_runtime)
+            order.append(("mapping", None))
+            raise CONTROL.Refused("stop after verifying lock ordering")
+
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                side_effect=lambda **_kwargs: maintenance_fd),
+              mock.patch.object(CONTROL, "_take_code_lock", side_effect=take_lock),
+              mock.patch.object(CONTROL, "_load_profile", side_effect=load_profile),
+              self.assertRaises(CONTROL.Refused)):
+            CONTROL._service_qemu("dev")
+        self.assertEqual(order, [("lock", False), ("mapping", None)])
+        for fd in (lock_fd, maintenance_fd):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_qemu_service_translates_shared_lifecycle_refusal_and_closes_lock(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        class Lifecycle:
+            Refused = LifecycleRefused
+
+            @staticmethod
+            def exec_qemu(instance, *, lock_fd, profile_artifacts):
+                raise LifecycleRefused("profile QEMU assets are inaccessible")
+
+        lock_fd = os.open(os.devnull, os.O_RDONLY)
+        sha_lock_fd = os.open(os.devnull, os.O_RDONLY)
+        maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+        runtime_sha = "a" * 40
+        mapping = {"workspace": {"path": "/tmp/workspace"},
+                   "runtime": {"sha": runtime_sha, "manifest_sha256": "b" * 64},
+                   "base": {"source_sha256": CONTROL._core().APPROVED_BASE_IMAGE_SHA256},
+                   "provisioning": {"artifacts": {"disk": {"inode": 7}}}}
+        instance = SimpleNamespace(
+            name="dev", runtime_sha="a" * 40, vm_unit="profile-vm.service",
+            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
+            metrics_unit="profile-metrics.service", workspace_path="/tmp/workspace",
+            workspace_device=1, workspace_inode=2)
+
+        @contextlib.contextmanager
+        def verified_provisioner(selected, *, expected_manifest_sha256, base_sha256=None):
+            self.assertIs(selected, instance)
+            self.assertEqual(expected_manifest_sha256, "b" * 64)
+            self.assertEqual(base_sha256, CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
+            yield SimpleNamespace()
+
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                return_value=maintenance_fd),
+              mock.patch.object(CONTROL, "_take_code_lock", return_value=lock_fd) as take_lock,
+              mock.patch.object(CONTROL, "_take_sha_lock", return_value=sha_lock_fd) as take_sha,
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_runtime_manifest", return_value="b" * 64),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
+              mock.patch.object(CONTROL, "_verify_workspace_dropin"),
+              mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+              mock.patch.object(CONTROL, "_provision", side_effect=verified_provisioner) as provision_context,
+              mock.patch.object(CONTROL, "_system_vm", return_value=Lifecycle),
+              self.assertRaisesRegex(CONTROL.Refused, "profile QEMU assets are inaccessible")):
+            CONTROL._service_qemu("dev")
+        take_lock.assert_called_once_with()
+        take_sha.assert_called_once_with(runtime_sha, exclusive=False, create=False)
+        provision_context.assert_called_once_with(
+            instance, expected_manifest_sha256="b" * 64,
+            base_sha256=CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
+        for fd in (lock_fd, sha_lock_fd, maintenance_fd):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_guest_ready_translates_early_pidfd_refusal_and_removes_staged_credentials(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22223)
+        lifecycle = SimpleNamespace(
+            Refused=LifecycleRefused,
+            _open_qemu_readiness_pidfd=mock.Mock(
+                side_effect=LifecycleRefused("QEMU_PROCESS_EXITED_BEFORE_READINESS")))
+        mapping = {"owner_uid": owner.pw_uid}
+        readiness = pathlib.Path("/run/little-mester-vm-profiles/dev/readiness")
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_system_vm_lease",
+                                side_effect=lambda *_args: use_lifecycle(lifecycle)),
+              mock.patch.object(CONTROL, "_profile_readiness_runtime", return_value=readiness),
+              mock.patch.object(CONTROL, "_remove_readiness_credentials") as remove,
+              self.assertRaisesRegex(CONTROL.Refused,
+                                     "QEMU_PROCESS_EXITED_BEFORE_READINESS")):
+            CONTROL._service_guest_ready("dev", "123")
+
+        lifecycle._open_qemu_readiness_pidfd.assert_called_once_with(123, expected_uid=None)
+        remove.assert_called_once_with(
+            readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
+
+    def test_guest_ready_translates_lifecycle_refusal_and_closes_open_pidfd(self):
+        class LifecycleRefused(RuntimeError):
+            pass
+
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22223)
+        lifecycle = SimpleNamespace(
+            Refused=LifecycleRefused,
+            _open_qemu_readiness_pidfd=mock.Mock(return_value=73),
+            _ensure_guest_ready=mock.Mock(
+                side_effect=LifecycleRefused("guest readiness deadline expired")),
+            SSH_READY_TIMEOUT=30)
+        mapping = {"owner_uid": owner.pw_uid}
+        readiness = pathlib.Path("/run/little-mester-vm-profiles/dev/readiness")
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+              mock.patch.object(CONTROL, "_verify_unit_bytes"),
+              mock.patch.object(CONTROL, "_system_vm_lease",
+                                side_effect=lambda *_args: use_lifecycle(lifecycle)),
+              mock.patch.object(CONTROL, "_profile_readiness_runtime", return_value=readiness),
+              mock.patch.object(CONTROL, "_drop_privileges"),
+              mock.patch.object(CONTROL, "_safe_root_dir"),
+              mock.patch.object(CONTROL, "_require_regular"),
+              mock.patch.object(CONTROL, "_remove_readiness_credentials") as remove,
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.dict(CONTROL.os.environ, {}, clear=True),
+              self.assertRaisesRegex(CONTROL.Refused, "guest readiness deadline expired")):
+            CONTROL._service_guest_ready("dev", "123")
+
+        lifecycle._ensure_guest_ready.assert_called_once()
+        remove.assert_called_once_with(
+            readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
+        close.assert_called_once_with(73)
+
+
+class ProfileResetTests(unittest.TestCase):
+    def test_profile_directory_lock_serializes_same_profile_operations(self):
+        with tempfile.TemporaryDirectory(prefix="profile-operation-lock-") as temporary:
+            root = pathlib.Path(temporary)
+            (root / "dev").mkdir()
+            metadata = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700,
+                                       st_uid=0, st_gid=0)
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", root),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL.os, "fstat", return_value=metadata)):
+                first = CONTROL._take_profile_operation_lock("dev")
+                try:
+                    with self.assertRaisesRegex(CONTROL.Refused, "busy"):
+                        CONTROL._take_profile_operation_lock("dev")
+                finally:
+                    os.close(first)
+                second = CONTROL._take_profile_operation_lock("dev")
+                os.close(second)
+
+    def test_profile_operation_lock_rejects_path_traversal_before_filesystem_access(self):
+        with mock.patch.object(CONTROL, "_safe_root_dir") as safe_dir:
+            with self.assertRaisesRegex(CONTROL.Refused, "selector"):
+                CONTROL._take_profile_operation_lock("../outside")
+        safe_dir.assert_not_called()
+
+    def test_reset_requires_exact_confirmation_from_the_controlling_tty(self):
+        with (mock.patch.object(CONTROL.os, "open", return_value=81),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write") as write,
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"r", b"e", b"s", b"e",
+                                                                  b"t", b" ", b"d", b"e", b"v",
+                                                                  b"\n"]),
+              mock.patch.object(CONTROL.os, "close") as close):
+            CONTROL._confirm_profile_reset("dev")
+        self.assertIn(b"Type reset dev to confirm", write.call_args.args[1])
+        close.assert_called_once_with(81)
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=82),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write"),
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"y", b"e", b"s", b"\n"]),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "not confirmed"):
+                CONTROL._confirm_profile_reset("dev")
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=83),
+              mock.patch.object(CONTROL.os, "isatty", return_value=False),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "controlling terminal"):
+                CONTROL._confirm_profile_reset("dev")
+
+    def test_reset_noreplace_move_preserves_preexisting_target(self):
+        with tempfile.TemporaryDirectory(prefix="profile-reset-rename-") as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "source"
+            target = root / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "artifact").write_bytes(b"source")
+            (target / "artifact").write_bytes(b"target")
+            source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+            target_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._rename_noreplace(source_fd, "artifact", target_fd, "artifact")
+                self.assertEqual((source / "artifact").read_bytes(), b"source")
+                self.assertEqual((target / "artifact").read_bytes(), b"target")
+                (target / "artifact").unlink()
+                CONTROL._rename_noreplace(source_fd, "artifact", target_fd, "artifact")
+            finally:
+                os.close(source_fd)
+                os.close(target_fd)
+            self.assertFalse((source / "artifact").exists())
+            self.assertEqual((target / "artifact").read_bytes(), b"source")
+
+    def test_reset_resume_recovers_move_before_journal_phase_advance(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reset-resume-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".reset-transaction"
+            vm_dir.mkdir()
+            client_dir.mkdir()
+            stage.mkdir()
+            specs = []
+            for key, path in (("seed", vm_dir / "seed.iso"),
+                              ("client-private", client_dir / "control_ed25519")):
+                content = f"secret-{key}".encode()
+                path.write_bytes(content)
+                path.chmod(0o600)
+                info = path.stat()
+                specs.append({
+                    "key": key, "path": path, "uid": uid, "gid": gid, "mode": 0o600,
+                    "record": {"device": info.st_dev, "inode": info.st_ino,
+                               "sha256": hashlib.sha256(content).hexdigest()},
+                })
+            # Simulate power loss after the first rename but before its `moved-*` journal write.
+            (vm_dir / "seed.iso").rename(stage / "seed")
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            mapping = {
+                "name": "dev", "state": "resetting",
+                "transaction": {"transaction_id": transaction_id, "phase": "moving-seed"},
+                "provisioning": {"generation": "22222222-2222-4222-8222-222222222222"},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            published = []
+
+            def publish(_core, value):
+                published.append(value)
+                return value
+
+            with mock.patch.object(CONTROL, "_reset_profile_mapping_update",
+                                  side_effect=publish):
+                CONTROL._resume_profile_reset(
+                    object(), mapping, instance, specs, stage)
+            self.assertEqual(published[-1]["state"], "unprovisioned")
+            self.assertIsNone(published[-1]["provisioning"])
+            self.assertIsNone(published[-1]["transaction"])
+            self.assertFalse((stage / "seed").exists())
+            self.assertFalse((stage / "client-private").exists())
+            self.assertFalse((vm_dir / "seed.iso").exists())
+            self.assertFalse((client_dir / "control_ed25519").exists())
+            self.assertFalse(stage.exists())
+
+    def test_reprovision_resume_publishes_recorded_artifacts_and_commits_ready(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reprovision-resume-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            vm_dir.mkdir()
+            client_dir.mkdir()
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            stage = root / f".reprovision-{transaction_id}"
+            (stage / "vm").mkdir(parents=True)
+            (stage / "client").mkdir()
+            staged = stage / "vm" / "seed.iso"
+            staged.write_bytes(b"new-seed")
+            staged.chmod(0o600)
+            info = staged.stat()
+            generation = "22222222-2222-4222-8222-222222222222"
+            spec = {
+                "key": "seed", "path": vm_dir / "seed.iso", "uid": uid, "gid": gid,
+                "mode": 0o600,
+                "record": {"device": info.st_dev, "inode": info.st_ino,
+                           "sha256": hashlib.sha256(b"new-seed").hexdigest()},
+            }
+            mapping = {
+                "name": "dev", "state": "installing",
+                "transaction": {"schema_version": 2, "operation": "install",
+                                "transaction_id": transaction_id, "phase": "moving-seed",
+                                "mode": "reprovision", "generation": generation},
+                "provisioning": {"generation": generation, "artifacts": {}},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            published = []
+
+            def publish(_core, value):
+                published.append(value)
+                return value
+
+            with (mock.patch.object(CONTROL, "_profile_provisioning_specs", return_value=[spec]),
+                  mock.patch.object(CONTROL, "_verify_reprovision_layout"),
+                  mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts,
+                  mock.patch.object(CONTROL, "_reset_profile_mapping_update", side_effect=publish),
+                  contextlib.redirect_stdout(io.StringIO())):
+                CONTROL._resume_profile_reprovision(
+                    mapping, instance, SimpleNamespace(), core=object())
+            verify_accounts.assert_called_once_with(mapping)
+            self.assertEqual(published[-1]["state"], "ready")
+            self.assertIsNone(published[-1]["transaction"])
+            self.assertEqual(published[-1]["provisioning"]["generation"], generation)
+            self.assertEqual((vm_dir / "seed.iso").read_bytes(), b"new-seed")
+            self.assertFalse(stage.exists())
+
+    def test_reset_retains_a_concurrently_replaced_artifact(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-reset-race-") as temporary:
+            root = pathlib.Path(temporary)
+            source_dir, stage = root / "vm", root / ".reset-transaction"
+            source_dir.mkdir()
+            stage.mkdir()
+            source = source_dir / "seed.iso"
+            source.write_bytes(b"approved")
+            source.chmod(0o600)
+            info = source.stat()
+            spec = {
+                "key": "seed", "path": source, "uid": uid, "gid": gid, "mode": 0o600,
+                "record": {"device": info.st_dev, "inode": info.st_ino,
+                           "sha256": hashlib.sha256(b"approved").hexdigest()},
+            }
+            mapping = {
+                "name": "dev", "state": "resetting",
+                "transaction": {"transaction_id": "11111111-1111-4111-8111-111111111111",
+                                "phase": "prepared"},
+                "provisioning": {"generation": "22222222-2222-4222-8222-222222222222"},
+            }
+            instance = SimpleNamespace(state_root=root, base_path=None)
+            actual_rename = CONTROL._rename_noreplace
+
+            def replace_then_move(source_fd, source_name, target_fd, target_name):
+                source.unlink()
+                source.write_bytes(b"unapproved replacement")
+                source.chmod(0o600)
+                actual_rename(source_fd, source_name, target_fd, target_name)
+
+            with (mock.patch.object(CONTROL, "_reset_profile_mapping_update",
+                                    side_effect=lambda _core, value: value),
+                  mock.patch.object(CONTROL, "_rename_noreplace",
+                                    side_effect=replace_then_move)):
+                with self.assertRaisesRegex(CONTROL.Refused, "artifact (identity|digest) changed"):
+                    CONTROL._resume_profile_reset(
+                        object(), mapping, instance, [spec], stage)
+            self.assertEqual((stage / "seed").read_bytes(), b"unapproved replacement")
+
+
+class ProfileRemovalTests(unittest.TestCase):
+    def test_remove_unit_file_identity_is_bound_to_inode_digest_and_expected_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="profile-unit-identity-") as temporary:
+            unit = pathlib.Path(temporary) / "dev.service"
+            expected = b"[Service]\nExecStart=/usr/bin/true\n"
+            unit.write_bytes(expected)
+            unit.chmod(0o644)
+            actual_fstat = os.fstat
+
+            def fixed_root_file(fd):
+                info = actual_fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    return SimpleNamespace(
+                        st_dev=info.st_dev, st_ino=info.st_ino,
+                        st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_nlink=1)
+                return info
+
+            with (mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_require_same_mount"),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
+                identity = CONTROL._capture_remove_file_identity(unit, expected=expected)
+                self.assertEqual(identity["inode"], unit.stat().st_ino)
+                self.assertEqual(identity["sha256"], hashlib.sha256(expected).hexdigest())
+                CONTROL._remove_unlink_exact(
+                    unit, expected=expected, identity=identity, allow_absent=False)
+            self.assertFalse(unit.exists())
+
+            unit.write_bytes(expected)
+            unit.chmod(0o644)
+            wrong_identity = {**identity, "inode": identity["inode"] + 1}
+            with (mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_require_same_mount"),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
+                with self.assertRaisesRegex(CONTROL.Refused, "foreign or changed"):
+                    CONTROL._remove_unlink_exact(
+                        unit, expected=expected, identity=wrong_identity, allow_absent=False)
+            self.assertEqual(unit.read_bytes(), expected)
+
+    def test_remove_unlinked_unit_requires_its_durable_per_file_intent(self):
+        mapping = {
+            "name": "dev", "state": "removing", "provisioning": None,
+            "workspace": None, "accounts": {"vm": {}, "proxy": {}},
+            "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111",
+                "phase": "prepared", "source_state": "unprovisioned",
+                "unit_files": {
+                    **{role: {"device": 1, "inode": index + 1, "sha256": "a" * 64}
+                       for index, role in enumerate(
+                           ("vm", "proxy", "workspace", "metrics"))},
+                    "workspace_dropin": None,
+                },
+            },
+        }
+        instance = SimpleNamespace(
+            name="dev", vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
+            workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service",
+            ssh_port=23000, proxy_port=23001, metrics_port=23002)
+        order = CONTROL._remove_phase_order(mapping, instance, [])
+        states = []
+        with (mock.patch.object(CONTROL, "_systemd_removal_state",
+                                side_effect=lambda unit, *, missing_authorized:
+                                states.append((unit, missing_authorized))),
+              mock.patch.object(CONTROL, "_check_profile_jobs"),
+              mock.patch.object(CONTROL, "_assert_profile_ports_unbound")):
+            CONTROL._require_removal_units_stopped(mapping, instance, order)
+        self.assertEqual(states, [(unit, False) for unit in CONTROL._profile_unit_names(instance)])
+
+        mapping["transaction"]["phase"] = "unit-removing-vm"
+        states.clear()
+        with (mock.patch.object(CONTROL, "_systemd_removal_state",
+                                side_effect=lambda unit, *, missing_authorized:
+                                states.append((unit, missing_authorized))),
+              mock.patch.object(CONTROL, "_check_profile_jobs"),
+              mock.patch.object(CONTROL, "_assert_profile_ports_unbound")):
+            CONTROL._require_removal_units_stopped(mapping, instance, order)
+        self.assertEqual(states[0], ("dev-vm.service", True))
+        self.assertTrue(all(not authorized for _unit, authorized in states[1:]))
+
+    def test_unit_stopped_predicate_rejects_failed_masked_and_activating_units(self):
+        for output in (
+                "LoadState=loaded\nActiveState=failed\nMainPID=0\nControlGroup=\n",
+                "LoadState=masked\nActiveState=inactive\nMainPID=0\nControlGroup=\n",
+                "LoadState=loaded\nActiveState=activating\nMainPID=123\nControlGroup=/system.slice/test.service\n"):
+            with (self.subTest(output=output),
+                  mock.patch.object(CONTROL.subprocess, "run",
+                                    return_value=subprocess.CompletedProcess(
+                                        [], 0, output, "")),
+                  mock.patch.object(CONTROL, "_require_empty_cgroup_tree")):
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._systemd_removal_state("test.service", missing_authorized=False)
+
+    def test_unit_is_not_considered_removed_while_systemd_still_loads_it(self):
+        loaded = {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
+                  "ControlGroup": ""}
+        missing = {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0",
+                   "ControlGroup": ""}
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=loaded),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree")):
+            with self.assertRaisesRegex(CONTROL.Refused, "remains installed"):
+                CONTROL._systemd_unit_absent("dev-vm.service")
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=missing),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as cgroup):
+            CONTROL._systemd_unit_absent("dev-vm.service")
+        cgroup.assert_called_once_with("/system.slice/dev-vm.service", unit="dev-vm.service")
+
+    def test_created_service_account_has_an_exact_profile_role_marker(self):
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
+        group = SimpleNamespace(gr_name="lmv-profile", gr_gid=501, gr_mem=[])
+        user = SimpleNamespace(pw_name="lmv-profile", pw_uid=501, pw_gid=501,
+                               pw_shell="/usr/sbin/nologin",
+                               pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
+                               pw_gecos=marker)
+        with (mock.patch.object(CONTROL, "_system_account_absent"),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+              mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.os, "getgrouplist", return_value=[501]),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            self.assertEqual(CONTROL._create_account(
+                "lmv-profile", pathlib.Path(user.pw_dir), marker=marker), (501, 501))
+        account_command = run.call_args_list[1].args[0]
+        self.assertEqual(account_command[account_command.index("--comment") + 1], marker)
+        self.assertNotIn("--create-home", account_command)
+        self.assertIn("--no-log-init", account_command)
+
+    def test_profile_account_marker_is_owner_bound_and_colon_free(self):
+        self.assertEqual(
+            CONTROL._profile_account_marker(205, "dev", "vm"),
+            "little-mester-vm-profile-v1/205/dev/vm")
+        self.assertEqual(
+            CONTROL._profile_account_marker(205, "dev", "proxy"),
+            "little-mester-vm-profile-v1/205/dev/proxy")
+        self.assertNotEqual(CONTROL._profile_account_marker(205, "dev", "vm"),
+                           CONTROL._profile_account_marker(206, "dev", "vm"))
+        with self.assertRaises(CONTROL.Refused):
+            CONTROL._profile_account_marker(True, "dev", "vm")
+
+    def test_ready_profile_load_verifies_existing_os_accounts(self):
+        base = {"source_sha256": CONTROL._core().APPROVED_BASE_IMAGE_SHA256,
+                "manifest_sha256": CONTROL.PROFILE_BASE_MANIFEST}
+        mapping = {"state": "ready", "base": base}
+        instance = SimpleNamespace(name="dev")
+        core = SimpleNamespace(
+            load_mapping=mock.Mock(return_value=(mapping, instance)),
+            _approved_base_digest=mock.Mock(
+                return_value=CONTROL._core().APPROVED_BASE_IMAGE_SHA256))
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(CONTROL, "_provision",
+                                side_effect=AssertionError("runtime provisioner was loaded")) as provision,
+              mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts):
+            self.assertEqual(CONTROL._load_profile("dev", verify_runtime=False),
+                             (core, mapping, instance))
+            verify_accounts.assert_called_once_with(mapping)
+            verify_accounts.reset_mock()
+            self.assertEqual(CONTROL._load_profile(
+                "dev", verify_runtime=False, allow_blank_account_marker=True),
+                (core, mapping, instance))
+            verify_accounts.assert_called_once_with(mapping, allow_blank_marker=True)
+        provision.assert_not_called()
+
+    def test_profile_account_verification_rejects_nss_privilege_or_identity_drift(self):
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
+        home = str(CONTROL.STATE_ROOT / "dev" / "vm")
+        user = SimpleNamespace(pw_name="lmv-profile", pw_uid=501, pw_gid=502,
+                               pw_shell="/usr/sbin/nologin", pw_dir=home, pw_gecos=marker)
+        group = SimpleNamespace(gr_name="lmv-profile", gr_gid=502, gr_mem=[])
+
+        def verify(*, gids=(502,), reverse_user=user, all_users=(user,), gecos=marker):
+            current_user = SimpleNamespace(**{**vars(user), "pw_gecos": gecos})
+            with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=current_user),
+                  mock.patch.object(CONTROL.pwd, "getpwuid", return_value=reverse_user),
+                  mock.patch.object(CONTROL.pwd, "getpwall", return_value=list(all_users)),
+                  mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+                  mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
+                  mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+                  mock.patch.object(CONTROL.os, "getgrouplist", return_value=list(gids))):
+                CONTROL._verify_profile_account_identity(
+                    "lmv-profile", 501, 502, home, marker)
+
+        verify()
+        with self.assertRaisesRegex(CONTROL.Refused, "supplementary group"):
+            verify(gids=(502, 700))
+        with self.assertRaisesRegex(CONTROL.Refused, "protected identity"):
+            verify(reverse_user=SimpleNamespace(pw_name="foreign"))
+        with self.assertRaisesRegex(CONTROL.Refused, "foreign primary"):
+            verify(all_users=(user, SimpleNamespace(pw_name="other", pw_uid=503, pw_gid=502)))
+        with self.assertRaisesRegex(CONTROL.Refused, "marker is foreign"):
+            verify(gecos="little-mester-vm-profile-v1/206/dev/vm")
+
+    def test_remove_confirmation_requires_the_exact_typed_name(self):
+        answer = b"remove dev\n"
+        with (mock.patch.object(CONTROL.os, "open", return_value=91),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write") as write,
+              mock.patch.object(CONTROL.os, "read", side_effect=[bytes([byte]) for byte in answer]),
+              mock.patch.object(CONTROL.os, "close") as close):
+            CONTROL._confirm_profile_remove("dev")
+        self.assertIn(b"Type remove dev to confirm", write.call_args.args[1])
+        close.assert_called_once_with(91)
+
+        with (mock.patch.object(CONTROL.os, "open", return_value=92),
+              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "write"),
+              mock.patch.object(CONTROL.os, "read", side_effect=[b"y", b"\n"]),
+              mock.patch.object(CONTROL.os, "close")):
+            with self.assertRaisesRegex(CONTROL.Refused, "not confirmed"):
+                CONTROL._confirm_profile_remove("dev")
+
+    def test_remove_journal_persists_intent_before_action_and_skips_committed_step(self):
+        mapping = {"name": "dev", "state": "removing",
+                   "transaction": {"phase": "prepared"}}
+        published = []
+        effects = []
+
+        def publish(_core, value):
+            published.append(value)
+            return value
+
+        def action():
+            effects.append(published[-1]["transaction"]["phase"])
+
+        with mock.patch.object(CONTROL, "_profile_mapping_update", side_effect=publish):
+            mapping = CONTROL._remove_run_step(
+                object(), mapping, ["prepared", "unit-removing-vm", "unit-removed-vm"],
+                "unit-removing-vm", "unit-removed-vm", action)
+            mapping = CONTROL._remove_run_step(
+                object(), mapping, ["prepared", "unit-removing-vm", "unit-removed-vm"],
+                "unit-removing-vm", "unit-removed-vm", action)
+        self.assertEqual(effects, ["unit-removing-vm"])
+        self.assertEqual(mapping["transaction"]["phase"], "unit-removed-vm")
+
+    def test_remove_components_orders_units_state_and_accounts_before_final_commit(self):
+        with tempfile.TemporaryDirectory(prefix="profile-remove-sequence-") as temporary:
+            parent = pathlib.Path(temporary)
+            state_root = parent / "profiles" / "dev"
+            vm_state, client_state = state_root / "vm", state_root / "client"
+            vm_state.mkdir(parents=True, mode=0o700)
+            client_state.mkdir(mode=0o700)
+            transaction_id = "11111111-1111-4111-8111-111111111111"
+            mapping = {
+                "name": "dev", "owner_uid": os.getuid(), "state": "removing",
+                "transaction": {"schema_version": 2, "operation": "remove",
+                                "transaction_id": transaction_id, "phase": "prepared",
+                                "generation": None, "source_state": "unprovisioned",
+                                "unit_files": {
+                                    **{role: {"device": 1, "inode": index + 1,
+                                              "sha256": "a" * 64}
+                                       for index, role in enumerate(
+                                           ("vm", "proxy", "workspace", "metrics"))},
+                                    "workspace_dropin": None,
+                                }},
+                "workspace": None, "provisioning": None,
+                "accounts": {"vm": {}, "proxy": {}},
+            }
+            instance = SimpleNamespace(
+                name="dev", state_root=state_root, vm_state=vm_state,
+                client_state=client_state, vm_uid=os.getuid(), vm_gid=os.getgid(),
+                vm_user=pwd.getpwuid(os.getuid()).pw_name, base_path=None,
+                vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
+                workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service",
+                workspace_dropin=pathlib.Path(temporary) / "dev-workspace.service.d"
+                / "20-workspace.conf",
+                ssh_port=23000, proxy_port=23001, metrics_port=23002)
+            phases = []
+            events = []
+
+            def publish(_core, value):
+                phases.append(value["transaction"]["phase"])
+                return value
+
+            def remove_unit(_instance, role, *, identity, allow_absent):
+                events.append(("unit", role, identity, allow_absent))
+
+            result = subprocess.CompletedProcess([], 0)
+            with (
+                mock.patch.object(CONTROL, "_require_removal_units_stopped"),
+                mock.patch.object(CONTROL, "_remove_unit_file", side_effect=remove_unit),
+                mock.patch.object(CONTROL, "_systemd_removal_state"),
+                mock.patch.object(CONTROL, "_systemd_unit_absent"),
+                mock.patch.object(CONTROL, "_check_profile_jobs"),
+                mock.patch.object(CONTROL, "_assert_profile_ports_unbound"),
+                mock.patch.object(CONTROL, "_remove_runtime_tree",
+                                  side_effect=lambda _mapping, _instance: events.append(("runtime",))),
+                mock.patch.object(CONTROL, "_safe_root_dir"),
+                mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                mock.patch.object(CONTROL, "_mkdir", side_effect=lambda path, **kwargs: path.mkdir(
+                    mode=kwargs.get("mode", 0o700))),
+                mock.patch.object(CONTROL, "STATE_ROOT", state_root.parent),
+                mock.patch.object(CONTROL, "_fsync_directory"),
+                mock.patch.object(CONTROL, "_profile_mapping_update", side_effect=publish),
+                mock.patch.object(CONTROL, "_mark_removal_account",
+                                  side_effect=lambda _mapping, _instance, role: events.append(("mark", role))),
+                mock.patch.object(CONTROL, "_remove_service_user",
+                                  side_effect=lambda _mapping, _instance, role: events.append(("user", role))),
+                mock.patch.object(CONTROL, "_remove_service_group",
+                                  side_effect=lambda _mapping, role: events.append(("group", role))),
+                mock.patch.object(CONTROL, "_remove_account_absent"),
+                mock.patch.object(CONTROL.subprocess, "run", return_value=result),
+            ):
+                result_mapping = CONTROL._remove_profile_components(
+                    object(), mapping, instance)
+
+            self.assertEqual(result_mapping["transaction"]["phase"], "accounts-removed")
+            self.assertEqual([event[1] for event in events if event[0] == "unit"],
+                             ["vm", "proxy", "workspace", "metrics"])
+            self.assertLess(events.index(("runtime",)), events.index(("mark", "vm")))
+            self.assertLess(events.index(("user", "proxy")), events.index(("group", "proxy")))
+            self.assertIn("state-directories-removing", phases)
+            self.assertEqual(phases[-1], "accounts-removed")
+            self.assertFalse(state_root.exists())
+
+    def test_remove_state_artifact_move_is_no_replace_and_restartable(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-remove-state-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".remove-11111111-1111-4111-8111-111111111111"
+            vm_dir.mkdir(mode=0o700)
+            client_dir.mkdir(mode=0o700)
+            stage.mkdir(mode=0o700)
+            source = vm_dir / "seed.iso"
+            source.write_bytes(b"seed")
+            source.chmod(0o600)
+            info = source.stat()
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+                    "mode": 0o600, "record": {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "sha256": hashlib.sha256(b"seed").hexdigest()}}
+            mapping = {"name": "dev", "owner_uid": uid, "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111"}}
+            instance = SimpleNamespace(
+                name="dev", state_root=root, vm_state=vm_dir, client_state=client_dir,
+                vm_uid=uid, vm_gid=gid, vm_user=pwd.getpwuid(uid).pw_name, base_path=None)
+            specs = [spec]
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_move(
+                    mapping, instance, spec, specs, stage, object())
+            self.assertFalse(source.exists())
+            self.assertEqual((stage / "seed").read_bytes(), b"seed")
+            # Recovery after the rename but before the next mapping write is idempotent.
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_move(
+                    mapping, instance, spec, specs, stage, object())
+                CONTROL._remove_state_artifact_retire(
+                    mapping, instance, spec, stage, object())
+            self.assertFalse((stage / "seed").exists())
+            # Recovery after unlink is accepted only by the separate retiring step.
+            with mock.patch.object(CONTROL, "_safe_root_dir"):
+                CONTROL._remove_state_artifact_retire(
+                    mapping, instance, spec, stage, object())
+
+    def test_remove_state_artifact_refuses_preexisting_quarantine_collision(self):
+        uid, gid = os.geteuid(), os.getegid()
+        with tempfile.TemporaryDirectory(prefix="profile-remove-collision-") as temporary:
+            root = pathlib.Path(temporary)
+            vm_dir, client_dir = root / "vm", root / "client"
+            stage = root / ".remove-11111111-1111-4111-8111-111111111111"
+            vm_dir.mkdir(mode=0o700)
+            client_dir.mkdir(mode=0o700)
+            stage.mkdir(mode=0o700)
+            source = vm_dir / "seed.iso"
+            source.write_bytes(b"approved")
+            source.chmod(0o600)
+            staged = stage / "seed"
+            staged.write_bytes(b"foreign")
+            staged.chmod(0o600)
+            info = source.stat()
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+                    "mode": 0o600, "record": {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "sha256": hashlib.sha256(b"approved").hexdigest()}}
+            mapping = {"name": "dev", "owner_uid": uid, "transaction": {
+                "transaction_id": "11111111-1111-4111-8111-111111111111"}}
+            instance = SimpleNamespace(
+                name="dev", state_root=root, vm_state=vm_dir, client_state=client_dir,
+                vm_uid=uid, vm_gid=gid, vm_user=pwd.getpwuid(uid).pw_name, base_path=None)
+            with (mock.patch.object(CONTROL, "_safe_root_dir"),
+                  self.assertRaisesRegex(CONTROL.Refused, "duplicate")):
+                CONTROL._remove_state_artifact_move(
+                    mapping, instance, spec, [spec], stage, object())
+            self.assertEqual(source.read_bytes(), b"approved")
+            self.assertEqual(staged.read_bytes(), b"foreign")
+
+    def test_remove_refuses_foreign_account_marker_before_account_mutation(self):
+        record = {"name": "lmv-test", "uid": 500, "gid": 500}
+        user = SimpleNamespace(pw_name="lmv-test", pw_uid=500, pw_gid=500,
+                               pw_dir="/var/lib/little-mester-vm/profiles/dev/vm",
+                               pw_shell="/usr/sbin/nologin", pw_gecos="foreign marker")
+        group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
+        mapping = {"name": "dev", "owner_uid": 205, "accounts": {"vm": record}}
+        instance = SimpleNamespace(vm_state=CONTROL.STATE_ROOT / "dev" / "vm")
+        with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=user),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            with self.assertRaisesRegex(CONTROL.Refused, "marker is foreign"):
+                CONTROL._mark_removal_account(mapping, instance, "vm")
+        run.assert_not_called()
+
+    def test_remove_user_never_requests_home_deletion_and_recovers_absence(self):
+        marker = "little-mester-vm-profile-v1/205/dev/vm"
+        record = {"name": "lmv-test", "uid": 500, "gid": 500}
+        user = SimpleNamespace(pw_name="lmv-test", pw_uid=500, pw_gid=500,
+                               pw_dir=str(CONTROL.STATE_ROOT / "dev" / "vm"),
+                               pw_shell="/usr/sbin/nologin", pw_gecos=marker)
+        group = SimpleNamespace(gr_name="lmv-test", gr_gid=500, gr_mem=[])
+        mapping = {"name": "dev", "owner_uid": 205, "accounts": {"vm": record}}
+        instance = SimpleNamespace(vm_state=pathlib.Path(user.pw_dir))
+        lookup_user = mock.Mock(
+            side_effect=[user, user, user, KeyError("already removed")])
+        with (mock.patch.object(CONTROL.pwd, "getpwnam", lookup_user),
+              mock.patch.object(CONTROL.pwd, "getpwuid", return_value=user),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrgid", return_value=group),
+              mock.patch.object(CONTROL.grp, "getgrall", return_value=[group]),
+              mock.patch.object(CONTROL.os, "getgrouplist", return_value=[500]),
+              mock.patch.object(CONTROL.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], 0)) as run):
+            CONTROL._remove_service_user(mapping, instance, "vm")
+        self.assertEqual(run.call_args.args[0], ["/usr/sbin/userdel", "lmv-test"])
+        self.assertNotIn("-r", run.call_args.args[0])
+
+    def test_remove_group_refuses_foreign_primary_users(self):
+        record = {"name": "lmp-test", "uid": 501, "gid": 501}
+        mapping = {"accounts": {"proxy": record}}
+        group = SimpleNamespace(gr_gid=501, gr_mem=[])
+        user = SimpleNamespace(pw_name="other", pw_gid=501)
+        with (mock.patch.object(CONTROL.grp, "getgrnam", return_value=group),
+              mock.patch.object(CONTROL.pwd, "getpwall", return_value=[user]),
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            with self.assertRaisesRegex(CONTROL.Refused, "still a primary group"):
+                CONTROL._remove_service_group(mapping, "proxy")
+        run.assert_not_called()
+
+    def test_final_mapping_unlink_is_last_and_preserves_workspace_other_profile_and_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="profile-remove-final-") as temporary:
+            root = pathlib.Path(temporary)
+            catalog = root / "catalog"
+            catalog.mkdir(mode=0o700)
+            profile_dir = catalog / "dev"
+            profile_dir.mkdir(mode=0o700)
+            other_dir = catalog / "other"
+            other_dir.mkdir(mode=0o700)
+            other_mapping = other_dir / "profile.json"
+            other_mapping.write_text("other profile", encoding="ascii")
+            workspace = root / "workspace"
+            workspace.mkdir()
+            workspace_file = workspace / "keep"
+            workspace_file.write_text("workspace", encoding="ascii")
+            runtimes = root / "runtimes"
+            runtimes.mkdir()
+            runtime = runtimes / ("a" * 40)
+            runtime.mkdir()
+            runtime_file = runtime / "keep"
+            runtime_file.write_text("runtime", encoding="ascii")
+            state = root / "profiles" / "dev"
+            transaction = {"schema_version": 2, "operation": "remove",
+                           "transaction_id": "11111111-1111-4111-8111-111111111111",
+                           "phase": "accounts-removed", "generation": None,
+                           "source_state": "unprovisioned",
+                           "unit_files": {
+                               **{role: {"device": 1, "inode": index + 1,
+                                         "sha256": "a" * 64}
+                                  for index, role in enumerate(
+                                      ("vm", "proxy", "workspace", "metrics"))},
+                               "workspace_dropin": None,
+                           }}
+            mapping = {"schema_version": 2, "name": "dev", "owner_uid": os.getuid(),
+                       "state": "removing", "transaction": transaction,
+                       "runtime": {}, "base": {}, "resources": {}, "accounts": {},
+                       "units": {}, "workspace": None, "provisioning": None}
+            mapping_path = profile_dir / "profile.json"
+            mapping_path.write_text(json.dumps(mapping, sort_keys=True), encoding="ascii")
+            mapping_path.chmod(0o600)
+            instance = SimpleNamespace(name="dev", state_root=state)
+            core = SimpleNamespace(
+                MAX_MAPPING_BYTES=64 * 1024,
+                load_mapping=mock.Mock(return_value=(mapping, instance)))
+            real_stat = os.stat
+            real_fstat = os.fstat
+
+            def stat_with_protected_mapping(file, *args, **kwargs):
+                if file == "dev" and "dir_fd" in kwargs:
+                    actual = real_stat(file, *args, **kwargs)
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0,
+                                           st_gid=0, st_nlink=2, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                if file == "profile.json" and "dir_fd" in kwargs:
+                    actual = real_stat(file, *args, **kwargs)
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0,
+                                           st_gid=0, st_nlink=1, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                return real_stat(file, *args, **kwargs)
+
+            def fstat_with_protected_mapping(fd):
+                actual = real_fstat(fd)
+                if stat.S_ISREG(actual.st_mode) and actual.st_ino == mapping_path.stat().st_ino:
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0,
+                                           st_gid=0, st_nlink=1, st_dev=actual.st_dev,
+                                           st_ino=actual.st_ino)
+                return actual
+
+            with (mock.patch.object(CONTROL, "MAPPING_ROOT", catalog),
+                  mock.patch.object(CONTROL, "RUNTIME_ROOT", root / "run-profiles"),
+                  mock.patch.object(CONTROL, "_take_profile_catalog_lock",
+                                    side_effect=lambda **_kwargs: os.open(
+                                        catalog, os.O_RDONLY | os.O_DIRECTORY)),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                    side_effect=lambda _name: os.open(
+                                        profile_dir, os.O_RDONLY | os.O_DIRECTORY)),
+                  mock.patch.object(CONTROL, "_remove_account_absent"),
+                  mock.patch.object(CONTROL, "_remove_profile_final_units_absent"),
+                  mock.patch.object(CONTROL.os, "stat", side_effect=stat_with_protected_mapping),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fstat_with_protected_mapping)):
+                CONTROL._commit_profile_removal(core, mapping, instance, os.getuid())
+            self.assertFalse(profile_dir.exists())
+            self.assertFalse(mapping_path.exists())
+            self.assertEqual(other_mapping.read_text(encoding="ascii"), "other profile")
+            self.assertEqual(workspace_file.read_text(encoding="ascii"), "workspace")
+            self.assertEqual(runtime_file.read_text(encoding="ascii"), "runtime")
+
+    def test_remove_protocol_accepts_exact_profile_name_only(self):
+        def read(payload):
+            stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+            with mock.patch.object(CONTROL.sys, "stdin", stdin):
+                return CONTROL._read_request()
+
+        parsed = read(b'{"schema_version":1,"operation":"remove","name":"dev"}\n')
+        self.assertEqual(parsed["operation"], "remove")
+        self.assertEqual(parsed["name"], "dev")
+        with self.assertRaisesRegex(CONTROL.Refused, "incomplete"):
+            read(b'{"schema_version":1,"operation":"remove","name":"dev",'
+                 b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+
+
+class RuntimeEnrollmentTests(unittest.TestCase):
+    def test_owner_record_binds_runtime_root_to_normalized_v3_parent(self):
+        record = {"schema_version": 2, "uid": 1000,
+                  "runtime_root": "/srv/little-mester-ci/v3"}
+        payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0,
+                               st_nlink=1, st_size=len(payload))
+        with (mock.patch.object(CONTROL.os, "lstat", return_value=info),
+              mock.patch.object(CONTROL, "_read_bounded", return_value=payload),
+              mock.patch.object(os.path, "realpath", return_value=record["runtime_root"])):
+            self.assertEqual(CONTROL._read_owner_record(), record)
+
+    def test_runtime_resolution_uses_enrolled_root_and_revalidates_ancestry(self):
+        record = {"schema_version": 2, "uid": 1000,
+                  "runtime_root": "/srv/little-mester-ci/v3"}
+        with (mock.patch.object(CONTROL, "_read_owner_record", return_value=record),
+              mock.patch.object(CONTROL, "_check_protected_ancestry") as check):
+            self.assertEqual(CONTROL._runtime_root(), pathlib.Path(record["runtime_root"]))
+        check.assert_called_once_with(pathlib.Path(record["runtime_root"]))
+
+
+class FixedOverlayInspectorTests(unittest.TestCase):
+    @staticmethod
+    def make_overlay(path: pathlib.Path, base: pathlib.Path) -> int:
+        core = CONTROL._core()
+        backing = str(base).encode("utf-8")
+        backing_offset = 528
+        header = struct.pack(
+            ">IIQI I Q I I Q Q I I Q Q Q Q I I",
+            core.PROFILE_QCOW_MAGIC, 3, backing_offset, len(backing), 16,
+            core.PROFILE_OVERLAY_SIZE, 0, 128, 196608, 65536, 1, 0, 0,
+            0, 0, 0, 4, core.PROFILE_QCOW_HEADER_LENGTH)
+        feature_table = core._profile_feature_table()
+        extensions = (
+            struct.pack(">II", core.PROFILE_QCOW_BACKING_FORMAT, 5)
+            + b"qcow2" + b"\0" * 3
+            + struct.pack(">II", core.PROFILE_QCOW_FEATURE_TABLE, len(feature_table))
+            + feature_table + struct.pack(">II", 0, 0))
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.ftruncate(fd, 262144)
+        os.pwrite(fd, header + b"\0" * 8, 0)
+        os.pwrite(fd, extensions, 112)
+        os.pwrite(fd, backing, backing_offset)
+        return fd
+
+    def test_fixed_core_inspects_exact_open_overlay_without_runtime_or_path_open(self):
+        core = CONTROL._core()
+        with tempfile.TemporaryDirectory(prefix="profile-fixed-overlay-") as temporary:
+            root = pathlib.Path(temporary)
+            base = root / "approved-base.qcow2"
+            base.write_bytes(b"the inspector must not open this path")
+            overlay = root / "disk.qcow2"
+            fd = self.make_overlay(overlay, base)
+            try:
+                info = os.fstat(fd)
+                with mock.patch.object(core.os, "open",
+                                       side_effect=AssertionError("fixed inspector opened a path")):
+                    observed = core.inspect_profile_overlay_fd(
+                        fd, expected_base=str(base),
+                        expected_identity=(info.st_dev, info.st_ino),
+                        expected_uid=os.getuid())
+                self.assertEqual(observed["virtual_size"], core.PROFILE_OVERLAY_SIZE)
+                self.assertEqual(observed["backing_file"], str(base))
+                self.assertEqual(observed["allocated_bytes"], info.st_blocks * 512)
+
+                header = os.pread(fd, core.PROFILE_QCOW_HEADER_LENGTH, 0)
+                backing_offset = int.from_bytes(header[8:16], "big")
+                backing_length = int.from_bytes(header[16:20], "big")
+                backing = os.pread(fd, backing_length, backing_offset)
+                os.pwrite(fd, b"/" + b"x" * (backing_length - 1), backing_offset)
+                with self.assertRaisesRegex(core.Refused, "backing reference"):
+                    core.inspect_profile_overlay_fd(fd, expected_base=str(base))
+                os.pwrite(fd, backing, backing_offset)
+
+                extension = os.pread(fd, 8, core.PROFILE_QCOW_HEADER_LENGTH)
+                os.pwrite(fd, (0x44415441).to_bytes(4, "big") + extension[4:],
+                          core.PROFILE_QCOW_HEADER_LENGTH)
+                with self.assertRaisesRegex(core.Refused, "unsupported qcow2 extension"):
+                    core.inspect_profile_overlay_fd(fd, expected_base=str(base))
+                os.pwrite(fd, extension, core.PROFILE_QCOW_HEADER_LENGTH)
+
+                os.pwrite(fd, (1 << 2).to_bytes(8, "big"), 72)
+                with self.assertRaisesRegex(core.Refused, "unsupported geometry or features"):
+                    core.inspect_profile_overlay_fd(fd, expected_base=str(base))
+                os.pwrite(fd, header[72:80], 72)
+
+                with self.assertRaisesRegex(core.Refused, "descriptor identity"):
+                    core.inspect_profile_overlay_fd(
+                        fd, expected_base=str(base), expected_uid=os.getuid() + 1)
+                read_only = os.open(overlay, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with self.assertRaisesRegex(core.Refused, "descriptor identity"):
+                        core.inspect_profile_overlay_fd(read_only, expected_base=str(base))
+                finally:
+                    os.close(read_only)
+
+                wrong_allocation = {"key": "disk", "path": overlay, "uid": os.getuid(),
+                                    "gid": os.getgid(), "mode": 0o600,
+                                    "record": {"device": info.st_dev, "inode": info.st_ino,
+                                               "virtual_size": core.PROFILE_OVERLAY_SIZE,
+                                               "allocated_bytes": info.st_blocks * 512 + 512},
+                                    "disk": True, "base_path": str(base)}
+                with self.assertRaisesRegex(CONTROL.Refused, "geometry/allocation"):
+                    CONTROL._verify_reset_artifact(overlay, wrong_allocation, core)
+            finally:
+                os.close(fd)
+
+    def test_malformed_overlay_reaches_ordinary_cli_refusal_translation(self):
+        core = CONTROL._core()
+        with tempfile.TemporaryDirectory(prefix="profile-malformed-overlay-cli-") as temporary:
+            disk = pathlib.Path(temporary) / "disk.qcow2"
+            disk.write_bytes(b"\0" * 262144)
+            disk.chmod(0o600)
+            info = disk.stat()
+            spec = {
+                "key": "disk", "path": disk, "uid": os.getuid(), "gid": os.getgid(),
+                "mode": 0o600,
+                "record": {"device": info.st_dev, "inode": info.st_ino,
+                           "virtual_size": core.PROFILE_OVERLAY_SIZE,
+                           "allocated_bytes": info.st_blocks * 512},
+                "disk": True, "base_path": str(pathlib.Path(temporary) / "base.qcow2"),
+            }
+            request = io.TextIOWrapper(io.BytesIO(
+                b'{"schema_version":1,"operation":"reset","name":"dev"}'))
+
+            def dispatch(operation, _name, _runtime_sha, _caller_uid, *_args, **_kwargs):
+                self.assertEqual(operation, "reset")
+                return CONTROL._verify_reset_artifact(disk, spec, core)
+
+            maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+            stderr = io.StringIO()
+            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                  mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": "1000"}),
+                  mock.patch.object(CONTROL.sys, "stdin", request),
+                  mock.patch.object(CONTROL.sys, "dont_write_bytecode",
+                                    CONTROL.sys.dont_write_bytecode),
+                  mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                    return_value=maintenance_fd),
+                  mock.patch.object(CONTROL, "_owner_operation", side_effect=dispatch),
+                  contextlib.redirect_stderr(stderr)):
+                result = CONTROL.main([])
+
+        self.assertEqual(result, 2)
+        self.assertIn("REFUSED: profile reset disk overlay is malformed or unsafe", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn("qcow2 header", stderr.getvalue())
+
+
+class ProfileProvisionerContextTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="profile-provisioner-context-")
+        self.root = pathlib.Path(self.temp.name)
+        self.runtime_parent = self.root / "srv" / "v3"
+        self.runtime_parent.mkdir(parents=True)
+        self.singleton = self.root / "usr/lib/little-mester-vm"
+        self.singleton.mkdir(parents=True)
+        self.module_names = []
+
+    def tearDown(self):
+        for name in self.module_names:
+            sys.modules.pop(name, None)
+        self.temp.cleanup()
+
+    @staticmethod
+    def provision_source(tag: str, *, base_sha: str | None = None,
+                         side_effect: pathlib.Path | None = None) -> bytes:
+        core = CONTROL._core()
+        image_sha = core.APPROVED_BASE_IMAGE_SHA256 if base_sha is None else base_sha
+        base = core.APPROVED_BASE_IMAGES.get(image_sha)
+        image_url = core.APPROVED_BASE_IMAGE_URL if base is None else base["url"]
+        virtual_size = (core.APPROVED_BASE_VIRTUAL_SIZE if base is None
+                        else base["virtual_size"])
+        lines = [
+            f"IMAGE_URL = {image_url!r}",
+            f"IMAGE_SHA256 = {image_sha!r}",
+            f"PROFILE_BASE_VIRTUAL_SIZE = {virtual_size}",
+            f"TEST_RUNTIME = {tag!r}",
+        ]
+        if side_effect is not None:
+            lines.extend(("from pathlib import Path",
+                          f"Path({str(side_effect)!r}).write_text('executed')"))
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def write_runtime(self, sha: str, source: bytes, *, include_module: bool = True,
+                      module_target: pathlib.Path | None = None,
+                      manifest_module_digest: str | None = None) -> tuple[pathlib.Path, str]:
+        runtime = self.runtime_parent / sha
+        lib_vm = runtime / "lib/vm"
+        lib_vm.mkdir(parents=True)
+        module_path = lib_vm / "parent-provision.py"
+        if include_module:
+            if module_target is None:
+                module_path.write_bytes(source)
+                module_path.chmod(0o644)
+            else:
+                module_path.symlink_to(module_target)
+        row_digest = (hashlib.sha256(source).hexdigest()
+                      if manifest_module_digest is None else manifest_module_digest)
+        manifest = {
+            "schema_version": 1, "commit_sha": sha,
+            "profile_runtime_api": CONTROL.PROFILE_RUNTIME_API,
+            "control_helper_api_min": CONTROL.PROFILE_CONTROL_API_MIN,
+            "control_helper_api_max": CONTROL.PROFILE_CONTROL_API_MAX,
+            "files": [{"path": "lib/vm/parent-provision.py", "git_mode": "100644",
+                       "sha256": row_digest}],
+        }
+        raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        manifest_path = runtime / "manifest.json"
+        manifest_path.write_bytes(raw)
+        manifest_path.chmod(0o444)
+        runtime.chmod(0o755)
+        self.module_names.append(f"profile_control_provision_runtime_{sha}")
+        return runtime, hashlib.sha256(raw).hexdigest()
+
+    def runtime_patches(self, runtime, *, extra=(), real_sha_lock_root=None):
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def root_stat(info):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_blocks=getattr(info, "st_blocks", 0))
+
+        def is_runtime_path(path):
+            try:
+                candidate = pathlib.Path(path)
+                return candidate == runtime or candidate.is_relative_to(runtime)
+            except (TypeError, ValueError):
+                return False
+
+        def protected_stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            return root_stat(info) if is_runtime_path(path) else info
+
+        def protected_fstat(fd):
+            info = real_fstat(fd)
+            try:
+                opened = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
+            except (OSError, ValueError):
+                return info
+            return root_stat(info) if is_runtime_path(opened) else info
+
+        def verify_manifest(sha):
+            return hashlib.sha256((self.runtime_parent / sha / "manifest.json").read_bytes()).hexdigest()
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(CONTROL, "_runtime_root",
+                                              return_value=self.runtime_parent))
+        stack.enter_context(mock.patch.object(CONTROL, "_check_protected_ancestry"))
+        if real_sha_lock_root is None:
+            def take_sha_lock(_sha, *, exclusive, create):
+                return os.open(os.devnull, os.O_RDONLY)
+            stack.enter_context(mock.patch.object(CONTROL, "_take_sha_lock",
+                                                  side_effect=take_sha_lock))
+        else:
+            stack.enter_context(mock.patch.object(CONTROL, "CONTROL_LOCK_ROOT",
+                                                  real_sha_lock_root))
+            stack.enter_context(mock.patch.object(CONTROL, "_ensure_control_lock_root"))
+        stack.enter_context(mock.patch.object(CONTROL, "_runtime_manifest",
+                                              side_effect=verify_manifest))
+        stack.enter_context(mock.patch.object(CONTROL.os, "stat", side_effect=protected_stat))
+        stack.enter_context(mock.patch.object(CONTROL.os, "fstat", side_effect=protected_fstat))
+        for patcher in extra:
+            stack.enter_context(patcher)
+        return stack
+
+    def test_selected_sha_wins_over_other_runtime_and_misleading_singleton_helper(self):
+        other_sha, selected_sha = "a" * 40, "b" * 40
+        self.write_runtime(other_sha, self.provision_source("other"))
+        selected_runtime, manifest_sha = self.write_runtime(
+            selected_sha, self.provision_source("selected"))
+        (self.singleton / "parent-provision.py").write_bytes(
+            self.provision_source("singleton"))
+        instance = SimpleNamespace(kind="profile", runtime_sha=selected_sha)
+        locked_fds = []
+
+        def take_sha_lock(_sha, *, exclusive, create):
+            fd = os.open(os.devnull, os.O_RDONLY)
+            locked_fds.append(fd)
+            return fd
+
+        patches = (
+            mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha_lock),
+        )
+        with (mock.patch.object(CONTROL, "FIXED_LIB", self.singleton),
+              self.runtime_patches(selected_runtime, extra=patches)):
+            with CONTROL._provision(
+                    instance, expected_manifest_sha256=manifest_sha) as provision:
+                self.assertEqual(provision.TEST_RUNTIME, "selected")
+                self.assertEqual(pathlib.Path(provision.__file__),
+                                 selected_runtime / "lib/vm/parent-provision.py")
+                self.assertTrue(locked_fds)
+                os.fstat(locked_fds[0])
+        with self.assertRaises(OSError):
+            os.fstat(locked_fds[0])
+        self.assertNotEqual(other_sha, selected_sha)
+
+    def test_existing_noble_runtime_can_still_provision_its_recorded_base(self):
+        core = CONTROL._core()
+        legacy_sha, legacy = next(iter(core.LEGACY_BASE_IMAGES.items()))
+        sha = "e" * 40
+        runtime, manifest_sha = self.write_runtime(
+            sha, self.provision_source("legacy-noble", base_sha=legacy_sha))
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with self.runtime_patches(runtime):
+            with CONTROL._provision(
+                    instance, expected_manifest_sha256=manifest_sha,
+                    base_sha256=legacy_sha) as provision:
+                self.assertEqual(provision.IMAGE_SHA256, legacy_sha)
+                self.assertEqual(provision.IMAGE_URL, legacy["url"])
+                self.assertEqual(provision.PROFILE_BASE_VIRTUAL_SIZE,
+                                 legacy["virtual_size"])
+
+    def test_real_shared_and_exclusive_sha_lock_lifecycle_and_cleanup(self):
+        sha = "9" * 40
+        source = self.provision_source("locked")
+        runtime, manifest_sha = self.write_runtime(sha, source)
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root):
+            with CONTROL._provision(instance, expected_manifest_sha256=manifest_sha) as provision:
+                self.assertEqual(provision.TEST_RUNTIME, "locked")
+                with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
+                    CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+
+            # A failed manifest preflight must close the shared lease as well.
+            with self.assertRaisesRegex(CONTROL.Refused, "recorded manifest"):
+                with CONTROL._provision(instance, expected_manifest_sha256="a" * 64):
+                    self.fail("manifest mismatch reached selected runtime")
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+            with self.assertRaisesRegex(RuntimeError, "transaction body failed"):
+                with CONTROL._provision(
+                        instance, expected_manifest_sha256=manifest_sha):
+                    raise RuntimeError("transaction body failed")
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+    def test_real_sha_lease_is_released_when_selected_provisioner_load_fails(self):
+        sha = "5" * 40
+        source = self.provision_source("loader-failure") + b"raise RuntimeError('load failed')\n"
+        runtime, manifest_sha = self.write_runtime(sha, source)
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root):
+            with self.assertRaisesRegex(CONTROL.Refused, "could not be loaded"):
+                with CONTROL._provision(instance, expected_manifest_sha256=manifest_sha):
+                    self.fail("a module that raised during import was yielded")
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+    def test_system_vm_import_holds_verified_sha_lease_through_use(self):
+        sha = "6" * 40
+        runtime, manifest_sha = self.write_runtime(sha, self.provision_source("lifecycle"))
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        mapping = {"runtime": {"sha": sha, "manifest_sha256": manifest_sha}}
+        lifecycle = SimpleNamespace()
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+                mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle) as load_system_vm:
+            with CONTROL._system_vm_lease(instance, mapping) as loaded:
+                self.assertIs(loaded, lifecycle)
+                load_system_vm.assert_called_once_with(instance)
+                with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
+                    CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+            bad_mapping = {"runtime": {"sha": sha, "manifest_sha256": "f" * 64}}
+            with self.assertRaisesRegex(CONTROL.Refused, "recorded manifest"):
+                with CONTROL._system_vm_lease(instance, bad_mapping):
+                    self.fail("manifest mismatch imported system-vm")
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+    def test_fresh_install_holds_real_sha_lease_while_selected_provisioner_is_used(self):
+        sha = "a" * 40
+        runtime, manifest_sha = self.write_runtime(sha, self.provision_source("fresh-selected"))
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha, ssh_port=22223)
+
+        def install_with_selected(_name, _sha, _uid, _port, _manifest, _install_fd,
+                                  _provisional, provision):
+            self.assertEqual(provision.TEST_RUNTIME, "fresh-selected")
+            with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
+                CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+                mock.patch.object(CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(CONTROL, "_install_profile_new_with_provisioner",
+                                  side_effect=install_with_selected):
+            CONTROL._install_profile_new("dev", sha, 1000, 22223, manifest_sha, 73)
+            exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+            os.close(exclusive_fd)
+
+    def test_reprovision_holds_real_sha_lease_while_selected_provisioner_is_used(self):
+        sha = "b" * 40
+        runtime, manifest_sha = self.write_runtime(sha, self.provision_source("reprovision-selected"))
+        mapping = {"state": "unprovisioned", "owner_uid": 1000,
+                   "runtime": {"sha": sha, "manifest_sha256": manifest_sha}}
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        core = CONTROL._core()
+        core.load_mapping = mock.Mock(return_value=(mapping, instance))
+
+        def reprovision(_core, _mapping, _instance, provision):
+            self.assertEqual(provision.TEST_RUNTIME, "reprovision-selected")
+            with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
+                CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+
+        operation_fd = os.open(os.devnull, os.O_RDONLY)
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+                mock.patch.object(CONTROL, "_core", return_value=core), \
+                mock.patch.object(CONTROL, "_require_owner"), \
+                mock.patch.object(CONTROL, "_verify_profile_virtiofs_root"), \
+                mock.patch.object(CONTROL, "_reserve_profile_install",
+                                  return_value=(None, [], mapping, None)), \
+                mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                  return_value=operation_fd), \
+                mock.patch.object(CONTROL, "_start_profile_reprovision",
+                                  side_effect=reprovision):
+            try:
+                CONTROL._install_profile_locked("dev", sha, 1000)
+                exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+                os.close(exclusive_fd)
+            finally:
+                try:
+                    os.close(operation_fd)
+                except OSError:
+                    pass
+
+    def test_missing_unsafe_and_digest_invalid_selected_modules_refuse_before_execution(self):
+        cases = ("missing", "symlink", "digest")
+        for index, case in enumerate(cases):
+            with self.subTest(case=case):
+                sha = f"{index + 1:040x}"
+                marker = self.root / f"{case}-executed"
+                source = self.provision_source(case, side_effect=marker)
+                module_target = None
+                include_module = True
+                manifest_digest = None
+                if case == "missing":
+                    include_module = False
+                elif case == "symlink":
+                    module_target = self.singleton / "parent-provision.py"
+                    module_target.write_bytes(source)
+                    module_target.chmod(0o644)
+                elif case == "digest":
+                    manifest_digest = hashlib.sha256(b"not selected module").hexdigest()
+                runtime, expected = self.write_runtime(
+                    sha, source, include_module=include_module,
+                    module_target=module_target,
+                    manifest_module_digest=manifest_digest)
+                instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+                with self.runtime_patches(runtime):
+                    with self.assertRaises(CONTROL.Refused):
+                        with CONTROL._provision(
+                                instance, expected_manifest_sha256=expected):
+                            self.fail("untrusted selected provisioner was executed")
+                self.assertFalse(marker.exists())
+                self.assertNotIn(f"profile_control_provision_runtime_{sha}", sys.modules)
+
+    def test_incompatible_base_contract_is_rejected_before_module_execution(self):
+        sha = "c" * 40
+        marker = self.root / "incompatible-executed"
+        source = self.provision_source(
+            "incompatible", base_sha="f" * 64, side_effect=marker)
+        runtime, expected = self.write_runtime(sha, source)
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with self.runtime_patches(runtime):
+            with self.assertRaisesRegex(CONTROL.Refused, "base contract"):
+                with CONTROL._provision(instance, expected_manifest_sha256=expected):
+                    self.fail("incompatible provisioner was executed")
+        self.assertFalse(marker.exists())
+
+    def test_recorded_manifest_mismatch_refuses_before_provisioner_loading(self):
+        sha = "d" * 40
+        marker = self.root / "manifest-mismatch-executed"
+        source = self.provision_source("manifest-mismatch", side_effect=marker)
+        runtime, verified_manifest = self.write_runtime(sha, source)
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        with self.runtime_patches(runtime):
+            with self.assertRaisesRegex(CONTROL.Refused, "recorded manifest"):
+                with CONTROL._provision(
+                        instance, expected_manifest_sha256="e" * 64):
+                    self.fail("manifest-mismatched provisioner was executed")
+        self.assertNotEqual(verified_manifest, "e" * 64)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(f"profile_control_provision_runtime_{sha}", sys.modules)
+
+
+class ProvisionerLifecycleCallsiteTests(unittest.TestCase):
+    @staticmethod
+    @contextlib.contextmanager
+    def lease(events, expected_instance, expected_manifest, provision):
+        events.append(("lease", expected_instance.runtime_sha, expected_manifest))
+        yield provision
+        events.append(("released", expected_instance.runtime_sha))
+
+    def test_fresh_install_uses_the_candidate_sha_lease_before_install_side_effects(self):
+        sha, manifest_sha = "a" * 40, "b" * 64
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha, ssh_port=22223)
+        provision = object()
+        events = []
+        lease = lambda selected, *, expected_manifest_sha256: self.lease(
+            events, instance, expected_manifest_sha256, provision)
+        with (mock.patch.object(CONTROL, "_instance", return_value=instance),
+              mock.patch.object(CONTROL, "_provision", side_effect=lease) as provision_context,
+              mock.patch.object(CONTROL, "_install_profile_new_with_provisioner",
+                                side_effect=lambda *args: events.append(("install", args[-1])))):
+            CONTROL._install_profile_new("dev", sha, 1000, 22223, manifest_sha, 73)
+        provision_context.assert_called_once_with(
+            instance, expected_manifest_sha256=manifest_sha)
+        self.assertEqual(events, [("lease", sha, manifest_sha), ("install", provision),
+                                  ("released", sha)])
+
+    def test_ready_reset_uses_fixed_preflight_without_a_runtime_tree_lease(self):
+        sha, manifest_sha = "c" * 40, "d" * 64
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        mapping = {"state": "ready", "runtime": {"sha": sha,
+                                                      "manifest_sha256": manifest_sha}}
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            load_mapping=mock.Mock(return_value=(mapping, instance)))
+        with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(CONTROL, "_provision",
+                                side_effect=AssertionError("reset imported runtime provisioner")),
+              mock.patch.object(CONTROL, "_reset_profile_verified",
+                                side_effect=lambda _core, _mapping, _instance:
+                                self.assertEqual(_mapping, mapping)) as reset):
+            CONTROL._reset_profile("dev", 1000)
+        reset.assert_called_once_with(core, mapping, instance)
+
+    def test_remove_uses_fixed_transaction_without_a_runtime_tree_lease(self):
+        sha, manifest_sha = "e" * 40, "f" * 64
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        mapping = {"name": "dev", "runtime": {"sha": sha,
+                                                    "manifest_sha256": manifest_sha}}
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            load_mapping=mock.Mock(return_value=(mapping, instance)))
+        fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            with (mock.patch.object(CONTROL, "_core", return_value=core),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock", return_value=fd),
+                  mock.patch.object(CONTROL, "_provision",
+                                    side_effect=AssertionError("remove imported runtime provisioner")),
+                  mock.patch.object(CONTROL, "_remove_profile_transaction",
+                                    return_value=mapping) as remove_transaction,
+                  mock.patch.object(CONTROL, "_commit_profile_removal",
+                                    ) as commit):
+                CONTROL._remove_profile("dev", 1000)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        remove_transaction.assert_called_once_with(core, mapping, instance, 1000)
+        commit.assert_called_once_with(core, mapping, instance, 1000)
+
+    def test_accounts_removed_transaction_commits_with_runtime_sha_missing(self):
+        sha, manifest_sha = "7" * 40, "8" * 64
+        mapping = {
+            "name": "dev", "owner_uid": 1000, "state": "removing",
+            "workspace": None, "provisioning": None,
+            "runtime": {"sha": sha, "manifest_sha256": manifest_sha},
+            "accounts": {"vm": {}, "proxy": {}},
+            "transaction": {
+                "operation": "remove", "transaction_id": "11111111-1111-4111-8111-111111111111",
+                "phase": "accounts-removed", "unit_files": {},
+            },
+        }
+        instance = SimpleNamespace(
+            name="dev", kind="profile", runtime_sha=sha,
+            state_root=pathlib.Path("/var/lib/little-mester-vm/profiles/dev"),
+            vm_unit="little-mester-vm-profile-0123456789ab.service",
+            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
+            workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+            metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service")
+        core = SimpleNamespace(
+            Refused=RuntimeError,
+            load_mapping=mock.Mock(return_value=(mapping, instance)))
+        fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            with (mock.patch.object(CONTROL, "_core", return_value=core),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock", return_value=fd),
+                  mock.patch.object(CONTROL, "_verify_removal_mount_boundaries"),
+                  mock.patch.object(CONTROL, "_confirm_profile_remove"),
+                  mock.patch.object(CONTROL, "_require_removal_units_stopped"),
+                  mock.patch.object(CONTROL, "_assert_profile_unit_files_absent"),
+                  mock.patch.object(CONTROL, "_systemd_unit_absent"),
+                  mock.patch.object(CONTROL, "_check_profile_jobs"),
+                  mock.patch.object(CONTROL, "_remove_account_absent"),
+                  mock.patch.object(CONTROL, "_commit_profile_removal") as commit,
+                  mock.patch.object(CONTROL, "_provision",
+                                    side_effect=AssertionError("recovery imported runtime code"))):
+                CONTROL._remove_profile("dev", 1000)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        commit.assert_called_once()
+
+    def test_reprovision_resume_reuses_the_already_verified_selected_module(self):
+        sha = "1" * 40
+        instance = SimpleNamespace(runtime_sha=sha)
+        mapping = {"state": "unprovisioned", "provisioning": None,
+                   "runtime": {"sha": sha}, "workspace": None}
+        core = object()
+        base_sha = CONTROL._core().APPROVED_BASE_IMAGE_SHA256
+        provision = SimpleNamespace(
+            IMAGE_SHA256=base_sha,
+            PROFILE_BASE_VIRTUAL_SIZE=CONTROL._core().APPROVED_BASE_VIRTUAL_SIZE)
+        with (mock.patch.object(CONTROL, "PROFILE_UNIT_ROLES", ()),
+              mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+              mock.patch.object(CONTROL, "_verify_profile_accounts"),
+              mock.patch.object(CONTROL, "_verify_workspace_dropin"),
+              mock.patch.object(CONTROL, "_verify_reprovision_layout"),
+              mock.patch.object(CONTROL, "_ensure_base", return_value={
+                  "sha256": base_sha,
+                  "virtual_size": CONTROL._core().APPROVED_BASE_VIRTUAL_SIZE}),
+              mock.patch.object(CONTROL, "_reset_profile_mapping_update",
+                                side_effect=lambda _core, value: value) as publish,
+              mock.patch.object(CONTROL, "_resume_profile_reprovision") as resume):
+            CONTROL._start_profile_reprovision(core, mapping, instance, provision)
+        self.assertEqual(publish.call_args.args[1]["state"], "installing")
+        resume.assert_called_once()
+        self.assertIs(resume.call_args.args[2], provision)
+        self.assertIs(resume.call_args.kwargs["core"], core)
+
+
+class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
+    """Exercise reset/removal journals against real mappings and filesystem objects."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="profile-filesystem-recovery-", dir=pathlib.Path.home())
+        self.root = pathlib.Path(self.temp.name)
+        self.name = "recovery"
+        self.sha = "a" * 40
+        owner_uid = os.getuid()
+        if owner_uid == 0:
+            owner_uid = next(user.pw_uid for user in pwd.getpwall() if user.pw_uid > 0)
+        self.owner = pwd.getpwuid(owner_uid)
+        occupied = ({user.pw_uid for user in pwd.getpwall()}
+                    | {user.pw_gid for user in pwd.getpwall()}
+                    | {group.gr_gid for group in CONTROL.grp.getgrall()}
+                    | {997})
+        available = [value for value in range(999, 0, -1) if value not in occupied]
+        if len(available) < 4:
+            self.temp.cleanup()
+            self.skipTest("host has too few free system UID/GID fixture values")
+        self.vm_uid, self.proxy_uid, self.vm_gid, self.proxy_gid = available[:4]
+        self.control_gid = 997
+
+        self.mapping_parent = self.root / "etc"
+        self.mapping_parent.mkdir(mode=0o750)
+        os.chmod(self.mapping_parent, 0o750)
+        self.mapping_root = self.mapping_parent / "profiles"
+        self.mapping_root.mkdir(mode=0o700)
+        self.profile_dir = self.mapping_root / self.name
+        self.profile_dir.mkdir(mode=0o700)
+        self.mapping_path = self.profile_dir / "profile.json"
+
+        self.state_parent = self.root / "state"
+        self.state_parent.mkdir(mode=0o711)
+        os.chmod(self.state_parent, 0o711)
+        self.run_root = self.root / "run-profiles"
+        self.run_root.mkdir(mode=0o755)
+        os.chmod(self.run_root, 0o755)
+        self.runtime_root = self.root / "srv/little-mester-vm/runtimes/v3"
+        for path in (self.root / "srv", self.root / "srv/little-mester-vm",
+                     self.root / "srv/little-mester-vm/runtimes", self.runtime_root):
+            path.mkdir(mode=0o755, parents=True, exist_ok=True)
+            os.chmod(path, 0o755)
+        self.selected_runtime = self.runtime_root / self.sha
+        self.assertFalse(self.selected_runtime.exists())
+        self.base_path = self.root / "approved-base.qcow2"
+        self.base_path.write_bytes(b"fixture backing image; fixed inspector must not open it")
+
+        self.core = CONTROL._core()
+        self.policy = self.core._instance_policy()
+        self.real_profile = self.policy.Instance.profile
+        self.account_state = None
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _profile_with_fixture_paths(self, **kwargs):
+        instance = self.real_profile(**kwargs)
+        state_root = self.state_parent / instance.name
+        runtime = self.run_root / instance.name
+        return dataclasses.replace(
+            instance,
+            state_root=state_root,
+            config_root=self.mapping_root / instance.name,
+            vm_state=state_root / "vm",
+            client_state=state_root / "client",
+            qmp_runtime=runtime / "vm",
+            proxy_runtime=runtime / "proxy",
+            workspace_runtime=runtime / "workspace",
+            disk=state_root / "vm/disk.qcow2",
+            seed=state_root / "vm/seed.iso",
+            host_key=state_root / "vm/ssh_host_ed25519_key",
+            control_key=state_root / "client/control_ed25519",
+            known_hosts=state_root / "client/known_hosts",
+            base_path=self.base_path,
+        )
+
+    def fixed_environment(self):
+        stack = contextlib.ExitStack()
+        real_getgrnam = CONTROL.grp.getgrnam
+        real_stat, real_lstat, real_fstat = os.stat, os.lstat, os.fstat
+
+        def getgrnam(name):
+            if name == "lm-vm-control":
+                return SimpleNamespace(gr_name=name, gr_gid=self.control_gid, gr_mem=[])
+            return real_getgrnam(name)
+
+        def fixture_path(raw, dir_fd=None):
+            try:
+                candidate = pathlib.Path(raw)
+                if dir_fd is not None and not candidate.is_absolute():
+                    candidate = pathlib.Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / candidate
+                if not candidate.is_absolute():
+                    return None
+                return pathlib.Path(os.path.normpath(str(candidate)))
+            except (TypeError, OSError, ValueError):
+                return None
+
+        def fixture_owner(path):
+            if path == self.mapping_parent:
+                return 0, self.control_gid
+            if path == self.mapping_root or self.mapping_root in path.parents:
+                return 0, 0
+            state_root = self.state_parent / self.name
+            vm_state, client_state = state_root / "vm", state_root / "client"
+            if path == vm_state or vm_state in path.parents:
+                return self.vm_uid, self.vm_gid
+            if path == client_state or client_state in path.parents:
+                return self.owner.pw_uid, self.owner.pw_gid
+            if path.parent.name.startswith((".reset-", ".remove-")):
+                if path.name in {"disk", "seed", "host-private", "host-public"}:
+                    return self.vm_uid, self.vm_gid
+                if path.name in {"client-private", "client-public", "known-hosts"}:
+                    return self.owner.pw_uid, self.owner.pw_gid
+            if (path == self.state_parent or path == state_root or state_root in path.parents
+                    or path == self.run_root or self.run_root in path.parents
+                    or path == self.runtime_root or self.runtime_root in path.parents
+                    or path == self.root or self.root in path.parents
+                    or path == pathlib.Path.home()):
+                return 0, 0
+            return None
+
+        class FixtureStat:
+            def __init__(self, info, uid, gid):
+                self._info = info
+                self.st_uid = uid
+                self.st_gid = gid
+
+            def __getattr__(self, name):
+                return getattr(self._info, name)
+
+        def with_fixture_owner(info, path):
+            owner = fixture_owner(path)
+            return info if owner is None else FixtureStat(info, *owner)
+
+        def protected_stat(raw, *args, **kwargs):
+            info = real_stat(raw, *args, **kwargs)
+            return with_fixture_owner(info, fixture_path(raw, kwargs.get("dir_fd")))
+
+        def protected_lstat(raw, *args, **kwargs):
+            info = real_lstat(raw, *args, **kwargs)
+            return with_fixture_owner(info, fixture_path(raw))
+
+        def protected_fstat(fd):
+            info = real_fstat(fd)
+            try:
+                path = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}").removesuffix(" (deleted)"))
+            except (OSError, ValueError):
+                return info
+            return with_fixture_owner(info, path)
+
+        stack.enter_context(mock.patch.object(CONTROL, "_core", return_value=self.core))
+        stack.enter_context(mock.patch.object(CONTROL, "MAPPING_ROOT", self.mapping_root))
+        stack.enter_context(mock.patch.object(CONTROL, "STATE_ROOT", self.state_parent))
+        stack.enter_context(mock.patch.object(CONTROL, "RUNTIME_ROOT", self.run_root))
+        stack.enter_context(mock.patch.object(CONTROL, "_runtime_root",
+                                              return_value=self.runtime_root))
+        stack.enter_context(mock.patch.object(self.core, "MAPPING_PATH_ROOT", self.mapping_root))
+        stack.enter_context(mock.patch.object(self.core, "_instance_policy",
+                                              return_value=self.policy))
+        stack.enter_context(mock.patch.object(
+            self.policy.Instance, "profile", side_effect=self._profile_with_fixture_paths))
+        stack.enter_context(mock.patch.object(CONTROL.grp, "getgrnam", side_effect=getgrnam))
+        stack.enter_context(mock.patch.object(CONTROL.os, "geteuid", return_value=0))
+        stack.enter_context(mock.patch.object(CONTROL.os, "chown"))
+        stack.enter_context(mock.patch.object(CONTROL.os, "fchown"))
+        stack.enter_context(mock.patch.object(CONTROL.os, "stat", side_effect=protected_stat))
+        stack.enter_context(mock.patch.object(CONTROL.os, "lstat", side_effect=protected_lstat))
+        stack.enter_context(mock.patch.object(CONTROL.os, "fstat", side_effect=protected_fstat))
+        return stack
+
+    def _new_profile(self):
+        instance = self.policy.Instance.profile(
+            name=self.name, owner_uid=self.owner.pw_uid, runtime_sha=self.sha,
+            vm_uid=self.vm_uid, vm_gid=self.vm_gid,
+            proxy_uid=self.proxy_uid, proxy_gid=self.proxy_gid,
+            base_source_sha256=self.core.APPROVED_BASE_IMAGE_SHA256,
+            base_manifest_sha256=self.core.APPROVED_BASE_IMAGES[
+                self.core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"], ssh_port=22223)
+        instance.state_root.mkdir(mode=0o711)
+        os.chmod(instance.state_root, 0o711)
+        instance.vm_state.mkdir(mode=0o700)
+        os.chown(instance.vm_state, self.vm_uid, self.vm_gid)
+        os.chmod(instance.vm_state, 0o700)
+        instance.client_state.mkdir(mode=0o700)
+        os.chown(instance.client_state, self.owner.pw_uid, self.owner.pw_gid)
+        os.chmod(instance.client_state, 0o700)
+
+        def write_artifact(path, payload, *, uid, gid, mode, digest):
+            path.write_bytes(payload)
+            os.chown(path, uid, gid)
+            os.chmod(path, mode)
+            info = path.stat()
+            record = {"device": info.st_dev, "inode": info.st_ino}
+            if digest:
+                record["sha256"] = hashlib.sha256(payload).hexdigest()
+            return record
+
+        fd = FixedOverlayInspectorTests.make_overlay(instance.disk, instance.base_path)
+        try:
+            os.fchown(fd, self.vm_uid, self.vm_gid)
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        disk_record = {
+            "device": info.st_dev, "inode": info.st_ino,
+            "virtual_size": self.core.PROFILE_OVERLAY_SIZE,
+            "allocated_bytes": info.st_blocks * 512,
+        }
+        artifacts = {
+            "disk": disk_record,
+            "seed": write_artifact(instance.seed, b"seed fixture", uid=self.vm_uid,
+                                    gid=self.vm_gid, mode=0o600, digest=True),
+            "host_private": write_artifact(instance.host_key, b"host private fixture",
+                                            uid=self.vm_uid, gid=self.vm_gid,
+                                            mode=0o600, digest=False),
+            "host_public": write_artifact(pathlib.Path(str(instance.host_key) + ".pub"),
+                                          b"host public fixture", uid=self.vm_uid,
+                                          gid=self.vm_gid, mode=0o644, digest=True),
+            "client_private": write_artifact(
+                instance.control_key, b"client private fixture", uid=self.owner.pw_uid,
+                gid=self.owner.pw_gid, mode=0o600, digest=False),
+            "client_public": write_artifact(
+                pathlib.Path(str(instance.control_key) + ".pub"), b"client public fixture",
+                uid=self.owner.pw_uid, gid=self.owner.pw_gid, mode=0o644, digest=True),
+            "known_hosts": write_artifact(
+                instance.known_hosts, b"known hosts fixture", uid=self.owner.pw_uid,
+                gid=self.owner.pw_gid, mode=0o600, digest=True),
+        }
+        generation = "11111111-1111-4111-8111-111111111111"
+        mapping = {
+            "schema_version": 2, "name": self.name, "owner_uid": self.owner.pw_uid,
+            "state": "ready", "transaction": None,
+            "runtime": {"sha": self.sha, "manifest_sha256": "c" * 64,
+                        "helper_api": self.core.HELPER_API_VERSION,
+                        "runtime_api": self.core.RUNTIME_API_VERSION},
+            "base": {"source_sha256": self.core.APPROVED_BASE_IMAGE_SHA256,
+                     "manifest_sha256": self.core.APPROVED_BASE_IMAGES[
+                         self.core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"]},
+            "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
+            "accounts": {
+                "vm": {"name": instance.vm_user, "uid": self.vm_uid, "gid": self.vm_gid},
+                "proxy": {"name": instance.proxy_user,
+                          "uid": self.proxy_uid, "gid": self.proxy_gid},
+            },
+            "units": {"vm": instance.vm_unit, "proxy": instance.proxy_unit,
+                      "workspace": instance.workspace_unit, "metrics": instance.metrics_unit},
+            "workspace": None,
+            "provisioning": {"generation": generation, "artifacts": artifacts},
+        }
+        mapping = self.core.validate_mapping(mapping)
+        self.core.atomic_write_mapping(self.mapping_path, mapping)
+        self.instance = instance
+        self.mapping = mapping
+        self.disk_identity = (disk_record["device"], disk_record["inode"])
+        self.account_state = {
+            "users": {}, "groups": {}, "active_users": set(), "active_groups": set(),
+        }
+        for role, record in mapping["accounts"].items():
+            marker = CONTROL._profile_account_marker(mapping["owner_uid"], self.name, role)
+            user = SimpleNamespace(
+                pw_name=record["name"], pw_uid=record["uid"], pw_gid=record["gid"],
+                pw_gecos=marker, pw_shell="/usr/sbin/nologin",
+                pw_dir=str(instance.vm_state) if role == "vm" else "/var/empty")
+            group = SimpleNamespace(gr_name=record["name"], gr_gid=record["gid"], gr_mem=[])
+            self.account_state["users"][record["name"]] = user
+            self.account_state["groups"][record["name"]] = group
+            self.account_state["active_users"].add(record["name"])
+            self.account_state["active_groups"].add(record["name"])
+        return mapping, instance
+
+    @contextlib.contextmanager
+    def _account_nss(self):
+        state = self.account_state
+        real_getpwnam, real_getpwuid = CONTROL.pwd.getpwnam, CONTROL.pwd.getpwuid
+        real_getpwall = CONTROL.pwd.getpwall
+        real_getgrnam, real_getgrgid = CONTROL.grp.getgrnam, CONTROL.grp.getgrgid
+        real_getgrall = CONTROL.grp.getgrall
+        real_getgrouplist = CONTROL.os.getgrouplist
+        synthetic_uids = {user.pw_uid for user in state["users"].values()}
+        synthetic_gids = {group.gr_gid for group in state["groups"].values()}
+
+        def getpwnam(name):
+            if name in state["users"]:
+                if name not in state["active_users"]:
+                    raise KeyError(name)
+                return state["users"][name]
+            return real_getpwnam(name)
+
+        def getpwuid(uid):
+            for name, user in state["users"].items():
+                if user.pw_uid == uid:
+                    if name not in state["active_users"]:
+                        raise KeyError(uid)
+                    return user
+            if uid in synthetic_uids:
+                raise KeyError(uid)
+            return real_getpwuid(uid)
+
+        def getgrnam(name):
+            if name == "lm-vm-control":
+                return SimpleNamespace(gr_name=name, gr_gid=self.control_gid, gr_mem=[])
+            if name in state["groups"]:
+                if name not in state["active_groups"]:
+                    raise KeyError(name)
+                return state["groups"][name]
+            return real_getgrnam(name)
+
+        def getgrgid(gid):
+            for name, group in state["groups"].items():
+                if group.gr_gid == gid:
+                    if name not in state["active_groups"]:
+                        raise KeyError(gid)
+                    return group
+            if gid in synthetic_gids:
+                raise KeyError(gid)
+            return real_getgrgid(gid)
+
+        def getpwall():
+            return real_getpwall() + [state["users"][name]
+                                      for name in state["active_users"]]
+
+        def getgrall():
+            return real_getgrall() + [state["groups"][name]
+                                      for name in state["active_groups"]]
+
+        def getgrouplist(name, gid):
+            if name in state["active_users"]:
+                return [gid]
+            return real_getgrouplist(name, gid)
+
+        with (mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=getpwnam),
+              mock.patch.object(CONTROL.pwd, "getpwuid", side_effect=getpwuid),
+              mock.patch.object(CONTROL.pwd, "getpwall", side_effect=getpwall),
+              mock.patch.object(CONTROL.grp, "getgrnam", side_effect=getgrnam),
+              mock.patch.object(CONTROL.grp, "getgrgid", side_effect=getgrgid),
+              mock.patch.object(CONTROL.grp, "getgrall", side_effect=getgrall),
+              mock.patch.object(CONTROL.os, "getgrouplist", side_effect=getgrouplist)):
+            yield
+
+
+    def test_reset_retires_real_disk_without_selected_runtime_or_candidate_loaders(self):
+        with self.fixed_environment():
+            mapping, instance = self._new_profile()
+            rename_events = []
+            real_rename = CONTROL._rename_noreplace
+
+            def observe_rename(source_fd, source_name, target_fd, target_name):
+                real_rename(source_fd, source_name, target_fd, target_name)
+                info = os.stat(target_name, dir_fd=target_fd, follow_symlinks=False)
+                rename_events.append((target_name, info.st_dev, info.st_ino))
+
+            def confirm(_name):
+                with self.assertRaisesRegex(CONTROL.Refused, "busy"):
+                    CONTROL._take_profile_operation_lock(self.name)
+
+            with (self._account_nss(),
+                  mock.patch.object(CONTROL, "_require_owner"),
+                  mock.patch.object(CONTROL, "_verify_profile_accounts"),
+                  mock.patch.object(CONTROL, "_query_systemd_unit", return_value={
+                      "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
+                      "ControlGroup": ""}),
+                  mock.patch.object(CONTROL, "_check_profile_jobs"),
+                  mock.patch.object(CONTROL, "_assert_profile_ports_unbound"),
+                  mock.patch.object(CONTROL, "_verify_unit_bytes",
+                                    side_effect=lambda unit, expected:
+                                    self.assertIn(unit, CONTROL._profile_unit_names(instance))),
+                  mock.patch.object(CONTROL, "_confirm_profile_reset", side_effect=confirm),
+                  mock.patch.object(CONTROL, "_rename_noreplace", side_effect=observe_rename),
+                  mock.patch.object(CONTROL, "_provision",
+                                    side_effect=AssertionError("reset touched runtime provisioner")) as provision,
+                  mock.patch.object(CONTROL, "_system_vm",
+                                    side_effect=AssertionError("reset loaded runtime lifecycle")) as system_vm,
+                  mock.patch.object(CONTROL, "_take_sha_lock",
+                                    side_effect=AssertionError("reset took a runtime SHA lease")) as sha_lock,
+                  contextlib.redirect_stdout(io.StringIO())):
+                CONTROL._owner_operation("reset", self.name, None, self.owner.pw_uid)
+
+            self.assertEqual(mapping["state"], "ready")
+            self.assertIn(("disk", *self.disk_identity), rename_events)
+            self.assertFalse(instance.disk.exists())
+            self.assertEqual(set(os.listdir(instance.state_root)), {"vm", "client"})
+            self.assertFalse(self.selected_runtime.exists())
+            final, _ = self.core.load_mapping(
+                self.name, expected_owner_uid=self.owner.pw_uid, require_ready=False)
+            self.assertEqual(final["state"], "unprovisioned")
+            self.assertIsNone(final["provisioning"])
+            self.assertIsNone(final["transaction"])
+            provision.assert_not_called()
+            system_vm.assert_not_called()
+            sha_lock.assert_not_called()
+
+    def test_remove_resumes_real_quarantine_accounts_and_commit_with_sha_tree_absent(self):
+        with self.fixed_environment():
+            mapping, instance = self._new_profile()
+            transaction_id = "22222222-2222-4222-8222-222222222222"
+            mapping["state"] = "removing"
+            mapping["transaction"] = {
+                "schema_version": 2, "operation": "remove",
+                "transaction_id": transaction_id, "phase": "units-removed",
+                "generation": mapping["provisioning"]["generation"],
+                "source_state": "ready",
+                "unit_files": {
+                    **{role: {"device": 1, "inode": index + 1, "sha256": "d" * 64}
+                       for index, role in enumerate(
+                           ("vm", "proxy", "workspace", "metrics"))},
+                    "workspace_dropin": None,
+                },
+            }
+            info = self.mapping_path.stat()
+            self.core.atomic_write_mapping(
+                self.mapping_path, mapping, expected_existing=(info.st_dev, info.st_ino))
+            profile_runtime = self.run_root / self.name
+            profile_runtime.mkdir(mode=0o711)
+            os.chmod(profile_runtime, 0o711)
+
+            rename_events = []
+            account_commands = []
+            phases = []
+            real_rename = CONTROL._rename_noreplace
+            real_atomic_write = self.core.atomic_write_mapping
+
+            def observe_rename(source_fd, source_name, target_fd, target_name):
+                real_rename(source_fd, source_name, target_fd, target_name)
+                info = os.stat(target_name, dir_fd=target_fd, follow_symlinks=False)
+                rename_events.append((target_name, info.st_dev, info.st_ino))
+
+            def record_mapping(path, value, *, expected_existing=None):
+                phase = value.get("transaction", {}).get("phase")
+                if phase is not None:
+                    phases.append(phase)
+                return real_atomic_write(path, value, expected_existing=expected_existing)
+
+            def account_command(argv, **_kwargs):
+                account_commands.append(tuple(argv))
+                if argv[0] == "/usr/sbin/userdel":
+                    self.account_state["active_users"].remove(argv[1])
+                elif argv[0] == "/usr/sbin/groupdel":
+                    self.account_state["active_groups"].remove(argv[1])
+                else:
+                    raise AssertionError(f"unexpected host command in removal fixture: {argv}")
+                return subprocess.CompletedProcess(argv, 0)
+
+            def confirm(_name):
+                with self.assertRaisesRegex(CONTROL.Refused, "busy"):
+                    CONTROL._take_profile_operation_lock(self.name)
+
+            with (self._account_nss(),
+                  mock.patch.object(CONTROL, "_confirm_profile_remove", side_effect=confirm),
+                  mock.patch.object(CONTROL, "_query_systemd_unit", return_value={
+                      "LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0",
+                      "ControlGroup": ""}),
+                  mock.patch.object(CONTROL, "_require_empty_cgroup_tree"),
+                  mock.patch.object(CONTROL, "_check_profile_jobs"),
+                  mock.patch.object(CONTROL, "_assert_profile_ports_unbound"),
+                  mock.patch.object(CONTROL, "_rename_noreplace", side_effect=observe_rename),
+                  mock.patch.object(self.core, "atomic_write_mapping",
+                                    side_effect=record_mapping),
+                  mock.patch.object(CONTROL.subprocess, "run", side_effect=account_command),
+                  mock.patch.object(CONTROL, "_provision",
+                                    side_effect=AssertionError("remove touched runtime provisioner")) as provision,
+                  mock.patch.object(CONTROL, "_system_vm",
+                                    side_effect=AssertionError("remove loaded runtime lifecycle")) as system_vm,
+                  mock.patch.object(CONTROL, "_take_sha_lock",
+                                    side_effect=AssertionError("remove took a runtime SHA lease")) as sha_lock,
+                  contextlib.redirect_stdout(io.StringIO())):
+                CONTROL._remove_profile(self.name, self.owner.pw_uid)
+
+            self.assertIn(("disk", *self.disk_identity), rename_events)
+            self.assertIn("state-moving-disk", phases)
+            self.assertIn("state-moved-disk", phases)
+            self.assertIn("state-retiring-disk", phases)
+            self.assertIn("accounts-removed", phases)
+            self.assertEqual(account_commands, [
+                ("/usr/sbin/userdel", mapping["accounts"]["vm"]["name"]),
+                ("/usr/sbin/groupdel", mapping["accounts"]["vm"]["name"]),
+                ("/usr/sbin/userdel", mapping["accounts"]["proxy"]["name"]),
+                ("/usr/sbin/groupdel", mapping["accounts"]["proxy"]["name"]),
+            ])
+            self.assertFalse(instance.disk.exists())
+            self.assertFalse(instance.state_root.exists())
+            self.assertFalse(profile_runtime.exists())
+            self.assertFalse(self.selected_runtime.exists())
+            self.assertFalse(self.mapping_path.exists())
+            self.assertFalse(self.profile_dir.exists())
+            provision.assert_not_called()
+            system_vm.assert_not_called()
+            sha_lock.assert_not_called()
+
+
+class ControlTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="lm-control-transaction-", dir=pathlib.Path.home())
+        self.directory = pathlib.Path(self.temp.name)
+        self.journal_root = self.directory / "journals"
+        self.journal_path = self.journal_root / ("a" * 32 + ".json")
+        self.target = self.directory / "target"
+        self.payload = b"signed candidate bytes"
+        self.targets = {self.target: (self.payload, 0o644)}
+        self.journal_record = INSTALLER._control_seal({
+            "schema_version": 1, "owner": "profile-control", "operation": "update",
+            "transaction_id": "a" * 32, "candidate_sha": "b" * 40,
+            "artifact_sha256": "c" * 64, "bootstrap_state": "installed",
+            "phase": "prepared", "targets": [{
+                "path": str(self.target), "prior": None,
+                "candidate": {"mode": 0o644, "size": len(self.payload),
+                              "sha256": hashlib.sha256(self.payload).hexdigest(),
+                              "payload": base64.b64encode(self.payload).decode("ascii")},
+            }],
+        })
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_control_journal_is_sealed_before_any_target_publication(self):
+        with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", self.journal_root),
+              mock.patch.object(INSTALLER, "_ensure_control_journal_root"),
+              mock.patch.object(INSTALLER, "_control_write_json") as write,
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None)):
+            path, record = INSTALLER._control_new_journal(
+                self.targets, transaction_id="a" * 32, operation="update",
+                candidate_sha="b" * 40, artifact_sha256="c" * 64,
+                bootstrap_state="installed")
+        self.assertEqual(path, self.journal_path)
+        write.assert_called_once_with(path, record, replace=False)
+        self.assertEqual(INSTALLER._control_verify_seal(record)["phase"], "prepared")
+        self.assertIsNone(record["targets"][0]["prior"])
+        self.assertEqual(base64.b64decode(record["targets"][0]["candidate"]["payload"]),
+                         self.payload)
+
+    def test_recovery_accepts_exact_prior_or_candidate_and_rejects_drift(self):
+        prior = {"dev": 1, "ino": 2, "uid": 0, "gid": 0, "mode": 0o644,
+                 "nlink": 1, "size": 3, "sha256": hashlib.sha256(b"old").hexdigest(),
+                 "content": base64.b64encode(b"old").decode("ascii")}
+        record = INSTALLER._control_seal({
+            **{key: value for key, value in INSTALLER._control_verify_seal(self.journal_record).items()
+               if key != "targets"},
+            "targets": [{
+                "path": str(self.target), "prior": prior,
+                "candidate": self.journal_record["targets"][0]["candidate"],
+            }],
+        })
+        candidate_state = {"dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
+                           "nlink": 1, "size": len(self.payload),
+                           "sha256": hashlib.sha256(self.payload).hexdigest(),
+                           "content": base64.b64encode(self.payload).decode("ascii")}
+        with (mock.patch.object(INSTALLER, "_control_target_state", return_value=candidate_state),
+              mock.patch.object(INSTALLER, "_control_journal_path",
+                                return_value=self.journal_path)):
+            body = INSTALLER._control_validate_journal(
+                self.journal_path, record,
+                root=pathlib.Path("/srv/v3/" + "b" * 40), artifact_sha256="c" * 64,
+                targets=self.targets)
+        self.assertEqual(body["transaction_id"], "a" * 32)
+        drift = dict(candidate_state, sha256="d" * 64)
+        with (mock.patch.object(INSTALLER, "_control_target_state", return_value=drift),
+              mock.patch.object(INSTALLER, "_control_journal_path",
+                                return_value=self.journal_path),
+              self.assertRaisesRegex(RuntimeError, "differs from both journaled prior")):
+            INSTALLER._control_validate_journal(
+                self.journal_path, record,
+                root=pathlib.Path("/srv/v3/" + "b" * 40), artifact_sha256="c" * 64,
+                targets=self.targets)
+
+    def test_signed_transaction_marker_binds_operation_sha_and_journal_identity(self):
+        body = INSTALLER._control_verify_seal(self.journal_record)
+        with mock.patch.object(INSTALLER, "_control_journal_path",
+                               return_value=self.journal_path):
+            marker = INSTALLER._control_marker_from_journal(self.journal_path, body)
+        self.assertEqual(marker, {
+            "schema_version": 1, "owner": "profile-control", "operation": "update",
+            "transaction_id": "a" * 32, "candidate_sha": "b" * 40,
+            "artifact_sha256": "c" * 64, "journal": str(self.journal_path),
+        })
+
+    def test_directory_chain_rejects_symlinks_and_group_writable_components(self):
+        directory = pathlib.Path("/var/lib/little-mester-vm-control-transactions")
+
+        def root_directory(_path):
+            return os.stat_result((stat.S_IFDIR | 0o755, 1, 0, 1, 0, 0, 0,
+                                   0, 0, 0))
+
+        with mock.patch.object(INSTALLER.os, "lstat", side_effect=root_directory):
+            INSTALLER._control_validate_directory_chain(directory)
+        symlink = os.stat_result((stat.S_IFLNK | 0o777, 1, 0, 1, 0, 0, 0,
+                                  0, 0, 0))
+        with (mock.patch.object(INSTALLER.os, "lstat", return_value=symlink),
+              self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled")):
+            INSTALLER._control_validate_directory_chain(directory)
+        group_writable = os.stat_result((stat.S_IFDIR | 0o775, 1, 0, 1, 0, 0, 0,
+                                        0, 0, 0))
+        with (mock.patch.object(INSTALLER.os, "lstat", return_value=group_writable),
+              self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled")):
+            INSTALLER._control_validate_directory_chain(directory)
+
+    def test_recovery_accepts_journaled_publishing_phase(self):
+        body = INSTALLER._control_verify_seal(self.journal_record)
+        body["phase"] = "publishing"
+        record = INSTALLER._control_seal(body)
+        candidate_state = {"dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
+                           "nlink": 1, "size": len(self.payload),
+                           "sha256": hashlib.sha256(self.payload).hexdigest(),
+                           "content": base64.b64encode(self.payload).decode("ascii")}
+        with (mock.patch.object(INSTALLER, "_control_target_state", return_value=candidate_state),
+              mock.patch.object(INSTALLER, "_control_journal_path",
+                                return_value=self.journal_path)):
+            accepted = INSTALLER._control_validate_journal(
+                self.journal_path, record,
+                root=pathlib.Path("/srv/v3/" + "b" * 40), artifact_sha256="c" * 64,
+                targets=self.targets)
+        self.assertEqual(accepted["phase"], "publishing")
+
+    def test_all_absent_recovery_accepts_only_transaction_owned_guard_stages(self):
+        transaction_id = "d" * 32
+        layout = make_probe_layout(self.directory)
+        dropin = layout.guard_targets[0][1].parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        guard = layout.guard_targets[0][1]
+        guard.write_bytes(b"guard")
+        stage = dropin / f".{guard.name}.lm-control-{transaction_id}.tmp"
+        stage.write_bytes(b"transaction-owned stage")
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            INSTALLER._control_assert_bootstrap_recovery_state(
+                "all-absent", transaction_id, layout)
+
+            foreign_names = (
+                "unrelated-guard.conf",
+                f".{guard.name}.lm-control-{'e' * 32}.tmp",
+                f".unrelated-guard.conf.lm-control-{transaction_id}.tmp",
+            )
+            for name in foreign_names:
+                with self.subTest(name=name):
+                    foreign = dropin / name
+                    foreign.write_bytes(b"foreign")
+                    with self.assertRaisesRegex(RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                    foreign.unlink()
+
+    def test_all_absent_recovery_rejects_another_units_guard_names(self):
+        transaction_id = "d" * 32
+        base = make_probe_layout(self.directory)
+        units = (f"first-{base.system_units[0]}", f"second-{base.system_units[0]}")
+        guards = tuple(
+            (unit, base.systemd_unit_directory / f"{unit}.d" / f"{unit}.conf")
+            for unit in units)
+        layout = INSTALLER.ProfileControlLayout(
+            state_directory=base.state_directory,
+            config_directory=base.config_directory,
+            systemd_unit_directory=base.systemd_unit_directory,
+            system_units=units,
+            manifest=base.manifest,
+            guard_targets=guards,
+        )
+        first_dropin = guards[0][1].parent
+        first_dropin.mkdir()
+        os.chmod(first_dropin, 0o755)
+        other_guard_name = guards[1][1].name
+        transaction_stage_name = (
+            f".{other_guard_name}.lm-control-{transaction_id}.tmp")
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            for name in (other_guard_name, transaction_stage_name):
+                with self.subTest(name=name):
+                    (first_dropin / name).write_bytes(b"foreign unit artifact")
+                    with self.assertRaisesRegex(
+                            RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                    (first_dropin / name).unlink()
+
+    def test_signed_recovery_runs_real_probe_against_prepared_selected_state(self):
+        layout = make_probe_layout(self.directory, self.directory / "recovery-state")
+        state_group = SimpleNamespace(gr_gid=998)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[])
+
+        def create_state(path, *, group, mode):
+            self.assertEqual(path, layout.state_directory)
+            path.mkdir(mode=mode)
+            os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_state)):
+            INSTALLER._ensure_profile_state_parent(layout)
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+        artifact = layout.state_directory / sorted(
+            INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES)[0]
+        artifact.write_bytes(b"prepared singleton state")
+
+        marker_path = self.directory / "maintenance-marker"
+        marker_path.write_text("present")
+        transaction_id = "d" * 32
+        journal_path = self.directory / "recovery-journal.json"
+        body = {
+            "transaction_id": transaction_id,
+            "candidate_sha": "e" * 40,
+            "artifact_sha256": "f" * 64,
+            "bootstrap_state": "all-absent",
+        }
+        marker = {
+            "owner": "profile-control",
+            "transaction_id": transaction_id,
+            "candidate_sha": body["candidate_sha"],
+            "artifact_sha256": body["artifact_sha256"],
+            "journal": str(journal_path),
+        }
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker_path))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", return_value=51))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_read_marker", return_value=marker))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_read_json", return_value={}))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_verify_seal", return_value=body))
+                owner_lookup = stack.enter_context(mock.patch.object(
+                    INSTALLER.pwd, "getpwnam"))
+                probe = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_assert_bootstrap_recovery_state",
+                    wraps=INSTALLER._control_assert_bootstrap_recovery_state))
+                resume = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_resume_profile_control_transaction"))
+                publish = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset"))
+                marker_publish = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_publish_marker"))
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER.install_profile_control(
+                        self.directory, "owner", "unused-bundle", "unused-signature",
+                        recover=True, layout=layout)
+
+        probe.assert_called_once_with("all-absent", transaction_id, layout)
+        owner_lookup.assert_not_called()
+        resume.assert_not_called()
+        publish.assert_not_called()
+        marker_publish.assert_not_called()
+        self.assertTrue(artifact.is_file())
+
+
+class ProfileHostPreparationTests(unittest.TestCase):
+    def test_host_preparation_enrolls_group_without_publishing_owner_record(self):
+        owner = "profile-owner"
+        with tempfile.TemporaryDirectory(prefix="profile-host-prepare-") as temporary:
+            layout = make_probe_layout(pathlib.Path(temporary))
+            self._assert_host_preparation_enrolls(owner, layout)
+
+    def _assert_host_preparation_enrolls(self, owner, layout):
+        account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
+        empty_group = SimpleNamespace(gr_gid=998, gr_mem=[])
+        enrolled_group = SimpleNamespace(gr_gid=998, gr_mem=[owner])
+        group_states = [None, empty_group, enrolled_group]
+        helper_destination = pathlib.Path(
+            INSTALLER.FILES["lib/vm/system-vm-workspace.py"][0])
+        candidate = pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40)
+        with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+              mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
+              mock.patch.object(INSTALLER, "validate_group",
+                                side_effect=lambda *_args, **_kwargs: group_states.pop(0)),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+              mock.patch.object(INSTALLER, "_ensure_profile_state_parent") as ensure_state_parent,
+              mock.patch.object(INSTALLER, "ensure_dir"),
+              mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
+              mock.patch.object(INSTALLER, "install_file") as install_file,
+              mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
+              mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
+              mock.patch.object(INSTALLER, "_release_code_update_lock") as release_lock,
+              mock.patch.object(INSTALLER.grp, "getgrnam", return_value=enrolled_group),
+              mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1200, 998]),
+              mock.patch.object(INSTALLER.subprocess, "run") as run):
+            INSTALLER.prepare_profile_host(candidate, owner, layout=layout)
+
+        ensure_group.assert_called_once_with("lm-vm-control", allowed_members={owner})
+        ensure_state_parent.assert_called_once_with(layout)
+        release_lock.assert_called_once_with(73)
+        run.assert_called_once_with(
+            ["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
+            check=True, stdin=INSTALLER.subprocess.DEVNULL)
+        install_file.assert_called_once()
+        self.assertEqual(install_file.call_args.args[:3],
+                         (candidate / "lib/vm/system-vm-workspace.py",
+                          helper_destination, 0o644))
+        self.assertNotEqual(helper_destination, INSTALLER.OWNER_RECORD)
+        ensure_user.assert_not_called()
+
+    def test_preparation_and_bootstrap_recovery_share_the_selected_state_path(self):
+        owner = "profile-owner"
+        account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
+        group = SimpleNamespace(gr_gid=997, gr_mem=[owner])
+        state_group = SimpleNamespace(gr_gid=998)
+        with tempfile.TemporaryDirectory(
+                prefix="profile-host-bootstrap-", dir=pathlib.Path.home()) as temporary:
+            directory = pathlib.Path(temporary)
+            install_layout = make_probe_layout(
+                directory, directory / "prepared-state",
+                config_directory=directory / "prepared-config")
+            other_layout = make_probe_layout(
+                directory, directory / "different-state",
+                config_directory=directory / "different-config")
+            candidate = pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40)
+
+            def ensure_selected_directory(path, *, group, mode):
+                if path in (install_layout.state_directory, install_layout.config_directory):
+                    path.mkdir(mode=mode)
+                    os.chmod(path, mode)
+
+            def validate_group(name, **_kwargs):
+                return state_group if name == "lm-vm" else group
+
+            with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+                  mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
+                  mock.patch.object(INSTALLER, "validate_group", side_effect=validate_group),
+                  mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+                  mock.patch.object(INSTALLER, "validate_root_directory"),
+                  mock.patch.object(INSTALLER, "ensure_group"),
+                  mock.patch.object(INSTALLER, "ensure_dir",
+                                    side_effect=ensure_selected_directory),
+                  mock.patch.object(INSTALLER, "install_file"),
+                  mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace"),
+                  mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
+                  mock.patch.object(INSTALLER, "_release_code_update_lock"),
+                  mock.patch.object(INSTALLER.grp, "getgrnam", return_value=group),
+                  mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1200, 997]),
+                  mock.patch.object(INSTALLER.subprocess, "run")):
+                INSTALLER.prepare_profile_host(candidate, owner, layout=install_layout)
+
+            self.assertTrue(install_layout.state_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(install_layout.state_directory).st_mode),
+                             INSTALLER.VM_STATE_DIRECTORY_MODE)
+            self.assertTrue(install_layout.config_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(install_layout.config_directory).st_mode),
+                             0o750)
+            transaction_id = "e" * 32
+            with root_owned_fixture_metadata(directory, (install_layout, other_layout)):
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(install_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, install_layout)
+
+                (install_layout.state_directory / "foreign-state").write_text("preserve")
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(other_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, other_layout)
+                config_artifact = install_layout.config_directory / "control_ed25519"
+                config_artifact.write_bytes(b"preserve singleton credential")
+                self.assertEqual(INSTALLER._profile_control_bootstrap_state(other_layout),
+                                 "all-absent")
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, other_layout)
+                with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                    INSTALLER._profile_control_bootstrap_state(install_layout)
+                with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                    INSTALLER._control_assert_bootstrap_recovery_state(
+                        "all-absent", transaction_id, install_layout)
+                (install_layout.state_directory / "foreign-state").unlink()
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER._profile_control_bootstrap_state(install_layout)
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER._control_assert_bootstrap_recovery_state(
+                        "all-absent", transaction_id, install_layout)
+
+    def test_host_preparation_refuses_a_different_existing_owner_record(self):
+        owner = "profile-owner"
+        account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
+        existing = {"content": base64.b64encode(b"different owner").decode("ascii")}
+        with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+              mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
+              mock.patch.object(INSTALLER, "validate_group", return_value=None),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=existing),
+              mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+              mock.patch.object(INSTALLER, "install_file") as install_file):
+            with self.assertRaisesRegex(RuntimeError, "preserving pre-existing"):
+                INSTALLER.prepare_profile_host(
+                    pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40), owner)
+        ensure_group.assert_not_called()
+        install_file.assert_not_called()
+
+
+class ProfileStateParentTests(unittest.TestCase):
+    def test_profile_only_preparation_creates_only_the_shared_state_parent(self):
+        with tempfile.TemporaryDirectory(prefix="profile-state-parent-") as temporary:
+            directory = pathlib.Path(temporary)
+            layout = make_probe_layout(directory)
+            group = SimpleNamespace(gr_gid=998)
+
+            def create_selected_state(path, *, group, mode):
+                self.assertEqual(path, layout.state_directory)
+                path.mkdir(mode=mode)
+                os.chmod(path, mode)
+
+            with (mock.patch.object(INSTALLER, "validate_root_directory") as validate_parent,
+                  mock.patch.object(INSTALLER, "validate_group", return_value=group) as validate_group,
+                  mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+                  mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
+                  mock.patch.object(INSTALLER, "ensure_user") as ensure_user):
+                INSTALLER._ensure_profile_state_parent(layout)
+
+            validate_parent.assert_called_once_with(layout.state_directory.parent)
+            validate_group.assert_called_once_with("lm-vm", allowed_members=set())
+            ensure_group.assert_not_called()
+            self.assertTrue(layout.state_directory.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+            ensure_user.assert_not_called()
+
+    def test_missing_group_does_not_adopt_an_existing_state_parent(self):
+        with tempfile.TemporaryDirectory(prefix="profile-state-parent-") as temporary:
+            directory = pathlib.Path(temporary)
+            layout = make_probe_layout(directory)
+            layout.state_directory.mkdir()
+            with (mock.patch.object(INSTALLER, "validate_root_directory"),
+                  mock.patch.object(INSTALLER, "validate_group", return_value=None),
+                  mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
+                  mock.patch.object(INSTALLER, "ensure_dir") as ensure_dir,
+                  self.assertRaisesRegex(RuntimeError, "without its expected lm-vm group")):
+                INSTALLER._ensure_profile_state_parent(layout)
+
+            ensure_group.assert_not_called()
+            ensure_dir.assert_not_called()
+
+    def test_profile_ancestry_reports_missing_component_and_errno(self):
+        missing = pathlib.Path("/var/lib/little-mester-vm")
+
+        def fake_lstat(path):
+            if pathlib.Path(path) == missing:
+                raise FileNotFoundError(2, "No such file or directory", str(missing))
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+
+        with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+              self.assertRaisesRegex(CONTROL.Refused, r"/var/lib/little-mester-vm.*errno=2")):
+            CONTROL._check_protected_ancestry(missing)
+
+    def test_root_owned_state_parent_does_not_require_singleton_account(self):
+        expected_group = SimpleNamespace(gr_gid=998)
+        components = {
+            pathlib.Path("/var"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                   st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                       st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib/little-mester-vm"): SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=expected_group.gr_gid),
+        }
+
+        def fake_lstat(path):
+            if pathlib.Path(path) == pathlib.Path("/"):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            return components[pathlib.Path(path)]
+
+        with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
+              mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=KeyError("lm-vm"))):
+            CONTROL._check_protected_ancestry(pathlib.Path("/var/lib/little-mester-vm"))
+
+    def test_state_parent_rejects_wrong_owner_group_type_and_mode(self):
+        expected_group = SimpleNamespace(gr_gid=998)
+        valid_ancestors = {
+            pathlib.Path("/"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                st_uid=0, st_gid=0),
+            pathlib.Path("/var"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                   st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                       st_uid=0, st_gid=0),
+        }
+        unsafe = (
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=1001, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o751, st_uid=0, st_gid=999),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFDIR | 0o757, st_uid=0, st_gid=998),
+            SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0, st_gid=998),
+        )
+
+        for info in unsafe:
+            with self.subTest(info=info):
+                def fake_lstat(path):
+                    path = pathlib.Path(path)
+                    if path == pathlib.Path("/var/lib/little-mester-vm"):
+                        return info
+                    return valid_ancestors[path]
+
+                with (mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+                      mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
+                      mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=KeyError("lm-vm")),
+                      self.assertRaises(CONTROL.Refused)):
+                    CONTROL._check_protected_ancestry(
+                        pathlib.Path("/var/lib/little-mester-vm"))
+
+
+class SingletonBootstrapStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="profile-bootstrap-state-", dir=pathlib.Path.home())
+        self.directory = pathlib.Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _layout(self, state_directory=None, *, config_directory=None,
+                systemd_unit_directory=None):
+        return make_probe_layout(
+            self.directory, state_directory, config_directory=config_directory,
+            systemd_unit_directory=systemd_unit_directory)
+
+    def _create_state(self, layout, *, namespaces=False):
+        state = layout.state_directory
+        state.mkdir()
+        os.chmod(state, INSTALLER.VM_STATE_DIRECTORY_MODE)
+        if namespaces:
+            profiles = state / "profiles"
+            bases = state / "bases"
+            profiles.mkdir(mode=0o711)
+            bases.mkdir(mode=0o755)
+            os.chmod(profiles, 0o711)
+            os.chmod(bases, 0o755)
+
+    def _create_config(self, layout, *, mode=0o750):
+        layout.config_directory.mkdir(mode=mode)
+        os.chmod(layout.config_directory, mode)
+
+    def _assert_both_accept(self, layout):
+        transaction_id = "f" * 32
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            INSTALLER._control_assert_bootstrap_recovery_state(
+                "all-absent", transaction_id, layout)
+
+    def _assert_both_refuse(self, layout, message, overrides=None):
+        transaction_id = "f" * 32
+        with root_owned_fixture_metadata(self.directory, (layout,), overrides):
+            with self.assertRaisesRegex(RuntimeError, message):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, message):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, layout)
+
+    def test_production_probe_layout_keeps_fixed_singleton_defaults(self):
+        layout = INSTALLER._default_profile_control_layout()
+        self.assertEqual(layout.state_directory, INSTALLER.VM_STATE_DIRECTORY)
+        self.assertEqual(layout.config_directory, INSTALLER.VM_CONFIG_DIRECTORY)
+        self.assertEqual(layout.systemd_unit_directory, pathlib.Path("/etc/systemd/system"))
+        self.assertEqual(layout.system_units, INSTALLER.SYSTEM_UNITS)
+        self.assertEqual(layout.manifest, INSTALLER.PROFILE_CONTROL_MANIFEST)
+        self.assertEqual(layout.guard_targets,
+                         tuple(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.items()))
+
+    def test_missing_parent_and_exact_profile_namespaces_are_accepted(self):
+        layout = self._layout()
+        self._assert_both_accept(layout)
+
+        self._create_state(layout)
+        self._assert_both_accept(layout)
+        profiles = layout.state_directory / "profiles"
+        bases = layout.state_directory / "bases"
+        profiles.mkdir(mode=0o711)
+        bases.mkdir(mode=0o755)
+        os.chmod(profiles, 0o711)
+        os.chmod(bases, 0o755)
+        # Namespace contents belong to the established profile validators;
+        # singleton admission checks only each namespace directory itself.
+        (profiles / "profile-owned-data").mkdir()
+        (profiles / "profile-owned-data" / "payload").write_text(
+            "opaque")
+        self._assert_both_accept(layout)
+
+    def test_direct_singleton_finals_partials_and_unknown_entries_are_refused(self):
+        state_names = INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES
+        for index, name in enumerate(sorted(state_names)):
+            with self.subTest(name=name):
+                case_directory = self.directory / f"state-artifact-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_state(layout)
+                (layout.state_directory / name).write_bytes(b"preserve")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    transaction_id = "f" * 32
+                    with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                        INSTALLER._profile_control_bootstrap_state(layout)
+                    with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+
+        unknown_directory = self.directory / "unknown-entry"
+        unknown_directory.mkdir(mode=0o755)
+        os.chmod(unknown_directory, 0o755)
+        layout = make_probe_layout(unknown_directory)
+        self._create_state(layout)
+        (layout.state_directory / "unrecognized").write_bytes(b"preserve")
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            transaction_id = "f" * 32
+            with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, "unexpected direct entry"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", transaction_id, layout)
+
+    def test_private_key_finals_in_configuration_are_refused_without_reading_them(self):
+        config_names = INSTALLER.SINGLETON_CONFIG_PROVISIONING_NAMES
+        for index, name in enumerate(sorted(config_names)):
+            with self.subTest(name=name):
+                case_directory = self.directory / f"config-artifact-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                layout.config_directory.mkdir(mode=0o750)
+                os.chmod(layout.config_directory, 0o750)
+                artifact = layout.config_directory / name
+                artifact.write_bytes(b"opaque private material")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    transaction_id = "f" * 32
+                    with mock.patch.object(
+                            pathlib.Path, "read_bytes",
+                            side_effect=AssertionError("singleton key content was read")):
+                        with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                            INSTALLER._profile_control_bootstrap_state(layout)
+                        with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                            INSTALLER._control_assert_bootstrap_recovery_state(
+                                "all-absent", transaction_id, layout)
+
+    def test_configuration_root_requires_exact_metadata_real_directory_and_no_symlinks(self):
+        for index, override in enumerate((
+                {"st_uid": 1000}, {"st_gid": 996})):
+            with self.subTest(override=override):
+                case_directory = self.directory / f"config-owner-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_config(layout)
+                self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), 0o750)
+                self._assert_both_refuse(
+                    layout, "singleton configuration directory has unsafe type, owner, group, or mode",
+                    {layout.config_directory: override})
+
+        for index, mode in enumerate((0o700, 0o755, 0o777)):
+            with self.subTest(mode=oct(mode)):
+                case_directory = self.directory / f"config-mode-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                self._create_config(layout, mode=mode)
+                self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), mode)
+                self._assert_both_refuse(
+                    layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+        file_directory = self.directory / "config-file"
+        file_directory.mkdir(mode=0o755)
+        os.chmod(file_directory, 0o755)
+        file_layout = make_probe_layout(file_directory)
+        file_layout.config_directory.write_bytes(b"not a directory")
+        os.chmod(file_layout.config_directory, 0o644)
+        self.assertTrue(stat.S_ISREG(os.lstat(file_layout.config_directory).st_mode))
+        self._assert_both_refuse(
+            file_layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+        link_directory = self.directory / "config-symlink"
+        link_directory.mkdir(mode=0o755)
+        os.chmod(link_directory, 0o755)
+        link_layout = make_probe_layout(link_directory)
+        missing_target = link_directory / "missing-config-target"
+        link_layout.config_directory.symlink_to(missing_target)
+        self.assertTrue(stat.S_ISLNK(os.lstat(link_layout.config_directory).st_mode))
+        self._assert_both_refuse(
+            link_layout, "singleton configuration directory has unsafe type, owner, group, or mode")
+
+    def test_unit_directory_requires_exact_root_directory_and_safe_layout(self):
+        for index, mode in enumerate((0o700, 0o777)):
+            with self.subTest(mode=oct(mode)):
+                case_directory = self.directory / f"unit-mode-{index}"
+                case_directory.mkdir(mode=0o755)
+                os.chmod(case_directory, 0o755)
+                layout = make_probe_layout(case_directory)
+                os.chmod(layout.systemd_unit_directory, mode)
+                self.assertEqual(
+                    stat.S_IMODE(os.lstat(layout.systemd_unit_directory).st_mode), mode)
+                self._assert_both_refuse(
+                    layout, "fixed singleton unit directory has unsafe type, owner, group, or mode")
+
+        owner_directory = self.directory / "unit-owner"
+        owner_directory.mkdir(mode=0o755)
+        os.chmod(owner_directory, 0o755)
+        owner_layout = make_probe_layout(owner_directory)
+
+        for index, override in enumerate((
+                {"st_uid": 1000}, {"st_gid": 996})):
+            with self.subTest(unit_metadata=override):
+                metadata_directory = self.directory / f"unit-metadata-{index}"
+                metadata_directory.mkdir(mode=0o755)
+                os.chmod(metadata_directory, 0o755)
+                metadata_layout = make_probe_layout(metadata_directory)
+                self.assertEqual(
+                    stat.S_IMODE(os.lstat(metadata_layout.systemd_unit_directory).st_mode),
+                    0o755)
+                self._assert_both_refuse(
+                    metadata_layout,
+                    "fixed singleton unit directory has unsafe type, owner, group, or mode",
+                    {metadata_layout.systemd_unit_directory: override})
+
+        file_directory = self.directory / "unit-file"
+        file_directory.mkdir(mode=0o755)
+        os.chmod(file_directory, 0o755)
+        file_layout = make_probe_layout(file_directory)
+        file_layout.systemd_unit_directory.rmdir()
+        file_layout.systemd_unit_directory.write_bytes(b"not a directory")
+        os.chmod(file_layout.systemd_unit_directory, 0o755)
+        self.assertTrue(stat.S_ISREG(os.lstat(file_layout.systemd_unit_directory).st_mode))
+        self._assert_both_refuse(
+            file_layout, "fixed singleton unit directory has unsafe type, owner, group, or mode")
+
+        link_directory = self.directory / "unit-symlink"
+        link_directory.mkdir(mode=0o755)
+        os.chmod(link_directory, 0o755)
+        link_layout = make_probe_layout(link_directory)
+        link_layout.systemd_unit_directory.rmdir()
+        link_layout.systemd_unit_directory.symlink_to(link_directory / "missing-unit-root")
+        self._assert_both_refuse(link_layout, "fixed singleton unit directory")
+
+        invalid_layouts = (
+            (owner_layout._replace(
+                systemd_unit_directory=(self.directory / "noncanonical" / ".." / "systemd"),
+                guard_targets=((owner_layout.system_units[0],
+                                self.directory / "noncanonical" / ".." / "systemd"
+                                / f"{owner_layout.system_units[0]}.d" / "guard.conf"),)),
+             "non-canonical path"),
+            (owner_layout._replace(
+                system_units=("../outside.service",),
+                guard_targets=(("../outside.service",
+                                owner_layout.systemd_unit_directory
+                                / "../outside.service.d" / "guard.conf"),)),
+             "invalid singleton unit inventory"),
+            (owner_layout._replace(
+                guard_targets=((owner_layout.system_units[0],
+                                self.directory / "elsewhere" / "guard.conf"),)),
+             "unsafe singleton guard path"),
+            (owner_layout._replace(
+                guard_targets=([owner_layout.system_units[0],
+                                owner_layout.guard_targets[0][1]],)),
+             "invalid guard inventory"),
+            (owner_layout._replace(
+                systemd_unit_directory=owner_layout.state_directory,
+                guard_targets=((owner_layout.system_units[0],
+                                owner_layout.state_directory
+                                / f"{owner_layout.system_units[0]}.d" / "guard.conf"),)),
+             "overlapping protected directories"),
+        )
+        for bad_layout, reason in invalid_layouts:
+            with self.subTest(reason=reason):
+                self._assert_both_refuse(bad_layout, reason)
+
+    def test_bootstrap_and_recovery_reject_foreign_guard_and_stage_names(self):
+        layout = self._layout()
+        _, guard = layout.guard_targets[0]
+        dropin = guard.parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        transaction_id = "f" * 32
+        foreign_names = (
+            f"other-{guard.name}",
+            f".{guard.name}.lm-control-{'e' * 32}.tmp",
+            f".other-{guard.name}.lm-control-{transaction_id}.tmp",
+        )
+        for name in foreign_names:
+            with self.subTest(name=name):
+                (dropin / name).write_bytes(b"foreign")
+                with root_owned_fixture_metadata(self.directory, (layout,)):
+                    with self.assertRaisesRegex(RuntimeError, "pre-existing unit drop-ins"):
+                        INSTALLER._profile_control_bootstrap_state(layout)
+                    with self.assertRaisesRegex(RuntimeError, "unjournaled singleton drop-in"):
+                        INSTALLER._control_assert_bootstrap_recovery_state(
+                            "all-absent", transaction_id, layout)
+                (dropin / name).unlink()
+
+    def test_state_parent_and_namespaces_require_exact_metadata_and_real_directories(self):
+        layout = self._layout()
+        self._create_state(layout, namespaces=True)
+        state = layout.state_directory
+        profiles = state / "profiles"
+
+        bad_parent_metadata = (
+            {state: {"st_uid": 1000}},
+            {state: {"st_gid": 997}},
+            {state: {"st_mode": stat.S_IFDIR | 0o750}},
+            {state: {"st_mode": stat.S_IFREG | INSTALLER.VM_STATE_DIRECTORY_MODE}},
+        )
+        for overrides in bad_parent_metadata:
+            with self.subTest(overrides=overrides), root_owned_fixture_metadata(
+                    self.directory, (layout,), overrides):
+                with self.assertRaises(RuntimeError):
+                    INSTALLER._profile_control_bootstrap_state(layout)
+
+        bad_namespace_metadata = (
+            {profiles: {"st_uid": 1000}},
+            {profiles: {"st_gid": 997}},
+            {profiles: {"st_mode": stat.S_IFDIR | 0o700}},
+            {profiles: {"st_mode": stat.S_IFREG | 0o711}},
+            {state / "bases": {"st_uid": 1000}},
+            {state / "bases": {"st_gid": 997}},
+            {state / "bases": {"st_mode": stat.S_IFDIR | 0o700}},
+            {state / "bases": {"st_mode": stat.S_IFDIR | 0o777}},
+            {state / "bases": {"st_mode": stat.S_IFREG | 0o755}},
+        )
+        for overrides in bad_namespace_metadata:
+            with self.subTest(overrides=overrides), root_owned_fixture_metadata(
+                    self.directory, (layout,), overrides):
+                with self.assertRaises(RuntimeError):
+                    INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_actual_mode_0777_bases_directory_is_rejected_by_both_probes(self):
+        layout = self._layout()
+        self._create_state(layout, namespaces=True)
+        bases = layout.state_directory / "bases"
+        os.chmod(bases, 0o777)
+        self.assertEqual(stat.S_IMODE(os.lstat(bases).st_mode), 0o777)
+        self._assert_both_refuse(
+            layout, "profile namespace directory has unsafe type, owner, group, or mode")
+
+    def test_symlink_and_dangling_state_or_namespace_paths_are_refused(self):
+        layout = self._layout()
+        dangling = self.directory / "missing-target"
+        layout.state_directory.symlink_to(dangling)
+        self._assert_both_refuse(layout, "unsafe type, owner, group, or mode")
+
+        layout.state_directory.unlink()
+        self._create_state(layout, namespaces=True)
+        profiles = layout.state_directory / "profiles"
+        profiles.rmdir()
+        profiles.symlink_to(dangling)
+        self._assert_both_refuse(layout, "unsafe type, owner, group, or mode")
+
+    def test_missing_symlinked_and_writable_ancestry_and_inspection_errors_refuse(self):
+        missing_parent = self.directory / "missing-parent"
+        missing_layout = self._layout(missing_parent / "state")
+        with root_owned_fixture_metadata(self.directory, (missing_layout,)):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is missing"):
+                INSTALLER._profile_control_bootstrap_state(missing_layout)
+
+        real_parent = self.directory / "real-parent"
+        real_parent.mkdir()
+        linked_parent = self.directory / "linked-parent"
+        linked_parent.symlink_to(real_parent)
+        linked_layout = self._layout(linked_parent / "state")
+        with root_owned_fixture_metadata(self.directory, (linked_layout,)):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._profile_control_bootstrap_state(linked_layout)
+
+        layout = self._layout()
+        self._create_state(layout)
+        unsafe_ancestor = next(
+            parent for parent in layout.state_directory.parents
+            if parent in self.directory.parents)
+        with root_owned_fixture_metadata(
+                self.directory, (layout,), {unsafe_ancestor: {
+                    "st_mode": stat.S_IFDIR | 0o1777}}):
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+            with self.assertRaisesRegex(RuntimeError, "ancestry is not root-controlled"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", "f" * 32, layout)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            metadata_lstat = INSTALLER.os.lstat
+
+            def fail_state_inspection(path, *args, **kwargs):
+                if pathlib.Path(path) == layout.state_directory:
+                    raise PermissionError("fixture inspection denied")
+                return metadata_lstat(path, *args, **kwargs)
+
+            with (mock.patch.object(INSTALLER.os, "lstat", side_effect=fail_state_inspection),
+                  self.assertRaisesRegex(RuntimeError, "could not inspect fixed singleton state")):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+            with (mock.patch.object(INSTALLER.os, "listdir",
+                                    side_effect=PermissionError("fixture listing denied")),
+                  self.assertRaisesRegex(RuntimeError, "could not inspect fixed singleton state entries")):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_missing_group_identity_is_ambiguous_and_refused(self):
+        layout = self._layout()
+        self._create_state(layout)
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=KeyError("lm-vm")),
+              self.assertRaisesRegex(RuntimeError, "state group lm-vm is unavailable")):
+            INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_explicit_manifest_guard_and_unit_locations_are_used(self):
+        layout = self._layout()
+        dropin = layout.guard_targets[0][1].parent
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        guard = layout.guard_targets[0][1]
+        guard.write_bytes(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+        os.chmod(guard, 0o644)
+        helper = self.directory / "helper"
+        helper.write_bytes(b"fixture helper")
+        os.chmod(helper, 0o755)
+        guard_digest = hashlib.sha256(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {"path": str(helper),
+                       "sha256": hashlib.sha256(helper.read_bytes()).hexdigest()},
+            "guards": {layout.system_units[0]: {"path": str(guard),
+                                                "sha256": guard_digest}},
+        }
+        layout.manifest.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+        os.chmod(layout.manifest, 0o644)
+
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER", helper),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_MANIFEST",
+                                self.directory / "unused-global-manifest")):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            guard.write_bytes(b"drifted")
+            with self.assertRaisesRegex(RuntimeError, "guard differs"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+    def test_installed_probe_uses_selected_unit_dropins_and_effective_condition_policy(self):
+        layout = self._layout()
+        unit = "vm-fixture.service"
+        guard = layout.systemd_unit_directory / f"{unit}.d" / "custom-profile-guard.conf"
+        layout = layout._replace(
+            system_units=(unit,), guard_targets=((unit, guard),))
+        unit_fragment = layout.systemd_unit_directory / unit
+        unit_fragment.write_bytes(b"[Service]\nExecStart=/usr/bin/true\n")
+        os.chmod(unit_fragment, 0o644)
+        dropin = layout.systemd_unit_directory / f"{unit}.d"
+        dropin.mkdir()
+        os.chmod(dropin, 0o755)
+        code_guard = dropin / "90-code-update-guard.conf"
+        code_guard.write_text("[Service]\n")
+        os.chmod(code_guard, 0o644)
+        guard.write_bytes(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+        os.chmod(guard, 0o644)
+
+        helper = self.directory / "fixture-profile-control-helper"
+        helper.write_bytes(b"fixture helper")
+        os.chmod(helper, 0o755)
+        helper_digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        guard_digest = hashlib.sha256(guard.read_bytes()).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {"path": str(helper), "sha256": helper_digest},
+            "guards": {unit: {"path": str(guard), "sha256": guard_digest}},
+        }
+        layout.manifest.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+        os.chmod(layout.manifest, 0o644)
+
+        code_command = ["/usr/bin/flock", "--shared", "--nonblock",
+                        str(INSTALLER.CODE_UPDATE_LOCK), "/usr/bin/true"]
+        profile_command = ["/usr/bin/python3", "-I", str(helper), "singleton-start-guard"]
+        properties = {
+            "DropInPaths": " ".join(map(str, (code_guard, guard))),
+            "ExecStart": "{ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no }",
+            "ExecStartPre": (
+                "{ path=/usr/bin/flock ; argv[]=" + " ".join(code_command)
+                + " ; ignore_errors=no } { path=/usr/bin/python3 ; argv[]="
+                + " ".join(profile_command) + " ; ignore_errors=no }"),
+        }
+        condition_state = {"value": "present"}
+        checked_conditions = []
+
+        def effective_condition(checked_unit):
+            checked_conditions.append(checked_unit)
+            return condition_state["value"]
+
+        def run_systemd_property(argv, *args, **kwargs):
+            self.assertEqual(argv[0], "/usr/bin/systemctl")
+            prop = next(value.split("=", 1)[1] for value in argv
+                        if value.startswith("--property="))
+            return subprocess.CompletedProcess(argv, 0, properties[prop] + "\n", "")
+
+        with (root_owned_fixture_metadata(self.directory, (layout,)),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_HELPER", helper),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_MANIFEST",
+                                self.directory / "unused-global-manifest"),
+              mock.patch.object(INSTALLER.pwd, "getpwuid",
+                                return_value=SimpleNamespace(pw_name="profile-owner")),
+              mock.patch.object(INSTALLER, "_system_acceptance_module",
+                                return_value=SimpleNamespace(
+                                    effective_maintenance_condition=effective_condition)),
+              mock.patch.object(INSTALLER.subprocess, "run", side_effect=run_systemd_property)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "installed")
+            condition_state["value"] = "missing"
+            with self.assertRaisesRegex(RuntimeError, "effective maintenance-marker guard"):
+                INSTALLER._profile_control_bootstrap_state(layout)
+
+        self.assertTrue(checked_conditions)
+        self.assertEqual(set(checked_conditions), {unit})
+
+
+class SignedBundleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not pathlib.Path("/usr/bin/openssl").is_file():
+            raise unittest.SkipTest("OpenSSL is unavailable")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="lm-profile-control-", dir=pathlib.Path.home())
+        self.directory = pathlib.Path(self.temp.name)
+        self.private_key = self.directory / "signing-key.pem"
+        self.public_key = self.directory / "trust.pem"
+        subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+                        "-out", str(self.private_key)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        subprocess.run(["/usr/bin/openssl", "pkey", "-in", str(self.private_key),
+                        "-pubout", "-out", str(self.public_key)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+        self.payloads = {
+            relative: (ROOT / relative).read_bytes()
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def bundle(self, *, extra: bool = False) -> bytes:
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            members = dict(self.payloads)
+            if extra:
+                members["unexpected.txt"] = b"not authorized"
+            for name, payload in members.items():
+                info = tarfile.TarInfo(name)
+                info.mode = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.get(name, (None, 0o644))[1]
+                info.size = len(payload)
+                info.uid = info.gid = 0
+                info.uname = info.gname = "root"
+                archive.addfile(info, io.BytesIO(payload))
+        return stream.getvalue()
+
+    def sign(self, bundle: bytes) -> bytes:
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        bundle_path.write_bytes(bundle)
+        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin",
+                        "-inkey", str(self.private_key), "-in", str(bundle_path),
+                        "-out", str(signature_path)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        return signature_path.read_bytes()
+
+    def verify(self, bundle: bytes, signature: bytes,
+               trust_key: pathlib.Path | None = None):
+        trust_key = self.public_key if trust_key is None else trust_key
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            if pathlib.Path(path) == trust_key:
+                return os.stat_result((0o100644, 1, 1, 1, 0, 0, 0,
+                                       0, 0, 0))
+            return real_lstat(path, *args, **kwargs)
+
+        with (mock.patch.object(INSTALLER, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+              mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat)):
+            return INSTALLER._verify_profile_control_bundle(bundle, signature)
+
+    def test_signed_virtiofs_recipe_is_exact_and_bound_into_the_fixed_helper(self):
+        recipe = (ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes()
+        expected = __import__("hashlib").sha256(recipe).hexdigest()
+        self.assertEqual(expected, CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        self.assertEqual(expected, INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        parsed = INSTALLER._profile_virtiofs_recipe(recipe)
+        self.assertEqual(parsed["root_directory"], str(CONTROL.PROFILE_VIRTIOFS_ROOT))
+        self.assertEqual(parsed["daemon_destination"], "/usr/bin/virtiofsd")
+        self.assertNotIn("namespace_helpers", parsed)
+        with self.assertRaises(RuntimeError):
+            INSTALLER._profile_virtiofs_recipe(recipe.replace(b"/workspace", b"/home"))
+
+    def test_profile_dependency_output_parser_accepts_only_fixed_absolute_files(self):
+        resolver = pathlib.Path("/usr/bin/ldd")
+        if not resolver.is_file():
+            self.skipTest("fixed host dynamic-linker inspector is unavailable")
+        output = (
+            b"\tlinux-vdso.so.1 (0x00007ffd00000000)\n"
+            b"\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007ffd00000000)\n"
+            b"\t/lib64/ld-linux-x86-64.so.2 (0x00007ffd00000000)\n")
+        with mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [str(resolver)], 0, output, b"")):
+            dependencies = INSTALLER._profile_virtiofs_dependencies(
+                pathlib.Path("/usr/libexec/virtiofsd"), resolver)
+        self.assertEqual(dependencies, [
+            pathlib.Path("/lib/x86_64-linux-gnu/libc.so.6"),
+            pathlib.Path("/lib64/ld-linux-x86-64.so.2"),
+        ])
+        with mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [str(resolver)], 0, b"libbad.so => not found\n", b"")):
+            with self.assertRaises(RuntimeError):
+                INSTALLER._profile_virtiofs_dependencies(
+                    pathlib.Path("/usr/libexec/virtiofsd"), resolver)
+
+    def test_exact_ed25519_bundle_verifies(self):
+        bundle = self.bundle()
+        signature = self.sign(bundle)
+        payloads = self.verify(bundle, signature)
+        self.assertEqual(payloads, self.payloads)
+        self.assertEqual(payloads["lib/vm/profile-virtiofs-root.json"],
+                         (ROOT / "lib/vm/profile-virtiofs-root.json").read_bytes())
+        self.assertEqual(payloads["lib/vm/profile-control-core.py"],
+                         (ROOT / "lib/vm/profile-control-core.py").read_bytes())
+        self.assertEqual(payloads["sudoers/little-mester-vm-profile-control"],
+                         INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
+        self.assertEqual(payloads["systemd/little-mester-vm.service.d/95-profile-exclusion.conf"],
+                         INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+
+    def test_signed_install_adopts_only_complete_verified_default_root(self):
+        bundle = self.bundle()
+        payloads = self.verify(bundle, self.sign(bundle))
+        targets = {path: (payloads[relative], mode)
+                   for relative, (path, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items()}
+        shared = {INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE,
+                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
+        present = shared | {INSTALLER.PROFILE_VIRTIOFS_ROOT}
+        states = {path: {"uid": 0, "gid": 0, "mode": targets[path][1],
+                         "size": len(targets[path][0]),
+                         "sha256": hashlib.sha256(targets[path][0]).hexdigest()}
+                  for path in shared}
+        with (mock.patch.object(pathlib.Path, "exists", new=lambda path: path in present),
+              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
+              mock.patch.object(INSTALLER, "_control_target_state", side_effect=states.get),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root") as verify):
+            INSTALLER._validate_existing_profile_control_assets(targets)
+            verify.assert_called_once_with(INSTALLER.PROFILE_VIRTIOFS_ROOT,
+                                           INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+            for missing in present.copy():
+                present.remove(missing)
+                with self.assertRaisesRegex(RuntimeError, "partial"):
+                    INSTALLER._validate_existing_profile_control_assets(targets)
+                present.add(missing)
+            states[INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(RuntimeError, "drifted"):
+                INSTALLER._validate_existing_profile_control_assets(targets)
+            states[INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE]["sha256"] = hashlib.sha256(
+                targets[INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE][0]).hexdigest()
+            verify.side_effect = RuntimeError("unverified root")
+            with self.assertRaisesRegex(RuntimeError, "unverified"):
+                INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_missing_shared_verifier_is_additive_only_for_legacy_control_helper(self):
+        path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
+        targets = {path: (self.payloads["lib/vm/runtime-root.py"], 0o644)}
+        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
+              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"),
+              mock.patch.object(pathlib.Path, "read_bytes", return_value=b"# old signed helper\n") as read):
+            INSTALLER._validate_existing_profile_control_assets(targets)
+            read.return_value = self.payloads["lib/vm/profile-control.py"]
+            with self.assertRaisesRegex(RuntimeError, "drifted"):
+                INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_missing_signed_control_core_is_additive_but_existing_drift_refuses(self):
+        path = INSTALLER.PROFILE_CONTROL_CORE
+        targets = {path: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}
+        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
+              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
+              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root")):
+            INSTALLER._validate_existing_profile_control_assets(targets)
+            drifted = {"uid": 0, "gid": 0, "mode": 0o644, "size": 1,
+                       "sha256": "0" * 64}
+            with mock.patch.object(INSTALLER, "_control_target_state", return_value=drifted):
+                with self.assertRaisesRegex(RuntimeError, "drifted"):
+                    INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_signed_core_dependencies_do_not_overwrite_default_vm_assets(self):
+        default_core = pathlib.Path(
+            INSTALLER.FILES["lib/vm/profile-control-core.py"][0])
+        default_instance = pathlib.Path(INSTALLER.FILES["lib/vm/vm-instance.py"][0])
+        self.assertNotEqual(INSTALLER.PROFILE_CONTROL_CORE, default_core)
+        self.assertNotEqual(INSTALLER.PROFILE_INSTANCE_POLICY, default_instance)
+        self.assertEqual(INSTALLER.PROFILE_CONTROL_CORE.parent,
+                         INSTALLER.PROFILE_INSTANCE_POLICY.parent)
+        targets = INSTALLER._control_targets(
+            ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
+            pathlib.Path("/opt/little-mester/v3"))
+        self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
+                         (self.payloads["lib/vm/profile-control-core.py"], 0o644))
+        self.assertEqual(targets[INSTALLER.PROFILE_INSTANCE_POLICY],
+                         (self.payloads["lib/vm/vm-instance.py"], 0o644))
+        code_lock_path = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
+        self.assertEqual(targets[code_lock_path],
+                         (self.payloads["lib/vm/vm-code-lock.py"], 0o644))
+
+    def test_committed_candidate_ci_bundle_passes_production_verifier(self):
+        result = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True)
+        candidate_sha = result.stdout.decode("ascii").strip()
+        _private_key, public_key, bundle_path, signature_path = CI_PROFILE.create_signed_bundle(
+            candidate_sha, self.directory)
+        bundle = bundle_path.read_bytes()
+        signature = signature_path.read_bytes()
+
+        payloads = self.verify(bundle, signature, trust_key=public_key)
+        self.assertEqual(set(payloads), set(INSTALLER.PROFILE_CONTROL_BUNDLE_FILES))
+        for relative, payload in payloads.items():
+            self.assertEqual(payload, CI_PROFILE.SINGLETON_CI.git_object_bytes(
+                candidate_sha, relative), relative)
+
+    def test_tampered_signature_and_extra_tar_member_are_rejected(self):
+        bundle = self.bundle()
+        signature = self.sign(bundle)
+        with self.assertRaises(RuntimeError):
+            self.verify(bundle, bytes([signature[0] ^ 1]) + signature[1:])
+        extra = self.bundle(extra=True)
+        with self.assertRaises(RuntimeError):
+            self.verify(extra, self.sign(extra))
+
+    def test_sudoers_source_matches_exact_installed_policy(self):
+        self.assertEqual(self.payloads["sudoers/little-mester-vm-profile-control"],
+                         INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
+
+    def test_signed_control_install_enrolls_candidate_runtime_root(self):
+        bundle = self.bundle()
+        self.sign(bundle)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("a" * 40)
+        helper_source = candidate / "lib/vm/profile-control.py"
+        helper_source.parent.mkdir(parents=True)
+        helper_source.write_bytes(self.payloads["lib/vm/profile-control.py"])
+        recipe_source = candidate / "lib/vm/profile-virtiofs-root.json"
+        recipe_source.write_bytes(self.payloads["lib/vm/profile-virtiofs-root.json"])
+        for relative, payload in self.payloads.items():
+            if relative in ("lib/vm/profile-control.py", "lib/vm/profile-virtiofs-root.json"):
+                continue
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+        owner_record = self.directory / "profile-control-owner.json"
+        marker = self.directory / "missing-code-update-marker"
+        probe_layout = make_probe_layout(self.directory, self.directory / "selected-state")
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        control_group = SimpleNamespace(gr_gid=991, gr_mem=["test-owner"])
+        real_lstat = os.lstat
+        real_run = subprocess.run
+
+        def fake_lstat(path, *args, **kwargs):
+            if pathlib.Path(path) == self.public_key:
+                return os.stat_result((stat.S_IFREG | 0o644, 1, 1, 1, 0, 0, 0,
+                                       0, 0, 0))
+            return real_lstat(path, *args, **kwargs)
+
+        def run_with_test_visudo(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        journal_path = self.directory / "control-transaction.json"
+
+        def fake_new_journal(targets, *, transaction_id, operation, candidate_sha,
+                             artifact_sha256, bootstrap_state):
+            rows = []
+            for target, (payload, mode) in sorted(targets.items(), key=lambda item: str(item[0])):
+                rows.append({
+                    "path": str(target), "prior": None,
+                    "candidate": {"mode": mode, "size": len(payload),
+                                  "sha256": __import__("hashlib").sha256(payload).hexdigest(),
+                                  "payload": __import__("base64").b64encode(payload).decode("ascii")},
+                })
+            record = INSTALLER._control_seal({
+                "schema_version": 1, "owner": "profile-control", "operation": operation,
+                "transaction_id": transaction_id, "candidate_sha": candidate_sha,
+                "artifact_sha256": artifact_sha256, "bootstrap_state": bootstrap_state,
+                "phase": "prepared", "targets": rows,
+            })
+            return journal_path, record
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", return_value=control_group))
+            stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+            stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=42))
+            stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_take_profile_control_lock", side_effect=[43, 44]))
+            stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+            bootstrap_state = stack.enter_context(mock.patch.object(
+                INSTALLER, "_profile_control_bootstrap_state", return_value="installed"))
+            recovery_state = stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_assert_bootstrap_recovery_state"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+            stack.enter_context(mock.patch.object(INSTALLER, "_require_system_units_stopped"))
+            stack.enter_context(mock.patch.object(INSTALLER, "_verify_effective_unit_guard"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_validate_existing_profile_control_assets"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_target_state", return_value=None))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "_require_no_control_recovery_journal"))
+            new_journal = stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_new_journal", side_effect=fake_new_journal))
+            publish_marker = stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_publish_marker"))
+            resume = stack.enter_context(mock.patch.object(
+                INSTALLER, "_resume_profile_control_transaction"))
+            stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+            stack.enter_context(mock.patch.object(INSTALLER, "OWNER_RECORD", owner_record))
+            stack.enter_context(mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat))
+            stack.enter_context(mock.patch.object(INSTALLER, "ensure_dir"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER.subprocess, "run", side_effect=run_with_test_visudo))
+            INSTALLER.install_profile_control(
+                candidate, "test-owner", str(bundle_path), str(signature_path),
+                layout=probe_layout)
+
+        self.assertTrue(bootstrap_state.call_args_list)
+        self.assertTrue(all(call == mock.call(probe_layout)
+                            for call in bootstrap_state.call_args_list))
+        recovery_state.assert_called_once_with(
+            "installed", new_journal.call_args.kwargs["transaction_id"], probe_layout)
+        targets = new_journal.call_args.args[0]
+        self.assertIn(INSTALLER.PROFILE_CONTROL_CORE, targets)
+        self.assertIn(INSTALLER.PROFILE_CONTROL_MANIFEST, targets)
+        self.assertNotIn(probe_layout.manifest, targets)
+        self.assertTrue(set(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.values()).issubset(targets))
+        self.assertTrue(set(target for _, target in probe_layout.guard_targets).isdisjoint(targets))
+        self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
+                         (self.payloads["lib/vm/profile-control-core.py"], 0o644))
+        self.assertIn(owner_record, targets)
+        self.assertEqual(targets[owner_record][1], 0o600)
+        self.assertEqual(json.loads(targets[owner_record][0]), {
+            "schema_version": 2,
+            "uid": owner.pw_uid,
+            "runtime_root": str(runtime_root),
+        })
+        publish_marker.assert_called_once()
+        resume.assert_called_once()
+
+    def test_signed_all_absent_bootstrap_uses_prepared_state_and_real_probes(self):
+        bundle = self.bundle()
+        self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("b" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        state_group = SimpleNamespace(gr_gid=998)
+        layout = make_probe_layout(self.directory, self.directory / "selected-state")
+
+        def validate_group(name, **_kwargs):
+            return state_group if name == "lm-vm" else control_group
+
+        def create_selected_state(path, *, group, mode):
+            if path in (layout.state_directory, layout.config_directory):
+                path.mkdir(mode=mode)
+                os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+              mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner),
+              mock.patch.object(INSTALLER, "validate_group", side_effect=validate_group),
+              mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "ensure_group"),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_selected_state),
+              mock.patch.object(INSTALLER, "install_file"),
+              mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=42),
+              mock.patch.object(INSTALLER, "_release_code_update_lock"),
+              mock.patch.object(INSTALLER.grp, "getgrnam", return_value=control_group),
+              mock.patch.object(INSTALLER.os, "getgrouplist", return_value=[1001, 997]),
+              mock.patch.object(INSTALLER.subprocess, "run")):
+            INSTALLER.prepare_profile_host(candidate, owner_name, layout=layout)
+
+        self.assertTrue(layout.state_directory.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.state_directory).st_mode), 0o751)
+        self.assertTrue(layout.config_directory.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(layout.config_directory).st_mode), 0o750)
+
+        owner_record = self.directory / "profile-control-owner.json"
+        marker = self.directory / "maintenance-marker"
+        journal_root = self.directory / "control-journals"
+        published_states = {}
+        phase_updates = []
+        host_commands = []
+        real_run = subprocess.run
+
+        def publish_asset(target, payload, mode, _transaction_id):
+            published_states[target] = {
+                "uid": 0,
+                "gid": 0,
+                "mode": mode,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+
+        def write_phase(_path, record, phase):
+            phase_updates.append(phase)
+            body = INSTALLER._control_verify_seal(record)
+            body["phase"] = phase
+            return INSTALLER._control_seal(body)
+
+        def run_with_test_host_commands(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                host_commands.append(tuple(argv))
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            fixture_lstat = INSTALLER.os.lstat
+
+            def install_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == INSTALLER.PROFILE_CONTROL_MANIFEST:
+                    raise FileNotFoundError(path)
+                return fixture_lstat(path, *args, **kwargs)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker))
+                stack.enter_context(mock.patch.object(INSTALLER, "OWNER_RECORD", owner_record))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "lstat",
+                                                      side_effect=install_lstat))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_profile_control_substrate"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=42))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", side_effect=[43, 44]))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(INSTALLER, "_require_system_units_stopped"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_no_control_recovery_journal"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_control_journal_root"))
+                journal_write = stack.enter_context(mock.patch.object(INSTALLER, "_control_write_json"))
+                new_journal = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_new_journal", wraps=INSTALLER._control_new_journal))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_target_state", side_effect=published_states.get))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_publish_marker"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_write_journal_phase", side_effect=write_phase))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_remove_marker"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_directories"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset", side_effect=publish_asset))
+                stack.enter_context(mock.patch.object(INSTALLER, "_install_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_profile_control_guard_installed", return_value=True))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER.subprocess, "run", side_effect=run_with_test_host_commands))
+                INSTALLER.install_profile_control(
+                    candidate, owner_name, str(bundle_path), str(signature_path), layout=layout)
+
+        new_journal.assert_called_once()
+        journal_path, journal = journal_write.call_args.args
+        journal_write.assert_called_once_with(journal_path, journal, replace=False)
+        body = INSTALLER._control_verify_seal(journal)
+        self.assertEqual(body["operation"], "bootstrap")
+        self.assertEqual(body["bootstrap_state"], "all-absent")
+        self.assertEqual(phase_updates, ["publishing", "verified", "committed"])
+        targets = new_journal.call_args.args[0]
+        self.assertEqual(set(published_states), set(targets))
+        self.assertIn(("/usr/sbin/visudo", "-cf", str(INSTALLER.PROFILE_CONTROL_SUDOERS)),
+                      host_commands)
+        self.assertIn(("/usr/bin/systemctl", "daemon-reload"), host_commands)
+
+    def test_signed_recovery_resumes_and_verifies_prepared_same_layout_state(self):
+        bundle = self.bundle()
+        signature = self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("d" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        state_group = SimpleNamespace(gr_gid=998)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        layout = make_probe_layout(
+            self.directory, self.directory / "prepared-recovery-state")
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=lambda path, **kwargs: (
+                  path.mkdir(mode=kwargs["mode"]), os.chmod(path, kwargs["mode"])))):
+            INSTALLER._ensure_profile_state_parent(layout)
+
+        target = self.directory / "published" / "verified-core.py"
+        target.parent.mkdir(mode=0o755)
+        os.chmod(target.parent, 0o755)
+        targets = {target: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}
+        marker_path = self.directory / "maintenance-marker"
+        journal_root = self.directory / "recovery-journals"
+        transaction_id = "a" * 32
+        artifact_sha256 = hashlib.sha256(bundle).hexdigest()
+        real_fstat = os.fstat
+        real_chown = os.chown
+        real_fchown = os.fchown
+
+        def fixture_fd_path(fd):
+            try:
+                raw = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return None
+            if raw.endswith(" (deleted)"):
+                raw = raw[:-10]
+            return pathlib.Path(raw)
+
+        def fixture_fstat(fd):
+            info = real_fstat(fd)
+            path = fixture_fd_path(fd)
+            if path is None or (path != self.directory and self.directory not in path.parents):
+                return info
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+
+        def fixture_chown(path, uid, gid, *args, **kwargs):
+            path = pathlib.Path(path)
+            if path == self.directory or self.directory in path.parents:
+                return None
+            return real_chown(path, uid, gid, *args, **kwargs)
+
+        def fixture_fchown(fd, uid, gid):
+            path = fixture_fd_path(fd)
+            if path is not None and (path == self.directory or self.directory in path.parents):
+                return None
+            return real_fchown(fd, uid, gid)
+
+        real_run = subprocess.run
+
+        def run_with_test_host_commands(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                if argv[0] == "/usr/bin/systemctl" and argv[1] == "show":
+                    return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return real_run(argv, *args, **kwargs)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker_path))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_targets",
+                                                      return_value=targets))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=52))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", side_effect=[51, 53]))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_directories"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_install_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fstat",
+                                                      side_effect=fixture_fstat))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "chown",
+                                                      side_effect=fixture_chown))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fchown",
+                                                      side_effect=fixture_fchown))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER.subprocess, "run", side_effect=run_with_test_host_commands))
+
+                journal_path, journal = INSTALLER._control_new_journal(
+                    targets, transaction_id=transaction_id, operation="bootstrap",
+                    candidate_sha=candidate.name, artifact_sha256=artifact_sha256,
+                    bootstrap_state="all-absent")
+                marker = INSTALLER._control_marker_from_journal(
+                    journal_path, INSTALLER._control_verify_seal(journal))
+                INSTALLER._control_publish_marker(marker)
+                verify = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_verify_profile_control_transaction",
+                    wraps=INSTALLER._verify_profile_control_transaction))
+
+                INSTALLER.install_profile_control(
+                    candidate, owner_name, str(bundle_path), str(signature_path),
+                    recover=True, layout=layout)
+
+                final_journal = INSTALLER._control_read_json(journal_path)
+
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.kwargs["bootstrap_state"], "all-absent")
+        self.assertEqual(verify.call_args.kwargs["layout"], layout)
+        self.assertEqual(INSTALLER._control_verify_seal(final_journal)["phase"], "committed")
+        self.assertEqual(target.read_bytes(), targets[target][0])
+        self.assertFalse(marker_path.exists())
+        self.assertTrue(layout.state_directory.is_dir())
+
+    def test_bootstrap_drift_refuses_before_substrate_journal_marker_or_publication(self):
+        bundle = self.bundle()
+        self.sign(bundle)
+        os.chmod(self.public_key, 0o644)
+        bundle_path = self.directory / "bundle.tar"
+        signature_path = self.directory / "bundle.sig"
+        runtime_root = self.directory / "v3"
+        candidate = runtime_root / ("c" * 40)
+        for relative, payload in self.payloads.items():
+            target = candidate / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        owner_name = "test-owner"
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[owner_name])
+        state_group = SimpleNamespace(gr_gid=998)
+        layout = make_probe_layout(
+            self.directory, self.directory / "drift-state",
+            config_directory=self.directory / "drift-config")
+
+        def create_state(path, *, group, mode):
+            self.assertEqual(path, layout.state_directory)
+            path.mkdir(mode=mode)
+            os.chmod(path, mode)
+
+        with (mock.patch.object(INSTALLER, "validate_root_directory"),
+              mock.patch.object(INSTALLER, "validate_group", return_value=state_group),
+              mock.patch.object(INSTALLER, "ensure_dir", side_effect=create_state)):
+            INSTALLER._ensure_profile_state_parent(layout)
+
+        artifact = layout.state_directory / sorted(
+            INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES)[0]
+        marker = self.directory / "maintenance-marker"
+        journal_root = self.directory / "control-journals"
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            fixture_lstat = INSTALLER.os.lstat
+
+            def install_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == INSTALLER.PROFILE_CONTROL_MANIFEST:
+                    raise FileNotFoundError(path)
+                return fixture_lstat(path, *args, **kwargs)
+
+            def introduce_provisioning_evidence(_targets):
+                artifact.write_bytes(b"appeared after the initial singleton probe")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam", side_effect=lambda name: {
+                    "lm-vm": state_group,
+                    "lm-vm-control": control_group,
+                }[name]))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+                stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker))
+                stack.enter_context(mock.patch.object(INSTALLER, "OWNER_RECORD",
+                                                      self.directory / "owner-record.json"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_TRUST_KEY", self.public_key))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "lstat",
+                                                      side_effect=install_lstat))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_control_lock", return_value=41))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                substrate = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_ensure_profile_control_substrate"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_existing_profile_control_assets",
+                    side_effect=introduce_provisioning_evidence))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=42))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_take_profile_catalog_control_lock", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_system_units_stopped"))
+                journal = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_new_journal"))
+                journal_write = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_write_json"))
+                publish_marker = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_publish_marker"))
+                publish_target = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_publish_control_asset"))
+                with self.assertRaisesRegex(RuntimeError, "provisioning evidence"):
+                    INSTALLER.install_profile_control(
+                        candidate, owner_name, str(bundle_path), str(signature_path),
+                        layout=layout)
+
+        substrate.assert_not_called()
+        journal.assert_not_called()
+        journal_write.assert_not_called()
+        publish_marker.assert_not_called()
+        publish_target.assert_not_called()
+        self.assertTrue(artifact.is_file())
+        self.assertFalse(marker.exists())
+        self.assertFalse(journal_root.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

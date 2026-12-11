@@ -603,6 +603,14 @@ class ProcessScanTests(unittest.TestCase):
             raise unittest.SkipTest(
                 "NOT RUN: privileged scanner tests require noninteractive sudo; "
                 "authorization unavailable")
+        if os.environ.get("LM_SKIP_PRIVILEGED_SCANNER_INSTALL") == "1":
+            if (os.environ.get("CI", "").lower() == "true"
+                    or os.environ.get("GITHUB_ACTIONS", "").lower() == "true"):
+                raise AssertionError(
+                    "CI cannot skip the privileged scanner installation tests")
+            raise unittest.SkipTest(
+                "NOT RUN: local validation skips the privileged scanner installation "
+                "under /usr/local/lib")
         resolved = owner_acceptance.git(ROOT, "rev-parse", "--verify", "HEAD^{commit}")
         if resolved.returncode:
             raise AssertionError("could not resolve exact source candidate for trusted fixture")
@@ -644,7 +652,7 @@ class ProcessScanTests(unittest.TestCase):
         sudo = "/usr/bin/sudo"
         root = getattr(cls, "protected_root", None)
         if root is not None and root.exists():
-            for relative in owner_acceptance.INSTALL_FILES:
+            for relative in owner_acceptance.INSTALL_RUNTIME_FILES:
                 path = root / relative
                 if path.exists() or path.is_symlink():
                     subprocess.run([sudo, "-n", "/usr/bin/rm", "--", str(path)],
@@ -660,8 +668,16 @@ class ProcessScanTests(unittest.TestCase):
                            check=True, timeout=10)
         prefix = getattr(cls, "install_prefix", None)
         if prefix is not None and prefix.exists():
-            if (prefix / "v3").exists():
-                subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(prefix / "v3")],
+            parent = prefix / "v3"
+            staging = parent / owner_acceptance.INSTALL_STAGING_DIRECTORY
+            if staging.exists():
+                # The production installer retains its staging parent for
+                # later publications. The successful fixture owns only this
+                # now-empty directory; never recurse into incomplete stages.
+                subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(staging)],
+                               check=True, timeout=10)
+            if parent.exists():
+                subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(parent)],
                                check=True, timeout=10)
             subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(prefix)],
                            check=True, timeout=10)
@@ -965,6 +981,76 @@ class PrivilegedPrerequisiteBranchTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                             AssertionError, "CI requires noninteractive sudo"):
                         ProcessScanTests.setUpClass()
+
+
+class InstallFixtureCleanupTests(unittest.TestCase):
+    def test_cleanup_removes_generated_manifest_and_empty_staging_parent(self):
+        with tempfile.TemporaryDirectory(prefix="lm-scanner-cleanup-") as temporary:
+            prefix = pathlib.Path(temporary) / "install"
+            root = prefix / "v3" / ("a" * 40)
+            root.mkdir(parents=True)
+            (root / "manifest.json").write_text("fixture manifest\n", encoding="ascii")
+            staging = prefix / "v3" / owner_acceptance.INSTALL_STAGING_DIRECTORY
+            staging.mkdir(mode=0o700)
+
+            def remove_exact(argv, **kwargs):
+                self.assertEqual(argv[:2], ["/usr/bin/sudo", "-n"])
+                operation = argv[2]
+                target = pathlib.Path(argv[-1])
+                self.assertNotIn("-r", argv)
+                if operation == "/usr/bin/rm":
+                    self.assertEqual(target, root / "manifest.json")
+                    target.unlink()
+                elif operation == "/usr/bin/rmdir":
+                    self.assertIn(target, {root, staging, prefix / "v3", prefix})
+                    target.rmdir()
+                else:
+                    self.fail(f"unexpected cleanup command: {operation}")
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (mock.patch.object(ProcessScanTests, "protected_root", root, create=True),
+                  mock.patch.object(ProcessScanTests, "install_prefix", prefix, create=True),
+                  mock.patch.object(subprocess, "run", side_effect=remove_exact)):
+                ProcessScanTests._remove_install_fixture()
+
+            self.assertFalse(root.exists())
+            self.assertFalse(prefix.exists())
+
+    def test_cleanup_preserves_nonempty_staging_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="lm-scanner-staging-") as temporary:
+            prefix = pathlib.Path(temporary) / "install"
+            parent = prefix / "v3"
+            staging = parent / owner_acceptance.INSTALL_STAGING_DIRECTORY
+            staging.mkdir(parents=True)
+            partial = staging / ("a" * 40 + "-" + "b" * 32)
+            partial.mkdir()
+
+            def remove_exact(argv, **kwargs):
+                target = pathlib.Path(argv[-1])
+                self.assertEqual(argv[:3], ["/usr/bin/sudo", "-n", "/usr/bin/rmdir"])
+                self.assertEqual(target, staging)
+                target.rmdir()
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (mock.patch.object(ProcessScanTests, "protected_root", None, create=True),
+                  mock.patch.object(ProcessScanTests, "install_prefix", prefix, create=True),
+                  mock.patch.object(subprocess, "run", side_effect=remove_exact)):
+                with self.assertRaises(OSError):
+                    ProcessScanTests._remove_install_fixture()
+            self.assertTrue(partial.is_dir(), "incomplete installer evidence must be retained")
+
+    def test_installer_auxiliary_artifact_inventory_preserves_shared_locks(self):
+        sha = "c" * 40
+        self.assertEqual(owner_acceptance.INSTALL_STAGING_DIRECTORY, ".staging")
+        self.assertEqual(owner_acceptance.INSTALL_MAINTENANCE_LOCK,
+                         pathlib.Path("/run/little-mester-vm-control/maintenance.lock"))
+        self.assertEqual(owner_acceptance.install_sha_lock(sha),
+                         pathlib.Path(f"/run/little-mester-vm-control/sha-{sha}.lock"))
+        self.assertIn('take_lock("maintenance.lock", 0o600, False)',
+                      owner_acceptance.INSTALL_WORKER)
+        self.assertIn('take_lock("sha-" + sha + ".lock", 0o644, True)',
+                      owner_acceptance.INSTALL_WORKER)
+        self.assertIn('os.open(".staging", flags', owner_acceptance.INSTALL_WORKER)
 
 
 class SafetyGateCliIntegrationTests(unittest.TestCase):
