@@ -97,6 +97,11 @@ fail() {
       printf 'KVM_RESTART_SSH_FAILURE exit=%s class=%s\n' \
         "$last_ssh_rc" "$last_ssh_class" >&2
     fi
+    if [[ -n "${active_readiness_file:-}" && -s "$active_readiness_file" ]]; then
+      printf '%s\n' '--- last bounded restricted-reboot SSH output (sanitized) ---' >&2
+      tail -n 12 "$active_readiness_file" \
+        | python3 -I "$reporting_helper" sanitize 8192 >&2 || true
+    fi
   elif [[ -n "${active_readiness_file:-}" && -s "$active_readiness_file" ]]; then
     printf '%s\n' '--- last bounded guest SSH/readiness probe ---' >&2
     tail -n 12 "$active_readiness_file" \

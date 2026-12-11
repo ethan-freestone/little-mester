@@ -2047,22 +2047,134 @@ class ProfileCleanupTests(unittest.TestCase):
             "profile_workspace_unit_only_start")
         self.assertIn("profile_workspace_socket_evidence", source)
 
-    def test_workspace_proc_assertion_requires_one_read_only_pid1_descriptor_view(self):
+    def test_workspace_proc_assertion_requires_one_native_pid1_procfs_view(self):
         evidence = {
-            "descriptor_views": [{"pids": [1], "read_only": True}],
+            "descriptor_views": [{
+                "filesystem": "proc", "pids": [1], "read_only": False,
+                "user_namespace": "user:[100]", "pid_namespace": "pid:[200]",
+            }],
         }
-        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(evidence), evidence)
+        namespaces = {"user": "user:[100]", "pid": "pid:[200]"}
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
+            evidence, namespaces=namespaces), evidence)
         for views in (None, [],
-                      [{"pids": [1], "read_only": True}] * 2,
-                      [{"pids": [1, 2], "read_only": True}],
-                      [{"pids": [], "read_only": True}],
-                      [{"pids": [1], "read_only": False}],
-                      [{"pids": [1]}]):
+                      [evidence["descriptor_views"][0]] * 2,
+                      [{"filesystem": "proc", "pids": [1, 2], "read_only": False}],
+                      [{"filesystem": "proc", "pids": [], "read_only": False}],
+                      [{"filesystem": "tmpfs", "pids": [1], "read_only": False}],
+                      [{"filesystem": "proc", "pids": [1], "read_only": None}],
+                      [{"pids": [1], "read_only": False}]):
             with self.subTest(descriptor_views=views):
                 with self.assertRaisesRegex(
-                        RuntimeError, "reveals other processes or is writable"):
+                        RuntimeError, "not one PID-1-only procfs view"):
                     PROFILE.verify_profile_workspace_proc_exposure(
                         {"descriptor_views": views})
+        foreign_namespaces = {"user": "user:[101]", "pid": "pid:[201]"}
+        with self.assertRaisesRegex(RuntimeError, "not tied to this daemon's namespaces"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                evidence, namespaces=foreign_namespaces)
+
+    def test_native_proc_descriptor_discovery_executes_without_path_spelling(self):
+        namespace = {}
+        exec(compile(PROFILE._PROFILE_PROCFS_DESCRIPTOR_HELPER,
+                     "workspace-procfs-descriptor-helper", "exec"), namespace)
+        proc_descriptor = os.open(
+            "/proc/self/fd", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            proc_descriptor_path = f"/proc/self/fd/{proc_descriptor}"
+            with tempfile.TemporaryDirectory(prefix="workspace-procfs-fd-") as directory:
+                directory_fd = os.open(
+                    directory, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    paths = (proc_descriptor_path,
+                             f"/proc/self/fd/{directory_fd}",
+                             "/proc/self/fd/invalid")
+                    roots = namespace["procfs_roots_from_descriptors"](paths)
+                    self.assertEqual(len(roots), 1)
+                    self.assertTrue(namespace["is_procfs"](roots[0]))
+                    self.assertIs(type(bool(
+                        os.fstatvfs(roots[0]).f_flag & os.ST_RDONLY)), bool)
+                    for root_fd in roots:
+                        os.close(root_fd)
+                    ambiguous = namespace["procfs_roots_from_descriptors"](
+                        (proc_descriptor_path, proc_descriptor_path))
+                    self.assertEqual(len(ambiguous), 2)
+                    for root_fd in ambiguous:
+                        os.close(root_fd)
+                finally:
+                    os.close(directory_fd)
+        finally:
+            os.close(proc_descriptor)
+        status_fd = os.open("/proc/self/status", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            self.assertIsNone(namespace["procfs_root_from_descriptor"](
+                f"/proc/self/fd/{status_fd}"))
+        finally:
+            os.close(status_fd)
+
+    def test_proc_witness_probe_detects_runtime_and_host_root_magic_links_safely(self):
+        namespace = {}
+        exec(compile(PROFILE._PROFILE_PROC_WITNESS_HELPER,
+                     "workspace-proc-witness-helper", "exec"), namespace)
+        with tempfile.TemporaryDirectory(prefix="workspace-proc-witness-") as temporary:
+            root = pathlib.Path(temporary)
+            proc_root = root / "proc"
+            host_root = root / "host"
+            runtime_root = root / "runtime"
+            hostname = host_root / "etc/hostname"
+            runtime_binary = runtime_root / "usr/bin/virtiofsd"
+            hostname.parent.mkdir(parents=True)
+            runtime_binary.parent.mkdir(parents=True)
+            (proc_root / "1/fd").mkdir(parents=True)
+            hostname.write_text("host-root-witness\n", encoding="ascii")
+            runtime_binary.write_text("runtime-root-witness\n", encoding="ascii")
+            (proc_root / "1/root").symlink_to("../../host", target_is_directory=True)
+            (proc_root / "1/cwd").symlink_to("../../runtime", target_is_directory=True)
+            (proc_root / "1/fd/7").symlink_to("../../../host", target_is_directory=True)
+            (proc_root / "1/fd/8").symlink_to("../../../host/etc/hostname")
+            host_identity = (hostname.stat().st_dev, hostname.stat().st_ino)
+            runtime_identity = (runtime_binary.stat().st_dev, runtime_binary.stat().st_ino)
+            proc_fd = os.open(proc_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                matches = namespace["proc_path_matches_witness"]
+                self.assertTrue(matches("1/root/etc/hostname", proc_fd, host_identity))
+                self.assertTrue(matches("1/cwd/usr/bin/virtiofsd", proc_fd, runtime_identity))
+                self.assertTrue(matches("1/fd/7/etc/hostname", proc_fd, host_identity))
+                self.assertTrue(matches("1/fd/8", proc_fd, host_identity))
+                self.assertFalse(matches("1/root/etc/hostname", proc_fd, runtime_identity))
+                self.assertFalse(matches("1/cwd/usr/bin/virtiofsd", proc_fd, host_identity))
+                self.assertIsNone(namespace["proc_path_identity"](
+                    "1/fd/99/etc/hostname", proc_fd))
+            finally:
+                os.close(proc_fd)
+        self.assertIn("os.O_PATH", PROFILE._PROFILE_PROC_WITNESS_HELPER)
+        self.assertNotIn("os.O_RDONLY", PROFILE._PROFILE_PROC_WITNESS_HELPER)
+
+    def test_native_proc_descriptor_observation_uses_filesystem_not_link_spelling(self):
+        source = pathlib.Path(PROFILE.__file__).read_text()
+        self.assertNotIn('endswith("/1/fd")', source)
+        self.assertIn("_procfs_libc.fstatfs", source)
+        self.assertIn("0x9fa0", source)  # Linux PROC_SUPER_MAGIC
+
+        namespace_probe = PROFILE._PROFILE_WORKSPACE_NSENTER
+        compile(namespace_probe, "workspace-native-proc-namespace-probe", "exec")
+        self.assertIn("procfs_roots_from_descriptors(", namespace_probe)
+        self.assertIn("len(proc_fds)!=1", namespace_probe)
+
+        behavioral_probe = PROFILE._PROFILE_WORKSPACE_PROCESS_PROBE
+        compile(behavioral_probe, "workspace-native-proc-behavior-probe", "exec")
+        for required_behavior in (
+                "peer_process_hidden", "peer_signal_blocked",
+                "os.kill(peer_pid,0)", "proc_parent_escape_blocked",
+                "proc_magic_link_escape_blocked", "proc_write_controls_blocked",
+                "../../../../../../etc/passwd", "sys/kernel/hostname",
+                "../../../../../../etc/hostname", "1/root/etc/hostname",
+                "1/cwd/etc/hostname", "sys/kernel/core_pattern", "sysrq-trigger",
+                "irq/default_smp_affinity"):
+            self.assertIn(required_behavior, behavioral_probe)
+        self.assertNotIn("os.write(", behavioral_probe)
+        self.assertNotIn("O_TRUNC", behavioral_probe)
+        self.assertIn(str(PROFILE.PROFILE_HOST_ROOT_WITNESS), source)
 
     def test_workspace_process_observation_script_compiles(self):
         unit = ("ActiveState=active\nMainPID=123\n"
@@ -2076,6 +2188,8 @@ class ProfileCleanupTests(unittest.TestCase):
         script_argv = command.call_args_list[1].args[0]
         script = script_argv[script_argv.index("-c") + 1]
         compile(script, "profile-workspace-process-observation", "exec")
+        self.assertIn("procfs_roots_from_descriptors(", script)
+        self.assertNotIn('endswith("/1/fd")', script)
 
     def test_hosted_security_check_uses_independent_daemon_capability_contract(self):
         expected = frozenset((0, 1, 3, 4, 6, 7, 27, 31))

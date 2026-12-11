@@ -15,6 +15,15 @@ HELPER = ROOT / "tests/ci-kvm-ssh.sh"
 
 
 class HostedKvmSshCallTests(unittest.TestCase):
+    def test_restricted_reboot_failure_reports_only_a_bounded_sanitized_ssh_tail(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            "last bounded restricted-reboot SSH output (sanitized)", source)
+        self.assertIn(
+            'tail -n 12 "$active_readiness_file" \\\n'
+            '        | python3 -I "$reporting_helper" sanitize 8192 >&2 || true',
+            source)
+
     def test_boot_stage_sources_and_calls_the_guarded_ssh_helper(self):
         source = SCRIPT.read_text(encoding="utf-8")
         helper_source = source.index('source "$(dirname -- "$process_signal_helper")/ci-kvm-ssh.sh"')
