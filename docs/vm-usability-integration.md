@@ -548,6 +548,19 @@ exception remains limited to its complete exact identity and mode.
 
 #### Phase 1 workspace access contract — qualification pending
 
+The current implementation supports one explicitly assigned development-
+workspace path per profile. This is present implementation and acceptance scope,
+not a permanent `profile = one host directory/mount/service` architecture
+invariant. Future designs may separate external development repositories from
+Little Mester tickets, workflows, instructions, and project metadata, and may
+assign contextual resources independently with host-enforced read-only or
+read-write permissions and possibly controlled attach/remove. Keep every
+assignment explicit, least-privilege, isolated, and owner-controlled. Mutable
+metadata remains data; its location must not make it trusted executable
+configuration or privileged runtime. Design and implementation are deferred.
+The exact-one-workspace acceptance below remains the test contract for current
+scope only.
+
 The supported target is **owner-owned workspace files**, including mode-`0600`
 files with a mapped owner secondary GID, guest-created owner-owned files, and
 normal unprivileged host-owner editing. The implemented shared bootstrap maps only
@@ -1188,6 +1201,129 @@ Before named profiles receive final owner acceptance, extend the existing owner
 acceptance workflow to exercise the equivalent production-installed profile
 paths and shared acceptance contracts; a separate profile-only probe is not a
 substitute for that workflow.
+
+#### CI lane source comparison and deferred consolidation (2026-12)
+
+The four VM/workspace acceptance lanes compared here are separate workflow
+jobs. This is a source comparison, not evidence that any hosted lane passed:
+
+- `transient-qemu-integration` runs `tests/ci-kvm-stage.sh` through prepare,
+  transient guest boot/cloud-init/SSH, config/TUI/tmux, restricted-reboot
+  persistence, synthetic OAuth, and cleanup stages. It uses
+  `build_ci_qemu_argv`, a disposable guest disk/seed and a CI-owned QEMU
+  lifecycle. Its initial and restricted-restart network modes are not the
+  production proxy/metrics route; synthetic OAuth does not use real credentials
+  or model access.
+- `production-systemd-vm-acceptance` runs `tests/ci-kvm-system-unit.py` on a
+  fresh hosted KVM runner. It installs the candidate through the protected
+  system installer, configures a disposable workspace, then invokes the installed
+  owner-facing `tools/vm-owner-acceptance` with
+  `--system-vm accept --approve-system-vm-lifecycle` and pinned SHA/repo/prefix
+  arguments. This is the fixed singleton's systemd, guest and lifecycle
+  contract, including its persistence and forced-stop recovery checks.
+- `vm-workspace-services` runs
+  `tests/ci-kvm-profile.py --workspace-services-only`. It installs the signed
+  control artifact and two same-SHA profiles, then exercises two actual
+  generated workspace services without starting QEMU or making guest requests:
+  separate service identities/namespaces, peer denial, failed-start recovery,
+  reassignment and cleanup.
+- `vm-profile-integration` runs the same qualification program with its KVM
+  path enabled. It tests the signed named-profile install and sparse overlay,
+  the standalone workspace-unit gate, public profile boot/SSH/workspace/network/
+  metrics/TUI paths, forced-stop recovery, and a concurrently running same-SHA
+  peer with cross-profile isolation and independent shutdown.
+
+There is real implementation reuse, but not one interchangeable acceptance
+contract. The fixed singleton/default acceptance job does **not** invoke
+`tests/ci-kvm-profile-observer.py`. It exercises overlapping production
+confinement through the fixed-unit system acceptance path and
+`system-vm-workspace.py::_native_workspace_ready`; this does not replace the
+profile observer's retained-FD ownership checks or the named-profile
+two-profile peer probes.
+
+The production workspace adapters are concrete and intentionally role-specific.
+The fixed unit, `systemd/little-mester-vm-workspace.service`, invokes the
+installed `system-vm.py locked-service workspace --owner=@LM_VM_OWNER@` and then
+`system-vm-workspace.py default-ready`. Its assigned-path bind is staged at the
+fixed `/run/little-mester-vm-workspace-share` runtime before the helper mounts
+and verifies the export. The named-profile renderer,
+`profile-control.py::_expected_unit_text/_expected_workspace_dropin`, invokes
+the installed profile-control service wrapper as `service workspace NAME`,
+followed by `service workspace-socket-ready NAME`; its drop-in binds the
+assigned path directly to `/workspace` and the profile runtime to `/run/profile`.
+Per-profile IDs, socket ownership/access, and runtime paths are required for
+profile isolation; protected assignments and host-admission/lifecycle checks
+preserve each profile's independent state and resource governance. These are not
+interchangeable with the singleton's shared owner/control identity and fixed
+runtime.
+
+The unit sources also differ in their actual systemd policy expressions: the
+fixed unit sets `Group=lm-vm-control`, `UMask=0077`, three fixed
+`RuntimeDirectory` paths at mode `0750`, and `ProtectHome=tmpfs`; it explicitly
+sets `NoExecPaths=/` and an `ExecPaths` allowlist. The named unit leaves `Group`
+unset, uses `UMask=0007`, one per-profile staging `RuntimeDirectory` at mode
+`0700`, and `ProtectHome=yes`; it has no matching `NoExecPaths/ExecPaths`
+allowlist and instead declares its additional kernel/SUID/address-family
+restrictions. Both bound capabilities for bootstrap; the fixed unit spells out
+the set while the named renderer uses `policy.BOOTSTRAP_CAP_NAMES` (currently
+the same reviewed set). These are source-level role differences, not a request
+for mechanical policy parity. The fixed share staging and `default-ready`
+wrapper are candidates for historical-adapter review only during separately
+authorized #57/M4 work; absent evidence, do not change them now.
+
+Both workspace paths retain the shared
+`system-vm-workspace.py::bootstrap_workspace` and
+`workspace_ready -> _native_workspace_ready` checks, including native
+virtiofsd confinement/readiness guarantees. Fixed and named production QEMU
+services converge through `system-vm.py::exec_qemu/prepare_qemu_launch` to
+`parent-qemu.py::build_system_qemu_argv`: the singleton supplies its disk and
+seed FDs, while a named profile supplies its writable overlay plus pinned
+read-only base and seed FDs. The transient guest lane alone uses
+`build_ci_qemu_argv` and its CI-owned QEMU lifecycle. Singleton and named guest
+seed generation both use `guest-bootstrap.py::build_foundation` and the shared
+`parent-session-contract.py` contract.
+
+Shutdown also has shared semantics but a duplicated protocol implementation:
+the fixed unit calls `system-vm.py::qmp_powerdown_and_wait`, while the generated
+profile unit calls `profile-control.py::_fixed_profile_qmp_powerdown_and_wait`.
+Both bind to the systemd MainPID with a pidfd, authenticate the QMP peer and
+service UID, send bounded `system_powerdown`, and wait for process exit. Their
+entrypoint and per-instance runtime/socket checks are legitimate adapters; the
+framing and bounded exchange are a historical duplication worth reviewing in
+authorized #57/M4 consolidation, not part of this correction. The profile-only
+`_fixed_profile_qmp_query_status` is a separate bounded qualification diagnostic,
+not a second production shutdown contract.
+
+These common primitives do not unify the trust/lifecycle paths: the fixed
+singleton uses its fixed-system installer, installed helpers, and owner
+acceptance; named profiles use the signed control/helper path plus each
+profile's pinned runtime; transient CI owns temporary QEMU and guest artifacts.
+Workspace-only qualification overlaps the profile lane's single-service
+prerequisite check while uniquely proving two-service behavior without QEMU.
+
+Sanitized run #391 provides a timing example, not a benchmark (the source and
+stage observations are recorded append-only on #67): fixed production readiness
+stages were 254,587 ms, 154,726 ms, and 173,045 ms, while the transient guest
+job took about 214 seconds end-to-end, including CI setup and other stages. Its
+guest boot/provisioning stage was 127,543 ms. The 25,707-ms restricted-restart
+and persistence stage stops the CI-owned QEMU and relaunches it in restricted
+mode against the same writable overlay, then checks SSH/cloud-init readiness
+and persistence. It is not the production systemd unit's QEMU
+stop/start/recovery lifecycle. CI setup and production-unit readiness are
+different quantities; actual production startup/recovery readiness can affect
+users, while hosted runner and guest boot/I/O conditions can affect observed
+wall-clock. These run-specific values are not normalized or an owner-host
+performance comparison.
+
+For the separately authorized Phase 1 cleanup (#57), provisional consolidation
+candidates are common provenance/dependency/stage-reporting/cleanup plumbing,
+and genuinely duplicated fixture or assertion helpers where source comparison
+shows identical semantics. Keep the lanes on independent fresh runners and
+retain each lane's own failure/cleanup boundary. Do not merge transient and
+production QEMU acceptance, remove the no-QEMU service lane, or force default
+and named-profile acceptance to parity merely to reduce workflow count. No
+consolidation or acceptance expansion is authorized by this note; confirm
+candidate behavior against each contract and preserve meaningful negative tests.
 
 - A first `install` is the only profile operation dependent on checkout `HEAD`:
   it uses only the committed tree at the full `HEAD` SHA (uncommitted

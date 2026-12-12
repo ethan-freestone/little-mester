@@ -31,6 +31,13 @@ if SPEC is None or SPEC.loader is None:
 PROFILE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PROFILE
 SPEC.loader.exec_module(PROFILE)
+OBSERVER_SPEC = importlib.util.spec_from_file_location(
+    "ci_kvm_profile_observer_tests", ROOT / "tests/ci-kvm-profile-observer.py")
+if OBSERVER_SPEC is None or OBSERVER_SPEC.loader is None:
+    raise RuntimeError("could not load the checked-in fixed profile observer")
+OBSERVER = importlib.util.module_from_spec(OBSERVER_SPEC)
+sys.modules[OBSERVER_SPEC.name] = OBSERVER
+OBSERVER_SPEC.loader.exec_module(OBSERVER)
 CHECKER_SPEC = importlib.util.spec_from_file_location(
     "workspace_diagnostic_contract_checker",
     ROOT / "scripts/check-workspace-diagnostic-contract.py")
@@ -39,6 +46,59 @@ if CHECKER_SPEC is None or CHECKER_SPEC.loader is None:
 WORKSPACE_CHECKER = importlib.util.module_from_spec(CHECKER_SPEC)
 sys.modules[CHECKER_SPEC.name] = WORKSPACE_CHECKER
 CHECKER_SPEC.loader.exec_module(WORKSPACE_CHECKER)
+
+
+class ProfileObserverPidNamespaceTests(unittest.TestCase):
+    def test_status_group_ids_accept_namespace_pid_one_and_reject_invalid_chains(self):
+        self.assertEqual(OBSERVER._status_group_ids(
+            b"Name:\tvirtiofsd\nTgid:\t420\nNStgid:\t420 1\n", "host view"),
+            (420, (420, 1)))
+        self.assertEqual(OBSERVER._status_group_ids(
+            b"Tgid:\t1\nNStgid:\t1\n", "nested view"),
+            (1, (1,)))
+
+        for value in (1, 0, -1, True, 2**31):
+            with self.subTest(host_request_pid=value), self.assertRaises(
+                    OBSERVER.ObserverError):
+                OBSERVER._pid(value, "target")
+        self.assertEqual(OBSERVER._pid(420, "target"), 420)
+
+        malformed = (
+            b"Tgid:\t1 2\nNStgid:\t1\n",
+            b"Tgid:\t0\nNStgid:\t0\n",
+            b"Tgid:\t-1\nNStgid:\t-1\n",
+            b"Tgid:\t1\nNStgid:\t1 0\n",
+            b"Tgid:\t1\nNStgid:\t2 1\n",
+            b"Tgid:\t1\nNStgid:\t1 +2\n",
+            b"Tgid:\t1\nTgid:\t1\nNStgid:\t1\n",
+            b"Tgid:\t1\nNStgid:\t" + b" ".join(
+                str(number).encode() for number in range(1, OBSERVER.MAX_PID_NAMESPACE_DEPTH + 2)),
+        )
+        for raw in malformed:
+            with self.subTest(status=raw), self.assertRaises(OBSERVER.ObserverError):
+                OBSERVER._status_group_ids(raw, "proc view")
+
+    def test_parsed_nested_tgid_chains_match_each_proc_view_suffix(self):
+        target_namespace = (4, 4026532999)
+        target_tgid, target_group_ids = OBSERVER._status_group_ids(
+            b"Tgid:\t420\nNStgid:\t420 17 1\n", "host proc view")
+        self.assertEqual(target_tgid, 420)
+
+        for raw in (
+                b"Tgid:\t420\nNStgid:\t420 17 1\n",
+                b"Tgid:\t17\nNStgid:\t17 1\n",
+                b"Tgid:\t1\nNStgid:\t1\n"):
+            with self.subTest(proc_status=raw):
+                view_tgid, view_group_ids = OBSERVER._status_group_ids(raw, "candidate view")
+                self.assertTrue(OBSERVER._proc_view_identifies_target(
+                    target_group_ids, target_namespace, view_tgid, view_group_ids,
+                    target_namespace))
+
+        collision_tgid, collision_group_ids = OBSERVER._status_group_ids(
+            b"Tgid:\t17\nNStgid:\t17\n", "unrelated ancestor process")
+        self.assertFalse(OBSERVER._proc_view_identifies_target(
+            target_group_ids, target_namespace, collision_tgid, collision_group_ids,
+            (4, 4026531836)))
 
 
 class WorkspaceDiagnosticContractTests(unittest.TestCase):

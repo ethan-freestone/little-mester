@@ -8,7 +8,7 @@
   "title": "P1-05 — Final Phase 1 acceptance and merge readiness",
   "objective": "P1-05 final Phase 1 acceptance, cleanup and merge readiness. Successor to #49/#51 and dependent on P1-01 #53, P1-02 #54, P1-03 #55, and P1-04 #56. Complete and accept the current usability integration PR #21 and its child work (the M1–M3 gates), then merge #21 into feat/vm-approach-3. Only after that acceptance, the owner creates a separate comprehensive cleanup PR from feat/vm-approach-3 and develops it inside the genuinely usable new VM. This M4 cleanup is the Phase 1 in-VM development-workflow acid test and is not part of #21; retain cleanup acceptance criteria A7–A11. After cleanup, sustained development inside the new VM, exact-SHA final acceptance and independent review, obtain explicit owner approval to merge PR #17 (feat/vm-approach-3) into main. #21 alone does not complete Phase 1 and no merge is authorized by this ticket. Continue the approved Phase 1 workflow: runtime gates block only dependent work; continue independent authorized work and report concise blockers/handoffs.",
   "created_at": "2026-11-10T21:46:28.245Z",
-  "updated_at": "2026-11-24T16:53:49.316Z",
+  "updated_at": "2026-12-12T14:47:22.576Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -132,6 +132,21 @@
       "timestamp": "2026-11-12T23:49:03.321Z",
       "author": "cli",
       "body": "Owner-reported M1b recovery and same-disk restart evidence have been recorded. Sol Medium assessment says corrected ordinary stop/up is required by existing #54 A4/A5/A7; #54 remains open. Phase 1 continues M2/M3, but integrated acceptance, exact-SHA CI, final reviews, independent cleanup verification and explicit owner merge approval are still outstanding."
+    },
+    {
+      "timestamp": "2026-12-12T14:14:16.941Z",
+      "author": "cli",
+      "body": "Provisional M4 source-comparison note (2026-12-12): before proposing CI cleanup, keep the four workflow acceptance lanes distinct in the inventory: transient guest stages, fixed production systemd singleton acceptance, two workspace services without QEMU, and named-profile KVM/lifecycle. Source review confirms shared production QEMU construction for singleton/profiles and shared workspace bootstrap/readiness policy, while transient QEMU has its own builder/lifecycle and the service-only lane uniquely covers two live services without a guest. Candidate M4 work is limited to extracting genuinely common provenance/dependency/stage-reporting/cleanup plumbing or fixture/assertion helpers where behavior is identical. Keep independent runners, failure/cleanup boundaries, security negatives, and distinct acceptance contracts; do not force parity or reduce job count as an end in itself. Details are recorded in docs/vm-usability-integration.md and docs/PROJECT-PLANNING.md. This is future planning only: no CI consolidation is implemented or authorized before M1-M3 acceptance and explicit owner authorization for M4."
+    },
+    {
+      "timestamp": "2026-12-12T14:39:26.969Z",
+      "author": "cli",
+      "body": "Provisional M4 workspace/CI note (2026-12-12): the current one explicitly assigned development-workspace path per profile remains present acceptance scope, not a permanent profile=one host directory/mount/service architecture constraint. During owner-authorized M4, remove workspace-adapter coupling only where evidence shows it is unnecessary; fixed share staging/default-ready are review candidates, not approved changes. Preserve distinct lane trust/lifecycle and acceptance boundaries; candidate common CI work is limited to source-proven shared provenance/dependency/stage/reporting/cleanup plumbing or helpers, not forced parity. Mutable metadata remains data; trusted executables/runtime stay separately pinned/protected. See docs/vm-usability-integration.md and docs/PROJECT-PLANNING.md. Deferred only; no criterion/status or implementation scope changed."
+    },
+    {
+      "timestamp": "2026-12-12T14:47:22.575Z",
+      "author": "cli",
+      "body": "Provisional M4 source-comparison supplement (2026-12-12): `system-vm.py::qmp_powerdown_and_wait` and `profile-control.py::_fixed_profile_qmp_powerdown_and_wait` duplicate the bounded QMP framing/shutdown exchange; retain their per-instance unit, runtime, socket and identity checks, but consider whether the protocol body can safely use the pinned shared lifecycle implementation during explicitly authorized cleanup. No consolidation is authorized by this note. See docs/vm-usability-integration.md."
     }
   ]
 }

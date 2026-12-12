@@ -8,7 +8,7 @@
   "title": "Phase 1.5 — Local inference and VM maintenance",
   "objective": "After the Phase 1 cleanup and final acceptance/merge of feat/vm-approach-3, use the new VM to develop the remaining Phase 1.5 direction: local inference through appropriate backends; model compatibility, configuration, selection and performance; CPU, memory and GPU allocation/sharing across concurrent profiles; explicit profile-pinned runtime revision updates that preserve compatible persistent guest state; safe rollback/recovery; and an improved everyday VM maintenance experience. Profiles, multiple persistent environments, immutable SHA runtime pinning/inventory/pruning, and the simplified developer CLI were brought forward into #21 and must not be duplicated. This is roadmap direction; refine detailed acceptance against actual VM usage when Phase 1.5 approaches.",
   "created_at": "2026-11-13T21:51:36.011Z",
-  "updated_at": "2026-11-24T14:32:21.225Z",
+  "updated_at": "2026-12-12T14:39:33.232Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -36,5 +36,17 @@
     "created": [],
     "cases": []
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-12T14:14:23.666Z",
+      "author": "cli",
+      "body": "Roadmap boundary note (2026-12-12): profiles, independent persistent environments, immutable SHA runtime pinning/inventory/pruning, and the current profile admission foundation were brought forward into #21; Phase 1.5 should not recreate them. Refine the remaining local-inference, practical performance, CPU/memory/GPU sharing, and explicit pinned-runtime update/recovery work from actual use after Phase 1 cleanup and acceptance. The owner-supplied #391 VM lifecycle timings are not an inference or resource-allocation benchmark. This comment is provisional direction only and changes no criterion or implementation scope."
+    },
+    {
+      "timestamp": "2026-12-12T14:39:33.231Z",
+      "author": "cli",
+      "body": "Provisional Phase 1.5 architecture direction (2026-12-12): consider separate directories for external development repositories and Little Mester tickets/workflows/instructions/project metadata, rather than making one assigned workspace the permanent profile architecture. This is deferred after current Phase 1 scope; no feature is committed. Any future contextual resources require explicit owner-controlled assignment, isolation, least privilege, and independent host-enforced read-only/read-write permissions; controlled attach/remove may be considered later. Mutable metadata remains data, never trusted executable configuration or privileged runtime by location. See docs/PROJECT-PLANNING.md and docs/vm-usability-integration.md. No acceptance criterion/status or current scope changed."
+    }
+  ]
 }

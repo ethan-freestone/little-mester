@@ -123,19 +123,30 @@ def _bounded_read_fd(fd: int, limit: int) -> bytes:
 
 
 def _status_group_ids(raw: bytes, label: str) -> tuple[int, tuple[int, ...]]:
-    fields = {}
+    fields: dict[bytes, list[bytes]] = {}
     for line in raw.splitlines():
         key, separator, value = line.partition(b":")
         if separator and key in (b"Tgid", b"NStgid"):
+            if key in fields:
+                raise ObserverError(f"{label} process group metadata is repeated")
             fields[key] = value.split()
     try:
-        tgid = int(fields[b"Tgid"][0])
-        group_ids = tuple(int(value) for value in
-                          fields.get(b"NStgid", [str(tgid).encode()]))
+        tgid_values = fields[b"Tgid"]
+        if len(tgid_values) != 1:
+            raise ValueError("Tgid must contain exactly one value")
+        tgid_bytes = tgid_values[0]
+        group_id_bytes = fields.get(b"NStgid", [tgid_bytes])
+        if not tgid_bytes.isdigit() or any(not value.isdigit()
+                                           for value in group_id_bytes):
+            raise ValueError("process group IDs must be decimal")
+        tgid = int(tgid_bytes)
+        group_ids = tuple(int(value) for value in group_id_bytes)
     except (KeyError, IndexError, ValueError) as error:
         raise ObserverError(f"{label} process group metadata is incomplete") from error
-    if (tgid <= 1 or not group_ids or len(group_ids) > MAX_PID_NAMESPACE_DEPTH
-            or group_ids[0] != tgid or any(number <= 1 for number in group_ids)):
+    if (not 0 < tgid < 2**31 or not group_ids
+            or len(group_ids) > MAX_PID_NAMESPACE_DEPTH
+            or group_ids[0] != tgid
+            or any(not 0 < number < 2**31 for number in group_ids)):
         raise ObserverError(f"{label} process group metadata is outside its fixed range")
     return tgid, group_ids
 
