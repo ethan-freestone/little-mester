@@ -263,11 +263,13 @@ jobs:
     timeout-minutes: 60
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      LM_CI_GHA_GROUPS: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Verify workspace-service candidate provenance and report ordinary host policy
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -311,11 +313,13 @@ jobs:
     timeout-minutes: 90
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      LM_CI_GHA_GROUPS: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Verify and report source-head and workflow SHA provenance
         env:
           SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

@@ -42,7 +42,16 @@ CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PROFILE_STARTED = False
+PROFILE_VERIFIED_SHUTDOWN_DURATION_MS: int | None = None
 PROFILE_QUALIFICATION_PHASE = "preflight"
+PROFILE_JOB_MODE = "named-profile"
+PROFILE_STAGE_REPORT_PATH: pathlib.Path | None = None
+PROFILE_PROC_SECURITY_FAILED = False
+PROFILE_PROC_SECURITY_ERROR = ""
+PROFILE_PROC_SECURITY_FAILURE_STATUS: str | None = None
+PROFILE_PROC_SECURITY_DURATION_MS = 0
+PROFILE_PROC_SECURITY_CHECKS = {"descriptor": 0, "namespace": 0}
+PROFILE_SUMMARY_STAGES: dict[str, dict[str, object]] = {}
 PROFILE_LAST_COMMAND: list[str] | None = None
 PROFILE_LAST_COMMAND_STAGE: str | None = None
 PROFILE_LAST_COMMAND_RESULT: dict[str, object] | None = None
@@ -220,6 +229,406 @@ STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 Stage = STAGE_REPORTING.Stage
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
 CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
+
+PROFILE_SUMMARY_STAGE_SPECS = {
+    "candidate_install": ("Candidate install", "prerequisite", Stage.PROFILE_CANDIDATE_INSTALL),
+    "host_enrollment": ("Host enrollment", "prerequisite", Stage.PROFILE_HOST_ENROLLMENT),
+    "workspace_unit": ("Workspace unit and socket checks", "functional",
+                        Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
+    "profile_vm_start": ("Production VM readiness", "functional",
+                         Stage.PROFILE_VM_START_READINESS),
+    "profile_functional": ("Named-profile functional acceptance", "functional",
+                            Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+    "workspace_services": ("Workspace-services functional acceptance", "functional",
+                            Stage.PROFILE_WORKSPACE_SERVICES),
+    "proc_security": ("Workspace proc observer security acceptance", "security",
+                      Stage.PROFILE_WORKSPACE_PROC_SECURITY),
+    "cleanup": ("Disposable profile cleanup", "cleanup", Stage.PROFILE_FINAL_CLEANUP),
+}
+PROFILE_SUMMARY_REPORT_LIMIT = 16 * 1024
+# Each lane performs five accepted workspace descriptor observations and two
+# successful bidirectional workspace namespace/confinement probes.
+PROFILE_PROC_SECURITY_LANE_CHECKS = {
+    "named-profile": {"descriptor": 5, "namespace": 2},
+    "workspace-services-only": {"descriptor": 5, "namespace": 2},
+}
+
+
+class ProfileProcEvidenceError(RuntimeError):
+    """A validated proc outcome that cannot qualify, or malformed evidence."""
+
+    def __init__(self, message: str, *, status: str = "invalid"):
+        self.status = status
+        super().__init__(message)
+
+
+@contextlib.contextmanager
+def gha_group(label: str):
+    """Emit an opt-in GitHub Actions log group with a fixed, safe label."""
+    enabled = (os.environ.get("GITHUB_ACTIONS") == "true"
+               and os.environ.get("LM_CI_GHA_GROUPS") == "1")
+    if enabled:
+        try:
+            print(f"::group::{label}", flush=True)
+        except (OSError, BrokenPipeError):
+            enabled = False
+    try:
+        yield
+    finally:
+        if enabled:
+            try:
+                print("::endgroup::", flush=True)
+            except (OSError, BrokenPipeError):
+                pass
+
+
+def _profile_summary_reason(value: object) -> str:
+    text = STAGE_REPORTING.sanitize_output(str(value or "")[:2048], limit=200)
+    return text.replace("\r", " ").replace("\n", " ") or "[no detail]"
+
+
+def record_profile_stage(stage: str, status: str, *, reason: str,
+                         duration_ms: int | None = None, emit: bool = True) -> None:
+    """Record one allowlisted acceptance outcome for the parent summary."""
+    if (stage not in PROFILE_SUMMARY_STAGE_SPECS
+            or status not in ("PASS", "FAIL", "NOT RUN")
+            or (duration_ms is not None
+                and (type(duration_ms) is not int or duration_ms < 0))):
+        raise ValueError("profile acceptance stage outcome is invalid")
+    _label, category, _stage_ref = PROFILE_SUMMARY_STAGE_SPECS[stage]
+    record = {
+        "stage": stage, "category": category, "status": status,
+        "reason": _profile_summary_reason(reason),
+        "duration_ms": duration_ms,
+    }
+    previous = PROFILE_SUMMARY_STAGES.get(stage)
+    if stage == "proc_security" and PROFILE_PROC_SECURITY_FAILED:
+        record["status"] = "FAIL"
+        if PROFILE_PROC_SECURITY_ERROR:
+            record["reason"] = PROFILE_PROC_SECURITY_ERROR
+        previous = None
+    if previous is not None and stage == "proc_security" and previous.get("status") == "FAIL":
+        record["status"] = "FAIL"
+        record["reason"] = previous.get("reason", record["reason"])
+    PROFILE_SUMMARY_STAGES[stage] = record
+    if emit:
+        try:
+            print("profile_acceptance_stage=" + json.dumps(
+                record, sort_keys=True, separators=(",", ":")), flush=True)
+        except (OSError, BrokenPipeError):
+            pass
+
+
+@contextlib.contextmanager
+def profile_acceptance_stage(stage: str, *, reason: str = "completed",
+                             report_timing: bool = True):
+    """Time a stable acceptance stage and retain its result without masking errors."""
+    if stage not in PROFILE_SUMMARY_STAGE_SPECS:
+        raise ValueError("profile acceptance stage is not registered")
+    label, _category, stage_ref = PROFILE_SUMMARY_STAGE_SPECS[stage]
+    started = time.monotonic()
+    timer = STAGE_REPORTING.StageTimer() if report_timing else None
+    with gha_group(label):
+        try:
+            if timer is not None:
+                try:
+                    timer.start_stage(stage_ref)
+                except BaseException:
+                    timer = None
+            yield
+        except BaseException as error:
+            if timer is not None:
+                try:
+                    timer.end_stage(stage_ref, started, "FAIL")
+                except BaseException:
+                    pass
+            duration = max(0, round((time.monotonic() - started) * 1000))
+            record_profile_stage(stage, "FAIL", reason=f"{type(error).__name__}: {error}",
+                                 duration_ms=duration)
+            raise
+        else:
+            if timer is not None:
+                try:
+                    timer.end_stage(stage_ref, started, "PASS")
+                except BaseException:
+                    pass
+            duration = max(0, round((time.monotonic() - started) * 1000))
+            record_profile_stage(stage, "PASS", reason=reason, duration_ms=duration)
+
+
+def record_proc_security(status: str, reason: str, *, duration_ms: int = 0,
+                         check: str | None = None) -> None:
+    """Record a proc result without treating a partial success as aggregate PASS."""
+    global PROFILE_PROC_SECURITY_FAILED, PROFILE_PROC_SECURITY_ERROR
+    global PROFILE_PROC_SECURITY_FAILURE_STATUS
+    global PROFILE_PROC_SECURITY_DURATION_MS
+    if check is not None and check not in PROFILE_PROC_SECURITY_CHECKS:
+        raise ValueError("proc security check kind is not registered")
+    if (type(status) is not str
+            or status not in PROFILE_OBSERVER.PROC_OBSERVATION_STATUSES):
+        status = "invalid"
+        reason = "observer_status_unclassifiable"
+    PROFILE_PROC_SECURITY_DURATION_MS += max(0, duration_ms)
+    if status == "accepted":
+        if check is not None:
+            PROFILE_PROC_SECURITY_CHECKS[check] += 1
+        if PROFILE_PROC_SECURITY_FAILED:
+            record_profile_stage(
+                "proc_security", "FAIL", reason=PROFILE_PROC_SECURITY_ERROR,
+                duration_ms=PROFILE_PROC_SECURITY_DURATION_MS)
+        return
+    if not PROFILE_PROC_SECURITY_FAILED:
+        PROFILE_PROC_SECURITY_FAILED = True
+        PROFILE_PROC_SECURITY_FAILURE_STATUS = status
+        if status == "unavailable":
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+                f"observer unavailable/inconclusive: {reason}")
+        elif status == "rejected":
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+                f"proc qualification predicate rejected: {reason}")
+        elif status == "ambiguous":
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+                f"multiple qualifying views: {reason}")
+        elif status == "violation":
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+                f"observed proc security mismatch: {reason}")
+        else:
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+                f"malformed or unclassifiable proc evidence: {reason}")
+    elif status == "violation" and PROFILE_PROC_SECURITY_FAILURE_STATUS != "violation":
+        PROFILE_PROC_SECURITY_FAILURE_STATUS = "violation"
+        PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(
+            f"observed proc security mismatch: {reason}")
+    record_profile_stage(
+        "proc_security", "FAIL", reason=PROFILE_PROC_SECURITY_ERROR,
+        duration_ms=PROFILE_PROC_SECURITY_DURATION_MS)
+
+
+def finalize_proc_security(lane: str) -> bool:
+    """Publish aggregate PASS only after a lane completed every proc security check."""
+    required = PROFILE_PROC_SECURITY_LANE_CHECKS.get(lane)
+    if required is None:
+        raise ValueError("proc security qualification lane is not registered")
+    if PROFILE_PROC_SECURITY_FAILED:
+        return False
+    if any(PROFILE_PROC_SECURITY_CHECKS[check] != count
+           for check, count in required.items()):
+        record_proc_security(
+            "invalid",
+            "mandatory_proc_security_checks_incomplete:"
+            f"descriptor={PROFILE_PROC_SECURITY_CHECKS['descriptor']}/{required['descriptor']},"
+            f"namespace={PROFILE_PROC_SECURITY_CHECKS['namespace']}/{required['namespace']}")
+        return False
+    record_profile_stage(
+        "proc_security", "PASS",
+        reason="all required proc descriptor and namespace/confinement checks passed",
+        duration_ms=PROFILE_PROC_SECURITY_DURATION_MS)
+    return True
+
+
+def _summary_status(stage: str) -> tuple[str, str, int | None]:
+    record = PROFILE_SUMMARY_STAGES.get(stage)
+    if record is not None:
+        return (str(record["status"]), str(record["reason"]),
+                record.get("duration_ms") if type(record.get("duration_ms")) is int else None)
+    if stage == "workspace_services" and PROFILE_JOB_MODE != "workspace-services-only":
+        return "NOT RUN", "named-profile integration lane", None
+    if stage in ("profile_vm_start", "profile_functional") \
+            and PROFILE_JOB_MODE == "workspace-services-only":
+        return "NOT RUN", "workspace-services-only lane", None
+    return "NOT RUN", "stage not reached", None
+
+
+def _markdown_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("&", "&amp;") \
+        .replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|") \
+        .replace("`", "&#96;").replace("[", "\\[").replace("]", "\\]")
+
+
+def render_profile_step_summary() -> str:
+    """Render concise functional/security outcomes, never raw process output."""
+    functional_key = ("workspace_services" if PROFILE_JOB_MODE == "workspace-services-only"
+                      else "profile_functional")
+    functional, _functional_reason, _ = _summary_status(functional_key)
+    security, _security_reason, _ = _summary_status("proc_security")
+    lines = [
+        "## VM workspace/profile acceptance",
+        "",
+        f"- Functional acceptance: **{functional}**",
+        f"- Workspace proc security acceptance: **{security}**",
+        "",
+        "| Stage | Class | Result | Duration | Reason |",
+        "| --- | --- | --- | ---: | --- |",
+    ]
+    for key, (label, category, _stage_ref) in PROFILE_SUMMARY_STAGE_SPECS.items():
+        status, reason, duration = _summary_status(key)
+        duration_text = "—" if duration is None else f"{duration / 1000:.3f}s"
+        lines.append("| " + " | ".join((
+            _markdown_escape(label), category, status, duration_text,
+            _markdown_escape(reason))) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def render_profile_cleanup_summary() -> str:
+    """Render only the always-run cleanup outcome, including after the main report."""
+    status, reason, duration = _summary_status("cleanup")
+    duration_text = "unmeasured" if duration is None else f"{duration / 1000:.3f}s"
+    return ("### Disposable profile cleanup\n\n"
+            f"- Result: **{status}**\n"
+            f"- Duration: {duration_text}\n"
+            f"- Outcome: {_markdown_escape(reason)}\n\n")
+
+
+def write_profile_step_summary(*, fallback: bool = False) -> None:
+    """Append the main report or the compact always-run cleanup outcome."""
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if not summary_path:
+        return
+    try:
+        path = pathlib.Path(summary_path)
+        if not path.is_absolute():
+            raise ValueError("GitHub step summary path is not absolute")
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid != os.geteuid()):
+            raise ValueError("GitHub step summary target is not a private regular file")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            current = os.fstat(fd)
+            if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+                raise ValueError("GitHub step summary changed during open")
+            payload = (render_profile_cleanup_summary() if fallback
+                       else render_profile_step_summary()).encode("utf-8")
+            if len(payload) > 12 * 1024:
+                raise ValueError("GitHub step summary exceeds its fixed bound")
+            view = memoryview(payload)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise OSError("GitHub step summary write made no progress")
+                view = view[count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        label = "cleanup_outcome" if fallback else "written"
+        print(f"profile_step_summary={label}", flush=True)
+    except (OSError, ValueError) as error:
+        print(f"profile_step_summary=unavailable ({type(error).__name__})",
+              file=sys.stderr, flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning title=VM acceptance summary unavailable::"
+                  "The detailed machine-readable outcome remains authoritative.",
+                  flush=True)
+
+
+def validate_stage_report_path(value: str | None) -> pathlib.Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not pathlib.Path(value).is_absolute():
+        raise ValueError("stage report path must be absolute")
+    runner_temp = os.environ.get("RUNNER_TEMP", "")
+    if not runner_temp or not pathlib.Path(runner_temp).is_absolute():
+        raise ValueError("stage report requires an absolute RUNNER_TEMP")
+    path = pathlib.Path(value)
+    try:
+        root = pathlib.Path(runner_temp).resolve(strict=True)
+        parent = path.parent.resolve(strict=True)
+    except RuntimeError as error:
+        raise ValueError("stage report path contains a symlink loop") from error
+    try:
+        parent.relative_to(root)
+    except ValueError as error:
+        raise ValueError("stage report path must remain under RUNNER_TEMP") from error
+    if path.name != "profile-stage-report.json":
+        raise ValueError("stage report filename is not registered")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return path
+    raise ValueError("stage report target already exists")
+
+
+def _write_stage_report(path: pathlib.Path | None) -> None:
+    if path is None:
+        return
+    data = {
+        "schema": 1,
+        "stages": [PROFILE_SUMMARY_STAGES[key]
+                   for key in PROFILE_SUMMARY_STAGE_SPECS
+                   if key in PROFILE_SUMMARY_STAGES],
+    }
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(payload) > PROFILE_SUMMARY_REPORT_LIMIT:
+        raise ValueError("profile stage report exceeds its fixed bound")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise OSError("profile stage report write made no progress")
+            view = view[count:]
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _merge_stage_report(path: pathlib.Path) -> None:
+    global PROFILE_PROC_SECURITY_FAILED, PROFILE_PROC_SECURITY_ERROR
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_nlink != 1 or info.st_size > PROFILE_SUMMARY_REPORT_LIMIT
+            or info.st_uid != os.geteuid()):
+        raise ValueError("enrolled stage report has unsafe metadata")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        raw_bytes = bytearray()
+        while len(raw_bytes) <= PROFILE_SUMMARY_REPORT_LIMIT:
+            block = os.read(
+                fd, min(4096, PROFILE_SUMMARY_REPORT_LIMIT + 1 - len(raw_bytes)))
+            if not block:
+                break
+            raw_bytes.extend(block)
+    finally:
+        os.close(fd)
+    raw = bytes(raw_bytes)
+    if len(raw) > PROFILE_SUMMARY_REPORT_LIMIT:
+        raise ValueError("enrolled stage report exceeds its fixed bound")
+    value = json.loads(raw)
+    if (type(value) is not dict or value.get("schema") != 1
+            or not isinstance(value.get("stages"), list)
+            or len(value["stages"]) > len(PROFILE_SUMMARY_STAGE_SPECS)):
+        raise ValueError("enrolled stage report is malformed")
+    if type(value.get("schema")) is not int:
+        raise ValueError("enrolled stage report schema is malformed")
+    seen: set[str] = set()
+    for record in value["stages"]:
+        if type(record) is not dict:
+            raise ValueError("enrolled stage report contains an invalid outcome")
+        key = record.get("stage")
+        if type(key) is not str or key not in PROFILE_SUMMARY_STAGE_SPECS:
+            raise ValueError("enrolled stage report contains an invalid outcome")
+        if (key in seen or record.get("status") not in ("PASS", "FAIL", "NOT RUN")
+                or record.get("category") != PROFILE_SUMMARY_STAGE_SPECS[key][1]
+                or type(record.get("reason")) is not str
+                or len(record["reason"].encode("utf-8")) > 512
+                or (record.get("duration_ms") is not None
+                    and (type(record.get("duration_ms")) is not int
+                         or record["duration_ms"] < 0))):
+            raise ValueError("enrolled stage report contains an invalid outcome")
+        seen.add(key)
+        if key == "proc_security" and record["status"] == "FAIL":
+            PROFILE_PROC_SECURITY_FAILED = True
+            PROFILE_PROC_SECURITY_ERROR = _profile_summary_reason(record["reason"])
+            record_profile_stage(
+                key, "FAIL", reason=PROFILE_PROC_SECURITY_ERROR,
+                duration_ms=record.get("duration_ms"), emit=False)
+        else:
+            record_profile_stage(
+                key, record["status"], reason=record["reason"],
+                duration_ms=record.get("duration_ms"), emit=False)
 
 
 def run(argv: list[str], *, timeout: int = 60, check: bool = True,
@@ -897,7 +1306,8 @@ def qualify_public_workspace_reassignment(
             and reassigned.workspace_path == workspace_b
             and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
             "public A→B reassignment did not preserve the pinned profile mapping")
-    verify_profile_workspace_service(reassigned, reassigned.owner_uid, workspace_b)
+    verify_profile_workspace_service(
+        reassigned, reassigned.owner_uid, workspace_b, allow_proc_inconclusive=True)
     require_peer_unchanged(initial_peer, "public A→B reassignment")
     profile_guest_ssh(
         reassigned, profile_workspace_export_absence_command(".profile-host-fixture"))
@@ -932,7 +1342,8 @@ def qualify_public_workspace_reassignment(
     require(mapping.get("workspace", {}).get("path") == str(workspace_b)
             and retained.workspace_path == workspace_b,
             "public up without --dir did not retain workspace B")
-    verify_profile_workspace_service(retained, retained.owner_uid, workspace_b)
+    verify_profile_workspace_service(
+        retained, retained.owner_uid, workspace_b, allow_proc_inconclusive=True)
     verify_profile_workspace_readback(
         retained, workspace_b_guest_file, workspace_b_token)
     profile_guest_ssh(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
@@ -1328,7 +1739,7 @@ def probe_service_namespace(instance, role: str, target_instance,
                             *, workspace_marker: tuple[str, str] | None = None,
                             peer_pid: int | None = None,
                             shared_runtime: tuple[pathlib.Path, str] | None = None,
-                            workspace_only: bool = False) -> None:
+                            workspace_only: bool = False) -> str | None:
     role_units = {"vm": instance.vm_unit, "metrics": instance.metrics_unit,
                   "proxy": instance.proxy_unit, "workspace": instance.workspace_unit}
     require(role in role_units, "unknown profile namespace probe role")
@@ -1383,34 +1794,40 @@ def probe_service_namespace(instance, role: str, target_instance,
             require(info is not None and stat.S_ISREG(info["mode"]),
                     "protected kernel-control witness identity is unavailable")
             control_witnesses.append([int(info["device"]), int(info["inode"])])
-        process_output = _invoke_profile_observer({
-            "operation": "process-namespace",
-            "target_pid": pid,
-            "peer_pid": peer_pid,
-            "runtime_identity": [int(runtime_executable_info["device"]),
-                                 int(runtime_executable_info["inode"])],
-            "host_identity": [int(host_witness_info["device"]),
-                              int(host_witness_info["inode"])],
-            "control_identities": control_witnesses,
-        })
+        process_started = time.monotonic()
+        try:
+            process_output = _invoke_profile_observer({
+                "operation": "process-namespace",
+                "target_pid": pid,
+                "peer_pid": peer_pid,
+                "runtime_identity": [int(runtime_executable_info["device"]),
+                                     int(runtime_executable_info["inode"])],
+                "host_identity": [int(host_witness_info["device"]),
+                                  int(host_witness_info["inode"])],
+                "control_identities": control_witnesses,
+            })
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            duration = max(0, round((time.monotonic() - process_started) * 1000))
+            record_proc_security("invalid", "process_observer_invocation_failed",
+                                 duration_ms=duration)
+            raise RuntimeError("same-owner workspace process observer failed") from error
         try:
             process_evidence = json.loads(process_output)
         except (TypeError, json.JSONDecodeError) as error:
+            duration = max(0, round((time.monotonic() - process_started) * 1000))
+            record_proc_security("invalid", "process_observer_response_malformed",
+                                 duration_ms=duration)
             raise RuntimeError("same-owner workspace process evidence is malformed") from error
-        require(type(process_evidence) is dict
-                 and process_evidence.get("peer_process_hidden") is True
-                 and process_evidence.get("peer_signal_blocked") is True
-                 and process_evidence.get("proc_parent_escape_blocked") is True
-                 and process_evidence.get("proc_magic_link_escape_blocked") is True
-                 and process_evidence.get("proc_write_controls_blocked")
-                 == list(PROFILE_PROC_WRITE_CONTROLS),
-                 "workspace process isolation or proc confinement probe failed")
+        duration = max(0, round((time.monotonic() - process_started) * 1000))
+        return verify_profile_process_namespace_evidence(
+            process_evidence, pid=pid, duration_ms=duration)
+    return None
 
 
 def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path,
                                     second_workspace: pathlib.Path,
                                     first_marker: tuple[str, str],
-                                    second_marker: tuple[str, str]) -> None:
+                                    second_marker: tuple[str, str]) -> str:
     require(first.name != second.name and first.vm_uid != second.vm_uid
             and first.proxy_uid != second.proxy_uid
             and first.workspace_uid is not None and second.workspace_uid is not None
@@ -1424,6 +1841,7 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
     runtime_manifest_bytes = SINGLETON_CI.protected_file_bytes(
         runtime_manifest, limit=1024 * 1024)
     runtime_manifest_digest = hashlib.sha256(runtime_manifest_bytes).hexdigest()
+    proc_checkpoint_unavailable = False
     for source, target, own_workspace, own_marker in (
             (first, second, first_workspace, first_marker),
             (second, first, second_workspace, second_marker)):
@@ -1435,10 +1853,12 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
                 shared_runtime=(runtime_manifest, runtime_manifest_digest))
         peer_workspace_state = SINGLETON_CI.service_state(target.workspace_unit)
         peer_workspace_pid = int(peer_workspace_state.get("MainPID", "0"))
-        probe_service_namespace(
+        proc_status = probe_service_namespace(
             source, "workspace", target,
             workspace_marker=(own_marker[0], own_marker[1]),
             peer_pid=peer_workspace_pid)
+        proc_checkpoint_unavailable = (proc_checkpoint_unavailable
+                                       or proc_status == "unavailable")
     first_identity = profile_metrics_identity(first)
     second_identity = profile_metrics_identity(second)
     require(first_identity[0] != second_identity[0],
@@ -1450,10 +1870,14 @@ def qualify_cross_profile_isolation(first, second, first_workspace: pathlib.Path
             and first_identity[0] not in {row.get("run_id") for row in second_history}
             and second_identity[0] not in {row.get("run_id") for row in first_history},
             "profile metrics history crossed its private service boundary")
+    proc_summary = ("FAIL (typed proc observation unavailable)"
+                    if PROFILE_PROC_SECURITY_FAILED or proc_checkpoint_unavailable
+                    else "PASS")
     print("profile_cross_isolation=PASS directions=both roles=vm,metrics,proxy,workspace "
-          "private_artifacts=14 metrics_history=isolated peer_process=hidden-and-unsignalable "
-          "proc_magic_links=confined proc_write_open=blocked same_sha_runtime=read-only",
+          "private_artifacts=14 metrics_history=isolated "
+          f"workspace_proc_dependent_probes={proc_summary} same_sha_runtime=read-only",
           flush=True)
+    return "unavailable" if proc_checkpoint_unavailable else "accepted"
 
 
 def cleanup_profile(owner_uid: int, sha: str, *, name: str = PROFILE_NAME, reporter=None,
@@ -1603,7 +2027,8 @@ def _invoke_profile_observer(request: dict[str, object], *, timeout: int = 20) -
 
 def profile_workspace_process_evidence(
         instance, workspace_path: pathlib.Path | str | None = None,
-        *, unit_name: str | None = None) -> dict[str, object]:
+        *, unit_name: str | None = None,
+        record_proc_status: bool = True) -> dict[str, object]:
     """Read bounded effective-unit and live-process evidence for the workspace service."""
     properties = (
         "Type,NotifyAccess,ActiveState,MainPID,ControlGroup,User,Group,RootDirectory,RootDirectoryStartOnly,"
@@ -1636,19 +2061,34 @@ def profile_workspace_process_evidence(
             workspace_path = mapping.get("workspace", {}).get("path")
         except (OSError, RuntimeError, TypeError, json.JSONDecodeError):
             workspace_path = None
-    process_output = _invoke_profile_observer({
-        "operation": "process-evidence",
-        "pid": int(pid_text),
-        "cgroup": unit.get("ControlGroup", ""),
-        "workspace": str(workspace_path or ""),
-    })
+    observer_started = time.monotonic()
+    try:
+        process_output = _invoke_profile_observer({
+            "operation": "process-evidence",
+            "pid": int(pid_text),
+            "cgroup": unit.get("ControlGroup", ""),
+            "workspace": str(workspace_path or ""),
+        })
+    except BaseException:
+        if record_proc_status:
+            record_proc_security("invalid", "observer_invocation_failed", duration_ms=max(
+                0, round((time.monotonic() - observer_started) * 1000)))
+        raise
     try:
         process = json.loads(process_output)
     except (TypeError, json.JSONDecodeError) as error:
+        if record_proc_status:
+            record_proc_security("invalid", "observer_response_malformed", duration_ms=max(
+                0, round((time.monotonic() - observer_started) * 1000)))
         raise RuntimeError("live workspace process evidence is malformed") from error
     if type(process) is not dict:
+        if record_proc_status:
+            record_proc_security("invalid", "observer_response_malformed", duration_ms=max(
+                0, round((time.monotonic() - observer_started) * 1000)))
         raise RuntimeError("live workspace process evidence is malformed")
-    return {"unit": unit, "process": process}
+    observer_duration_ms = max(0, round((time.monotonic() - observer_started) * 1000))
+    return {"unit": unit, "process": process,
+            "proc_observation_duration_ms": observer_duration_ms}
 
 
 def profile_workspace_socket_evidence(instance) -> dict[str, object]:
@@ -1738,7 +2178,8 @@ def select_profile_workspace_daemon(
 
 
 def verify_profile_workspace_service(
-        instance, owner_uid: int, workspace_path: pathlib.Path) -> dict[str, object]:
+        instance, owner_uid: int, workspace_path: pathlib.Path,
+        *, allow_proc_inconclusive: bool = False) -> dict[str, object]:
     unit_name = instance.workspace_unit
     evidence = profile_workspace_process_evidence(
         instance, workspace_path, unit_name=unit_name)
@@ -1838,8 +2279,6 @@ def verify_profile_workspace_service(
             and (limits[0] >= descriptor_target
                  or limits == [limits[1], limits[1]] and limits[1] < descriptor_target),
             f"live virtiofsd descriptor limit is invalid: {limits}; nr_open={nr_open}")
-    proc_exposure = verify_profile_workspace_proc_exposure(
-        daemon.get("proc_exposure"), pid=daemon.get("pid"))
     socket_metadata = profile_workspace_socket_evidence(instance)
     vm_gid = pwd.getpwnam(instance.vm_user).pw_gid
     verify_profile_workspace_socket_metadata(
@@ -1847,44 +2286,328 @@ def verify_profile_workspace_service(
         control_gid=grp.getgrnam("lm-vm-control").gr_gid)
     pid_file = socket_metadata.get("pid_file")
     require(pid_file is None, "FD-based workspace daemon unexpectedly created a PID sidecar")
+    proc_duration = evidence.get("proc_observation_duration_ms", 0)
+    if type(proc_duration) is not int or proc_duration < 0:
+        proc_duration = 0
+    raw_proc = daemon.get("proc_exposure")
+    try:
+        proc_exposure = verify_profile_workspace_proc_exposure(
+            raw_proc, pid=daemon.get("pid"),
+            allow_inconclusive=allow_proc_inconclusive)
+    except RuntimeError as error:
+        status = (error.status if isinstance(error, ProfileProcEvidenceError)
+                  else "invalid")
+        reason = (raw_proc.get("reason", "observer_evidence_invalid")
+                  if type(raw_proc) is dict else "observer_evidence_invalid")
+        record_proc_security(status, str(reason), duration_ms=proc_duration)
+        raise
+    proc_status = proc_exposure["status"]
+    record_proc_security(
+        proc_status, str(proc_exposure.get("reason", "unavailable")),
+        duration_ms=proc_duration, check="descriptor")
+    if proc_status == "unavailable":
+        print("profile_workspace_proc_exposure=FAIL status=unavailable "
+              f"reason={proc_exposure['reason']} "
+              f"accepted_candidates={proc_exposure['accepted_count']} "
+              f"observation_errors={proc_exposure['observation_error_count']}", flush=True)
     return {**evidence, "proc_exposure": proc_exposure,
             "socket_metadata": socket_metadata}
 
 
 def verify_profile_workspace_proc_exposure(
-        proc: object, *, pid: object) -> dict:
-    """Require a live bounded proc-FD handle in this daemon's exact PID table."""
-    require(type(proc) is dict,
-            f"live workspace proc exposure evidence is malformed: {proc}")
+        proc: object, *, pid: object,
+        allow_inconclusive: bool = False) -> dict:
+    """Reconcile all candidate accounting before considering typed uncertainty."""
+    def fail(message: str, status: str = "invalid") -> None:
+        raise ProfileProcEvidenceError(message, status=status)
+
+    envelope_fields = {
+        "status", "reason", "accepted_count", "rejected_count", "descriptor_views",
+        "descriptor_count", "candidate_count", "candidate_reports",
+        "candidate_reports_omitted", "observation_error_count", "violation_count",
+        "invalid_count", "rejection_counts",
+    }
+    if (type(proc) is not dict or set(proc) != envelope_fields
+            or type(proc.get("status")) is not str
+            or proc.get("status") not in PROFILE_OBSERVER.PROC_OBSERVATION_STATUSES
+            or type(proc.get("reason")) is not str
+            or re.fullmatch(r"[a-z0-9_]{1,64}", proc.get("reason", "")) is None):
+        fail("live workspace proc observation is malformed or unclassifiable")
+    status = proc["status"]
+    count_fields = ("accepted_count", "rejected_count", "candidate_count",
+                    "observation_error_count", "violation_count", "invalid_count",
+                    "candidate_reports_omitted")
+    if any(type(proc.get(field)) is not int or not 0 <= proc[field] <= 512
+           for field in count_fields):
+        fail("live workspace proc observation counts are malformed")
     views = proc.get("descriptor_views")
-    require(isinstance(views, list) and len(views) == 1 and type(views[0]) is dict
-            and views[0].get("filesystem") == "proc"
-            and views[0].get("process_pid") == pid
-            and type(views[0].get("descriptor")) is int
-            and type(views[0].get("entries")) is list
-            and all(type(number) is int and number >= 0
-                    for number in views[0].get("entries", []))
-            and len(views[0].get("entries", [])) <= 512
-            and views[0].get("entries") == sorted(set(views[0].get("entries", [])))
-            and views[0].get("descriptor") in views[0].get("entries", [])
-            and type(views[0].get("fdinfo_flags")) is int
-            and views[0].get("fdinfo_flags") & os.O_PATH != 0
-            and type(views[0].get("table_owner_tgid")) is int
-            and type(views[0].get("target_proc_view_tgid")) is int
-            and views[0].get("table_owner_tgid")
-            == views[0].get("target_proc_view_tgid")
-            and type(views[0].get("owner_pid_namespace")) is list
-            and len(views[0].get("owner_pid_namespace", [])) == 2
-            and all(type(number) is int and number >= 0
-                    for number in views[0].get("owner_pid_namespace", []))
-            and views[0].get("owner_pid_namespace", [0, 0])[1] > 0
-            and views[0].get("owner_pid_namespace")
-            == views[0].get("target_pid_namespace")
-            and type(views[0].get("mount_id")) is int
-             and views[0].get("mount_id") > 0
-             and type(views[0].get("read_only")) is bool,
-            f"live workspace proc descriptor is not a bounded self-member FD directory: {proc}")
-    return proc
+    reports = proc.get("candidate_reports")
+    rejection_counts = proc.get("rejection_counts")
+    if (type(views) is not list or len(views) > PROFILE_OBSERVER.MAX_PROC_ACCEPTED_VIEWS
+            or type(reports) is not list
+            or len(reports) > PROFILE_OBSERVER.MAX_PROC_CANDIDATE_REPORTS
+            or type(rejection_counts) is not dict or len(rejection_counts) > 64):
+        fail("live workspace proc candidate attribution is malformed")
+    for code, count in rejection_counts.items():
+        if (type(code) is not str or type(count) is not int or not 1 <= count <= 512):
+            fail("live workspace proc rejection counts are malformed")
+    if (proc["candidate_reports_omitted"] != 0
+            or len(reports) != proc["candidate_count"]):
+        fail("live workspace proc candidate reports are truncated")
+
+    descriptor_count = proc.get("descriptor_count")
+    if descriptor_count is not None and (
+            type(descriptor_count) is not int or not 0 <= descriptor_count <= 512):
+        fail("live workspace proc descriptor count is malformed")
+
+    # Listing-level errors have no descriptor set to attribute. Their typed
+    # reason and all aggregate counters must still agree exactly.
+    if descriptor_count is None or descriptor_count == 0:
+        reason_outcome = PROFILE_OBSERVER.PROC_LISTING_REASON_OUTCOMES.get(proc["reason"])
+        expected_count = {
+            "accepted_count": 0, "candidate_count": 0, "descriptor_views": [],
+            "candidate_reports": [], "candidate_reports_omitted": 0,
+            "violation_count": 0,
+        }
+        if any(proc.get(key) != value for key, value in expected_count.items()):
+            fail("proc listing failure contains contradictory candidate data")
+        if reason_outcome != status or rejection_counts != {proc["reason"]: 1}:
+            fail("proc listing failure reason and status disagree")
+        if status == "unavailable":
+            consistent = (descriptor_count is None and proc["rejected_count"] == 0
+                          and proc["observation_error_count"] == 1
+                          and proc["invalid_count"] == 0
+                          and proc["reason"] in
+                          PROFILE_OBSERVER.PROC_GENUINE_OBSERVATION_UNAVAILABLE_REASONS)
+        elif status == "rejected":
+            consistent = (descriptor_count == 0 and proc["rejected_count"] == 1
+                          and proc["observation_error_count"] == 0
+                          and proc["invalid_count"] == 0)
+        else:
+            consistent = (descriptor_count is None and proc["rejected_count"] == 0
+                          and proc["observation_error_count"] == 0
+                          and proc["invalid_count"] == 1)
+        if not consistent:
+            fail("proc listing failure counters are inconsistent")
+        if status == "unavailable" and allow_inconclusive:
+            return proc
+        fail(f"proc listing {status}: {proc['reason']}", status)
+
+    if descriptor_count < 1 or proc["candidate_count"] != descriptor_count:
+        fail("live workspace proc descriptor and candidate totals disagree")
+
+    report_outcomes = {key: 0 for key in
+                       ("accepted", "rejected", "unavailable", "violation", "invalid")}
+    recomputed_rejections: dict[str, int] = {}
+    report_descriptors: list[int] = []
+    for report in reports:
+        if (type(report) is not dict or set(report) != {"descriptor", "outcome", "reasons"}
+                or type(report.get("descriptor")) is not int
+                or not 0 <= report["descriptor"] < 2**31
+                or type(report.get("outcome")) is not str
+                or report.get("outcome") not in report_outcomes
+                or type(report.get("reasons")) is not list
+                or len(report["reasons"]) != 1):
+            fail("live workspace proc candidate attribution is unclassifiable")
+        reason = report["reasons"][0]
+        if (type(reason) is not str
+                or PROFILE_OBSERVER.PROC_CANDIDATE_REASON_OUTCOMES.get(reason)
+                != report["outcome"]):
+            fail("live workspace proc candidate reason contradicts its outcome")
+        report_descriptors.append(report["descriptor"])
+        report_outcomes[report["outcome"]] += 1
+        if report["outcome"] != "accepted":
+            recomputed_rejections[reason] = recomputed_rejections.get(reason, 0) + 1
+    # Descriptor numbers are not necessarily contiguous; uniqueness, sorted
+    # order, report count, and exact reason totals prove complete accounting.
+    if (report_descriptors != sorted(report_descriptors)
+            or len(set(report_descriptors)) != descriptor_count
+            or rejection_counts != dict(sorted(recomputed_rejections.items()))):
+        fail("live workspace proc candidate accounting is incomplete")
+
+    accepted_count = report_outcomes["accepted"]
+    if (proc["accepted_count"] != accepted_count
+            or proc["rejected_count"] != report_outcomes["rejected"]
+            or proc["observation_error_count"] != report_outcomes["unavailable"]
+            or proc["violation_count"] != report_outcomes["violation"]
+            or proc["invalid_count"] != report_outcomes["invalid"]):
+        fail("live workspace proc aggregate counters contradict candidate reports")
+
+    def valid_view(view: object) -> bool:
+        view_fields = {
+            "filesystem", "process_pid", "descriptor", "entries", "fdinfo_flags",
+            "mount_id", "read_only", "table_owner_tgid", "target_proc_view_tgid",
+            "owner_pid_namespace", "target_pid_namespace",
+        }
+        return (type(view) is dict and set(view) == view_fields
+                and view.get("filesystem") == "proc"
+                and type(view.get("process_pid")) is int and view.get("process_pid") == pid
+                and 1 < view.get("process_pid", 0) < 2**31
+                and type(view.get("descriptor")) is int
+                and type(view.get("entries")) is list
+                and all(type(number) is int and 0 <= number < 2**31
+                        for number in view.get("entries", []))
+                and len(view.get("entries", [])) <= PROFILE_OBSERVER.MAX_PROC_FDS
+                and view.get("entries") == sorted(set(view.get("entries", [])))
+                and view.get("descriptor") in view.get("entries", [])
+                and type(view.get("fdinfo_flags")) is int
+                and 0 <= view.get("fdinfo_flags", -1) < 2**32
+                and view.get("fdinfo_flags") & os.O_PATH != 0
+                and type(view.get("table_owner_tgid")) is int
+                and 0 < view.get("table_owner_tgid", 0) < 2**31
+                and type(view.get("target_proc_view_tgid")) is int
+                and 0 < view.get("target_proc_view_tgid", 0) < 2**31
+                and view.get("table_owner_tgid") == view.get("target_proc_view_tgid")
+                and type(view.get("owner_pid_namespace")) is list
+                and len(view.get("owner_pid_namespace", [])) == 2
+                and all(type(number) is int and number >= 0
+                        for number in view.get("owner_pid_namespace", []))
+                and view.get("owner_pid_namespace", [0, 0])[1] > 0
+                and view.get("owner_pid_namespace") == view.get("target_pid_namespace")
+                and type(view.get("target_pid_namespace")) is list
+                and type(view.get("mount_id")) is int and view["mount_id"] > 0
+                and (type(view.get("read_only")) is bool or view.get("read_only") is None))
+
+    expected_view_descriptors = [
+        report["descriptor"] for report in reports if report["outcome"] == "accepted"
+    ][:PROFILE_OBSERVER.MAX_PROC_ACCEPTED_VIEWS]
+    if ([view.get("descriptor") if type(view) is dict else None for view in views]
+            != expected_view_descriptors or any(not valid_view(view) for view in views)):
+        fail("live workspace proc descriptor views contradict candidate reports")
+
+    if proc["violation_count"]:
+        expected_status, expected_reason = "violation", "observed_candidate_mismatch"
+    elif proc["invalid_count"]:
+        expected_status, expected_reason = "invalid", "candidate_evidence_invalid"
+    elif accepted_count > 1:
+        expected_status, expected_reason = "ambiguous", "multiple_qualifying_views"
+    elif proc["observation_error_count"]:
+        expected_status, expected_reason = "unavailable", "candidate_observation_incomplete"
+    elif accepted_count == 1:
+        expected_status, expected_reason = "accepted", "qualified"
+    else:
+        expected_status, expected_reason = "rejected", "no_qualifying_view"
+    if (status, proc["reason"]) != (expected_status, expected_reason):
+        fail("live workspace proc status contradicts its candidate evidence")
+    if status == "accepted":
+        return proc
+    if status == "unavailable" and allow_inconclusive:
+        # Every numeric descriptor was reported and at least one genuine OS
+        # observation failure is explicitly present; no conflicting evidence
+        # or omitted report can authorize continuation.
+        if not any(
+                report["outcome"] == "unavailable"
+                and report["reasons"][0] in
+                PROFILE_OBSERVER.PROC_GENUINE_OBSERVATION_UNAVAILABLE_REASONS
+                for report in reports):
+            fail("proc unavailable result has no genuine OS observation error")
+        return proc
+    if status == "unavailable":
+        fail("required proc observer result is unavailable/inconclusive", status)
+    if status == "rejected":
+        fail("proc observer qualification predicate rejected all candidates", status)
+    if status == "ambiguous":
+        fail("multiple qualifying proc descriptor views were observed", status)
+    if status == "violation":
+        fail(f"proc observer observed a security mismatch: {proc['reason']}", status)
+    fail(f"proc observer evidence is invalid: {proc['reason']}", "invalid")
+
+
+def verify_profile_process_namespace_evidence(
+        evidence: object, *, pid: int, duration_ms: int = 0) -> str:
+    """Record a later process-probe outcome and continue only on typed uncertainty."""
+    fields = {"proc_observation", "process_probe_status", "process_probe_reason",
+              "process_probe"}
+
+    def malformed(reason: str = "process_namespace_evidence_malformed") -> None:
+        record_proc_security("invalid", reason, duration_ms=duration_ms)
+        raise RuntimeError("same-owner workspace process evidence is malformed")
+
+    if type(evidence) is not dict or set(evidence) != fields:
+        malformed()
+    probe_status = evidence.get("process_probe_status")
+    probe_reason = evidence.get("process_probe_reason")
+    probe = evidence.get("process_probe")
+    if (type(probe_status) is not str or type(probe_reason) is not str
+            or re.fullmatch(r"[a-z0-9_]{1,64}", probe_reason) is None
+            or probe_status not in ("not_run", "accepted", "unavailable", "rejected",
+                                    "violation", "invalid")):
+        malformed()
+    if probe_status == "not_run":
+        if probe_reason != "not_run" or probe is not None:
+            malformed()
+    elif probe_status == "accepted":
+        if (probe_reason != "qualified" or type(probe) is not dict
+                or PROFILE_OBSERVER.PROC_PROCESS_PROBE_REASON_OUTCOMES.get(probe_reason)
+                != "accepted"):
+            malformed()
+    else:
+        if (probe is not None
+                or PROFILE_OBSERVER.PROC_PROCESS_PROBE_REASON_OUTCOMES.get(probe_reason)
+                != probe_status):
+            malformed()
+        if (probe_status == "unavailable"
+                and probe_reason not in
+                PROFILE_OBSERVER.PROC_GENUINE_OBSERVATION_UNAVAILABLE_REASONS):
+            malformed("process_probe_unavailability_reason_unclassified")
+
+    try:
+        proc_observation = verify_profile_workspace_proc_exposure(
+            evidence.get("proc_observation"), pid=pid, allow_inconclusive=True)
+    except ProfileProcEvidenceError as error:
+        raw_reason = (evidence.get("proc_observation", {}).get("reason", error.status)
+                      if type(evidence.get("proc_observation")) is dict else error.status)
+        record_proc_security(error.status, str(raw_reason), duration_ms=duration_ms)
+        raise
+
+    proc_status = proc_observation["status"]
+    if proc_status == "unavailable":
+        if probe_status != "not_run":
+            malformed("process_probe_ran_without_a_qualified_proc_handle")
+        record_proc_security("unavailable", str(proc_observation["reason"]),
+                             duration_ms=duration_ms)
+        return "unavailable"
+    if probe_status == "not_run":
+        malformed("qualified_proc_handle_has_no_process_probe_result")
+    if probe_status == "unavailable":
+        record_proc_security("unavailable", probe_reason, duration_ms=duration_ms)
+        return "unavailable"
+    if probe_status in ("rejected", "violation", "invalid"):
+        record_proc_security(probe_status, probe_reason, duration_ms=duration_ms)
+        raise RuntimeError(f"workspace process security probe {probe_status}: {probe_reason}")
+
+    expected_probe_fields = {
+        "peer_process_hidden", "peer_signal_blocked", "proc_parent_escape_blocked",
+        "proc_magic_link_escape_blocked", "proc_write_controls_blocked",
+    }
+    if set(probe) != expected_probe_fields:
+        malformed()
+    boolean_reasons = (
+        ("peer_process_hidden", "peer_process_not_hidden"),
+        ("peer_signal_blocked", "peer_signal_permitted"),
+        ("proc_parent_escape_blocked", "proc_parent_escape_exposed"),
+        ("proc_magic_link_escape_blocked", "proc_magic_link_escape_exposed"),
+    )
+    for field, violation_reason in boolean_reasons:
+        value = probe.get(field)
+        if type(value) is not bool:
+            malformed()
+        if not value:
+            record_proc_security("violation", violation_reason, duration_ms=duration_ms)
+            raise RuntimeError(f"workspace process security violation: {violation_reason}")
+    controls = probe.get("proc_write_controls_blocked")
+    if (type(controls) is not list
+            or any(type(item) is not str or item not in PROFILE_PROC_WRITE_CONTROLS
+                   for item in controls)
+            or len(set(controls)) != len(controls)):
+        malformed()
+    if controls != list(PROFILE_PROC_WRITE_CONTROLS):
+        record_proc_security("violation", "proc_write_control_assertion_failed",
+                             duration_ms=duration_ms)
+        raise RuntimeError("workspace process security violation: kernel control writable")
+    record_proc_security("accepted", "qualified", duration_ms=duration_ms,
+                         check="namespace")
+    return "accepted"
 
 
 def prepare_profile_workspace_for_unit_only(instance, workspace: pathlib.Path,
@@ -3046,6 +3769,28 @@ def _append_captured_command_diagnostic(lines: list[str], label: str,
         lines.append(f"--- {label} argv={command} unavailable={type(error).__name__} ---")
 
 
+def _write_profile_diagnostic_artifact(artifact: pathlib.Path, payload: bytes) -> None:
+    """Create one exclusive diagnostic artifact, retaining an earlier copy."""
+    try:
+        fd = os.open(artifact, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        print("profile_diagnostics_artifact=retained first artifact", flush=True)
+        return
+    try:
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise OSError("diagnostic artifact write made no progress")
+            view = view[count:]
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(f"profile_diagnostics_artifact=created bytes={len(payload)}", flush=True)
+
+
 def report_profile_startup_diagnostics(failure: BaseException | None = None) -> None:
     """Capture fixed, bounded, redacted profile evidence before cleanup."""
     failure_snapshots = _qualification_failure_snapshots(failure)
@@ -3170,7 +3915,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
 
             try:
                 evidence = profile_workspace_process_evidence(
-                    instance, unit_name=diagnostic_workspace_unit)
+                    instance, unit_name=diagnostic_workspace_unit,
+                    record_proc_status=False)
                 lines.append("--- profile-workspace-process-evidence ---")
                 lines.append(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -3212,27 +3958,14 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         return
     artifact = pathlib.Path(runner_temp) / PROFILE_DIAGNOSTIC_NAME
     try:
-        fd = os.open(artifact, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     0o600)
-        try:
-            view = memoryview(payload)
-            while view:
-                count = os.write(fd, view)
-                if count <= 0:
-                    raise OSError("diagnostic artifact write made no progress")
-                view = view[count:]
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        print(f"profile_diagnostics_artifact=created bytes={len(payload)}", flush=True)
+        _write_profile_diagnostic_artifact(artifact, payload)
     except (OSError, ValueError) as error:
         print(f"profile_diagnostics_artifact=unavailable ({type(error).__name__})", flush=True)
 
 
 def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, env: dict[str, str]) -> None:
     """Two generated production services, no QEMU and no substitute FUSE backend."""
-    global PROFILE_QUALIFICATION_PHASE
+    global PROFILE_QUALIFICATION_PHASE, PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
     owner_uid = os.getuid()
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_peer_install"
     run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
@@ -3264,8 +3997,11 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
     markers = [create_workspace_marker(path, name=instance.name, owner_uid=owner_uid)
                for instance, path in ((first, workspace), (peer, peer_workspace))]
     for index, (instance, target) in enumerate(((first, peer), (peer, first))):
-        probe_service_namespace(instance, "workspace", target, workspace_marker=markers[index],
-                                peer_pid=daemons[1-index]["pid"], workspace_only=True)
+        proc_status = probe_service_namespace(
+            instance, "workspace", target, workspace_marker=markers[index],
+            peer_pid=daemons[1-index]["pid"], workspace_only=True)
+        require(proc_status == "accepted",
+                "workspace-services-only process security probes must complete without uncertainty")
 
     # Exercise the unchanged-assignment failed-start barrier, not a synthetic
     # supervisor. The next preparation must prove the old cgroup empty before
@@ -3301,6 +4037,7 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
     require((workspace / markers[0][0]).read_text() == markers[0][1]
             and (peer_workspace / markers[1][0]).read_text() == markers[1][1],
             "restart or reassignment modified an old/peer host workspace")
+    shutdown_started = time.monotonic()
     for instance, path in ((reassigned, replacement), (peer, peer_workspace)):
         cleanup_profile(owner_uid, sha, name=instance.name)
         # Reuse the production restart barrier for strict inactive/MainPID0,
@@ -3309,6 +4046,10 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
         require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState") == "inactive"
                 and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None,
                 "workspace-only cleanup left an active service or socket")
+    PROFILE_VERIFIED_SHUTDOWN_DURATION_MS = max(
+        0, round((time.monotonic() - shutdown_started) * 1000))
+    require(finalize_proc_security("workspace-services-only"),
+            "workspace-services proc security checks were incomplete or did not pass")
     print("named_profile_workspace_services_qualification=PASS production_services=2 "
           "qemu_started=false guest_requests=false peer_denial=true proc_parent_escape=blocked "
           "proc_magic_links=confined proc_write_open=blocked "
@@ -3317,6 +4058,8 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
 
 def qualification(*, service_only: bool = False) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    global PROFILE_JOB_MODE
+    PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
     if not service_only:
         assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
@@ -3374,48 +4117,146 @@ def qualification(*, service_only: bool = False) -> None:
     capture_profile_journal_cursor()
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CANDIDATE_INSTALL.value
     candidate_timer = STAGE_REPORTING.StageTimer()
-    with candidate_timer.timed_stage(Stage.PROFILE_CANDIDATE_INSTALL):
-        SINGLETON_CI.install_pinned_candidate(
-            sha, timeout=180, workspace_services_only=service_only,
-            command_runner=lambda argv, **options: run(
-                argv, reporter=candidate_timer, stage=Stage.PROFILE_CANDIDATE_INSTALL,
-                progress_interval=15, capture_diagnostics=True, **options))
-        candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
-        require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
-                and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
-                and stat.S_IMODE(candidate_info["mode"]) == 0o755,
-                "owner candidate installer did not publish the protected pinned runtime")
-        print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}", flush=True)
+    with profile_acceptance_stage("candidate_install", report_timing=False):
+        with candidate_timer.timed_stage(Stage.PROFILE_CANDIDATE_INSTALL):
+            SINGLETON_CI.install_pinned_candidate(
+                sha, timeout=180, workspace_services_only=service_only,
+                command_runner=lambda argv, **options: run(
+                    argv, reporter=candidate_timer, stage=Stage.PROFILE_CANDIDATE_INSTALL,
+                    progress_interval=15, capture_diagnostics=True, **options))
+            candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
+            require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
+                    and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
+                    and stat.S_IMODE(candidate_info["mode"]) == 0o755,
+                    "owner candidate installer did not publish the protected pinned runtime")
+            print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}", flush=True)
 
     # Enroll the owner and install fixed host prerequisites through the same
     # production installer used by the singleton acceptance path. This job has
     # its own fresh runner, so it cannot rely on the default-instance job.
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_HOST_ENROLLMENT.value
-    timed_run(Stage.PROFILE_HOST_ENROLLMENT,
-              ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install"),
-               "--prepare-profile-host", "--owner", owner.pw_name],
-              timeout=300, capture_diagnostics=True)
-    verify_profile_host_preparation()
-    assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
-    print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
+    with profile_acceptance_stage("host_enrollment", report_timing=False):
+        timed_run(Stage.PROFILE_HOST_ENROLLMENT,
+                  ["/usr/bin/sudo", "-n", str(candidate / "tools/vm-system-install"),
+                   "--prepare-profile-host", "--owner", owner.pw_name],
+                  timeout=300, capture_diagnostics=True)
+        verify_profile_host_preparation()
+        assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+        print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
     # sudo initializes supplementary groups from the newly enrolled account.
     # Run the entire remaining qualification (including Python GID fixtures) in
     # that real owner credential context, not just individual owner commands.
     preserve_environment = "GITHUB_SHA,RUNNER_TEMP,LM_CI_SOURCE_HEAD_SHA"
-    enrolled_mode = _enrolled_qualification_mode(service_only=service_only)
-    run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
-         f"--preserve-env={preserve_environment}",
-         "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
-         *enrolled_mode],
-        timeout=1800)
+    with tempfile.TemporaryDirectory(
+            prefix="lm-profile-stage-report-", dir=os.environ.get("RUNNER_TEMP")) as raw_report_dir:
+        stage_report_path = pathlib.Path(raw_report_dir) / "profile-stage-report.json"
+        enrolled_mode = _enrolled_qualification_mode(
+            service_only=service_only, stage_report_path=stage_report_path)
+        with gha_group("Enrolled workspace/profile qualification"):
+            result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
+                          f"--preserve-env={preserve_environment}",
+                          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
+                          *enrolled_mode], timeout=1800, check=False,
+                         capture_diagnostics=True)
+        try:
+            _merge_stage_report(stage_report_path)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            record_profile_stage(
+                "workspace_services" if service_only else "profile_functional",
+                "PASS" if result.returncode == 0 else "FAIL",
+                reason=(f"qualification returned {result.returncode}; stage details unavailable "
+                        f"({type(error).__name__})"),
+                duration_ms=None)
+            if "proc_security" not in PROFILE_SUMMARY_STAGES:
+                record_profile_stage(
+                    "proc_security", "NOT RUN",
+                    reason="proc security outcome unavailable because the enrolled stage report could not be read",
+                    duration_ms=None)
+            print(f"profile_stage_report=unavailable ({type(error).__name__})",
+                  file=sys.stderr, flush=True)
+        require(result.returncode == 0,
+                f"enrolled profile qualification returned {result.returncode}")
 
 
-def _enrolled_qualification_mode(*, service_only: bool) -> list[str]:
-    return ["--enrolled-workspace-services"] if service_only else ["--enrolled-profile"]
+def _enrolled_qualification_mode(
+        *, service_only: bool, stage_report_path: pathlib.Path) -> list[str]:
+    mode = "--enrolled-workspace-services" if service_only else "--enrolled-profile"
+    return [mode, "--stage-report", str(stage_report_path)]
+
+
+def shutdown_profile_qualification(
+        instance, peer_instance, workspace_marker: pathlib.Path, workspace_token: str,
+        mapping_path: pathlib.Path, env: dict[str, str]) -> None:
+    """Stop both exact fixtures and verify retained persistent state before reporting."""
+    global PROFILE_STARTED, PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
+    verified_shutdown_started = time.monotonic()
+    timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
+              [str(REPO / "lab"), "vm", "profile", "down", PROFILE_PEER_NAME],
+              timeout=90, env=env,
+              progress=_profile_shutdown_progress(peer_instance))
+    peer_states = [SINGLETON_CI.service_state(unit).get("ActiveState")
+                   for unit in (peer_instance.vm_unit, peer_instance.proxy_unit,
+                                peer_instance.workspace_unit, peer_instance.metrics_unit)]
+    require(all(state in ("inactive", "failed") for state in peer_states),
+            f"peer profile did not stop independently: {peer_states}")
+    require(SINGLETON_CI.service_state(instance.vm_unit).get("ActiveState") == "active",
+            "stopping the peer profile affected the first profile VM")
+    profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
+    print("profile_peer_down=PASS primary_vm_remained_active=true persistent_state=retained",
+          flush=True)
+
+    timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
+              [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+              timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+    states = [SINGLETON_CI.service_state(unit).get("ActiveState")
+              for unit in (instance.vm_unit, instance.proxy_unit,
+                           instance.workspace_unit, instance.metrics_unit)]
+    require(all(state in ("inactive", "failed") for state in states),
+            f"profile services did not stop cleanly: {states}")
+    persistent_files = (instance.disk, instance.seed, mapping_path)
+    for path in persistent_files:
+        info = SINGLETON_CI.protected_path_lstat(path)
+        require(info is not None and stat.S_ISREG(info["mode"]),
+                f"profile down removed or changed persistent file: {path.name}")
+    require(SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
+            "profile proxy port marker remained after down")
+    require(SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+            and SINGLETON_CI.protected_path_lstat(
+                pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
+            and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
+            and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None,
+            "profile workspace socket/pid or QMP socket remained after down")
+    require(workspace_marker.read_text(encoding="ascii")
+            == "guest-workspace-" + workspace_token,
+            "profile down changed the assigned host workspace")
+    PROFILE_VERIFIED_SHUTDOWN_DURATION_MS = max(
+        0, round((time.monotonic() - verified_shutdown_started) * 1000))
+    PROFILE_STARTED = False
+    print("profile_down=PASS all_units_stopped=true persistent_disk_seed_workspace=retained",
+          flush=True)
+
+
+def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
+    """Report functional completion after shutdown; security uncertainty still fails."""
+    record_profile_stage(
+        "profile_functional", "PASS",
+        reason="install, production readiness, guest, persistence, isolation, and shutdown passed",
+        duration_ms=max(0, round((time.monotonic() - profile_functional_started) * 1000)))
+    finalize_proc_security("named-profile")
+    print("named_profile_functional_acceptance=PASS security_observer="
+          f"{'FAIL' if PROFILE_PROC_SECURITY_FAILED else 'PASS'}", flush=True)
+    if PROFILE_PROC_SECURITY_FAILED:
+        print("named_profile_kvm_qualification=FAIL "
+              "functional_acceptance=PASS security_acceptance=FAIL",
+              file=sys.stderr, flush=True)
+        raise RuntimeError("required workspace proc security observer did not pass")
+    print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
+          "ssh/tui/forced-stop-restart/down kvm=real")
 
 
 def qualification_enrolled(*, service_only: bool = False) -> None:
     global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    global PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
     sha = os.environ["GITHUB_SHA"]
     owner_uid = os.getuid()
     owner = pwd.getpwuid(owner_uid)
@@ -3544,7 +4385,8 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                       ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
                        instance.workspace_unit], timeout=60, capture_diagnostics=True)
             standalone_evidence = verify_profile_workspace_service(
-                instance, owner_uid, workspace)
+                instance, owner_uid, workspace,
+                allow_proc_inconclusive=not service_only)
             print("profile_workspace_unit_only_process=" + json.dumps(
                 standalone_evidence["process"], sort_keys=True,
                 separators=(",", ":")), flush=True)
@@ -3553,10 +4395,15 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 separators=(",", ":")), flush=True)
 
         standalone_evidence = None
-        production_workspace_attempt()
+        with profile_acceptance_stage("workspace_unit", report_timing=False):
+            production_workspace_attempt()
         if service_only:
-            qualify_workspace_services_only(instance, workspace, sha, env)
+            with profile_acceptance_stage("workspace_services"):
+                qualify_workspace_services_only(instance, workspace, sha, env)
             PROFILE_STARTED = False
+            record_profile_stage(
+                "cleanup", "PASS", reason="workspace-service fixtures stopped and verified",
+                duration_ms=PROFILE_VERIFIED_SHUTDOWN_DURATION_MS)
             return
         qemu_still_stopped = SINGLETON_CI.service_state(instance.vm_unit)
         require(qemu_still_stopped.get("ActiveState") in ("inactive", "failed")
@@ -3576,34 +4423,41 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
         # Now exercise the normal owner command, which starts workspace first,
         # verifies the live daemon, and only then starts QEMU.
+        profile_functional_started = time.monotonic()
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_VM_START_READINESS.value
         startup_timer = STAGE_REPORTING.StageTimer()
-        with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
-            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
-                 "--dir", str(workspace)],
-                 timeout=1050, env=env, reporter=startup_timer,
-                 stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
-                 capture_diagnostics=True,
-                 progress=_profile_startup_progress(instance))
-        mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
-        require(mapping.get("workspace", {}).get("path") == str(workspace),
-                "profile did not commit its exact requested workspace assignment")
-        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
-        timed_run(Stage.PROFILE_STATUS,
-                  [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
-                  timeout=30, env=env)
-        workspace_service_evidence = verify_profile_workspace_service(instance, owner_uid, workspace)
-        print("profile_workspace_process=" + json.dumps(
-            workspace_service_evidence["process"], sort_keys=True,
-            separators=(",", ":")), flush=True)
-        print("profile_workspace_socket=" + json.dumps(
-            workspace_service_evidence["socket_metadata"], sort_keys=True,
-            separators=(",", ":")), flush=True)
-        proc_view = workspace_service_evidence["proc_exposure"]
-        read_only = "true" if proc_view["descriptor_views"][0]["read_only"] else "false"
-        print("profile_workspace_proc_exposure=PASS native_fd_directory=true "
-              "descriptor_identity=true bounded_numeric_fd_entries=true detached_mount=true "
-              f"mount_read_only={read_only} namespace_bound=true", flush=True)
+        with profile_acceptance_stage("profile_vm_start", report_timing=False):
+            with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
+                run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
+                     "--dir", str(workspace)],
+                     timeout=1050, env=env, reporter=startup_timer,
+                     stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
+                     capture_diagnostics=True,
+                     progress=_profile_startup_progress(instance))
+            mapping = json.loads(
+                SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+            require(mapping.get("workspace", {}).get("path") == str(workspace),
+                    "profile did not commit its exact requested workspace assignment")
+            _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+            timed_run(Stage.PROFILE_STATUS,
+                      [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
+                      timeout=30, env=env)
+            workspace_service_evidence = verify_profile_workspace_service(
+                instance, owner_uid, workspace, allow_proc_inconclusive=True)
+            print("profile_workspace_process=" + json.dumps(
+                workspace_service_evidence["process"], sort_keys=True,
+                separators=(",", ":")), flush=True)
+            print("profile_workspace_socket=" + json.dumps(
+                workspace_service_evidence["socket_metadata"], sort_keys=True,
+                separators=(",", ":")), flush=True)
+            proc_view = workspace_service_evidence["proc_exposure"]
+            if proc_view["status"] == "accepted":
+                read_only = ("unobserved" if proc_view["descriptor_views"][0]["read_only"] is None
+                             else "true" if proc_view["descriptor_views"][0]["read_only"]
+                             else "false")
+                print("profile_workspace_proc_exposure=PASS native_fd_directory=true "
+                      "descriptor_identity=true bounded_numeric_fd_entries=true detached_mount=true "
+                      f"mount_read_only={read_only} namespace_bound=true", flush=True)
         print("profile_workspace_service=PASS effective_unit=true process_identity=true "
               "unit_minimal_root=true daemon_workspace_root=true namespace=true",
               flush=True)
@@ -3706,7 +4560,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 "peer profile did not commit its exact workspace assignment")
         verify_profile_network(peer_instance)
         peer_workspace_evidence = verify_profile_workspace_service(
-            peer_instance, owner_uid, peer_workspace)
+            peer_instance, owner_uid, peer_workspace, allow_proc_inconclusive=True)
         require(peer_workspace_evidence["unit"].get("ActiveState") == "active",
                 "peer profile workspace process did not reach its active installed unit")
 
@@ -3759,84 +4613,74 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                     f"workspace isolation marker cleanup failed for "
                     f"{len(marker_cleanup_errors)} exact fixture(s)") from marker_cleanup_errors[0]
 
-        timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
-                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_PEER_NAME],
-                  timeout=90, env=env,
-                  progress=_profile_shutdown_progress(peer_instance))
-        peer_states = [SINGLETON_CI.service_state(unit).get("ActiveState")
-                       for unit in (peer_instance.vm_unit, peer_instance.proxy_unit,
-                                    peer_instance.workspace_unit, peer_instance.metrics_unit)]
-        require(all(state in ("inactive", "failed") for state in peer_states),
-                f"peer profile did not stop independently: {peer_states}")
-        require(SINGLETON_CI.service_state(instance.vm_unit).get("ActiveState") == "active",
-                "stopping the peer profile affected the first profile VM")
-        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command())
-        print("profile_peer_down=PASS primary_vm_remained_active=true persistent_state=retained",
-              flush=True)
+        shutdown_profile_qualification(
+            instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
 
-        timed_run(Stage.PROFILE_GRACEFUL_SHUTDOWN,
-                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-                  timeout=90, env=env, progress=_profile_shutdown_progress(instance))
-
-        states = []
-        for unit in (instance.vm_unit, instance.proxy_unit,
-                     instance.workspace_unit, instance.metrics_unit):
-            states.append(SINGLETON_CI.service_state(unit).get("ActiveState"))
-        require(all(state in ("inactive", "failed") for state in states),
-                f"profile services did not stop cleanly: {states}")
-        persistent_files = (instance.disk, instance.seed, mapping_path)
-        for path in persistent_files:
-            info = SINGLETON_CI.protected_path_lstat(path)
-            require(info is not None and stat.S_ISREG(info["mode"]),
-                    f"profile down removed or changed persistent file: {path.name}")
-        require(SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
-                "profile proxy port marker remained after down")
-        require(SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
-                and SINGLETON_CI.protected_path_lstat(
-                    pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
-                and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
-                and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None,
-                "profile workspace socket/pid or QMP socket remained after down")
-        require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
-                "profile down changed the assigned host workspace")
-        PROFILE_STARTED = False
-        print("profile_down=PASS all_units_stopped=true persistent_disk_seed_workspace=retained", flush=True)
-
-    print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
-          "ssh/tui/forced-stop-restart/down kvm=real")
+    finish_profile_functional_acceptance(profile_functional_started)
 
 
 def main() -> int:
+    global PROFILE_JOB_MODE, PROFILE_STAGE_REPORT_PATH
     sha = os.environ.get("GITHUB_SHA", "")
     if not SHA_RE.fullmatch(sha):
         print("profile qualification requires GITHUB_SHA", file=sys.stderr)
         return 2
     if sys.argv[1:] == ["--cleanup"]:
         failures = []
+        cleanup_started = time.monotonic()
         try:
             cleanup_timer = STAGE_REPORTING.StageTimer()
-            for name in PROFILE_QUALIFICATION_NAMES:
-                try:
-                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                        cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
-                except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
-                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                    failures.append(f"{name}:{type(error).__name__}:{detail}")
+            with gha_group("Disposable profile cleanup"):
+                for name in PROFILE_QUALIFICATION_NAMES:
+                    try:
+                        with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                            cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
+                    except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
+                        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                        failures.append(f"{name}:{type(error).__name__}:{detail}")
             if failures:
                 raise RuntimeError("; ".join(failures))
+            record_profile_stage(
+                "cleanup", "PASS", reason="final cleanup confirmed stopped services",
+                duration_ms=max(0, round((time.monotonic() - cleanup_started) * 1000)))
+            write_profile_step_summary(fallback=True)
             return 0
         except BaseException as error:  # noqa: BLE001 - cleanup is an explicit hosted gate
+            record_profile_stage(
+                "cleanup", "FAIL", reason=f"{type(error).__name__}: {error}",
+                duration_ms=max(0, round((time.monotonic() - cleanup_started) * 1000)))
             detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
             print(f"profile_cleanup=FAIL error={type(error).__name__}: {detail}",
                   file=sys.stderr, flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print("::error title=VM profile cleanup failed::"
+                      "Disposable workspace/profile services did not stop cleanly.", flush=True)
+            write_profile_step_summary(fallback=True)
             return 1
-    enrolled_modes = (["--enrolled-profile"], ["--enrolled-workspace-services"])
-    enrolled = sys.argv[1:] in enrolled_modes
-    service_only = (sys.argv[1:] in (
-        ["--workspace-services-only"], ["--enrolled-workspace-services"]))
-    if sys.argv[1:] and not (service_only or enrolled):
+
+    args = sys.argv[1:]
+    enrolled_modes = ("--enrolled-profile", "--enrolled-workspace-services")
+    enrolled = bool(args and args[0] in enrolled_modes)
+    service_only = args in (["--workspace-services-only"],) or (
+        bool(args) and args[0] in ("--workspace-services-only",
+                                   "--enrolled-workspace-services"))
+    if enrolled:
+        if len(args) != 3 or args[1] != "--stage-report":
+            print("enrolled qualification requires a validated stage-report path",
+                  file=sys.stderr)
+            return 2
+        try:
+            PROFILE_STAGE_REPORT_PATH = validate_stage_report_path(args[2])
+        except (OSError, ValueError) as error:
+            print(f"invalid enrolled stage-report path ({type(error).__name__})",
+                  file=sys.stderr)
+            return 2
+    elif args not in ([], ["--workspace-services-only"]):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
+
+    PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
+    exit_status = 0
     try:
         if enrolled:
             qualification_enrolled(service_only=service_only)
@@ -3844,8 +4688,16 @@ def main() -> int:
             qualification(service_only=True)
         else:
             qualification()
-        return 0
+        if not enrolled:
+            exit_status = 0
     except BaseException as error:  # noqa: BLE001 - retain evidence but stop a started guest
+        exit_status = 1
+        if (PROFILE_JOB_MODE == "named-profile"
+                and PROFILE_SUMMARY_STAGES.get("profile_vm_start", {}).get("status") == "PASS"
+                and "profile_functional" not in PROFILE_SUMMARY_STAGES):
+            record_profile_stage(
+                "profile_functional", "FAIL",
+                reason=f"{type(error).__name__} during {PROFILE_QUALIFICATION_PHASE}")
         try:
             report_profile_startup_diagnostics(error)
         except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
@@ -3854,18 +4706,53 @@ def main() -> int:
         detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
         print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {detail}",
               file=sys.stderr, flush=True)
-        return 1
     finally:
         if PROFILE_STARTED:
+            cleanup_started = time.monotonic()
+            cleanup_failed = False
             cleanup_timer = STAGE_REPORTING.StageTimer()
-            for name in PROFILE_QUALIFICATION_NAMES:
-                try:
-                    with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
-                        cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
-                except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
-                    detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
-                    print(f"profile_cleanup=FAIL name={name} error={type(error).__name__}: {detail}",
-                          file=sys.stderr, flush=True)
+            with gha_group("Disposable profile cleanup"):
+                for name in PROFILE_QUALIFICATION_NAMES:
+                    try:
+                        with cleanup_timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+                            cleanup_profile(os.getuid(), sha, name=name, reporter=cleanup_timer)
+                    except BaseException as error:  # noqa: BLE001 - continue exact fixture cleanup
+                        cleanup_failed = True
+                        detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                        print(f"profile_cleanup=FAIL name={name} error={type(error).__name__}: {detail}",
+                              file=sys.stderr, flush=True)
+            record_profile_stage(
+                "cleanup", "FAIL" if cleanup_failed else "PASS",
+                reason=("one or more cleanup operations failed" if cleanup_failed
+                        else "cleanup attempted for started disposable profiles"),
+                duration_ms=max(0, round((time.monotonic() - cleanup_started) * 1000)))
+        elif "cleanup" not in PROFILE_SUMMARY_STAGES:
+            if PROFILE_VERIFIED_SHUTDOWN_DURATION_MS is not None:
+                record_profile_stage(
+                    "cleanup", "PASS",
+                    reason="profile services stopped and runtime state verified",
+                    duration_ms=PROFILE_VERIFIED_SHUTDOWN_DURATION_MS)
+            else:
+                record_profile_stage(
+                    "cleanup", "NOT RUN",
+                    reason="no started services; always-run cleanup performs final verification",
+                    duration_ms=None)
+        if PROFILE_STAGE_REPORT_PATH is not None:
+            try:
+                _write_stage_report(PROFILE_STAGE_REPORT_PATH)
+            except (OSError, ValueError) as error:
+                print(f"profile_stage_report=unavailable ({type(error).__name__})",
+                      file=sys.stderr, flush=True)
+        elif not enrolled:
+            if exit_status:
+                if PROFILE_JOB_MODE == "named-profile" and PROFILE_PROC_SECURITY_FAILED:
+                    print("::error title=VM profile security acceptance failed::"
+                          "Workspace proc observer acceptance did not pass.", flush=True)
+                elif os.environ.get("GITHUB_ACTIONS") == "true":
+                    print("::error title=VM workspace/profile acceptance failed::"
+                          "See bounded diagnostics and stage summary.", flush=True)
+            write_profile_step_summary()
+    return exit_status
 
 
 if __name__ == "__main__":

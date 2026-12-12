@@ -1299,7 +1299,6 @@ server.close()
                 "workspace service cannot read only its assigned marker"):
             self.assertIn(required, CI_PROFILE._PROFILE_NAMESPACE_PROBE)
         for required in (
-                "peer_pid in fd_numbers",
                 'os.open(f"{peer_pid}/status"', "dir_fd=proc_fd_dir",
                 "kill(peer_pid, 0)", "error.errno != errno.EPERM",
                 "libc.setns(namespace_fds[0], 0)", 'for name in ("user", "mnt")'):

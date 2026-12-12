@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -99,6 +100,283 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
         self.assertFalse(OBSERVER._proc_view_identifies_target(
             target_group_ids, target_namespace, collision_tgid, collision_group_ids,
             (4, 4026531836)))
+
+
+class ProfileProcCandidateAttributionTests(unittest.TestCase):
+    @staticmethod
+    def _fixture_proc_root(root: pathlib.Path, descriptors: list[int]) -> pathlib.Path:
+        fd_directory = root / "123" / "fd"
+        fd_directory.mkdir(parents=True)
+        for number in descriptors:
+            target = root / f"target-{number}"
+            target.mkdir()
+            (fd_directory / str(number)).symlink_to(target, target_is_directory=True)
+        return root
+
+    @staticmethod
+    def _accepted_assessment(pid: int, number: int) -> dict[str, object]:
+        return {
+            "outcome": "accepted", "reason": "qualified",
+            "view": {"filesystem": "proc", "process_pid": pid,
+                     "descriptor": number, "entries": [0, number],
+                     "fdinfo_flags": os.O_PATH, "mount_id": 12,
+                     "read_only": False, "table_owner_tgid": pid,
+                     "target_proc_view_tgid": pid,
+                     "owner_pid_namespace": [4, 4026531836],
+                     "target_pid_namespace": [4, 4026531836]},
+        }
+
+    def test_candidate_reports_are_bounded_and_zero_multiple_are_distinct(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-candidate-attribution-") as raw:
+            root = pathlib.Path(raw)
+            proc_root = self._fixture_proc_root(root / "many", list(range(1, 31)))
+            with mock.patch.object(
+                    observer, "_assess_process_fd_directory",
+                    side_effect=lambda pid, number, _fd, _proc:
+                    {"outcome": "rejected", "reason": "fd_entry_not_magic_link"}):
+                bounded = observer.proc_exposure(123, proc_root)
+            self.assertEqual(bounded["status"], "rejected")
+            self.assertEqual(bounded["reason"], "no_qualifying_view")
+            self.assertEqual(bounded["candidate_count"], 30)
+            self.assertEqual(len(bounded["candidate_reports"]),
+                             bounded["candidate_count"])
+            self.assertEqual(bounded["candidate_reports_omitted"], 0)
+            self.assertEqual(bounded["rejection_counts"]["fd_entry_not_magic_link"], 30)
+            self.assertLess(len(json.dumps(bounded).encode()), 32 * 1024)
+
+            zero_root = self._fixture_proc_root(root / "zero", [40])
+            with mock.patch.object(
+                 observer, "_assess_process_fd_directory",
+                 return_value={"outcome": "rejected", "reason": "procfs_type_mismatch"}):
+                zero = observer.proc_exposure(123, zero_root)
+            self.assertEqual((zero["status"], zero["accepted_count"]), ("rejected", 0))
+
+            multiple_root = self._fixture_proc_root(root / "multiple", [41, 42])
+            with mock.patch.object(
+                    observer, "_assess_process_fd_directory",
+                    side_effect=lambda pid, number, _fd, _proc:
+                    self._accepted_assessment(pid, number)):
+                multiple = observer.proc_exposure(123, multiple_root)
+            self.assertEqual((multiple["status"], multiple["accepted_count"]),
+                             ("ambiguous", 2))
+            self.assertEqual(len(multiple["descriptor_views"]), 2)
+
+    def test_observed_mismatch_and_observation_error_remain_distinct(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-candidate-classification-") as raw:
+            mismatch_root = self._fixture_proc_root(pathlib.Path(raw) / "mismatch", [8])
+            with mock.patch.object(
+                    observer, "_assess_process_fd_directory",
+                    return_value={"outcome": "violation",
+                                  "reason": "table_owner_target_mismatch"}):
+                mismatch = observer.proc_exposure(123, mismatch_root)
+            self.assertEqual(mismatch["status"], "violation")
+            self.assertEqual(mismatch["candidate_reports"][0]["reasons"],
+                             ["table_owner_target_mismatch"])
+
+            unavailable_root = self._fixture_proc_root(pathlib.Path(raw) / "unavailable", [9])
+            with mock.patch.object(
+                    observer, "_assess_process_fd_directory",
+                    return_value={"outcome": "unavailable",
+                                  "reason": "table_owner_unavailable"}):
+                unavailable = observer.proc_exposure(123, unavailable_root)
+            self.assertEqual(unavailable["status"], "unavailable")
+            self.assertEqual(unavailable["observation_error_count"], 1)
+            self.assertEqual(unavailable["violation_count"], 0)
+
+    def test_directory_open_rejections_are_reported_as_numeric_candidates(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-open-rejection-accounting-") as raw:
+            root = pathlib.Path(raw)
+            fd_directory = root / "123" / "fd"
+            fd_directory.mkdir(parents=True)
+            (root / "ordinary-file").write_text("not a directory", encoding="ascii")
+            (fd_directory / "30").symlink_to(root / "ordinary-file")
+            (fd_directory / "31").symlink_to(root / "ordinary-file")
+            native_open = os.open
+
+            def reject_einval(path, flags, *args, **kwargs):
+                if pathlib.Path(path) == fd_directory / "31":
+                    raise OSError(errno.EINVAL, "injected descriptor race")
+                return native_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(observer.os, "open", side_effect=reject_einval):
+                result = observer.proc_exposure(123, root)
+            self.assertEqual(result["status"], "rejected")
+            self.assertEqual(result["descriptor_count"], 2)
+            self.assertEqual(result["candidate_count"], 2)
+            self.assertEqual(result["candidate_reports_omitted"], 0)
+            self.assertEqual(result["candidate_reports"], [
+                {"descriptor": 30, "outcome": "rejected",
+                 "reasons": ["descriptor_not_directory"]},
+                {"descriptor": 31, "outcome": "rejected",
+                 "reasons": ["descriptor_not_directory"]},
+            ])
+
+    def test_malformed_owner_and_nested_target_status_are_invalid_not_unavailable(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-malformed-identities-") as raw:
+            root = pathlib.Path(raw)
+            owner_fd_directory = root / "owner" / "fd"
+            owner_fd_directory.mkdir(parents=True)
+            (root / "owner" / "status").write_text(
+                "Tgid:\t12x\nNStgid:\t12\n", encoding="ascii")
+            root_fd = os.open(owner_fd_directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                      mock.patch.object(observer, "_pid_namespace_identity",
+                                        return_value=(4, 4026531836))):
+                    with self.assertRaises(observer.ProcEvidenceInvalid) as owner_error:
+                        observer._proc_fd_table_owner(root_fd)
+            finally:
+                os.close(root_fd)
+            self.assertEqual(owner_error.exception.code, "process_identity_invalid")
+
+            target_fd_directory = root / "proc" / "12" / "fd"
+            target_fd_directory.mkdir(parents=True)
+            (root / "proc" / "12" / "status").write_text(
+                "Tgid:\t12\nNStgid:\t12\n", encoding="ascii")
+            target_root_fd = os.open(target_fd_directory, os.O_RDONLY | os.O_DIRECTORY)
+            (root / "proc" / "12" / "status").write_text(
+                "Tgid:\t12 malformed\nNStgid:\t12\n", encoding="ascii")
+            try:
+                with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                      mock.patch.object(observer, "_pid_namespace_identity",
+                                        return_value=(4, 4026531836))):
+                    with self.assertRaises(observer.ProcEvidenceInvalid) as target_error:
+                        observer._target_tgid_in_proc_view_evidence(
+                            target_root_fd, (12,), (4, 4026531836))
+            finally:
+                os.close(target_root_fd)
+            self.assertEqual(target_error.exception.code, "process_identity_invalid")
+
+    def test_process_namespace_observer_preserves_typed_proc_unavailability(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-namespace-unavailable-") as raw:
+            root_fd = os.open(raw, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            request = {
+                "target_pid": 123, "peer_pid": 456,
+                "runtime_identity": [1, 2], "host_identity": [3, 4],
+                "control_identities": [[5, 6], [7, 8], [9, 10], [11, 12]],
+            }
+            original_open = os.open
+
+            def open_target_root(path, flags, *args, **kwargs):
+                if path == "/proc/123/root":
+                    return root_fd
+                return original_open(path, flags, *args, **kwargs)
+
+            with (mock.patch.object(observer.os, "open", side_effect=open_target_root),
+                  mock.patch.object(
+                      observer, "_numeric_entries",
+                      side_effect=observer.ProcObservationUnavailable(
+                          "process_fd_listing_unavailable"))):
+                evidence = observer.observe_workspace_process_namespace(request)
+            self.assertEqual(evidence["proc_observation"]["status"], "unavailable")
+            self.assertEqual(evidence["proc_observation"]["observation_error_count"], 1)
+            self.assertEqual(evidence["process_probe_status"], "not_run")
+            self.assertIsNone(evidence["process_probe"])
+
+    def test_candidate_predicates_keep_owner_namespace_fdinfo_and_opath_reasons(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        namespace = (4, 4026531836)
+        with tempfile.TemporaryDirectory(prefix="proc-candidate-predicates-") as raw:
+            root = pathlib.Path(raw)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            (candidate / "7").symlink_to("/dev/null")
+
+            def assess(*, owner=(123, (123,), namespace), target_view=123,
+                       fdinfo=(os.O_PATH, 12)):
+                root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    fdinfo_patch = (mock.patch.object(observer, "_fdinfo", side_effect=fdinfo)
+                                    if isinstance(fdinfo, BaseException) else
+                                    mock.patch.object(observer, "_fdinfo", return_value=fdinfo))
+                    with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                          mock.patch.object(observer, "_proc_fd_table_owner",
+                                            return_value=owner),
+                          mock.patch.object(observer, "_process_group_ids",
+                                             return_value=((123,), namespace)),
+                          mock.patch.object(observer, "_target_tgid_in_proc_view_evidence",
+                                             **({"side_effect": target_view}
+                                                if isinstance(target_view, BaseException)
+                                                else {"return_value": target_view})),
+                          fdinfo_patch):
+                        return observer._assess_process_fd_directory(
+                            123, 7, root_fd, pathlib.Path("/proc"))
+                finally:
+                    os.close(root_fd)
+
+            self.assertEqual(assess()["outcome"], "accepted")
+            self.assertEqual(assess(owner=(124, (124,), namespace))["reason"],
+                             "table_owner_target_mismatch")
+            violation = assess(target_view=observer.ProcSecurityViolation(
+                "target_tgid_namespace_mismatch"))
+            self.assertEqual(violation["outcome"], "violation")
+            unavailable = assess(target_view=observer.ProcObservationUnavailable(
+                "target_proc_view_unavailable"))
+            self.assertEqual(unavailable["outcome"], "unavailable")
+            self.assertEqual(assess(fdinfo=(0, 12))["reason"],
+                             "retained_descriptor_not_opath")
+            self.assertEqual(assess(fdinfo=(os.O_PATH, 987654))["outcome"], "accepted")
+            self.assertEqual(assess(fdinfo=OSError(errno.EACCES, "denied"))["reason"],
+                             "fdinfo_unavailable")
+            self.assertEqual(assess(fdinfo=observer.ObserverError("fdinfo parse"))["outcome"],
+                             "invalid")
+
+            with mock.patch.object(observer, "_is_procfs", return_value=True):
+                (candidate / "7").unlink()
+                (candidate / "7").write_text("not a magic link", encoding="ascii")
+                root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    result = observer._assess_process_fd_directory(
+                        123, 7, root_fd, pathlib.Path("/proc"))
+                finally:
+                    os.close(root_fd)
+            self.assertEqual(result["reason"], "fd_entry_not_magic_link")
+
+    def test_proc_candidate_numeric_listing_rejects_invalid_duplicate_and_over_bound(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-listing-predicates-") as raw:
+            root = pathlib.Path(raw)
+
+            def assess(names: list[str], number: int = 7):
+                directory = root / f"candidate-{len(list(root.iterdir()))}"
+                directory.mkdir()
+                for name in names:
+                    (directory / name).touch()
+                root_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    with mock.patch.object(observer, "_is_procfs", return_value=True):
+                        return observer._assess_process_fd_directory(
+                            123, number, root_fd, pathlib.Path("/proc"))
+                finally:
+                    os.close(root_fd)
+
+            self.assertEqual(assess(["7", "bad"])["reason"], "fd_listing_invalid")
+            self.assertEqual(assess(["7", "07"])["reason"], "fd_listing_duplicate")
+            self.assertEqual(assess([str(number) for number in range(513)])["reason"],
+                             "fd_listing_bound_exceeded")
+            self.assertEqual(assess(["1"])["reason"], "descriptor_not_self_member")
+
+    def test_process_evidence_qualifies_only_the_selected_mainpid_worker(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        parent = {"pid": 410, "argv": ["virtiofsd", "--parent"]}
+        worker = {"pid": 411, "argv": ["/usr/bin/virtiofsd", "--worker"]}
+        with (mock.patch.object(observer, "_bounded_read", return_value=b"410\n411\n"),
+              mock.patch.object(observer, "_record_process",
+                                side_effect=lambda number: {410: parent, 411: worker}[number]),
+              mock.patch.object(observer, "proc_exposure", return_value={
+                  "status": "accepted", "descriptor_views": []}) as expose):
+            evidence = observer.observe_process_evidence({
+                "pid": 411, "cgroup": "/system.slice/example.service", "workspace": "",
+            })
+        expose.assert_called_once_with(411, pathlib.Path("/proc"))
+        daemons = {item["pid"]: item for item in evidence["virtiofsd"]}
+        self.assertNotIn("proc_exposure", daemons[410])
+        self.assertEqual(daemons[411]["proc_exposure"]["status"], "accepted")
 
 
 class WorkspaceDiagnosticContractTests(unittest.TestCase):
@@ -2099,18 +2377,7 @@ class ProfileCleanupTests(unittest.TestCase):
                 PROFILE.cleanup_profile(os.getuid(), "a" * 40)
         run.assert_called_once()
 
-    def test_profile_proc_exposure_is_qualified_by_actual_workspace_process(self):
-        source = pathlib.Path(PROFILE.__file__).read_text()
-        self.assertNotIn("verify_profile_proc_exposure", source)
-        self.assertIn("proc_exposure", source)
-        self.assertIn("profile_workspace_process_evidence", source)
-        self.assertIn("timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START", source)
-        self.assertEqual(
-            PROFILE.Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value,
-            "profile_workspace_unit_only_start")
-        self.assertIn("profile_workspace_socket_evidence", source)
-
-    def test_workspace_proc_assertion_requires_the_live_self_member_fd_directory(self):
+    def test_workspace_proc_assertion_validates_typed_unique_self_member_evidence(self):
         view = {
             "filesystem": "proc", "process_pid": 123, "descriptor": 64,
             # Numeric ordering matters: lexicographic ordering puts 10 before 2.
@@ -2121,9 +2388,43 @@ class ProfileCleanupTests(unittest.TestCase):
             "target_pid_namespace": [4, 4026531836],
             "read_only": False, "mount_id": 901,
         }
-        evidence = {"descriptor_views": [view]}
+        def evidence(views, *, status="accepted", accepted_count=1,
+                     observation_errors=0, violations=0, invalid=0):
+            descriptors = [0, 1, 2, 10, 64]
+            accepted_descriptors = {
+                view.get("descriptor") for view in views
+                if type(view) is dict and type(view.get("descriptor")) is int
+            } if isinstance(views, list) else set()
+            reports = [{
+                "descriptor": descriptor,
+                "outcome": "accepted" if descriptor in accepted_descriptors else "rejected",
+                "reasons": ["qualified" if descriptor in accepted_descriptors
+                            else "descriptor_not_directory"],
+            } for descriptor in descriptors]
+            return {
+                "status": status, "reason": "qualified" if status == "accepted" else status,
+                "accepted_count": accepted_count,
+                "rejected_count": len(descriptors) - len(accepted_descriptors),
+                "descriptor_views": views,
+                "descriptor_count": 5,
+                "candidate_count": 5,
+                "candidate_reports": reports,
+                "candidate_reports_omitted": 0,
+                "observation_error_count": observation_errors,
+                "violation_count": violations, "invalid_count": invalid,
+                "rejection_counts": ({"descriptor_not_directory": len(descriptors)
+                                      - len(accepted_descriptors)}
+                                     if len(accepted_descriptors) < len(descriptors) else {}),
+            }
+
+        accepted = evidence([view])
         self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
-            evidence, pid=123), evidence)
+            accepted, pid=123), accepted)
+        # A readonly mount and a matching mount ID are intentionally not
+        # contracts; the retained O_PATH mode and procfs identity are.
+        diagnostic_only_mount = evidence([{**view, "read_only": None, "mount_id": 123456}])
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
+            diagnostic_only_mount, pid=123), diagnostic_only_mount)
         invalid_views = (
             None, [], [view, view],
             [{**view, "entries": [0, 1, 2]}],
@@ -2143,24 +2444,125 @@ class ProfileCleanupTests(unittest.TestCase):
             [{**view, "target_pid_namespace": [4, 4026531837]}],
             [{**view, "mount_id": None}],
             [{**view, "entries": [0, 1, "64"]}],
-            [{**view, "read_only": None}],
             # A plausible PID-root listing does not contain the retained FD.
             [{**view, "entries": [1, 2, 3]}],
         )
         for views in invalid_views:
             with self.subTest(descriptor_views=views):
-                with self.assertRaisesRegex(
-                        RuntimeError, "not a bounded self-member FD directory"):
+                with self.assertRaises(RuntimeError):
                     PROFILE.verify_profile_workspace_proc_exposure(
-                        {"descriptor_views": views}, pid=123)
-        transient_fd_scan = {
-            "descriptor_views": [{**view, "process_descriptors": [0, 1, 2]}],
-        }
-        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
-            transient_fd_scan, pid=123), transient_fd_scan)
-        with self.assertRaisesRegex(RuntimeError, "not a bounded self-member FD directory"):
+                        evidence(views), pid=123)
+        with self.assertRaisesRegex(RuntimeError, "malformed|descriptor views"):
             PROFILE.verify_profile_workspace_proc_exposure(
-                evidence, pid=124)
+                accepted, pid=124)
+
+    def test_typed_unavailable_is_conditional_but_observed_violation_is_fail_closed(self):
+        unavailable = {
+            "status": "unavailable", "reason": "candidate_observation_incomplete",
+            "accepted_count": 0, "rejected_count": 0,
+            "descriptor_views": [], "descriptor_count": 12,
+            "candidate_count": 12, "candidate_reports": [{
+                "descriptor": descriptor, "outcome": "unavailable",
+                "reasons": ["table_owner_unavailable"],
+            } for descriptor in range(12)], "candidate_reports_omitted": 0,
+            "observation_error_count": 12, "violation_count": 0,
+            "invalid_count": 0, "rejection_counts": {"table_owner_unavailable": 12},
+        }
+        with self.assertRaisesRegex(RuntimeError, "unavailable/inconclusive"):
+            PROFILE.verify_profile_workspace_proc_exposure(unavailable, pid=123)
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
+            unavailable, pid=123, allow_inconclusive=True), unavailable)
+
+        violation = {**unavailable, "status": "violation",
+                     "reason": "observed_candidate_mismatch",
+                     "observation_error_count": 11, "violation_count": 1,
+                     "candidate_reports": ([{
+                         "descriptor": descriptor,
+                         "outcome": "violation" if descriptor == 8 else "unavailable",
+                         "reasons": ["table_owner_target_mismatch" if descriptor == 8
+                                     else "table_owner_unavailable"],
+                     } for descriptor in range(12)]),
+                     "rejection_counts": {
+                         "table_owner_target_mismatch": 1,
+                         "table_owner_unavailable": 11,
+                     }}
+        with self.assertRaisesRegex(RuntimeError, "security mismatch"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                violation, pid=123, allow_inconclusive=True)
+
+        malformed = {**unavailable, "invalid_count": 1,
+                     "reason": "candidate_evidence_invalid"}
+        with self.assertRaisesRegex(RuntimeError, "contradict|aggregate"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                malformed, pid=123, allow_inconclusive=True)
+
+        concealed_violation = {**unavailable}
+        concealed_violation["candidate_reports"] = [
+            {"descriptor": descriptor,
+             "outcome": "violation" if descriptor == 8 else "unavailable",
+             "reasons": ["table_owner_target_mismatch" if descriptor == 8
+                         else "table_owner_unavailable"]}
+            for descriptor in range(12)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "accounting|aggregate counters"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                concealed_violation, pid=123, allow_inconclusive=True)
+
+        accepted_multiple = {
+            **unavailable, "status": "accepted", "reason": "qualified",
+            "accepted_count": 1, "observation_error_count": 0,
+            "candidate_reports": [{
+                "descriptor": descriptor,
+                "outcome": "accepted" if descriptor == 8 else "rejected",
+                "reasons": ["qualified" if descriptor == 8
+                            else "descriptor_not_directory"],
+            } for descriptor in range(12)],
+            "rejection_counts": {"descriptor_not_directory": 11},
+            "descriptor_views": [{
+                "filesystem": "proc", "process_pid": 123, "descriptor": 8,
+                "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
+                "table_owner_tgid": 123, "target_proc_view_tgid": 123,
+                "owner_pid_namespace": [4, 4026531836],
+                "target_pid_namespace": [4, 4026531836],
+                "mount_id": 23, "read_only": False,
+            }],
+        }
+        accepted_multiple["accepted_count"] = 2
+        with self.assertRaisesRegex(RuntimeError, "aggregate counters|descriptor views"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                accepted_multiple, pid=123, allow_inconclusive=True)
+
+        truncated = {**unavailable,
+                     "candidate_reports": unavailable["candidate_reports"][:-1],
+                     "candidate_count": 12, "candidate_reports_omitted": 1}
+        with self.assertRaisesRegex(RuntimeError, "truncated"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                truncated, pid=123, allow_inconclusive=True)
+
+        view = {
+            "filesystem": "proc", "process_pid": 123, "descriptor": 8,
+            "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
+            "table_owner_tgid": 123, "target_proc_view_tgid": 123,
+            "owner_pid_namespace": [4, 4026531836],
+            "target_pid_namespace": [4, 4026531836],
+            "mount_id": 23, "read_only": False,
+        }
+        second_view = {**view, "descriptor": 9, "entries": [0, 1, 9]}
+        ambiguous = {**unavailable, "status": "ambiguous",
+                     "reason": "multiple_qualifying_views", "accepted_count": 2,
+                     "rejected_count": 10,
+                     "observation_error_count": 0, "violation_count": 0,
+                     "candidate_reports": [{
+                         "descriptor": descriptor,
+                         "outcome": "accepted" if descriptor in (8, 9) else "rejected",
+                         "reasons": ["qualified" if descriptor in (8, 9)
+                                     else "descriptor_not_directory"],
+                     } for descriptor in range(12)],
+                     "rejection_counts": {"descriptor_not_directory": 10},
+                     "descriptor_views": [view, second_view]}
+        with self.assertRaisesRegex(RuntimeError, "multiple qualifying"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                ambiguous, pid=123, allow_inconclusive=True)
 
     def test_proc_view_identity_rejects_outer_pid_colliding_with_nested_tgid(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -2270,7 +2672,7 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertIn("os.O_PATH", observer_source)
         self.assertNotIn("os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_root_fd", observer_source)
 
-    def test_native_fd_directory_behavior_probe_checks_witnesses_controls_and_signal(self):
+    def test_peer_pid_fd_number_collision_uses_visibility_and_signal_probes(self):
         with tempfile.TemporaryDirectory(prefix="workspace-native-fd-probe-") as temporary:
             root = pathlib.Path(temporary) / "root"
             proc_fd = root / "proc-fd"
@@ -2300,7 +2702,10 @@ class ProfileCleanupTests(unittest.TestCase):
 
             identities = lambda path: [path.stat().st_dev, path.stat().st_ino]
             request = {
-                "peer_pid": 999999,
+                # The peer PID is deliberately also a native proc FD number.
+                # PID and FD namespaces are unrelated; visibility and signal
+                # probes below must determine whether the peer is actually hidden.
+                "peer_pid": 64,
                 "runtime_identity": identities(runtime_witness),
                 "host_identity": identities(host_witness),
                 "control_identities": [identities(path) for path in control_witnesses],
@@ -2317,17 +2722,18 @@ class ProfileCleanupTests(unittest.TestCase):
             def denied_signal(_pid, _signal):
                 raise PermissionError(errno.EPERM, "denied")
 
-            def run_probe():
+            def run_probe(signal_effect=denied_signal):
                 with (mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "open",
                                         side_effect=detached_proc_open),
                       mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "getuid", return_value=0),
                       mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "getgid", return_value=0),
                       mock.patch.object(PROFILE.PROFILE_OBSERVER.os, "kill",
-                                        side_effect=denied_signal)):
+                                        side_effect=signal_effect)):
                     return PROFILE.PROFILE_OBSERVER.workspace_process_probe(
                         request, proc_fd_dir=proc_fd_handle, root_fd=root_handle)
 
             evidence = run_probe()
+            self.assertIn("64", os.listdir(proc_fd))
             self.assertTrue(evidence["peer_process_hidden"])
             self.assertTrue(evidence["peer_signal_blocked"])
             self.assertTrue(evidence["proc_parent_escape_blocked"])
@@ -2335,13 +2741,24 @@ class ProfileCleanupTests(unittest.TestCase):
             self.assertEqual(evidence["proc_write_controls_blocked"],
                              list(PROFILE.PROFILE_PROC_WRITE_CONTROLS))
 
+            def process_disappeared(_pid, _signal):
+                raise ProcessLookupError(errno.ESRCH, "process exited during probe")
+
+            with self.assertRaises(PROFILE.PROFILE_OBSERVER.ProcObservationUnavailable) as race:
+                run_probe(process_disappeared)
+            self.assertEqual(race.exception.code, "peer_signal_target_unavailable")
+
+            with self.assertRaises(PROFILE.PROFILE_OBSERVER.ProcSecurityViolation) as signal_open:
+                run_probe(lambda _pid, _signal: None)
+            self.assertEqual(signal_open.exception.code, "peer_signal_permitted")
+
             (proc_fd / "7").symlink_to(host_witness)
-            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "protected_witness_exposed"):
                 run_probe()
             (proc_fd / "7").unlink()
 
             (proc_fd / "8").symlink_to(control_witnesses[0])
-            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "protected_witness_exposed"):
                 run_probe()
             (proc_fd / "8").unlink()
 
@@ -2349,7 +2766,7 @@ class ProfileCleanupTests(unittest.TestCase):
             kernel_directory.mkdir()
             os.link(control_witnesses[0], kernel_directory / "hostname")
             (proc_fd / "9").symlink_to(kernel_directory, target_is_directory=True)
-            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "protected_witness_exposed"):
                 run_probe()
             (proc_fd / "9").unlink()
 
@@ -2358,7 +2775,7 @@ class ProfileCleanupTests(unittest.TestCase):
             proc_sys_kernel.mkdir(parents=True)
             os.link(control_witnesses[0], proc_sys_kernel / "hostname")
             (proc_fd / "10").symlink_to(proc_root_directory, target_is_directory=True)
-            with self.assertRaisesRegex(RuntimeError, "exposes a protected filesystem witness"):
+            with self.assertRaisesRegex(RuntimeError, "protected_witness_exposed"):
                 run_probe()
 
     def test_native_proc_descriptor_observation_uses_fdinfo_not_proc_mount_spelling(self):
@@ -2406,8 +2823,10 @@ class ProfileCleanupTests(unittest.TestCase):
                 return_value=(0, unit, False)) as command,
               mock.patch.object(PROFILE, "_invoke_profile_observer", return_value=process)
               as observer):
-            PROFILE.profile_workspace_process_evidence(
+            evidence = PROFILE.profile_workspace_process_evidence(
                 SimpleNamespace(workspace_unit="profile-workspace.service"), "/tmp")
+        self.assertIs(type(evidence["proc_observation_duration_ms"]), int)
+        self.assertGreaterEqual(evidence["proc_observation_duration_ms"], 0)
         command.assert_called_once()
         request = observer.call_args.args[0]
         self.assertEqual(request, {
@@ -2440,10 +2859,24 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertGreater(view["mount_id"], 0)
         self.assertEqual(observer._fdinfo(pid, retained_fd, pathlib.Path("/proc")),
                          (view["fdinfo_flags"], view["mount_id"]))
-        self.assertIs(type(view["read_only"]), bool)
-        evidence = observer.proc_exposure(pid, pathlib.Path("/proc"))
-        self.assertEqual(len(evidence["descriptor_views"]), 1)
-        self.assertEqual(evidence["descriptor_views"][0]["descriptor"], retained_fd)
+        self.assertIn(view["read_only"], (True, False, None))
+
+        worker_source = (
+            "import os,time; fd=os.open('/proc/self/fd',os.O_PATH|os.O_CLOEXEC); "
+            "print(fd,flush=True); time.sleep(30)")
+        worker = subprocess.Popen(
+            [sys.executable, "-c", worker_source], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True)
+        try:
+            worker_fd = int(worker.stdout.readline())
+            evidence = observer.proc_exposure(worker.pid, pathlib.Path("/proc"))
+            self.assertEqual(evidence["status"], "accepted")
+            self.assertEqual(evidence["accepted_count"], 1)
+            self.assertEqual(evidence["descriptor_views"][0]["descriptor"], worker_fd)
+        finally:
+            worker.terminate()
+            worker.wait(timeout=5)
+            worker.stdout.close()
 
         fdinfo_root_fd = observer.procfs_fd_directory_from_descriptor(
             f"/proc/self/fd/{fdinfo_fd}")
@@ -2464,10 +2897,13 @@ class ProfileCleanupTests(unittest.TestCase):
             # that process has no retained /proc/self/fd handle of its own.
             self.assertIsNone(observer._process_fd_directory_view(
                 child.pid, retained_fd, root_fd, pathlib.Path("/proc")))
-            with self.assertRaisesRegex(
-                    observer.ObserverError,
-                    "native proc FD-directory descriptor is unavailable or ambiguous"):
-                observer.proc_exposure(child.pid, pathlib.Path("/proc"))
+            child_evidence = observer.proc_exposure(child.pid, pathlib.Path("/proc"))
+            if child_evidence["status"] == "unavailable":
+                self.assertGreater(child_evidence["observation_error_count"], 0)
+                self.assertEqual(child_evidence["violation_count"], 0)
+            else:
+                self.assertEqual(child_evidence["status"], "rejected")
+                self.assertEqual(child_evidence["reason"], "no_qualifying_view")
         finally:
             child.terminate()
             child.wait(timeout=5)
@@ -2486,10 +2922,15 @@ class ProfileCleanupTests(unittest.TestCase):
                 self.assertIsNone(observer._process_fd_directory_view(
                     inherited.pid, retained_fd, inherited_root_fd,
                     pathlib.Path("/proc")))
-                with self.assertRaisesRegex(
-                        observer.ObserverError,
-                        "native proc FD-directory descriptor is unavailable or ambiguous"):
-                    observer.proc_exposure(inherited.pid, pathlib.Path("/proc"))
+                inherited_evidence = observer.proc_exposure(
+                    inherited.pid, pathlib.Path("/proc"))
+                self.assertEqual(inherited_evidence["status"], "violation")
+                self.assertEqual(inherited_evidence["reason"],
+                                 "observed_candidate_mismatch")
+                inherited_reasons = [reason for report in
+                                     inherited_evidence["candidate_reports"]
+                                     for reason in report["reasons"]]
+                self.assertIn("table_owner_target_mismatch", inherited_reasons)
             finally:
                 os.close(inherited_root_fd)
         finally:
@@ -2501,6 +2942,677 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertEqual(PROFILE.EXPECTED_DAEMON_CAPS, expected)
         self.assertEqual(PROFILE.WORKSPACE_POLICY.DAEMON_CAPS, expected)
         self.assertEqual(sum(1 << capability for capability in expected), 0x880000DB)
+
+
+class ProfileProcObservationSequencingTests(unittest.TestCase):
+    @staticmethod
+    def _fixture():
+        instance = SimpleNamespace(
+            workspace_unit="profile-workspace.service",
+            workspace_runtime=pathlib.Path("/run/profile/workspace"),
+            workspace_user="profile-workspace", vm_user="profile-vm")
+        workspace = pathlib.Path("/tmp/profile-workspace")
+        owner_uid, owner_gid = 1000, 1001
+        service = SimpleNamespace(pw_uid=2001, pw_gid=2002)
+        vm = SimpleNamespace(pw_gid=2003)
+        owner = SimpleNamespace(pw_uid=owner_uid, pw_gid=owner_gid, pw_name="owner")
+        control_group = SimpleNamespace(gr_gid=2004)
+        maps = SimpleNamespace(uid_map="0 2001 1", gid_map="0 2002 1")
+        workspace_identity = [44, 55]
+        daemon_namespace = {name: f"worker-{name}-namespace"
+                            for name in ("user", "mnt", "pid", "net")}
+        daemon_caps = sum(1 << capability for capability in PROFILE.EXPECTED_DAEMON_CAPS)
+        nr_open = int(pathlib.Path("/proc/sys/fs/nr_open").read_text().strip())
+        descriptor_target = min(1_000_000, nr_open)
+        daemon = {
+            "pid": 123, "namespace_pid": 1,
+            "root_device": workspace_identity[0], "root_inode": workspace_identity[1],
+            "effective_uid": service.pw_uid, "effective_gid": service.pw_gid,
+            "argv": PROFILE.WORKSPACE_POLICY.build_virtiofsd_argv(),
+            "namespaces": daemon_namespace,
+            "pid_namespace_owner_userns": daemon_namespace["user"],
+            "uid_map": maps.uid_map.split(), "gid_map": maps.gid_map.split(),
+            "supplementary_groups": [], "no_new_privs": True,
+            "capabilities": {
+                "CapEff": daemon_caps, "CapPrm": daemon_caps,
+                "CapAmb": 0, "CapInh": 0, "CapBnd": daemon_caps,
+            },
+            "seccomp": "2", "max_open_files": [descriptor_target, descriptor_target],
+            "proc_exposure": {
+                "status": "unavailable", "reason": "candidate_observation_incomplete",
+                "accepted_count": 0, "rejected_count": 0,
+                "descriptor_views": [], "descriptor_count": 1,
+                "candidate_count": 1, "candidate_reports": [{
+                    "descriptor": 8, "outcome": "unavailable",
+                    "reasons": ["table_owner_unavailable"],
+                }], "candidate_reports_omitted": 0,
+                "observation_error_count": 1, "violation_count": 0,
+                "invalid_count": 0, "rejection_counts": {"table_owner_unavailable": 1},
+            },
+        }
+        runtime_directory = instance.workspace_unit.removesuffix(".service") + "-staging"
+        unit = {
+            "MainPID": "123", "User": "root", "Group": "root",
+            "Type": "notify", "NotifyAccess": "all", "SupplementaryGroups": "",
+            "RootDirectory": "", "ProtectKernelTunables": "yes",
+            "ProtectKernelModules": "yes", "ProtectControlGroups": "yes",
+            "ProtectHome": "yes", "ProtectSystem": "strict",
+            "BindReadOnlyPaths": "fixed-policy-bind", "NoNewPrivileges": "yes",
+            "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+            "RestrictAddressFamilies": "AF_UNIX", "DevicePolicy": "closed",
+            "DeviceAllow": "/dev/null r", "UMask": "0007",
+            "PrivateUsers": "no", "PrivateNetwork": "no",
+            "CapabilityBoundingSet": " ".join(PROFILE.EXPECTED_BOOTSTRAP_CAPS),
+            "AmbientCapabilities": "", "ExecStart": "profile-control service workspace profile",
+            "ExecStartPost": "profile-control service workspace-socket-ready profile",
+            "BindPaths": "fixed-workspace-binds", "RuntimeDirectory": runtime_directory,
+            "RuntimeDirectoryMode": "0700",
+            "ReadWritePaths": " ".join(sorted({
+                "/workspace", "/run/profile", f"/run/{runtime_directory}",
+                str(PROFILE.CONTROL.CODE_LOCK), str(PROFILE.CONTROL.CONTROL_LOCK_ROOT),
+            })),
+        }
+        processes = {
+            "workspace_identity": workspace_identity,
+            "main": {"pid": 123}, "virtiofsd": [daemon],
+        }
+        socket_metadata = {
+            "directory": {"type": "directory", "uid": 0, "gid": control_group.gr_gid,
+                          "permissions": "0750"},
+            "socket": {"type": "socket", "uid": owner_uid, "gid": vm.pw_gid,
+                       "permissions": "0660"},
+            "pid_file": None,
+        }
+        return (instance, workspace, owner_uid, owner, service, vm, control_group,
+                maps, unit, processes, daemon, socket_metadata)
+
+    def _run_service_check(self, *, allow_inconclusive: bool,
+                           socket_failure: bool = False,
+                           worker_failure: bool = False):
+        (instance, workspace, owner_uid, owner, service, vm, control_group,
+         maps, unit, processes, daemon, socket_metadata) = self._fixture()
+        if worker_failure:
+            daemon["effective_uid"] += 1
+        events = []
+        self._last_events = events
+        original_socket_check = PROFILE.verify_profile_workspace_socket_metadata
+        original_proc_check = PROFILE.verify_profile_workspace_proc_exposure
+
+        def socket_check(*args, **kwargs):
+            events.append("socket")
+            if socket_failure:
+                raise RuntimeError("workspace socket prerequisite failed")
+            return original_socket_check(*args, **kwargs)
+
+        def proc_check(*args, **kwargs):
+            events.append("proc")
+            return original_proc_check(*args, **kwargs)
+
+        names = {instance.workspace_user: service, instance.vm_user: vm}
+        with (
+            mock.patch.object(PROFILE, "profile_workspace_process_evidence",
+                              return_value={"unit": unit, "process": processes}),
+            mock.patch.object(PROFILE, "profile_workspace_socket_evidence",
+                              return_value=socket_metadata),
+            mock.patch.object(PROFILE, "verify_profile_workspace_socket_metadata",
+                              side_effect=socket_check),
+            mock.patch.object(PROFILE, "verify_profile_workspace_proc_exposure",
+                              side_effect=proc_check),
+            mock.patch.object(PROFILE, "record_proc_security",
+                              side_effect=lambda status, *_args, **_kwargs:
+                              events.append(f"security:{status}")),
+            mock.patch.object(PROFILE.pwd, "getpwuid", return_value=owner),
+            mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=names.__getitem__),
+            mock.patch.object(PROFILE.grp, "getgrnam", return_value=control_group),
+            mock.patch.object(PROFILE.os, "getgrouplist", return_value=[owner.pw_gid]),
+            mock.patch.object(PROFILE.WORKSPACE_POLICY, "workspace_identity_maps",
+                              return_value=maps),
+            mock.patch.object(PROFILE.WORKSPACE_POLICY, "effective_bind_paths_match",
+                              return_value=True),
+        ):
+            return (PROFILE.verify_profile_workspace_service(
+                instance, owner_uid, workspace,
+                allow_proc_inconclusive=allow_inconclusive), events, daemon)
+
+    def test_inconclusive_continues_only_after_worker_and_socket_checks(self):
+        evidence, events, _daemon = self._run_service_check(allow_inconclusive=True)
+        self.assertEqual(evidence["proc_exposure"]["status"], "unavailable")
+        self.assertEqual(events, ["socket", "proc", "security:unavailable"])
+
+        with self.assertRaisesRegex(RuntimeError, "effective identity"):
+            self._run_service_check(allow_inconclusive=True, worker_failure=True)
+        self.assertEqual(self._last_events, [])
+
+        with self.assertRaisesRegex(RuntimeError, "socket prerequisite failed"):
+            self._run_service_check(allow_inconclusive=True, socket_failure=True)
+        self.assertEqual(self._last_events, ["socket"])
+
+    def test_workspace_services_default_still_fails_on_typed_inconclusive_result(self):
+        with self.assertRaisesRegex(RuntimeError, "unavailable/inconclusive"):
+            self._run_service_check(allow_inconclusive=False)
+        self.assertEqual(self._last_events, ["socket", "proc", "security:unavailable"])
+
+
+class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def accepted_observation(pid=123):
+        view = {
+            "filesystem": "proc", "process_pid": pid, "descriptor": 9,
+            "entries": [0, 1, 9], "fdinfo_flags": os.O_PATH,
+            "mount_id": 12, "read_only": False,
+            "table_owner_tgid": pid, "target_proc_view_tgid": pid,
+            "owner_pid_namespace": [4, 4026531836],
+            "target_pid_namespace": [4, 4026531836],
+        }
+        return {
+            "status": "accepted", "reason": "qualified",
+            "accepted_count": 1, "rejected_count": 1,
+            "descriptor_views": [view], "descriptor_count": 2,
+            "candidate_count": 2,
+            "candidate_reports": [
+                {"descriptor": 0, "outcome": "rejected",
+                 "reasons": ["descriptor_not_directory"]},
+                {"descriptor": 9, "outcome": "accepted", "reasons": ["qualified"]},
+            ],
+            "candidate_reports_omitted": 0,
+            "observation_error_count": 0, "violation_count": 0, "invalid_count": 0,
+            "rejection_counts": {"descriptor_not_directory": 1},
+        }
+
+    @staticmethod
+    def unavailable_observation():
+        return {
+            "status": "unavailable", "reason": "candidate_observation_incomplete",
+            "accepted_count": 0, "rejected_count": 0, "descriptor_views": [],
+            "descriptor_count": 1, "candidate_count": 1,
+            "candidate_reports": [{
+                "descriptor": 8, "outcome": "unavailable",
+                "reasons": ["table_owner_unavailable"],
+            }],
+            "candidate_reports_omitted": 0,
+            "observation_error_count": 1, "violation_count": 0, "invalid_count": 0,
+            "rejection_counts": {"table_owner_unavailable": 1},
+        }
+
+    def test_later_typed_unavailability_is_recorded_and_failed_assertions_are_violations(self):
+        unavailable = {
+            "proc_observation": self.unavailable_observation(),
+            "process_probe_status": "not_run", "process_probe_reason": "not_run",
+            "process_probe": None,
+        }
+        with (mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+              mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True)):
+            self.assertEqual(PROFILE.verify_profile_process_namespace_evidence(
+                unavailable, pid=123, duration_ms=11), "unavailable")
+            self.assertTrue(PROFILE.PROFILE_PROC_SECURITY_FAILED)
+            self.assertEqual(PROFILE.PROFILE_PROC_SECURITY_FAILURE_STATUS, "unavailable")
+            self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGES["proc_security"]["status"], "FAIL")
+
+        probe = {
+            "peer_process_hidden": True, "peer_signal_blocked": False,
+            "proc_parent_escape_blocked": True, "proc_magic_link_escape_blocked": True,
+            "proc_write_controls_blocked": list(PROFILE.PROFILE_PROC_WRITE_CONTROLS),
+        }
+        violation = {
+            "proc_observation": self.accepted_observation(),
+            "process_probe_status": "accepted", "process_probe_reason": "qualified",
+            "process_probe": probe,
+        }
+        with (mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+              mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True)):
+            with self.assertRaisesRegex(RuntimeError, "peer_signal_permitted"):
+                PROFILE.verify_profile_process_namespace_evidence(violation, pid=123)
+            self.assertEqual(PROFILE.PROFILE_PROC_SECURITY_FAILURE_STATUS, "violation")
+            self.assertIn("observed proc security mismatch",
+                          PROFILE.PROFILE_PROC_SECURITY_ERROR)
+
+    def test_proc_failure_is_sticky_and_only_an_observed_violation_upgrades_it(self):
+        with (mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+              mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True)):
+            PROFILE.record_proc_security("unavailable", "fd_listing_unavailable")
+            first_error = PROFILE.PROFILE_PROC_SECURITY_ERROR
+            PROFILE.record_proc_security("invalid", "later_malformed_status")
+            PROFILE.record_proc_security("accepted", "later_view_qualified")
+            self.assertEqual(PROFILE.PROFILE_PROC_SECURITY_ERROR, first_error)
+            self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGES["proc_security"]["status"], "FAIL")
+            PROFILE.record_proc_security("violation", "peer_signal_permitted")
+            self.assertIn("observed proc security mismatch",
+                          PROFILE.PROFILE_PROC_SECURITY_ERROR)
+            self.assertIn("peer_signal_permitted", PROFILE.PROFILE_PROC_SECURITY_ERROR)
+            PROFILE.record_proc_security("accepted", "later_view_qualified")
+            self.assertEqual(PROFILE.PROFILE_PROC_SECURITY_FAILURE_STATUS, "violation")
+            self.assertIn("peer_signal_permitted", PROFILE.PROFILE_PROC_SECURITY_ERROR)
+
+    def test_descriptor_and_namespace_successes_wait_for_explicit_finalization(self):
+        with (mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+              mock.patch.dict(PROFILE.PROFILE_PROC_SECURITY_CHECKS,
+                              {"descriptor": 0, "namespace": 0}, clear=True),
+              mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True)):
+            for _ in range(5):
+                PROFILE.record_proc_security("accepted", "qualified", check="descriptor")
+                self.assertNotIn("proc_security", PROFILE.PROFILE_SUMMARY_STAGES)
+            for _ in range(2):
+                PROFILE.record_proc_security("accepted", "qualified", check="namespace")
+            self.assertNotIn("proc_security", PROFILE.PROFILE_SUMMARY_STAGES)
+            self.assertTrue(PROFILE.finalize_proc_security("named-profile"))
+            self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGES["proc_security"]["status"], "PASS")
+
+    def test_functional_failure_after_descriptor_success_leaves_security_not_run(self):
+        namespace_probes = []
+        stdout_capture = io.StringIO()
+        stderr_capture = io.StringIO()
+
+        def fail_before_namespace_probes():
+            PROFILE.record_proc_security("accepted", "qualified", check="descriptor")
+            raise RuntimeError("injected functional failure before namespace probes")
+
+        def namespace_probe(*_args, **_kwargs):
+            namespace_probes.append("called")
+            return "accepted"
+
+        patchers = (
+            mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+            mock.patch.dict(PROFILE.PROFILE_PROC_SECURITY_CHECKS,
+                            {"descriptor": 0, "namespace": 0}, clear=True),
+            mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+            mock.patch.object(PROFILE, "PROFILE_STARTED", True),
+            mock.patch.object(PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+            mock.patch.object(PROFILE, "qualification", side_effect=fail_before_namespace_probes),
+            mock.patch.object(PROFILE, "probe_service_namespace", side_effect=namespace_probe),
+            mock.patch.object(PROFILE, "cleanup_profile"),
+            mock.patch.object(PROFILE, "report_profile_startup_diagnostics"),
+            mock.patch.object(PROFILE, "write_profile_step_summary"),
+            mock.patch.dict(os.environ, {
+                "GITHUB_SHA": "a" * 40, "GITHUB_ACTIONS": "",
+                "GITHUB_STEP_SUMMARY": "",
+            }, clear=False),
+            mock.patch.object(sys, "argv", ["ci-kvm-profile.py"]),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patchers:
+                stack.enter_context(patcher)
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="fixture", duration_ms=1)
+            with (contextlib.redirect_stdout(stdout_capture),
+                  contextlib.redirect_stderr(stderr_capture)):
+                result = PROFILE.main()
+                summary = PROFILE.render_profile_step_summary()
+            descriptor_checks = PROFILE.PROFILE_PROC_SECURITY_CHECKS["descriptor"]
+            namespace_checks = PROFILE.PROFILE_PROC_SECURITY_CHECKS["namespace"]
+            security_stage_recorded = "proc_security" in PROFILE.PROFILE_SUMMARY_STAGES
+            functional_stage_recorded = "profile_functional" in PROFILE.PROFILE_SUMMARY_STAGES
+
+        self.assertEqual(result, 1)
+        self.assertEqual(namespace_probes, [])
+        self.assertEqual(descriptor_checks, 1)
+        self.assertEqual(namespace_checks, 0)
+        self.assertFalse(security_stage_recorded)
+        self.assertIn("Workspace proc security acceptance: **NOT RUN**", summary)
+        self.assertTrue(functional_stage_recorded)
+
+    def test_later_namespace_probe_checks_peer_artifacts_before_returning_unavailable(self):
+        instance = SimpleNamespace(
+            workspace_unit="source-workspace.service", workspace_user="source-workspace",
+            vm_user="source-vm", vm_unit="source-vm.service",
+            metrics_unit="source-metrics.service", proxy_unit="source-proxy.service")
+        target = SimpleNamespace(name="target-profile")
+        events = []
+        response = {
+            "proc_observation": self.unavailable_observation(),
+            "process_probe_status": "not_run", "process_probe_reason": "not_run",
+            "process_probe": None,
+        }
+        service = SimpleNamespace(pw_uid=1001, pw_gid=1002)
+        namespace_reply = {
+            "denied": ["peer_disk"], "workspace_marker": "own-only",
+            "shared_runtime": None,
+        }
+
+        def run(*_args, **_kwargs):
+            events.append("peer-artifacts-probed")
+            return subprocess.CompletedProcess([], 0, json.dumps(namespace_reply), "")
+
+        def observer(_request):
+            events.append("proc-probe")
+            return json.dumps(response)
+
+        with (mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                                return_value={"ActiveState": "active", "MainPID": "123"}),
+              mock.patch.object(PROFILE.pwd, "getpwnam", return_value=service),
+              mock.patch.object(PROFILE, "profile_private_artifacts",
+                                return_value=[("peer_disk", pathlib.Path("/private/disk"), "file")]),
+              mock.patch.object(PROFILE, "run", side_effect=run),
+              mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                return_value={"mode": stat.S_IFREG | 0o444,
+                                              "device": 1, "inode": 2}),
+              mock.patch.object(PROFILE, "_invoke_profile_observer", side_effect=observer),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+              mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True)):
+            outcome = PROFILE.probe_service_namespace(
+                instance, "workspace", target, workspace_marker=(".marker", "value"),
+                peer_pid=456)
+            self.assertEqual(outcome, "unavailable")
+            self.assertTrue(PROFILE.PROFILE_PROC_SECURITY_FAILED)
+            self.assertEqual(events, ["peer-artifacts-probed", "proc-probe"])
+
+    def test_cross_profile_unavailability_completes_independent_probes_shutdown_and_fails(self):
+        with tempfile.TemporaryDirectory(prefix="profile-proc-orchestration-") as raw:
+            root = pathlib.Path(raw)
+            workspace_one = root / "workspace-one"
+            workspace_two = root / "workspace-two"
+            workspace_one.mkdir()
+            workspace_two.mkdir()
+            marker = workspace_one / ".fixture"
+            marker.write_text("guest-workspace-token", encoding="ascii")
+            mapping_path = root / "profile.json"
+            disk = root / "disk.qcow2"
+            seed = root / "seed.iso"
+            for path in (disk, seed, mapping_path):
+                path.write_bytes(b"persistent")
+
+            first = SimpleNamespace(
+                name="first", vm_uid=10, proxy_uid=11, workspace_uid=12,
+                runtime_sha="same-runtime", workspace_path=workspace_one,
+                vm_unit="first-vm", proxy_unit="first-proxy",
+                workspace_unit="first-workspace", metrics_unit="first-metrics",
+                disk=disk, seed=seed, proxy_port_file=root / "first-port",
+                workspace_socket=root / "first-workspace.sock",
+                qmp_socket=root / "first-qmp.sock", metrics_socket=root / "first-metrics.sock",
+            )
+            peer = SimpleNamespace(
+                name="peer", vm_uid=20, proxy_uid=21, workspace_uid=22,
+                runtime_sha="same-runtime", workspace_path=workspace_two,
+                vm_unit="peer-vm", proxy_unit="peer-proxy",
+                workspace_unit="peer-workspace", metrics_unit="peer-metrics",
+            )
+            event_log = []
+            unit_states = {
+                **{unit: "inactive" for unit in (
+                    peer.vm_unit, peer.proxy_unit, peer.workspace_unit, peer.metrics_unit)},
+                first.vm_unit: "active", first.proxy_unit: "active",
+                first.workspace_unit: "active", first.metrics_unit: "active",
+            }
+
+            def namespace_probe(source, role, _target, **_kwargs):
+                event_log.append(f"probe:{source.name}:{role}")
+                if role == "workspace":
+                    PROFILE.record_proc_security(
+                        "unavailable", "candidate_observation_incomplete", duration_ms=4)
+                    return "unavailable"
+                return None
+
+            def timed_run(_stage, argv, **_kwargs):
+                profile_name = argv[-1]
+                event_log.append(f"down:{profile_name}")
+                if profile_name == "ci-profile":
+                    for unit in (first.vm_unit, first.proxy_unit,
+                                 first.workspace_unit, first.metrics_unit):
+                        unit_states[unit] = "inactive"
+
+            def service_state(unit):
+                return {"ActiveState": unit_states[unit], "MainPID": "0"}
+
+            def protected_path_lstat(path):
+                if pathlib.Path(path) in (disk, seed, mapping_path):
+                    return {"mode": stat.S_IFREG | 0o600}
+                return None
+
+            def history(instance):
+                run_id = "run-first" if instance.name == "first" else "run-peer"
+                return [{"run_id": run_id}]
+
+            def qualification():
+                outcome = PROFILE.qualify_cross_profile_isolation(
+                    first, peer, workspace_one, workspace_two,
+                    ("marker", "value-one"), ("marker", "value-two"))
+                self.assertEqual(outcome, "unavailable")
+                event_log.append("cross-isolation-complete")
+                PROFILE.shutdown_profile_qualification(
+                    first, peer, marker, "token", mapping_path, {})
+                PROFILE.finish_profile_functional_acceptance(time.monotonic() - 1)
+
+            patchers = (
+                mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True),
+                mock.patch.object(PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+                mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+                mock.patch.object(PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
+                mock.patch.object(PROFILE, "verify_private_artifacts_exist",
+                                  return_value=list(range(14))),
+                mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                  return_value=b"manifest"),
+                mock.patch.object(PROFILE, "probe_service_namespace",
+                                  side_effect=namespace_probe),
+                mock.patch.object(PROFILE, "profile_metrics_identity",
+                                  side_effect=lambda instance: (
+                                      "run-first" if instance.name == "first" else "run-peer", 1)),
+                mock.patch.object(PROFILE, "profile_metrics_history", side_effect=history),
+                mock.patch.object(PROFILE, "timed_run", side_effect=timed_run),
+                mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
+                                  side_effect=service_state),
+                mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                  side_effect=protected_path_lstat),
+                mock.patch.object(PROFILE, "profile_guest_ssh",
+                                  side_effect=lambda *_args, **_kwargs:
+                                  event_log.append("primary-guest-check")),
+                mock.patch.object(PROFILE, "qualification", side_effect=qualification),
+                mock.patch.object(PROFILE, "report_profile_startup_diagnostics"),
+                mock.patch.object(PROFILE, "write_profile_step_summary"),
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "GITHUB_STEP_SUMMARY": "",
+                    "GITHUB_ACTIONS": "",
+                }, clear=False),
+                mock.patch.object(sys, "argv", ["ci-kvm-profile.py"]),
+            )
+            stdout_capture = io.StringIO()
+            stderr_capture = io.StringIO()
+            with contextlib.ExitStack() as patch_stack:
+                for patcher in patchers:
+                    patch_stack.enter_context(patcher)
+                with (contextlib.redirect_stdout(stdout_capture),
+                      contextlib.redirect_stderr(stderr_capture)):
+                    exit_status = PROFILE.main()
+                    functional_status = PROFILE.PROFILE_SUMMARY_STAGES.get(
+                        "profile_functional", {}).get("status")
+                    security_status = PROFILE.PROFILE_SUMMARY_STAGES.get(
+                        "proc_security", {}).get("status")
+                    cleanup_record = PROFILE.PROFILE_SUMMARY_STAGES.get("cleanup", {})
+
+            self.assertEqual(exit_status, 1)
+            self.assertIn("named_profile_kvm_qualification=FAIL",
+                          stderr_capture.getvalue())
+            self.assertEqual([item for item in event_log if item.startswith("probe:")], [
+                "probe:first:vm", "probe:first:metrics", "probe:first:proxy",
+                "probe:first:workspace", "probe:peer:vm", "probe:peer:metrics",
+                "probe:peer:proxy", "probe:peer:workspace",
+            ])
+            self.assertLess(event_log.index("cross-isolation-complete"),
+                            event_log.index("down:ci-profile-peer"))
+            self.assertLess(event_log.index("down:ci-profile-peer"),
+                            event_log.index("primary-guest-check"))
+            self.assertLess(event_log.index("primary-guest-check"),
+                            event_log.index("down:ci-profile"))
+            self.assertEqual(functional_status, "PASS",
+                             stderr_capture.getvalue() + stdout_capture.getvalue())
+            self.assertEqual(security_status, "FAIL")
+            self.assertEqual(cleanup_record["status"], "PASS")
+            self.assertIsNotNone(cleanup_record["duration_ms"])
+
+
+class ProfileNativeSummaryTests(unittest.TestCase):
+    def test_stages_use_shared_timer_and_optional_groups_without_leaking_error_text(self):
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.dict(os.environ, {
+                  "GITHUB_ACTIONS": "true", "LM_CI_GHA_GROUPS": "1",
+              }, clear=False),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            with PROFILE.profile_acceptance_stage("workspace_unit"):
+                pass
+            with self.assertRaisesRegex(ValueError, "token="):
+                with PROFILE.profile_acceptance_stage("profile_vm_start"):
+                    raise ValueError("token=ghp_abcdefghijklmnopqrstuvwxyz")
+            self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGES["workspace_unit"]["status"], "PASS")
+            self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGES["profile_vm_start"]["status"], "FAIL")
+            rendered = output.getvalue()
+        self.assertIn("::group::Workspace unit and socket checks", rendered)
+        self.assertIn("::endgroup::", rendered)
+        self.assertIn('"outcome":"PASS"', rendered)
+        self.assertIn('"outcome":"FAIL"', rendered)
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz", rendered)
+
+    def test_summary_separates_functional_security_and_explicit_not_run(self):
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+              mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0)):
+            PROFILE.record_profile_stage(
+                "profile_functional", "PASS", reason="guest checks passed", duration_ms=1200)
+            initial = PROFILE.render_profile_step_summary()
+            self.assertIn("Functional acceptance: **PASS**", initial)
+            self.assertIn("Workspace proc security acceptance: **NOT RUN**", initial)
+            self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |", initial)
+
+            PROFILE.record_proc_security(
+                "unavailable", "candidate_observation_incomplete", duration_ms=35)
+            rendered = PROFILE.render_profile_step_summary()
+            self.assertIn("Functional acceptance: **PASS**", rendered)
+            self.assertIn("Workspace proc security acceptance: **FAIL**", rendered)
+            self.assertIn("observer unavailable/inconclusive", rendered)
+
+    def test_summary_escaping_redaction_and_step_file(self):
+        self.assertEqual(
+            PROFILE._markdown_escape(r"\|![x](https://example.invalid)"),
+            r"\\\|!\[x\](https://example.invalid)")
+        with tempfile.TemporaryDirectory(prefix="profile-step-summary-") as raw:
+            summary = pathlib.Path(raw) / "step-summary.md"
+            summary.touch(mode=0o600)
+            with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                  mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "workspace-services-only"),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+                  mock.patch.dict(os.environ, {
+                      "RUNNER_TEMP": raw, "GITHUB_STEP_SUMMARY": str(summary),
+                      "GITHUB_ACTIONS": "true",
+                  }, clear=False),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                PROFILE.record_profile_stage(
+                    "workspace_services", "PASS", reason="service checks passed", duration_ms=4)
+                PROFILE.record_profile_stage(
+                    "candidate_install", "FAIL",
+                    reason="unsafe <value>| token=ghp_abcdefghijklmnopqrstuvwxyz",
+                    duration_ms=7)
+                PROFILE.record_proc_security(
+                    "violation", "table_owner_target_mismatch", duration_ms=8)
+                PROFILE.write_profile_step_summary()
+            rendered = summary.read_text(encoding="utf-8")
+            self.assertIn("Workspace proc security acceptance: **FAIL**", rendered)
+            self.assertIn("workspace-services-only lane", rendered)
+            self.assertIn("unsafe &lt;value&gt;\\|", rendered)
+            self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz", rendered)
+            self.assertIn("profile_step_summary=written", output.getvalue())
+
+    def test_stage_report_handoff_is_private_scoped_and_keeps_security_failure_sticky(self):
+        with tempfile.TemporaryDirectory(prefix="profile-stage-report-") as raw:
+            root = pathlib.Path(raw)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir(mode=0o700)
+            report = runner_temp / "profile-stage-report.json"
+            with (mock.patch.dict(os.environ, {"RUNNER_TEMP": str(runner_temp)}),
+                  mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0)):
+                self.assertEqual(PROFILE.validate_stage_report_path(str(report)), report)
+                with self.assertRaisesRegex(ValueError, "under RUNNER_TEMP"):
+                    PROFILE.validate_stage_report_path(
+                        str(root / "profile-stage-report.json"))
+                PROFILE.record_profile_stage(
+                    "candidate_install", "PASS", reason="candidate verified", duration_ms=2)
+                PROFILE.record_proc_security(
+                    "violation", "table_owner_target_mismatch", duration_ms=3)
+                PROFILE._write_stage_report(report)
+                self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    PROFILE.validate_stage_report_path(str(report))
+
+            with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+                  mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0)):
+                PROFILE._merge_stage_report(report)
+                self.assertEqual(
+                    PROFILE.PROFILE_SUMMARY_STAGES["candidate_install"]["status"], "PASS")
+                self.assertEqual(
+                    PROFILE.PROFILE_SUMMARY_STAGES["proc_security"]["status"], "FAIL")
+                self.assertTrue(PROFILE.PROFILE_PROC_SECURITY_FAILED)
+
+            report.write_text(json.dumps({"schema": 1, "stages": [{"stage": []}]}),
+                               encoding="utf-8")
+            report.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "invalid outcome"):
+                PROFILE._merge_stage_report(report)
+
+    def test_always_run_cleanup_appends_compact_outcome_after_main_summary(self):
+        with tempfile.TemporaryDirectory(prefix="profile-summary-retry-") as raw:
+            root = pathlib.Path(raw)
+            summary = root / "step-summary.md"
+            summary.touch(mode=0o600)
+            output = io.StringIO()
+            with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+                  mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+                  mock.patch.dict(os.environ, {
+                      "RUNNER_TEMP": raw, "GITHUB_STEP_SUMMARY": str(summary),
+                      "GITHUB_ACTIONS": "true",
+                  }, clear=False), contextlib.redirect_stdout(output),
+                  contextlib.redirect_stderr(output)):
+                PROFILE.record_profile_stage(
+                    "cleanup", "PASS", reason="verified shutdown", duration_ms=1234)
+                PROFILE.write_profile_step_summary()
+                PROFILE.record_profile_stage(
+                    "cleanup", "FAIL", reason="later cleanup check failed", duration_ms=29)
+                PROFILE.write_profile_step_summary(fallback=True)
+            rendered = summary.read_text(encoding="utf-8")
+            self.assertEqual(rendered.count("## VM workspace/profile acceptance"), 1)
+            self.assertIn("### Disposable profile cleanup", rendered)
+            self.assertIn("Result: **FAIL**", rendered)
+            self.assertIn("Duration: 0.029s", rendered)
+            self.assertIn("later cleanup check failed", rendered)
+            self.assertIn("profile_step_summary=cleanup_outcome", output.getvalue())
+            self.assertIn("profile_step_summary=written", output.getvalue())
+
+    def test_duplicate_diagnostic_artifact_keeps_first_exclusive_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="profile-artifact-first-") as raw:
+            artifact = pathlib.Path(raw) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact.write_bytes(b"first bounded evidence\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                PROFILE._write_profile_diagnostic_artifact(artifact, b"replacement evidence\n")
+            self.assertEqual(artifact.read_bytes(), b"first bounded evidence\n")
+            self.assertIn("retained first artifact", output.getvalue())
 
 
 class FixedGuestCommandSourceTests(unittest.TestCase):

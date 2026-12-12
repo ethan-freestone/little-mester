@@ -28,6 +28,8 @@ MAX_PROC_LIMITS_BYTES = 16 * 1024
 MAX_PROC_FDINFO_BYTES = 4096
 MAX_CGROUP_PROCS_BYTES = 4096
 MAX_PID_NAMESPACE_DEPTH = 64
+MAX_PROC_CANDIDATE_REPORTS = MAX_PROC_FDS
+MAX_PROC_ACCEPTED_VIEWS = 4
 PROC_SUPER_MAGIC = 0x9FA0
 PROC_UNAVAILABLE = frozenset((
     errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENOTDIR, errno.EROFS,
@@ -43,6 +45,117 @@ CLONE_NEWPID = 0x20000000
 
 class ObserverError(RuntimeError):
     """The fixed observer could not establish a required process fact."""
+
+
+class ProcClassifiedError(ObserverError):
+    """A proc observation failure with a fixed, machine-readable reason code."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+class ProcObservationUnavailable(ProcClassifiedError):
+    """A genuine procfs access failure or process-exit race."""
+
+
+class ProcEvidenceInvalid(ProcClassifiedError):
+    """Malformed, oversized, or inconsistent proc evidence."""
+
+
+class ProcPredicateRejected(ProcClassifiedError):
+    """A descriptor was observed but did not satisfy a qualification predicate."""
+
+
+class ProcSecurityViolation(ProcClassifiedError):
+    """A proc-related security property was observed to be violated."""
+
+
+PROC_OBSERVATION_STATUSES = frozenset((
+    "accepted", "unavailable", "rejected", "violation", "ambiguous", "invalid",
+))
+
+PROC_CANDIDATE_REASON_OUTCOMES = {
+    "qualified": "accepted",
+    "procfs_type_mismatch": "rejected",
+    "fd_listing_empty": "rejected",
+    "fd_listing_duplicate": "invalid",
+    "fd_listing_invalid": "invalid",
+    "fd_listing_bound_exceeded": "invalid",
+    "fd_listing_unavailable": "unavailable",
+    "descriptor_not_self_member": "rejected",
+    "fd_entry_not_magic_link": "rejected",
+    "descriptor_not_directory": "rejected",
+    "target_proc_view_not_procfs": "rejected",
+    "procfs_type_unavailable": "unavailable",
+    "fd_listing_unavailable": "unavailable",
+    "fd_entry_stat_unavailable": "unavailable",
+    "table_owner_unavailable": "unavailable",
+    "pid_namespace_unavailable": "unavailable",
+    "process_status_unavailable": "unavailable",
+    "target_identity_unavailable": "unavailable",
+    "target_proc_view_unavailable": "unavailable",
+    "fdinfo_unavailable": "unavailable",
+    "descriptor_open_unavailable": "unavailable",
+    "target_tgid_namespace_mismatch": "violation",
+    "table_owner_target_mismatch": "violation",
+    "retained_descriptor_not_opath": "violation",
+    "process_identity_invalid": "invalid",
+    "process_status_oversized": "invalid",
+    "pid_namespace_type_invalid": "invalid",
+    "target_identity_invalid": "invalid",
+    "target_proc_view_ambiguous": "invalid",
+    "fdinfo_invalid": "invalid",
+    "candidate_assessment_invalid": "invalid",
+}
+
+PROC_LISTING_REASON_OUTCOMES = {
+    "process_fd_listing_unavailable": "unavailable",
+    "process_fd_listing_empty": "rejected",
+    "process_fd_listing_invalid": "invalid",
+    "process_fd_listing_duplicate": "invalid",
+    "process_fd_listing_bound_exceeded": "invalid",
+    "native_proc_fd_listing_unavailable": "unavailable",
+    "native_proc_fd_listing_empty": "rejected",
+    "native_proc_fd_listing_invalid": "invalid",
+    "native_proc_fd_listing_duplicate": "invalid",
+    "native_proc_fd_listing_bound_exceeded": "invalid",
+    "observer_fd_listing_unavailable": "unavailable",
+    "observer_fd_listing_empty": "rejected",
+    "observer_fd_listing_invalid": "invalid",
+    "observer_fd_listing_duplicate": "invalid",
+    "observer_fd_listing_bound_exceeded": "invalid",
+}
+
+PROC_PROCESS_PROBE_REASON_OUTCOMES = {
+    "qualified": "accepted",
+    "native_proc_fd_listing_unavailable": "unavailable",
+    "native_proc_fd_listing_empty": "rejected",
+    "native_proc_fd_listing_invalid": "invalid",
+    "native_proc_fd_listing_duplicate": "invalid",
+    "native_proc_fd_listing_bound_exceeded": "invalid",
+    "proc_confinement_observation_invalid": "invalid",
+    "proc_write_probe_invalid": "invalid",
+    "peer_visibility_probe_invalid": "invalid",
+    "peer_signal_probe_invalid": "invalid",
+    "peer_signal_target_unavailable": "unavailable",
+    "proc_parent_probe_invalid": "invalid",
+    "peer_process_status_visible": "violation",
+    "peer_signal_permitted": "violation",
+    "proc_parent_escape_exposed": "violation",
+    "proc_write_control_permitted": "violation",
+    "protected_witness_exposed": "violation",
+}
+
+PROC_GENUINE_OBSERVATION_UNAVAILABLE_REASONS = frozenset((
+    "process_fd_listing_unavailable", "fd_listing_unavailable",
+    "fd_entry_stat_unavailable", "table_owner_unavailable",
+    "pid_namespace_unavailable", "process_status_unavailable",
+    "target_identity_unavailable", "target_proc_view_unavailable",
+    "fdinfo_unavailable", "descriptor_open_unavailable",
+    "procfs_type_unavailable", "native_proc_fd_listing_unavailable",
+    "observer_fd_listing_unavailable", "peer_signal_target_unavailable",
+))
 
 
 def _identity(value: object, label: str) -> tuple[int, int]:
@@ -63,8 +176,10 @@ def _is_procfs(fd: int) -> bool:
     libc.fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
     libc.fstatfs.restype = ctypes.c_int
     info = ctypes.create_string_buffer(256)
-    return (libc.fstatfs(fd, ctypes.byref(info)) == 0
-            and ctypes.c_long.from_buffer(info).value == PROC_SUPER_MAGIC)
+    if libc.fstatfs(fd, ctypes.byref(info)) != 0:
+        number = ctypes.get_errno() or errno.EIO
+        raise OSError(number, os.strerror(number))
+    return ctypes.c_long.from_buffer(info).value == PROC_SUPER_MAGIC
 
 
 def procfs_fd_directory_from_descriptor(path: os.PathLike[str] | str) -> int | None:
@@ -128,7 +243,7 @@ def _status_group_ids(raw: bytes, label: str) -> tuple[int, tuple[int, ...]]:
         key, separator, value = line.partition(b":")
         if separator and key in (b"Tgid", b"NStgid"):
             if key in fields:
-                raise ObserverError(f"{label} process group metadata is repeated")
+                raise ProcEvidenceInvalid("process_identity_invalid")
             fields[key] = value.split()
     try:
         tgid_values = fields[b"Tgid"]
@@ -142,84 +257,99 @@ def _status_group_ids(raw: bytes, label: str) -> tuple[int, tuple[int, ...]]:
         tgid = int(tgid_bytes)
         group_ids = tuple(int(value) for value in group_id_bytes)
     except (KeyError, IndexError, ValueError) as error:
-        raise ObserverError(f"{label} process group metadata is incomplete") from error
+        raise ProcEvidenceInvalid("process_identity_invalid") from error
     if (not 0 < tgid < 2**31 or not group_ids
             or len(group_ids) > MAX_PID_NAMESPACE_DEPTH
             or group_ids[0] != tgid
             or any(not 0 < number < 2**31 for number in group_ids)):
-        raise ObserverError(f"{label} process group metadata is outside its fixed range")
+        raise ProcEvidenceInvalid("process_identity_invalid")
     return tgid, group_ids
 
 
-def _pid_namespace_identity(process_fd: int) -> tuple[int, int] | None:
+def _pid_namespace_identity(process_fd: int) -> tuple[int, int]:
     """Return nsfs identity for the PID namespace attached to a proc process."""
     try:
         namespace_fd = os.open("ns/pid", os.O_RDONLY | os.O_CLOEXEC,
                                dir_fd=process_fd)
-    except OSError:
-        return None
+    except OSError as error:
+        raise ProcObservationUnavailable("pid_namespace_unavailable") from error
     try:
-        if fcntl.ioctl(namespace_fd, NS_GET_NSTYPE) != CLONE_NEWPID:
-            return None
+        try:
+            namespace_type = fcntl.ioctl(namespace_fd, NS_GET_NSTYPE)
+        except OSError as error:
+            raise ProcObservationUnavailable("pid_namespace_unavailable") from error
+        if namespace_type != CLONE_NEWPID:
+            raise ProcEvidenceInvalid("pid_namespace_type_invalid")
         info = os.fstat(namespace_fd)
         if info.st_ino <= 0:
-            return None
+            raise ProcEvidenceInvalid("pid_namespace_type_invalid")
         # Namespace descriptors are nsfs objects; this is not a procfs
         # directory-inode comparison and is stable across proc mount views.
         return info.st_dev, info.st_ino
-    except OSError:
-        return None
+    except OSError as error:
+        raise ProcObservationUnavailable("pid_namespace_unavailable") from error
     finally:
         os.close(namespace_fd)
 
 
 def _proc_process_identity(
-        process_fd: int, label: str) -> tuple[int, tuple[int, ...], tuple[int, int]] | None:
+        process_fd: int, label: str) -> tuple[int, tuple[int, ...], tuple[int, int]]:
     """Read bounded process-group and PID-namespace facts from a proc directory."""
-    if not _is_procfs(process_fd):
-        return None
+    try:
+        is_procfs = _is_procfs(process_fd)
+    except OSError as error:
+        raise ProcObservationUnavailable("procfs_type_unavailable") from error
+    if not is_procfs:
+        raise ProcEvidenceInvalid("process_directory_not_procfs")
     namespace_identity = _pid_namespace_identity(process_fd)
-    if namespace_identity is None:
-        return None
     try:
         status_fd = os.open("status", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
                             dir_fd=process_fd)
-    except OSError:
-        return None
+    except OSError as error:
+        raise ProcObservationUnavailable("process_status_unavailable") from error
     try:
-        if not stat.S_ISREG(os.fstat(status_fd).st_mode):
-            return None
-        tgid, group_ids = _status_group_ids(
-            _bounded_read_fd(status_fd, MAX_PROC_STATUS_BYTES), label)
+        try:
+            status_info = os.fstat(status_fd)
+        except OSError as error:
+            raise ProcObservationUnavailable("process_status_unavailable") from error
+        if not stat.S_ISREG(status_info.st_mode):
+            raise ProcEvidenceInvalid("process_identity_invalid")
+        try:
+            raw_status = _bounded_read_fd(status_fd, MAX_PROC_STATUS_BYTES)
+        except ObserverError as error:
+            raise ProcEvidenceInvalid("process_status_oversized") from error
+        tgid, group_ids = _status_group_ids(raw_status, label)
         return tgid, group_ids, namespace_identity
-    except (OSError, ObserverError):
-        return None
+    except OSError as error:
+        raise ProcObservationUnavailable("process_status_unavailable") from error
     finally:
         os.close(status_fd)
 
 
 def _proc_fd_table_owner(
-        root_fd: int) -> tuple[int, tuple[int, ...], tuple[int, int]] | None:
+        root_fd: int) -> tuple[int, tuple[int, ...], tuple[int, int]]:
     """Read the process identity from the proc directory owning this FD table."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                              dir_fd=root_fd)
-        try:
-            return _proc_process_identity(process_fd, "retained proc-FD directory owner")
-        finally:
-            os.close(process_fd)
-    except OSError:
-        return None
+    except OSError as error:
+        raise ProcObservationUnavailable("table_owner_unavailable") from error
+    try:
+        return _proc_process_identity(process_fd, "retained proc-FD directory owner")
+    finally:
+        os.close(process_fd)
 
 
 def _process_group_ids(
         pid: int, proc_root: pathlib.Path) -> tuple[tuple[int, ...], tuple[int, int]]:
     """Return a target's TGID chain and PID namespace identity."""
-    process_fd = os.open(proc_root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        process_fd = os.open(
+            proc_root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as error:
+        raise ProcObservationUnavailable("target_identity_unavailable") from error
     try:
         identity = _proc_process_identity(process_fd, "target")
-        if identity is None:
-            raise ObserverError("target process directory is not on procfs")
     finally:
         os.close(process_fd)
     _tgid, group_ids, namespace_identity = identity
@@ -240,10 +370,10 @@ def _proc_view_identifies_target(
     )
 
 
-def _target_tgid_in_proc_view(
+def _target_tgid_in_proc_view_evidence(
         root_fd: int, target_group_ids: tuple[int, ...],
-        target_pid_namespace: tuple[int, int]) -> int | None:
-    """Locate the target through the retained handle's own procfs PID view."""
+        target_pid_namespace: tuple[int, int]) -> int:
+    """Return the exact target TGID or a typed unavailable/invalid/violation result."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                              dir_fd=root_fd)
@@ -252,56 +382,82 @@ def _target_tgid_in_proc_view(
                                    dir_fd=process_fd)
         finally:
             os.close(process_fd)
-    except OSError:
-        return None
-    matches = []
+    except OSError as error:
+        raise ProcObservationUnavailable("target_proc_view_unavailable") from error
+    matches: list[int] = []
+    incomplete = False
+    observed_candidate = False
     try:
-        if not _is_procfs(proc_root_fd):
-            return None
+        try:
+            is_procfs = _is_procfs(proc_root_fd)
+        except OSError as error:
+            raise ProcObservationUnavailable("target_proc_view_unavailable") from error
+        if not is_procfs:
+            raise ProcPredicateRejected("target_proc_view_not_procfs")
         for candidate_tgid in target_group_ids:
             try:
                 candidate_fd = os.open(
                     str(candidate_tgid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
                     dir_fd=proc_root_fd)
-            except OSError:
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+                    incomplete = True
                 continue
             try:
-                identity = _proc_process_identity(candidate_fd, "target in retained proc view")
-                if identity is None:
+                try:
+                    identity = _proc_process_identity(
+                        candidate_fd, "target in retained proc view")
+                except ProcObservationUnavailable:
+                    incomplete = True
                     continue
+                observed_candidate = True
                 tgid, group_ids, namespace_identity = identity
                 if _proc_view_identifies_target(
                         target_group_ids, target_pid_namespace, tgid, group_ids,
                         namespace_identity):
                     matches.append(tgid)
+                # A readable process at a colliding numeric PID is an observed
+                # non-match, not an attribution error.
             finally:
                 os.close(candidate_fd)
     finally:
         os.close(proc_root_fd)
-    if len(matches) != 1:
-        return None
-    return matches[0]
+    if len(matches) == 1 and not incomplete:
+        return matches[0]
+    if len(matches) > 1:
+        raise ProcEvidenceInvalid("target_proc_view_ambiguous")
+    if incomplete:
+        raise ProcObservationUnavailable("target_proc_view_unavailable")
+    if not observed_candidate:
+        # No target-chain PID could be inspected through this retained view.
+        # Ancestor traversal can be intentionally bounded by proc bind mounts;
+        # absence of a visible candidate is unknown, not proof of an identity
+        # mismatch.
+        raise ProcObservationUnavailable("target_proc_view_unavailable")
+    raise ProcSecurityViolation("target_tgid_namespace_mismatch")
 
 
 def _numeric_entries(directory: int | os.PathLike[str] | str, *, limit: int,
-                     label: str) -> list[int]:
+                     label: str, reason_prefix: str) -> list[int]:
     """List only a bounded set of decimal procfs entries."""
     numbers: list[int] = []
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
-                if len(numbers) >= limit or not entry.name.isdecimal():
-                    raise ObserverError(f"{label} entries are invalid or exceed their fixed bound")
+                if not entry.name.isascii() or not entry.name.isdecimal():
+                    raise ProcEvidenceInvalid(f"{reason_prefix}_invalid")
                 number = int(entry.name)
                 if number < 0 or number >= 2**31:
-                    raise ObserverError(f"{label} contains an invalid numeric entry")
+                    raise ProcEvidenceInvalid(f"{reason_prefix}_invalid")
+                if len(numbers) >= limit:
+                    raise ProcEvidenceInvalid(f"{reason_prefix}_bound_exceeded")
                 numbers.append(number)
     except OSError as error:
-        raise ObserverError(f"{label} could not be listed") from error
+        raise ProcObservationUnavailable(f"{reason_prefix}_unavailable") from error
     if not numbers:
-        raise ObserverError(f"{label} is empty")
+        raise ProcPredicateRejected(f"{reason_prefix}_empty")
     if len(set(numbers)) != len(numbers):
-        raise ObserverError(f"{label} contains duplicate numeric entries")
+        raise ProcEvidenceInvalid(f"{reason_prefix}_duplicate")
     return sorted(numbers)
 
 
@@ -325,67 +481,186 @@ def _fdinfo(pid: int, number: int, proc_root: pathlib.Path) -> tuple[int, int]:
     return flags, mount_id
 
 
-def _process_fd_directory_view(pid: int, number: int, root_fd: int,
-                               proc_root: pathlib.Path) -> dict[str, object] | None:
-    """Accept only a proc FD table, not its regular-file fdinfo sibling."""
-    if not _is_procfs(root_fd):
-        return None
+def _assess_process_fd_directory(
+        pid: int, number: int, root_fd: int,
+        proc_root: pathlib.Path) -> dict[str, object]:
+    """Return a stable, classified assessment for one opened FD target."""
+    try:
+        on_procfs = _is_procfs(root_fd)
+    except OSError:
+        return {"outcome": "unavailable", "reason": "procfs_type_unavailable"}
+    if not on_procfs:
+        return {"outcome": "rejected", "reason": "procfs_type_mismatch"}
     try:
         entries = _numeric_entries(root_fd, limit=MAX_PROC_FDS,
-                                   label="native proc FD directory")
-    except ObserverError:
-        return None
+                                   label="native proc FD directory",
+                                   reason_prefix="fd_listing")
+    except ProcObservationUnavailable as error:
+        return {"outcome": "unavailable", "reason": error.code}
+    except ProcPredicateRejected as error:
+        return {"outcome": "rejected", "reason": error.code}
+    except ProcEvidenceInvalid as error:
+        return {"outcome": "invalid", "reason": error.code}
     if number not in entries:
-        return None
+        return {"outcome": "rejected", "reason": "descriptor_not_self_member"}
     try:
         selected_entry = os.stat(str(number), dir_fd=root_fd,
                                  follow_symlinks=False)
     except OSError:
-        return None
+        return {"outcome": "unavailable", "reason": "fd_entry_stat_unavailable"}
     # /proc/<pid>/fd entries are magic-link symlinks. The parallel fdinfo
     # directory has regular files, even though its entries are also numeric.
     if not stat.S_ISLNK(selected_entry.st_mode):
-        return None
-    owner_identity = _proc_fd_table_owner(root_fd)
-    if owner_identity is None:
-        return None
+        return {"outcome": "rejected", "reason": "fd_entry_not_magic_link"}
+    try:
+        owner_identity = _proc_fd_table_owner(root_fd)
+    except ProcObservationUnavailable as error:
+        # The bind-mounted proc/self/fd topology can intentionally deny ascent;
+        # keep this unknown rather than inventing an owner or dropping the proof.
+        return {"outcome": "unavailable", "reason": error.code}
+    except ProcEvidenceInvalid as error:
+        return {"outcome": "invalid", "reason": error.code}
+    except ProcPredicateRejected as error:
+        return {"outcome": "rejected", "reason": error.code}
     owner_tgid, _owner_group_ids, owner_pid_namespace = owner_identity
     try:
         target_group_ids, target_pid_namespace = _process_group_ids(pid, proc_root)
-        target_view_tgid = _target_tgid_in_proc_view(
+    except ProcObservationUnavailable as error:
+        return {"outcome": "unavailable", "reason": error.code}
+    except ProcEvidenceInvalid as error:
+        return {"outcome": "invalid", "reason": error.code}
+    try:
+        target_view_tgid = _target_tgid_in_proc_view_evidence(
             root_fd, target_group_ids, target_pid_namespace)
-    except (OSError, ObserverError):
-        return None
+    except ProcObservationUnavailable as error:
+        return {"outcome": "unavailable", "reason": error.code}
+    except ProcPredicateRejected as error:
+        return {"outcome": "rejected", "reason": error.code}
+    except ProcEvidenceInvalid as error:
+        return {"outcome": "invalid", "reason": error.code}
+    except ProcSecurityViolation as error:
+        return {"outcome": "violation", "reason": error.code}
     # Resolve the target through this retained handle's procfs view, then
     # compare exact TGIDs there. Namespace identities are nsfs objects, not
     # proc-directory inode comparisons; the ordered NStgid chain prevents an
     # outer PID from colliding numerically with a nested PID.
-    if (target_view_tgid is None
-            or owner_tgid != target_view_tgid
-            or owner_pid_namespace != target_pid_namespace):
-        return None
+    if owner_tgid != target_view_tgid or owner_pid_namespace != target_pid_namespace:
+        return {"outcome": "violation", "reason": "table_owner_target_mismatch"}
     try:
         flags, mount_id = _fdinfo(pid, number, proc_root)
-    except (OSError, ObserverError):
-        return None
+    except OSError:
+        return {"outcome": "unavailable", "reason": "fdinfo_unavailable"}
+    except ObserverError:
+        return {"outcome": "invalid", "reason": "fdinfo_invalid"}
     # Native virtiofsd retains this handle with O_PATH; O_DIRECTORY is not
     # implied by that descriptor mode and is not part of the contract.
     if not flags & os.O_PATH:
-        return None
+        return {"outcome": "violation", "reason": "retained_descriptor_not_opath"}
     try:
         read_only = bool(os.fstatvfs(root_fd).f_flag & os.ST_RDONLY)
     except OSError:
         read_only = None
-    # The fdinfo mount ID is retained as diagnostic metadata; fstatfs above is
-    # the filesystem check and the selected proc-FD entry proves table membership.
+    # The mount ID and readonly state are diagnostics only. The required
+    # filesystem property is fstatfs(procfs); neither value is compared to a
+    # mount-table entry or required to indicate a readonly mount.
+    return {"outcome": "accepted", "reason": "qualified",
+            "view": {
+                "filesystem": "proc", "process_pid": pid, "descriptor": number,
+                "entries": entries, "fdinfo_flags": flags, "mount_id": mount_id,
+                "read_only": read_only, "table_owner_tgid": owner_tgid,
+                "target_proc_view_tgid": target_view_tgid,
+                "owner_pid_namespace": list(owner_pid_namespace),
+                "target_pid_namespace": list(target_pid_namespace),
+            }}
+
+
+def _proc_observation_from_candidates(
+        descriptor_count: int,
+        assessments: list[tuple[int, dict[str, object]]]) -> dict[str, object]:
+    """Aggregate every numeric FD candidate without discarding its outcome."""
+    views: list[dict[str, object]] = []
+    reports: list[dict[str, object]] = []
+    reason_counts: dict[str, int] = {}
+    accepted_count = rejected_count = observation_error_count = 0
+    violation_count = invalid_count = 0
+
+    for number, assessment in assessments:
+        outcome = assessment.get("outcome")
+        reason = assessment.get("reason")
+        if (type(outcome) is not str or type(reason) is not str
+                or PROC_CANDIDATE_REASON_OUTCOMES.get(reason) != outcome):
+            raise ProcEvidenceInvalid("candidate_assessment_invalid")
+        if outcome == "accepted":
+            view = assessment.get("view")
+            if type(view) is not dict or view.get("descriptor") != number:
+                raise ProcEvidenceInvalid("candidate_assessment_invalid")
+            if len(views) < MAX_PROC_ACCEPTED_VIEWS:
+                views.append(view)
+            accepted_count += 1
+        else:
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            if outcome == "rejected":
+                rejected_count += 1
+            elif outcome == "unavailable":
+                observation_error_count += 1
+            elif outcome == "violation":
+                violation_count += 1
+            else:
+                invalid_count += 1
+        if len(reports) < MAX_PROC_CANDIDATE_REPORTS:
+            reports.append({"descriptor": number, "outcome": outcome,
+                            "reasons": [reason]})
+
+    if violation_count:
+        status, reason = "violation", "observed_candidate_mismatch"
+    elif invalid_count:
+        status, reason = "invalid", "candidate_evidence_invalid"
+    elif accepted_count > 1:
+        status, reason = "ambiguous", "multiple_qualifying_views"
+    elif observation_error_count:
+        status, reason = "unavailable", "candidate_observation_incomplete"
+    elif accepted_count == 1:
+        status, reason = "accepted", "qualified"
+    else:
+        status, reason = "rejected", "no_qualifying_view"
     return {
-        "filesystem": "proc", "process_pid": pid, "descriptor": number,
-        "entries": entries, "fdinfo_flags": flags, "mount_id": mount_id,
-        "read_only": read_only, "table_owner_tgid": owner_tgid,
-        "target_proc_view_tgid": target_view_tgid,
-        "owner_pid_namespace": list(owner_pid_namespace),
-        "target_pid_namespace": list(target_pid_namespace),
+        "status": status, "reason": reason,
+        "accepted_count": accepted_count, "rejected_count": rejected_count,
+        "descriptor_views": views, "descriptor_count": descriptor_count,
+        "candidate_count": len(assessments), "candidate_reports": reports,
+        "candidate_reports_omitted": len(assessments) - len(reports),
+        "observation_error_count": observation_error_count,
+        "violation_count": violation_count, "invalid_count": invalid_count,
+        "rejection_counts": dict(sorted(reason_counts.items())),
     }
+
+
+def _proc_listing_failure(error: ProcClassifiedError) -> dict[str, object]:
+    """Encode bounded failure before a descriptor candidate list is available."""
+    base: dict[str, object] = {
+        "accepted_count": 0, "rejected_count": 0, "descriptor_views": [],
+        "descriptor_count": None, "candidate_count": 0, "candidate_reports": [],
+        "candidate_reports_omitted": 0, "observation_error_count": 0,
+        "violation_count": 0, "invalid_count": 0, "rejection_counts": {},
+    }
+    if isinstance(error, ProcObservationUnavailable):
+        return {**base, "status": "unavailable", "reason": error.code,
+                "observation_error_count": 1,
+                "rejection_counts": {error.code: 1}}
+    if isinstance(error, ProcPredicateRejected):
+        return {**base, "status": "rejected", "reason": error.code,
+                "descriptor_count": 0, "rejected_count": 1,
+                "rejection_counts": {error.code: 1}}
+    return {**base, "status": "invalid", "reason": error.code, "invalid_count": 1,
+            "rejection_counts": {error.code: 1}}
+
+
+def _process_fd_directory_view(pid: int, number: int, root_fd: int,
+                               proc_root: pathlib.Path) -> dict[str, object] | None:
+    """Accept only a proc FD table, not its regular-file fdinfo sibling."""
+    assessment = _assess_process_fd_directory(pid, number, root_fd, proc_root)
+    view = assessment.get("view")
+    return view if assessment.get("outcome") == "accepted" and isinstance(view, dict) else None
 
 
 def proc_path_identity(path: str, proc_root_fd: int) -> tuple[int, int] | None:
@@ -412,9 +687,9 @@ def _reject_witness(path: str, label: str, witness: tuple[int, int],
     try:
         exposed = proc_path_matches_witness(path, proc_root_fd, witness)
     except OSError as error:
-        raise ObserverError(f"{label} confinement probe failed unexpectedly") from error
+        raise ProcEvidenceInvalid("proc_confinement_observation_invalid") from error
     if exposed:
-        raise ObserverError(f"{label} exposes a protected filesystem witness")
+        raise ProcSecurityViolation("protected_witness_exposed")
 
 
 def _reject_all_witnesses(path: str, label: str, runtime_witness: tuple[int, int],
@@ -429,10 +704,10 @@ def _probe_write_open(path: str, proc_root_fd: int) -> None:
                      dir_fd=proc_root_fd)
     except OSError as error:
         if error.errno not in PROC_UNAVAILABLE:
-            raise ObserverError("proc write-control probe failed unexpectedly") from error
+            raise ProcEvidenceInvalid("proc_write_probe_invalid") from error
         return
     os.close(fd)
-    raise ObserverError("native proc FD directory permits write-open of a kernel control")
+    raise ProcSecurityViolation("proc_write_control_permitted")
 
 
 def workspace_process_probe(
@@ -448,32 +723,35 @@ def workspace_process_probe(
     if os.getuid() != 0 or os.getgid() != 0:
         raise ObserverError("workspace process probe did not begin as namespace root")
 
+    # Enumerate only to cover each actual proc FD magic link below. PID values
+    # belong to a different namespace and are not compared with these numbers.
     fd_numbers = set(_numeric_entries(
-        proc_fd_dir, limit=MAX_PROC_FDS, label="native virtiofsd proc descriptor"))
-    if peer_pid in fd_numbers:
-        raise ObserverError("peer host PID unexpectedly appears in the native FD directory")
+        proc_fd_dir, limit=MAX_PROC_FDS, label="native virtiofsd proc descriptor",
+        reason_prefix="native_proc_fd_listing"))
     try:
         fd = os.open(f"{peer_pid}/status", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                      dir_fd=proc_fd_dir)
         os.close(fd)
     except OSError as error:
         if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EBADF):
-            raise ObserverError("peer process visibility probe failed unexpectedly") from error
+            raise ProcEvidenceInvalid("peer_visibility_probe_invalid") from error
     else:
-        raise ObserverError("native proc FD directory exposes a peer process status path")
+        raise ProcSecurityViolation("peer_process_status_visible")
     try:
         os.kill(peer_pid, 0)
     except OSError as error:
+        if error.errno == errno.ESRCH:
+            raise ProcObservationUnavailable("peer_signal_target_unavailable") from error
         if error.errno != errno.EPERM:
-            raise ObserverError("peer process signal denial was not proved by EPERM") from error
+            raise ProcEvidenceInvalid("peer_signal_probe_invalid") from error
     else:
-        raise ObserverError("workspace service can signal another profile process")
+        raise ProcSecurityViolation("peer_signal_permitted")
 
     try:
         if proc_path_identity("../../../../../../etc/passwd", proc_fd_dir) is not None:
-            raise ObserverError("proc parent traversal unexpectedly exposed a host path")
+            raise ProcSecurityViolation("proc_parent_escape_exposed")
     except OSError as error:
-        raise ObserverError("proc parent traversal probe failed unexpectedly") from error
+        raise ProcEvidenceInvalid("proc_parent_probe_invalid") from error
 
     for path in ("../../../../../../usr/bin/virtiofsd",
                  "../../../../../../etc/hostname"):
@@ -544,31 +822,56 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
 
     root_fd = -1
     proc_fd_dir = -1
-    proc_fds: list[tuple[str, int]] = []
+    proc_fds: list[tuple[int, int]] = []
     namespace_fds: list[int] = []
     try:
         root_fd = os.open(
             f"/proc/{target_pid}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-        process_fd_numbers = _numeric_entries(
-            f"/proc/{target_pid}/fd", limit=MAX_PROC_FDS,
-            label="target process descriptor table")
-        proc_fds = procfs_fd_directories_from_descriptors(
-            f"/proc/{target_pid}/fd/{number}" for number in process_fd_numbers)
-        qualifying = []
-        for descriptor_path, descriptor_fd in list(proc_fds):
-            number = int(pathlib.Path(descriptor_path).name)
-            if _process_fd_directory_view(
-                    target_pid, number, descriptor_fd, pathlib.Path("/proc")) is not None:
-                qualifying.append((descriptor_path, descriptor_fd))
+        try:
+            process_fd_numbers = _numeric_entries(
+                f"/proc/{target_pid}/fd", limit=MAX_PROC_FDS,
+                label="target process descriptor table",
+                reason_prefix="process_fd_listing")
+        except ProcClassifiedError as error:
+            return {"proc_observation": _proc_listing_failure(error),
+                    "process_probe_status": "not_run", "process_probe_reason": "not_run",
+                    "process_probe": None}
+
+        assessments: list[tuple[int, dict[str, object]]] = []
+        for number in process_fd_numbers:
+            assessment: dict[str, object]
+            try:
+                descriptor_fd = os.open(
+                    f"/proc/{target_pid}/fd/{number}",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            except OSError as error:
+                if error.errno in (errno.ENOTDIR, errno.EINVAL):
+                    assessment = {"outcome": "rejected",
+                                  "reason": "descriptor_not_directory"}
+                else:
+                    assessment = {"outcome": "unavailable",
+                                  "reason": "descriptor_open_unavailable"}
             else:
-                os.close(descriptor_fd)
-                proc_fds.remove((descriptor_path, descriptor_fd))
-        if len(qualifying) != 1:
-            raise ObserverError(
-                "actual workspace native proc-FD directory is unavailable or ambiguous")
-        proc_fd_dir = qualifying[0][1]
+                assessment = _assess_process_fd_directory(
+                    target_pid, number, descriptor_fd, pathlib.Path("/proc"))
+                if assessment.get("outcome") == "accepted":
+                    proc_fds.append((number, descriptor_fd))
+                else:
+                    os.close(descriptor_fd)
+            assessments.append((number, assessment))
+
+        proc_observation = _proc_observation_from_candidates(
+            len(process_fd_numbers), assessments)
+        if proc_observation["status"] != "accepted":
+            return {"proc_observation": proc_observation,
+                    "process_probe_status": "not_run", "process_probe_reason": "not_run",
+                    "process_probe": None}
+        if len(proc_fds) != 1:
+            raise ProcEvidenceInvalid("candidate_assessment_invalid")
+        proc_fd_dir = proc_fds[0][1]
         open_fds = _numeric_entries(
-            "/proc/self/fd", limit=MAX_PROC_FDS, label="observer descriptor table")
+            "/proc/self/fd", limit=MAX_PROC_FDS, label="observer descriptor table",
+            reason_prefix="observer_fd_listing")
         libc = ctypes.CDLL(None, use_errno=True)
         for name in ("user", "mnt"):
             namespace_fds.append(os.open(
@@ -595,7 +898,28 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
                     if error.errno != errno.EBADF:
                         raise
         _drop_observer_capabilities()
-        return workspace_process_probe(request, proc_fd_dir=proc_fd_dir, root_fd=root_fd)
+        try:
+            process_probe = workspace_process_probe(
+                request, proc_fd_dir=proc_fd_dir, root_fd=root_fd)
+        except ProcSecurityViolation as error:
+            return {"proc_observation": proc_observation,
+                    "process_probe_status": "violation",
+                    "process_probe_reason": error.code, "process_probe": None}
+        except ProcObservationUnavailable as error:
+            return {"proc_observation": proc_observation,
+                    "process_probe_status": "unavailable",
+                    "process_probe_reason": error.code, "process_probe": None}
+        except ProcEvidenceInvalid as error:
+            return {"proc_observation": proc_observation,
+                    "process_probe_status": "invalid",
+                    "process_probe_reason": error.code, "process_probe": None}
+        except ProcPredicateRejected as error:
+            return {"proc_observation": proc_observation,
+                    "process_probe_status": "rejected",
+                    "process_probe_reason": error.code, "process_probe": None}
+        return {"proc_observation": proc_observation,
+                "process_probe_status": "accepted", "process_probe_reason": "qualified",
+                "process_probe": process_probe}
     finally:
         for fd in namespace_fds:
             try:
@@ -617,29 +941,36 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
 
 
 def proc_exposure(pid: int, proc_root: pathlib.Path) -> dict[str, object]:
-    """Observe the daemon's live proc FD-directory handle using procfs semantics."""
+    """Return bounded, typed evidence for proc-FD candidates owned by one process."""
     process_root = proc_root / str(pid)
     fd_directory = process_root / "fd"
-    descriptor_numbers = _numeric_entries(
-        fd_directory, limit=MAX_PROC_FDS, label="daemon process FD table")
-    roots = procfs_fd_directories_from_descriptors(
-        fd_directory / str(number) for number in descriptor_numbers)
-    views: list[dict[str, object]] = []
     try:
-        for descriptor_path, root_fd in roots:
-            number = int(pathlib.Path(descriptor_path).name)
-            view = _process_fd_directory_view(pid, number, root_fd, proc_root)
-            if view is not None:
-                views.append(view)
-    finally:
-        for _descriptor_path, root_fd in roots:
+        descriptor_numbers = _numeric_entries(
+            fd_directory, limit=MAX_PROC_FDS, label="daemon process FD table",
+            reason_prefix="process_fd_listing")
+    except ProcClassifiedError as error:
+        return _proc_listing_failure(error)
+
+    assessments: list[tuple[int, dict[str, object]]] = []
+    for number in descriptor_numbers:
+        assessment: dict[str, object]
+        try:
+            root_fd = os.open(fd_directory / str(number),
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as error:
+            if error.errno in (errno.ENOTDIR, errno.EINVAL):
+                assessment = {"outcome": "rejected", "reason": "descriptor_not_directory"}
+            else:
+                assessment = {
+                    "outcome": "unavailable", "reason": "descriptor_open_unavailable"}
+        else:
             try:
+                assessment = _assess_process_fd_directory(
+                    pid, number, root_fd, proc_root)
+            finally:
                 os.close(root_fd)
-            except OSError:
-                pass
-    if len(views) != 1:
-        raise ObserverError("native proc FD-directory descriptor is unavailable or ambiguous")
-    return {"descriptor_views": views}
+        assessments.append((number, assessment))
+    return _proc_observation_from_candidates(len(descriptor_numbers), assessments)
 
 
 def _record_process(number: int) -> dict[str, object]:
@@ -732,9 +1063,13 @@ def observe_process_evidence(request: Mapping[str, object]) -> dict[str, object]
         daemon_pid = item.get("pid")
         if type(daemon_pid) is not int:
             raise ObserverError("virtiofsd process record has an invalid PID")
-        daemon = dict(item)
-        daemon["proc_exposure"] = proc_exposure(daemon_pid, pathlib.Path("/proc"))
-        daemons.append(daemon)
+        daemons.append(dict(item))
+    # virtiofsd's systemd MainPID is the selected worker. Its forking parent
+    # waits for the worker and is not required to retain the worker's O_PATH
+    # proc/self/fd handle. Do not apply worker-only evidence to every process.
+    selected = [item for item in daemons if item.get("pid") == pid]
+    if len(selected) == 1:
+        selected[0]["proc_exposure"] = proc_exposure(pid, pathlib.Path("/proc"))
     workspace_identity: list[int] | None = None
     if workspace:
         info = os.stat(workspace)
