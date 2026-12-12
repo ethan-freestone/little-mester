@@ -100,16 +100,24 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
     def test_process_identity_reads_nstgid_without_opening_namespace_fds(self):
         process_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         native_open = os.open
+        native_readlink = os.readlink
+        namespace_fd_attempts = []
 
         def deny_namespace_fd(path, flags, *args, **kwargs):
-            if os.fspath(path) == "ns/pid":
+            normalized_path = os.path.normpath(os.fsdecode(os.fspath(path)))
+            if normalized_path == "ns/pid" or normalized_path.endswith("/ns/pid"):
+                namespace_fd_attempts.append((path, kwargs.get("dir_fd")))
                 raise PermissionError(errno.EACCES, "namespace descriptors unavailable")
             return native_open(path, flags, *args, **kwargs)
 
         try:
-            with mock.patch.object(OBSERVER.os, "open", side_effect=deny_namespace_fd):
+            with (mock.patch.object(OBSERVER.os, "open", side_effect=deny_namespace_fd),
+                  mock.patch.object(OBSERVER.os, "readlink",
+                                    wraps=native_readlink) as readlink):
                 tgid, group_ids, namespace_identity = OBSERVER._proc_process_identity(
                     process_fd, "live proc")
+            readlink.assert_called_once_with("ns/pid", dir_fd=process_fd)
+            self.assertEqual(namespace_fd_attempts, [])
         finally:
             os.close(process_fd)
         self.assertEqual(tgid, os.getpid())

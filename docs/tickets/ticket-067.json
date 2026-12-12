@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-12T19:56:09.326Z",
+  "updated_at": "2026-12-12T20:23:36.357Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -218,7 +218,13 @@
       "tests/ci-kvm-profile-diagnostics.test.py::ProfileObserverPidNamespaceTests — directly imports the checked-in observer module and tests valid namespace PID 1 chains plus malformed/inconsistent/deep chains and host-request PID refusal.",
       "tests/vm-profile-control.test.py: equivalent instances from fresh core loads admit; changed derived memory refuses before systemd start",
       "tests/ci-kvm-profile-diagnostics.test.py: PID namespace symlink inode parsing, no namespace-FD open, and typed malformed or unavailable outcomes",
-      "tests/ci-kvm-profile-diagnostics.test.py: nested TGID chains, PID namespace inode mismatch, collision ambiguity, and closed evidence schema"
+      "tests/ci-kvm-profile-diagnostics.test.py: nested TGID chains, PID namespace inode mismatch, collision ambiguity, and closed evidence schema",
+      "tests/vm-profile-control.test.py: two equal valid mappings independently passed through production core instance_from_mapping; all fields match despite generated dataclass inequality",
+      "tests/vm-profile-control.test.py: changed derived vm_unit refuses before admission and systemd start",
+      "tests/ci-kvm-profile-diagnostics.test.py: live /proc/self identity requires readlink of ns/pid relative to the opened process directory",
+      "tests/vm-profile-control.test.py: changed vm_unit is taken from a separately production-core-derived profile descriptor and refused before admission or systemd start; supersedes the earlier memory-field variant",
+      "tests/vm-profile-control.test.py: the descriptor comparator rejects changes to every declared dataclass field",
+      "tests/ci-kvm-profile-diagnostics.test.py: live namespace-FD open denial covers relative and absolute ns/pid paths and records attempted opens"
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -630,6 +636,21 @@
       "timestamp": "2026-12-12T19:56:09.326Z",
       "author": "cli",
       "body": "Independent review update (2026-12-12): GPT-6 Sol Medium completed a read-only review of the profile admission comparison, PID namespace symlink identity path, evidence validator, and focused tests. It reported no blocking findings and made no file changes. This source review is not hosted KVM qualification; the exact run #393 namespace operation/errno and admission field or writer remain unproven. No acceptance criterion promoted."
+    },
+    {
+      "timestamp": "2026-12-12T20:10:06.501Z",
+      "author": "cli",
+      "body": "Review follow-up for commit 0e624f432cc9fa18492c59f5cd18102444ddfbd9 (2026-12-12): strengthened the profile admission regressions to build complete core-valid unprovisioned mappings and independently call the production fixed core instance_from_mapping path. The test asserts mapping equality, equality of every declared instance field, false generated dataclass equality, and true descriptor comparison. The refusal case alters the derived vm_unit and verifies refusal before admission or any systemd start. The live /proc/self observer test now asserts the exact os.readlink(\"ns/pid\", dir_fd=process_fd) call while retaining the namespace-FD-open denial.\n\nFocused suites passed: vm-profile-control 172 passed / 5 skipped; profile diagnostics 102 passed; selected Ruff and diff checks passed. Full ./scripts/validate all --serial passed all groups from base HEAD 0e624f432cc9fa18492c59f5cd18102444ddfbd9: Python/Bats, Node/ticket (151 passed, 1 existing todo), ShellCheck, Ruff, scoped mypy, workflow checks, and ticket store. This is local regression coverage only. No acceptance criterion promoted, and no hosted KVM or guest qualification was run."
+    },
+    {
+      "timestamp": "2026-12-12T20:13:23.868Z",
+      "author": "cli",
+      "body": "Sol Medium review remediation (2026-12-12): the changed vm_unit now comes from an independently production-core-derived valid mapping for another profile, rather than a hard-coded replacement; tests use fixed valid owner UID 1000 so core mapping validation also works when the suite runs as root. The exact /proc/self readlink assertion and production instance_from_mapping coverage remain. The prior test-created ledger entry describing the memory-field variant is retained as history because ticket CLI ledger updates merge without deleting entries; this new entry supersedes it as current coverage. Focused suites and selected Ruff pass after remediation; full serial validation and a second Sol review are pending. No acceptance status promoted."
+    },
+    {
+      "timestamp": "2026-12-12T20:23:36.356Z",
+      "author": "cli",
+      "body": "Second Sol Medium review follow-up (2026-12-12): review reported no blocking findings and two low coverage suggestions. Both were addressed: the live observer regression now denies and records namespace FD opens whose normalized path is ns/pid, including absolute proc paths, and the descriptor admission regression changes each declared dataclass field in turn and confirms the comparator rejects every mismatch. The separate production-core-derived vm_unit mismatch, fixed owner UID 1000, exact os.readlink(\"ns/pid\", dir_fd=process_fd) assertion, and historical/superseded memory-field ledger entry remain accurately represented. Final focused suites passed (profile-control 172 passed / 5 skipped; diagnostics 102 passed); selected Ruff and diff checks passed. Final ./scripts/validate all --serial passed all groups from base HEAD 0e624f432cc9fa18492c59f5cd18102444ddfbd9, including Python/Bats, Node/ticket, ShellCheck, Ruff, scoped mypy, and workflow validation (Node: 151 passed, 1 existing todo). Local validation only; no hosted KVM, guest qualification, or hosted CI was run. No acceptance criterion promoted."
     }
   ]
 }

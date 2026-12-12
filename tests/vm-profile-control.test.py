@@ -55,6 +55,54 @@ INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
 
 
+def valid_unprovisioned_profile_mapping(name: str, owner_uid: int,
+                                       runtime_sha: str) -> dict:
+    """Build a complete core-valid mapping for independent descriptor loads."""
+    core = CONTROL._core()
+    service_ids = [number for number in range(900, 0, -1) if number != owner_uid][:3]
+    vm_uid, proxy_uid, workspace_uid = service_ids
+    vm_gid, proxy_gid, workspace_gid = range(700, 703)
+    base_sha = core.APPROVED_BASE_IMAGE_SHA256
+    base = core.APPROVED_BASE_IMAGES[base_sha]
+    derived = CONTROL._instance(
+        name, owner_uid, runtime_sha, vm_uid=vm_uid, vm_gid=vm_gid,
+        proxy_uid=proxy_uid, proxy_gid=proxy_gid,
+        workspace_uid=workspace_uid, workspace_gid=workspace_gid)
+    mapping = {
+        "schema_version": core.MAPPING_SCHEMA_VERSION,
+        "name": name,
+        "owner_uid": owner_uid,
+        "state": "unprovisioned",
+        "transaction": None,
+        "runtime": {
+            "sha": runtime_sha, "manifest_sha256": "c" * 64,
+            "helper_api": core.HELPER_API_VERSION,
+            "runtime_api": core.RUNTIME_API_VERSION,
+        },
+        "base": {
+            "source_sha256": base_sha,
+            "manifest_sha256": base["manifest_sha256"],
+        },
+        "resources": {"cpus": 2, "memory_mib": 4096, "ssh_port": 22223},
+        "accounts": {
+            "vm": {"name": derived.vm_user, "uid": vm_uid, "gid": vm_gid},
+            "proxy": {"name": derived.proxy_user, "uid": proxy_uid, "gid": proxy_gid},
+            "workspace": {
+                "name": derived.workspace_user,
+                "uid": workspace_uid, "gid": workspace_gid,
+            },
+        },
+        "units": {
+            "vm": derived.vm_unit, "proxy": derived.proxy_unit,
+            "workspace": derived.workspace_unit, "metrics": derived.metrics_unit,
+        },
+        "workspace": None,
+        "provisioning": None,
+    }
+    return core.validate_mapping(
+        mapping, expected_name=name, expected_owner_uid=owner_uid)
+
+
 @contextlib.contextmanager
 def real_sha_lock_fixture(directory: pathlib.Path, sha: str):
     """Use the production lock implementation against a root-owned temp lock."""
@@ -1568,15 +1616,32 @@ server.close()
                     instance.workspace_unit, invocation, 1234), expected)
 
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
-        owner = pwd.getpwuid(os.getuid())
-        instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
-        reloaded_instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
+        owner_uid = 1000
+        mapping = valid_unprovisioned_profile_mapping("dev", owner_uid, "a" * 40)
+        reloaded_mapping = valid_unprovisioned_profile_mapping(
+            "dev", owner_uid, "a" * 40)
+        self.assertIsNot(mapping, reloaded_mapping)
+        self.assertEqual(mapping, reloaded_mapping)
+        instance = CONTROL._core().instance_from_mapping(
+            mapping, expected_name="dev", expected_owner_uid=owner_uid)
+        reloaded_instance = CONTROL._core().instance_from_mapping(
+            reloaded_mapping, expected_name="dev", expected_owner_uid=owner_uid)
         self.assertIsNot(type(instance), type(reloaded_instance))
-        self.assertEqual(instance.__dict__, reloaded_instance.__dict__)
+        instance_fields = dataclasses.fields(instance)
+        reloaded_fields = dataclasses.fields(reloaded_instance)
+        self.assertEqual(tuple(field.name for field in instance_fields),
+                         tuple(field.name for field in reloaded_fields))
+        self.assertEqual(
+            {field.name: getattr(instance, field.name) for field in instance_fields},
+            {field.name: getattr(reloaded_instance, field.name) for field in reloaded_fields})
         self.assertNotEqual(instance, reloaded_instance,
                             "freshly loaded dataclass types reproduce the admission bug")
-        mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"},
-                   "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        self.assertTrue(CONTROL._same_instance_descriptor(instance, reloaded_instance))
+        for field in instance_fields:
+            with self.subTest(changed_field=field.name):
+                changed = dataclasses.replace(
+                    reloaded_instance, **{field.name: object()})
+                self.assertFalse(CONTROL._same_instance_descriptor(instance, changed))
         order = []
         systemd_argv = []
         lock_fd = os.open(os.devnull, os.O_RDONLY)
@@ -1602,7 +1667,7 @@ server.close()
                     ("_wait_profile_start_handoff", {"return_value": ("active", False)}),
                     ("_load_profile", {"side_effect": [
                         (object(), mapping, instance),
-                        (object(), mapping, reloaded_instance)]}),
+                        (object(), reloaded_mapping, reloaded_instance)]}),
                     ("_systemd_state", {"return_value": "inactive"}),
                     ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
                     ("_ensure_runtime_dirs", {}),
@@ -1627,7 +1692,7 @@ server.close()
                     CONTROL.subprocess, "run", side_effect=systemd_run))
                 patches.enter_context(mock.patch.object(CONTROL.fcntl, "flock"))
                 verify_started = CONTROL._verify_profile_workspace_started
-                self.assertEqual(CONTROL._owner_operation("up", "dev", None, owner.pw_uid), 0)
+                self.assertEqual(CONTROL._owner_operation("up", "dev", None, owner_uid), 0)
         finally:
             try:
                 os.fstat(lock_fd)
@@ -1643,12 +1708,22 @@ server.close()
         verify_started.assert_called_once_with(instance, mapping)
 
     def test_profile_up_refuses_changed_derived_instance_before_systemd_start(self):
-        owner = pwd.getpwuid(os.getuid())
-        instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
-        reloaded_instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
-        changed_instance = dataclasses.replace(reloaded_instance, memory_mib=8192)
-        mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"},
-                   "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        owner_uid = 1000
+        mapping = valid_unprovisioned_profile_mapping("dev", owner_uid, "a" * 40)
+        reloaded_mapping = valid_unprovisioned_profile_mapping(
+            "dev", owner_uid, "a" * 40)
+        self.assertEqual(mapping, reloaded_mapping)
+        instance = CONTROL._core().instance_from_mapping(
+            mapping, expected_name="dev", expected_owner_uid=owner_uid)
+        reloaded_instance = CONTROL._core().instance_from_mapping(
+            reloaded_mapping, expected_name="dev", expected_owner_uid=owner_uid)
+        other_mapping = valid_unprovisioned_profile_mapping("other", owner_uid, "a" * 40)
+        other_instance = CONTROL._core().instance_from_mapping(
+            other_mapping, expected_name="other", expected_owner_uid=owner_uid)
+        changed_instance = dataclasses.replace(
+            reloaded_instance, vm_unit=other_instance.vm_unit)
+        self.assertNotEqual(reloaded_instance.vm_unit, other_instance.vm_unit)
+        self.assertFalse(CONTROL._same_instance_descriptor(instance, changed_instance))
         catalog_fd = os.open(os.devnull, os.O_RDONLY)
         try:
             with (mock.patch.object(CONTROL, "_require_owner"),
@@ -1662,21 +1737,25 @@ server.close()
                       side_effect=lambda **_kwargs: os.open(os.devnull, os.O_RDONLY)),
                   mock.patch.object(CONTROL, "_load_profile", side_effect=[
                       (object(), mapping, instance),
-                      (object(), mapping, changed_instance)]),
-                  mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+                      (object(), reloaded_mapping, changed_instance)]),
+                  mock.patch.object(CONTROL, "_systemd_state",
+                                    return_value="inactive") as systemd_state,
+                  mock.patch.object(CONTROL, "_admit_profile_start") as admit,
                   mock.patch.object(CONTROL, "_prepare_profile_workspace",
                                    return_value=(mapping, instance)),
                   mock.patch.object(CONTROL.subprocess, "run") as run,
                   mock.patch.object(CONTROL.fcntl, "flock")):
                 with self.assertRaisesRegex(
                         CONTROL.Refused, "profile changed before host admission"):
-                    CONTROL._owner_operation("up", "dev", None, owner.pw_uid)
+                    CONTROL._owner_operation("up", "dev", None, owner_uid)
         finally:
             try:
                 os.close(catalog_fd)
             except OSError:
                 pass
         run.assert_not_called()
+        admit.assert_not_called()
+        self.assertEqual(systemd_state.call_count, 4)
 
     def test_profile_workspace_dropin_contains_canonical_binds_and_host_helper_policy(self):
         instance = CONTROL._instance(
