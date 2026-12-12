@@ -72,6 +72,8 @@ WORKSPACE_JOURNAL_TIMEOUT = 5
 WORKSPACE_JOURNAL_MAX_FAILURES = 4
 WORKSPACE_JOURNAL_MAX_MESSAGES = 6
 WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
+PROFILE_UNIT_JOURNAL_LIMIT = 20
+PROFILE_UNIT_JOURNAL_MAX_BYTES = 8 * 1024
 WORKSPACE_JOURNAL_SAFE_PATHS = frozenset((
     "/usr/bin/virtiofsd",
     "/usr/lib/little-mester-vm/system-vm.py",
@@ -138,6 +140,9 @@ PROFILE_PROC_WRITE_CONTROLS = (
 )
 PROFILE_HOST_ROOT_WITNESS = pathlib.Path("/etc/hostname")
 PROFILE_OBSERVER_SOURCE = pathlib.Path(__file__).with_name("ci-kvm-profile-observer.py")
+PROFILE_UNIT_RE = re.compile(
+    r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service\Z")
+PROFILE_VM_UNIT_RE = re.compile(r"little-mester-vm-profile-[0-9a-f]{12}\.service\Z")
 PROFILE_WORKSPACE_UNIT_RE = re.compile(
     r"little-mester-vm-profile-[0-9a-f]{12}-workspace\.service\Z")
 SYSTEMD_INVOCATION_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
@@ -439,6 +444,24 @@ def _summary_status(stage: str) -> tuple[str, str, int | None]:
     return "NOT RUN", "stage not reached", None
 
 
+def _profile_unit_role(unit: object) -> str | None:
+    if not isinstance(unit, str) or PROFILE_UNIT_RE.fullmatch(unit) is None:
+        return None
+    if PROFILE_VM_UNIT_RE.fullmatch(unit) is not None:
+        return "vm"
+    for role in ("proxy", "workspace", "metrics"):
+        if unit.endswith(f"-{role}.service"):
+            return role
+    return None
+
+
+def _profile_unit_diagnostic_prefix(unit: str) -> str:
+    role = _profile_unit_role(unit)
+    if role is None:
+        raise ValueError("unit is not a generated named-profile service")
+    return "workspace" if role == "workspace" else f"profile_{role}"
+
+
 def _markdown_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("&", "&amp;") \
         .replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|") \
@@ -738,7 +761,7 @@ def capture_qualification_failure_snapshot(label: str, error: BaseException, *,
         stderr = (_diagnostic_text(stderr_value, limit=8000) or "[empty]"
                   if isinstance(stderr_value, (str, bytes)) else None)
     selected_unit = unit if unit is not None else PROFILE_QUALIFICATION_ATTEMPT_UNIT
-    if not isinstance(selected_unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(selected_unit) is None:
+    if _profile_unit_role(selected_unit) is None:
         selected_unit = "unavailable"
     return {
         "label": _diagnostic_text(label, limit=64),
@@ -2401,7 +2424,10 @@ def verify_profile_workspace_proc_exposure(
     recomputed_rejections: dict[str, int] = {}
     report_descriptors: list[int] = []
     for report in reports:
-        if (type(report) is not dict or set(report) != {"descriptor", "outcome", "reasons"}
+        base_report_fields = {"descriptor", "outcome", "reasons"}
+        if (type(report) is not dict
+                or set(report) not in (base_report_fields,
+                                       base_report_fields | {"diagnostic"})
                 or type(report.get("descriptor")) is not int
                 or not 0 <= report["descriptor"] < 2**31
                 or type(report.get("outcome")) is not str
@@ -2414,6 +2440,14 @@ def verify_profile_workspace_proc_exposure(
                 or PROFILE_OBSERVER.PROC_CANDIDATE_REASON_OUTCOMES.get(reason)
                 != report["outcome"]):
             fail("live workspace proc candidate reason contradicts its outcome")
+        has_diagnostic = "diagnostic" in report
+        if (reason == "pid_namespace_unavailable") != has_diagnostic:
+            fail("PID namespace lookup context is missing or attached to another result")
+        if has_diagnostic and not PROFILE_OBSERVER.proc_pid_namespace_diagnostic_valid(
+                report["diagnostic"], descriptor=report["descriptor"]):
+            fail("PID namespace lookup diagnostic is malformed or misattributed")
+        if has_diagnostic and report["diagnostic"]["target_pid"] != pid:
+            fail("PID namespace lookup diagnostic targets another observer process")
         report_descriptors.append(report["descriptor"])
         report_outcomes[report["outcome"]] += 1
         if report["outcome"] != "accepted":
@@ -2689,7 +2723,7 @@ def append_qualification_failure_diagnostics(
         label = _diagnostic_text(snapshot.get("label"), limit=64) or "unknown"
         phase = _diagnostic_text(snapshot.get("phase"), limit=256) or "unavailable"
         unit = snapshot.get("unit")
-        if not isinstance(unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(unit) is None:
+        if _profile_unit_role(unit) is None:
             unit = "unavailable"
         lines.append(f"--- qualification-failure[{index}] attempt={label} "
                      f"phase={phase} unit={unit} ---")
@@ -2728,7 +2762,7 @@ def append_qualification_failure_unit_diagnostics(
     """Collect unit properties and scoped journal evidence for every failed attempt."""
     for index, snapshot in enumerate(snapshots, 1):
         unit = snapshot.get("unit")
-        if not isinstance(unit, str) or PROFILE_WORKSPACE_UNIT_RE.fullmatch(unit) is None:
+        if _profile_unit_role(unit) is None:
             continue
         label = _diagnostic_text(snapshot.get("label"), limit=64) or "unknown"
         phase = _diagnostic_text(snapshot.get("phase"), limit=256) or "unavailable"
@@ -2736,12 +2770,18 @@ def append_qualification_failure_unit_diagnostics(
                      f"phase={phase} unit={unit} ---")
         command = ["/usr/bin/systemctl", "show", "--no-pager", f"--property={properties}", unit]
         invocation_id = None
+        label_prefix = _profile_unit_diagnostic_prefix(unit)
         try:
             return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(command)
-            invocation_id = workspace_unit_invocation_id_from_properties(
+            invocation_id = profile_unit_invocation_id_from_properties(
                 output, unit, returncode=return_code, truncated=truncated)
-            outcome_lines = workspace_unit_exec_outcome_summaries(
-                output, unit, invocation_id, returncode=return_code, truncated=truncated)
+            main_outcome = profile_unit_main_outcome_summary(
+                output, unit, invocation_id, label_prefix=label_prefix,
+                returncode=return_code, truncated=truncated)
+            outcome_lines = profile_unit_exec_outcome_summaries(
+                output, unit, invocation_id,
+                label_prefix=label_prefix,
+                returncode=return_code, truncated=truncated)
             output = SINGLETON_CI.sanitize_diagnostic_output(
                 redact_workspace_identity_properties(output))
             suffix = " truncated=true" if truncated else ""
@@ -2749,14 +2789,22 @@ def append_qualification_failure_unit_diagnostics(
                          f"exit={return_code}{suffix} ---")
             lines.append(output[-8000:] if output else "[no output]")
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            outcome_lines = workspace_unit_exec_outcome_summaries(
-                "", unit, None, returncode=None)
+            main_outcome = profile_unit_main_outcome_summary(
+                "", unit, None, label_prefix=label_prefix, returncode=None)
+            outcome_lines = profile_unit_exec_outcome_summaries(
+                "", unit, None, label_prefix=label_prefix,
+                returncode=None)
             lines.append(f"--- failure-unit-properties attempt={label} "
                          f"unavailable={type(error).__name__} ---")
+        lines.append(main_outcome)
         lines.extend(outcome_lines)
         lines.append(f"--- failure-unit-bootstrap-diagnostic attempt={label} "
                      f"phase={phase} unit={unit} ---")
-        lines.extend(workspace_unit_journal_diagnostic_summary(unit, invocation_id).splitlines())
+        journal_summary = (
+            workspace_unit_journal_diagnostic_summary(unit, invocation_id)
+            if PROFILE_WORKSPACE_UNIT_RE.fullmatch(unit) is not None
+            else profile_unit_journal_diagnostic_summary(unit, invocation_id))
+        lines.extend(journal_summary.splitlines())
 
 
 def append_pre_profile_diagnostics(lines: list[str]) -> None:
@@ -2932,21 +2980,20 @@ def workspace_unit_journal_diagnostic_command(
     return command
 
 
-def workspace_unit_invocation_id_from_properties(
-        output: str, workspace_unit: str, *, returncode: int = 0,
+def profile_unit_invocation_id_from_properties(
+        output: str, unit: str, *, returncode: int = 0,
         truncated: bool = False) -> str | None:
-    """Read only the generated workspace unit's systemd InvocationID property."""
+    """Read only one generated profile unit's systemd InvocationID property."""
     if (returncode != 0 or truncated or not isinstance(output, str)
             or len(output.encode("utf-8", "replace")) > 256 * 1024
-            or not isinstance(workspace_unit, str)
-            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+            or _profile_unit_role(unit) is None):
         return None
     current_unit = None
     identifiers = []
     for line in output.splitlines():
         if line.startswith("Id="):
-            current_unit = line[3:] if line[3:] == workspace_unit else None
-        elif line.startswith("InvocationID=") and current_unit == workspace_unit:
+            current_unit = line[3:] if line[3:] == unit else None
+        elif line.startswith("InvocationID=") and current_unit == unit:
             identifiers.append(line[len("InvocationID="):])
     if len(identifiers) != 1:
         return None
@@ -2955,6 +3002,17 @@ def workspace_unit_invocation_id_from_properties(
             or set(invocation_id) == {"0"}):
         return None
     return invocation_id.lower()
+
+
+def workspace_unit_invocation_id_from_properties(
+        output: str, workspace_unit: str, *, returncode: int = 0,
+        truncated: bool = False) -> str | None:
+    """Read only the generated workspace unit's systemd InvocationID property."""
+    if (not isinstance(workspace_unit, str)
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+        return None
+    return profile_unit_invocation_id_from_properties(
+        output, workspace_unit, returncode=returncode, truncated=truncated)
 
 
 def redact_workspace_identity_properties(output: str) -> str:
@@ -2994,18 +3052,22 @@ def _workspace_exec_property_outcomes(value: str) -> tuple[list[dict[str, object
     return outcomes, None
 
 
-def workspace_unit_exec_outcome_summaries(
-        output: str, workspace_unit: str, invocation_id: str | None, *,
+def profile_unit_exec_outcome_summaries(
+        output: str, unit: str, invocation_id: str | None, *, label_prefix: str,
         returncode: int | None = 0, truncated: bool = False) -> list[str]:
-    """Summarize only this generated unit's ExecStart and ExecStartPost results."""
+    """Summarize only one generated unit's ExecStart and ExecStartPost results."""
     labels = (("ExecStart", "exec_start"), ("ExecStartPost", "exec_start_post"))
+    prefix = (label_prefix if label_prefix in {
+        "workspace", "profile_vm", "profile_proxy", "profile_metrics"}
+        else "profile_unit")
 
     def unavailable(reason: str) -> list[str]:
-        return [f"workspace_{label}_outcome=state=unavailable reason={reason}"
+        return [f"{prefix}_{label}_outcome=state=unavailable reason={reason}"
                 for _property, label in labels]
 
-    if (not isinstance(workspace_unit, str)
-            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
+    if (_profile_unit_role(unit) is None
+            or prefix == "profile_unit"
+            or prefix != _profile_unit_diagnostic_prefix(unit)):
         return unavailable("invalid-generated-unit")
     if (invocation_id is not None
             and (not isinstance(invocation_id, str)
@@ -3027,9 +3089,9 @@ def workspace_unit_exec_outcome_summaries(
     for line in output.splitlines():
         if line.startswith("Id="):
             current = {"id": line[len("Id="):], "properties": {}}
-            if current["id"] == workspace_unit:
+            if current["id"] == unit:
                 stanzas.append(current)
-        elif current is not None and current["id"] == workspace_unit:
+        elif current is not None and current["id"] == unit:
             name, separator, value = line.partition("=")
             if separator and name in wanted:
                 current["properties"].setdefault(name, []).append(value)
@@ -3056,23 +3118,135 @@ def workspace_unit_exec_outcome_summaries(
         values = properties.get(property_name, [])
         if not values:
             summaries.append(
-                f"workspace_{label}_outcome=state=unavailable reason=property-missing")
+                f"{prefix}_{label}_outcome=state=unavailable reason=property-missing")
             continue
         if len(values) != 1:
             summaries.append(
-                f"workspace_{label}_outcome=state=unavailable reason=duplicate-property")
+                f"{prefix}_{label}_outcome=state=unavailable reason=duplicate-property")
             continue
         outcomes, reason = _workspace_exec_property_outcomes(values[0])
         if outcomes is None:
             summaries.append(
-                f"workspace_{label}_outcome=state=unavailable reason={reason}")
+                f"{prefix}_{label}_outcome=state=unavailable reason={reason}")
             continue
         rendered = " ".join(
             f"outcome[{index}]=code={outcome['code']} status={outcome['status']}"
             for index, outcome in enumerate(outcomes, 1))
         summaries.append(
-            f"workspace_{label}_outcome=state=available commands={len(outcomes)} {rendered}")
+            f"{prefix}_{label}_outcome=state=available commands={len(outcomes)} {rendered}")
     return summaries
+
+
+def workspace_unit_exec_outcome_summaries(
+        output: str, workspace_unit: str, invocation_id: str | None, *,
+        returncode: int | None = 0, truncated: bool = False) -> list[str]:
+    """Summarize only this generated workspace unit's execution results."""
+    return profile_unit_exec_outcome_summaries(
+        output, workspace_unit, invocation_id, label_prefix="workspace",
+        returncode=returncode, truncated=truncated)
+
+
+def profile_unit_main_outcome_summary(
+        output: str, unit: str, invocation_id: str | None, *, label_prefix: str,
+        returncode: int | None = 0, truncated: bool = False) -> str:
+    """Summarize systemd's main Result and exit code/status without command text."""
+    prefix = (label_prefix if label_prefix in {
+        "workspace", "profile_vm", "profile_proxy", "profile_metrics"}
+        else "profile_unit")
+
+    def unavailable(reason: str) -> str:
+        return f"{prefix}_unit_outcome=state=unavailable reason={reason}"
+
+    if (_profile_unit_role(unit) is None or prefix == "profile_unit"
+            or prefix != _profile_unit_diagnostic_prefix(unit)):
+        return unavailable("invalid-generated-unit")
+    if invocation_id is None:
+        return unavailable("no-invocation-id")
+    if (not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
+        return unavailable("invalid-invocation-id")
+    if returncode is None:
+        return unavailable("property-query-unavailable")
+    if returncode != 0:
+        return unavailable("property-query-failed")
+    if truncated:
+        return unavailable("property-output-truncated")
+    if (not isinstance(output, str)
+            or len(output.encode("utf-8", "replace"))
+            > WORKSPACE_EXEC_PROPERTY_MAX_BYTES):
+        return unavailable("malformed-properties")
+
+    stanzas = []
+    current = None
+    wanted = {"InvocationID", "Result", "ExecMainCode", "ExecMainStatus"}
+    for line in output.splitlines():
+        if line.startswith("Id="):
+            current = {"id": line[3:], "properties": {}}
+            if current["id"] == unit:
+                stanzas.append(current)
+        elif current is not None and current["id"] == unit:
+            name, separator, value = line.partition("=")
+            if separator and name in wanted:
+                current["properties"].setdefault(name, []).append(value)
+    if not stanzas:
+        return unavailable("unit-properties-unavailable")
+    if len(stanzas) != 1:
+        return unavailable("ambiguous-unit-properties")
+    properties = stanzas[0]["properties"]
+    invocation_values = properties.get("InvocationID", [])
+    if (len(invocation_values) != 1
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_values[0]) is None
+            or set(invocation_values[0]) == {"0"}
+            or invocation_values[0].lower() != invocation_id.lower()):
+        return unavailable("invocation-mismatch")
+
+    rendered: dict[str, str] = {}
+    for property_name in ("Result", "ExecMainCode", "ExecMainStatus"):
+        values = properties.get(property_name, [])
+        if len(values) != 1:
+            return unavailable("property-missing" if not values else "duplicate-property")
+        value = values[0]
+        if property_name == "Result":
+            if re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value) is None:
+                return unavailable("malformed-properties")
+        elif re.fullmatch(r"(?:0|[1-9][0-9]{0,9})", value) is None \
+                or int(value) > 2**31 - 1:
+            return unavailable("malformed-properties")
+        rendered[property_name] = value
+    return (f"{prefix}_unit_outcome=state=available "
+            f"Result={rendered['Result']} ExecMainCode={rendered['ExecMainCode']} "
+            f"ExecMainStatus={rendered['ExecMainStatus']}")
+
+
+def profile_unit_failed_in_properties(
+        output: str, unit: str, *, returncode: int = 0,
+        truncated: bool = False) -> bool:
+    """Return true only for a uniquely reported failed profile unit."""
+    if (returncode != 0 or truncated or _profile_unit_role(unit) is None
+            or not isinstance(output, str)
+            or len(output.encode("utf-8", "replace")) > WORKSPACE_EXEC_PROPERTY_MAX_BYTES):
+        return False
+    stanzas = []
+    current = None
+    for line in output.splitlines():
+        if line.startswith("Id="):
+            current = {"id": line[3:], "properties": {}}
+            if current["id"] == unit:
+                stanzas.append(current)
+        elif current is not None and current["id"] == unit:
+            name, separator, value = line.partition("=")
+            if separator and name in ("ActiveState", "Result"):
+                current["properties"].setdefault(name, []).append(value)
+    if len(stanzas) != 1:
+        return False
+    properties = stanzas[0]["properties"]
+    active = properties.get("ActiveState", [])
+    result = properties.get("Result", [])
+    if len(active) > 1 or len(result) > 1:
+        return False
+    return (active == ["failed"]
+            or bool(result and result[0] not in ("success", "none")))
 
 
 def _workspace_json_object_without_duplicates(pairs):
@@ -3759,6 +3933,147 @@ def append_workspace_unit_journal_diagnostic(
         workspace_unit, invocation_id).splitlines())
 
 
+def profile_unit_journal_diagnostic_command(
+        unit: str, invocation_id: str | None) -> list[str] | None:
+    """Build a bounded journal query for one exact generated-unit invocation."""
+    cursor = PROFILE_JOURNAL_CURSOR
+    if (not isinstance(cursor, str) or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None
+            or _profile_unit_role(unit) is None
+            or not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
+        return None
+    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            f"--after-cursor={cursor}", "--unit", unit,
+            f"--invocation={invocation_id.lower()}",
+            "-n", str(PROFILE_UNIT_JOURNAL_LIMIT), "--output=json"]
+
+
+def _profile_unit_journal_record_matches_scope(
+        value: object, unit: str, invocation_id: str) -> bool:
+    """Accept trusted service fields or PID-1 manager fields for one invocation."""
+    if type(value) is not dict:
+        return False
+    service_match = (
+        value.get("_SYSTEMD_UNIT") == unit
+        and isinstance(value.get("_SYSTEMD_INVOCATION_ID"), str)
+        and value["_SYSTEMD_INVOCATION_ID"].lower() == invocation_id.lower())
+    if service_match:
+        return True
+    # systemd's manager records carry UNIT/INVOCATION_ID as ordinary fields.
+    # Those fields alone are forgeable; accept them only when journald's trusted
+    # process metadata identifies PID 1 running systemd.
+    return (
+        value.get("UNIT") == unit
+        and isinstance(value.get("INVOCATION_ID"), str)
+        and value["INVOCATION_ID"].lower() == invocation_id.lower()
+        and value.get("_PID") == "1"
+        and value.get("_COMM") == "systemd")
+
+
+def summarize_profile_unit_journal_output(
+        output: str, unit: str, invocation_id: str | None, *,
+        returncode: int = 0, truncated: bool = False) -> str:
+    """Project only exact unit-invocation journal messages through redaction."""
+    if not isinstance(output, str):
+        return "state=unavailable reason=invalid-output"
+    if _profile_unit_role(unit) is None:
+        return "state=unavailable reason=invalid-generated-unit"
+    if invocation_id is None:
+        return "state=unavailable reason=no-invocation-id"
+    if (not isinstance(invocation_id, str)
+            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+            or set(invocation_id) == {"0"}):
+        return "state=unavailable reason=invalid-invocation-id"
+    if returncode != 0:
+        return "state=unavailable reason=journal-command-failed"
+    if truncated:
+        return "state=unavailable reason=output-truncated"
+    if len(output.encode("utf-8", "replace")) > PROFILE_UNIT_JOURNAL_MAX_BYTES:
+        return "state=unavailable reason=output-oversized"
+
+    records = output.splitlines()
+    if len(records) > PROFILE_UNIT_JOURNAL_LIMIT:
+        return "state=unavailable reason=record-count-exceeded"
+    messages: list[str] = []
+    malformed = ignored = scoped = 0
+    for record in records:
+        if not record:
+            continue
+        if len(record.encode("utf-8", "replace")) > WORKSPACE_JOURNAL_MAX_RECORD_BYTES:
+            malformed += 1
+            continue
+        try:
+            value = json.loads(
+                record, object_pairs_hook=_workspace_json_object_without_duplicates,
+                parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("invalid JSON number")))
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+            malformed += 1
+            continue
+        if not _profile_unit_journal_record_matches_scope(
+                value, unit, invocation_id):
+            ignored += 1
+            continue
+        scoped += 1
+        message = value.get("MESSAGE")
+        if (not isinstance(message, str)
+                or len(message.encode("utf-8", "replace"))
+                > WORKSPACE_JOURNAL_MAX_RECORD_BYTES):
+            ignored += 1
+            continue
+        safe_message = _safe_workspace_journal_message(message)
+        if safe_message and safe_message not in messages:
+            messages.append(safe_message)
+
+    lines = [(f"state=available scope=unit-invocation records={scoped} "
+              f"malformed={malformed} ignored={ignored}")]
+    for index, message in enumerate(messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], 1):
+        lines.append(f"journal_message[{index}]={message}")
+    if len(messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
+        lines.append(f"additional_journal_messages_omitted="
+                     f"{len(messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
+    return "\n".join(lines)
+
+
+def profile_unit_journal_diagnostic_summary(unit: str, invocation_id: str | None) -> str:
+    command = profile_unit_journal_diagnostic_command(unit, invocation_id)
+    if command is None:
+        if not PROFILE_JOURNAL_CURSOR:
+            reason = "no-qualification-cursor"
+        elif (not isinstance(PROFILE_JOURNAL_CURSOR, str)
+              or KERNEL_JOURNAL_CURSOR_RE.fullmatch(PROFILE_JOURNAL_CURSOR) is None):
+            reason = "invalid-qualification-cursor"
+        elif _profile_unit_role(unit) is None:
+            reason = "invalid-generated-unit"
+        elif invocation_id is None:
+            reason = "no-invocation-id"
+        else:
+            reason = "invalid-invocation-id"
+        return f"state=unavailable reason={reason}"
+    try:
+        result = STAGE_REPORTING.run_process(
+            command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
+            output_limit=PROFILE_UNIT_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
+            merge_stderr=True, preserve_capture_prefix=True)
+        raw_output = result.stdout or b""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        return summarize_profile_unit_journal_output(
+            raw_output, unit, invocation_id, returncode=result.returncode,
+            truncated=bool(getattr(result, "output_truncated", False)))
+    except subprocess.TimeoutExpired:
+        return "state=unavailable reason=journal-command-timeout"
+    except Exception:
+        return "state=unavailable reason=journal-command-unavailable"
+
+
+def append_profile_unit_journal_diagnostic(
+        lines: list[str], unit: str, invocation_id: str | None) -> None:
+    prefix = _profile_unit_diagnostic_prefix(unit).replace("_", "-")
+    lines.append(f"--- {prefix}-unit-journal ---")
+    lines.extend(profile_unit_journal_diagnostic_summary(unit, invocation_id).splitlines())
+
+
 def _append_captured_command_diagnostic(lines: list[str], label: str,
                                         argv: list[str]) -> None:
     command = SINGLETON_CI.sanitize_diagnostic_output(
@@ -3866,11 +4181,29 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                                 f"--property={properties}", instance.vm_unit,
                                 instance.proxy_unit, diagnostic_workspace_unit,
                                 instance.metrics_unit]
+            vm_invocation_id = None
+            vm_main_outcome: str
+            vm_outcome_lines: list[str]
+            vm_unit_failed = False
             try:
                 return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(
                     property_command)
+                vm_invocation_id = profile_unit_invocation_id_from_properties(
+                    output, instance.vm_unit, returncode=return_code,
+                    truncated=truncated)
                 workspace_invocation_id = workspace_unit_invocation_id_from_properties(
                     output, diagnostic_workspace_unit, returncode=return_code,
+                    truncated=truncated)
+                vm_unit_failed = profile_unit_failed_in_properties(
+                    output, instance.vm_unit, returncode=return_code,
+                    truncated=truncated)
+                vm_main_outcome = profile_unit_main_outcome_summary(
+                    output, instance.vm_unit, vm_invocation_id,
+                    label_prefix="profile_vm", returncode=return_code,
+                    truncated=truncated)
+                vm_outcome_lines = profile_unit_exec_outcome_summaries(
+                    output, instance.vm_unit, vm_invocation_id,
+                    label_prefix="profile_vm", returncode=return_code,
                     truncated=truncated)
                 outcome_lines = workspace_unit_exec_outcome_summaries(
                     output, diagnostic_workspace_unit, workspace_invocation_id,
@@ -3881,6 +4214,12 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 property_lines = [f"--- profile-unit-properties exit={return_code}{suffix} ---",
                                   output or "[no output]"]
             except (OSError, subprocess.SubprocessError, ValueError) as error:
+                vm_main_outcome = profile_unit_main_outcome_summary(
+                    "", instance.vm_unit, None, label_prefix="profile_vm",
+                    returncode=None)
+                vm_outcome_lines = profile_unit_exec_outcome_summaries(
+                    "", instance.vm_unit, None, label_prefix="profile_vm",
+                    returncode=None)
                 outcome_lines = workspace_unit_exec_outcome_summaries(
                     "", diagnostic_workspace_unit, None, returncode=None)
                 property_lines = [
@@ -3888,6 +4227,18 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
 
             # Emit the extracted, allowlisted bootstrap failure before verbose
             # unit properties and configuration, without printing it a second time.
+            if vm_unit_failed:
+                append_profile_unit_journal_diagnostic(
+                    lines, instance.vm_unit, vm_invocation_id)
+            else:
+                lines.append("--- profile-vm-unit-journal ---")
+                if vm_invocation_id is not None:
+                    lines.append("state=omitted reason=vm-unit-not-failed")
+                else:
+                    lines.extend(profile_unit_journal_diagnostic_summary(
+                        instance.vm_unit, vm_invocation_id).splitlines())
+            lines.append(vm_main_outcome)
+            lines.extend(vm_outcome_lines)
             append_workspace_unit_journal_diagnostic(
                 lines, diagnostic_workspace_unit, workspace_invocation_id)
             lines.extend(outcome_lines)

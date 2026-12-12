@@ -1615,6 +1615,336 @@ server.close()
                 self.assertEqual(SYSTEM_WORKSPACE._accept_loop_log(
                     instance.workspace_unit, invocation, 1234), expected)
 
+    def _run_profile_up_failure(self, runtime_dir: pathlib.Path, *,
+                                workspace_returncode: int = 0,
+                                vm_request_returncode: int = 0,
+                                handoff: tuple[str, bool] = ("active", False),
+                                final_returncode: int = 0,
+                                final_timeout: bool = False,
+                                final_start_error: OSError | None = None,
+                                vm_state_after: str = "failed",
+                                vm_pending: bool = False,
+                                state_query_error: OSError | None = None,
+                                stop_error: str | None = None):
+        """Drive the real owner up path with only host/systemd boundaries mocked."""
+        owner_uid = 1000
+        mapping = valid_unprovisioned_profile_mapping("dev", owner_uid, "a" * 40)
+        instance = CONTROL._core().instance_from_mapping(
+            mapping, expected_name="dev", expected_owner_uid=owner_uid)
+        current_user = pwd.getpwuid(os.getuid())
+        runtime_dir.mkdir(mode=0o700)
+        metrics_socket = runtime_dir / "metrics.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(metrics_socket))
+        os.chmod(metrics_socket, 0o600)
+        listener.close()
+        instance = dataclasses.replace(
+            instance, vm_user=current_user.pw_name, qmp_runtime=runtime_dir)
+
+        events = []
+        stop_calls = []
+        state_queries = []
+        catalog_fd = os.open(os.devnull, os.O_RDONLY)
+        admission_fd = os.open(os.devnull, os.O_RDONLY)
+        operation_fds = []
+        real_close = os.close
+        real_getpwuid = CONTROL.pwd.getpwuid
+        cleanup_metrics_impl = CONTROL._cleanup_metrics_socket
+
+        def systemd_run(argv, **kwargs):
+            if argv[1] == "start" and argv[-1] == instance.workspace_unit:
+                events.append("workspace-start")
+                return subprocess.CompletedProcess(argv, workspace_returncode)
+            if argv[1] == "start" and "--no-block" in argv:
+                events.append("vm-async-start")
+                return subprocess.CompletedProcess(argv, vm_request_returncode)
+            if argv[1] == "start" and argv[-1] == instance.vm_unit:
+                events.append("vm-final-start")
+                if final_timeout:
+                    raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+                if final_start_error is not None:
+                    raise final_start_error
+                return subprocess.CompletedProcess(argv, final_returncode)
+            raise AssertionError(f"unexpected systemctl command: {argv}")
+
+        def systemd_state(_unit):
+            state_queries.append(_unit)
+            if len(state_queries) <= 8:
+                return "inactive"
+            events.append("vm-state-query")
+            if state_query_error is not None:
+                raise state_query_error
+            return vm_state_after
+
+        def stop_profile(target):
+            events.append("stop")
+            stop_calls.append(target)
+            if stop_error is not None:
+                raise CONTROL.Refused(stop_error)
+            return 0
+
+        def cleanup_metrics(target):
+            events.append("metrics-cleanup")
+            return cleanup_metrics_impl(target)
+
+        def tracked_close(fd):
+            if fd == admission_fd:
+                events.append("admission-lock-released")
+            return real_close(fd)
+
+        def profile_getpwuid(uid):
+            if uid == owner_uid:
+                return SimpleNamespace(pw_gid=owner_uid)
+            return real_getpwuid(uid)
+
+        error = None
+        try:
+            with contextlib.ExitStack() as patches:
+                for target, replacement in (
+                        ("_require_owner", {}),
+                        ("_take_profile_catalog_lock", {"return_value": catalog_fd}),
+                        ("_take_profile_operation_lock", {
+                            "side_effect": lambda _name: operation_fds.append(
+                                os.open(os.devnull, os.O_RDONLY)) or operation_fds[-1]}),
+                        ("_take_host_admission_lock", {
+                            "side_effect": lambda **_kwargs: admission_fd}),
+                        ("_load_profile", {"return_value": (object(), mapping, instance)}),
+                        ("_systemd_state", {"side_effect": systemd_state}),
+                        ("_unit_has_pending_job", {"return_value": vm_pending}),
+                        ("_wait_profile_start_handoff", {"return_value": handoff}),
+                        ("_require_recorded_workspace_account", {}),
+                        ("_prepare_profile_workspace", {
+                            "return_value": (mapping, instance)}),
+                        ("_admit_profile_start", {}),
+                        ("_ensure_runtime_dirs", {}),
+                        ("_verify_profile_virtiofs_root", {}),
+                        ("_expected_unit_text", {"return_value": b"unit"}),
+                        ("_verify_unit_bytes", {}),
+                        ("_expected_workspace_dropin", {"return_value": b"dropin"}),
+                        ("_verify_workspace_dropin", {}),
+                        ("_verify_owner_ssh_artifacts", {}),
+                        ("_cleanup_proxy_port_file", {
+                            "side_effect": lambda _instance: events.append("proxy-cleanup")}),
+                        ("_cleanup_workspace_socket", {
+                            "side_effect": lambda _instance: events.append("workspace-cleanup")}),
+                        ("_cleanup_qmp_socket", {
+                            "side_effect": lambda _instance: events.append("qmp-cleanup")}),
+                        ("_prepare_guest_readiness_credentials", {}),
+                        ("_verify_profile_workspace_started", {}),
+                        ("_profile_readiness_runtime", {
+                            "return_value": runtime_dir / "readiness"}),
+                        ("_remove_readiness_credentials", {
+                            "side_effect": lambda *_args, **_kwargs:
+                            events.append("readiness-cleanup")}),
+                        ("_stop_profile_systemd_units", {"side_effect": stop_profile}),
+                        ("_cleanup_metrics_socket", {"side_effect": cleanup_metrics}),
+                ):
+                    patches.enter_context(mock.patch.object(CONTROL, target, **replacement))
+                patches.enter_context(mock.patch.object(
+                    CONTROL.subprocess, "run", side_effect=systemd_run))
+                patches.enter_context(mock.patch.object(CONTROL.fcntl, "flock"))
+                patches.enter_context(mock.patch.object(CONTROL.os, "close", tracked_close))
+                patches.enter_context(mock.patch.object(
+                    CONTROL.pwd, "getpwuid", side_effect=profile_getpwuid))
+                try:
+                    CONTROL._owner_operation("up", "dev", None, owner_uid)
+                except BaseException as caught:
+                    error = caught
+        finally:
+            for fd in (admission_fd, catalog_fd, *operation_fds):
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    continue
+                real_close(fd)
+        return error, events, stop_calls, metrics_socket, instance
+
+    def test_profile_up_failure_after_workspace_start_stops_then_cleans_sockets(self):
+        cases = (("failed", False, True), ("activating", True, False))
+        for state, pending, should_stop in cases:
+            with self.subTest(state=state, pending=pending), \
+                    tempfile.TemporaryDirectory(prefix="profile-start-rollback-") as temporary:
+                error, events, stop_calls, metrics_socket, instance = (
+                    self._run_profile_up_failure(
+                        pathlib.Path(temporary) / "vm", workspace_returncode=1,
+                        vm_state_after=state, vm_pending=pending))
+
+                self.assertIsInstance(error, CONTROL.Refused)
+                self.assertEqual(str(error).split("; profile startup rollback", 1)[0],
+                                 "named profile workspace service failed to start")
+                self.assertEqual(bool(stop_calls), should_stop)
+                if should_stop:
+                    self.assertEqual(stop_calls, [instance])
+                    self.assertLess(events.index("workspace-start"), events.index("stop"))
+                    self.assertLess(events.index("admission-lock-released"), events.index("stop"))
+                    self.assertLess(events.index("stop"), events.index("readiness-cleanup"))
+                    self.assertLess(events.index("stop"), events.index("metrics-cleanup"))
+                    self.assertFalse(
+                        metrics_socket.exists(), "guarded stale metrics socket was not cleaned")
+                    self.assertEqual(events.count("proxy-cleanup"), 2)
+                    self.assertEqual(events.count("workspace-cleanup"), 2)
+                    self.assertEqual(events.count("qmp-cleanup"), 2)
+                else:
+                    self.assertIn("activating with a pending systemd job", str(error))
+                    self.assertTrue(metrics_socket.exists())
+                    self.assertNotIn("stop", events)
+
+    def test_profile_up_rollback_stop_error_retains_files_and_startup_failure(self):
+        with tempfile.TemporaryDirectory(prefix="profile-start-stop-failure-") as temporary:
+            error, events, stop_calls, metrics_socket, _instance = (
+                self._run_profile_up_failure(
+                    pathlib.Path(temporary) / "vm", workspace_returncode=1,
+                    stop_error="test stop failure"))
+
+            self.assertIsInstance(error, CONTROL.Refused)
+            self.assertIn("workspace service failed to start", str(error))
+            self.assertIn("profile startup rollback failed", str(error))
+            self.assertIn("test stop failure", str(error))
+            self.assertEqual(len(stop_calls), 1)
+            self.assertTrue(metrics_socket.exists(), "stop failure removed socket evidence")
+            self.assertNotIn("readiness-cleanup", events)
+            self.assertNotIn("metrics-cleanup", events)
+            self.assertEqual(events.count("proxy-cleanup"), 1)
+            self.assertEqual(events.count("workspace-cleanup"), 1)
+            self.assertEqual(events.count("qmp-cleanup"), 1)
+
+    def test_profile_up_async_vm_failure_rolls_back_but_pending_active_is_preserved(self):
+        cases = (
+            ("failed", False, True),
+            ("active", True, False),
+        )
+        for state, pending, should_stop in cases:
+            with self.subTest(state=state, pending=pending), \
+                    tempfile.TemporaryDirectory(prefix="profile-async-start-failure-") as temporary:
+                error, events, stop_calls, metrics_socket, _instance = (
+                    self._run_profile_up_failure(
+                        pathlib.Path(temporary) / "vm", vm_request_returncode=1,
+                        vm_state_after=state, vm_pending=pending))
+
+                self.assertIsInstance(error, CONTROL.Refused)
+                self.assertIn("VM start request failed", str(error))
+                self.assertEqual(bool(stop_calls), should_stop)
+                if should_stop:
+                    self.assertFalse(metrics_socket.exists())
+                    self.assertLess(events.index("admission-lock-released"),
+                                    events.index("stop"))
+                else:
+                    self.assertIn("active with a pending systemd job", str(error))
+                    self.assertTrue(metrics_socket.exists())
+                    self.assertNotIn("stop", events)
+
+    def test_profile_up_failed_handoff_states_roll_back_after_admission(self):
+        for handoff in (("inactive", False), ("failed", False)):
+            with self.subTest(handoff=handoff), \
+                    tempfile.TemporaryDirectory(prefix="profile-handoff-failure-") as temporary:
+                error, events, stop_calls, metrics_socket, _instance = (
+                    self._run_profile_up_failure(
+                        pathlib.Path(temporary) / "vm", handoff=handoff,
+                        vm_state_after=handoff[0]))
+
+                self.assertIsInstance(error, CONTROL.Refused)
+                self.assertEqual(len(stop_calls), 1)
+                self.assertLess(events.index("admission-lock-released"),
+                                events.index("stop"))
+                self.assertFalse(metrics_socket.exists())
+                if handoff[0] == "inactive":
+                    self.assertIn("did not enter systemd", str(error))
+                else:
+                    self.assertIn("failed before activation", str(error))
+
+    def test_profile_up_final_start_failure_and_definitive_timeout_roll_back(self):
+        cases = (
+            ({"final_returncode": 1, "vm_state_after": "failed"}, True),
+            ({"final_timeout": True, "vm_state_after": "inactive"}, True),
+            ({"final_timeout": True, "vm_state_after": "failed"}, True),
+            ({"final_returncode": 1, "vm_state_after": "active",
+              "vm_pending": True}, False),
+        )
+        for case, should_stop in cases:
+            with self.subTest(case=case), \
+                    tempfile.TemporaryDirectory(prefix="profile-final-start-failure-") as temporary:
+                error, events, stop_calls, metrics_socket, _instance = (
+                    self._run_profile_up_failure(
+                        pathlib.Path(temporary) / "vm", **case))
+
+                self.assertIsInstance(error, CONTROL.Refused)
+                self.assertEqual(bool(stop_calls), should_stop)
+                if should_stop:
+                    self.assertLess(events.index("admission-lock-released"),
+                                    events.index("stop"))
+                    self.assertFalse(metrics_socket.exists())
+                else:
+                    self.assertIn("pending systemd job", str(error))
+                    self.assertTrue(metrics_socket.exists())
+                self.assertIn("failed to start" if case.get("final_returncode")
+                              else "readiness wait timed out", str(error))
+
+    def test_profile_up_final_start_oserror_stops_and_cleans_fixed_profile_after_unlock(self):
+        startup_error = OSError("final systemctl start command failed")
+        with tempfile.TemporaryDirectory(prefix="profile-final-start-oserror-") as temporary:
+            error, events, stop_calls, metrics_socket, instance = (
+                self._run_profile_up_failure(
+                    pathlib.Path(temporary) / "vm", final_start_error=startup_error))
+
+            self.assertIs(error, startup_error)
+            self.assertEqual(stop_calls, [instance])
+            self.assertLess(events.index("admission-lock-released"), events.index("stop"))
+            self.assertLess(events.index("vm-final-start"), events.index("stop"))
+            stop_index = events.index("stop")
+            self.assertEqual(events[stop_index:], [
+                "stop", "proxy-cleanup", "workspace-cleanup", "qmp-cleanup",
+                "metrics-cleanup", "readiness-cleanup"])
+            self.assertFalse(metrics_socket.exists())
+
+    def test_profile_up_final_start_oserror_preserves_active_pending_vm(self):
+        startup_error = OSError("final systemctl start command failed")
+        with tempfile.TemporaryDirectory(prefix="profile-final-start-pending-") as temporary:
+            error, events, stop_calls, metrics_socket, _instance = (
+                self._run_profile_up_failure(
+                    pathlib.Path(temporary) / "vm", final_start_error=startup_error,
+                    vm_state_after="active", vm_pending=True))
+
+            self.assertIsInstance(error, CONTROL.Refused)
+            self.assertIn(str(startup_error), str(error))
+            self.assertIn("active with a pending systemd job", str(error))
+            self.assertFalse(stop_calls)
+            self.assertNotIn("stop", events)
+            self.assertTrue(metrics_socket.exists())
+
+    def test_profile_up_final_start_oserror_reports_state_query_rollback_failure(self):
+        startup_error = OSError("final systemctl start command failed")
+        state_error = OSError("systemd state query failed")
+        with tempfile.TemporaryDirectory(prefix="profile-final-start-state-error-") as temporary:
+            error, events, stop_calls, metrics_socket, _instance = (
+                self._run_profile_up_failure(
+                    pathlib.Path(temporary) / "vm", final_start_error=startup_error,
+                    state_query_error=state_error))
+
+            self.assertIsInstance(error, CONTROL.Refused)
+            self.assertIs(error.__cause__, startup_error)
+            self.assertIn(str(startup_error), str(error))
+            self.assertIn("profile startup rollback failed", str(error))
+            self.assertIn(str(state_error), str(error))
+            self.assertLess(events.index("admission-lock-released"),
+                            events.index("vm-state-query"))
+            self.assertFalse(stop_calls)
+            self.assertNotIn("stop", events)
+            self.assertTrue(metrics_socket.exists())
+
+    def test_profile_up_timeout_with_pending_activation_is_not_stopped(self):
+        with tempfile.TemporaryDirectory(prefix="profile-pending-start-timeout-") as temporary:
+            error, events, stop_calls, metrics_socket, _instance = (
+                self._run_profile_up_failure(
+                    pathlib.Path(temporary) / "vm", final_timeout=True,
+                    vm_state_after="activating", vm_pending=True))
+
+            self.assertIsInstance(error, CONTROL.Refused)
+            self.assertIn("readiness wait timed out", str(error))
+            self.assertIn("activating", str(error))
+            self.assertFalse(stop_calls)
+            self.assertTrue(metrics_socket.exists())
+            self.assertNotIn("metrics-cleanup", events)
+
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
         owner_uid = 1000
         mapping = valid_unprovisioned_profile_mapping("dev", owner_uid, "a" * 40)
@@ -1738,12 +2068,13 @@ server.close()
                   mock.patch.object(CONTROL, "_load_profile", side_effect=[
                       (object(), mapping, instance),
                       (object(), reloaded_mapping, changed_instance)]),
-                  mock.patch.object(CONTROL, "_systemd_state",
-                                    return_value="inactive") as systemd_state,
-                  mock.patch.object(CONTROL, "_admit_profile_start") as admit,
-                  mock.patch.object(CONTROL, "_prepare_profile_workspace",
-                                   return_value=(mapping, instance)),
-                  mock.patch.object(CONTROL.subprocess, "run") as run,
+                   mock.patch.object(CONTROL, "_systemd_state",
+                                     return_value="inactive") as systemd_state,
+                   mock.patch.object(CONTROL, "_admit_profile_start") as admit,
+                   mock.patch.object(CONTROL, "_stop_profile_systemd_units") as stop,
+                   mock.patch.object(CONTROL, "_prepare_profile_workspace",
+                                    return_value=(mapping, instance)),
+                   mock.patch.object(CONTROL.subprocess, "run") as run,
                   mock.patch.object(CONTROL.fcntl, "flock")):
                 with self.assertRaisesRegex(
                         CONTROL.Refused, "profile changed before host admission"):
@@ -1755,6 +2086,7 @@ server.close()
                 pass
         run.assert_not_called()
         admit.assert_not_called()
+        stop.assert_not_called()
         self.assertEqual(systemd_state.call_count, 4)
 
     def test_profile_workspace_dropin_contains_canonical_binds_and_host_helper_policy(self):
@@ -1836,6 +2168,12 @@ server.close()
             listener.close()
             CONTROL._cleanup_metrics_socket(instance)
             self.assertFalse(path.exists())
+
+            path.write_text("preserve foreign runtime evidence", encoding="ascii")
+            with self.assertRaisesRegex(
+                    CONTROL.Refused, "unexpected profile metrics socket evidence"):
+                CONTROL._cleanup_metrics_socket(instance)
+            self.assertTrue(path.exists())
 
     @staticmethod
     def _pre_normalization_workspace_artifacts(
@@ -2021,6 +2359,7 @@ server.close()
             metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
             workspace_path=None)
         mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        events = []
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
@@ -2031,12 +2370,37 @@ server.close()
                                 side_effect=AssertionError("fixed down imported candidate runtime")),
               mock.patch.object(CONTROL, "_runtime_manifest",
                                 side_effect=AssertionError("down touched the runtime tree")),
-              mock.patch.object(CONTROL, "_stop_profile_systemd_units", return_value=0) as stop,
+              mock.patch.object(CONTROL, "_stop_profile_systemd_units",
+                                side_effect=lambda _instance: events.append("stop") or 0) as stop,
               mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
-              mock.patch.object(CONTROL, "_cleanup_qmp_socket")):
+              mock.patch.object(CONTROL, "_cleanup_qmp_socket"),
+              mock.patch.object(CONTROL, "_cleanup_metrics_socket",
+                                side_effect=lambda _instance: events.append("metrics-cleanup"))):
             self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
         stop.assert_called_once_with(instance)
         cleanup.assert_called_once_with(instance)
+        self.assertLess(events.index("stop"), events.index("metrics-cleanup"))
+
+    def test_profile_down_preserves_metrics_evidence_when_full_stop_fails(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = SimpleNamespace(
+            vm_unit="little-mester-vm-profile-0123456789ab.service",
+            proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
+            workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+            metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
+            workspace_path=None)
+        mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state",
+                                side_effect=["inactive", "inactive", "inactive", "inactive"]),
+              mock.patch.object(CONTROL, "_stop_profile_systemd_units", return_value=1),
+              mock.patch.object(CONTROL, "_cleanup_metrics_socket") as cleanup_metrics,
+              self.assertRaisesRegex(CONTROL.Refused, "graceful stop failed")):
+            CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
+        cleanup_metrics.assert_not_called()
 
     def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
         if os.geteuid() == 0:

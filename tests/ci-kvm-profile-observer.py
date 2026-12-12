@@ -59,6 +59,10 @@ class ProcClassifiedError(ObserverError):
 class ProcObservationUnavailable(ProcClassifiedError):
     """A genuine procfs access failure or process-exit race."""
 
+    def __init__(self, code: str, *, diagnostic: dict[str, object] | None = None):
+        self.diagnostic = diagnostic
+        super().__init__(code)
+
 
 class ProcEvidenceInvalid(ProcClassifiedError):
     """Malformed, oversized, or inconsistent proc evidence."""
@@ -158,6 +162,19 @@ PROC_GENUINE_OBSERVATION_UNAVAILABLE_REASONS = frozenset((
     "observer_fd_listing_unavailable", "peer_signal_target_unavailable",
 ))
 
+PROC_PID_NAMESPACE_LOOKUP_CONTEXTS = {
+    "direct-observer-check": "direct-observer-directory",
+    "retained-fd-table-owner": "fd-table-owner-process-directory",
+    "target-process-identity": "target-process-directory",
+    "target-in-retained-proc-view": "retained-proc-view-candidate-directory",
+}
+PROC_PID_NAMESPACE_DIAGNOSTIC_FIELDS = frozenset((
+    "operation", "path", "errno", "caller", "target_pid",
+    "lookup_pid", "descriptor", "dirfd", "dirfd_role", "observer_pid",
+    "observer_uid", "observer_gid", "observer_cap_sys_ptrace", "dirfd_stat",
+    "dirfd_fs_magic", "dirfd_mount_id",
+))
+
 
 def _identity(value: object, label: str) -> tuple[int, int]:
     if (not isinstance(value, list) or len(value) != 2
@@ -173,6 +190,10 @@ def _pid(value: object, label: str) -> int:
 
 
 def _is_procfs(fd: int) -> bool:
+    return _filesystem_magic(fd) == PROC_SUPER_MAGIC
+
+
+def _filesystem_magic(fd: int) -> int:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
     libc.fstatfs.restype = ctypes.c_int
@@ -180,7 +201,78 @@ def _is_procfs(fd: int) -> bool:
     if libc.fstatfs(fd, ctypes.byref(info)) != 0:
         number = ctypes.get_errno() or errno.EIO
         raise OSError(number, os.strerror(number))
-    return ctypes.c_long.from_buffer(info).value == PROC_SUPER_MAGIC
+    return ctypes.c_long.from_buffer(info).value
+
+
+def _filesystem_id(function_name: str) -> int | None:
+    """Read the current fsuid/fsgid without changing credentials."""
+    try:
+        function = getattr(ctypes.CDLL(None, use_errno=True), function_name)
+        function.argtypes = (ctypes.c_uint,)
+        function.restype = ctypes.c_int
+        # An invalid all-ones ID is rejected by the kernel; the syscall return
+        # value is the prior filesystem ID and credentials remain unchanged.
+        return int(function(ctypes.c_uint(0xFFFFFFFF))) & 0xFFFFFFFF
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _observer_cap_sys_ptrace() -> bool | None:
+    try:
+        status = _bounded_read("/proc/self/status", MAX_PROC_STATUS_BYTES)
+        matches = [line.partition(b":")[2].strip() for line in status.splitlines()
+                   if line.startswith(b"CapEff:")]
+        if len(matches) != 1 or not matches[0] or len(matches[0]) > 16:
+            return None
+        return bool(int(matches[0], 16) & (1 << 19))
+    except (OSError, ObserverError, ValueError):
+        return None
+
+
+def _observer_lookup_context(process_fd: int) -> dict[str, object]:
+    """Return fixed, non-path context for a failed proc namespace readlink."""
+    # UID/GID arrays have the fixed order real, effective, filesystem; dirfd_stat
+    # is [st_dev, st_ino, st_mode]. Compact arrays keep full candidate reports
+    # below the observer's fixed response bound even when many descriptors fail.
+    context: dict[str, object] = {
+        "observer_pid": None,
+        "observer_uid": None, "observer_gid": None,
+        "observer_cap_sys_ptrace": None, "dirfd_stat": None,
+        "dirfd_fs_magic": None, "dirfd_mount_id": None,
+    }
+    try:
+        context["observer_pid"] = os.getpid()
+        real_uid, effective_uid, _saved_uid = os.getresuid()
+        real_gid, effective_gid, _saved_gid = os.getresgid()
+        context.update({
+            "observer_uid": [real_uid, effective_uid, _filesystem_id("setfsuid")],
+            "observer_gid": [real_gid, effective_gid, _filesystem_id("setfsgid")],
+            "observer_cap_sys_ptrace": _observer_cap_sys_ptrace(),
+        })
+    except (OSError, AttributeError):
+        pass
+    try:
+        info = os.fstat(process_fd)
+        context["dirfd_stat"] = [info.st_dev, info.st_ino, info.st_mode]
+    except OSError:
+        pass
+    try:
+        context["dirfd_fs_magic"] = _filesystem_magic(process_fd)
+    except OSError:
+        pass
+    try:
+        raw = _bounded_read(
+            pathlib.Path("/proc/self/fdinfo") / str(process_fd), MAX_PROC_FDINFO_BYTES)
+        mount_ids = [line.partition(b":")[2].strip() for line in raw.splitlines()
+                     if line.startswith(b"mnt_id:")]
+        if (len(mount_ids) == 1 and mount_ids[0].isascii()
+                and mount_ids[0].isdigit() and len(mount_ids[0]) <= 10):
+            mount_id = int(mount_ids[0])
+            if 0 < mount_id < 2**31:
+                context["dirfd_mount_id"] = mount_id
+    except (OSError, ObserverError, ValueError):
+        pass
+    return context
 
 
 def procfs_fd_directory_from_descriptor(path: os.PathLike[str] | str) -> int | None:
@@ -267,12 +359,24 @@ def _status_group_ids(raw: bytes, label: str) -> tuple[int, tuple[int, ...]]:
     return tgid, group_ids
 
 
-def _pid_namespace_identity(process_fd: int) -> int:
+def _pid_namespace_identity(
+        process_fd: int, *, caller: str = "direct-observer-check",
+        target_pid: int | None = None, lookup_pid: int | None = None,
+        descriptor: int | None = None,
+        dirfd_role: str = "direct-observer-directory") -> int:
     """Read the kernel's stable PID namespace inode from its proc symlink."""
     try:
         target = os.readlink("ns/pid", dir_fd=process_fd)
     except OSError as error:
-        raise ProcObservationUnavailable("pid_namespace_unavailable") from error
+        number = error.errno if type(error.errno) is int and 0 < error.errno <= 4095 else errno.EIO
+        diagnostic = {
+            "operation": "readlink", "path": "ns/pid", "errno": number,
+            "caller": caller, "target_pid": target_pid, "lookup_pid": lookup_pid,
+            "descriptor": descriptor, "dirfd": process_fd, "dirfd_role": dirfd_role,
+        }
+        diagnostic.update(_observer_lookup_context(process_fd))
+        raise ProcObservationUnavailable(
+            "pid_namespace_unavailable", diagnostic=diagnostic) from error
     prefix, separator, suffix = target.partition(":")
     if (len(target) > 64 or not target.isascii() or prefix != "pid"
             or not separator or not suffix.startswith("[") or not suffix.endswith("]")):
@@ -288,7 +392,11 @@ def _pid_namespace_identity(process_fd: int) -> int:
 
 
 def _proc_process_identity(
-        process_fd: int, label: str) -> tuple[int, tuple[int, ...], int]:
+        process_fd: int, label: str, *,
+        namespace_caller: str = "direct-observer-check",
+        target_pid: int | None = None, lookup_pid: int | None = None,
+        descriptor: int | None = None,
+        dirfd_role: str = "direct-observer-directory") -> tuple[int, tuple[int, ...], int]:
     """Read bounded TGID, namespace chain, and PID namespace identity."""
     try:
         is_procfs = _is_procfs(process_fd)
@@ -296,7 +404,9 @@ def _proc_process_identity(
         raise ProcObservationUnavailable("procfs_type_unavailable") from error
     if not is_procfs:
         raise ProcEvidenceInvalid("process_directory_not_procfs")
-    namespace_identity = _pid_namespace_identity(process_fd)
+    namespace_identity = _pid_namespace_identity(
+        process_fd, caller=namespace_caller, target_pid=target_pid,
+        lookup_pid=lookup_pid, descriptor=descriptor, dirfd_role=dirfd_role)
     try:
         status_fd = os.open("status", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
                             dir_fd=process_fd)
@@ -322,7 +432,8 @@ def _proc_process_identity(
 
 
 def _proc_fd_table_owner(
-        root_fd: int) -> tuple[int, tuple[int, ...], int]:
+        root_fd: int, *, target_pid: int | None = None,
+        descriptor: int | None = None) -> tuple[int, tuple[int, ...], int]:
     """Read the process identity from the proc directory owning this FD table."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -330,13 +441,18 @@ def _proc_fd_table_owner(
     except OSError as error:
         raise ProcObservationUnavailable("table_owner_unavailable") from error
     try:
-        return _proc_process_identity(process_fd, "retained proc-FD directory owner")
+        return _proc_process_identity(
+            process_fd, "retained proc-FD directory owner",
+            namespace_caller="retained-fd-table-owner", target_pid=target_pid,
+            descriptor=descriptor,
+            dirfd_role="fd-table-owner-process-directory")
     finally:
         os.close(process_fd)
 
 
 def _process_group_ids(
-        pid: int, proc_root: pathlib.Path) -> tuple[tuple[int, ...], int]:
+        pid: int, proc_root: pathlib.Path, *,
+        descriptor: int | None = None) -> tuple[tuple[int, ...], int]:
     """Return a target's namespace-visible TGID chain and PID namespace ID."""
     try:
         process_fd = os.open(
@@ -344,7 +460,10 @@ def _process_group_ids(
     except OSError as error:
         raise ProcObservationUnavailable("target_identity_unavailable") from error
     try:
-        identity = _proc_process_identity(process_fd, "target")
+        identity = _proc_process_identity(
+            process_fd, "target", namespace_caller="target-process-identity",
+            target_pid=pid, lookup_pid=pid, descriptor=descriptor,
+            dirfd_role="target-process-directory")
     finally:
         os.close(process_fd)
     _tgid, group_ids, namespace_identity = identity
@@ -367,7 +486,8 @@ def _proc_view_identifies_target(
 
 def _target_tgid_in_proc_view_evidence(
         root_fd: int, target_group_ids: tuple[int, ...],
-        target_pid_namespace: int) -> int:
+        target_pid_namespace: int, *, target_pid: int | None = None,
+        descriptor: int | None = None) -> int:
     """Return the exact target TGID or a typed unavailable/invalid/violation result."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -381,6 +501,7 @@ def _target_tgid_in_proc_view_evidence(
         raise ProcObservationUnavailable("target_proc_view_unavailable") from error
     matches: list[int] = []
     incomplete = False
+    namespace_lookup_failure: ProcObservationUnavailable | None = None
     observed_candidate = False
     try:
         try:
@@ -401,9 +522,17 @@ def _target_tgid_in_proc_view_evidence(
             try:
                 try:
                     identity = _proc_process_identity(
-                        candidate_fd, "target in retained proc view")
-                except ProcObservationUnavailable:
+                        candidate_fd, "target in retained proc view",
+                        namespace_caller="target-in-retained-proc-view",
+                        target_pid=target_pid, lookup_pid=candidate_tgid,
+                        descriptor=descriptor,
+                        dirfd_role="retained-proc-view-candidate-directory")
+                except ProcObservationUnavailable as error:
                     incomplete = True
+                    if (namespace_lookup_failure is None
+                            and error.code == "pid_namespace_unavailable"
+                            and error.diagnostic is not None):
+                        namespace_lookup_failure = error
                     continue
                 observed_candidate = True
                 tgid, group_ids, namespace_identity = identity
@@ -422,6 +551,8 @@ def _target_tgid_in_proc_view_evidence(
     if len(matches) > 1:
         raise ProcEvidenceInvalid("target_proc_view_ambiguous")
     if incomplete:
+        if namespace_lookup_failure is not None:
+            raise namespace_lookup_failure
         raise ProcObservationUnavailable("target_proc_view_unavailable")
     if not observed_candidate:
         # No target-chain PID could be inspected through this retained view.
@@ -476,6 +607,68 @@ def _fdinfo(pid: int, number: int, proc_root: pathlib.Path) -> tuple[int, int]:
     return flags, mount_id
 
 
+def proc_pid_namespace_diagnostic_valid(value: object, *, descriptor: int) -> bool:
+    """Accept only fixed bounded context emitted for an ns/pid readlink failure."""
+    if (type(value) is not dict
+            or set(value) != PROC_PID_NAMESPACE_DIAGNOSTIC_FIELDS):
+        return False
+    caller = value.get("caller")
+    target_pid = value.get("target_pid")
+    lookup_pid = value.get("lookup_pid")
+    return (
+        value.get("operation") == "readlink"
+        and value.get("path") == "ns/pid"
+        and type(value.get("errno")) is int
+        and 0 < value["errno"] <= 4095
+        and caller in (
+            "retained-fd-table-owner", "target-process-identity",
+            "target-in-retained-proc-view")
+        and type(target_pid) is int and 1 < target_pid < 2**31
+        and (lookup_pid is None
+             or type(lookup_pid) is int and 0 < lookup_pid < 2**31)
+        and type(value.get("descriptor")) is int
+        and value["descriptor"] == descriptor and 0 <= descriptor < 2**31
+        and type(value.get("dirfd")) is int and 0 <= value["dirfd"] < 2**31
+        and value.get("dirfd_role") == PROC_PID_NAMESPACE_LOOKUP_CONTEXTS[caller]
+        and (caller != "retained-fd-table-owner" or lookup_pid is None)
+        and (caller != "target-process-identity" or lookup_pid == target_pid)
+        and (caller != "target-in-retained-proc-view"
+             or type(lookup_pid) is int and lookup_pid >= 1)
+        and (value.get("observer_pid") is None
+             or type(value.get("observer_pid")) is int
+             and 1 <= value["observer_pid"] < 2**31)
+        and all(
+            value.get(name) is None
+            or type(value.get(name)) is list and len(value[name]) == 3
+            and all(part is None or type(part) is int and 0 <= part < 2**32
+                    for part in value[name])
+            for name in ("observer_uid", "observer_gid"))
+        and (value.get("observer_cap_sys_ptrace") is None
+             or type(value.get("observer_cap_sys_ptrace")) is bool)
+        and (value.get("dirfd_stat") is None
+             or type(value.get("dirfd_stat")) is list and len(value["dirfd_stat"]) == 3
+             and type(value["dirfd_stat"][0]) is int
+             and 0 <= value["dirfd_stat"][0] < 2**64
+             and type(value["dirfd_stat"][1]) is int
+             and 0 <= value["dirfd_stat"][1] < 2**64
+             and type(value["dirfd_stat"][2]) is int
+             and 0 <= value["dirfd_stat"][2] < 2**32)
+        and (value.get("dirfd_fs_magic") is None
+             or type(value.get("dirfd_fs_magic")) is int
+             and value["dirfd_fs_magic"] == PROC_SUPER_MAGIC)
+        and (value.get("dirfd_mount_id") is None
+             or type(value.get("dirfd_mount_id")) is int
+             and 0 < value["dirfd_mount_id"] < 2**31)
+    )
+
+
+def _unavailable_proc_assessment(error: ProcObservationUnavailable) -> dict[str, object]:
+    assessment: dict[str, object] = {"outcome": "unavailable", "reason": error.code}
+    if error.diagnostic is not None:
+        assessment["diagnostic"] = error.diagnostic
+    return assessment
+
+
 def _assess_process_fd_directory(
         pid: int, number: int, root_fd: int,
         proc_root: pathlib.Path) -> dict[str, object]:
@@ -508,27 +701,30 @@ def _assess_process_fd_directory(
     if not stat.S_ISLNK(selected_entry.st_mode):
         return {"outcome": "rejected", "reason": "fd_entry_not_magic_link"}
     try:
-        owner_identity = _proc_fd_table_owner(root_fd)
+        owner_identity = _proc_fd_table_owner(
+            root_fd, target_pid=pid, descriptor=number)
     except ProcObservationUnavailable as error:
         # The bind-mounted proc/self/fd topology can intentionally deny ascent;
         # keep this unknown rather than inventing an owner or dropping the proof.
-        return {"outcome": "unavailable", "reason": error.code}
+        return _unavailable_proc_assessment(error)
     except ProcEvidenceInvalid as error:
         return {"outcome": "invalid", "reason": error.code}
     except ProcPredicateRejected as error:
         return {"outcome": "rejected", "reason": error.code}
     owner_tgid, owner_group_ids, owner_pid_namespace = owner_identity
     try:
-        target_group_ids, target_pid_namespace = _process_group_ids(pid, proc_root)
+        target_group_ids, target_pid_namespace = _process_group_ids(
+            pid, proc_root, descriptor=number)
     except ProcObservationUnavailable as error:
-        return {"outcome": "unavailable", "reason": error.code}
+        return _unavailable_proc_assessment(error)
     except ProcEvidenceInvalid as error:
         return {"outcome": "invalid", "reason": error.code}
     try:
         target_view_tgid = _target_tgid_in_proc_view_evidence(
-            root_fd, target_group_ids, target_pid_namespace)
+            root_fd, target_group_ids, target_pid_namespace,
+            target_pid=pid, descriptor=number)
     except ProcObservationUnavailable as error:
-        return {"outcome": "unavailable", "reason": error.code}
+        return _unavailable_proc_assessment(error)
     except ProcPredicateRejected as error:
         return {"outcome": "rejected", "reason": error.code}
     except ProcEvidenceInvalid as error:
@@ -608,8 +804,18 @@ def _proc_observation_from_candidates(
             else:
                 invalid_count += 1
         if len(reports) < MAX_PROC_CANDIDATE_REPORTS:
-            reports.append({"descriptor": number, "outcome": outcome,
-                            "reasons": [reason]})
+            report = {"descriptor": number, "outcome": outcome,
+                      "reasons": [reason]}
+            diagnostic = assessment.get("diagnostic")
+            if diagnostic is not None:
+                if (reason != "pid_namespace_unavailable"
+                        or not proc_pid_namespace_diagnostic_valid(
+                            diagnostic, descriptor=number)):
+                    raise ProcEvidenceInvalid("candidate_assessment_invalid")
+                report["diagnostic"] = diagnostic
+            elif reason == "pid_namespace_unavailable":
+                raise ProcEvidenceInvalid("candidate_assessment_invalid")
+            reports.append(report)
 
     if violation_count:
         status, reason = "violation", "observed_candidate_mismatch"

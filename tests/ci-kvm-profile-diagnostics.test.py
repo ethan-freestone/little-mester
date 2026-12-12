@@ -49,6 +49,29 @@ sys.modules[CHECKER_SPEC.name] = WORKSPACE_CHECKER
 CHECKER_SPEC.loader.exec_module(WORKSPACE_CHECKER)
 
 
+def pid_namespace_diagnostic_context() -> dict[str, object]:
+    return {
+        "observer_pid": 789,
+        "observer_uid": [0, 0, 0], "observer_gid": [0, 0, 0],
+        "observer_cap_sys_ptrace": True,
+        "dirfd_stat": [2049, 987654, stat.S_IFDIR | 0o555],
+        "dirfd_fs_magic": OBSERVER.PROC_SUPER_MAGIC,
+        "dirfd_mount_id": 41,
+    }
+
+
+def pid_namespace_diagnostic(**overrides) -> dict[str, object]:
+    value = {
+        "operation": "readlink", "path": "ns/pid", "errno": errno.EACCES,
+        "caller": "target-process-identity",
+        "target_pid": 123, "lookup_pid": 123, "descriptor": 9,
+        "dirfd": 17, "dirfd_role": "target-process-directory",
+        **pid_namespace_diagnostic_context(),
+    }
+    value.update(overrides)
+    return value
+
+
 class ProfileObserverPidNamespaceTests(unittest.TestCase):
     def test_status_group_ids_accept_namespace_pid_one_and_reject_invalid_chains(self):
         self.assertEqual(OBSERVER._status_group_ids(
@@ -144,9 +167,45 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
 
         with (mock.patch.object(OBSERVER.os, "readlink",
                                 side_effect=PermissionError(errno.EACCES, "denied")),
+              mock.patch.object(OBSERVER, "_observer_lookup_context",
+                                return_value=pid_namespace_diagnostic_context()),
               self.assertRaises(OBSERVER.ProcObservationUnavailable) as error):
-            OBSERVER._pid_namespace_identity(0)
+            OBSERVER._pid_namespace_identity(
+                17, caller="target-process-identity", target_pid=123,
+                lookup_pid=123, descriptor=9,
+                dirfd_role="target-process-directory")
         self.assertEqual(error.exception.code, "pid_namespace_unavailable")
+        self.assertEqual(error.exception.diagnostic,
+                         pid_namespace_diagnostic())
+        self.assertTrue(OBSERVER.proc_pid_namespace_diagnostic_valid(
+            error.exception.diagnostic, descriptor=9))
+        for field, invalid in (
+                ("observer_pid", 2**31), ("observer_uid", [0, 2**32, 0]),
+                ("observer_gid", [0, 0]), ("observer_cap_sys_ptrace", 1),
+                ("dirfd_stat", [1, 2]),
+                ("dirfd_stat", [2**64, 2, stat.S_IFDIR]),
+                ("dirfd_stat", [1, 2, 2**32]),
+                ("dirfd_fs_magic", 1), ("dirfd_mount_id", 2**31)):
+            malformed = pid_namespace_diagnostic(**{field: invalid})
+            with self.subTest(field=field, invalid=invalid):
+                self.assertFalse(OBSERVER.proc_pid_namespace_diagnostic_valid(
+                    malformed, descriptor=9))
+
+    def test_pid_namespace_diagnostic_reports_bounded_live_observer_context(self):
+        process_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            context = OBSERVER._observer_lookup_context(process_fd)
+        finally:
+            os.close(process_fd)
+        self.assertEqual(context["observer_pid"], os.getpid())
+        self.assertEqual(context["observer_uid"][:2], [os.getuid(), os.geteuid()])
+        self.assertEqual(context["observer_gid"][:2], [os.getgid(), os.getegid()])
+        self.assertEqual(context["dirfd_fs_magic"], OBSERVER.PROC_SUPER_MAGIC)
+        self.assertGreater(context["dirfd_stat"][0], -1)
+        self.assertGreater(context["dirfd_stat"][1], 0)
+        self.assertTrue(stat.S_ISDIR(context["dirfd_stat"][2]))
+        self.assertGreater(context["dirfd_mount_id"], 0)
+        self.assertIn(context["observer_cap_sys_ptrace"], (True, False, None))
 
 
 class ProfileProcCandidateAttributionTests(unittest.TestCase):
@@ -233,6 +292,67 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             self.assertEqual(unavailable["status"], "unavailable")
             self.assertEqual(unavailable["observation_error_count"], 1)
             self.assertEqual(unavailable["violation_count"], 0)
+
+    def test_pid_namespace_lookup_diagnostic_is_attributed_and_strictly_validated(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        diagnostic = pid_namespace_diagnostic()
+        raw = observer._proc_observation_from_candidates(2, [
+            (9, {"outcome": "unavailable", "reason": "pid_namespace_unavailable",
+                 "diagnostic": diagnostic}),
+            (12, {"outcome": "rejected", "reason": "descriptor_not_directory"}),
+        ])
+        self.assertEqual(raw["candidate_reports"][0]["diagnostic"], diagnostic)
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
+            raw, pid=123, allow_inconclusive=True), raw)
+
+        malformed = json.loads(json.dumps(raw))
+        malformed["candidate_reports"][0]["diagnostic"]["dirfd"] = -1
+        with self.assertRaisesRegex(RuntimeError, "PID namespace lookup diagnostic"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                malformed, pid=123, allow_inconclusive=True)
+
+    def test_retained_proc_view_lookup_pid_one_aggregates_and_consumes_only_for_target(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        diagnostic = pid_namespace_diagnostic(
+            caller="target-in-retained-proc-view", lookup_pid=1,
+            dirfd_role="retained-proc-view-candidate-directory")
+        self.assertTrue(observer.proc_pid_namespace_diagnostic_valid(
+            diagnostic, descriptor=9))
+        raw = observer._proc_observation_from_candidates(2, [
+            (9, {"outcome": "unavailable", "reason": "pid_namespace_unavailable",
+                 "diagnostic": diagnostic}),
+            (12, {"outcome": "rejected", "reason": "descriptor_not_directory"}),
+        ])
+        self.assertEqual(raw["candidate_reports"][0]["diagnostic"]["lookup_pid"], 1)
+        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
+            raw, pid=123, allow_inconclusive=True), raw)
+
+        wrong_target = pid_namespace_diagnostic(
+            caller="target-in-retained-proc-view", target_pid=124, lookup_pid=1,
+            dirfd_role="retained-proc-view-candidate-directory")
+        wrong_raw = observer._proc_observation_from_candidates(1, [
+            (9, {"outcome": "unavailable", "reason": "pid_namespace_unavailable",
+                 "diagnostic": wrong_target}),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "targets another observer process"):
+            PROFILE.verify_profile_workspace_proc_exposure(
+                wrong_raw, pid=123, allow_inconclusive=True)
+
+        self.assertFalse(observer.proc_pid_namespace_diagnostic_valid(
+            pid_namespace_diagnostic(lookup_pid=1), descriptor=9))
+
+    def test_maximum_namespace_lookup_reports_fit_fixed_observer_response_bound(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        assessments = [
+            (number, {
+                "outcome": "unavailable", "reason": "pid_namespace_unavailable",
+                "diagnostic": pid_namespace_diagnostic(descriptor=number),
+            })
+            for number in range(observer.MAX_PROC_CANDIDATE_REPORTS)
+        ]
+        raw = observer._proc_observation_from_candidates(len(assessments), assessments)
+        encoded = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
+        self.assertLessEqual(len(encoded) + 1, observer.MAX_RESPONSE_BYTES)
 
     def test_directory_open_rejections_are_reported_as_numeric_candidates(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -1483,6 +1603,174 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertTrue(all("state=unavailable reason=invocation-mismatch" in line
                             for line in wrong_invocation))
 
+    def test_vm_exec_start_outcomes_are_unit_and_invocation_scoped(self):
+        instance = self.profile_instance()
+        vm_invocation = "b" * 32
+        properties = (
+            f"Id={instance.vm_unit}\nInvocationID={vm_invocation}\n"
+            "Result=exit-code\nExecMainCode=1\nExecMainStatus=15\n"
+            "ExecStart={ path=/private/qemu ; code=exited ; status=15/SIGTERM }\n"
+            "ExecStartPost={ path=/private/readiness ; code=not-run ; status=0 }\n"
+            f"Id={instance.workspace_unit}\nInvocationID={self.INVOCATION_ID}\n"
+            "ExecStart={ path=/private/daemon ; code=exited ; status=1/FAILURE }\n")
+
+        observed_id = PROFILE.profile_unit_invocation_id_from_properties(
+            properties, instance.vm_unit)
+        outcomes = PROFILE.profile_unit_exec_outcome_summaries(
+            properties, instance.vm_unit, observed_id, label_prefix="profile_vm")
+        main_outcome = PROFILE.profile_unit_main_outcome_summary(
+            properties, instance.vm_unit, observed_id, label_prefix="profile_vm")
+
+        self.assertEqual(observed_id, vm_invocation)
+        self.assertEqual(main_outcome, "profile_vm_unit_outcome=state=available "
+                         "Result=exit-code ExecMainCode=1 ExecMainStatus=15")
+        self.assertEqual(outcomes, [
+            ("profile_vm_exec_start_outcome=state=available commands=1 "
+             "outcome[1]=code=exited status=15"),
+            ("profile_vm_exec_start_post_outcome=state=available commands=1 "
+             "outcome[1]=code=not-run status=0"),
+        ])
+        self.assertNotIn("/private", "\n".join(outcomes))
+        self.assertTrue(PROFILE.profile_unit_failed_in_properties(
+            f"Id={instance.vm_unit}\nActiveState=failed\nResult=exit-code\n",
+            instance.vm_unit))
+        self.assertFalse(PROFILE.profile_unit_failed_in_properties(
+            f"Id={instance.workspace_unit}\nActiveState=failed\n",
+            instance.vm_unit))
+
+    def test_vm_unit_journal_query_and_projection_are_invocation_scoped_and_redacted(self):
+        instance = self.profile_instance()
+        vm_invocation = "b" * 32
+        message = ("Main process exited, status=15/SIGTERM "
+                   "path=/private/VM_PATH_CANARY token=VM_SECRET_CANARY")
+        records = [
+            {"_SYSTEMD_UNIT": instance.vm_unit,
+             "_SYSTEMD_INVOCATION_ID": vm_invocation, "_PID": "2456",
+             "_COMM": "qemu-system-x86", "MESSAGE": message},
+            {"_SYSTEMD_UNIT": "init.scope", "_SYSTEMD_INVOCATION_ID": "d" * 32,
+             "_PID": "1", "_COMM": "systemd", "UNIT": instance.vm_unit,
+             "INVOCATION_ID": vm_invocation,
+             "MESSAGE": "Failed to start named profile virtual machine"},
+            {"_SYSTEMD_UNIT": instance.vm_unit,
+             "_SYSTEMD_INVOCATION_ID": "c" * 32,
+             "MESSAGE": "ignore stale invocation"},
+            {"_PID": "1", "_COMM": "systemd", "UNIT": instance.vm_unit,
+             "INVOCATION_ID": "c" * 32,
+             "MESSAGE": "ignore stale manager invocation"},
+            {"_SYSTEMD_UNIT": instance.workspace_unit,
+             "_SYSTEMD_INVOCATION_ID": vm_invocation,
+             "MESSAGE": "ignore another generated unit"},
+            {"_PID": "1", "_COMM": "systemd", "UNIT": instance.workspace_unit,
+             "INVOCATION_ID": vm_invocation,
+             "MESSAGE": "ignore manager record for another unit"},
+            {"_PID": "2456", "_COMM": "qemu-system-x86",
+             "UNIT": instance.vm_unit, "INVOCATION_ID": vm_invocation,
+             "MESSAGE": "ignore untrusted forged manager fields"},
+            {"UNIT": instance.vm_unit, "INVOCATION_ID": vm_invocation,
+             "MESSAGE": "ignore untrusted fields without manager identity"},
+        ]
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
+            command = PROFILE.profile_unit_journal_diagnostic_command(
+                instance.vm_unit, vm_invocation)
+        self.assertIsNotNone(command)
+        self.assertEqual(command[command.index("--unit") + 1], instance.vm_unit)
+        self.assertIn(f"--invocation={vm_invocation}", command)
+        self.assertNotIn(f"_SYSTEMD_INVOCATION_ID={vm_invocation}", command)
+        self.assertIn("--after-cursor=cursor-test", command)
+        self.assertNotIn("--reverse", command)
+        self.assertIn("--output=json", command)
+        count_indexes = [index for index, value in enumerate(command) if value == "-n"]
+        self.assertEqual(command[count_indexes[-1] + 1],
+                         str(PROFILE.PROFILE_UNIT_JOURNAL_LIMIT))
+
+        summary = PROFILE.summarize_profile_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            instance.vm_unit, vm_invocation)
+        self.assertIn("state=available scope=unit-invocation records=2", summary)
+        self.assertIn("Main process exited, status=15", summary)
+        self.assertIn("Failed to start named", summary)
+        self.assertNotIn("VM_PATH_CANARY", summary)
+        self.assertNotIn("VM_SECRET_CANARY", summary)
+        self.assertNotIn(vm_invocation, summary)
+
+    def test_failed_vm_start_diagnostics_include_only_its_bounded_journal(self):
+        instance = self.profile_instance()
+        vm_invocation = "b" * 32
+        properties = (
+            f"Id={instance.vm_unit}\nInvocationID={vm_invocation}\n"
+            "ActiveState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=15\n"
+            "ExecStart={ path=/private/qemu ; code=exited ; status=15/SIGTERM }\n"
+            "ExecStartPost={ path=/private/readiness ; code=not-run ; status=0 }\n"
+            f"Id={instance.workspace_unit}\nActiveState=inactive\n")
+        vm_records = [
+            {"_SYSTEMD_UNIT": instance.vm_unit,
+             "_SYSTEMD_INVOCATION_ID": vm_invocation, "_PID": "2456",
+             "_COMM": "qemu-system-x86",
+             "MESSAGE": "Main process exited path=/private/VM_FAILURE_PATH token=VM_FAILURE_SECRET"},
+            {"_SYSTEMD_UNIT": "init.scope", "_SYSTEMD_INVOCATION_ID": "d" * 32,
+             "_PID": "1", "_COMM": "systemd", "UNIT": instance.vm_unit,
+             "INVOCATION_ID": vm_invocation,
+             "MESSAGE": "Manager failed to start named profile VM"},
+        ]
+        journal_calls = []
+
+        def bounded_command(argv):
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, properties, False
+            return self.hostile_journal_output(argv)
+
+        def unit_journal(argv, **kwargs):
+            journal_calls.append((argv, kwargs))
+            result = subprocess.CompletedProcess(
+                argv, 0,
+                ("\n".join(json.dumps(record) for record in vm_records) + "\n").encode(), b"")
+            result.output_truncated = False
+            return result
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-vm-start-diagnostics-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=bounded_command), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=unit_journal), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("named VM failed to start"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        text = output.getvalue()
+        for diagnostic_text in (text, artifact_text):
+            self.assertIn("--- profile-vm-unit-journal ---", diagnostic_text)
+            self.assertIn("state=available scope=unit-invocation records=2", diagnostic_text)
+            self.assertIn("Manager failed to start named", diagnostic_text)
+            self.assertIn("profile_vm_unit_outcome=state=available Result=exit-code "
+                          "ExecMainCode=1 ExecMainStatus=15", diagnostic_text)
+            self.assertIn("profile_vm_exec_start_outcome=state=available commands=1 "
+                          "outcome[1]=code=exited status=15", diagnostic_text)
+            self.assertIn("profile_vm_exec_start_post_outcome=state=available commands=1 "
+                          "outcome[1]=code=not-run status=0", diagnostic_text)
+            self.assertNotIn("VM_FAILURE_PATH", diagnostic_text)
+            self.assertNotIn("VM_FAILURE_SECRET", diagnostic_text)
+            self.assertNotIn(vm_invocation, diagnostic_text)
+        self.assertEqual(len(journal_calls), 1)
+        argv, kwargs = journal_calls[0]
+        self.assertEqual(argv[argv.index("--unit") + 1], instance.vm_unit)
+        self.assertIn(f"--invocation={vm_invocation}", argv)
+        self.assertIn("--after-cursor=cursor-test", argv)
+        self.assertGreater(kwargs["timeout"], 0)
+        self.assertLessEqual(kwargs["timeout"], PROFILE.WORKSPACE_JOURNAL_TIMEOUT)
+        self.assertEqual(kwargs["output_limit"], PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
+        self.assertTrue(kwargs["kill_on_output_limit"])
+
     def test_workspace_exec_outcomes_report_missing_and_malformed_properties_safely(self):
         missing = PROFILE.workspace_unit_exec_outcome_summaries(
             f"Id={self.WORKSPACE_UNIT}\nInvocationID={self.INVOCATION_ID}\n",
@@ -2653,7 +2941,7 @@ class ProfileCleanupTests(unittest.TestCase):
                 7: (7, (7,), target_namespace),
             }
 
-            def identity_for(fd, _label):
+            def identity_for(fd, _label, **_context):
                 target = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
                 return identities[int(target.name)]
 
@@ -2683,6 +2971,38 @@ class ProfileCleanupTests(unittest.TestCase):
                     identity.assert_called_once()
             finally:
                 os.close(root_fd)
+
+    def test_nested_namespace_readlink_failure_retains_lookup_context(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-nested-ns-unavailable-") as raw:
+            root = pathlib.Path(raw)
+            (root / "420" / "fd").mkdir(parents=True)
+            root_fd = os.open(root / "420" / "fd",
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+            def namespace_failure(fd, _label, **_context):
+                diagnostic = {
+                    "operation": "readlink", "path": "ns/pid", "errno": errno.EACCES,
+                    "caller": "target-in-retained-proc-view",
+                    "target_pid": 123, "lookup_pid": 420, "descriptor": 9,
+                    "dirfd": fd,
+                    "dirfd_role": "retained-proc-view-candidate-directory",
+                }
+                raise observer.ProcObservationUnavailable(
+                    "pid_namespace_unavailable", diagnostic=diagnostic)
+
+            try:
+                with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                      mock.patch.object(observer, "_proc_process_identity",
+                                        side_effect=namespace_failure),
+                      self.assertRaises(observer.ProcObservationUnavailable) as error):
+                    observer._target_tgid_in_proc_view_evidence(
+                        root_fd, (420,), 4026532999, target_pid=123, descriptor=9)
+            finally:
+                os.close(root_fd)
+            self.assertEqual(error.exception.code, "pid_namespace_unavailable")
+            self.assertEqual(error.exception.diagnostic["lookup_pid"], 420)
+            self.assertEqual(error.exception.diagnostic["descriptor"], 9)
 
     def test_native_proc_fd_directory_discovery_uses_the_retained_descriptor(self):
         observer = PROFILE.PROFILE_OBSERVER

@@ -5793,6 +5793,54 @@ def _same_instance_descriptor(left, right) -> bool:
                for field in left_fields)
 
 
+def _cleanup_stopped_profile_artifacts(instance) -> None:
+    """Remove only guarded per-profile artifacts after the fixed graph is stopped."""
+    _cleanup_proxy_port_file(instance)
+    _cleanup_workspace_socket(instance)
+    _cleanup_qmp_socket(instance)
+    _cleanup_metrics_socket(instance)
+
+
+def _rollback_failed_profile_start(instance, mapping: dict, startup_error: BaseException,
+                                   *, require_definitive_vm_failure: bool = False,
+                                   startup_cause: BaseException | None = None) -> None:
+    """Stop a failed start only after admission is released and VM state is safe."""
+    if startup_cause is not None:
+        startup_error.__cause__ = startup_cause
+    try:
+        vm_state = _systemd_state(instance.vm_unit)
+        vm_pending = _unit_has_pending_job(instance.vm_unit)
+    except Exception as error:
+        raise Refused(
+            f"{startup_error}; profile startup rollback failed because VM state and "
+            f"pending-job status could not be verified; stop and artifact cleanup "
+            f"were not attempted: {error}") from startup_error
+    if vm_state in ("active", "activating") and vm_pending:
+        raise Refused(
+            f"{startup_error}; profile startup rollback was not attempted because "
+            f"the VM is {vm_state} with a pending systemd job") from startup_error
+    if (require_definitive_vm_failure
+            and (vm_state not in ("inactive", "failed") or vm_pending)):
+        raise Refused(
+            f"{startup_error}; profile startup rollback was not attempted because "
+            f"timeout status is not definitive (VM state={vm_state}, pending={vm_pending})") \
+            from startup_error
+
+    try:
+        stop_result = _stop_profile_systemd_units(instance)
+        if stop_result:
+            raise Refused("fixed profile stop graph returned a nonzero status")
+        _cleanup_stopped_profile_artifacts(instance)
+        _remove_readiness_credentials(
+            _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
+            expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
+    except Exception as rollback_error:
+        raise Refused(
+            f"{startup_error}; profile startup rollback failed: {rollback_error}") \
+            from startup_error
+    raise startup_error.with_traceback(startup_error.__traceback__)
+
+
 def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str | None,
                               caller_uid: int, workspace_path: str | None = None,
                               repository: str | None = None, unsafe_recurse: bool = False,
@@ -5885,6 +5933,8 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         admission_fd = _take_host_admission_lock(exclusive=True)
         handoff_state = "inactive"
         handoff_pending = False
+        service_start_attempted = False
+        admission_error = None
         try:
             # Revalidate all mutable state only after the exclusive admission
             # lease is held. Singleton component guards take this lock shared.
@@ -5910,72 +5960,57 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             _cleanup_workspace_socket(instance)
             _cleanup_qmp_socket(instance)
             _prepare_guest_readiness_credentials(instance, mapping)
-            try:
-                workspace_result = subprocess.run(
-                    ["/usr/bin/systemctl", "start", instance.workspace_unit],
-                    stdin=subprocess.DEVNULL, timeout=45, check=False)
-                if workspace_result.returncode:
-                    raise Refused(
-                        "named profile workspace service failed to start; profile evidence was retained")
-                _verify_profile_workspace_started(instance, mapping)
-                start_request = subprocess.run(
-                    ["/usr/bin/systemctl", "start", "--no-block", instance.vm_unit],
-                    stdin=subprocess.DEVNULL, timeout=45, check=False)
-                if start_request.returncode:
-                    raise Refused("named profile VM start request failed; profile evidence was retained")
-                handoff_state, handoff_pending = _wait_profile_start_handoff(instance.vm_unit)
-                if handoff_state == "inactive" and not handoff_pending:
-                    _remove_readiness_credentials(
-                        _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
-                        expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
-                    raise Refused("named profile VM start did not enter systemd; evidence was retained")
-            except BaseException:
-                try:
-                    state = _systemd_state(instance.vm_unit)
-                    pending = _unit_has_pending_job(instance.vm_unit)
-                    if state in ("inactive", "failed") and not pending:
-                        _remove_readiness_credentials(
-                            _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
-                            expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
-                except (OSError, Refused, subprocess.SubprocessError):
-                    pass
-                raise
+            service_start_attempted = True
+            workspace_result = subprocess.run(
+                ["/usr/bin/systemctl", "start", instance.workspace_unit],
+                stdin=subprocess.DEVNULL, timeout=45, check=False)
+            if workspace_result.returncode:
+                raise Refused("named profile workspace service failed to start")
+            _verify_profile_workspace_started(instance, mapping)
+            start_request = subprocess.run(
+                ["/usr/bin/systemctl", "start", "--no-block", instance.vm_unit],
+                stdin=subprocess.DEVNULL, timeout=45, check=False)
+            if start_request.returncode:
+                raise Refused("named profile VM start request failed")
+            handoff_state, handoff_pending = _wait_profile_start_handoff(instance.vm_unit)
+            if handoff_state == "inactive" and not handoff_pending:
+                raise Refused("named profile VM start did not enter systemd")
+        except BaseException as error:
+            admission_error = error
         finally:
             os.close(admission_fd)
 
+        if admission_error is not None:
+            if service_start_attempted:
+                _rollback_failed_profile_start(
+                    instance, mapping, admission_error)
+            raise admission_error
+
         if handoff_state == "failed":
-            _remove_readiness_credentials(
-                _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
-                expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
-            raise Refused("named profile VM failed before activation; profile evidence was retained")
+            _rollback_failed_profile_start(
+                instance, mapping,
+                Refused("named profile VM failed before activation"))
         try:
             result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
                                     stdin=subprocess.DEVNULL, timeout=1000, check=False)
+        except OSError as error:
+            _rollback_failed_profile_start(instance, mapping, error)
         except subprocess.TimeoutExpired as error:
-            state = _systemd_state(instance.vm_unit)
-            pending = _unit_has_pending_job(instance.vm_unit)
-            if state in ("inactive", "failed") and not pending:
-                _remove_readiness_credentials(
-                    _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
-                    expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
-            raise Refused("named profile readiness wait timed out; pending service evidence was retained") from error
+            timeout_error = Refused("named profile readiness wait timed out")
+            _rollback_failed_profile_start(
+                instance, mapping, timeout_error,
+                require_definitive_vm_failure=True, startup_cause=error)
+            raise timeout_error from error
         if result.returncode:
-            state = _systemd_state(instance.vm_unit)
-            pending = _unit_has_pending_job(instance.vm_unit)
-            if state in ("inactive", "failed") and not pending:
-                _remove_readiness_credentials(
-                    _profile_readiness_runtime(instance), expected_uid=mapping["owner_uid"],
-                    expected_gid=pwd.getpwuid(mapping["owner_uid"]).pw_gid)
-            raise Refused("named profile VM failed to start; profile evidence was retained")
+            _rollback_failed_profile_start(
+                instance, mapping, Refused("named profile VM failed to start"))
         print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
         return 0
     if operation == "down":
         returncode = _stop_profile_systemd_units(instance)
         if returncode:
             raise Refused("named profile graceful stop failed; evidence was retained")
-        _cleanup_proxy_port_file(instance)
-        _cleanup_workspace_socket(instance)
-        _cleanup_qmp_socket(instance)
+        _cleanup_stopped_profile_artifacts(instance)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0
     if operation in ("ssh", "tui"):
