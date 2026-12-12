@@ -1569,13 +1569,12 @@ server.close()
 
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
         owner = pwd.getpwuid(os.getuid())
-        instance = SimpleNamespace(
-            name="dev", owner_uid=owner.pw_uid, vm_unit="profile.service",
-            proxy_unit="profile-proxy.service", workspace_unit="profile-workspace.service",
-            metrics_unit="profile-metrics.service", disk=pathlib.Path("/profile/disk"),
-            qmp_runtime=pathlib.Path("/run/profile/qmp"),
-            proxy_port_file=pathlib.Path("/run/profile/proxy/port"),
-            workspace_socket=pathlib.Path("/run/profile/virtiofs.sock"))
+        instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
+        reloaded_instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
+        self.assertIsNot(type(instance), type(reloaded_instance))
+        self.assertEqual(instance.__dict__, reloaded_instance.__dict__)
+        self.assertNotEqual(instance, reloaded_instance,
+                            "freshly loaded dataclass types reproduce the admission bug")
         mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"},
                    "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
         order = []
@@ -1601,7 +1600,9 @@ server.close()
                      {"side_effect": lambda **_kwargs: os.open(os.devnull, os.O_RDONLY)}),
                     ("_admit_profile_start", {}),
                     ("_wait_profile_start_handoff", {"return_value": ("active", False)}),
-                    ("_load_profile", {"return_value": (object(), mapping, instance)}),
+                    ("_load_profile", {"side_effect": [
+                        (object(), mapping, instance),
+                        (object(), mapping, reloaded_instance)]}),
                     ("_systemd_state", {"return_value": "inactive"}),
                     ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
                     ("_ensure_runtime_dirs", {}),
@@ -1640,6 +1641,42 @@ server.close()
         self.assertIn("--no-block", systemd_argv[1])
         self.assertNotIn("--no-block", systemd_argv[2])
         verify_started.assert_called_once_with(instance, mapping)
+
+    def test_profile_up_refuses_changed_derived_instance_before_systemd_start(self):
+        owner = pwd.getpwuid(os.getuid())
+        instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
+        reloaded_instance = CONTROL._instance("dev", owner.pw_uid, "a" * 40)
+        changed_instance = dataclasses.replace(reloaded_instance, memory_mib=8192)
+        mapping = {"owner_uid": owner.pw_uid, "workspace": {"path": "/tmp/workspace"},
+                   "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
+        catalog_fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            with (mock.patch.object(CONTROL, "_require_owner"),
+                  mock.patch.object(CONTROL, "_take_profile_catalog_lock",
+                                    return_value=catalog_fd),
+                  mock.patch.object(
+                      CONTROL, "_take_profile_operation_lock",
+                      side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
+                  mock.patch.object(
+                      CONTROL, "_take_host_admission_lock",
+                      side_effect=lambda **_kwargs: os.open(os.devnull, os.O_RDONLY)),
+                  mock.patch.object(CONTROL, "_load_profile", side_effect=[
+                      (object(), mapping, instance),
+                      (object(), mapping, changed_instance)]),
+                  mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+                  mock.patch.object(CONTROL, "_prepare_profile_workspace",
+                                   return_value=(mapping, instance)),
+                  mock.patch.object(CONTROL.subprocess, "run") as run,
+                  mock.patch.object(CONTROL.fcntl, "flock")):
+                with self.assertRaisesRegex(
+                        CONTROL.Refused, "profile changed before host admission"):
+                    CONTROL._owner_operation("up", "dev", None, owner.pw_uid)
+        finally:
+            try:
+                os.close(catalog_fd)
+            except OSError:
+                pass
+        run.assert_not_called()
 
     def test_profile_workspace_dropin_contains_canonical_binds_and_host_helper_policy(self):
         instance = CONTROL._instance(

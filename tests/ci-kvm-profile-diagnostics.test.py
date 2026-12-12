@@ -79,27 +79,66 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
             with self.subTest(status=raw), self.assertRaises(OBSERVER.ObserverError):
                 OBSERVER._status_group_ids(raw, "proc view")
 
-    def test_parsed_nested_tgid_chains_match_each_proc_view_suffix(self):
-        target_namespace = (4, 4026532999)
+    def test_proc_view_identity_uses_namespace_inode_and_nested_tgid_chains(self):
         target_tgid, target_group_ids = OBSERVER._status_group_ids(
             b"Tgid:\t420\nNStgid:\t420 17 1\n", "host proc view")
         self.assertEqual(target_tgid, 420)
 
-        for raw in (
-                b"Tgid:\t420\nNStgid:\t420 17 1\n",
-                b"Tgid:\t17\nNStgid:\t17 1\n",
-                b"Tgid:\t1\nNStgid:\t1\n"):
+        for raw in (b"Tgid:\t420\nNStgid:\t420 17 1\n",
+                    b"Tgid:\t17\nNStgid:\t17 1\n",
+                    b"Tgid:\t1\nNStgid:\t1\n"):
             with self.subTest(proc_status=raw):
                 view_tgid, view_group_ids = OBSERVER._status_group_ids(raw, "candidate view")
                 self.assertTrue(OBSERVER._proc_view_identifies_target(
-                    target_group_ids, target_namespace, view_tgid, view_group_ids,
-                    target_namespace))
+                    target_group_ids, 4026532999, view_tgid, view_group_ids, 4026532999))
 
         collision_tgid, collision_group_ids = OBSERVER._status_group_ids(
-            b"Tgid:\t17\nNStgid:\t17\n", "unrelated ancestor process")
+            b"Tgid:\t1\nNStgid:\t1\n", "unrelated ancestor process")
         self.assertFalse(OBSERVER._proc_view_identifies_target(
-            target_group_ids, target_namespace, collision_tgid, collision_group_ids,
-            (4, 4026531836)))
+            target_group_ids, 4026532999, collision_tgid, collision_group_ids, 4026531836))
+
+    def test_process_identity_reads_nstgid_without_opening_namespace_fds(self):
+        process_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        native_open = os.open
+
+        def deny_namespace_fd(path, flags, *args, **kwargs):
+            if os.fspath(path) == "ns/pid":
+                raise PermissionError(errno.EACCES, "namespace descriptors unavailable")
+            return native_open(path, flags, *args, **kwargs)
+
+        try:
+            with mock.patch.object(OBSERVER.os, "open", side_effect=deny_namespace_fd):
+                tgid, group_ids, namespace_identity = OBSERVER._proc_process_identity(
+                    process_fd, "live proc")
+        finally:
+            os.close(process_fd)
+        self.assertEqual(tgid, os.getpid())
+        expected_tgid, expected_group_ids = OBSERVER._status_group_ids(
+            pathlib.Path("/proc/self/status").read_bytes(), "live proc")
+        self.assertEqual((tgid, group_ids), (expected_tgid, expected_group_ids))
+        self.assertGreater(namespace_identity, 0)
+
+    def test_pid_namespace_symlink_identity_is_bounded_and_typed(self):
+        process_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            expected = int(os.readlink("/proc/self/ns/pid").removeprefix("pid:[")[:-1])
+            self.assertEqual(OBSERVER._pid_namespace_identity(process_fd), expected)
+        finally:
+            os.close(process_fd)
+
+        for target in ("mnt:[123]", "pid:123", "pid:[0]", "pid:[-1]", "pid:[١٢٣]",
+                       f"pid:[{2**64}]"):
+            with self.subTest(target=target), \
+                    mock.patch.object(OBSERVER.os, "readlink", return_value=target), \
+                    self.assertRaises(OBSERVER.ProcEvidenceInvalid) as error:
+                OBSERVER._pid_namespace_identity(0)
+            self.assertEqual(error.exception.code, "pid_namespace_type_invalid")
+
+        with (mock.patch.object(OBSERVER.os, "readlink",
+                                side_effect=PermissionError(errno.EACCES, "denied")),
+              self.assertRaises(OBSERVER.ProcObservationUnavailable) as error):
+            OBSERVER._pid_namespace_identity(0)
+        self.assertEqual(error.exception.code, "pid_namespace_unavailable")
 
 
 class ProfileProcCandidateAttributionTests(unittest.TestCase):
@@ -121,9 +160,11 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
                      "descriptor": number, "entries": [0, number],
                      "fdinfo_flags": os.O_PATH, "mount_id": 12,
                      "read_only": False, "table_owner_tgid": pid,
-                     "target_proc_view_tgid": pid,
-                     "owner_pid_namespace": [4, 4026531836],
-                     "target_pid_namespace": [4, 4026531836]},
+                      "target_proc_view_tgid": pid,
+                      "owner_pid_namespace": 4026531836,
+                      "target_pid_namespace": 4026531836,
+                      "table_owner_tgid_chain": [pid],
+                     "target_tgid_chain": [pid]},
         }
 
     def test_candidate_reports_are_bounded_and_zero_multiple_are_distinct(self):
@@ -226,7 +267,7 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             try:
                 with (mock.patch.object(observer, "_is_procfs", return_value=True),
                       mock.patch.object(observer, "_pid_namespace_identity",
-                                        return_value=(4, 4026531836))):
+                                        return_value=4026531836)):
                     with self.assertRaises(observer.ProcEvidenceInvalid) as owner_error:
                         observer._proc_fd_table_owner(root_fd)
             finally:
@@ -243,10 +284,10 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             try:
                 with (mock.patch.object(observer, "_is_procfs", return_value=True),
                       mock.patch.object(observer, "_pid_namespace_identity",
-                                        return_value=(4, 4026531836))):
+                                        return_value=4026531836)):
                     with self.assertRaises(observer.ProcEvidenceInvalid) as target_error:
                         observer._target_tgid_in_proc_view_evidence(
-                            target_root_fd, (12,), (4, 4026531836))
+                            target_root_fd, (12,), 4026531836)
             finally:
                 os.close(target_root_fd)
             self.assertEqual(target_error.exception.code, "process_identity_invalid")
@@ -278,16 +319,15 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             self.assertEqual(evidence["process_probe_status"], "not_run")
             self.assertIsNone(evidence["process_probe"])
 
-    def test_candidate_predicates_keep_owner_namespace_fdinfo_and_opath_reasons(self):
+    def test_candidate_predicates_keep_owner_tgid_fdinfo_and_opath_reasons(self):
         observer = PROFILE.PROFILE_OBSERVER
-        namespace = (4, 4026531836)
         with tempfile.TemporaryDirectory(prefix="proc-candidate-predicates-") as raw:
             root = pathlib.Path(raw)
             candidate = root / "candidate"
             candidate.mkdir()
             (candidate / "7").symlink_to("/dev/null")
 
-            def assess(*, owner=(123, (123,), namespace), target_view=123,
+            def assess(*, owner=(123, (123,), 4026531836), target_view=123,
                        fdinfo=(os.O_PATH, 12)):
                 root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
                 try:
@@ -298,7 +338,7 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
                           mock.patch.object(observer, "_proc_fd_table_owner",
                                             return_value=owner),
                           mock.patch.object(observer, "_process_group_ids",
-                                             return_value=((123,), namespace)),
+                                            return_value=((123,), 4026531836)),
                           mock.patch.object(observer, "_target_tgid_in_proc_view_evidence",
                                              **({"side_effect": target_view}
                                                 if isinstance(target_view, BaseException)
@@ -310,7 +350,9 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
                     os.close(root_fd)
 
             self.assertEqual(assess()["outcome"], "accepted")
-            self.assertEqual(assess(owner=(124, (124,), namespace))["reason"],
+            self.assertEqual(assess(owner=(124, (124,), 4026531836))["reason"],
+                             "table_owner_target_mismatch")
+            self.assertEqual(assess(owner=(123, (123, 124), 4026531836))["reason"],
                              "table_owner_target_mismatch")
             violation = assess(target_view=observer.ProcSecurityViolation(
                 "target_tgid_namespace_mismatch"))
@@ -2384,8 +2426,8 @@ class ProfileCleanupTests(unittest.TestCase):
             "entries": [0, 1, 2, 10, 64],
             "fdinfo_flags": os.O_PATH | os.O_CLOEXEC,
             "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-            "owner_pid_namespace": [4, 4026531836],
-            "target_pid_namespace": [4, 4026531836],
+            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
+            "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
             "read_only": False, "mount_id": 901,
         }
         def evidence(views, *, status="accepted", accepted_count=1,
@@ -2441,7 +2483,12 @@ class ProfileCleanupTests(unittest.TestCase):
             [{**view, "table_owner_tgid": 124}],
             [{**view, "target_proc_view_tgid": 124}],
             [{**view, "target_proc_view_tgid": True}],
-            [{**view, "target_pid_namespace": [4, 4026531837]}],
+            [{**view, "owner_pid_namespace": True}],
+            [{**view, "target_pid_namespace": 0}],
+            [{**view, "owner_pid_namespace": 4026531837}],
+            [{**view, "table_owner_tgid_chain": [124]}],
+            [{**view, "target_tgid_chain": [123, 124]}],
+            [{**view, "target_tgid_chain": [123, True]}],
             [{**view, "mount_id": None}],
             [{**view, "entries": [0, 1, "64"]}],
             # A plausible PID-root listing does not contain the retained FD.
@@ -2522,8 +2569,8 @@ class ProfileCleanupTests(unittest.TestCase):
                 "filesystem": "proc", "process_pid": 123, "descriptor": 8,
                 "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
                 "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-                "owner_pid_namespace": [4, 4026531836],
-                "target_pid_namespace": [4, 4026531836],
+                "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
+                "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
                 "mount_id": 23, "read_only": False,
             }],
         }
@@ -2543,8 +2590,8 @@ class ProfileCleanupTests(unittest.TestCase):
             "filesystem": "proc", "process_pid": 123, "descriptor": 8,
             "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
             "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-            "owner_pid_namespace": [4, 4026531836],
-            "target_pid_namespace": [4, 4026531836],
+            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
+            "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
             "mount_id": 23, "read_only": False,
         }
         second_view = {**view, "descriptor": 9, "entries": [0, 1, 9]}
@@ -2564,26 +2611,70 @@ class ProfileCleanupTests(unittest.TestCase):
             PROFILE.verify_profile_workspace_proc_exposure(
                 ambiguous, pid=123, allow_inconclusive=True)
 
-    def test_proc_view_identity_rejects_outer_pid_colliding_with_nested_tgid(self):
+    def test_proc_view_tgid_chain_matches_an_exact_namespace_suffix(self):
         observer = PROFILE.PROFILE_OBSERVER
         target_group_ids = (420, 7)
-        target_pid_namespace = (4, 4026532999)
+        target_namespace = 4026532999
 
         self.assertTrue(observer._proc_view_identifies_target(
-            target_group_ids, target_pid_namespace, 420, (420, 7),
-            target_pid_namespace))
+            target_group_ids, target_namespace, 420, (420, 7), target_namespace))
         self.assertTrue(observer._proc_view_identifies_target(
-            target_group_ids, target_pid_namespace, 7, (7,), target_pid_namespace))
+            target_group_ids, target_namespace, 7, (7,), target_namespace))
+        self.assertTrue(observer._proc_view_identifies_target(
+            (1, 1), 4026533000, 1, (1,), 4026533000))
 
-        # In the ancestor proc view, an unrelated process may have TGID 7,
-        # numerically matching the target's nested namespace TGID. Its active
-        # PID namespace identity and ordered NStgid chain do not identify the
-        # target process at that view.
         self.assertFalse(observer._proc_view_identifies_target(
-            target_group_ids, target_pid_namespace, 7, (7,), (4, 4026531836)))
+            target_group_ids, target_namespace, 7, (7, 8), target_namespace))
         self.assertFalse(observer._proc_view_identifies_target(
-            target_group_ids, target_pid_namespace, 7, (7, 8),
-            target_pid_namespace))
+            target_group_ids, target_namespace, 7, (7,), 4026531836))
+
+    def test_proc_view_with_outer_tgid_collision_is_ambiguous_not_accepted(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-tgid-collision-") as raw:
+            root = pathlib.Path(raw)
+            (root / "420" / "fd").mkdir(parents=True)
+            (root / "7").mkdir()
+            root_fd = os.open(root / "420" / "fd",
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+            # Keep the descriptor opens real and inject only the bounded proc
+            # identity records returned for the two colliding numeric entries.
+            target_namespace = 4026532999
+            identities = {
+                420: (420, (420, 7), target_namespace),
+                7: (7, (7,), target_namespace),
+            }
+
+            def identity_for(fd, _label):
+                target = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
+                return identities[int(target.name)]
+
+            with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                  mock.patch.object(observer, "_proc_process_identity",
+                                    side_effect=identity_for)):
+                with self.assertRaises(observer.ProcEvidenceInvalid) as error:
+                    observer._target_tgid_in_proc_view_evidence(
+                        root_fd, (420, 7), target_namespace)
+            os.close(root_fd)
+            self.assertEqual(error.exception.code, "target_proc_view_ambiguous")
+
+    def test_repeated_nested_tgid_is_examined_once_in_its_proc_view(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        with tempfile.TemporaryDirectory(prefix="proc-repeated-tgid-") as raw:
+            root = pathlib.Path(raw)
+            (root / "1" / "fd").mkdir(parents=True)
+            root_fd = os.open(root / "1" / "fd",
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                      mock.patch.object(observer, "_proc_process_identity",
+                                        return_value=(1, (1, 1), 4026533000)) as identity):
+                    self.assertEqual(
+                        observer._target_tgid_in_proc_view_evidence(
+                            root_fd, (1, 1), 4026533000), 1)
+                    identity.assert_called_once()
+            finally:
+                os.close(root_fd)
 
     def test_native_proc_fd_directory_discovery_uses_the_retained_descriptor(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -3101,8 +3192,8 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             "entries": [0, 1, 9], "fdinfo_flags": os.O_PATH,
             "mount_id": 12, "read_only": False,
             "table_owner_tgid": pid, "target_proc_view_tgid": pid,
-            "owner_pid_namespace": [4, 4026531836],
-            "target_pid_namespace": [4, 4026531836],
+            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
+            "table_owner_tgid_chain": [pid], "target_tgid_chain": [pid],
         }
         return {
             "status": "accepted", "reason": "qualified",

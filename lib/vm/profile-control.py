@@ -5766,6 +5766,33 @@ def _profile_public_record(core, mapping: dict, caller_uid: int) -> dict:
     return record
 
 
+def _same_instance_descriptor(left, right) -> bool:
+    """Compare every derived instance field across fresh fixed-module loads.
+
+    The signed core currently reconstructs the dataclass module on each load.
+    Dataclass equality requires identical class objects, so equivalent
+    descriptors from two loads otherwise compare unequal despite identical
+    validated mapping and fields. Only accept the same fixed descriptor type
+    and compare its complete declared field set and values.
+    """
+    if left is right:
+        return True
+    if (not dataclasses.is_dataclass(left) or isinstance(left, type)
+            or not dataclasses.is_dataclass(right) or isinstance(right, type)):
+        return False
+    left_type, right_type = type(left), type(right)
+    if ((left_type.__module__, left_type.__qualname__)
+            != (right_type.__module__, right_type.__qualname__)):
+        return False
+    left_fields = dataclasses.fields(left)
+    right_fields = dataclasses.fields(right)
+    if tuple(field.name for field in left_fields) != tuple(
+            field.name for field in right_fields):
+        return False
+    return all(getattr(left, field.name) == getattr(right, field.name)
+               for field in left_fields)
+
+
 def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str | None,
                               caller_uid: int, workspace_path: str | None = None,
                               repository: str | None = None, unsafe_recurse: bool = False,
@@ -5863,7 +5890,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             # lease is held. Singleton component guards take this lock shared.
             core, current, current_instance = _load_profile(
                 name, owner_uid=caller_uid, verify_runtime=True, require_ready=True)
-            if current != mapping or current_instance != instance:
+            if current != mapping or not _same_instance_descriptor(current_instance, instance):
                 raise Refused("profile changed before host admission; retry the start")
             unit_states = {unit: _systemd_state(unit) for unit in _profile_unit_names(instance)}
             if any(state not in ("inactive", "failed") for state in unit_states.values()):

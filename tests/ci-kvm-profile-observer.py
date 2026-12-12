@@ -39,8 +39,9 @@ PROFILE_PROC_WRITE_CONTROLS = (
     "sys/kernel/hostname", "sys/kernel/core_pattern", "sysrq-trigger",
     "irq/default_smp_affinity",
 )
-NS_GET_NSTYPE = 0xB703
-CLONE_NEWPID = 0x20000000
+
+
+NS_GET_USERNS = 0xB701
 
 
 class ObserverError(RuntimeError):
@@ -266,35 +267,29 @@ def _status_group_ids(raw: bytes, label: str) -> tuple[int, tuple[int, ...]]:
     return tgid, group_ids
 
 
-def _pid_namespace_identity(process_fd: int) -> tuple[int, int]:
-    """Return nsfs identity for the PID namespace attached to a proc process."""
+def _pid_namespace_identity(process_fd: int) -> int:
+    """Read the kernel's stable PID namespace inode from its proc symlink."""
     try:
-        namespace_fd = os.open("ns/pid", os.O_RDONLY | os.O_CLOEXEC,
-                               dir_fd=process_fd)
+        target = os.readlink("ns/pid", dir_fd=process_fd)
     except OSError as error:
         raise ProcObservationUnavailable("pid_namespace_unavailable") from error
-    try:
-        try:
-            namespace_type = fcntl.ioctl(namespace_fd, NS_GET_NSTYPE)
-        except OSError as error:
-            raise ProcObservationUnavailable("pid_namespace_unavailable") from error
-        if namespace_type != CLONE_NEWPID:
-            raise ProcEvidenceInvalid("pid_namespace_type_invalid")
-        info = os.fstat(namespace_fd)
-        if info.st_ino <= 0:
-            raise ProcEvidenceInvalid("pid_namespace_type_invalid")
-        # Namespace descriptors are nsfs objects; this is not a procfs
-        # directory-inode comparison and is stable across proc mount views.
-        return info.st_dev, info.st_ino
-    except OSError as error:
-        raise ProcObservationUnavailable("pid_namespace_unavailable") from error
-    finally:
-        os.close(namespace_fd)
+    prefix, separator, suffix = target.partition(":")
+    if (len(target) > 64 or not target.isascii() or prefix != "pid"
+            or not separator or not suffix.startswith("[") or not suffix.endswith("]")):
+        raise ProcEvidenceInvalid("pid_namespace_type_invalid")
+    raw_inode = suffix[1:-1]
+    if (not raw_inode.isascii() or not raw_inode.isdecimal() or len(raw_inode) > 20
+            or not 0 < int(raw_inode) < 2**64):
+        raise ProcEvidenceInvalid("pid_namespace_type_invalid")
+    # /proc/<pid>/ns/pid renders the nsfs inode as pid:[ino]. Namespace
+    # inodes are unique on the single nsfs superblock; no NS_GET_NSTYPE ioctl
+    # or namespace-FD open is needed to compare them across proc mount views.
+    return int(raw_inode)
 
 
 def _proc_process_identity(
-        process_fd: int, label: str) -> tuple[int, tuple[int, ...], tuple[int, int]]:
-    """Read bounded process-group and PID-namespace facts from a proc directory."""
+        process_fd: int, label: str) -> tuple[int, tuple[int, ...], int]:
+    """Read bounded TGID, namespace chain, and PID namespace identity."""
     try:
         is_procfs = _is_procfs(process_fd)
     except OSError as error:
@@ -327,7 +322,7 @@ def _proc_process_identity(
 
 
 def _proc_fd_table_owner(
-        root_fd: int) -> tuple[int, tuple[int, ...], tuple[int, int]]:
+        root_fd: int) -> tuple[int, tuple[int, ...], int]:
     """Read the process identity from the proc directory owning this FD table."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -341,8 +336,8 @@ def _proc_fd_table_owner(
 
 
 def _process_group_ids(
-        pid: int, proc_root: pathlib.Path) -> tuple[tuple[int, ...], tuple[int, int]]:
-    """Return a target's TGID chain and PID namespace identity."""
+        pid: int, proc_root: pathlib.Path) -> tuple[tuple[int, ...], int]:
+    """Return a target's namespace-visible TGID chain and PID namespace ID."""
     try:
         process_fd = os.open(
             proc_root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -357,10 +352,10 @@ def _process_group_ids(
 
 
 def _proc_view_identifies_target(
-        target_group_ids: tuple[int, ...], target_pid_namespace: tuple[int, int],
+        target_group_ids: tuple[int, ...], target_pid_namespace: int,
         candidate_tgid: int, candidate_group_ids: tuple[int, ...],
-        candidate_pid_namespace: tuple[int, int]) -> bool:
-    """Match a target only at the PID-namespace level visible in this procfs."""
+        candidate_pid_namespace: int) -> bool:
+    """Match a target only at the exact PID namespace visible in procfs."""
     return (
         bool(candidate_group_ids)
         and candidate_group_ids[0] == candidate_tgid
@@ -372,7 +367,7 @@ def _proc_view_identifies_target(
 
 def _target_tgid_in_proc_view_evidence(
         root_fd: int, target_group_ids: tuple[int, ...],
-        target_pid_namespace: tuple[int, int]) -> int:
+        target_pid_namespace: int) -> int:
     """Return the exact target TGID or a typed unavailable/invalid/violation result."""
     try:
         process_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -394,7 +389,7 @@ def _target_tgid_in_proc_view_evidence(
             raise ProcObservationUnavailable("target_proc_view_unavailable") from error
         if not is_procfs:
             raise ProcPredicateRejected("target_proc_view_not_procfs")
-        for candidate_tgid in target_group_ids:
+        for candidate_tgid in dict.fromkeys(target_group_ids):
             try:
                 candidate_fd = os.open(
                     str(candidate_tgid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
@@ -522,7 +517,7 @@ def _assess_process_fd_directory(
         return {"outcome": "invalid", "reason": error.code}
     except ProcPredicateRejected as error:
         return {"outcome": "rejected", "reason": error.code}
-    owner_tgid, _owner_group_ids, owner_pid_namespace = owner_identity
+    owner_tgid, owner_group_ids, owner_pid_namespace = owner_identity
     try:
         target_group_ids, target_pid_namespace = _process_group_ids(pid, proc_root)
     except ProcObservationUnavailable as error:
@@ -541,10 +536,13 @@ def _assess_process_fd_directory(
     except ProcSecurityViolation as error:
         return {"outcome": "violation", "reason": error.code}
     # Resolve the target through this retained handle's procfs view, then
-    # compare exact TGIDs there. Namespace identities are nsfs objects, not
-    # proc-directory inode comparisons; the ordered NStgid chain prevents an
-    # outer PID from colliding numerically with a nested PID.
-    if owner_tgid != target_view_tgid or owner_pid_namespace != target_pid_namespace:
+    # compare exact TGIDs, namespace inode, and NStgid chain. The namespace
+    # symlink inode disambiguates unrelated processes with colliding nested IDs.
+    if (owner_tgid != target_view_tgid
+            or owner_pid_namespace != target_pid_namespace
+            or not _proc_view_identifies_target(
+                target_group_ids, target_pid_namespace, owner_tgid, owner_group_ids,
+                owner_pid_namespace)):
         return {"outcome": "violation", "reason": "table_owner_target_mismatch"}
     try:
         flags, mount_id = _fdinfo(pid, number, proc_root)
@@ -569,8 +567,10 @@ def _assess_process_fd_directory(
                 "entries": entries, "fdinfo_flags": flags, "mount_id": mount_id,
                 "read_only": read_only, "table_owner_tgid": owner_tgid,
                 "target_proc_view_tgid": target_view_tgid,
-                "owner_pid_namespace": list(owner_pid_namespace),
-                "target_pid_namespace": list(target_pid_namespace),
+                "owner_pid_namespace": owner_pid_namespace,
+                "target_pid_namespace": target_pid_namespace,
+                "table_owner_tgid_chain": list(owner_group_ids),
+                "target_tgid_chain": list(target_group_ids),
             }}
 
 

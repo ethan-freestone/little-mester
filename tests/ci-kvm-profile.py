@@ -2438,7 +2438,16 @@ def verify_profile_workspace_proc_exposure(
             "filesystem", "process_pid", "descriptor", "entries", "fdinfo_flags",
             "mount_id", "read_only", "table_owner_tgid", "target_proc_view_tgid",
             "owner_pid_namespace", "target_pid_namespace",
+            "table_owner_tgid_chain", "target_tgid_chain",
         }
+        owner_chain = view.get("table_owner_tgid_chain") if type(view) is dict else None
+        target_chain = view.get("target_tgid_chain") if type(view) is dict else None
+        def valid_chain(chain: object, tgid: object) -> bool:
+            return (
+                type(chain) is list
+                and 1 <= len(chain) <= PROFILE_OBSERVER.MAX_PID_NAMESPACE_DEPTH
+                and all(type(number) is int and 0 < number < 2**31 for number in chain)
+                and chain[0] == tgid)
         return (type(view) is dict and set(view) == view_fields
                 and view.get("filesystem") == "proc"
                 and type(view.get("process_pid")) is int and view.get("process_pid") == pid
@@ -2458,13 +2467,16 @@ def verify_profile_workspace_proc_exposure(
                 and type(view.get("target_proc_view_tgid")) is int
                 and 0 < view.get("target_proc_view_tgid", 0) < 2**31
                 and view.get("table_owner_tgid") == view.get("target_proc_view_tgid")
-                and type(view.get("owner_pid_namespace")) is list
-                and len(view.get("owner_pid_namespace", [])) == 2
-                and all(type(number) is int and number >= 0
-                        for number in view.get("owner_pid_namespace", []))
-                and view.get("owner_pid_namespace", [0, 0])[1] > 0
+                and type(view.get("owner_pid_namespace")) is int
+                and 0 < view.get("owner_pid_namespace", 0) < 2**64
                 and view.get("owner_pid_namespace") == view.get("target_pid_namespace")
-                and type(view.get("target_pid_namespace")) is list
+                and type(view.get("target_pid_namespace")) is int
+                and 0 < view.get("target_pid_namespace", 0) < 2**64
+                and valid_chain(owner_chain, view.get("table_owner_tgid"))
+                and valid_chain(target_chain, view.get("process_pid"))
+                and len(owner_chain) <= len(target_chain)
+                and owner_chain == target_chain[-len(owner_chain):]
+                and view.get("target_proc_view_tgid") in target_chain
                 and type(view.get("mount_id")) is int and view["mount_id"] > 0
                 and (type(view.get("read_only")) is bool or view.get("read_only") is None))
 
