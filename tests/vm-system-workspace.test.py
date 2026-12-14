@@ -1613,8 +1613,7 @@ class WorkspaceBootstrapRecipeOrchestrationTests(unittest.TestCase):
             "prepare", "inheritable", "inheritable", "close-except", "exec"])
         self.assertEqual(events[0][1], {
             "shared_dir": pathlib.Path("/assigned"), "device": 8, "inode": 19})
-        self.assertIn(workspace.LISTENER_FD, events[3][1])
-        self.assertIn(5, events[3][1])
+        self.assertEqual(events[3][1], {0, 1, 2, workspace.LISTENER_FD, 3, 4, 5})
         self.assertEqual(events[4][1], "/usr/bin/virtiofsd")
         self.assertEqual(events[4][2], workspace.build_virtiofsd_argv())
         self.assertEqual(events[4][3], {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})

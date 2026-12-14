@@ -601,42 +601,39 @@ records after the qualification cursor and emits only fixed event classes and
 validated operation/class/mask/numeric tokens; it never emits raw messages,
 profile labels, paths, command names, or other journal fields. If no qualification
 cursor is available, kernel-journal collection is skipped and marked unavailable
-rather than falling back to the boot journal. Raw global and profile-unit journal
-messages (including the log tail shown by `systemctl status`) are not collected.
-The separate workspace-service query runs only when it has all three validated
-inputs: the generated unit name, that unit's exact nonzero systemd `InvocationID`,
-and the qualification cursor captured before startup. It matches the invocation
-and unit after that cursor; there is no unit-plus-cursor or other broader fallback.
-Missing or invalid evidence makes the query unavailable rather than widening its
-scope.
+instead of falling back to the boot journal. Startup evidence uses native
+`journalctl` JSON field selection and queries only the generated unit, current boot,
+and qualification cursor. A validated nonzero `InvocationID` is retained as an
+additional attribution check when available, but is not required to retrieve the
+unit's startup records. Trusted `_SYSTEMD_UNIT` metadata is used for service records;
+manager records require PID 1's trusted systemd identity as well as the exact unit.
+No `-n` tail is applied, so later routine manager or teardown entries do not
+displace the initiating refusal before bounded collection.
 
-The query is bounded to 40 JSON records, 64 KiB of captured output, 8 KiB per
-record, and a five-second timeout. Raw journal JSON and metadata (including
-`_SYSTEMD_*` fields and arbitrary unit/profile fields) are omitted. Recognized
-workspace bootstrap records retain their existing fixed, path-free projection.
-The summary emits at most six service-journal entries; human `MESSAGE` prose
-entries are each capped at 512 UTF-8 bytes. These prose snippets are sanitized for
+The profile-unit and workspace collectors retain chronological output prefixes up
+to 8 KiB and 64 KiB respectively, with a five-second execution timeout; both
+continue draining after the capture limit rather than terminating journalctl.
+Summaries separately cap projected records (20 profile-unit, 40 workspace), each
+record at 8 KiB, and workspace prose at six messages of at most 512 UTF-8 bytes.
+When capture is truncated, times out, or exits nonzero, complete sanitized records
+already collected are retained as partial evidence; an incomplete final JSON record
+is discarded and incompleteness is explicit. Workspace `REFUSED:` messages are
+rendered before routine messages. Raw journal JSON is never emitted. Workspace
+bootstrap records retain their fixed, path-free projection; prose is sanitized for
 inline credentials, URLs, private-key material, and private workspace/profile and
-other absolute paths; only the fixed approved executable paths are retained.
-Structured failures are limited to four records. ExecStart and ExecStartPost
-results are separately reduced to fixed code enums and numeric statuses. The
-systemd unit-property/configuration evidence and bounded failure-stage summary
-remain available. These summaries may help identify a plain namespace, daemon, or
-readiness error when no kernel audit event exists, but are diagnostic only, not
-hosted qualification evidence: rerun hosted KVM before considering any sandbox-policy
-change. Workspace security-label evidence is likewise reduced to
+other absolute paths. Structured failures are limited to four records. ExecStart
+and ExecStartPost results are separately reduced to fixed code enums and numeric
+statuses. The systemd unit-property/configuration evidence and bounded
+failure-stage summary remain available. These summaries may help identify a plain
+namespace, daemon, or readiness error when no kernel audit event exists, but are
+diagnostic only, not hosted qualification evidence: rerun hosted KVM before
+considering any sandbox-policy change. Workspace security-label evidence is
+likewise reduced to
 `unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
 `unavailable`, without the original profile identity.
 
-The named VM unit's startup query uses systemd's native
-`journalctl --unit=UNIT --invocation=ID` filter, introduced in systemd v257, plus
-the qualification cursor. The hosted Ubuntu 26.04 runner uses systemd v259; the
-current LM development guest is v255 and cannot exercise this option. The
-supported distribution-ID list does not currently state a minimum systemd
-release, so an older host's query remains explicitly unavailable rather than
-falling back to a broader or custom query. A failed query reports its exit status
-and bounded, sanitized stderr. This is diagnostic collection only; it does not
-alter the production readiness gate.
+A failed query reports its exit status and bounded, sanitized stderr. This is
+diagnostic collection only; it does not alter the production readiness gate.
 
 #### Workspace startup and reboot networking findings (2026-12)
 
@@ -1248,8 +1245,42 @@ contract. The fixed singleton/default acceptance job does **not** invoke
 `tests/ci-kvm-profile-observer.py`. It exercises overlapping production
 confinement through the fixed-unit system acceptance path and
 `system-vm-workspace.py::_native_workspace_ready`; this does not replace the
-profile observer's retained-FD ownership checks or the named-profile
+profile observer's retained-FD snapshot cross-check or the named-profile
 two-profile peer probes.
+
+The observer's `fd_table_snapshot_equivalent` result is supporting evidence,
+not an exact kernel FD-table-owner proof: it records that the candidate proc-FD
+directory and trusted host `/proc/<worker>/fd` view had the same bounded numeric
+entries and referent identities across repeated observations. The ownership
+assurance comes from the trusted implementation and protected launch chain in
+combination with that cross-check and the independent process/namespace and
+behavioral confinement probes. Pinned upstream virtiofsd 1.13.2 enters its new
+PID/mount/network namespaces, mounts a fresh procfs there, bind-mounts its own
+`/proc/self/fd` over `/proc`, opens that directory as `O_PATH`, and retains the
+result in the sandbox object used by the worker. The protected adapter invokes
+only the verified root-relative executable with fixed arguments and a scrubbed
+environment; before `execve` it closes all descriptors except standard streams,
+the verified listener, a close-on-exec handoff pipe, and validated protected
+lifecycle locks. Readiness independently checks the worker's executable,
+credentials, namespace/cgroup identity, listener, capabilities, and parent
+lifecycle; the observer additionally tests peer visibility/signaling,
+magic-link/traversal behavior, and kernel-control access.
+
+Under the stated trust boundary (host kernel, root-owned launcher and verified
+runtime are trusted; guests and other profiles are not), the concrete threat
+behind exact owner attribution would be an untrusted party substituting a
+foreign process's proc-FD directory or altering the worker's inherited table
+so virtiofsd's internal FD lookups could resolve outside its authorized
+workspace. The protected fixed launch does not accept a proc-FD path or
+arbitrary inherited descriptors, and upstream opens `/proc/self/fd` from its
+own freshly mounted procfs after entering the private PID namespace. No
+remaining untrusted route for that substitution was identified. Requiring a
+separate runtime ownership proof would therefore add a bespoke observer
+mechanism without strengthening the stated threat model; the snapshot check
+remains a useful mismatch/race detector, but is never described as proof of
+ownership. If the trusted runtime/source premise changes, review source/build
+provenance and the launch chain rather than treating snapshot equality as an
+equivalent proof.
 
 The production workspace adapters are concrete and intentionally role-specific.
 The fixed unit, `systemd/little-mester-vm-workspace.service`, invokes the

@@ -2645,13 +2645,11 @@ def verify_profile_workspace_proc_exposure(
 
     def valid_view(view: object) -> bool:
         view_fields = {
-            "filesystem", "process_pid", "descriptor", "entries", "fdinfo_flags",
-            "mount_id", "read_only", "table_owner_tgid", "target_proc_view_tgid",
-            "owner_pid_namespace", "target_pid_namespace",
-            "table_owner_tgid_chain", "target_tgid_chain",
+            "filesystem", "process_pid", "process_tgid", "descriptor", "entries",
+            "fdinfo_flags", "mount_id", "read_only", "pid_namespace",
+            "tgid_chain", "fd_table_snapshot_equivalent",
         }
-        owner_chain = view.get("table_owner_tgid_chain") if type(view) is dict else None
-        target_chain = view.get("target_tgid_chain") if type(view) is dict else None
+        tgid_chain = view.get("tgid_chain") if type(view) is dict else None
         def valid_chain(chain: object, tgid: object) -> bool:
             return (
                 type(chain) is list
@@ -2662,31 +2660,23 @@ def verify_profile_workspace_proc_exposure(
                 and view.get("filesystem") == "proc"
                 and type(view.get("process_pid")) is int and view.get("process_pid") == pid
                 and 1 < view.get("process_pid", 0) < 2**31
+                and type(view.get("process_tgid")) is int
+                and 0 < view.get("process_tgid", 0) < 2**31
                 and type(view.get("descriptor")) is int
+                and 0 <= view.get("descriptor", -1) < 2**31
                 and type(view.get("entries")) is list
                 and all(type(number) is int and 0 <= number < 2**31
                         for number in view.get("entries", []))
-                and len(view.get("entries", [])) <= PROFILE_OBSERVER.MAX_PROC_FDS
+                and 1 <= len(view.get("entries", [])) <= PROFILE_OBSERVER.MAX_PROC_FDS
                 and view.get("entries") == sorted(set(view.get("entries", [])))
                 and view.get("descriptor") in view.get("entries", [])
+                and view.get("fd_table_snapshot_equivalent") is True
                 and type(view.get("fdinfo_flags")) is int
                 and 0 <= view.get("fdinfo_flags", -1) < 2**32
                 and view.get("fdinfo_flags") & os.O_PATH != 0
-                and type(view.get("table_owner_tgid")) is int
-                and 0 < view.get("table_owner_tgid", 0) < 2**31
-                and type(view.get("target_proc_view_tgid")) is int
-                and 0 < view.get("target_proc_view_tgid", 0) < 2**31
-                and view.get("table_owner_tgid") == view.get("target_proc_view_tgid")
-                and type(view.get("owner_pid_namespace")) is int
-                and 0 < view.get("owner_pid_namespace", 0) < 2**64
-                and view.get("owner_pid_namespace") == view.get("target_pid_namespace")
-                and type(view.get("target_pid_namespace")) is int
-                and 0 < view.get("target_pid_namespace", 0) < 2**64
-                and valid_chain(owner_chain, view.get("table_owner_tgid"))
-                and valid_chain(target_chain, view.get("process_pid"))
-                and len(owner_chain) <= len(target_chain)
-                and owner_chain == target_chain[-len(owner_chain):]
-                and view.get("target_proc_view_tgid") in target_chain
+                and type(view.get("pid_namespace")) is int
+                and 0 < view.get("pid_namespace", 0) < 2**64
+                and valid_chain(tgid_chain, view.get("process_tgid"))
                 and type(view.get("mount_id")) is int and view["mount_id"] > 0
                 and (type(view.get("read_only")) is bool or view.get("read_only") is None))
 
@@ -3139,21 +3129,17 @@ def append_kernel_journal_diagnostic(lines: list[str]) -> None:
 
 def workspace_unit_journal_diagnostic_command(
         workspace_unit: str, invocation_id: str | None) -> list[str] | None:
-    """Build a fixed generated-unit/invocation query after this qualification's cursor."""
+    """Build a fixed current-boot generated-unit query after this qualification's cursor."""
     cursor = PROFILE_JOURNAL_CURSOR
     if (not isinstance(cursor, str) or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None
             or not isinstance(workspace_unit, str)
-            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None
-            or not isinstance(invocation_id, str)
-            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
-            or set(invocation_id) == {"0"}):
+            or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
         return None
-    command = ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-               f"--after-cursor={cursor}",
-               "-u", workspace_unit,
-               f"_SYSTEMD_INVOCATION_ID={invocation_id.lower()}",
-               "-n", str(WORKSPACE_JOURNAL_LIMIT), "--output=json"]
-    return command
+    fields = ("_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,UNIT,INVOCATION_ID,_PID,_COMM,_EXE,"
+              "SYSLOG_IDENTIFIER,PRIORITY,_EXIT_STATUS,EXIT_STATUS,MESSAGE")
+    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager", "--boot=0",
+            f"--after-cursor={cursor}", "--unit", workspace_unit, "--output=json",
+            f"--output-fields={fields}"]
 
 
 def profile_unit_invocation_id_from_properties(
@@ -3813,13 +3799,8 @@ def _safe_workspace_journal_message(message: str) -> str | None:
 
 def _workspace_journal_record_matches_scope(
         value, workspace_unit: str, invocation_id: str | None) -> bool:
-    if (type(value) is not dict or value.get("_SYSTEMD_UNIT") != workspace_unit
-            or not isinstance(invocation_id, str)
-            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None):
-        return False
-    observed = value.get("_SYSTEMD_INVOCATION_ID")
-    return (isinstance(observed, str)
-            and observed.lower() == invocation_id.lower())
+    return _profile_unit_journal_record_matches_scope(
+        value, workspace_unit, invocation_id)
 
 
 def _workspace_daemon_error_class(message: str) -> str:
@@ -3949,11 +3930,9 @@ def summarize_workspace_unit_journal_output(
     if (not isinstance(workspace_unit, str)
             or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
         return "state=unavailable reason=invalid-generated-unit"
-    if invocation_id is None:
-        return "state=unavailable reason=no-invocation-id"
-    if (not isinstance(invocation_id, str)
+    if (invocation_id is not None and (not isinstance(invocation_id, str)
             or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
-            or set(invocation_id) == {"0"}):
+            or set(invocation_id) == {"0"})):
         return "state=unavailable reason=invalid-invocation-id"
 
     # Bound encoding work even for callers other than run_process(), whose
@@ -4011,6 +3990,7 @@ def summarize_workspace_unit_journal_output(
             partial_reasons.append("journal-command-failed")
 
     failures: list[dict[str, object]] = []
+    refusal_messages: list[str] = []
     journal_messages: list[str] = []
     malformed = 0
     ignored = 0
@@ -4047,8 +4027,12 @@ def summarize_workspace_unit_journal_output(
                     if structured:
                         message = None
                     safe_message = _safe_workspace_journal_message(message)
-                    if safe_message and safe_message not in journal_messages:
-                        journal_messages.append(safe_message)
+                    if safe_message:
+                        destination = (refusal_messages
+                                       if message.lstrip().startswith("REFUSED:")
+                                       else journal_messages)
+                        if safe_message not in destination:
+                            destination.append(safe_message)
         if not recognized:
             ignored += 1
             continue
@@ -4075,11 +4059,16 @@ def summarize_workspace_unit_journal_output(
         lines.append("journal_command_failure " + _profile_journal_command_failure_details(
             exit_status, command_stderr, unit=workspace_unit,
             invocation_id=invocation_id, output_truncated=truncated))
-    for index, message in enumerate(journal_messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], start=1):
+    projected_messages: list[str] = []
+    for message in refusal_messages + journal_messages:
+        if message not in projected_messages:
+            projected_messages.append(message)
+    for index, message in enumerate(
+            projected_messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], start=1):
         lines.append(f"journal_message[{index}]={message}")
-    if len(journal_messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
+    if len(projected_messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
         lines.append(f"additional_journal_messages_omitted="
-                     f"{len(journal_messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
+                     f"{len(projected_messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
     primary = [failure for failure in failures
                if WORKSPACE_POLICY.workspace_diagnostic_is_primary(failure)]
     cleanup = [failure for failure in failures if failure not in primary]
@@ -4119,15 +4108,13 @@ def workspace_unit_journal_diagnostic_summary(
         elif (not isinstance(workspace_unit, str)
               or PROFILE_WORKSPACE_UNIT_RE.fullmatch(workspace_unit) is None):
             reason = "invalid-generated-unit"
-        elif invocation_id is None:
-            reason = "no-invocation-id"
         else:
             reason = "invalid-invocation-id"
         return f"state=unavailable reason={reason}"
     try:
         result = STAGE_REPORTING.run_process(
             command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
-            output_limit=WORKSPACE_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
+            output_limit=WORKSPACE_JOURNAL_MAX_BYTES, kill_on_output_limit=False,
             preserve_capture_prefix=True)
         raw_output = result.stdout or b""
         if isinstance(raw_output, bytes):
@@ -4163,29 +4150,42 @@ def append_workspace_unit_journal_diagnostic(
 
 def profile_unit_journal_diagnostic_command(
         unit: str, invocation_id: str | None) -> list[str] | None:
-    """Build a bounded journal query for one exact generated-unit invocation."""
+    """Build a bounded current-boot query from the profile qualification boundary."""
     cursor = PROFILE_JOURNAL_CURSOR
     if (not isinstance(cursor, str) or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None
-            or _profile_unit_role(unit) is None
-            or not isinstance(invocation_id, str)
-            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
-            or set(invocation_id) == {"0"}):
+            or _profile_unit_role(unit) is None):
         return None
+    if (invocation_id is not None
+            and (not isinstance(invocation_id, str)
+                 or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+                 or set(invocation_id) == {"0"})):
+        return None
+    fields = ("_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,UNIT,INVOCATION_ID,"
+              "_PID,_COMM,MESSAGE")
     return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
-            f"--after-cursor={cursor}", "--unit", unit,
-            f"--invocation={invocation_id.lower()}",
-            "-n", str(PROFILE_UNIT_JOURNAL_LIMIT), "--output=json"]
+            "--boot=0", f"--after-cursor={cursor}", "--unit", unit,
+            "--output=json", f"--output-fields={fields}"]
 
 
 def _profile_unit_journal_record_matches_scope(
-        value: object, unit: str, invocation_id: str) -> bool:
-    """Accept trusted service fields or PID-1 manager fields for one invocation."""
+        value: object, unit: str, invocation_id: str | None) -> bool:
+    """Accept exact-unit records, applying invocation attribution when available."""
     if type(value) is not dict:
         return False
+    def invocation_matches(field: str) -> bool:
+        observed = value.get(field)
+        if invocation_id is None:
+            return observed is None or (
+                isinstance(observed, str)
+                and SYSTEMD_INVOCATION_ID_RE.fullmatch(observed) is not None
+                and set(observed) != {"0"})
+        return (isinstance(observed, str)
+                and SYSTEMD_INVOCATION_ID_RE.fullmatch(observed) is not None
+                and observed.lower() == invocation_id.lower())
+
     service_match = (
         value.get("_SYSTEMD_UNIT") == unit
-        and isinstance(value.get("_SYSTEMD_INVOCATION_ID"), str)
-        and value["_SYSTEMD_INVOCATION_ID"].lower() == invocation_id.lower())
+        and invocation_matches("_SYSTEMD_INVOCATION_ID"))
     if service_match:
         return True
     # systemd's manager records carry UNIT/INVOCATION_ID as ordinary fields.
@@ -4193,8 +4193,7 @@ def _profile_unit_journal_record_matches_scope(
     # process metadata identifies PID 1 running systemd.
     return (
         value.get("UNIT") == unit
-        and isinstance(value.get("INVOCATION_ID"), str)
-        and value["INVOCATION_ID"].lower() == invocation_id.lower()
+        and invocation_matches("INVOCATION_ID")
         and value.get("_PID") == "1"
         and value.get("_COMM") == "systemd")
 
@@ -4202,31 +4201,45 @@ def _profile_unit_journal_record_matches_scope(
 def summarize_profile_unit_journal_output(
         output: str, unit: str, invocation_id: str | None, *,
         returncode: int = 0, truncated: bool = False,
+        command_timed_out: bool = False,
         command_stderr: bytes | str | None = None) -> str:
-    """Project only exact unit-invocation journal messages through redaction."""
+    """Project complete records from a bounded exact-unit journal prefix."""
     if not isinstance(output, str):
         return "state=unavailable reason=invalid-output"
     if _profile_unit_role(unit) is None:
         return "state=unavailable reason=invalid-generated-unit"
-    if invocation_id is None:
-        return "state=unavailable reason=no-invocation-id"
-    if (not isinstance(invocation_id, str)
-            or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
-            or set(invocation_id) == {"0"}):
+    if (invocation_id is not None
+            and (not isinstance(invocation_id, str)
+                 or SYSTEMD_INVOCATION_ID_RE.fullmatch(invocation_id) is None
+                 or set(invocation_id) == {"0"})):
         return "state=unavailable reason=invalid-invocation-id"
-    if returncode != 0:
-        detail = _profile_journal_command_failure_details(
-            returncode, command_stderr, unit=unit,
-            invocation_id=invocation_id, output_truncated=truncated)
-        return f"state=unavailable reason=journal-command-failed {detail}"
-    if truncated:
-        return "state=unavailable reason=output-truncated"
-    if len(output.encode("utf-8", "replace")) > PROFILE_UNIT_JOURNAL_MAX_BYTES:
-        return "state=unavailable reason=output-oversized"
-
-    records = output.splitlines()
+    candidate = output[:PROFILE_UNIT_JOURNAL_MAX_BYTES + 1]
+    candidate_bytes = candidate.encode("utf-8", "replace")
+    byte_limited = (len(output) > len(candidate)
+                    or len(candidate_bytes) > PROFILE_UNIT_JOURNAL_MAX_BYTES)
+    bounded_output = candidate_bytes[:PROFILE_UNIT_JOURNAL_MAX_BYTES].decode(
+        "utf-8", "ignore")
+    records = bounded_output.splitlines()
+    capture_incomplete = truncated or byte_limited or command_timed_out or returncode != 0
+    trailing_record_discarded = False
+    has_unterminated_tail = bool(bounded_output) and not bounded_output.endswith(("\n", "\r"))
+    if capture_incomplete and has_unterminated_tail and records:
+        try:
+            json.loads(records[-1])
+        except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
+            records.pop()
+            trailing_record_discarded = True
+    partial_reasons: list[str] = []
+    if truncated or byte_limited:
+        partial_reasons.append("output-truncated")
+    if command_timed_out:
+        partial_reasons.append("journal-command-timeout")
+    elif returncode != 0:
+        partial_reasons.append("journal-command-failed")
     if len(records) > PROFILE_UNIT_JOURNAL_LIMIT:
-        return "state=unavailable reason=record-count-exceeded"
+        records = records[:PROFILE_UNIT_JOURNAL_LIMIT]
+        partial_reasons.append("record-count-exceeded")
+    refusal_messages: list[str] = []
     messages: list[str] = []
     malformed = ignored = scoped = 0
     for record in records:
@@ -4254,16 +4267,42 @@ def summarize_profile_unit_journal_output(
             ignored += 1
             continue
         safe_message = _safe_workspace_journal_message(message)
-        if safe_message and safe_message not in messages:
-            messages.append(safe_message)
+        if safe_message:
+            safe_message = safe_message.replace(unit, "[GENERATED UNIT]")
+            if invocation_id is not None:
+                safe_message = re.sub(
+                    re.escape(invocation_id), "[INVOCATION]", safe_message,
+                    flags=re.IGNORECASE)
+            destination = refusal_messages if message.lstrip().startswith("REFUSED:") else messages
+            if safe_message not in destination:
+                destination.append(safe_message)
 
-    lines = [(f"state=available scope=unit-invocation records={scoped} "
-              f"malformed={malformed} ignored={ignored}")]
-    for index, message in enumerate(messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], 1):
+    incomplete = bool(partial_reasons)
+    state = "partial" if incomplete else "available"
+    header = (f"state={state} scope=unit-start-boundary records={scoped} "
+              f"malformed={malformed} ignored={ignored}")
+    if incomplete:
+        header += f" partial_reason={'+'.join(partial_reasons)} incomplete=true"
+        if truncated or byte_limited or command_timed_out or returncode != 0:
+            header += " omitted_records_unknown=true"
+    if trailing_record_discarded:
+        header += " trailing_record_discarded=true"
+    lines = [header]
+    if command_timed_out or returncode != 0:
+        exit_status: int | str = "timeout" if command_timed_out else returncode
+        lines.append("journal_command_failure " + _profile_journal_command_failure_details(
+            exit_status, command_stderr, unit=unit, invocation_id=invocation_id,
+            output_truncated=truncated or byte_limited or command_timed_out))
+    projected_messages: list[str] = []
+    for message in refusal_messages + messages:
+        if message not in projected_messages:
+            projected_messages.append(message)
+    for index, message in enumerate(
+            projected_messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], 1):
         lines.append(f"journal_message[{index}]={message}")
-    if len(messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
+    if len(projected_messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
         lines.append(f"additional_journal_messages_omitted="
-                     f"{len(messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
+                     f"{len(projected_messages) - WORKSPACE_JOURNAL_MAX_MESSAGES}")
     return "\n".join(lines)
 
 
@@ -4277,15 +4316,15 @@ def profile_unit_journal_diagnostic_summary(unit: str, invocation_id: str | None
             reason = "invalid-qualification-cursor"
         elif _profile_unit_role(unit) is None:
             reason = "invalid-generated-unit"
-        elif invocation_id is None:
-            reason = "no-invocation-id"
-        else:
+        elif invocation_id is not None:
             reason = "invalid-invocation-id"
+        else:
+            reason = "invalid-generated-unit"
         return f"state=unavailable reason={reason}"
     try:
         result = STAGE_REPORTING.run_process(
             command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
-            output_limit=PROFILE_UNIT_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
+            output_limit=PROFILE_UNIT_JOURNAL_MAX_BYTES, kill_on_output_limit=False,
             preserve_capture_prefix=True)
         raw_output = result.stdout or b""
         if isinstance(raw_output, bytes):
@@ -4295,9 +4334,14 @@ def profile_unit_journal_diagnostic_summary(unit: str, invocation_id: str | None
             truncated=bool(getattr(result, "output_truncated", False)),
             command_stderr=result.stderr or b"")
     except subprocess.TimeoutExpired as error:
-        detail = _profile_journal_command_failure_details(
-            "timeout", error.stderr, unit=unit, invocation_id=invocation_id)
-        return f"state=unavailable reason=journal-command-timeout {detail}"
+        raw_output = error.output or error.stdout or b""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        if not isinstance(raw_output, str):
+            raw_output = ""
+        return summarize_profile_unit_journal_output(
+            raw_output, unit, invocation_id, truncated=True, command_timed_out=True,
+            command_stderr=error.stderr)
     except Exception:
         return "state=unavailable reason=journal-command-unavailable"
 
@@ -4463,16 +4507,12 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
 
             # Emit the extracted, allowlisted bootstrap failure before verbose
             # unit properties and configuration, without printing it a second time.
-            if vm_unit_failed:
+            if vm_unit_failed or vm_invocation_id is None:
                 append_profile_unit_journal_diagnostic(
                     priority_failure_lines, instance.vm_unit, vm_invocation_id)
             else:
                 priority_failure_lines.append("--- profile-vm-unit-journal ---")
-                if vm_invocation_id is not None:
-                    priority_failure_lines.append("state=omitted reason=vm-unit-not-failed")
-                else:
-                    priority_failure_lines.extend(profile_unit_journal_diagnostic_summary(
-                        instance.vm_unit, vm_invocation_id).splitlines())
+                priority_failure_lines.append("state=omitted reason=vm-unit-not-failed")
             priority_failure_lines.append(vm_main_outcome)
             priority_failure_lines.extend(vm_outcome_lines)
             append_workspace_unit_journal_diagnostic(

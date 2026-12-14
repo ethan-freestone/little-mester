@@ -8,7 +8,7 @@
   "title": "Independent persistent VM profiles pinned to immutable runtimes",
   "objective": "Part of integration ticket #66. Add independently manageable persistent VM profiles while parameterizing/reusing the fixed system VM implementation where safe. Each profile records its immutable installed runtime SHA; profiles using one SHA may share the code install. Do not implement runtime upgrade/migration or change the legacy feat/vm-approach VM. The shared design baseline is docs/vm-usability-integration.md, including fixed helper/common signed-control-artifact trust boundaries, crash-safe lifecycle semantics, per-profile service isolation, and safe runtime inventory/pruning. Owner decision (2026-11-24): the fixed #20 system singleton is temporarily mutually exclusive with named profile VMs through four minimal manifest-owned additive guards installed by the common signed control artifact, while the distinct original feat/vm-approach development VM must coexist with named profiles and must not be capped or gated. Profile admission uses actual host MemAvailable and profile cgroup reservations. Owner-approved extension (2026-11-25): mapping/resource schema v2 rejects v1 without migration; reset ends unprovisioned and explicit install reprovisions the retained profile, while up never provisions implicitly. Profiles use independent sparse 64-GiB qcow2 overlays over the exact pinned Ubuntu Noble base; the immutable shared base is retained indefinitely in this increment. These decisions do not alter the fixed singleton, legacy development VM, or runtime inventory/prune requirements.",
   "created_at": "2026-11-23T23:21:29.433Z",
-  "updated_at": "2026-12-14T10:04:17.146Z",
+  "updated_at": "2026-12-14T16:13:33.252Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -227,7 +227,10 @@
       "tests/ci-kvm-profile-diagnostics.test.py: live namespace-FD open denial covers relative and absolute ns/pid paths and records attempted opens",
       "tests/ci-kvm-profile-diagnostics.test.py: test_observer_candidate_failure_reaches_final_report_and_artifact; test_failed_journal_query_exit_and_sanitized_stderr_reach_final_report; test_failed_vm_start_diagnostics_include_only_its_bounded_journal",
       "tests/vm-profile-control.test.py: test_guest_ready_translates_lifecycle_refusal_and_closes_open_pidfd validates profile-specific readiness options passed to the shared implementation",
-      "tests/vm-systemd.test.py: test_compatibility_check_precedes_readiness_and_normal_use_requires_active_unit; test_shared_qemu_launcher_drops_identity_before_preparation_for_both_instances validates named-profile forwarding/readiness arguments"
+      "tests/vm-systemd.test.py: test_compatibility_check_precedes_readiness_and_normal_use_requires_active_unit; test_shared_qemu_launcher_drops_identity_before_preparation_for_both_instances validates named-profile forwarding/readiness arguments",
+      "tests/ci-kvm-profile-observer.py and tests/ci-kvm-profile-diagnostics.test.py: stable FD-table snapshot equivalence is supporting evidence only; remove the invalid /proc/<pid>/root/proc ancestry assumption; cover inaccessible ancestry, a same-number inherited foreign-table mismatch, and ambiguous candidates.",
+      "tests/ci-kvm-profile.py, tests/ci-kvm-profile-diagnostics.test.py, tests/ci-kvm-profile-journal-fixture.py: real subprocess-to-final-report tests cover >8 KiB and >64 KiB collection, nonzero exit, timeout, refusal retention, redaction, continued draining, and partial status.",
+      "tests/vm-system-workspace.test.py: assert the exact protected virtiofsd exec inherited-FD allowlist."
     ],
     "cases": [
       "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
@@ -363,7 +366,15 @@
       "scripts/validate --serial — PASS on the final uncommitted tree (2026-12-12; 169.056 s); profile diagnostics 76 including direct PID-1 observer regressions; all locally runnable Python suites; Node/ticket 151 passed plus one existing todo; ShellCheck, 121-source Ruff/compile, scoped mypy, and workflow checks. No hosted CI or named-profile runtime qualification.",
       "Synthetic observer EACCES failure is present in final stdout and private artifact, preserves selected candidate context under forced report truncation, and omits an unknown-field secret canary.",
       "Synthetic journalctl nonzero exit retains bounded stderr and exit status while redacting invocation/cursor, absolute and relative paths, profile label, URL, and token canaries from final output and artifact.",
-      "Named profile readiness adapter preserves profile SSH port, staged identity/known-hosts, MainPID pidfd, /workspace path and mount verification through shared readiness; QEMU forwarding uses the profile port."
+      "Named profile readiness adapter preserves profile SSH port, staged identity/known-hosts, MainPID pidfd, /workspace path and mount verification through shared readiness; QEMU forwarding uses the profile port.",
+      "python3 tests/ci-kvm-profile-diagnostics.test.py — 115 passed; includes proc observer and collection-to-final-report subprocess coverage.",
+      "python3 tests/vm-system-workspace.test.py — 115 passed; exact exec descriptor allowlist and readiness regressions.",
+      "python3 tests/vm-stage-reporting.test.py — 8 passed; bounded subprocess capture/draining.",
+      "python3 tests/vm-profile-control.test.py — 182 passed, 5 skipped.",
+      "python3 tests/profile-control-core.test.py — 15 passed.",
+      "python3 tests/vm-runtime-root.test.py — 5 passed.",
+      "python3 tests/vm-profile-install-smoke.test.py — 8 passed.",
+      "bash tests/ci-kvm-contract.sh, changed-file py_compile, and git diff --check — passed."
     ]
   },
   "models_used": [],
@@ -687,6 +698,16 @@
       "timestamp": "2026-12-14T10:04:17.145Z",
       "author": "cli",
       "body": "Independent read-only exact-diff review (2026-12-14): reviewers identified that important diagnostics could be lost at the report cap and that journal stderr needed stronger path, profile-label, and URL redaction. The implementation now prioritizes bounded observer, VM/workspace journal and outcome summaries, reserves footer space, and adds forced-truncation/redaction-canary regressions. Final re-review found no remaining actionable findings. This is source review only, not hosted or production acceptance."
+    },
+    {
+      "timestamp": "2026-12-14T11:12:52.815Z",
+      "author": "cli",
+      "body": "Hosted CI evidence handoff (2026-12-14; candidate 0f70e2d6d790c9562070ad49a4b25a0834dd932d). PR #25 run #396 / 49265942588, attempt 1, pull_request, completed failure. Provenance verified: PR/head SHA is the candidate; merge/workflow SHA adde53262941858ae791a39ffcfc7e9f02a421d7 has base 1351b1d4f09714148fb85b4aad762ee332ba0173 then candidate as its parents (logged_provenance_exact=true).\\n\\nThe default VM integration passed in 10m43s: initial readiness 4m17s, same-disk restart 2m37s, forced-stop recovery 2m56s, cleanup passed. Progress continued through recovery. This matches the three immediately prior PR runs (#395 10m57s, #394 10m53s, #393 10m49s); observed timing is consistent, with no evidence of a hang or timeout. This is normal observed duration, not proof that it is intrinsically optimal.\\n\\nPassed: guest integration, code quality, CLI/TUI, namespace diagnostics, TypeScript, ticket validation, and VM unit/contracts. Workflow failed in workspace production services and named-profile integration. Workspace qualification was without-QEMU and its /proc observer returned candidate_observation_incomplete after ENOENT reading ns/pid; zero reported violations do not prove isolation, and this observer error does not establish a production violation. A later virtiofsd snapshot does not repair the failed observation. Named-profile qualification had the same incomplete observer and a refused VM start (ExecStartPost status 2; ExecStart terminated with status 15). The invocation journal query failed (exit -9), leaving the startup cause unknown; the 1m01s job did not reach the unit's 16-minute timeout. AppArmor state is not causally linked. Do not classify this as definitely production or definitely harness failure.\\n\\nRun #396 reconfirms default startup, same-disk restart, forced-stop recovery and guest integration; it does not qualify named-profile startup, cross-profile isolation/concurrency, live browser approval, provider-token exchange or real model access. Synthetic OAuth coverage is not live provider acceptance. Local serial/focused checks remain local evidence only. The candidate change improves bounded failure diagnostics/redaction; it did not change production readiness or security gates.\\n\\nSol Medium review: 10m43s is not a hang based on this and the prior three successful default jobs; no timeout change or duplicated lifecycle layer is justified. Keep unsupported profile/isolation criteria pending. For later owner-authorized diagnosis, the specific missing evidence is the original profile-start journal and ExecStartPost output before teardown, plus why journal retrieval failed. No implementation, dispatch, or rerun was performed or recommended now. Sanitized evidence is under /tmp/lm-gh-actions-evidence-0f70e2d."
+    },
+    {
+      "timestamp": "2026-12-14T16:13:33.252Z",
+      "author": "cli",
+      "body": "Local candidate update (2026-12-14): Sol Medium (GPT-6.1 Sol) exact-working-tree review found no substantive findings. The proc observer now treats stable bounded FD-table snapshot equivalence as supporting evidence only, not exact-owner proof; under the documented trusted-host-kernel/protected-launcher/verified-pinned-runtime boundary, source initialization, the exact inherited-FD allowlist, process/namespace checks and behavioral probes support the confinement guarantee. Production readiness and profile wiring are unchanged. Focused local suites and contract/compile/diff checks passed; representative final stdout/artifact output was inspected for partial collection, exit 7, sanitized REFUSED retention and refusal-first projection. Hosted virtiofsd topology/journal behavior and named-profile runtime qualification remain outstanding; no hosted CI was run or dispatched and nothing was pushed."
     }
   ]
 }

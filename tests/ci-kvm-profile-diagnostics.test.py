@@ -72,6 +72,62 @@ def pid_namespace_diagnostic(**overrides) -> dict[str, object]:
     return value
 
 
+def start_proc_fd_worker(*, table_count: int = 1,
+                         foreign_table_path: str | None = None) -> tuple[int, tuple[int, ...], int]:
+    """Fork a stable worker holding self or foreign proc-FD directory handles."""
+    evidence_read, evidence_write = os.pipe()
+    release_read, release_write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(evidence_read)
+            os.close(release_write)
+            if foreign_table_path is not None:
+                descriptors = [os.open(
+                    foreign_table_path,
+                    os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)]
+            else:
+                descriptors = [os.open(
+                    "/proc/self/fd",
+                    os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+                    for _ in range(table_count)]
+            retained = {0, 1, 2, evidence_write, release_read, *descriptors}
+            for entry in os.listdir("/proc/self/fd"):
+                number = int(entry)
+                if number not in retained:
+                    try:
+                        os.close(number)
+                    except OSError:
+                        pass
+            os.write(evidence_write,
+                     (" ".join(str(number) for number in descriptors) + "\n").encode())
+            os.close(evidence_write)
+            os.read(release_read, 1)
+            os._exit(0)
+        except BaseException:
+            os._exit(127)
+    os.close(evidence_write)
+    os.close(release_read)
+    with os.fdopen(evidence_read, "rb", closefd=True) as evidence:
+        raw = evidence.readline(256)
+    if not raw.endswith(b"\n"):
+        os.write(release_write, b"x")
+        os.close(release_write)
+        os.waitpid(pid, 0)
+        raise RuntimeError("proc FD worker failed before reporting its descriptors")
+    return pid, tuple(map(int, raw.split())), release_write
+
+
+def stop_proc_fd_worker(pid: int, release_fd: int) -> None:
+    try:
+        os.write(release_fd, b"x")
+    finally:
+        os.close(release_fd)
+    _, status = os.waitpid(pid, 0)
+    if status != 0:
+        raise RuntimeError("proc FD worker exited unsuccessfully")
+
+
 class ProfileObserverPidNamespaceTests(unittest.TestCase):
     def test_status_group_ids_accept_namespace_pid_one_and_reject_invalid_chains(self):
         self.assertEqual(OBSERVER._status_group_ids(
@@ -102,23 +158,21 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
             with self.subTest(status=raw), self.assertRaises(OBSERVER.ObserverError):
                 OBSERVER._status_group_ids(raw, "proc view")
 
-    def test_proc_view_identity_uses_namespace_inode_and_nested_tgid_chains(self):
-        target_tgid, target_group_ids = OBSERVER._status_group_ids(
-            b"Tgid:\t420\nNStgid:\t420 17 1\n", "host proc view")
-        self.assertEqual(target_tgid, 420)
-
-        for raw in (b"Tgid:\t420\nNStgid:\t420 17 1\n",
-                    b"Tgid:\t17\nNStgid:\t17 1\n",
-                    b"Tgid:\t1\nNStgid:\t1\n"):
-            with self.subTest(proc_status=raw):
-                view_tgid, view_group_ids = OBSERVER._status_group_ids(raw, "candidate view")
-                self.assertTrue(OBSERVER._proc_view_identifies_target(
-                    target_group_ids, 4026532999, view_tgid, view_group_ids, 4026532999))
-
-        collision_tgid, collision_group_ids = OBSERVER._status_group_ids(
-            b"Tgid:\t1\nNStgid:\t1\n", "unrelated ancestor process")
-        self.assertFalse(OBSERVER._proc_view_identifies_target(
-            target_group_ids, 4026532999, collision_tgid, collision_group_ids, 4026531836))
+    def test_target_identity_uses_trusted_host_proc_without_root_ancestry(self):
+        pid = os.getpid()
+        expected_tgid, expected_chain = OBSERVER._status_group_ids(
+            pathlib.Path(f"/proc/{pid}/status").read_bytes(), "host proc view")
+        expected_namespace = int(
+            os.readlink(f"/proc/{pid}/ns/pid").removeprefix("pid:[")[:-1])
+        with mock.patch.object(OBSERVER.os, "open", wraps=os.open) as open_proc:
+            tgid, chain, namespace = OBSERVER._target_process_evidence(
+                pid, pathlib.Path("/proc"), descriptor=0)
+        self.assertEqual((tgid, chain, namespace),
+                         (expected_tgid, expected_chain, expected_namespace))
+        opened_paths = [os.fsdecode(call.args[0]) for call in open_proc.call_args_list]
+        self.assertFalse(any(path == "root/proc" for path in opened_paths))
+        self.assertFalse(any(".." in os.fspath(call.args[0]).split("/")
+                             for call in open_proc.call_args_list))
 
     def test_process_identity_reads_nstgid_without_opening_namespace_fds(self):
         process_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -226,12 +280,9 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             "view": {"filesystem": "proc", "process_pid": pid,
                      "descriptor": number, "entries": [0, number],
                      "fdinfo_flags": os.O_PATH, "mount_id": 12,
-                     "read_only": False, "table_owner_tgid": pid,
-                      "target_proc_view_tgid": pid,
-                      "owner_pid_namespace": 4026531836,
-                      "target_pid_namespace": 4026531836,
-                      "table_owner_tgid_chain": [pid],
-                     "target_tgid_chain": [pid]},
+                     "read_only": False, "process_tgid": pid,
+                     "pid_namespace": 4026531836, "tgid_chain": [pid],
+                     "fd_table_snapshot_equivalent": True},
         }
 
     def test_candidate_reports_are_bounded_and_zero_multiple_are_distinct(self):
@@ -275,19 +326,19 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="proc-candidate-classification-") as raw:
             mismatch_root = self._fixture_proc_root(pathlib.Path(raw) / "mismatch", [8])
             with mock.patch.object(
-                    observer, "_assess_process_fd_directory",
-                    return_value={"outcome": "violation",
-                                  "reason": "table_owner_target_mismatch"}):
+                     observer, "_assess_process_fd_directory",
+                     return_value={"outcome": "violation",
+                                    "reason": "worker_fd_table_contents_mismatch"}):
                 mismatch = observer.proc_exposure(123, mismatch_root)
             self.assertEqual(mismatch["status"], "violation")
             self.assertEqual(mismatch["candidate_reports"][0]["reasons"],
-                             ["table_owner_target_mismatch"])
+                              ["worker_fd_table_contents_mismatch"])
 
             unavailable_root = self._fixture_proc_root(pathlib.Path(raw) / "unavailable", [9])
             with mock.patch.object(
-                    observer, "_assess_process_fd_directory",
-                    return_value={"outcome": "unavailable",
-                                  "reason": "table_owner_unavailable"}):
+                     observer, "_assess_process_fd_directory",
+                     return_value={"outcome": "unavailable",
+                                    "reason": "fd_table_changed_during_observation"}):
                 unavailable = observer.proc_exposure(123, unavailable_root)
             self.assertEqual(unavailable["status"], "unavailable")
             self.assertEqual(unavailable["observation_error_count"], 1)
@@ -310,36 +361,6 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "PID namespace lookup diagnostic"):
             PROFILE.verify_profile_workspace_proc_exposure(
                 malformed, pid=123, allow_inconclusive=True)
-
-    def test_retained_proc_view_lookup_pid_one_aggregates_and_consumes_only_for_target(self):
-        observer = PROFILE.PROFILE_OBSERVER
-        diagnostic = pid_namespace_diagnostic(
-            caller="target-in-retained-proc-view", lookup_pid=1,
-            dirfd_role="retained-proc-view-candidate-directory")
-        self.assertTrue(observer.proc_pid_namespace_diagnostic_valid(
-            diagnostic, descriptor=9))
-        raw = observer._proc_observation_from_candidates(2, [
-            (9, {"outcome": "unavailable", "reason": "pid_namespace_unavailable",
-                 "diagnostic": diagnostic}),
-            (12, {"outcome": "rejected", "reason": "descriptor_not_directory"}),
-        ])
-        self.assertEqual(raw["candidate_reports"][0]["diagnostic"]["lookup_pid"], 1)
-        self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
-            raw, pid=123, allow_inconclusive=True), raw)
-
-        wrong_target = pid_namespace_diagnostic(
-            caller="target-in-retained-proc-view", target_pid=124, lookup_pid=1,
-            dirfd_role="retained-proc-view-candidate-directory")
-        wrong_raw = observer._proc_observation_from_candidates(1, [
-            (9, {"outcome": "unavailable", "reason": "pid_namespace_unavailable",
-                 "diagnostic": wrong_target}),
-        ])
-        with self.assertRaisesRegex(RuntimeError, "targets another observer process"):
-            PROFILE.verify_profile_workspace_proc_exposure(
-                wrong_raw, pid=123, allow_inconclusive=True)
-
-        self.assertFalse(observer.proc_pid_namespace_diagnostic_valid(
-            pid_namespace_diagnostic(lookup_pid=1), descriptor=9))
 
     def test_maximum_namespace_lookup_reports_fit_fixed_observer_response_bound(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -383,41 +404,19 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
                  "reasons": ["descriptor_not_directory"]},
             ])
 
-    def test_malformed_owner_and_nested_target_status_are_invalid_not_unavailable(self):
+    def test_malformed_host_target_status_is_invalid_not_unavailable(self):
         observer = PROFILE.PROFILE_OBSERVER
         with tempfile.TemporaryDirectory(prefix="proc-malformed-identities-") as raw:
             root = pathlib.Path(raw)
-            owner_fd_directory = root / "owner" / "fd"
-            owner_fd_directory.mkdir(parents=True)
-            (root / "owner" / "status").write_text(
-                "Tgid:\t12x\nNStgid:\t12\n", encoding="ascii")
-            root_fd = os.open(owner_fd_directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                      mock.patch.object(observer, "_pid_namespace_identity",
-                                        return_value=4026531836)):
-                    with self.assertRaises(observer.ProcEvidenceInvalid) as owner_error:
-                        observer._proc_fd_table_owner(root_fd)
-            finally:
-                os.close(root_fd)
-            self.assertEqual(owner_error.exception.code, "process_identity_invalid")
-
-            target_fd_directory = root / "proc" / "12" / "fd"
-            target_fd_directory.mkdir(parents=True)
-            (root / "proc" / "12" / "status").write_text(
-                "Tgid:\t12\nNStgid:\t12\n", encoding="ascii")
-            target_root_fd = os.open(target_fd_directory, os.O_RDONLY | os.O_DIRECTORY)
-            (root / "proc" / "12" / "status").write_text(
+            target_proc = root / "proc" / "12"
+            (target_proc / "root" / "proc").mkdir(parents=True)
+            (target_proc / "status").write_text(
                 "Tgid:\t12 malformed\nNStgid:\t12\n", encoding="ascii")
-            try:
-                with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                      mock.patch.object(observer, "_pid_namespace_identity",
-                                        return_value=4026531836)):
-                    with self.assertRaises(observer.ProcEvidenceInvalid) as target_error:
-                        observer._target_tgid_in_proc_view_evidence(
-                            target_root_fd, (12,), 4026531836)
-            finally:
-                os.close(target_root_fd)
+            with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                  mock.patch.object(observer, "_pid_namespace_identity",
+                                    return_value=4026531836),
+                  self.assertRaises(observer.ProcEvidenceInvalid) as target_error):
+                observer._target_process_evidence(12, root / "proc", descriptor=9)
             self.assertEqual(target_error.exception.code, "process_identity_invalid")
 
     def test_process_namespace_observer_preserves_typed_proc_unavailability(self):
@@ -447,65 +446,59 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             self.assertEqual(evidence["process_probe_status"], "not_run")
             self.assertIsNone(evidence["process_probe"])
 
-    def test_candidate_predicates_keep_owner_tgid_fdinfo_and_opath_reasons(self):
+    def test_candidate_predicates_keep_table_contents_magic_links_and_opath(self):
         observer = PROFILE.PROFILE_OBSERVER
         with tempfile.TemporaryDirectory(prefix="proc-candidate-predicates-") as raw:
             root = pathlib.Path(raw)
             candidate = root / "candidate"
             candidate.mkdir()
-            (candidate / "7").symlink_to("/dev/null")
+            (candidate / "1").mkdir()
+            root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 
-            def assess(*, owner=(123, (123,), 4026531836), target_view=123,
+            def assess(*, target_error=None, table_error=None,
                        fdinfo=(os.O_PATH, 12)):
-                root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                try:
-                    fdinfo_patch = (mock.patch.object(observer, "_fdinfo", side_effect=fdinfo)
-                                    if isinstance(fdinfo, BaseException) else
-                                    mock.patch.object(observer, "_fdinfo", return_value=fdinfo))
-                    with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                          mock.patch.object(observer, "_proc_fd_table_owner",
-                                            return_value=owner),
-                          mock.patch.object(observer, "_process_group_ids",
-                                            return_value=((123,), 4026531836)),
-                          mock.patch.object(observer, "_target_tgid_in_proc_view_evidence",
-                                             **({"side_effect": target_view}
-                                                if isinstance(target_view, BaseException)
-                                                else {"return_value": target_view})),
-                          fdinfo_patch):
-                        return observer._assess_process_fd_directory(
-                            123, 7, root_fd, pathlib.Path("/proc"))
-                finally:
-                    os.close(root_fd)
-
-            self.assertEqual(assess()["outcome"], "accepted")
-            self.assertEqual(assess(owner=(124, (124,), 4026531836))["reason"],
-                             "table_owner_target_mismatch")
-            self.assertEqual(assess(owner=(123, (123, 124), 4026531836))["reason"],
-                             "table_owner_target_mismatch")
-            violation = assess(target_view=observer.ProcSecurityViolation(
-                "target_tgid_namespace_mismatch"))
-            self.assertEqual(violation["outcome"], "violation")
-            unavailable = assess(target_view=observer.ProcObservationUnavailable(
-                "target_proc_view_unavailable"))
-            self.assertEqual(unavailable["outcome"], "unavailable")
-            self.assertEqual(assess(fdinfo=(0, 12))["reason"],
-                             "retained_descriptor_not_opath")
-            self.assertEqual(assess(fdinfo=(os.O_PATH, 987654))["outcome"], "accepted")
-            self.assertEqual(assess(fdinfo=OSError(errno.EACCES, "denied"))["reason"],
-                             "fdinfo_unavailable")
-            self.assertEqual(assess(fdinfo=observer.ObserverError("fdinfo parse"))["outcome"],
-                             "invalid")
-
-            with mock.patch.object(observer, "_is_procfs", return_value=True):
-                (candidate / "7").unlink()
-                (candidate / "7").write_text("not a magic link", encoding="ascii")
-                root_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                try:
-                    result = observer._assess_process_fd_directory(
+                fdinfo_patch = (mock.patch.object(observer, "_fdinfo", side_effect=fdinfo)
+                                if isinstance(fdinfo, BaseException) else
+                                mock.patch.object(observer, "_fdinfo", return_value=fdinfo))
+                target_patch = mock.patch.object(
+                    observer, "_target_process_evidence",
+                    **({"side_effect": target_error} if target_error else {
+                        "return_value": (123, (123,), 4026531836)}))
+                table_patch = mock.patch.object(
+                    observer, "_fd_table_contents_match_worker",
+                    side_effect=table_error if table_error else None)
+                with (mock.patch.object(observer, "_is_procfs", return_value=True),
+                      target_patch, table_patch, fdinfo_patch):
+                    return observer._assess_process_fd_directory(
                         123, 7, root_fd, pathlib.Path("/proc"))
-                finally:
-                    os.close(root_fd)
-            self.assertEqual(result["reason"], "fd_entry_not_magic_link")
+
+            try:
+                accepted = assess()
+                self.assertEqual(accepted["outcome"], "accepted")
+                self.assertEqual(accepted["view"]["process_tgid"], 123)
+                self.assertEqual(accepted["view"]["tgid_chain"], [123])
+                self.assertTrue(accepted["view"]["fd_table_snapshot_equivalent"])
+                mismatch = assess(table_error=observer.ProcSecurityViolation(
+                    "worker_fd_table_contents_mismatch"))
+                self.assertEqual(mismatch["outcome"], "violation")
+                self.assertEqual(mismatch["reason"],
+                                 "worker_fd_table_contents_mismatch")
+                unavailable = assess(target_error=observer.ProcObservationUnavailable(
+                    "target_identity_unavailable"))
+                self.assertEqual(unavailable["outcome"], "unavailable")
+                rejected = assess(table_error=observer.ProcPredicateRejected(
+                    "fd_entry_not_magic_link"))
+                self.assertEqual(rejected["outcome"], "rejected")
+                self.assertEqual(assess(fdinfo=(0, 12))["reason"],
+                                 "retained_descriptor_not_opath")
+                self.assertEqual(assess(fdinfo=(os.O_PATH, 987654))["outcome"],
+                                 "accepted")
+                self.assertEqual(assess(fdinfo=OSError(errno.EACCES, "denied"))["reason"],
+                                 "fdinfo_unavailable")
+                self.assertEqual(assess(fdinfo=observer.ObserverError("fdinfo parse"))["outcome"],
+                                 "invalid")
+            finally:
+                os.close(root_fd)
 
     def test_proc_candidate_numeric_listing_rejects_invalid_duplicate_and_over_bound(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -529,7 +522,7 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             self.assertEqual(assess(["7", "07"])["reason"], "fd_listing_duplicate")
             self.assertEqual(assess([str(number) for number in range(513)])["reason"],
                              "fd_listing_bound_exceeded")
-            self.assertEqual(assess(["1"])["reason"], "descriptor_not_self_member")
+            self.assertEqual(assess([])["reason"], "fd_listing_empty")
 
     def test_process_evidence_qualifies_only_the_selected_mainpid_worker(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -1193,17 +1186,19 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
         self.assertIn("--after-cursor=cursor-test", workspace_argv)
         self.assertNotIn("--grep", " ".join(workspace_argv))
-        bounded_lines = [index for index, value in enumerate(workspace_argv) if value == "-n"]
-        self.assertEqual(workspace_argv[bounded_lines[-1] + 1],
-                         str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
-        self.assertEqual(workspace_argv[workspace_argv.index("-u") + 1],
+        self.assertEqual(workspace_argv.count("-n"), 1)  # sudo's non-interactive flag only
+        self.assertEqual(workspace_argv[workspace_argv.index("--unit") + 1],
                          instance.workspace_unit)
-        self.assertIn(f"_SYSTEMD_INVOCATION_ID={self.INVOCATION_ID}", workspace_argv)
+        self.assertIn("--boot=0", workspace_argv)
+        self.assertFalse(any("_SYSTEMD_INVOCATION_ID=" in str(argument)
+                             for argument in workspace_argv))
+        self.assertTrue(any(str(argument).startswith("--output-fields=")
+                            for argument in workspace_argv))
         self.assertIn("--output=json", workspace_argv)
         self.assertGreater(workspace_kwargs["timeout"], 0)
         self.assertLessEqual(workspace_kwargs["timeout"], 60)
         self.assertEqual(workspace_kwargs["output_limit"], 64 * 1024)
-        self.assertTrue(workspace_kwargs["kill_on_output_limit"])
+        self.assertFalse(workspace_kwargs["kill_on_output_limit"])
         self.assertFalse(workspace_kwargs["stream"])
         self.assertTrue(workspace_kwargs["capture"])
         self.assertFalse(workspace_kwargs.get("merge_stderr", False))
@@ -1261,10 +1256,16 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assert_private_journal_values_absent(text)
         self.assertFalse(any("journalctl" in arg for argv in bounded_commands for arg in argv))
 
-    def test_poststart_failure_without_invocation_id_never_queries_broader_journal(self):
+    def test_poststart_failure_without_invocation_id_uses_exact_unit_cursor_query(self):
         instance = self.profile_instance()
         properties = f"Id={instance.workspace_unit}\nActiveState=failed\n"
         output = io.StringIO()
+        journal_record = json.dumps({
+            "_SYSTEMD_UNIT": instance.vm_unit,
+            "MESSAGE": "scoped profile journal evidence without invocation ID",
+        }).encode() + b"\n"
+        completed = subprocess.CompletedProcess([], 0, journal_record, b"")
+        completed.output_truncated = False
 
         def capture(argv):
             if any(str(arg).startswith("--property=") for arg in argv):
@@ -1284,7 +1285,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
                 mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
                                   side_effect=capture), \
-                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process") as run_process, \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  return_value=completed) as run_process, \
                 mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
                 mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
             PROFILE.report_profile_startup_diagnostics(RuntimeError("workspace start failed"))
@@ -1293,31 +1295,52 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
 
         for text in (output.getvalue(), artifact_text):
             self.assertIn("state=unavailable reason=no-invocation-id", text)
+            self.assertIn("state=available scope=unit-start-boundary records=1", text)
+            self.assertIn("scoped profile [REDACTED] evidence without invocation ID", text)
             self.assertNotIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
             self.assertNotIn(self.INVOCATION_ID, text)
             self.assert_private_journal_values_absent(text)
-        self.assertFalse(any(
-            any("journalctl" in str(argument) for argument in call.args[0])
-            for call in run_process.call_args_list))
+        self.assertEqual(len(run_process.call_args_list), 2)
+        commands = [call.args[0] for call in run_process.call_args_list]
+        for argv in commands:
+            self.assertIn("--boot=0", argv)
+            self.assertIn("--after-cursor=cursor-test", argv)
+            self.assertFalse(any("_SYSTEMD_INVOCATION_ID=" in str(argument)
+                                 for argument in argv))
+        self.assertTrue(any(argv[argv.index("--unit") + 1] == instance.vm_unit
+                            for argv in commands))
+        self.assertTrue(any(argv[argv.index("--unit") + 1] == instance.workspace_unit
+                            for argv in commands))
 
-    def test_workspace_journal_requires_unit_invocation_and_cursor(self):
+    def test_workspace_journal_query_is_unit_boot_and_cursor_scoped_without_invocation(self):
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
             command = PROFILE.workspace_unit_journal_diagnostic_command(self.WORKSPACE_UNIT, None)
-        self.assertIsNone(command)
+        self.assertIsNotNone(command)
+        self.assertIn("--boot=0", command)
+        self.assertIn("--after-cursor=cursor-test", command)
+        self.assertEqual(command[command.index("--unit") + 1], self.WORKSPACE_UNIT)
+        self.assertIn("--output=json", command)
+        output_fields = next(argument for argument in command
+                             if str(argument).startswith("--output-fields="))
+        self.assertIn("_SYSTEMD_INVOCATION_ID", output_fields)
+        self.assertIn("MESSAGE", output_fields)
+        self.assertEqual(command.count("-n"), 1)  # sudo's non-interactive flag only
+        self.assertNotIn("-n", command[command.index("/usr/bin/journalctl") + 1:])
+        self.assertFalse(any("_SYSTEMD_INVOCATION_ID=" in str(argument)
+                             for argument in command))
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
             command = PROFILE.workspace_unit_journal_diagnostic_command(
                 self.WORKSPACE_UNIT, self.INVOCATION_ID)
         self.assertIsNotNone(command)
-        self.assertIn("--after-cursor=cursor-test", command)
-        self.assertEqual(command[command.index("-u") + 1], self.WORKSPACE_UNIT)
-        self.assertIn(f"_SYSTEMD_INVOCATION_ID={self.INVOCATION_ID}", command)
-        self.assertIn("--output=json", command)
-        bounded_lines = [index for index, value in enumerate(command) if value == "-n"]
-        self.assertEqual(command[bounded_lines[-1] + 1],
-                         str(PROFILE.WORKSPACE_JOURNAL_LIMIT))
         summary = PROFILE.summarize_workspace_unit_journal_output(
             json.dumps(self.workspace_failure_record()), self.WORKSPACE_UNIT, None)
-        self.assertEqual(summary, "state=unavailable reason=no-invocation-id")
+        self.assertIn("state=available scope=unit-after-cursor records=1", summary)
+        self.assertIn("failure[1] kind=bootstrap stage=mount-readonly-procfs", summary)
+        self.assertNotIn("workspace namespace child refused", summary)
+
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None):
+            self.assertIsNone(PROFILE.workspace_unit_journal_diagnostic_command(
+                self.WORKSPACE_UNIT, None))
 
     def test_workspace_journal_includes_scoped_sanitized_startup_messages(self):
         records = [
@@ -1435,6 +1458,29 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertNotIn("missing invocation", summary)
         self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", summary)
         self.assertLessEqual(summary.count("journal_message["), PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGES)
+
+    def test_workspace_readiness_refusal_precedes_routine_messages_at_report_limit(self):
+        messages = [f"routine workspace manager message {index}" for index in range(8)]
+        messages.append("REFUSED: workspace readiness failed for "
+                        "/private/WORKSPACE_REFUSAL_PATH token=WORKSPACE_REFUSAL_TOKEN")
+        messages.extend(f"routine teardown message {index}" for index in range(12))
+        records = [{
+            "_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": message,
+        } for message in messages]
+        summary = PROFILE.summarize_workspace_unit_journal_output(
+            "\n".join(json.dumps(record) for record in records),
+            self.WORKSPACE_UNIT, self.INVOCATION_ID)
+
+        projected = [line for line in summary.splitlines()
+                     if line.startswith("journal_message[")]
+        self.assertTrue(projected[0].startswith(
+            "journal_message[1]=REFUSED: workspace readiness failed"), projected)
+        self.assertIn("routine workspace manager message 0", projected[1])
+        self.assertLessEqual(len(projected), PROFILE.WORKSPACE_JOURNAL_MAX_MESSAGES)
+        self.assertNotIn("WORKSPACE_REFUSAL_PATH", summary)
+        self.assertNotIn("WORKSPACE_REFUSAL_TOKEN", summary)
 
     def test_bounded_journal_redacts_complete_punctuated_unicode_paths_and_inline_credentials(self):
         messages = (
@@ -1639,7 +1685,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             f"Id={instance.workspace_unit}\nActiveState=failed\n",
             instance.vm_unit))
 
-    def test_vm_unit_journal_query_and_projection_are_invocation_scoped_and_redacted(self):
+    def test_vm_unit_journal_query_and_projection_are_unit_scoped_and_redacted(self):
         instance = self.profile_instance()
         vm_invocation = "b" * 32
         message = ("Main process exited, status=15/SIGTERM "
@@ -1673,26 +1719,43 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"):
             command = PROFILE.profile_unit_journal_diagnostic_command(
                 instance.vm_unit, vm_invocation)
+            no_invocation_command = PROFILE.profile_unit_journal_diagnostic_command(
+                instance.vm_unit, None)
         self.assertIsNotNone(command)
+        self.assertIsNotNone(no_invocation_command)
         self.assertEqual(command[command.index("--unit") + 1], instance.vm_unit)
-        self.assertIn(f"--invocation={vm_invocation}", command)
+        self.assertEqual(no_invocation_command[
+            no_invocation_command.index("--unit") + 1], instance.vm_unit)
+        self.assertIn("--boot=0", command)
+        self.assertIn("--boot=0", no_invocation_command)
         self.assertNotIn(f"_SYSTEMD_INVOCATION_ID={vm_invocation}", command)
+        self.assertFalse(any(str(argument).startswith("--invocation=")
+                             for argument in command))
         self.assertIn("--after-cursor=cursor-test", command)
+        self.assertIn("--after-cursor=cursor-test", no_invocation_command)
         self.assertNotIn("--reverse", command)
         self.assertIn("--output=json", command)
-        count_indexes = [index for index, value in enumerate(command) if value == "-n"]
-        self.assertEqual(command[count_indexes[-1] + 1],
-                         str(PROFILE.PROFILE_UNIT_JOURNAL_LIMIT))
+        self.assertTrue(any(str(argument).startswith("--output-fields=")
+                            for argument in command))
+        self.assertEqual(command.count("-n"), 1)  # sudo's non-interactive flag only
+        self.assertNotIn("-n", command[command.index("/usr/bin/journalctl") + 1:])
 
         summary = PROFILE.summarize_profile_unit_journal_output(
             "\n".join(json.dumps(record) for record in records),
             instance.vm_unit, vm_invocation)
-        self.assertIn("state=available scope=unit-invocation records=2", summary)
+        self.assertIn("state=available scope=unit-start-boundary records=2", summary)
         self.assertIn("Main process exited, status=15", summary)
         self.assertIn("Failed to start named", summary)
         self.assertNotIn("VM_PATH_CANARY", summary)
         self.assertNotIn("VM_SECRET_CANARY", summary)
         self.assertNotIn(vm_invocation, summary)
+
+        no_invocation = PROFILE.summarize_profile_unit_journal_output(
+            json.dumps({"_SYSTEMD_UNIT": instance.vm_unit,
+                        "MESSAGE": "Failed to start named guest service"}),
+            instance.vm_unit, None)
+        self.assertIn("state=available scope=unit-start-boundary records=1", no_invocation)
+        self.assertIn("Failed to start named guest service", no_invocation)
 
     def test_failed_vm_start_diagnostics_include_only_its_bounded_journal(self):
         instance = self.profile_instance()
@@ -1760,7 +1823,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         for diagnostic_text in (text, artifact_text):
             self.assertIn("--- profile-vm-unit-journal ---", diagnostic_text)
             self.assertIn("[artifact truncated]", diagnostic_text)
-            self.assertIn("state=available scope=unit-invocation records=2", diagnostic_text)
+            self.assertIn("state=available scope=unit-start-boundary records=2", diagnostic_text)
             self.assertIn("Manager failed to start named", diagnostic_text)
             self.assertIn("profile_vm_unit_outcome=state=available Result=exit-code "
                           "ExecMainCode=1 ExecMainStatus=15", diagnostic_text)
@@ -1783,13 +1846,20 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         workspace_argv, _workspace_kwargs = next(
             (argv, kwargs) for argv, kwargs in journal_calls
             if instance.workspace_unit in argv)
-        self.assertIn(f"--invocation={vm_invocation}", vm_argv)
-        self.assertIn(f"_SYSTEMD_INVOCATION_ID={workspace_invocation}", workspace_argv)
+        self.assertIn("--boot=0", vm_argv)
+        self.assertFalse(any(str(argument).startswith("--invocation=")
+                             for argument in vm_argv))
+        self.assertFalse(any("_SYSTEMD_INVOCATION_ID=" in str(argument)
+                             for argument in workspace_argv))
+        self.assertIn("--boot=0", workspace_argv)
+        self.assertIn("--after-cursor=cursor-test", workspace_argv)
+        self.assertTrue(any(str(argument).startswith("--output-fields=")
+                            for argument in workspace_argv))
         self.assertIn("--after-cursor=cursor-test", vm_argv)
         self.assertGreater(kwargs["timeout"], 0)
         self.assertLessEqual(kwargs["timeout"], PROFILE.WORKSPACE_JOURNAL_TIMEOUT)
         self.assertEqual(kwargs["output_limit"], PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
-        self.assertTrue(kwargs["kill_on_output_limit"])
+        self.assertFalse(kwargs["kill_on_output_limit"])
         self.assertNotIn("merge_stderr", kwargs)
         self.assertTrue(kwargs["preserve_capture_prefix"])
 
@@ -1890,9 +1960,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
 
         def journal_command(argv, **kwargs):
             journal_calls.append((argv, kwargs))
-            if any(str(arg).startswith("--invocation=") for arg in argv):
+            if instance.vm_unit in argv:
                 stderr = (
-                    f"journalctl: unknown option --invocation={vm_invocation} "
+                    "journalctl: invalid --output-fields selection "
                     "at /private/journal/secret profiles/ci-profile/workspace-secret "
                     "profile ci-profile https://private.example/tenant/secret "
                     "token=JOURNAL_SECRET_CANARY "
@@ -1925,8 +1995,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
 
         for report in (output.getvalue(), artifact_text):
             self.assertIn("--- profile-vm-unit-journal ---", report)
-            self.assertIn("state=unavailable reason=journal-command-failed exit=1", report)
-            self.assertIn("stderr=journalctl: unknown option --invocation=[INVOCATION]", report)
+            self.assertIn("state=partial scope=unit-start-boundary", report)
+            self.assertIn("partial_reason=journal-command-failed incomplete=true", report)
+            self.assertIn("stderr=journalctl: invalid --output-fields selection", report)
             self.assertNotIn(vm_invocation, report)
             self.assertNotIn(workspace_invocation, report)
             self.assertNotIn("cursor-test", report)
@@ -1942,15 +2013,221 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(len(journal_calls), 2)
         vm_argv, vm_kwargs = next(
             call for call in journal_calls
-            if any(str(arg).startswith("--invocation=") for arg in call[0]))
-        self.assertIn(f"--invocation={vm_invocation}", vm_argv)
+            if instance.vm_unit in call[0])
+        self.assertIn("--boot=0", vm_argv)
         self.assertEqual(vm_argv[vm_argv.index("--unit") + 1], instance.vm_unit)
         self.assertIn("--after-cursor=cursor-test", vm_argv)
         self.assertFalse(vm_kwargs.get("merge_stderr", False))
         self.assertLessEqual(len(next(
             line for line in artifact_text.splitlines()
-            if line.startswith("state=unavailable reason=journal-command-failed")).encode()),
+            if line.startswith("journal_command_failure ")).encode()),
             PROFILE.PROFILE_JOURNAL_COMMAND_STDERR_LIMIT + 100)
+
+    def run_report_with_real_journal_runner(
+            self, stdout_bytes, *, stderr_bytes=b"", exit_code=0,
+            sleep_seconds=0, timeout=5):
+        """Exercise report rendering and the real bounded subprocess runner."""
+        instance = self.profile_instance()
+        vm_invocation = "a" * 32
+        workspace_invocation = self.INVOCATION_ID
+        properties = (
+            f"Id={instance.vm_unit}\nInvocationID={vm_invocation}\n"
+            "ActiveState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=7\n"
+            f"Id={instance.workspace_unit}\nInvocationID={workspace_invocation}\n"
+            "ActiveState=inactive\n")
+
+        def bounded_command(argv):
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, properties, False
+            return 0, "", False
+
+        def verbose_recheck(lines, **_kwargs):
+            lines.append("verbose-runtime-snapshot="
+                         + "x" * PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-real-journal-report-") as temporary:
+            stdout_path = pathlib.Path(temporary) / "journal.stdout"
+            stderr_path = pathlib.Path(temporary) / "journal.stderr"
+            stdout_path.write_bytes(stdout_bytes)
+            stderr_path.write_bytes(stderr_bytes)
+            fixture = ROOT / "tests/ci-kvm-profile-journal-fixture.py"
+            command = [sys.executable, str(fixture), str(stdout_path), str(stderr_path),
+                       str(exit_code), str(sleep_seconds)]
+            with contextlib.redirect_stdout(output), \
+                    mock.patch.dict(os.environ, {
+                        "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                    mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                    mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                    mock.patch.object(PROFILE, "WORKSPACE_JOURNAL_TIMEOUT", timeout), \
+                    mock.patch.object(PROFILE, "append_profile_runtime_host_recheck",
+                                      side_effect=verbose_recheck), \
+                    mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                    mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                    mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                      side_effect=bounded_command), \
+                    mock.patch.object(PROFILE, "profile_unit_journal_diagnostic_command",
+                                      return_value=command), \
+                    mock.patch.object(PROFILE, "workspace_unit_journal_diagnostic_command",
+                                      return_value=command), \
+                    mock.patch.object(PROFILE, "profile_workspace_process_evidence",
+                                      return_value={}), \
+                    mock.patch.object(PROFILE, "profile_workspace_socket_evidence",
+                                      return_value={}), \
+                    mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                      wraps=PROFILE.STAGE_REPORTING.run_process) as runner:
+                PROFILE.report_profile_startup_diagnostics(
+                    RuntimeError("unit-start diagnostic fixture"))
+                artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+                artifact_text = artifact.read_text(encoding="utf-8")
+                runner_calls = list(runner.call_args_list)
+        return output.getvalue(), artifact_text, runner_calls
+
+    def test_real_runner_retains_over_8kib_prefix_and_prioritizes_refusal_in_final_report(self):
+        instance = self.profile_instance()
+        invocation_id = "a" * 32
+
+        def record(message):
+            return json.dumps({
+                "_SYSTEMD_UNIT": instance.vm_unit,
+                "_SYSTEMD_INVOCATION_ID": invocation_id,
+                "MESSAGE": message,
+            }, separators=(",", ":"))
+
+        messages = [
+            "ordinary daemon startup diagnostic",
+            ("REFUSED: workspace daemon readiness failed for "
+             "/private/REFUSAL_PATH_CANARY token=REFUSAL_TOKEN_CANARY"),
+        ]
+        messages.extend(f"journal filler {index} " + "x" * 900 for index in range(12))
+        payload = ("\n".join(record(message) for message in messages) + "\n").encode()
+        self.assertGreater(len(payload), PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
+        stdout, artifact, runner_calls = self.run_report_with_real_journal_runner(payload)
+
+        for report in (stdout, artifact):
+            self.assertIn("--- profile-vm-unit-journal ---", report)
+            self.assertIn("[artifact truncated]", report)
+            self.assertIn("state=partial scope=unit-start-boundary", report)
+            self.assertIn("partial_reason=output-truncated", report)
+            journal_messages = [line for line in report.splitlines()
+                                if line.startswith("journal_message[")]
+            self.assertTrue(journal_messages[0].startswith(
+                "journal_message[1]=REFUSED: workspace daemon readiness failed"),
+                journal_messages)
+            self.assertIn("journal_message[2]=ordinary daemon startup diagnostic",
+                          journal_messages)
+            self.assertIn("[REDACTED PATH]", journal_messages[0])
+            self.assertNotIn("REFUSAL_PATH_CANARY", report)
+            self.assertNotIn("REFUSAL_TOKEN_CANARY", report)
+            self.assertNotIn(invocation_id, report)
+            self.assertLessEqual(len(report.encode("utf-8")),
+                                 PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+        self.assertEqual(len(runner_calls), 2)
+        profile_call = next(call for call in runner_calls
+                            if call.kwargs.get("output_limit")
+                            == PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
+        self.assertFalse(profile_call.kwargs["kill_on_output_limit"])
+        self.assertTrue(profile_call.kwargs["preserve_capture_prefix"])
+
+    def test_real_runner_nonzero_journal_exit_keeps_partial_evidence_and_redacts_stderr(self):
+        instance = self.profile_instance()
+        invocation_id = "a" * 32
+        records = [
+            {"_SYSTEMD_UNIT": instance.vm_unit,
+             "_SYSTEMD_INVOCATION_ID": invocation_id,
+             "MESSAGE": "ordinary message before nonzero exit"},
+            {"_SYSTEMD_UNIT": instance.vm_unit,
+             "_SYSTEMD_INVOCATION_ID": invocation_id,
+             "MESSAGE": "REFUSED: diagnostic remained available"},
+        ]
+        payload = ("\n".join(json.dumps(record) for record in records) + "\n").encode()
+        stderr = (b"journalctl failed at /private/NONZERO_PATH_CANARY "
+                  b"token=NONZERO_TOKEN_CANARY")
+        stdout, artifact, runner_calls = self.run_report_with_real_journal_runner(
+            payload, stderr_bytes=stderr, exit_code=7)
+
+        for report in (stdout, artifact):
+            self.assertIn("[artifact truncated]", report)
+            self.assertIn("state=partial scope=unit-start-boundary", report)
+            self.assertIn("partial_reason=journal-command-failed", report)
+            self.assertIn("journal_command_failure exit=7", report)
+            self.assertIn("journal_message[1]=REFUSED: diagnostic remained available", report)
+            self.assertIn("journal_message[2]=ordinary message before nonzero exit", report)
+            self.assertNotIn("NONZERO_PATH_CANARY", report)
+            self.assertNotIn("NONZERO_TOKEN_CANARY", report)
+            self.assertLessEqual(len(report.encode("utf-8")),
+                                 PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+        self.assertEqual(len(runner_calls), 2)
+
+    def test_real_runner_timeout_keeps_complete_prefix_in_final_report(self):
+        instance = self.profile_instance()
+        invocation_id = "a" * 32
+        record = {
+            "_SYSTEMD_UNIT": instance.vm_unit,
+            "_SYSTEMD_INVOCATION_ID": invocation_id,
+            "MESSAGE": "complete journal prefix before timeout",
+        }
+        payload = (json.dumps(record) + "\n").encode()
+        stdout, artifact, runner_calls = self.run_report_with_real_journal_runner(
+            payload, sleep_seconds=10, timeout=1)
+
+        for report in (stdout, artifact):
+            self.assertIn("[artifact truncated]", report)
+            self.assertIn("state=partial scope=unit-start-boundary", report)
+            self.assertIn(
+                "partial_reason=output-truncated+journal-command-timeout", report)
+            self.assertIn("journal_command_failure exit=timeout", report)
+            self.assertIn("journal_message[1]=complete journal prefix before timeout", report)
+            self.assertNotIn(invocation_id, report)
+            self.assertLessEqual(len(report.encode("utf-8")),
+                                 PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+        self.assertEqual(len(runner_calls), 2)
+
+    def test_real_workspace_collector_keeps_over_64kib_partial_refusal_in_final_report(self):
+        instance = self.profile_instance()
+        records = [{
+            "_SYSTEMD_UNIT": instance.workspace_unit,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": f"routine workspace startup {index} " + "x" * 900,
+        } for index in range(8)]
+        records.append({
+            "_SYSTEMD_UNIT": instance.workspace_unit,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": ("REFUSED: workspace readiness rejected "
+                        "/private/WORKSPACE_REPORT_PATH token=WORKSPACE_REPORT_TOKEN"),
+        })
+        records.extend({
+            "_SYSTEMD_UNIT": instance.workspace_unit,
+            "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+            "MESSAGE": f"routine teardown {index} " + "y" * 900,
+        } for index in range(90))
+        payload = ("\n".join(json.dumps(record, separators=(",", ":"))
+                              for record in records) + "\n").encode()
+        self.assertGreater(len(payload), PROFILE.WORKSPACE_JOURNAL_MAX_BYTES)
+        stdout, artifact, runner_calls = self.run_report_with_real_journal_runner(
+            payload, exit_code=7)
+
+        for report in (stdout, artifact):
+            self.assertIn("--- profile-workspace-service-journal", report)
+            self.assertIn("state=partial scope=unit-after-cursor", report)
+            self.assertIn("incomplete=true", report)
+            self.assertIn("output-truncated", report)
+            self.assertIn("journal_command_failure exit=7", report)
+            first_message = next(line for line in report.splitlines()
+                                 if line.startswith("journal_message[1]="))
+            self.assertTrue(first_message.startswith(
+                "journal_message[1]=REFUSED: workspace readiness rejected"), first_message)
+            self.assertIn("[REDACTED PATH]", first_message)
+            self.assertNotIn("WORKSPACE_REPORT_PATH", report)
+            self.assertNotIn("WORKSPACE_REPORT_TOKEN", report)
+            self.assertNotIn(self.INVOCATION_ID, report)
+            self.assertLessEqual(len(report.encode("utf-8")),
+                                 PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+        workspace_call = next(call for call in runner_calls
+                              if call.kwargs.get("output_limit")
+                              == PROFILE.WORKSPACE_JOURNAL_MAX_BYTES)
+        self.assertFalse(workspace_call.kwargs["kill_on_output_limit"])
+        self.assertTrue(workspace_call.kwargs["preserve_capture_prefix"])
 
     def test_workspace_exec_outcomes_report_missing_and_malformed_properties_safely(self):
         missing = PROFILE.workspace_unit_exec_outcome_summaries(
@@ -2902,15 +3179,14 @@ class ProfileCleanupTests(unittest.TestCase):
                 PROFILE.cleanup_profile(os.getuid(), "a" * 40)
         run.assert_called_once()
 
-    def test_workspace_proc_assertion_validates_typed_unique_self_member_evidence(self):
+    def test_workspace_proc_assertion_validates_worker_table_contents_evidence(self):
         view = {
             "filesystem": "proc", "process_pid": 123, "descriptor": 64,
             # Numeric ordering matters: lexicographic ordering puts 10 before 2.
             "entries": [0, 1, 2, 10, 64],
             "fdinfo_flags": os.O_PATH | os.O_CLOEXEC,
-            "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
-            "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
+            "process_tgid": 123, "pid_namespace": 4026531836,
+            "tgid_chain": [123], "fd_table_snapshot_equivalent": True,
             "read_only": False, "mount_id": 901,
         }
         def evidence(views, *, status="accepted", accepted_count=1,
@@ -2945,37 +3221,34 @@ class ProfileCleanupTests(unittest.TestCase):
         accepted = evidence([view])
         self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
             accepted, pid=123), accepted)
-        # A readonly mount and a matching mount ID are intentionally not
-        # contracts; the retained O_PATH mode and procfs identity are.
+        # Readonly state and mount ID are diagnostic; worker-table content
+        # agreement and the retained O_PATH mode are the contract.
         diagnostic_only_mount = evidence([{**view, "read_only": None, "mount_id": 123456}])
         self.assertIs(PROFILE.verify_profile_workspace_proc_exposure(
             diagnostic_only_mount, pid=123), diagnostic_only_mount)
         invalid_views = (
             None, [], [view, view],
-            [{**view, "entries": [0, 1, 2]}],
             [{**view, "entries": [0, 1, 2, 64, 64]}],
             [{**view, "entries": [64, 2, 1, 0]}],
             [{**view, "entries": [0, 1, 10, 2, 64]}],
             [{**view, "entries": list(range(513))}],
             [{**view, "filesystem": "tmpfs"}],
             [{**view, "process_pid": 124}],
+            [{**view, "process_tgid": 0}],
+            [{**view, "descriptor": 2**31}],
             [{**view, "fdinfo_flags": 0}],
             # O_DIRECTORY does not prove that the retained descriptor is the
             # upstream O_PATH handle.
             [{**view, "fdinfo_flags": os.O_DIRECTORY | os.O_CLOEXEC}],
-            [{**view, "table_owner_tgid": 124}],
-            [{**view, "target_proc_view_tgid": 124}],
-            [{**view, "target_proc_view_tgid": True}],
-            [{**view, "owner_pid_namespace": True}],
-            [{**view, "target_pid_namespace": 0}],
-            [{**view, "owner_pid_namespace": 4026531837}],
-            [{**view, "table_owner_tgid_chain": [124]}],
-            [{**view, "target_tgid_chain": [123, 124]}],
-            [{**view, "target_tgid_chain": [123, True]}],
+            [{**view, "pid_namespace": True}],
+            [{**view, "pid_namespace": 0}],
+            [{**view, "tgid_chain": [124]}],
+            [{**view, "tgid_chain": [123, True]}],
+            [{**view, "fd_table_snapshot_equivalent": False}],
             [{**view, "mount_id": None}],
             [{**view, "entries": [0, 1, "64"]}],
-            # A plausible PID-root listing does not contain the retained FD.
-            [{**view, "entries": [1, 2, 3]}],
+            [{**view, "entries": []}],
+            [{**view, "entries": [0, 1, 2]}],
         )
         for views in invalid_views:
             with self.subTest(descriptor_views=views):
@@ -2993,10 +3266,11 @@ class ProfileCleanupTests(unittest.TestCase):
             "descriptor_views": [], "descriptor_count": 12,
             "candidate_count": 12, "candidate_reports": [{
                 "descriptor": descriptor, "outcome": "unavailable",
-                "reasons": ["table_owner_unavailable"],
+                "reasons": ["fd_table_changed_during_observation"],
             } for descriptor in range(12)], "candidate_reports_omitted": 0,
             "observation_error_count": 12, "violation_count": 0,
-            "invalid_count": 0, "rejection_counts": {"table_owner_unavailable": 12},
+            "invalid_count": 0,
+            "rejection_counts": {"fd_table_changed_during_observation": 12},
         }
         with self.assertRaisesRegex(RuntimeError, "unavailable/inconclusive"):
             PROFILE.verify_profile_workspace_proc_exposure(unavailable, pid=123)
@@ -3009,12 +3283,12 @@ class ProfileCleanupTests(unittest.TestCase):
                      "candidate_reports": ([{
                          "descriptor": descriptor,
                          "outcome": "violation" if descriptor == 8 else "unavailable",
-                         "reasons": ["table_owner_target_mismatch" if descriptor == 8
-                                     else "table_owner_unavailable"],
-                     } for descriptor in range(12)]),
-                     "rejection_counts": {
-                         "table_owner_target_mismatch": 1,
-                         "table_owner_unavailable": 11,
+                           "reasons": ["worker_fd_table_contents_mismatch" if descriptor == 8
+                                       else "fd_table_changed_during_observation"],
+                      } for descriptor in range(12)]),
+                      "rejection_counts": {
+                          "worker_fd_table_contents_mismatch": 1,
+                          "fd_table_changed_during_observation": 11,
                      }}
         with self.assertRaisesRegex(RuntimeError, "security mismatch"):
             PROFILE.verify_profile_workspace_proc_exposure(
@@ -3030,8 +3304,8 @@ class ProfileCleanupTests(unittest.TestCase):
         concealed_violation["candidate_reports"] = [
             {"descriptor": descriptor,
              "outcome": "violation" if descriptor == 8 else "unavailable",
-             "reasons": ["table_owner_target_mismatch" if descriptor == 8
-                         else "table_owner_unavailable"]}
+              "reasons": ["worker_fd_table_contents_mismatch" if descriptor == 8
+                          else "fd_table_changed_during_observation"]}
             for descriptor in range(12)
         ]
         with self.assertRaisesRegex(RuntimeError, "accounting|aggregate counters"):
@@ -3051,9 +3325,8 @@ class ProfileCleanupTests(unittest.TestCase):
             "descriptor_views": [{
                 "filesystem": "proc", "process_pid": 123, "descriptor": 8,
                 "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
-                "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-                "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
-                "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
+                "process_tgid": 123, "pid_namespace": 4026531836,
+                "tgid_chain": [123], "fd_table_snapshot_equivalent": True,
                 "mount_id": 23, "read_only": False,
             }],
         }
@@ -3072,9 +3345,8 @@ class ProfileCleanupTests(unittest.TestCase):
         view = {
             "filesystem": "proc", "process_pid": 123, "descriptor": 8,
             "entries": [0, 1, 8], "fdinfo_flags": os.O_PATH,
-            "table_owner_tgid": 123, "target_proc_view_tgid": 123,
-            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
-            "table_owner_tgid_chain": [123], "target_tgid_chain": [123],
+            "process_tgid": 123, "pid_namespace": 4026531836,
+            "tgid_chain": [123], "fd_table_snapshot_equivalent": True,
             "mount_id": 23, "read_only": False,
         }
         second_view = {**view, "descriptor": 9, "entries": [0, 1, 9]}
@@ -3094,102 +3366,72 @@ class ProfileCleanupTests(unittest.TestCase):
             PROFILE.verify_profile_workspace_proc_exposure(
                 ambiguous, pid=123, allow_inconclusive=True)
 
-    def test_proc_view_tgid_chain_matches_an_exact_namespace_suffix(self):
+    def test_worker_proc_fd_table_matches_trusted_proc_without_ancestry(self):
         observer = PROFILE.PROFILE_OBSERVER
-        target_group_ids = (420, 7)
-        target_namespace = 4026532999
+        pid, descriptors, release_fd = start_proc_fd_worker()
+        descriptor = descriptors[0]
+        candidate_fd = -1
+        native_open = os.open
 
-        self.assertTrue(observer._proc_view_identifies_target(
-            target_group_ids, target_namespace, 420, (420, 7), target_namespace))
-        self.assertTrue(observer._proc_view_identifies_target(
-            target_group_ids, target_namespace, 7, (7,), target_namespace))
-        self.assertTrue(observer._proc_view_identifies_target(
-            (1, 1), 4026533000, 1, (1,), 4026533000))
+        def deny_ancestry(path, flags, *args, dir_fd=None, **kwargs):
+            normalized = os.fsdecode(os.fspath(path))
+            if ".." in normalized.split("/") or normalized == "root/proc":
+                raise OSError(errno.ENOENT, "proc ancestry intentionally unavailable")
+            return native_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
 
-        self.assertFalse(observer._proc_view_identifies_target(
-            target_group_ids, target_namespace, 7, (7, 8), target_namespace))
-        self.assertFalse(observer._proc_view_identifies_target(
-            target_group_ids, target_namespace, 7, (7,), 4026531836))
+        try:
+            candidate_fd = os.open(
+                f"/proc/{pid}/fd/{descriptor}",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            with mock.patch.object(observer.os, "open", side_effect=deny_ancestry):
+                assessment = observer._assess_process_fd_directory(
+                    pid, descriptor, candidate_fd, pathlib.Path("/proc"))
+            self.assertEqual(assessment["outcome"], "accepted")
+            self.assertTrue(assessment["view"]["fd_table_snapshot_equivalent"])
+            self.assertEqual(assessment["view"]["process_tgid"],
+                             OBSERVER._status_group_ids(
+                                 pathlib.Path(f"/proc/{pid}/status").read_bytes(),
+                                 "worker")[0])
+            self.assertGreater(assessment["view"]["pid_namespace"], 0)
+        finally:
+            if candidate_fd >= 0:
+                os.close(candidate_fd)
+            stop_proc_fd_worker(pid, release_fd)
 
-    def test_proc_view_with_outer_tgid_collision_is_ambiguous_not_accepted(self):
+    def test_foreign_fd_table_with_same_number_is_a_violation(self):
         observer = PROFILE.PROFILE_OBSERVER
-        with tempfile.TemporaryDirectory(prefix="proc-tgid-collision-") as raw:
-            root = pathlib.Path(raw)
-            (root / "420" / "fd").mkdir(parents=True)
-            (root / "7").mkdir()
-            root_fd = os.open(root / "420" / "fd",
-                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        foreign = subprocess.Popen(["/usr/bin/sleep", "30"], close_fds=True)
+        pid, descriptors, release_fd = start_proc_fd_worker(
+            foreign_table_path=f"/proc/{foreign.pid}/fd")
+        descriptor = descriptors[0]
+        candidate_fd = -1
+        try:
+            candidate_fd = os.open(
+                f"/proc/{pid}/fd/{descriptor}",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            assessment = observer._assess_process_fd_directory(
+                pid, descriptor, candidate_fd, pathlib.Path("/proc"))
+            self.assertEqual(assessment["outcome"], "violation")
+            self.assertEqual(assessment["reason"], "worker_fd_table_contents_mismatch")
+        finally:
+            if candidate_fd >= 0:
+                os.close(candidate_fd)
+            stop_proc_fd_worker(pid, release_fd)
+            foreign.terminate()
+            foreign.wait(timeout=5)
 
-            # Keep the descriptor opens real and inject only the bounded proc
-            # identity records returned for the two colliding numeric entries.
-            target_namespace = 4026532999
-            identities = {
-                420: (420, (420, 7), target_namespace),
-                7: (7, (7,), target_namespace),
-            }
-
-            def identity_for(fd, _label, **_context):
-                target = pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
-                return identities[int(target.name)]
-
-            with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                  mock.patch.object(observer, "_proc_process_identity",
-                                    side_effect=identity_for)):
-                with self.assertRaises(observer.ProcEvidenceInvalid) as error:
-                    observer._target_tgid_in_proc_view_evidence(
-                        root_fd, (420, 7), target_namespace)
-            os.close(root_fd)
-            self.assertEqual(error.exception.code, "target_proc_view_ambiguous")
-
-    def test_repeated_nested_tgid_is_examined_once_in_its_proc_view(self):
+    def test_multiple_self_proc_roots_remain_ambiguous_and_fail_closed(self):
         observer = PROFILE.PROFILE_OBSERVER
-        with tempfile.TemporaryDirectory(prefix="proc-repeated-tgid-") as raw:
-            root = pathlib.Path(raw)
-            (root / "1" / "fd").mkdir(parents=True)
-            root_fd = os.open(root / "1" / "fd",
-                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            try:
-                with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                      mock.patch.object(observer, "_proc_process_identity",
-                                        return_value=(1, (1, 1), 4026533000)) as identity):
-                    self.assertEqual(
-                        observer._target_tgid_in_proc_view_evidence(
-                            root_fd, (1, 1), 4026533000), 1)
-                    identity.assert_called_once()
-            finally:
-                os.close(root_fd)
-
-    def test_nested_namespace_readlink_failure_retains_lookup_context(self):
-        observer = PROFILE.PROFILE_OBSERVER
-        with tempfile.TemporaryDirectory(prefix="proc-nested-ns-unavailable-") as raw:
-            root = pathlib.Path(raw)
-            (root / "420" / "fd").mkdir(parents=True)
-            root_fd = os.open(root / "420" / "fd",
-                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-
-            def namespace_failure(fd, _label, **_context):
-                diagnostic = {
-                    "operation": "readlink", "path": "ns/pid", "errno": errno.EACCES,
-                    "caller": "target-in-retained-proc-view",
-                    "target_pid": 123, "lookup_pid": 420, "descriptor": 9,
-                    "dirfd": fd,
-                    "dirfd_role": "retained-proc-view-candidate-directory",
-                }
-                raise observer.ProcObservationUnavailable(
-                    "pid_namespace_unavailable", diagnostic=diagnostic)
-
-            try:
-                with (mock.patch.object(observer, "_is_procfs", return_value=True),
-                      mock.patch.object(observer, "_proc_process_identity",
-                                        side_effect=namespace_failure),
-                      self.assertRaises(observer.ProcObservationUnavailable) as error):
-                    observer._target_tgid_in_proc_view_evidence(
-                        root_fd, (420,), 4026532999, target_pid=123, descriptor=9)
-            finally:
-                os.close(root_fd)
-            self.assertEqual(error.exception.code, "pid_namespace_unavailable")
-            self.assertEqual(error.exception.diagnostic["lookup_pid"], 420)
-            self.assertEqual(error.exception.diagnostic["descriptor"], 9)
+        pid, descriptors, release_fd = start_proc_fd_worker(table_count=2)
+        try:
+            self.assertEqual(len(descriptors), 2)
+            ambiguous = observer.proc_exposure(pid, pathlib.Path("/proc"))
+        finally:
+            stop_proc_fd_worker(pid, release_fd)
+        self.assertEqual(ambiguous["status"], "ambiguous", ambiguous)
+        self.assertEqual(ambiguous["accepted_count"], 2)
+        with self.assertRaisesRegex(RuntimeError, "multiple qualifying"):
+            PROFILE.verify_profile_workspace_proc_exposure(ambiguous, pid=pid)
 
     def test_native_proc_fd_directory_discovery_uses_the_retained_descriptor(self):
         observer = PROFILE.PROFILE_OBSERVER
@@ -3389,7 +3631,8 @@ class ProfileCleanupTests(unittest.TestCase):
         self.assertIn("fstatfs", source)
         self.assertIn("PROC_SUPER_MAGIC = 0x9FA0", source)
         self.assertIn("procfs_fd_directories_from_descriptors", source)
-        self.assertIn("_process_fd_directory_view", source)
+        self.assertIn("_fd_table_contents_match_worker", source)
+        self.assertIn("_worker_fd_table_snapshot", source)
         self.assertIn("_fdinfo", source)
         self.assertIn('("user", "mnt")', source)
         self.assertIn("proc_parent_escape_blocked", source)
@@ -3440,108 +3683,31 @@ class ProfileCleanupTests(unittest.TestCase):
             "cgroup": "/system.slice/profile-workspace.service", "workspace": "/tmp",
         })
 
-    def test_workspace_proc_exposure_requires_actual_opath_fd_table_handle(self):
+    def test_native_proc_identity_contract_keeps_file_handles_rejected(self):
         observer = PROFILE.PROFILE_OBSERVER
-        pid = os.getpid()
-        retained_fd = os.open("/proc/self/fd", os.O_PATH | os.O_CLOEXEC)
+        source = pathlib.Path(observer.__file__).read_text()
+        self.assertIn("_target_process_evidence", source)
+        self.assertIn("_fd_table_contents_match_worker", source)
+        self.assertIn("_worker_fd_table_snapshot", source)
+        self.assertNotIn('os.open(".."', source)
+
         fdinfo_fd = os.open("/proc/self/fdinfo", os.O_PATH | os.O_CLOEXEC)
-        self.addCleanup(os.close, retained_fd)
-        self.addCleanup(os.close, fdinfo_fd)
-
-        retained_path = f"/proc/self/fd/{retained_fd}"
-        root_fd = observer.procfs_fd_directory_from_descriptor(retained_path)
-        self.assertIsNotNone(root_fd)
-        self.addCleanup(os.close, root_fd)
-        self.assertTrue(observer._is_procfs(root_fd))
-        view = observer._process_fd_directory_view(
-            pid, retained_fd, root_fd, pathlib.Path("/proc"))
-        self.assertIsNotNone(view)
-        self.assertEqual(view["descriptor"], retained_fd)
-        self.assertEqual(view["process_pid"], pid)
-        self.assertIn(retained_fd, view["entries"])
-        self.assertTrue(view["fdinfo_flags"] & os.O_PATH)
-        self.assertFalse(view["fdinfo_flags"] & os.O_DIRECTORY)
-        self.assertIs(type(view["mount_id"]), int)
-        self.assertGreater(view["mount_id"], 0)
-        self.assertEqual(observer._fdinfo(pid, retained_fd, pathlib.Path("/proc")),
-                         (view["fdinfo_flags"], view["mount_id"]))
-        self.assertIn(view["read_only"], (True, False, None))
-
-        worker_source = (
-            "import os,time; fd=os.open('/proc/self/fd',os.O_PATH|os.O_CLOEXEC); "
-            "print(fd,flush=True); time.sleep(30)")
-        worker = subprocess.Popen(
-            [sys.executable, "-c", worker_source], stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True)
         try:
-            worker_fd = int(worker.stdout.readline())
-            evidence = observer.proc_exposure(worker.pid, pathlib.Path("/proc"))
-            self.assertEqual(evidence["status"], "accepted")
-            self.assertEqual(evidence["accepted_count"], 1)
-            self.assertEqual(evidence["descriptor_views"][0]["descriptor"], worker_fd)
-        finally:
-            worker.terminate()
-            worker.wait(timeout=5)
-            worker.stdout.close()
-
-        fdinfo_root_fd = observer.procfs_fd_directory_from_descriptor(
-            f"/proc/self/fd/{fdinfo_fd}")
-        self.assertIsNotNone(fdinfo_root_fd)
-        try:
-            # fdinfo children are regular metadata files, not FD-table magic links.
-            self.assertTrue(stat.S_ISREG(os.stat(
-                str(fdinfo_fd), dir_fd=fdinfo_root_fd,
-                follow_symlinks=False).st_mode))
-            self.assertIsNone(observer._process_fd_directory_view(
-                pid, fdinfo_fd, fdinfo_root_fd, pathlib.Path("/proc")))
-        finally:
-            os.close(fdinfo_root_fd)
-
-        child = subprocess.Popen(["/usr/bin/sleep", "30"], close_fds=True)
-        try:
-            # A parent's real handle cannot be attributed to a different PID;
-            # that process has no retained /proc/self/fd handle of its own.
-            self.assertIsNone(observer._process_fd_directory_view(
-                child.pid, retained_fd, root_fd, pathlib.Path("/proc")))
-            child_evidence = observer.proc_exposure(child.pid, pathlib.Path("/proc"))
-            if child_evidence["status"] == "unavailable":
-                self.assertGreater(child_evidence["observation_error_count"], 0)
-                self.assertEqual(child_evidence["violation_count"], 0)
-            else:
-                self.assertEqual(child_evidence["status"], "rejected")
-                self.assertEqual(child_evidence["reason"], "no_qualifying_view")
-        finally:
-            child.terminate()
-            child.wait(timeout=5)
-
-        inherited = subprocess.Popen(
-            ["/usr/bin/sleep", "30"], close_fds=True, pass_fds=(retained_fd,))
-        try:
-            # The child has the same numeric descriptor, but its handle still
-            # names the parent's proc FD table. Verify ownership independently
-            # through the process status reached from the handle's own parent.
-            inherited_root_fd = observer.procfs_fd_directory_from_descriptor(
-                f"/proc/{inherited.pid}/fd/{retained_fd}")
-            self.assertIsNotNone(inherited_root_fd)
+            root_fd = observer.procfs_fd_directory_from_descriptor(
+                f"/proc/self/fd/{fdinfo_fd}")
+            self.assertIsNotNone(root_fd)
             try:
-                self.assertIn(str(retained_fd), os.listdir(f"/proc/{inherited.pid}/fd"))
-                self.assertIsNone(observer._process_fd_directory_view(
-                    inherited.pid, retained_fd, inherited_root_fd,
-                    pathlib.Path("/proc")))
-                inherited_evidence = observer.proc_exposure(
-                    inherited.pid, pathlib.Path("/proc"))
-                self.assertEqual(inherited_evidence["status"], "violation")
-                self.assertEqual(inherited_evidence["reason"],
-                                 "observed_candidate_mismatch")
-                inherited_reasons = [reason for report in
-                                     inherited_evidence["candidate_reports"]
-                                     for reason in report["reasons"]]
-                self.assertIn("table_owner_target_mismatch", inherited_reasons)
+                entries = tuple(observer._numeric_entries(
+                    root_fd, limit=observer.MAX_PROC_FDS,
+                    label="fdinfo fixture", reason_prefix="fd_listing"))
+                with self.assertRaises(observer.ProcPredicateRejected) as error:
+                    observer._fd_table_contents_match_worker(
+                        os.getpid(), fdinfo_fd, root_fd, entries, pathlib.Path("/proc"))
+                self.assertEqual(error.exception.code, "fd_entry_not_magic_link")
             finally:
-                os.close(inherited_root_fd)
+                os.close(root_fd)
         finally:
-            inherited.terminate()
-            inherited.wait(timeout=5)
+            os.close(fdinfo_fd)
 
     def test_hosted_security_check_uses_independent_daemon_capability_contract(self):
         expected = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
@@ -3590,10 +3756,11 @@ class ProfileProcObservationSequencingTests(unittest.TestCase):
                 "descriptor_views": [], "descriptor_count": 1,
                 "candidate_count": 1, "candidate_reports": [{
                     "descriptor": 8, "outcome": "unavailable",
-                    "reasons": ["table_owner_unavailable"],
+                    "reasons": ["fd_table_changed_during_observation"],
                 }], "candidate_reports_omitted": 0,
                 "observation_error_count": 1, "violation_count": 0,
-                "invalid_count": 0, "rejection_counts": {"table_owner_unavailable": 1},
+                "invalid_count": 0,
+                "rejection_counts": {"fd_table_changed_during_observation": 1},
             },
         }
         runtime_directory = instance.workspace_unit.removesuffix(".service") + "-staging"
@@ -3706,9 +3873,8 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             "filesystem": "proc", "process_pid": pid, "descriptor": 9,
             "entries": [0, 1, 9], "fdinfo_flags": os.O_PATH,
             "mount_id": 12, "read_only": False,
-            "table_owner_tgid": pid, "target_proc_view_tgid": pid,
-            "owner_pid_namespace": 4026531836, "target_pid_namespace": 4026531836,
-            "table_owner_tgid_chain": [pid], "target_tgid_chain": [pid],
+            "process_tgid": pid, "pid_namespace": 4026531836,
+            "tgid_chain": [pid], "fd_table_snapshot_equivalent": True,
         }
         return {
             "status": "accepted", "reason": "qualified",
@@ -3733,11 +3899,11 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             "descriptor_count": 1, "candidate_count": 1,
             "candidate_reports": [{
                 "descriptor": 8, "outcome": "unavailable",
-                "reasons": ["table_owner_unavailable"],
+                "reasons": ["fd_table_changed_during_observation"],
             }],
             "candidate_reports_omitted": 0,
             "observation_error_count": 1, "violation_count": 0, "invalid_count": 0,
-            "rejection_counts": {"table_owner_unavailable": 1},
+            "rejection_counts": {"fd_table_changed_during_observation": 1},
         }
 
     def test_later_typed_unavailability_is_recorded_and_failed_assertions_are_violations(self):
@@ -4132,7 +4298,7 @@ class ProfileNativeSummaryTests(unittest.TestCase):
                     reason="unsafe <value>| token=ghp_abcdefghijklmnopqrstuvwxyz",
                     duration_ms=7)
                 PROFILE.record_proc_security(
-                    "violation", "table_owner_target_mismatch", duration_ms=8)
+                    "violation", "worker_fd_table_contents_mismatch", duration_ms=8)
                 PROFILE.write_profile_step_summary()
             rendered = summary.read_text(encoding="utf-8")
             self.assertIn("Workspace proc security acceptance: **FAIL**", rendered)
@@ -4159,7 +4325,7 @@ class ProfileNativeSummaryTests(unittest.TestCase):
                 PROFILE.record_profile_stage(
                     "candidate_install", "PASS", reason="candidate verified", duration_ms=2)
                 PROFILE.record_proc_security(
-                    "violation", "table_owner_target_mismatch", duration_ms=3)
+                    "violation", "worker_fd_table_contents_mismatch", duration_ms=3)
                 PROFILE._write_stage_report(report)
                 self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
                 with self.assertRaisesRegex(ValueError, "already exists"):
