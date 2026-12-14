@@ -44,6 +44,46 @@ PROFILE_PROC_WRITE_CONTROLS = (
 NS_GET_USERNS = 0xB701
 
 
+class _CapabilityHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+
+class _CapabilityData(ctypes.Structure):
+    _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                ("inheritable", ctypes.c_uint32)]
+
+
+_OBSERVER_CAPABILITY_MASK = sum(1 << capability
+                                for capability in (0, 1, 3, 4, 6, 7, 27, 31))
+_FilesystemStatBuffer = ctypes.c_char * 256
+
+# Resolve libc entry points and ctypes signatures before any namespace or
+# chroot transition. The confined observer later uses only these bound calls.
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
+_LIBC.fstatfs.restype = ctypes.c_int
+_LIBC.setns.argtypes = (ctypes.c_int, ctypes.c_int)
+_LIBC.setns.restype = ctypes.c_int
+_LIBC.capset.argtypes = (ctypes.POINTER(_CapabilityHeader),
+                         ctypes.POINTER(_CapabilityData))
+_LIBC.capset.restype = ctypes.c_int
+_LIBC.capget.argtypes = (ctypes.POINTER(_CapabilityHeader),
+                         ctypes.POINTER(_CapabilityData))
+_LIBC.capget.restype = ctypes.c_int
+_LIBC.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                        ctypes.c_ulong, ctypes.c_ulong)
+_LIBC.prctl.restype = ctypes.c_int
+_LIBC_FS_ID_FUNCTIONS = {}
+for _function_name in ("setfsuid", "setfsgid"):
+    try:
+        _function = getattr(_LIBC, _function_name)
+    except AttributeError:
+        continue
+    _function.argtypes = (ctypes.c_uint,)
+    _function.restype = ctypes.c_int
+    _LIBC_FS_ID_FUNCTIONS[_function_name] = _function
+
+
 class ObserverError(RuntimeError):
     """The fixed observer could not establish a required process fact."""
 
@@ -185,11 +225,8 @@ def _is_procfs(fd: int) -> bool:
 
 
 def _filesystem_magic(fd: int) -> int:
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
-    libc.fstatfs.restype = ctypes.c_int
-    info = ctypes.create_string_buffer(256)
-    if libc.fstatfs(fd, ctypes.byref(info)) != 0:
+    info = _FilesystemStatBuffer()
+    if _LIBC.fstatfs(fd, ctypes.byref(info)) != 0:
         number = ctypes.get_errno() or errno.EIO
         raise OSError(number, os.strerror(number))
     return ctypes.c_long.from_buffer(info).value
@@ -197,14 +234,14 @@ def _filesystem_magic(fd: int) -> int:
 
 def _filesystem_id(function_name: str) -> int | None:
     """Read the current fsuid/fsgid without changing credentials."""
+    function = _LIBC_FS_ID_FUNCTIONS.get(function_name)
+    if function is None:
+        return None
     try:
-        function = getattr(ctypes.CDLL(None, use_errno=True), function_name)
-        function.argtypes = (ctypes.c_uint,)
-        function.restype = ctypes.c_int
         # An invalid all-ones ID is rejected by the kernel; the syscall return
         # value is the prior filesystem ID and credentials remain unchanged.
         return int(function(ctypes.c_uint(0xFFFFFFFF))) & 0xFFFFFFFF
-    except (AttributeError, OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError):
         return None
 
 
@@ -909,23 +946,20 @@ def workspace_process_probe(
 
 
 def _drop_observer_capabilities() -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-
-    class Header(ctypes.Structure):
-        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
-
-    class Data(ctypes.Structure):
-        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
-                    ("inheritable", ctypes.c_uint32)]
-
     for capability in range(64):
-        if libc.prctl(24, capability, 0, 0, 0) != 0 and ctypes.get_errno() != errno.EINVAL:
+        ctypes.set_errno(0)
+        if (_LIBC.prctl(24, capability, 0, 0, 0) != 0
+                and ctypes.get_errno() != errno.EINVAL):
             raise ObserverError("cannot drop observer bounding capabilities")
-    mask = sum(1 << capability for capability in (0, 1, 3, 4, 6, 7, 27, 31))
-    header = Header(0x20080522, 0)
-    data = (Data * 2)(Data(mask, mask, 0), Data(0, 0, 0))
-    if libc.capset(ctypes.byref(header), ctypes.byref(data)) != 0 \
-            or libc.prctl(38, 1, 0, 0, 0) != 0:
+    header = _CapabilityHeader(0x20080522, 0)
+    data = (_CapabilityData * 2)(
+        _CapabilityData(_OBSERVER_CAPABILITY_MASK, _OBSERVER_CAPABILITY_MASK, 0),
+        _CapabilityData(0, 0, 0))
+    data_pointer = ctypes.cast(data, ctypes.POINTER(_CapabilityData))
+    if _LIBC.capset(ctypes.byref(header), data_pointer) != 0:
+        raise ObserverError("cannot scope observer credentials")
+    ctypes.set_errno(0)
+    if _LIBC.prctl(38, 1, 0, 0, 0) != 0:
         raise ObserverError("cannot scope observer credentials")
 
 
@@ -997,13 +1031,12 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
         # the workspace user namespace. That namespace may set /proc/self/setgroups
         # to deny, in which case even a redundant setgroups([]) would fail.
         os.setgroups([])
-        libc = ctypes.CDLL(None, use_errno=True)
         for name in ("user", "mnt"):
             namespace_fds.append(os.open(
                 f"/proc/{target_pid}/ns/{name}", os.O_RDONLY | os.O_CLOEXEC))
-        if libc.setns(namespace_fds[0], 0) != 0:
+        if _LIBC.setns(namespace_fds[0], 0) != 0:
             raise ObserverError("cannot enter actual workspace user namespace")
-        if libc.setns(namespace_fds[1], 0) != 0:
+        if _LIBC.setns(namespace_fds[1], 0) != 0:
             raise ObserverError("cannot enter actual workspace mount namespace")
         for fd in namespace_fds:
             os.close(fd)

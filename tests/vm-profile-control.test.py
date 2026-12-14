@@ -1349,7 +1349,7 @@ server.close()
         for required in (
                 'os.open(f"{peer_pid}/status"', "dir_fd=proc_fd_dir",
                 "kill(peer_pid, 0)", "error.errno != errno.EPERM",
-                "libc.setns(namespace_fds[0], 0)", 'for name in ("user", "mnt")'):
+                "_LIBC.setns(namespace_fds[0], 0)", 'for name in ("user", "mnt")'):
             self.assertIn(required, observer_source)
         instance = CONTROL._instance("dev", 1000, "a" * 40)
         self.assertEqual(len(CI_PROFILE.profile_private_artifacts(instance)), 14)

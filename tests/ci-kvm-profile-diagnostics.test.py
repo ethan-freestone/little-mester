@@ -262,6 +262,39 @@ class ProfileObserverPidNamespaceTests(unittest.TestCase):
         self.assertIn(context["observer_cap_sys_ptrace"], (True, False, None))
 
 
+class ProfileObserverConfinedCapabilityTests(unittest.TestCase):
+    def test_real_capability_drop_after_empty_root_chroot(self):
+        if os.geteuid() != 0:
+            self.skipTest("requires root CAP_SYS_CHROOT and CAP_SETPCAP for a real chroot/drop")
+        helper = ROOT / "tests/ci-kvm-profile-observer-confined-child.py"
+        observer = ROOT / "tests/ci-kvm-profile-observer.py"
+        with tempfile.TemporaryDirectory(prefix="profile-observer-empty-root-") as raw:
+            empty_root = pathlib.Path(raw)
+            self.assertEqual(list(empty_root.iterdir()), [])
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-I", str(helper), str(observer), str(empty_root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                close_fds=True,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+            try:
+                stdout, stderr = process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=5)
+                self.fail("empty-root observer child timed out and was terminated")
+
+            self.assertIsNotNone(process.returncode, "subprocess was not reaped by communicate")
+            self.assertEqual(process.returncode, 0, stderr.decode("utf-8", "replace"))
+            evidence = json.loads(stdout)
+            self.assertEqual(evidence["chroot_empty"], True)
+            self.assertEqual(evidence["effective"], OBSERVER._OBSERVER_CAPABILITY_MASK)
+            self.assertEqual(evidence["permitted"], OBSERVER._OBSERVER_CAPABILITY_MASK)
+            self.assertEqual(evidence["inheritable"], 0)
+            self.assertGreater(evidence["bounding_supported"], 0)
+            self.assertEqual(evidence["no_new_privs"], 1)
+            self.assertEqual(evidence["nonstdio_fds"], [])
+
+
 class ProfileProcCandidateAttributionTests(unittest.TestCase):
     @staticmethod
     def _fixture_proc_root(root: pathlib.Path, descriptors: list[int]) -> pathlib.Path:
@@ -492,7 +525,7 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
               mock.patch.object(observer.os, "fchdir"),
               mock.patch.object(observer.os, "chroot"),
               mock.patch.object(observer.os, "chdir"),
-              mock.patch.object(observer.ctypes, "CDLL", return_value=FakeLibc()),
+              mock.patch.object(observer, "_LIBC", FakeLibc()),
               mock.patch.object(observer, "_numeric_entries", side_effect=numeric_entries),
               mock.patch.object(observer, "_assess_process_fd_directory",
                                 return_value={"outcome": "accepted", "view": {}}),
@@ -4710,7 +4743,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
             instance = SimpleNamespace(owner_uid=os.getuid())
             captured = []
 
-            def capture_workspace_write(_instance, command):
+            def capture_workspace_write(_instance, command, **_kwargs):
                 captured.append(command)
                 guest_output = workspace / ".profile-guest-fixture"
                 guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
@@ -4734,14 +4767,16 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
             with (mock.patch.object(PROFILE, "profile_workspace_secondary_gid",
                                     return_value=(1002, 1001)),
                   mock.patch.object(PROFILE, "profile_guest_ssh",
-                                    side_effect=lambda _instance, command: captured.append(command))):
+                                    side_effect=lambda _instance, command, **_kwargs:
+                                    captured.append(command))):
                 PROFILE.verify_profile_workspace_secondary_gid_readback(instance, expected)
             self._compile_command(captured.pop(), "workspace-secondary-gid-readback")
 
             path = workspace / ".profile-guest-fixture"
             path.write_text("guest-workspace-" + expected, encoding="ascii")
             with (mock.patch.object(PROFILE, "profile_guest_ssh",
-                                    side_effect=lambda _instance, command: captured.append(command)),
+                                    side_effect=lambda _instance, command, **_kwargs:
+                                    captured.append(command)),
                   mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid_readback")):
                 PROFILE.verify_profile_workspace_readback(instance, path, expected)
             self._compile_command(captured.pop(), "workspace-fixture-readback")
@@ -4754,8 +4789,8 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
         ))
         with mock.patch.object(
                 PROFILE, "profile_guest_ssh",
-                side_effect=lambda _instance, command: (commands.append(command),
-                                                        next(responses))[1]):
+                side_effect=lambda _instance, command, **_kwargs: (
+                    commands.append(command), next(responses))[1]):
             self.assertEqual(PROFILE.profile_metrics_identity(SimpleNamespace()),
                              ("a" * 32, 1))
             self.assertEqual(PROFILE.profile_metrics_history(SimpleNamespace()), [{}])
@@ -4777,6 +4812,112 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
         compile(script, "<profile-workspace-unit-only-preparation>", "exec")
         self.assertIn("control._prepare_profile_workspace(", script)
         self.assertIn('sys.argv[6] not in ("true","false")', script)
+
+
+class ProfileGuestSshAdapterTests(unittest.TestCase):
+    @staticmethod
+    def make_public_shell_fixture(directory: pathlib.Path, profile_name: str) -> pathlib.Path:
+        lab = directory / "lab"
+        lab.write_text(
+            "#!/bin/sh\n"
+            "[ \"$#\" -eq 4 ] || exit 91\n"
+            "[ \"$1\" = vm ] || exit 92\n"
+            "[ \"$2\" = profile ] || exit 93\n"
+            "[ \"$3\" = ssh ] || exit 94\n"
+            f"[ \"$4\" = {profile_name} ] || exit 95\n"
+            "exec /bin/bash --noprofile --norc -i\n",
+            encoding="ascii")
+        lab.chmod(0o700)
+        return lab
+
+    def assert_child_reaped(self, pid: int) -> None:
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+    def test_actual_public_pty_adapter_frames_status_and_reaps_failures(self):
+        if os.getuid() == 0 or os.geteuid() == 0:
+            self.skipTest("run this adapter regression as the non-root enrolled owner")
+        profile_name = "pty-fixture"
+        instance = SimpleNamespace(name=profile_name, owner_uid=os.getuid())
+        with tempfile.TemporaryDirectory(prefix="profile-ssh-pty-fixture-") as raw:
+            root = pathlib.Path(raw)
+            self.make_public_shell_fixture(root, profile_name)
+            original_fork = PROFILE.pty.fork
+            child_pids = []
+
+            def tracked_fork():
+                child_pid, master = original_fork()
+                if child_pid > 0:
+                    child_pids.append(child_pid)
+                return child_pid, master
+
+            with (mock.patch.object(PROFILE, "REPO", root),
+                  mock.patch.object(
+                      PROFILE.CONTROL, "_system_vm",
+                      side_effect=AssertionError("root lifecycle access is forbidden")) as system_vm,
+                  mock.patch.object(PROFILE.pty, "fork", side_effect=tracked_fork)):
+                output = PROFILE.profile_guest_ssh(
+                    instance, "printf 'framed-guest-output\\n'",
+                    phase="profile_guest_test_frame")
+                self.assertEqual(output, b"framed-guest-output\n")
+                self.assert_child_reaped(child_pids[-1])
+
+                multiline_script = (
+                    "print('first-multiline-line')\n"
+                    "print('second-multiline-line')")
+                output = PROFILE.profile_guest_ssh(
+                    instance, "python3 -I -c " + shlex.quote(multiline_script),
+                    phase="profile_guest_test_multiline")
+                self.assertEqual(output,
+                                 b"first-multiline-line\nsecond-multiline-line\n")
+                self.assert_child_reaped(child_pids[-1])
+
+                original_select = PROFILE.select.select
+                delay_first_read = [True]
+
+                def delayed_first_read(readers, writers, errors, timeout):
+                    if delay_first_read[0]:
+                        delay_first_read[0] = False
+                        time.sleep(0.15)
+                    return original_select(readers, writers, errors, timeout)
+
+                with mock.patch.object(PROFILE.select, "select",
+                                       side_effect=delayed_first_read):
+                    output = PROFILE.profile_guest_ssh(
+                        instance, "printf '%08000d' 1",
+                        phase="profile_guest_test_buffered_output")
+                self.assertEqual(output, b"0" * 7999 + b"1")
+                self.assert_child_reaped(child_pids[-1])
+
+                with self.assertRaisesRegex(RuntimeError, r"guest command failed \(7\)") as failed:
+                    PROFILE.profile_guest_ssh(
+                        instance, "printf 'nonzero-guest-output\\n'; sh -c 'exit 7'",
+                        phase="profile_guest_test_nonzero")
+                self.assertIn("nonzero-guest-output", str(failed.exception))
+                self.assert_child_reaped(child_pids[-1])
+
+                with self.assertRaisesRegex(RuntimeError, "exceeded 0.3s"):
+                    PROFILE.profile_guest_ssh(
+                        instance, "sleep 5", phase="profile_guest_test_timeout", timeout=0.3)
+                self.assert_child_reaped(child_pids[-1])
+                system_vm.assert_not_called()
+
+    def test_metrics_guest_failure_records_phase_after_status_passes(self):
+        instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
+        with (mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "preflight"),
+              mock.patch.object(PROFILE.SINGLETON_CI, "run",
+                                return_value=subprocess.CompletedProcess([], 0))):
+            PROFILE.run([str(ROOT / "lab"), "vm", "profile", "status", "ci-profile"],
+                        stage=PROFILE.Stage.PROFILE_STATUS)
+            self.assertEqual(PROFILE.PROFILE_QUALIFICATION_PHASE, "profile_status")
+            with (mock.patch.object(PROFILE.pty, "fork",
+                                    side_effect=RuntimeError("PTY fixture failed")),
+                  self.assertRaisesRegex(RuntimeError, "PTY fixture failed") as failure):
+                PROFILE.profile_metrics_identity(instance)
+            snapshot = PROFILE.capture_qualification_failure_snapshot(
+                "guest-metrics", failure.exception)
+            self.assertEqual(snapshot["phase"], "profile_guest_metrics_identity")
+
 
 if __name__ == "__main__":
     unittest.main()
