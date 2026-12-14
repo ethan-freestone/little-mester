@@ -2923,16 +2923,28 @@ def _ensure_workspace_runtime_dir(instance) -> None:
     path = instance.workspace_runtime
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
     owner = pwd.getpwuid(instance.owner_uid)
+    try:
+        vm = pwd.getpwnam(instance.vm_user)
+    except (AttributeError, KeyError) as error:
+        raise Refused("profile VM account is unavailable for workspace socket access") from error
+    if (vm.pw_uid != instance.vm_uid or vm.pw_gid != instance.vm_gid
+            or vm.pw_uid == 0):
+        raise Refused("profile VM account differs from its protected workspace identity")
     wanted = (0, control_gid, 0o750)
     legacy = (owner.pw_uid, instance.vm_gid, 0o2710)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         _mkdir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        _safe_root_dir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        _ensure_profile_vm_socket_traverse(path, vm_uid=vm.pw_uid,
+                                           control_gid=control_gid)
         return
     observed = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
     if observed == wanted:
         _safe_root_dir(path, uid=wanted[0], gid=wanted[1], mode=wanted[2])
+        _ensure_profile_vm_socket_traverse(path, vm_uid=vm.pw_uid,
+                                           control_gid=control_gid)
         return
     if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or observed != legacy):
@@ -2958,6 +2970,79 @@ def _ensure_workspace_runtime_dir(instance) -> None:
                 or (verified.st_uid, verified.st_gid, stat.S_IMODE(verified.st_mode)) != wanted
                 or (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode)) != wanted):
             raise Refused("profile workspace runtime directory migration did not verify")
+    finally:
+        os.close(fd)
+    _ensure_profile_vm_socket_traverse(path, vm_uid=vm.pw_uid,
+                                       control_gid=control_gid)
+
+
+def _profile_vm_socket_traverse_acl(vm_uid: int) -> bytes:
+    """Return the exact POSIX ACL granting one VM UID search-only access."""
+    if type(vm_uid) is not int or not 0 < vm_uid < 2**32 - 1:
+        raise Refused("profile VM UID is invalid for workspace socket access")
+    undefined = 0xFFFFFFFF
+    entries = (
+        (0x01, 0x07, undefined),  # ACL_USER_OBJ: root retains directory control.
+        (0x02, 0x01, vm_uid),     # ACL_USER: the fixed VM may search, not list/write.
+        (0x04, 0x05, undefined),  # ACL_GROUP_OBJ: preserve lm-vm-control access.
+        (0x10, 0x05, undefined),  # ACL_MASK: retain the existing group-class mode 0750.
+        (0x20, 0x00, undefined),  # ACL_OTHER: no access.
+    )
+    return struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, permissions, identifier)
+        for tag, permissions, identifier in entries)
+
+
+def _ensure_profile_vm_socket_traverse(path: pathlib.Path, *, vm_uid: int,
+                                       control_gid: int) -> None:
+    """Grant only the fixed VM UID search access without changing mode/owner."""
+    access_acl = "system.posix_acl_access"
+    default_acl = "system.posix_acl_default"
+    expected_acl = _profile_vm_socket_traverse_acl(vm_uid)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile workspace runtime directory cannot be opened for ACL setup") from error
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISDIR(before.st_mode) or before.st_uid != 0
+                or before.st_gid != control_gid or stat.S_IMODE(before.st_mode) != 0o750):
+            raise Refused("profile workspace runtime directory changed before ACL setup")
+
+        def read_acl(name: str) -> bytes | None:
+            try:
+                return os.getxattr(fd, name)
+            except OSError as error:
+                if error.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                    return None
+                raise Refused(
+                    f"profile workspace runtime {name.removeprefix('system.posix_acl_')} ACL "
+                    f"cannot be inspected (errno={error.errno})") from error
+
+        if read_acl(default_acl) is not None:
+            raise Refused("profile workspace runtime directory has an unexpected default ACL")
+        observed_acl = read_acl(access_acl)
+        if observed_acl is None:
+            try:
+                os.setxattr(fd, access_acl, expected_acl)
+            except OSError as error:
+                raise Refused(
+                    f"profile workspace runtime directory cannot grant scoped VM search "
+                    f"access (errno={error.errno})") from error
+        elif observed_acl != expected_acl:
+            raise Refused("profile workspace runtime directory has an unexpected access ACL")
+
+        after = os.fstat(fd)
+        current = os.lstat(path)
+        if ((after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+                or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+                or not stat.S_ISDIR(after.st_mode) or not stat.S_ISDIR(current.st_mode)
+                or (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode))
+                != (0, control_gid, 0o750)
+                or (current.st_uid, current.st_gid, stat.S_IMODE(current.st_mode))
+                != (0, control_gid, 0o750)
+                or read_acl(access_acl) != expected_acl or read_acl(default_acl) is not None):
+            raise Refused("profile workspace runtime directory ACL or metadata did not verify")
     finally:
         os.close(fd)
 

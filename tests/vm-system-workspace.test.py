@@ -2981,6 +2981,30 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertIn("type=socket,mode=0600", message)
         self.assertIn(f"uid={os.geteuid()},gid={os.getegid()}", message)
 
+    def test_profile_socket_access_refusal_names_path_traversal_errno(self):
+        runtime = pathlib.Path("/run/profile/workspace")
+        socket_path = runtime / "virtiofs.sock"
+        denied = PermissionError(errno.EACCES, "Permission denied")
+        with mock.patch.object(workspace.os, "lstat", side_effect=denied):
+            with self.assertRaisesRegex(
+                    workspace.Refused,
+                    r"profile workspace virtiofs socket path traversal is denied \(errno=13\)"):
+                workspace.verify_profile_service_socket(
+                    runtime, socket_path, owner_uid=123, vm_gid=456)
+
+    def test_socket_permission_normalizer_names_path_traversal_errno(self):
+        runtime = pathlib.Path("/run/profile/workspace")
+        socket_path = runtime / "virtiofs.sock"
+        denied = PermissionError(errno.EACCES, "Permission denied")
+        with (mock.patch.object(workspace.os, "geteuid", return_value=123),
+              mock.patch.object(workspace.os, "getegid", return_value=456),
+              mock.patch.object(workspace.os, "lstat", side_effect=denied)):
+            with self.assertRaisesRegex(
+                    workspace.Refused,
+                    r"profile virtiofs socket path traversal is denied \(errno=13\)"):
+                workspace.fix_profile_socket_permissions(
+                    runtime, socket_path, uid=123, gid=456)
+
     def test_profile_socket_readiness_normalizes_virtiofsd_0700_socket(self):
         with tempfile.TemporaryDirectory(prefix="profile-socket-normalize-") as temp:
             runtime = pathlib.Path(temp)

@@ -680,8 +680,13 @@ def _verify_workspace_share(instance=INSTANCE) -> None:
             workspace.verify_profile_service_socket(
                 instance.workspace_runtime, instance.workspace_socket,
                 owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
-    except (OSError, workspace.Refused) as error:
-        raise Refused("host workspace share is not ready") from error
+    except workspace.Refused as error:
+        raise Refused(f"host workspace share is not ready: {error}") from error
+    except OSError as error:
+        number = error.errno if type(error.errno) is int and 0 < error.errno <= 4095 else 0
+        raise Refused(
+            f"host workspace share is not ready: workspace path inspection failed "
+            f"(errno={number})") from error
 
 
 def exec_metrics(instance=INSTANCE, *, lock_fd: int | None = None) -> None:

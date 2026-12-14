@@ -446,6 +446,65 @@ class ProfileProcCandidateAttributionTests(unittest.TestCase):
             self.assertEqual(evidence["process_probe_status"], "not_run")
             self.assertIsNone(evidence["process_probe"])
 
+    def test_observer_clears_groups_before_user_namespace_can_deny_setgroups(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        request = {
+            "target_pid": 123, "peer_pid": 456,
+            "runtime_identity": [1, 2], "host_identity": [3, 4],
+            "control_identities": [[5, 6], [7, 8], [9, 10], [11, 12]],
+        }
+        fds = {
+            "/proc/123/root": 100,
+            "/proc/123/fd/7": 101,
+            "/proc/123/ns/user": 102,
+            "/proc/123/ns/mnt": 103,
+        }
+        entered_user_namespace = {"value": False}
+        events = []
+
+        def clear_groups(groups):
+            events.append("setgroups")
+            if entered_user_namespace["value"]:
+                raise PermissionError(errno.EPERM, "setgroups denied in user namespace")
+            self.assertEqual(groups, [])
+
+        class FakeLibc:
+            @staticmethod
+            def setns(fd, _namespace):
+                if fd == 102:
+                    events.append("setns:user")
+                    entered_user_namespace["value"] = True
+                else:
+                    events.append("setns:mount")
+                return 0
+
+        def open_path(path, *_args, **_kwargs):
+            return fds[path]
+
+        def numeric_entries(path, **_kwargs):
+            return [7] if path == "/proc/123/fd" else [0, 1, 2]
+
+        with (mock.patch.object(observer.os, "open", side_effect=open_path),
+              mock.patch.object(observer.os, "close"),
+              mock.patch.object(observer.os, "setgroups", side_effect=clear_groups),
+              mock.patch.object(observer.os, "setresgid"),
+              mock.patch.object(observer.os, "setresuid"),
+              mock.patch.object(observer.os, "fchdir"),
+              mock.patch.object(observer.os, "chroot"),
+              mock.patch.object(observer.os, "chdir"),
+              mock.patch.object(observer.ctypes, "CDLL", return_value=FakeLibc()),
+              mock.patch.object(observer, "_numeric_entries", side_effect=numeric_entries),
+              mock.patch.object(observer, "_assess_process_fd_directory",
+                                return_value={"outcome": "accepted", "view": {}}),
+              mock.patch.object(observer, "_proc_observation_from_candidates",
+                                return_value={"status": "accepted"}),
+              mock.patch.object(observer, "_drop_observer_capabilities"),
+              mock.patch.object(observer, "workspace_process_probe", return_value={})):
+            evidence = observer.observe_workspace_process_namespace(request)
+
+        self.assertEqual(events, ["setgroups", "setns:user", "setns:mount"])
+        self.assertEqual(evidence["process_probe_status"], "accepted")
+
     def test_candidate_predicates_keep_table_contents_magic_links_and_opath(self):
         observer = PROFILE.PROFILE_OBSERVER
         with tempfile.TemporaryDirectory(prefix="proc-candidate-predicates-") as raw:
@@ -3655,8 +3714,9 @@ class ProfileCleanupTests(unittest.TestCase):
                 PROFILE, "_installed_profile_observer",
                 return_value=contextlib.nullcontext(observer_path)),
               mock.patch.object(
-                  PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
-                  return_value=(0, "{}\n", False)) as run):
+                  PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+                  return_value={"returncode": 0, "output": "{}\n",
+                                "truncated": False, "timed_out": False}) as run):
             self.assertEqual(PROFILE._invoke_profile_observer(request), "{}\n")
         run.assert_called_once()
         self.assertEqual(run.call_args.kwargs["timeout"], 20)
@@ -4233,7 +4293,255 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             self.assertIsNotNone(cleanup_record["duration_ms"])
 
 
+class ProfileObserverRunnerTests(unittest.TestCase):
+    def test_observer_response_limit_accepts_exact_bound_and_refuses_one_byte_over(self):
+        observer = PROFILE.PROFILE_OBSERVER
+        maximum = observer.MAX_RESPONSE_BYTES
+        empty = json.dumps({"payload": ""}, sort_keys=True, separators=(",", ":"))
+        exact = {"payload": "x" * (maximum - len(empty.encode("utf-8")) - 1)}
+        exact_output = json.dumps(exact, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(len(exact_output.encode("utf-8")) + 1, maximum)
+        over = {"payload": exact["payload"] + "x"}
+        self.assertEqual(len(json.dumps(over, sort_keys=True, separators=(",", ":"))
+                             .encode("utf-8")) + 1, maximum + 1)
+
+        accepted_stdout = io.StringIO()
+        with (mock.patch.object(observer, "_request", return_value={
+                  "operation": "process-evidence"}),
+              mock.patch.object(observer, "observe_process_evidence", return_value=exact),
+              mock.patch.object(observer.sys, "stdout", accepted_stdout),
+              mock.patch.object(observer.sys, "stderr", io.StringIO())):
+            self.assertEqual(observer.main(), 0)
+        self.assertEqual(len(accepted_stdout.getvalue().encode("utf-8")), maximum)
+
+        rejected_stdout = io.StringIO()
+        rejected_stderr = io.StringIO()
+        with (mock.patch.object(observer, "_request", return_value={
+                  "operation": "process-evidence"}),
+              mock.patch.object(observer, "observe_process_evidence", return_value=over),
+              mock.patch.object(observer.sys, "stdout", rejected_stdout),
+              mock.patch.object(observer.sys, "stderr", rejected_stderr)):
+            self.assertEqual(observer.main(), 1)
+        self.assertEqual(rejected_stdout.getvalue(), "")
+        self.assertIn("observer evidence exceeds its fixed output bound",
+                      rejected_stderr.getvalue())
+
+    def test_observer_failure_output_reaches_bounded_final_artifact(self):
+        observer_path = pathlib.Path("/run/lm-ci-profile-observer-test.py")
+        merged = "observer stdout evidence\nobserver stderr refusal\n"
+        failure = None
+        command_result = None
+
+        with tempfile.TemporaryDirectory(prefix="profile-observer-command-report-") as temp, \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temp}), \
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None), \
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", None), \
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", None), \
+                mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_SEQUENCE", 0), \
+                mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_ATTEMPT_COMMAND_SEQUENCE", 0), \
+                mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_ATTEMPT_UNIT",
+                                  "little-mester-profile-ci-profile-workspace.service"), \
+                mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE",
+                                  "profile_process_observer"), \
+                mock.patch.object(PROFILE, "_installed_profile_observer",
+                                  return_value=contextlib.nullcontext(observer_path)), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+                                  return_value={"returncode": 23, "output": merged,
+                                                "truncated": False, "timed_out": False}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", False), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_pre_profile_diagnostics"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                PROFILE._invoke_profile_observer({"operation": "process-evidence", "pid": 123})
+            except RuntimeError as error:
+                failure = error
+            self.assertIsNotNone(failure)
+            snapshot = PROFILE.capture_qualification_failure_snapshot(
+                "observer-invocation", failure)
+            self.assertEqual(snapshot["merged_output"], merged.rstrip().replace("\n", " "))
+            command_result = dict(PROFILE.PROFILE_LAST_COMMAND_RESULT)
+            PROFILE._attach_qualification_failure_snapshots(failure, [snapshot])
+            PROFILE.report_profile_startup_diagnostics(failure)
+            artifact = pathlib.Path(temp) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        self.assertEqual(command_result, {
+            "returncode": 23, "timeout_seconds": 20, "timed_out": False,
+            "truncated": False, "merged_output": merged,
+        })
+        for report in (output.getvalue(), artifact_text):
+            self.assertIn("failure_command_output_channel=stdout+stderr", report)
+            self.assertIn("observer stdout evidence", report)
+            self.assertIn("observer stderr refusal", report)
+            self.assertIn("last_command_output_channel=stdout+stderr", report)
+            self.assertLessEqual(len(report.encode("utf-8")), PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+
+    def test_observer_timeout_remains_distinct_from_exit_and_output_truncation(self):
+        observer_path = pathlib.Path("/run/lm-ci-profile-observer-test.py")
+        command_result = None
+        with (mock.patch.object(
+                PROFILE, "_installed_profile_observer",
+                return_value=contextlib.nullcontext(observer_path)),
+              mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command_details",
+                                return_value={"returncode": None, "output": "partial evidence",
+                                              "truncated": True, "timed_out": True}),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_STAGE", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_RESULT", None),
+              mock.patch.object(PROFILE, "PROFILE_LAST_COMMAND_SEQUENCE", 0)):
+            with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"exit=None, timeout=True, truncated=True\): partial evidence"):
+                PROFILE._invoke_profile_observer({"operation": "process-evidence", "pid": 123})
+            command_result = dict(PROFILE.PROFILE_LAST_COMMAND_RESULT)
+
+        self.assertEqual(command_result, {
+            "returncode": None, "timeout_seconds": 20, "timed_out": True,
+            "truncated": True, "merged_output": "partial evidence",
+        })
+
+
+class ProfileMainSummaryAccountingTests(unittest.TestCase):
+    def run_main(self, qualification, *, argv=("ci-kvm-profile.py",)):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        patchers = (
+            mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+            mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+            mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+            mock.patch.object(PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
+            mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "main_summary_fixture"),
+            mock.patch.object(PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
+            mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
+            mock.patch.object(PROFILE, "qualification", side_effect=qualification),
+            mock.patch.object(PROFILE, "cleanup_profile"),
+            mock.patch.object(PROFILE, "report_profile_startup_diagnostics"),
+            mock.patch.object(PROFILE, "write_profile_step_summary"),
+            mock.patch.dict(os.environ, {
+                "GITHUB_SHA": "a" * 40, "GITHUB_ACTIONS": "",
+                "GITHUB_STEP_SUMMARY": "",
+            }, clear=False),
+            mock.patch.object(sys, "argv", list(argv)),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patchers:
+                stack.enter_context(patcher)
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                result = PROFILE.main()
+                summary = PROFILE.render_profile_step_summary()
+            stages = {key: dict(value) for key, value in PROFILE.PROFILE_SUMMARY_STAGES.items()}
+            mode = PROFILE.PROFILE_JOB_MODE
+        return result, summary, stages, mode, stderr.getvalue()
+
+    def test_main_peer_install_failure_keeps_later_aggregate_stages_not_run(self):
+        def fail_during_peer_install():
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
+            with PROFILE.profile_acceptance_stage("peer_profile_install", report_timing=False):
+                raise RuntimeError("injected peer install failure")
+
+        result, summary, stages, mode, _stderr = self.run_main(fail_during_peer_install)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(mode, "named-profile")
+        self.assertEqual(stages["profile_vm_start"]["status"], "PASS")
+        self.assertEqual(stages["peer_profile_install"]["status"], "FAIL")
+        self.assertNotIn("peer_resource_check", stages)
+        self.assertNotIn("profile_functional", stages)
+        self.assertIn("Functional acceptance: **FAIL**", summary)
+        self.assertIn("| Peer profile install | functional | FAIL |", summary)
+        self.assertIn("| Initial peer-resource denial check | functional | NOT RUN |", summary)
+        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |", summary)
+        self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
+                      summary)
+
+    def test_main_untracked_post_readiness_failure_still_fails_aggregate_functional_stage(self):
+        def fail_in_untracked_functional_segment():
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
+            raise RuntimeError("injected untracked post-readiness failure")
+
+        result, summary, stages, mode, _stderr = self.run_main(
+            fail_in_untracked_functional_segment)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(mode, "named-profile")
+        self.assertEqual(stages["profile_vm_start"]["status"], "PASS")
+        self.assertEqual(stages["profile_functional"]["status"], "FAIL")
+        self.assertIn("Functional acceptance: **FAIL**", summary)
+        self.assertIn("| Named-profile functional acceptance | functional | FAIL |", summary)
+        self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
+                      summary)
+
+    def test_main_workspace_services_failure_still_drives_its_functional_headline(self):
+        def fail_workspace_services(*, service_only=False):
+            self.assertTrue(service_only)
+            PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=10)
+            with PROFILE.profile_acceptance_stage("workspace_services", report_timing=False):
+                raise RuntimeError("injected workspace-services failure")
+
+        result, summary, stages, mode, _stderr = self.run_main(
+            fail_workspace_services,
+            argv=("ci-kvm-profile.py", "--workspace-services-only"))
+
+        self.assertEqual(result, 1)
+        self.assertEqual(mode, "workspace-services-only")
+        self.assertEqual(stages["workspace_services"]["status"], "FAIL")
+        self.assertNotIn("profile_functional", stages)
+        self.assertIn("Functional acceptance: **FAIL**", summary)
+        self.assertIn("| Workspace-services functional acceptance | functional | FAIL |", summary)
+        self.assertIn("| Production VM readiness | functional | NOT RUN |", summary)
+        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |", summary)
+        self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
+                      summary)
+
+
 class ProfileNativeSummaryTests(unittest.TestCase):
+    def test_startup_failure_marks_functional_acceptance_fail_without_running_later_stages(self):
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
+            PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="socket checks passed", duration_ms=4)
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "FAIL", reason="workspace socket traversal denied",
+                duration_ms=2000)
+            rendered = PROFILE.render_profile_step_summary()
+
+        self.assertIn("Functional acceptance: **FAIL**", rendered)
+        self.assertIn("| Production VM readiness | functional | FAIL | 2.000s |", rendered)
+        self.assertIn("| Peer profile install | functional | NOT RUN |", rendered)
+        self.assertIn("| Initial peer-resource denial check | functional | NOT RUN |", rendered)
+        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |", rendered)
+        self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
+                      rendered)
+
+    def test_peer_install_and_resource_check_are_explicit_functional_milestones(self):
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM ready", duration_ms=1000)
+            PROFILE.record_profile_stage(
+                "peer_profile_install", "PASS", reason="peer ready mapping installed",
+                duration_ms=800)
+            PROFILE.record_profile_stage(
+                "peer_resource_check", "FAIL", reason="peer-private artifact was reachable",
+                duration_ms=30)
+            rendered = PROFILE.render_profile_step_summary()
+
+        self.assertIn("Functional acceptance: **FAIL**", rendered)
+        self.assertIn("| Peer profile install | functional | PASS | 0.800s |", rendered)
+        self.assertIn("| Initial peer-resource denial check | functional | FAIL | 0.030s |",
+                      rendered)
+        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |",
+                      rendered)
+
     def test_stages_use_shared_timer_and_optional_groups_without_leaking_error_text(self):
         with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
               mock.patch.dict(os.environ, {

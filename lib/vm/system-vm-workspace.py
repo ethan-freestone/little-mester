@@ -1388,7 +1388,10 @@ def verify_profile_service_socket(socket_dir: pathlib.Path, socket_path: pathlib
         info = os.lstat(socket_path)
         control_gid = grp.getgrnam("lm-vm-control").gr_gid
     except OSError as error:
-        raise Refused("profile workspace virtiofs socket is unavailable") from error
+        predicate = ("profile workspace virtiofs socket path traversal is denied"
+                     if error.errno == errno.EACCES else
+                     "profile workspace virtiofs socket path inspection failed")
+        raise Refused(f"{predicate} (errno={error.errno})") from error
     except KeyError as error:
         raise Refused("profile workspace control group is unavailable") from error
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0
@@ -3275,7 +3278,10 @@ def fix_profile_socket_permissions(socket_dir: pathlib.Path, socket_path: pathli
                     + _socket_metadata(socket_dir, socket_path))
             time.sleep(0.05)
         except OSError as error:
-            raise Refused("profile virtiofs socket is unavailable; "
+            predicate = ("profile virtiofs socket path traversal is denied"
+                         if error.errno == errno.EACCES else
+                         "profile virtiofs socket path inspection failed")
+            raise Refused(f"{predicate} (errno={error.errno}); "
                           + _socket_metadata(socket_dir, socket_path)) from error
         except KeyError as error:
             raise Refused("profile workspace control group is unavailable") from error

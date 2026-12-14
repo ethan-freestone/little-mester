@@ -3831,6 +3831,69 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertTrue(truncated)
         self.assertNotEqual(code, 0)
 
+    def test_bounded_diagnostic_details_merge_parent_and_child_streams(self):
+        child_script = (
+            "import sys; print('child stdout marker', flush=True); "
+            "print('child stderr marker', file=sys.stderr, flush=True)")
+        parent_script = (
+            "import subprocess,sys; "
+            "print('parent stdout marker', flush=True); "
+            "print('parent stderr marker', file=sys.stderr, flush=True); "
+            f"child=subprocess.Popen([sys.executable, '-c', {child_script!r}]); "
+            "raise SystemExit(child.wait())")
+        result = unit.bounded_diagnostic_command_details(
+            [sys.executable, "-c", parent_script], timeout=5)
+
+        self.assertEqual(result["returncode"], 0)
+        self.assertFalse(result["timed_out"])
+        self.assertFalse(result["truncated"])
+        for marker in ("parent stdout marker", "parent stderr marker",
+                       "child stdout marker", "child stderr marker"):
+            self.assertIn(marker, result["output"])
+        self.assertLessEqual(len(result["output"].encode("utf-8")),
+                             unit.DIAGNOSTIC_CAPTURE_LIMIT)
+
+    def test_bounded_diagnostic_details_caps_combined_multi_process_output(self):
+        child_script = (
+            "import os; os.write(1, b'x' * 100000 + b'child-output-marker' + b'x' * 400000)")
+        parent_script = (
+            "import subprocess,sys; "
+            f"child=subprocess.Popen([sys.executable, '-c', {child_script!r}]); "
+            "raise SystemExit(child.wait())")
+        result = unit.bounded_diagnostic_command_details(
+            [sys.executable, "-c", parent_script], timeout=5)
+
+        self.assertTrue(result["truncated"])
+        self.assertFalse(result["timed_out"])
+        self.assertNotEqual(result["returncode"], 0)
+        self.assertLessEqual(len(result["output"].encode("utf-8")),
+                             unit.DIAGNOSTIC_CAPTURE_LIMIT)
+        self.assertTrue(result["output"])
+
+    def test_bounded_diagnostic_timeout_preserves_merged_output_and_runner_parent(self):
+        child_script = (
+            "import sys,time; print('child-before-timeout', flush=True); "
+            "print('child-stderr-before-timeout', file=sys.stderr, flush=True); time.sleep(30)")
+        parent_script = (
+            "import subprocess,sys,time; "
+            "print('parent-before-timeout', flush=True); "
+            "print('parent-stderr-before-timeout', file=sys.stderr, flush=True); "
+            f"subprocess.Popen([sys.executable, '-c', {child_script!r}]); time.sleep(30)")
+        runner_pid = os.getpid()
+        started = time.monotonic()
+        result = unit.bounded_diagnostic_command_details(
+            [sys.executable, "-c", parent_script], timeout=0.3)
+        elapsed = time.monotonic() - started
+
+        self.assertIsNone(result["returncode"])
+        self.assertTrue(result["timed_out"])
+        self.assertTrue(result["truncated"])
+        self.assertIn("parent-before-timeout", result["output"])
+        self.assertIn("parent-stderr-before-timeout", result["output"])
+        self.assertLess(elapsed, 3)
+        self.assertEqual(os.getpid(), runner_pid)
+        os.kill(runner_pid, 0)
+
     def test_diagnostic_lock_fixture_is_exclusive_and_identity_checked(self):
         helper = unit.SYSTEM_UNIT_HELPER
         with tempfile.TemporaryDirectory(prefix="diagnostic-lock-fixture-") as temporary:

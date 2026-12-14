@@ -245,8 +245,11 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
+    "peer_profile_install": ("Peer profile install", "functional", Stage.PROFILE_INSTALL),
+    "peer_resource_check": ("Initial peer-resource denial check", "functional",
+                            Stage.PROFILE_WORKSPACE_SERVICES),
     "profile_functional": ("Named-profile functional acceptance", "functional",
-                            Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+                             Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "workspace_services": ("Workspace-services functional acceptance", "functional",
                             Stage.PROFILE_WORKSPACE_SERVICES),
     "proc_security": ("Workspace proc observer security acceptance", "security",
@@ -447,6 +450,29 @@ def _summary_status(stage: str) -> tuple[str, str, int | None]:
     return "NOT RUN", "stage not reached", None
 
 
+def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
+    """Return the earliest reached mandatory functional failure, if any."""
+    reached = (("workspace_unit", "workspace_services")
+               if PROFILE_JOB_MODE == "workspace-services-only" else
+               ("workspace_unit", "profile_vm_start", "peer_profile_install",
+                "peer_resource_check", "profile_functional"))
+    for key in reached:
+        record = PROFILE_SUMMARY_STAGES.get(key)
+        if record is not None and record.get("status") == "FAIL":
+            return ("FAIL", str(record.get("reason", "mandatory functional stage failed")),
+                    record.get("duration_ms")
+                    if type(record.get("duration_ms")) is int else None)
+    return None
+
+
+def _functional_summary_status(stage: str) -> tuple[str, str, int | None]:
+    """Promote reached mandatory functional failures without marking later work run."""
+    status = _summary_status(stage)
+    if status[0] != "NOT RUN":
+        return status
+    return _mandatory_functional_failure() or status
+
+
 def _profile_unit_role(unit: object) -> str | None:
     if not isinstance(unit, str) or PROFILE_UNIT_RE.fullmatch(unit) is None:
         return None
@@ -475,7 +501,7 @@ def render_profile_step_summary() -> str:
     """Render concise functional/security outcomes, never raw process output."""
     functional_key = ("workspace_services" if PROFILE_JOB_MODE == "workspace-services-only"
                       else "profile_functional")
-    functional, _functional_reason, _ = _summary_status(functional_key)
+    functional, _functional_reason, _ = _functional_summary_status(functional_key)
     security, _security_reason, _ = _summary_status("proc_security")
     lines = [
         "## VM workspace/profile acceptance",
@@ -754,15 +780,21 @@ def capture_qualification_failure_snapshot(label: str, error: BaseException, *,
         stage = _diagnostic_text(PROFILE_LAST_COMMAND_STAGE, limit=256) or None
         result = PROFILE_LAST_COMMAND_RESULT or {}
         result_metadata = {
-            key: result[key] for key in ("returncode", "timeout", "truncated")
+            key: result[key] for key in (
+                "returncode", "timeout", "timeout_seconds", "timed_out", "truncated")
             if key in result and (result[key] is None or type(result[key]) in (int, float, bool))
         }
         stdout_value = result.get("stdout")
         stderr_value = result.get("stderr")
+        merged_value = result.get("merged_output")
         stdout = (_diagnostic_text(stdout_value, limit=8000) or "[empty]"
                   if isinstance(stdout_value, (str, bytes)) else None)
         stderr = (_diagnostic_text(stderr_value, limit=8000) or "[empty]"
                   if isinstance(stderr_value, (str, bytes)) else None)
+        merged_output = (_diagnostic_text(merged_value, limit=8000) or "[empty]"
+                         if isinstance(merged_value, (str, bytes)) else None)
+    else:
+        merged_output = None
     selected_unit = unit if unit is not None else PROFILE_QUALIFICATION_ATTEMPT_UNIT
     if _profile_unit_role(selected_unit) is None:
         selected_unit = "unavailable"
@@ -778,6 +810,7 @@ def capture_qualification_failure_snapshot(label: str, error: BaseException, *,
         "result": result_metadata,
         "stdout": stdout,
         "stderr": stderr,
+        "merged_output": merged_output,
     }
 
 
@@ -1790,18 +1823,24 @@ def probe_service_namespace(instance, role: str, target_instance,
     payload = json.dumps({"targets": targets, "workspace_marker": marker,
                           "shared_runtime": runtime},
                          sort_keys=True, separators=(",", ":"))
-    result = run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
-                  _PROFILE_NAMESPACE_PROBE, str(pid), str(service.pw_uid),
-                   str(service.pw_gid), payload, role], timeout=20, capture_diagnostics=True)
-    try:
-        evidence = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"profile {role} namespace probe evidence is malformed") from error
-    require(type(evidence) is dict
-            and evidence.get("denied") == [row["label"] for row in targets]
-            and evidence.get("workspace_marker") == ("own-only" if marker else None)
-            and evidence.get("shared_runtime") == ("read-only" if runtime else None),
-            f"profile {role} namespace did not deny all peer-private artifacts")
+    peer_check_context = (
+        profile_acceptance_stage("peer_resource_check", report_timing=False)
+        if "peer_resource_check" not in PROFILE_SUMMARY_STAGES else contextlib.nullcontext())
+    with peer_check_context:
+        result = run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                      _PROFILE_NAMESPACE_PROBE, str(pid), str(service.pw_uid),
+                       str(service.pw_gid), payload, role], timeout=20,
+                      capture_diagnostics=True)
+        try:
+            evidence = json.loads(result.stdout)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                f"profile {role} namespace probe evidence is malformed") from error
+        require(type(evidence) is dict
+                and evidence.get("denied") == [row["label"] for row in targets]
+                and evidence.get("workspace_marker") == ("own-only" if marker else None)
+                and evidence.get("shared_runtime") == ("read-only" if runtime else None),
+                f"profile {role} namespace did not deny all peer-private artifacts")
     if workspace_marker is not None:
         require(role == "workspace" and peer_pid is not None and peer_pid > 1,
                 "same-owner process probe requires the live workspace service")
@@ -2038,16 +2077,40 @@ def _installed_profile_observer():
 
 
 def _invoke_profile_observer(request: dict[str, object], *, timeout: int = 20) -> str:
+    global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
+    global PROFILE_LAST_COMMAND_SEQUENCE
     payload = json.dumps(request, sort_keys=True, separators=(",", ":")).encode("utf-8")
     require(len(payload) <= 4096, "profile observer request exceeds its fixed bound")
     with _installed_profile_observer() as observer:
-        return_code, output, truncated = SINGLETON_CI.bounded_diagnostic_command(
-            ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", str(observer)],
-            input_data=payload, timeout=timeout)
-    if return_code or truncated:
+        argv = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", str(observer)]
+        PROFILE_LAST_COMMAND_SEQUENCE += 1
+        PROFILE_LAST_COMMAND = list(argv)
+        PROFILE_LAST_COMMAND_STAGE = "profile_process_observer"
+        PROFILE_LAST_COMMAND_RESULT = None
+        try:
+            result = SINGLETON_CI.bounded_diagnostic_command_details(
+                argv, input_data=payload, timeout=timeout)
+        except BaseException:
+            PROFILE_LAST_COMMAND_RESULT = {
+                "returncode": None, "timeout_seconds": timeout,
+                "timed_out": False, "truncated": False,
+                "merged_output": "[runner raised before returning bounded output]",
+            }
+            raise
+    return_code = result["returncode"]
+    output = result["output"]
+    truncated = result["truncated"]
+    timed_out = result["timed_out"]
+    PROFILE_LAST_COMMAND_RESULT = {
+        "returncode": return_code, "timeout_seconds": timeout,
+        "timed_out": timed_out, "truncated": truncated,
+        "merged_output": output,
+    }
+    if return_code or truncated or timed_out:
         detail = SINGLETON_CI.sanitize_diagnostic_output(output)[-1000:]
         raise RuntimeError("fixed profile observer failed "
-                           f"(exit={return_code}, truncated={truncated}): {detail}")
+                           f"(exit={return_code}, timeout={timed_out}, "
+                           f"truncated={truncated}): {detail}")
     return output
 
 
@@ -2855,7 +2918,7 @@ with contextlib.ExitStack() as leases:
 
 
 def append_last_command_diagnostics(lines: list[str]) -> None:
-    """Preserve bounded argv, exit status, and separate streams for the last command."""
+    """Preserve bounded argv, result metadata, and captured command output."""
     if PROFILE_LAST_COMMAND is None:
         lines.append("last_command=not-recorded")
     else:
@@ -2868,7 +2931,8 @@ def append_last_command_diagnostics(lines: list[str]) -> None:
         else:
             lines.append("last_command_result=" + json.dumps(
                 {key: value for key, value in result.items()
-                 if key not in ("stdout", "stderr")}, sort_keys=True, separators=(",", ":")))
+                 if key not in ("stdout", "stderr", "merged_output")},
+                sort_keys=True, separators=(",", ":")))
             for stream in ("stdout", "stderr"):
                 value = result.get(stream)
                 if isinstance(value, str):
@@ -2876,8 +2940,19 @@ def append_last_command_diagnostics(lines: list[str]) -> None:
                     lines.append(f"last_command_{stream}_begin")
                     lines.append(safe[-8000:] if safe else "[empty]")
                     lines.append(f"last_command_{stream}_end")
-                else:
+                elif not isinstance(result.get("merged_output"), str):
                     lines.append(f"last_command_{stream}=[streamed to Actions log; not captured]")
+            merged_output = result.get("merged_output")
+            if isinstance(merged_output, str):
+                safe = SINGLETON_CI.sanitize_diagnostic_output(merged_output)
+                lines.append("last_command_output_channel=stdout+stderr")
+                lines.append("last_command_output_begin")
+                lines.append(safe[-8000:] if safe else "[empty]")
+                lines.append("last_command_output_end")
+            if not isinstance(result.get("stdout"), str) and not isinstance(
+                    result.get("stderr"), str) and not isinstance(merged_output, str):
+                lines.append("last_command_stdout=[streamed to Actions log; not captured]")
+                lines.append("last_command_stderr=[streamed to Actions log; not captured]")
 
 
 def append_qualification_failure_diagnostics(
@@ -2916,8 +2991,14 @@ def append_qualification_failure_diagnostics(
                 lines.append(f"failure_command_{stream}_begin")
                 lines.append(_diagnostic_text(value, limit=8000) or "[empty]")
                 lines.append(f"failure_command_{stream}_end")
-            else:
+            elif not isinstance(snapshot.get("merged_output"), str):
                 lines.append(f"failure_command_{stream}=not-captured")
+        merged_output = snapshot.get("merged_output")
+        if isinstance(merged_output, str):
+            lines.append("failure_command_output_channel=stdout+stderr")
+            lines.append("failure_command_output_begin")
+            lines.append(_diagnostic_text(merged_output, limit=8000) or "[empty]")
+            lines.append("failure_command_output_end")
         cleanup_result = snapshot.get("cleanup_result")
         if isinstance(cleanup_result, str):
             lines.append(f"candidate_cleanup_result={_diagnostic_text(cleanup_result, limit=32)}")
@@ -4624,9 +4705,11 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
     global PROFILE_QUALIFICATION_PHASE, PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
     owner_uid = os.getuid()
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_peer_install"
-    run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
-         "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env, capture_diagnostics=True)
-    _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
+    with profile_acceptance_stage("peer_profile_install", report_timing=False):
+        run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
+             "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+            capture_diagnostics=True)
+        _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
     peer_workspace = pathlib.Path(tempfile.mkdtemp(
         prefix="lm-profile-peer-workspace-", dir=os.environ.get("RUNNER_TEMP")))
     prepare_profile_workspace_for_unit_only(peer, peer_workspace, REPO)
@@ -5193,15 +5276,16 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 and stat.S_IMODE(peer_workspace_info.st_mode) == 0o700,
                 "peer workspace fixture has unsafe ownership or mode")
         PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_install"
-        timed_run(Stage.PROFILE_INSTALL,
-                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
-                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
-                  capture_diagnostics=True)
-        _peer_mapping, peer_instance = load_qualification_instance(
-            PROFILE_PEER_NAME, owner_uid, sha)
-        require(_peer_mapping.get("state") == "ready"
-                and _peer_mapping.get("transaction") is None,
-                "peer profile install did not publish a ready pinned mapping")
+        with profile_acceptance_stage("peer_profile_install", report_timing=False):
+            timed_run(Stage.PROFILE_INSTALL,
+                      [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
+                       "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+                      capture_diagnostics=True)
+            _peer_mapping, peer_instance = load_qualification_instance(
+                PROFILE_PEER_NAME, owner_uid, sha)
+            require(_peer_mapping.get("state") == "ready"
+                    and _peer_mapping.get("transaction") is None,
+                    "peer profile install did not publish a ready pinned mapping")
         PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_start"
         peer_startup_timer = STAGE_REPORTING.StageTimer()
         with peer_startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
@@ -5350,7 +5434,8 @@ def main() -> int:
         exit_status = 1
         if (PROFILE_JOB_MODE == "named-profile"
                 and PROFILE_SUMMARY_STAGES.get("profile_vm_start", {}).get("status") == "PASS"
-                and "profile_functional" not in PROFILE_SUMMARY_STAGES):
+                and "profile_functional" not in PROFILE_SUMMARY_STAGES
+                and _mandatory_functional_failure() is None):
             record_profile_stage(
                 "profile_functional", "FAIL",
                 reason=f"{type(error).__name__} during {PROFILE_QUALIFICATION_PHASE}")

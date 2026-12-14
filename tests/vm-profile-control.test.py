@@ -1374,7 +1374,7 @@ server.close()
             profile = root / "dev"
             qmp = profile / "vm"
             instance = SimpleNamespace(
-                name="dev", owner_uid=owner.pw_uid, vm_gid=900,
+                name="dev", owner_uid=owner.pw_uid, vm_uid=901, vm_gid=900,
                 vm_user="lm-vm-dev", proxy_user="lm-vm-dev-proxy",
                 qmp_runtime=qmp, proxy_runtime=profile / "proxy",
                 workspace_runtime=profile / "workspace")
@@ -1394,9 +1394,12 @@ server.close()
                 return os.lstat(path)
 
             with (mock.patch.object(CONTROL, "RUNTIME_ROOT", root),
+                  mock.patch.object(CONTROL.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=55)),
                   mock.patch.object(CONTROL, "_profile_readiness_runtime",
                                     return_value=pathlib.Path(temporary) / "readiness"),
                   mock.patch.object(CONTROL, "_mkdir", side_effect=create_runtime_path),
+                  mock.patch.object(CONTROL, "_ensure_profile_vm_socket_traverse") as acl,
                   mock.patch.object(CONTROL, "_safe_root_dir", side_effect=validate_runtime_path),
                   mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service),
                   mock.patch.object(CONTROL, "time") as clock):
@@ -1404,6 +1407,8 @@ server.close()
                 CONTROL._ensure_runtime_dirs(instance)
             self.assertEqual(len(validation_calls), 2)
             clock.sleep.assert_called_once_with(0.01)
+            acl.assert_called_once_with(
+                instance.workspace_runtime, vm_uid=service.pw_uid, control_gid=55)
             self.assertTrue(qmp.is_dir())
 
     def test_workspace_runtime_directory_migrates_legacy_identity_without_replacing_contents(self):
@@ -1417,7 +1422,8 @@ server.close()
             sentinel.write_text("preserve", encoding="ascii")
             before = os.lstat(runtime)
             instance = SimpleNamespace(
-                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid, workspace_runtime=runtime)
+                owner_uid=owner.pw_uid, vm_uid=owner.pw_uid + 1,
+                vm_gid=owner.pw_gid, vm_user="lm-vm-dev", workspace_runtime=runtime)
             migration = {"complete": False}
             real_lstat = os.lstat
             real_fstat = os.fstat
@@ -1449,11 +1455,14 @@ server.close()
                 self.assertEqual((uid, gid, mode), (0, 0, 0o711))
                 return real_lstat(path)
 
+            service = SimpleNamespace(pw_uid=instance.vm_uid, pw_gid=instance.vm_gid)
             with (mock.patch.object(CONTROL.grp, "getgrnam",
                                     return_value=SimpleNamespace(gr_gid=control_gid)),
+                  mock.patch.object(CONTROL.pwd, "getpwnam", return_value=service),
                   mock.patch.object(CONTROL.os, "lstat", side_effect=lstat),
                   mock.patch.object(CONTROL.os, "fstat", side_effect=fstat),
                   mock.patch.object(CONTROL.os, "fchown", side_effect=chown) as chown_call,
+                  mock.patch.object(CONTROL, "_ensure_profile_vm_socket_traverse") as acl,
                   mock.patch.object(CONTROL, "_safe_root_dir", side_effect=safe_parent)):
                 CONTROL._ensure_workspace_runtime_dir(instance)
 
@@ -1461,6 +1470,8 @@ server.close()
             self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
                              (before.st_dev, before.st_ino))
             self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o750)
+            acl.assert_called_once_with(runtime, vm_uid=service.pw_uid,
+                                        control_gid=control_gid)
             self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
 
     def test_workspace_runtime_directory_refuses_unknown_identity_without_mutation(self):
@@ -1471,16 +1482,171 @@ server.close()
             sentinel = runtime / "retained-evidence"
             sentinel.write_text("preserve", encoding="ascii")
             instance = SimpleNamespace(
-                owner_uid=owner.pw_uid, vm_gid=owner.pw_gid + 1,
-                workspace_runtime=runtime)
+                owner_uid=owner.pw_uid, vm_uid=owner.pw_uid + 1,
+                vm_gid=owner.pw_gid + 1, vm_user="lm-vm-dev", workspace_runtime=runtime)
             with (mock.patch.object(CONTROL.grp, "getgrnam",
                                     return_value=SimpleNamespace(gr_gid=55)),
+                  mock.patch.object(CONTROL.pwd, "getpwnam",
+                                    return_value=SimpleNamespace(
+                                        pw_uid=instance.vm_uid, pw_gid=instance.vm_gid)),
                   mock.patch.object(CONTROL.os, "fchown") as chown):
                 with self.assertRaisesRegex(CONTROL.Refused, "unsafe identity or mode"):
                     CONTROL._ensure_workspace_runtime_dir(instance)
             chown.assert_not_called()
             self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
             self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o700)
+
+    def test_qemu_workspace_refusal_preserves_profile_socket_path_predicate(self):
+        instance = SimpleNamespace(
+            kind="profile", workspace_runtime=pathlib.Path("/run/profile/workspace"),
+            workspace_socket=pathlib.Path("/run/profile/workspace/virtiofs.sock"),
+            owner_uid=123, vm_gid=456)
+        denied = PermissionError(CONTROL.errno.EACCES, "Permission denied")
+        with mock.patch.object(SYSTEM_WORKSPACE.os, "lstat", side_effect=denied):
+            with self.assertRaisesRegex(
+                    SYSTEM_VM.Refused,
+                    r"host workspace share is not ready: profile workspace virtiofs "
+                    r"socket path traversal is denied \(errno=13\)"):
+                SYSTEM_VM._verify_workspace_share(instance)
+
+    def test_default_qemu_workspace_socket_refusal_remains_distinct(self):
+        instance = SimpleNamespace(kind="singleton")
+        missing = FileNotFoundError(CONTROL.errno.ENOENT, "missing socket")
+        with mock.patch.object(SYSTEM_WORKSPACE.os, "lstat", side_effect=missing):
+            with self.assertRaisesRegex(
+                    SYSTEM_VM.Refused,
+                    r"^host workspace share is not ready: workspace virtiofs socket is unavailable$"):
+                SYSTEM_VM._verify_workspace_share(instance)
+
+    @unittest.skipUnless(os.geteuid() == 0, "credential-drop ACL reproduction requires root")
+    def test_profile_workspace_acl_grants_vm_search_without_listing_or_writing(self):
+        try:
+            vm = pwd.getpwnam("nobody")
+            owner = pwd.getpwnam("daemon")
+            control_gid = CONTROL.grp.getgrnam("lm-vm-control").gr_gid
+        except KeyError:
+            self.skipTest("credential-drop account or profile control group is unavailable")
+        if (vm.pw_uid == 0 or owner.pw_uid == 0 or owner.pw_uid == vm.pw_uid
+                or vm.pw_gid == control_gid):
+            self.skipTest("credential-drop account conflicts with the control directory identity")
+
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-acl-") as temporary:
+            parent = pathlib.Path(temporary)
+            runtime = parent / "workspace"
+            runtime.mkdir(mode=0o750)
+            os.chown(parent, 0, 0)
+            os.chmod(parent, 0o711)
+            helper_anchor = parent / "system-vm.py"
+            helper_anchor.write_bytes(pathlib.Path(SYSTEM_VM.__file__).read_bytes())
+            helper_anchor.chmod(0o644)
+            workspace_helper = parent / "system-vm-workspace.py"
+            workspace_helper.write_bytes(
+                pathlib.Path(SYSTEM_WORKSPACE.__file__).read_bytes())
+            workspace_helper.chmod(0o644)
+            os.chown(runtime, 0, control_gid)
+            os.chmod(runtime, 0o750)
+            socket_path = runtime / "virtiofs.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(str(socket_path))
+            listener.listen(4)
+            os.chown(socket_path, owner.pw_uid, vm.pw_gid)
+            os.chmod(socket_path, 0o660)
+            instance = SimpleNamespace(
+                kind="profile", workspace_runtime=runtime, workspace_socket=socket_path,
+                owner_uid=owner.pw_uid, vm_gid=vm.pw_gid)
+
+            def attempt_as_vm():
+                result_read, result_write = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    os.close(result_read)
+                    try:
+                        os.setgroups([])
+                        os.setresgid(vm.pw_gid, vm.pw_gid, vm.pw_gid)
+                        os.setresuid(vm.pw_uid, vm.pw_uid, vm.pw_uid)
+                        if not os.access(workspace_helper, os.R_OK):
+                            os.write(result_write, json.dumps({
+                                "helper_unavailable": True}).encode("ascii"))
+                            os._exit(0)
+                        outcome = {}
+                        try:
+                            SYSTEM_VM._verify_workspace_share(instance)
+                            outcome["verify"] = "allowed"
+                        except SYSTEM_VM.Refused as error:
+                            outcome["verify"] = str(error)
+                        try:
+                            os.listdir(runtime)
+                            outcome["list"] = "allowed"
+                        except OSError as error:
+                            outcome["list"] = error.errno
+                        try:
+                            fd = os.open(runtime / "vm-must-not-create",
+                                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        except OSError as error:
+                            outcome["write"] = error.errno
+                        else:
+                            os.close(fd)
+                            outcome["write"] = "allowed"
+                        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            client.connect(str(socket_path))
+                            outcome["connect"] = "allowed"
+                        except OSError as error:
+                            outcome["connect"] = error.errno
+                        finally:
+                            client.close()
+                        os.write(result_write, json.dumps(outcome).encode("ascii"))
+                        os._exit(0)
+                    except BaseException as error:
+                        os.write(result_write, json.dumps({
+                            "child_error": type(error).__name__}).encode("ascii"))
+                        os._exit(1)
+                os.close(result_write)
+                with os.fdopen(result_read, "rb") as stream:
+                    payload = stream.read(4096)
+                _pid, status = os.waitpid(pid, 0)
+                self.assertEqual(status, 0, payload.decode("ascii", "replace"))
+                return json.loads(payload)
+
+            with mock.patch.object(SYSTEM_VM, "__file__", str(helper_anchor)):
+                before = attempt_as_vm()
+                if before.get("helper_unavailable"):
+                    self.skipTest("dropped VM identity cannot read the shared workspace verifier")
+                self.assertEqual(
+                    before["verify"],
+                    "host workspace share is not ready: profile workspace virtiofs socket "
+                    "path traversal is denied (errno=13)")
+                self.assertEqual(before["connect"], CONTROL.errno.EACCES)
+                self.assertEqual(before["list"], CONTROL.errno.EACCES)
+                self.assertEqual(before["write"], CONTROL.errno.EACCES)
+
+                try:
+                    CONTROL._ensure_profile_vm_socket_traverse(
+                        runtime, vm_uid=vm.pw_uid, control_gid=control_gid)
+                except CONTROL.Refused as error:
+                    unsupported = (CONTROL.errno.ENOTSUP, CONTROL.errno.EOPNOTSUPP,
+                                   getattr(CONTROL.errno, "ENOSYS", -1))
+                    if any(f"errno={number}" in str(error) for number in unsupported):
+                        self.skipTest(f"filesystem does not support POSIX ACLs: {error}")
+                    raise
+
+                after = attempt_as_vm()
+                self.assertEqual(after["verify"], "allowed")
+                self.assertEqual(after["connect"], "allowed")
+                self.assertEqual(after["list"], CONTROL.errno.EACCES)
+                self.assertEqual(after["write"], CONTROL.errno.EACCES)
+                self.assertEqual((runtime.stat().st_uid, runtime.stat().st_gid,
+                                  stat.S_IMODE(runtime.stat().st_mode)),
+                                 (0, control_gid, 0o750))
+                socket_info = socket_path.lstat()
+                self.assertEqual((socket_info.st_uid, socket_info.st_gid,
+                                  stat.S_IMODE(socket_info.st_mode)),
+                                 (owner.pw_uid, vm.pw_gid, 0o660))
+                self.assertFalse((runtime / "vm-must-not-create").exists())
+                listener.settimeout(2)
+                accepted, _ = listener.accept()
+                accepted.close()
 
     def test_profile_workspace_unit_uses_minimal_root_and_narrow_nr_open_bind(self):
         instance = CONTROL._instance(

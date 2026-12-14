@@ -554,6 +554,16 @@ def fixed_disk_identity() -> tuple[int, int]:
 def bounded_diagnostic_command(argv: list[str], *,
                                input_data: bytes | None = None,
                                timeout: float = 5) -> tuple[int, str, bool]:
+    result = bounded_diagnostic_command_details(
+        argv, input_data=input_data, timeout=timeout)
+    return (-9 if result["timed_out"] else result["returncode"],
+            result["output"], result["truncated"])
+
+
+def bounded_diagnostic_command_details(argv: list[str], *,
+                                       input_data: bytes | None = None,
+                                       timeout: float = 5) -> dict[str, object]:
+    """Run a merged, bounded diagnostic command and retain timeout separately."""
     if type(timeout) not in (int, float) or not 0 < timeout <= 20:
         raise ValueError("diagnostic command timeout is outside its fixed bound")
     try:
@@ -561,12 +571,16 @@ def bounded_diagnostic_command(argv: list[str], *,
             argv, timeout=timeout, capture=True, output_limit=DIAGNOSTIC_CAPTURE_LIMIT,
             kill_on_output_limit=True, merge_stderr=True, input_data=input_data)
         output = result.stdout or b""
-        return result.returncode, output.decode("utf-8", errors="replace"), result.output_truncated
+        return {"returncode": result.returncode,
+                "output": output.decode("utf-8", errors="replace"),
+                "truncated": bool(result.output_truncated), "timed_out": False}
     except subprocess.TimeoutExpired as error:
         output = error.output or b""
         if isinstance(output, str):
             output = output.encode("utf-8", "replace")
-        return -9, output.decode("utf-8", errors="replace"), True
+        return {"returncode": None,
+                "output": output.decode("utf-8", errors="replace"),
+                "truncated": True, "timed_out": True}
 
 
 def sanitize_diagnostic_output(value: str) -> str:

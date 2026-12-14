@@ -993,6 +993,10 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
         open_fds = _numeric_entries(
             "/proc/self/fd", limit=MAX_PROC_FDS, label="observer descriptor table",
             reason_prefix="observer_fd_listing")
+        # Clear the privileged runner's supplementary groups before entering
+        # the workspace user namespace. That namespace may set /proc/self/setgroups
+        # to deny, in which case even a redundant setgroups([]) would fail.
+        os.setgroups([])
         libc = ctypes.CDLL(None, use_errno=True)
         for name in ("user", "mnt"):
             namespace_fds.append(os.open(
@@ -1005,7 +1009,6 @@ def observe_workspace_process_namespace(request: Mapping[str, object]) -> dict[s
             os.close(fd)
         namespace_fds.clear()
 
-        os.setgroups([])
         os.setresgid(0, 0, 0)
         os.setresuid(0, 0, 0)
         os.fchdir(root_fd)
