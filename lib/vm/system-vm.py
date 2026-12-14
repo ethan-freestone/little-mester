@@ -1081,9 +1081,12 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
     known = _read_guest_ssh_asset(known_hosts, expected_uid=expected_identity_uid,
                                   mode=known_hosts_mode, limit=4096)
     current_uid = os.getuid()
-    service_uid = pwd.getpwnam(SERVICE_USER).pw_uid
-    runtime = (runtime_directory if runtime_directory is not None else
-               QMP_RUNTIME if current_uid == service_uid else pathlib.Path(f"/run/user/{current_uid}"))
+    if runtime_directory is None:
+        service_uid = pwd.getpwnam(SERVICE_USER).pw_uid
+        runtime = (QMP_RUNTIME if current_uid == service_uid
+                   else pathlib.Path(f"/run/user/{current_uid}"))
+    else:
+        runtime = runtime_directory
     runtime_owner = (expected_runtime_uid if expected_runtime_uid is not None else current_uid)
     try:
         runtime_info = os.lstat(runtime)

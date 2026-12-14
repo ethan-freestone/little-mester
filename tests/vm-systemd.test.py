@@ -1339,6 +1339,112 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertLessEqual(call.kwargs["timeout"], 15)
         self.assertIn("test ! -L /var/lib/mester-v3-provisioned", vm.GUEST_PROVISIONED_COMMAND)
 
+    def test_profile_readiness_uses_shared_guest_ssh_without_singleton_account(self):
+        with tempfile.TemporaryDirectory(prefix="lm-profile-shared-readiness-") as temporary:
+            runtime = pathlib.Path(temporary) / "readiness"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o700)
+            identity = runtime / "identity"
+            known_hosts = runtime / "known_hosts"
+            identity_payload = b"profile-only private key\n"
+            known_hosts_payload = b"[127.0.0.1]:22226 ssh-ed25519 AQIDBA==\n"
+            identity.write_bytes(identity_payload)
+            known_hosts.write_bytes(known_hosts_payload)
+            identity.chmod(0o600)
+            known_hosts.chmod(0o600)
+            owner_uid = os.getuid()
+            options = {
+                "ssh_port": 22226,
+                "identity_file": identity,
+                "known_hosts": known_hosts,
+                "expected_identity_uid": owner_uid,
+                "runtime_directory": runtime,
+                "expected_runtime_uid": owner_uid,
+            }
+
+            checker = vm._guest_compatibility_module()
+            expected = checker.expected_inventory("/workspace")
+            guest_inventory = {
+                path: item for path, item in expected.items()
+                if item["kind"] not in ("mount", "disk-directory")
+            }
+            compatibility_response = json.dumps({
+                "schema": 1, "inventory": guest_inventory,
+                "mount": {"path": "/workspace", "fstype": "virtiofs",
+                          "source": "workspace"},
+            }, separators=(",", ":"), sort_keys=True).encode("ascii")
+            commands = []
+            staged_directories = []
+
+            def transport(argv, **kwargs):
+                staged_identity = pathlib.Path(argv[argv.index("-i") + 1])
+                known_hosts_option = next(
+                    value for value in argv if value.startswith("UserKnownHostsFile="))
+                staged_known_hosts = pathlib.Path(known_hosts_option.split("=", 1)[1])
+                staged_directories.append(staged_identity.parent)
+                self.assertEqual(argv[argv.index("-p") + 1], "22226")
+                self.assertEqual(staged_identity.parent.parent, runtime)
+                self.assertEqual(staged_identity.read_bytes(), identity_payload)
+                self.assertEqual(staged_known_hosts.read_bytes(), known_hosts_payload)
+                for path in (staged_identity, staged_known_hosts):
+                    info = path.stat()
+                    self.assertEqual(
+                        (info.st_uid, stat.S_IMODE(info.st_mode), info.st_nlink),
+                        (owner_uid, 0o600, 1))
+                command = argv[-1]
+                commands.append(command)
+                if command == vm.CLOUD_INIT_STATUS_COMMAND:
+                    return cloud_init_result("done")
+                if command == vm.GUEST_PROVISIONED_COMMAND:
+                    return 0, b""
+                if command.startswith("/usr/bin/python3 -I -c "):
+                    return 0, compatibility_response
+                return 0, b""
+
+            with (mock.patch.object(vm.pwd, "getpwnam",
+                                    side_effect=KeyError(vm.SERVICE_USER)) as singleton_lookup,
+                  mock.patch.object(vm, "_run_guest_ssh", side_effect=transport)):
+                vm._ensure_guest_ready(
+                    guest_ssh_options=options, workspace_path="/workspace")
+                singleton_lookup.assert_not_called()
+
+                missing_runtime = runtime / "missing-profile-runtime"
+                with self.assertRaisesRegex(vm.Refused, "runtime is unavailable"):
+                    vm._guest_ssh(
+                        "true", identity_file=identity, known_hosts=known_hosts,
+                        expected_identity_uid=owner_uid,
+                        runtime_directory=missing_runtime,
+                        expected_runtime_uid=owner_uid)
+                singleton_lookup.assert_not_called()
+
+            self.assertEqual(commands, [
+                vm.CLOUD_INIT_STATUS_COMMAND,
+                vm.GUEST_PROVISIONED_COMMAND,
+                checker.build_inspection_command("/workspace"),
+                contract.readiness_checks(workspace_path="/workspace"),
+            ])
+            self.assertEqual(len(staged_directories), 4)
+            self.assertTrue(all(not path.exists() for path in staged_directories))
+            self.assertEqual(set(runtime.iterdir()), {identity, known_hosts})
+
+    def test_guest_ssh_default_runtime_selection_preserves_service_and_user_paths(self):
+        current_uid = 73001
+        qmp_runtime = pathlib.Path("/run/little-mester-vm/default-qmp-runtime")
+        for service_uid, expected_runtime in (
+                (current_uid, qmp_runtime),
+                (current_uid + 1, pathlib.Path(f"/run/user/{current_uid}"))):
+            with self.subTest(expected_runtime=expected_runtime):
+                with (mock.patch.object(vm.os, "getuid", return_value=current_uid),
+                      mock.patch.object(vm.pwd, "getpwnam",
+                                        return_value=SimpleNamespace(pw_uid=service_uid)) as lookup,
+                      mock.patch.object(vm, "QMP_RUNTIME", qmp_runtime),
+                      mock.patch.object(vm, "_read_guest_ssh_asset", return_value=b"credential"),
+                      mock.patch.object(vm.os, "lstat", side_effect=FileNotFoundError) as lstat,
+                      self.assertRaisesRegex(vm.Refused, "runtime is unavailable")):
+                    vm._guest_ssh("true")
+                lookup.assert_called_once_with(vm.SERVICE_USER)
+                lstat.assert_called_once_with(expected_runtime)
+
     def test_cloud_init_status_classifier_requires_consistent_clean_completion(self):
         cases = (
             (cloud_init_result("not started"), "RUNNING"),
@@ -2518,6 +2624,19 @@ class SystemdPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bootstrap.build_foundation(name="bad/name", uid=1000, ssh_key="key",
                                        workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
+
+    def test_shared_guest_hostname_contract_enforces_dns_single_label_bounds(self):
+        build = lambda name: bootstrap.build_foundation(
+            name=name, uid=1000, ssh_key="ssh-ed25519 AAAA control",
+            workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
+        for hostname in ("a", "Z", "a-b", "a" * 63):
+            with self.subTest(hostname=hostname):
+                self.assertEqual(build(hostname)["hostname"], hostname)
+                self.assertLessEqual(len(hostname.encode("ascii")), 63)
+        for hostname in ("", "-a", "a-", "a" * 64, "bad_name", "bad.name",
+                         "nonascii-ñ", "bad\nname"):
+            with self.subTest(hostname=hostname), self.assertRaises(ValueError):
+                build(hostname)
 
     def test_smoke_and_system_use_same_provisioning_builder_with_workspace_specific_adaptation(self):
         helper = "/usr/local/sbin/mester-v3-user-dirs.py"

@@ -1978,8 +1978,9 @@ def _seed_profile(instance, *, owner_uid: int) -> None:
     contract = _load_module(
         f"profile_parent_session_contract_{instance.runtime_sha}",
         _lib_path("parent-session-contract.py", instance))
+    hostname = f"little-mester-profile-{instance.name}-vm"
     user_data = bootstrap.build_foundation(
-        name=f"little-mester-profile-{instance.name}", uid=1000,
+        name=hostname, uid=1000,
         ssh_key=client_public, workspace="virtiofs",
         helper="/usr/local/libexec/lm-guest-user-dirs.py")
     contract.add_protected_session(
@@ -1988,7 +1989,7 @@ def _seed_profile(instance, *, owner_uid: int) -> None:
     user_data_bytes = b"#cloud-config\n" + json.dumps(
         user_data, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
     meta_data = (f"instance-id: little-mester-profile-{instance.name}\n"
-                 f"local-hostname: little-mester-profile-{instance.name}\n").encode("ascii")
+                 f"local-hostname: {hostname}\n").encode("ascii")
     user_data_path = instance.vm_state / "user-data"
     meta_data_path = instance.vm_state / "meta-data"
     seed_part = instance.vm_state / "seed.iso.part"

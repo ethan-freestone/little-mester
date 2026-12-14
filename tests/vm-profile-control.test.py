@@ -2616,55 +2616,92 @@ server.close()
     def test_profile_seed_uses_shared_foundation_and_protected_session_contract(self):
         with tempfile.TemporaryDirectory(prefix="lm-profile-seed-") as temporary:
             root = pathlib.Path(temporary)
-            vm_state = root / "vm"
-            vm_state.mkdir()
-            host_key = vm_state / "ssh_host_ed25519_key"
-            control_key = root / "control_ed25519"
             host_private = "-----BEGIN OPENSSH PRIVATE KEY-----\nseed-test\n-----END OPENSSH PRIVATE KEY-----\n"
             host_public = "ssh-ed25519 AQIDBA== profile-host\n"
             client_public = "ssh-ed25519 BQYHCA== profile-client\n"
-            host_key.write_text(host_private, encoding="ascii")
-            pathlib.Path(str(host_key) + ".pub").write_text(host_public, encoding="ascii")
-            pathlib.Path(str(control_key) + ".pub").write_text(client_public, encoding="ascii")
-            instance = SimpleNamespace(name="dev", vm_user="profile-vm", vm_state=vm_state,
-                                       host_key=host_key, control_key=control_key,
-                                       seed=vm_state / "seed.iso")
             vm_user = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
             captured = {}
 
             def fake_genisoimage(argv, **_kwargs):
-                captured["userdata"] = pathlib.Path(argv[-2]).read_bytes()
-                captured["metadata"] = pathlib.Path(argv[-1]).read_bytes()
+                vm_state = pathlib.Path(argv[-2]).parent
+                captured[vm_state.name] = {
+                    "userdata": pathlib.Path(argv[-2]).read_bytes(),
+                    "metadata": pathlib.Path(argv[-1]).read_bytes(),
+                }
                 output = pathlib.Path(argv[argv.index("-output") + 1])
                 output.write_bytes(b"test-iso")
                 return SimpleNamespace(returncode=0)
-
-            instance.runtime_sha = "a" * 40
-            with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=vm_user),
-                  mock.patch.object(CONTROL, "_lib_path",
-                                    side_effect=lambda name, _instance=None:
-                                    ROOT / "lib/vm" / name),
-                  mock.patch.object(CONTROL.subprocess, "run", side_effect=fake_genisoimage)):
-                CONTROL._seed_profile(instance, owner_uid=os.getuid())
 
             bootstrap = CONTROL._load_module(
                 "profile_seed_test_bootstrap", CONTROL._lib_path("guest-bootstrap.py"))
             contract = CONTROL._load_module(
                 "profile_seed_test_contract", CONTROL._lib_path("parent-session-contract.py"))
-            expected = bootstrap.build_foundation(
-                name="little-mester-profile-dev", uid=1000,
-                ssh_key=client_public.strip(), workspace="virtiofs",
-                helper="/usr/local/libexec/lm-guest-user-dirs.py")
-            contract.add_protected_session(
-                expected, host_private=host_private, host_public=host_public.strip(),
-                control_public=client_public.strip(),
-                workspace_path=contract.SYSTEM_WORKSPACE)
-            self.assertEqual(captured["userdata"], b"#cloud-config\n" + json.dumps(
-                expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
-            self.assertIn(b"local-hostname: little-mester-profile-dev\n", captured["metadata"])
-            seed_info = instance.seed.stat()
-            self.assertEqual(stat.S_IMODE(seed_info.st_mode), 0o600)
-            self.assertEqual(instance.seed.read_bytes(), b"test-iso")
+            profile_names = ("dev", "ci-profile-peer", "a" + "b" * 30 + "-")
+            identities = set()
+            profile_name_pattern = CONTROL._core().PROFILE_NAME
+            for name in profile_names:
+                with self.subTest(profile=name):
+                    self.assertRegex(name, profile_name_pattern)
+                    vm_state = root / name
+                    vm_state.mkdir()
+                    host_key = vm_state / "ssh_host_ed25519_key"
+                    control_key = root / f"{name}-control_ed25519"
+                    host_key.write_text(host_private, encoding="ascii")
+                    pathlib.Path(str(host_key) + ".pub").write_text(
+                        host_public, encoding="ascii")
+                    pathlib.Path(str(control_key) + ".pub").write_text(
+                        client_public, encoding="ascii")
+                    instance = SimpleNamespace(
+                        name=name, vm_user="profile-vm", vm_state=vm_state,
+                        host_key=host_key, control_key=control_key,
+                        seed=vm_state / "seed.iso", runtime_sha="a" * 40)
+                    with (mock.patch.object(CONTROL.pwd, "getpwnam", return_value=vm_user),
+                          mock.patch.object(CONTROL, "_lib_path",
+                                            side_effect=lambda path, _instance=None:
+                                            ROOT / "lib/vm" / path),
+                          mock.patch.object(CONTROL.subprocess, "run",
+                                            side_effect=fake_genisoimage)):
+                        CONTROL._seed_profile(instance, owner_uid=os.getuid())
+
+                    seeded = captured[name]
+                    userdata = json.loads(
+                        seeded["userdata"].removeprefix(b"#cloud-config\n"))
+                    hostname = f"little-mester-profile-{name}-vm"
+                    expected = bootstrap.build_foundation(
+                        name=hostname, uid=1000, ssh_key=client_public.strip(),
+                        workspace="virtiofs",
+                        helper="/usr/local/libexec/lm-guest-user-dirs.py")
+                    contract.add_protected_session(
+                        expected, host_private=host_private, host_public=host_public.strip(),
+                        control_public=client_public.strip(),
+                        workspace_path=contract.SYSTEM_WORKSPACE)
+                    self.assertEqual(userdata["hostname"], hostname)
+                    self.assertRegex(
+                        hostname,
+                        r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+                    self.assertLessEqual(len(hostname.encode("ascii")), 63)
+                    self.assertEqual(seeded["userdata"], b"#cloud-config\n" + json.dumps(
+                        expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n")
+                    metadata = seeded["metadata"].decode("ascii")
+                    instance_id = f"little-mester-profile-{name}"
+                    identities.add(instance_id)
+                    self.assertEqual(metadata, f"instance-id: {instance_id}\n"
+                                       f"local-hostname: {hostname}\n")
+                    seed_info = instance.seed.stat()
+                    self.assertEqual(stat.S_IMODE(seed_info.st_mode), 0o600)
+                    self.assertEqual(instance.seed.read_bytes(), b"test-iso")
+
+            self.assertEqual(len(identities), len(profile_names))
+            self.assertEqual(captured["ci-profile-peer"]["metadata"].decode("ascii"),
+                             "instance-id: little-mester-profile-ci-profile-peer\n"
+                             "local-hostname: little-mester-profile-ci-profile-peer-vm\n")
+            maximum_name = profile_names[-1]
+            self.assertEqual(len(maximum_name), 32)
+            self.assertTrue(maximum_name.endswith("-"))
+            maximum_user_data = json.loads(
+                captured[maximum_name]["userdata"].removeprefix(b"#cloud-config\n"))
+            self.assertEqual(maximum_user_data["hostname"],
+                             f"little-mester-profile-{maximum_name}-vm")
 
     def test_profile_lock_uses_the_shared_lifecycle_lock_and_translates_refusal(self):
         class PolicyRefused(RuntimeError):

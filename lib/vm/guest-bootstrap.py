@@ -551,7 +551,7 @@ touch /var/lib/mester-v3-provisioned
 
 
 def _safe(name: str, uid: int, ssh_key: str, workspace: str, helper: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}", name):
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", name):
         raise ValueError("guest name is outside its fixed safe grammar")
     if type(uid) is not int or not 1 <= uid <= 999_999_999:
         raise ValueError("guest UID is outside its fixed safe range")
