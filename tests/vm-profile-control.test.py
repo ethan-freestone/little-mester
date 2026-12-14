@@ -2814,7 +2814,7 @@ server.close()
             pass
 
         owner = pwd.getpwuid(os.getuid())
-        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22223)
+        instance = SimpleNamespace(vm_unit="profile-vm.service", ssh_port=22226)
         lifecycle = SimpleNamespace(
             Refused=LifecycleRefused,
             _open_qemu_readiness_pidfd=mock.Mock(return_value=73),
@@ -2840,6 +2840,20 @@ server.close()
             CONTROL._service_guest_ready("dev", "123")
 
         lifecycle._ensure_guest_ready.assert_called_once()
+        ready_kwargs = lifecycle._ensure_guest_ready.call_args.kwargs
+        self.assertEqual(ready_kwargs["qemu_pidfd"], 73)
+        self.assertIsNone(ready_kwargs["expected_qemu_uid"])
+        self.assertEqual(ready_kwargs["workspace_path"], "/workspace")
+        self.assertTrue(ready_kwargs["verify_workspace_mount"])
+        self.assertEqual(ready_kwargs["timeout_seconds"], lifecycle.SSH_READY_TIMEOUT)
+        self.assertEqual(ready_kwargs["guest_ssh_options"], {
+            "ssh_port": instance.ssh_port,
+            "identity_file": readiness / "identity",
+            "known_hosts": readiness / "known_hosts",
+            "expected_identity_uid": owner.pw_uid,
+            "runtime_directory": readiness,
+            "expected_runtime_uid": owner.pw_uid,
+        })
         remove.assert_called_once_with(
             readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
         close.assert_called_once_with(73)

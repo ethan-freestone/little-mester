@@ -886,6 +886,8 @@ class SystemdPolicyTests(unittest.TestCase):
                                 self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
                             joined = " ".join(argv)
                             self.assertIn("filename=/dev/fdset/", joined)
+                            self.assertIn(
+                                f"hostfwd=tcp:127.0.0.1:{instance.ssh_port}-:22", joined)
                             self.assertNotIn(str(instance.disk), joined)
                             self.assertNotIn(str(instance.seed), joined)
                             if pins is not None:
@@ -1279,9 +1281,11 @@ class SystemdPolicyTests(unittest.TestCase):
     def test_compatibility_check_precedes_readiness_and_normal_use_requires_active_unit(self):
         calls = []
         compatibility_context = []
+        ssh_context = []
         status_results = [cloud_init_result("running"), cloud_init_result("done"), 0, 0]
 
-        def ssh_side_effect(command, **_kwargs):
+        def ssh_side_effect(command, **kwargs):
+            ssh_context.append(kwargs)
             if command == vm.CLOUD_INIT_STATUS_COMMAND:
                 calls.append("cloud-init-running" if len(calls) == 0 else "cloud-init-done")
                 return status_results.pop(0)
@@ -1291,20 +1295,42 @@ class SystemdPolicyTests(unittest.TestCase):
             calls.append("readiness")
             return status_results.pop(0)
 
+        profile_ssh_options = {
+            "ssh_port": 22226,
+            "identity_file": pathlib.Path("/run/lm-profile/readiness/identity"),
+            "known_hosts": pathlib.Path("/run/lm-profile/readiness/known_hosts"),
+            "expected_identity_uid": os.getuid(),
+            "runtime_directory": pathlib.Path("/run/lm-profile/readiness"),
+            "expected_runtime_uid": os.getuid(),
+        }
         with mock.patch.object(vm, "_guest_ssh", side_effect=ssh_side_effect) as guest_ssh, \
              mock.patch.object(vm.time, "sleep"), \
+             mock.patch.object(vm, "_guest_workspace_mount") as workspace_mount, \
              mock.patch.object(vm, "_check_guest_compatibility",
                                side_effect=lambda **kwargs: (calls.append("compat"),
-                                                            compatibility_context.append(kwargs))):
+                                                             compatibility_context.append(kwargs))):
             # Exercise the real readiness orchestration while isolating transport.
-            vm._ensure_guest_ready()
+            vm._ensure_guest_ready(
+                guest_ssh_options=profile_ssh_options, workspace_path="/workspace",
+                verify_workspace_mount=True)
             self.assertEqual(guest_ssh.call_count, 4)
+            workspace_mount.assert_called_once()
+            self.assertEqual(workspace_mount.call_args.kwargs["guest_ssh_options"],
+                             profile_ssh_options)
+            self.assertLessEqual(workspace_mount.call_args.kwargs["timeout"], 20)
         self.assertEqual(calls, ["cloud-init-running", "cloud-init-done", "provision-marker",
                                  "compat", "readiness"])
         self.assertEqual(set(compatibility_context[0]), {
             "cloud_init_ready_wait_ms", "workspace_path", "guest_ssh_options", "timeout"})
         self.assertIsInstance(compatibility_context[0]["cloud_init_ready_wait_ms"], int)
         self.assertGreaterEqual(compatibility_context[0]["cloud_init_ready_wait_ms"], 0)
+        self.assertEqual(compatibility_context[0]["guest_ssh_options"], profile_ssh_options)
+        self.assertEqual(compatibility_context[0]["workspace_path"], "/workspace")
+        self.assertEqual(len(ssh_context), 4)
+        self.assertTrue(all(
+            {key: value for key, value in context.items()
+             if key in profile_ssh_options} == profile_ssh_options
+            for context in ssh_context))
         status_calls = [call for call in guest_ssh.call_args_list
                         if call.args[0] == vm.CLOUD_INIT_STATUS_COMMAND]
         self.assertEqual(len(status_calls), 2)

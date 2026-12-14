@@ -628,6 +628,16 @@ change. Workspace security-label evidence is likewise reduced to
 `unconfined`, `confined-enforce`, `confined-complain`, `confined-unknown`, or
 `unavailable`, without the original profile identity.
 
+The named VM unit's startup query uses systemd's native
+`journalctl --unit=UNIT --invocation=ID` filter, introduced in systemd v257, plus
+the qualification cursor. The hosted Ubuntu 26.04 runner uses systemd v259; the
+current LM development guest is v255 and cannot exercise this option. The
+supported distribution-ID list does not currently state a minimum systemd
+release, so an older host's query remains explicitly unavailable rather than
+falling back to a broader or custom query. A failed query reports its exit status
+and bounded, sanitized stderr. This is diagnostic collection only; it does not
+alter the production readiness gate.
+
 #### Workspace startup and reboot networking findings (2026-12)
 
 Hosted run `48198735751` failed default, workspace-production, and named-profile

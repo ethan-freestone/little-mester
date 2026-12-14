@@ -74,6 +74,9 @@ WORKSPACE_JOURNAL_MAX_MESSAGES = 6
 WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
 PROFILE_UNIT_JOURNAL_LIMIT = 20
 PROFILE_UNIT_JOURNAL_MAX_BYTES = 8 * 1024
+PROFILE_JOURNAL_COMMAND_STDERR_LIMIT = 320
+PROFILE_PROC_CANDIDATE_DIAGNOSTIC_LIMIT = 16
+PROFILE_DIAGNOSTIC_STDOUT_FOOTER_RESERVE = 256
 WORKSPACE_JOURNAL_SAFE_PATHS = frozenset((
     "/usr/bin/virtiofsd",
     "/usr/lib/little-mester-vm/system-vm.py",
@@ -2200,6 +2203,176 @@ def select_profile_workspace_daemon(
     return daemon
 
 
+def profile_proc_candidate_diagnostic_lines(
+        proc: object, *, pid: object) -> list[str]:
+    """Render only bounded, fixed-schema observer candidate facts for CI output."""
+    if (type(proc) is not dict
+            or type(proc.get("status")) is not str
+            or proc["status"] not in PROFILE_OBSERVER.PROC_OBSERVATION_STATUSES
+            or not isinstance(proc.get("reason"), str)
+            or re.fullmatch(r"[a-z0-9_]{1,64}", proc["reason"]) is None
+            or type(proc.get("candidate_reports")) is not list
+            or len(proc["candidate_reports"]) > PROFILE_OBSERVER.MAX_PROC_CANDIDATE_REPORTS):
+        return ["profile_workspace_proc_observation=unavailable reason=invalid-observation"]
+
+    def count(name: str) -> int | None:
+        value = proc.get(name)
+        return value if type(value) is int and 0 <= value <= 512 else None
+
+    candidate_count = count("candidate_count")
+    unavailable_count = count("observation_error_count")
+    violation_count = count("violation_count")
+    invalid_count = count("invalid_count")
+    observer_omitted = count("candidate_reports_omitted")
+    reports = proc["candidate_reports"]
+    if any(value is None for value in (
+            candidate_count, unavailable_count, violation_count, invalid_count,
+            observer_omitted)):
+        return ["profile_workspace_proc_observation=unavailable reason=invalid-counts"]
+
+    lines = [
+        "profile_workspace_proc_observation="
+        f"status={proc['status']} reason={proc['reason']} "
+        f"candidate_count={candidate_count} observation_errors={unavailable_count} "
+        f"violations={violation_count} invalid={invalid_count} "
+        f"observer_reports_omitted={observer_omitted}"
+    ]
+    rendered: list[tuple[bool, int, str]] = []
+    malformed_reports = 0
+    for report in reports:
+        base_fields = {"descriptor", "outcome", "reasons"}
+        if (type(report) is not dict
+                or set(report) not in (base_fields, base_fields | {"diagnostic"})
+                or type(report.get("descriptor")) is not int
+                or not 0 <= report["descriptor"] < 2**31
+                or type(report.get("outcome")) is not str
+                or report["outcome"] not in {
+                    "accepted", "unavailable", "rejected", "violation", "invalid"}
+                or type(report.get("reasons")) is not list
+                or len(report["reasons"]) != 1):
+            malformed_reports += 1
+            continue
+        reason = report["reasons"][0]
+        outcome = report["outcome"]
+        if (type(reason) is not str
+                or PROFILE_OBSERVER.PROC_CANDIDATE_REASON_OUTCOMES.get(reason) != outcome):
+            malformed_reports += 1
+            continue
+
+        diagnostic = report.get("diagnostic")
+        diagnostic_valid = (
+            reason == "pid_namespace_unavailable"
+            and type(pid) is int
+            and type(diagnostic) is dict
+            and PROFILE_OBSERVER.proc_pid_namespace_diagnostic_valid(
+                diagnostic, descriptor=report["descriptor"])
+            and diagnostic.get("target_pid") == pid)
+        diagnostic_present = "diagnostic" in report
+        if diagnostic_present and not diagnostic_valid:
+            malformed_reports += 1
+            diagnostic = None
+        if reason == "pid_namespace_unavailable" and not diagnostic_valid:
+            if not diagnostic_present:
+                malformed_reports += 1
+            continue
+
+        descriptor = report["descriptor"]
+        line = (f"profile_workspace_proc_candidate descriptor={descriptor} "
+                f"security_outcome={outcome} reason={reason}")
+        priority = outcome in ("unavailable", "violation", "invalid")
+        if diagnostic_valid:
+            caller = diagnostic["caller"]
+            lookup = PROFILE_OBSERVER.PROC_PID_NAMESPACE_LOOKUP_CONTEXTS[caller]
+            errno_value, errno_name = (
+                WORKSPACE_POLICY.normalize_workspace_diagnostic_errno(diagnostic["errno"]))
+            if errno_value is None:
+                malformed_reports += 1
+                continue
+
+            def identity(values: object) -> str:
+                return ("/".join("-" if item is None else str(item) for item in values)
+                        if type(values) is list else "unknown")
+
+            dirfd_stat = diagnostic["dirfd_stat"]
+            stat_summary = (
+                f"{dirfd_stat[0]}:{dirfd_stat[1]}:{dirfd_stat[2]:o}"
+                if type(dirfd_stat) is list else "unknown")
+            cap_ptrace = diagnostic["observer_cap_sys_ptrace"]
+            cap_summary = ("unknown" if cap_ptrace is None else
+                           "true" if cap_ptrace else "false")
+            line += (
+                f" operation={diagnostic['operation']} path={diagnostic['path']}"
+                f" caller={caller} target_pid={diagnostic['target_pid']}"
+                f" lookup_pid={diagnostic['lookup_pid']} dirfd={diagnostic['dirfd']}"
+                f" dirfd_role={lookup} observer_pid={diagnostic['observer_pid']}"
+                f" observer_uid={identity(diagnostic['observer_uid'])}"
+                f" observer_gid={identity(diagnostic['observer_gid'])}"
+                f" observer_cap_sys_ptrace={cap_summary}"
+                f" dirfd_stat={stat_summary}"
+                f" dirfd_fs_magic={diagnostic['dirfd_fs_magic']}"
+                f" dirfd_mount_id={diagnostic['dirfd_mount_id']}"
+                f" errno={errno_value}({errno_name})")
+            priority = True
+        rendered.append((priority, descriptor, line))
+
+    # Include lookup failures and security-significant outcomes first. Descriptors
+    # are only numeric identifiers; all free-form observer data is discarded.
+    rendered.sort(key=lambda item: (not item[0], item[1]))
+    selected = rendered[:PROFILE_PROC_CANDIDATE_DIAGNOSTIC_LIMIT]
+    lines.extend(item[2] for item in selected)
+    omitted = (observer_omitted + malformed_reports
+               + max(0, len(rendered) - len(selected))
+               + max(0, candidate_count - len(reports) - observer_omitted))
+    if omitted:
+        lines.append(f"profile_workspace_proc_candidate_reports_omitted={omitted}")
+    return lines
+
+
+def profile_proc_candidate_diagnostic_lines_from_evidence(
+        evidence: object) -> list[str]:
+    """Find the selected workspace daemon's candidate result in observer evidence."""
+    if type(evidence) is not dict or type(evidence.get("process")) is not dict:
+        return []
+    process = evidence["process"]
+    main = process.get("main")
+    daemons = process.get("virtiofsd")
+    if (type(main) is not dict or type(main.get("pid")) is not int
+            or type(daemons) is not list):
+        return []
+    selected = [item for item in daemons
+                if type(item) is dict and item.get("pid") == main["pid"]]
+    if len(selected) != 1 or "proc_exposure" not in selected[0]:
+        return []
+    return profile_proc_candidate_diagnostic_lines(
+        selected[0]["proc_exposure"], pid=main["pid"])
+
+
+def profile_workspace_process_evidence_for_diagnostic_output(
+        evidence: object) -> object:
+    """Keep aggregate process evidence, rendering candidate reports separately."""
+    if type(evidence) is not dict or type(evidence.get("process")) is not dict:
+        return evidence
+    projected = dict(evidence)
+    process = dict(evidence["process"])
+    projected["process"] = process
+    daemons = process.get("virtiofsd")
+    if type(daemons) is not list:
+        return projected
+    safe_daemons = []
+    for daemon in daemons:
+        if type(daemon) is not dict or type(daemon.get("proc_exposure")) is not dict:
+            safe_daemons.append(daemon)
+            continue
+        safe_daemon = dict(daemon)
+        proc = dict(daemon["proc_exposure"])
+        proc.pop("candidate_reports", None)
+        proc.pop("candidate_reports_omitted", None)
+        safe_daemon["proc_exposure"] = proc
+        safe_daemons.append(safe_daemon)
+    process["virtiofsd"] = safe_daemons
+    return projected
+
+
 def verify_profile_workspace_service(
         instance, owner_uid: int, workspace_path: pathlib.Path,
         *, allow_proc_inconclusive: bool = False) -> dict[str, object]:
@@ -2323,6 +2496,9 @@ def verify_profile_workspace_service(
         reason = (raw_proc.get("reason", "observer_evidence_invalid")
                   if type(raw_proc) is dict else "observer_evidence_invalid")
         record_proc_security(status, str(reason), duration_ms=proc_duration)
+        for line in profile_proc_candidate_diagnostic_lines(
+                raw_proc, pid=daemon.get("pid")):
+            print(line, flush=True)
         raise
     proc_status = proc_exposure["status"]
     record_proc_security(
@@ -3724,10 +3900,49 @@ def _safe_workspace_daemon_error_event(
     return rendered
 
 
+def _profile_journal_command_failure_details(
+        exit_status: int | str, stderr: bytes | str | None, *, unit: str,
+        invocation_id: str | None, output_truncated: bool = False) -> str:
+    """Project a bounded journalctl failure without echoing private identifiers or paths."""
+    if type(exit_status) is int and -255 <= exit_status <= 255:
+        exit_value = str(exit_status)
+    elif exit_status == "timeout":
+        exit_value = "timeout"
+    else:
+        exit_value = "unknown"
+    raw_stderr = (stderr.decode("utf-8", "replace") if isinstance(stderr, bytes)
+                  else stderr if isinstance(stderr, str) else "")
+    safe = SINGLETON_CI.sanitize_diagnostic_output(raw_stderr)
+    if isinstance(unit, str) and unit:
+        safe = safe.replace(unit, "[GENERATED UNIT]")
+    if isinstance(invocation_id, str) and invocation_id:
+        safe = re.sub(re.escape(invocation_id), "[INVOCATION]", safe, flags=re.IGNORECASE)
+    cursor = PROFILE_JOURNAL_CURSOR
+    if isinstance(cursor, str) and cursor:
+        safe = safe.replace(cursor, "[CURSOR]")
+    safe = WORKSPACE_JOURNAL_URL_RE.sub("[REDACTED URL]", safe)
+    safe = WORKSPACE_JOURNAL_ABSOLUTE_PATH_RE.sub("[REDACTED PATH]", safe)
+    safe = WORKSPACE_JOURNAL_RELATIVE_PRIVATE_PATH_RE.sub("[REDACTED PATH]", safe)
+    safe = WORKSPACE_JOURNAL_PROFILE_LABEL_RE.sub("profile [REDACTED]", safe)
+    safe = re.sub(r"\s+", " ", safe).strip().replace('"', "'")
+    if not safe:
+        safe = "[empty]"
+    encoded = safe.encode("utf-8", "replace")
+    if len(encoded) > PROFILE_JOURNAL_COMMAND_STDERR_LIMIT:
+        marker = "…[truncated]"
+        budget = PROFILE_JOURNAL_COMMAND_STDERR_LIMIT - len(marker.encode("utf-8"))
+        safe = encoded[:budget].decode("utf-8", "ignore") + marker
+    detail = f"exit={exit_value} stderr={safe}"
+    if output_truncated:
+        detail += " output_truncated=true"
+    return detail
+
+
 def summarize_workspace_unit_journal_output(
         output: str, workspace_unit: str, invocation_id: str | None, *,
         returncode: int = 0, truncated: bool = False,
-        command_timed_out: bool = False) -> str:
+        command_timed_out: bool = False,
+        command_stderr: bytes | str | None = None) -> str:
     """Render structured failures and bounded, scoped, sanitized unit messages."""
     if not isinstance(output, str):
         return "state=unavailable reason=invalid-output"
@@ -3774,7 +3989,7 @@ def summarize_workspace_unit_journal_output(
         records = records[:WORKSPACE_JOURNAL_LIMIT]
         partial_reasons.append("record-count-exceeded")
 
-    if returncode != 0:
+    if returncode != 0 or command_timed_out:
         captured_record = False
         for record in records:
             try:
@@ -3785,8 +4000,15 @@ def summarize_workspace_unit_journal_output(
                 captured_record = True
                 break
         if not captured_record:
-            return "state=unavailable reason=journal-command-failed"
-        partial_reasons.append("journal-command-failed")
+            reason = ("journal-command-timeout" if command_timed_out
+                      else "journal-command-failed")
+            exit_status: int | str = "timeout" if command_timed_out else returncode
+            detail = _profile_journal_command_failure_details(
+                exit_status, command_stderr, unit=workspace_unit,
+                invocation_id=invocation_id, output_truncated=truncated)
+            return f"state=unavailable reason={reason} {detail}"
+        if returncode != 0:
+            partial_reasons.append("journal-command-failed")
 
     failures: list[dict[str, object]] = []
     journal_messages: list[str] = []
@@ -3848,6 +4070,11 @@ def summarize_workspace_unit_journal_output(
                   f"malformed={malformed} ignored={ignored}")
     lines = [header,
              "diagnostic_only=repeat-hosted-KVM-qualification-before-any-sandbox-policy-change"]
+    if returncode != 0 or command_timed_out:
+        exit_status = "timeout" if command_timed_out else returncode
+        lines.append("journal_command_failure " + _profile_journal_command_failure_details(
+            exit_status, command_stderr, unit=workspace_unit,
+            invocation_id=invocation_id, output_truncated=truncated))
     for index, message in enumerate(journal_messages[:WORKSPACE_JOURNAL_MAX_MESSAGES], start=1):
         lines.append(f"journal_message[{index}]={message}")
     if len(journal_messages) > WORKSPACE_JOURNAL_MAX_MESSAGES:
@@ -3901,14 +4128,15 @@ def workspace_unit_journal_diagnostic_summary(
         result = STAGE_REPORTING.run_process(
             command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
             output_limit=WORKSPACE_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
-            merge_stderr=True, preserve_capture_prefix=True)
+            preserve_capture_prefix=True)
         raw_output = result.stdout or b""
         if isinstance(raw_output, bytes):
             raw_output = raw_output.decode("utf-8", "replace")
         return summarize_workspace_unit_journal_output(
             raw_output, workspace_unit, invocation_id,
             returncode=result.returncode,
-            truncated=bool(getattr(result, "output_truncated", False)))
+            truncated=bool(getattr(result, "output_truncated", False)),
+            command_stderr=result.stderr or b"")
     except subprocess.TimeoutExpired as error:
         # The shared runner bounds and reaps the process, and attaches any
         # captured prefix to TimeoutExpired.output. Parse only complete bounded
@@ -3920,7 +4148,7 @@ def workspace_unit_journal_diagnostic_summary(
             raw_output = ""
         return summarize_workspace_unit_journal_output(
             raw_output, workspace_unit, invocation_id,
-            truncated=True, command_timed_out=True)
+            truncated=True, command_timed_out=True, command_stderr=error.stderr)
     except Exception:
         # Optional journal evidence must never expose command output or paths.
         return "state=unavailable reason=journal-command-unavailable"
@@ -3973,7 +4201,8 @@ def _profile_unit_journal_record_matches_scope(
 
 def summarize_profile_unit_journal_output(
         output: str, unit: str, invocation_id: str | None, *,
-        returncode: int = 0, truncated: bool = False) -> str:
+        returncode: int = 0, truncated: bool = False,
+        command_stderr: bytes | str | None = None) -> str:
     """Project only exact unit-invocation journal messages through redaction."""
     if not isinstance(output, str):
         return "state=unavailable reason=invalid-output"
@@ -3986,7 +4215,10 @@ def summarize_profile_unit_journal_output(
             or set(invocation_id) == {"0"}):
         return "state=unavailable reason=invalid-invocation-id"
     if returncode != 0:
-        return "state=unavailable reason=journal-command-failed"
+        detail = _profile_journal_command_failure_details(
+            returncode, command_stderr, unit=unit,
+            invocation_id=invocation_id, output_truncated=truncated)
+        return f"state=unavailable reason=journal-command-failed {detail}"
     if truncated:
         return "state=unavailable reason=output-truncated"
     if len(output.encode("utf-8", "replace")) > PROFILE_UNIT_JOURNAL_MAX_BYTES:
@@ -4054,15 +4286,18 @@ def profile_unit_journal_diagnostic_summary(unit: str, invocation_id: str | None
         result = STAGE_REPORTING.run_process(
             command, timeout=WORKSPACE_JOURNAL_TIMEOUT, capture=True, stream=False,
             output_limit=PROFILE_UNIT_JOURNAL_MAX_BYTES, kill_on_output_limit=True,
-            merge_stderr=True, preserve_capture_prefix=True)
+            preserve_capture_prefix=True)
         raw_output = result.stdout or b""
         if isinstance(raw_output, bytes):
             raw_output = raw_output.decode("utf-8", "replace")
         return summarize_profile_unit_journal_output(
             raw_output, unit, invocation_id, returncode=result.returncode,
-            truncated=bool(getattr(result, "output_truncated", False)))
-    except subprocess.TimeoutExpired:
-        return "state=unavailable reason=journal-command-timeout"
+            truncated=bool(getattr(result, "output_truncated", False)),
+            command_stderr=result.stderr or b"")
+    except subprocess.TimeoutExpired as error:
+        detail = _profile_journal_command_failure_details(
+            "timeout", error.stderr, unit=unit, invocation_id=invocation_id)
+        return f"state=unavailable reason=journal-command-timeout {detail}"
     except Exception:
         return "state=unavailable reason=journal-command-unavailable"
 
@@ -4133,6 +4368,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         f"profile_started={'true' if PROFILE_STARTED else 'false'}",
         f"qualification_phase={_diagnostic_text(diagnostic_phase, limit=256)}",
     ]
+    priority_failure_lines: list[str] = []
     try:
         groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
     except OSError:
@@ -4229,19 +4465,19 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
             # unit properties and configuration, without printing it a second time.
             if vm_unit_failed:
                 append_profile_unit_journal_diagnostic(
-                    lines, instance.vm_unit, vm_invocation_id)
+                    priority_failure_lines, instance.vm_unit, vm_invocation_id)
             else:
-                lines.append("--- profile-vm-unit-journal ---")
+                priority_failure_lines.append("--- profile-vm-unit-journal ---")
                 if vm_invocation_id is not None:
-                    lines.append("state=omitted reason=vm-unit-not-failed")
+                    priority_failure_lines.append("state=omitted reason=vm-unit-not-failed")
                 else:
-                    lines.extend(profile_unit_journal_diagnostic_summary(
+                    priority_failure_lines.extend(profile_unit_journal_diagnostic_summary(
                         instance.vm_unit, vm_invocation_id).splitlines())
-            lines.append(vm_main_outcome)
-            lines.extend(vm_outcome_lines)
+            priority_failure_lines.append(vm_main_outcome)
+            priority_failure_lines.extend(vm_outcome_lines)
             append_workspace_unit_journal_diagnostic(
-                lines, diagnostic_workspace_unit, workspace_invocation_id)
-            lines.extend(outcome_lines)
+                priority_failure_lines, diagnostic_workspace_unit, workspace_invocation_id)
+            priority_failure_lines.extend(outcome_lines)
             lines.extend(property_lines)
 
             commands = (
@@ -4280,8 +4516,20 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
                 evidence = profile_workspace_process_evidence(
                     instance, unit_name=diagnostic_workspace_unit,
                     record_proc_status=False)
+                candidate_lines = profile_proc_candidate_diagnostic_lines_from_evidence(
+                    evidence)
+                if candidate_lines:
+                    candidate_priority_lines = [
+                        "--- profile-workspace-proc-candidate-diagnostics ---"]
+                    candidate_priority_lines.extend(candidate_lines)
+                    candidate_priority_lines.append(
+                        "profile_workspace_proc_raw_candidate_reports="
+                        "omitted reason=bounded-projection")
+                    priority_failure_lines[0:0] = candidate_priority_lines
                 lines.append("--- profile-workspace-process-evidence ---")
-                lines.append(json.dumps(evidence, sort_keys=True, separators=(",", ":")))
+                report_evidence = profile_workspace_process_evidence_for_diagnostic_output(
+                    evidence)
+                lines.append(json.dumps(report_evidence, sort_keys=True, separators=(",", ":")))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 lines.append(f"--- profile-workspace-process-evidence unavailable ({type(error).__name__}) ---")
             try:
@@ -4310,10 +4558,15 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         except (KeyError, OSError, RuntimeError, ValueError) as error:
             lines.append(f"profile-diagnostics-unavailable={type(error).__name__}")
 
+    # Preserve the compact causal sections ahead of variable-size snapshots and
+    # unit properties so the final bounded prefix cannot trim the failure detail.
+    lines[3:3] = priority_failure_lines
     lines.append("named_profile_failure_diagnostics=END")
     payload = ("\n".join(lines) + "\n").encode("utf-8", errors="replace")
-    if len(payload) > PROFILE_DIAGNOSTIC_LIMIT:
-        payload = payload[:PROFILE_DIAGNOSTIC_LIMIT - 40] + b"\n[artifact truncated]\n"
+    payload_limit = PROFILE_DIAGNOSTIC_LIMIT - PROFILE_DIAGNOSTIC_STDOUT_FOOTER_RESERVE
+    if len(payload) > payload_limit:
+        marker = b"\n[artifact truncated]\n"
+        payload = payload[:payload_limit - len(marker)] + marker
     print(payload.decode("utf-8", errors="replace"), end="", flush=True)
     runner_temp = os.environ.get("RUNNER_TEMP", "")
     if not runner_temp.startswith("/"):

@@ -1206,7 +1206,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertTrue(workspace_kwargs["kill_on_output_limit"])
         self.assertFalse(workspace_kwargs["stream"])
         self.assertTrue(workspace_kwargs["capture"])
-        self.assertTrue(workspace_kwargs["merge_stderr"])
+        self.assertFalse(workspace_kwargs.get("merge_stderr", False))
+        self.assertTrue(workspace_kwargs["preserve_capture_prefix"])
         properties = next(call.args[0] for call in commands.call_args_list
                           if any(str(arg).startswith("--property=") for arg in call.args[0]))
         requested = next(arg for arg in properties if str(arg).startswith("--property="))
@@ -1696,12 +1697,16 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
     def test_failed_vm_start_diagnostics_include_only_its_bounded_journal(self):
         instance = self.profile_instance()
         vm_invocation = "b" * 32
+        workspace_invocation = "c" * 32
         properties = (
             f"Id={instance.vm_unit}\nInvocationID={vm_invocation}\n"
             "ActiveState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=15\n"
             "ExecStart={ path=/private/qemu ; code=exited ; status=15/SIGTERM }\n"
             "ExecStartPost={ path=/private/readiness ; code=not-run ; status=0 }\n"
-            f"Id={instance.workspace_unit}\nActiveState=inactive\n")
+            f"Id={instance.workspace_unit}\nInvocationID={workspace_invocation}\n"
+            "ActiveState=inactive\n"
+            "ExecStart={ path=/private/workspace ; code=exited ; status=1/FAILURE }\n"
+            "ExecStartPost={ path=/private/socket-ready ; code=exited ; status=2/FAILURE }\n")
         vm_records = [
             {"_SYSTEMD_UNIT": instance.vm_unit,
              "_SYSTEMD_INVOCATION_ID": vm_invocation, "_PID": "2456",
@@ -1713,6 +1718,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
              "MESSAGE": "Manager failed to start named profile VM"},
         ]
         journal_calls = []
+
+        def verbose_recheck(lines, **_kwargs):
+            lines.append("verbose-runtime-snapshot=" + "x" * PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
 
         def bounded_command(argv):
             if any(str(arg).startswith("--property=") for arg in argv):
@@ -1734,7 +1742,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                     "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
                 mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
                 mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
-                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck",
+                                  side_effect=verbose_recheck), \
                 mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
                 mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
                 mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
@@ -1750,6 +1759,7 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         text = output.getvalue()
         for diagnostic_text in (text, artifact_text):
             self.assertIn("--- profile-vm-unit-journal ---", diagnostic_text)
+            self.assertIn("[artifact truncated]", diagnostic_text)
             self.assertIn("state=available scope=unit-invocation records=2", diagnostic_text)
             self.assertIn("Manager failed to start named", diagnostic_text)
             self.assertIn("profile_vm_unit_outcome=state=available Result=exit-code "
@@ -1758,18 +1768,189 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                           "outcome[1]=code=exited status=15", diagnostic_text)
             self.assertIn("profile_vm_exec_start_post_outcome=state=available commands=1 "
                           "outcome[1]=code=not-run status=0", diagnostic_text)
+            self.assertIn("profile-workspace-service-journal", diagnostic_text)
+            self.assertIn("workspace_exec_start_outcome=state=available commands=1 "
+                          "outcome[1]=code=exited status=1", diagnostic_text)
+            self.assertIn("workspace_exec_start_post_outcome=state=available commands=1 "
+                          "outcome[1]=code=exited status=2", diagnostic_text)
             self.assertNotIn("VM_FAILURE_PATH", diagnostic_text)
             self.assertNotIn("VM_FAILURE_SECRET", diagnostic_text)
             self.assertNotIn(vm_invocation, diagnostic_text)
-        self.assertEqual(len(journal_calls), 1)
-        argv, kwargs = journal_calls[0]
-        self.assertEqual(argv[argv.index("--unit") + 1], instance.vm_unit)
-        self.assertIn(f"--invocation={vm_invocation}", argv)
-        self.assertIn("--after-cursor=cursor-test", argv)
+        self.assertEqual(len(journal_calls), 2)
+        vm_argv, kwargs = next(
+            (argv, kwargs) for argv, kwargs in journal_calls
+            if argv[argv.index("--unit") + 1] == instance.vm_unit)
+        workspace_argv, _workspace_kwargs = next(
+            (argv, kwargs) for argv, kwargs in journal_calls
+            if instance.workspace_unit in argv)
+        self.assertIn(f"--invocation={vm_invocation}", vm_argv)
+        self.assertIn(f"_SYSTEMD_INVOCATION_ID={workspace_invocation}", workspace_argv)
+        self.assertIn("--after-cursor=cursor-test", vm_argv)
         self.assertGreater(kwargs["timeout"], 0)
         self.assertLessEqual(kwargs["timeout"], PROFILE.WORKSPACE_JOURNAL_TIMEOUT)
         self.assertEqual(kwargs["output_limit"], PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
         self.assertTrue(kwargs["kill_on_output_limit"])
+        self.assertNotIn("merge_stderr", kwargs)
+        self.assertTrue(kwargs["preserve_capture_prefix"])
+
+    def test_observer_candidate_failure_reaches_final_report_and_artifact(self):
+        instance = self.profile_instance()
+        target_pid = 2456
+        diagnostic = pid_namespace_diagnostic(
+            target_pid=target_pid, lookup_pid=target_pid, descriptor=9,
+            dirfd=17, observer_pid=789, dirfd_mount_id=41)
+        proc_observation = {
+            "status": "unavailable", "reason": "candidate_observation_incomplete",
+            "accepted_count": 0, "rejected_count": 1, "descriptor_views": [],
+            "descriptor_count": 2, "candidate_count": 2,
+            "candidate_reports": [
+                {"descriptor": 9, "outcome": "unavailable",
+                 "reasons": ["pid_namespace_unavailable"], "diagnostic": diagnostic},
+                # Unknown response fields must not leak through the final artifact.
+                {"descriptor": 11, "outcome": "rejected",
+                 "reasons": ["descriptor_not_directory"],
+                 "untrusted": "OBSERVER_SECRET_CANARY"},
+            ],
+            "candidate_reports_omitted": 0, "observation_error_count": 1,
+            "violation_count": 0, "invalid_count": 0,
+            "rejection_counts": {"descriptor_not_directory": 1,
+                                 "pid_namespace_unavailable": 1},
+        }
+        evidence = {
+            "unit": {"MainPID": str(target_pid)},
+            "process": {
+                "main": {"pid": target_pid},
+                "virtiofsd": [{"pid": target_pid, "proc_exposure": proc_observation}],
+            },
+        }
+
+        def bounded_command(argv):
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, f"Id={instance.vm_unit}\nActiveState=failed\n", False
+            return 0, "", False
+
+        def verbose_recheck(lines, **_kwargs):
+            lines.append("verbose-runtime-snapshot=" + "x" * PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-observer-report-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", None), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck",
+                                  side_effect=verbose_recheck), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=bounded_command), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence",
+                                  return_value=evidence), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence",
+                                  return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("observer refused"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        expected = (
+            "descriptor=9 security_outcome=unavailable reason=pid_namespace_unavailable "
+            "operation=readlink path=ns/pid caller=target-process-identity "
+            f"target_pid={target_pid} lookup_pid={target_pid} dirfd=17 "
+            "dirfd_role=target-process-directory")
+        for report in (output.getvalue(), artifact_text):
+            self.assertIn("profile-workspace-proc-candidate-diagnostics", report)
+            self.assertIn("profile_workspace_proc_observation=status=unavailable "
+                          "reason=candidate_observation_incomplete", report)
+            self.assertIn(expected, report)
+            self.assertIn("errno=13(EACCES)", report)
+            self.assertIn("profile_workspace_proc_candidate_reports_omitted=1", report)
+            self.assertIn("profile_workspace_proc_raw_candidate_reports=omitted", report)
+            self.assertNotIn("OBSERVER_SECRET_CANARY", report)
+            self.assertLessEqual(len(report.encode("utf-8")), PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+            self.assertIn("[artifact truncated]", report)
+
+    def test_failed_journal_query_exit_and_sanitized_stderr_reach_final_report(self):
+        instance = self.profile_instance()
+        vm_invocation = "b" * 32
+        workspace_invocation = "c" * 32
+        properties = (
+            f"Id={instance.vm_unit}\nInvocationID={vm_invocation}\n"
+            "ActiveState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=15\n"
+            "ExecStart={ path=/private/qemu ; code=exited ; status=15/SIGTERM }\n"
+            "ExecStartPost={ path=/private/readiness ; code=exited ; status=2/FAILURE }\n"
+            f"Id={instance.workspace_unit}\nInvocationID={workspace_invocation}\n"
+            "ActiveState=inactive\n")
+        journal_calls = []
+
+        def bounded_command(argv):
+            if any(str(arg).startswith("--property=") for arg in argv):
+                return 0, properties, False
+            return 0, "", False
+
+        def journal_command(argv, **kwargs):
+            journal_calls.append((argv, kwargs))
+            if any(str(arg).startswith("--invocation=") for arg in argv):
+                stderr = (
+                    f"journalctl: unknown option --invocation={vm_invocation} "
+                    "at /private/journal/secret profiles/ci-profile/workspace-secret "
+                    "profile ci-profile https://private.example/tenant/secret "
+                    "token=JOURNAL_SECRET_CANARY "
+                    + "x" * 900)
+                result = subprocess.CompletedProcess(argv, 1, b"", stderr.encode())
+            else:
+                result = subprocess.CompletedProcess(argv, 0, b"", b"")
+            result.output_truncated = False
+            return result
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="profile-journal-failure-report-") as temporary, \
+                contextlib.redirect_stdout(output), \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_SHA": "a" * 40, "RUNNER_TEMP": temporary}), \
+                mock.patch.object(PROFILE, "PROFILE_STARTED", True), \
+                mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-test"), \
+                mock.patch.object(PROFILE, "append_profile_runtime_host_recheck"), \
+                mock.patch.object(PROFILE, "append_last_command_diagnostics"), \
+                mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
+                mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
+                                  side_effect=bounded_command), \
+                mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                                  side_effect=journal_command), \
+                mock.patch.object(PROFILE, "profile_workspace_process_evidence", return_value={}), \
+                mock.patch.object(PROFILE, "profile_workspace_socket_evidence", return_value={}):
+            PROFILE.report_profile_startup_diagnostics(RuntimeError("readiness failed"))
+            artifact = pathlib.Path(temporary) / PROFILE.PROFILE_DIAGNOSTIC_NAME
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        for report in (output.getvalue(), artifact_text):
+            self.assertIn("--- profile-vm-unit-journal ---", report)
+            self.assertIn("state=unavailable reason=journal-command-failed exit=1", report)
+            self.assertIn("stderr=journalctl: unknown option --invocation=[INVOCATION]", report)
+            self.assertNotIn(vm_invocation, report)
+            self.assertNotIn(workspace_invocation, report)
+            self.assertNotIn("cursor-test", report)
+            self.assertNotIn("/private/journal/secret", report)
+            self.assertNotIn("workspace-secret", report)
+            self.assertNotIn("profile ci-profile", report)
+            self.assertNotIn("private.example", report)
+            self.assertIn("[REDACTED PATH]", report)
+            self.assertIn("profile [REDACTED]", report)
+            self.assertIn("[REDACTED URL]", report)
+            self.assertNotIn("JOURNAL_SECRET_CANARY", report)
+            self.assertLessEqual(len(report.encode("utf-8")), PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
+        self.assertEqual(len(journal_calls), 2)
+        vm_argv, vm_kwargs = next(
+            call for call in journal_calls
+            if any(str(arg).startswith("--invocation=") for arg in call[0]))
+        self.assertIn(f"--invocation={vm_invocation}", vm_argv)
+        self.assertEqual(vm_argv[vm_argv.index("--unit") + 1], instance.vm_unit)
+        self.assertIn("--after-cursor=cursor-test", vm_argv)
+        self.assertFalse(vm_kwargs.get("merge_stderr", False))
+        self.assertLessEqual(len(next(
+            line for line in artifact_text.splitlines()
+            if line.startswith("state=unavailable reason=journal-command-failed")).encode()),
+            PROFILE.PROFILE_JOURNAL_COMMAND_STDERR_LIMIT + 100)
 
     def test_workspace_exec_outcomes_report_missing_and_malformed_properties_safely(self):
         missing = PROFILE.workspace_unit_exec_outcome_summaries(
@@ -2075,9 +2256,15 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("state=partial", summary)
         self.assertIn("partial_reason=journal-command-failed", summary)
         self.assertIn("stage=mount-readonly-procfs", summary)
-        self.assertEqual(PROFILE.summarize_workspace_unit_journal_output(
-            "permission denied", self.WORKSPACE_UNIT, self.INVOCATION_ID, returncode=1),
-            "state=unavailable reason=journal-command-failed")
+        failed = PROFILE.summarize_workspace_unit_journal_output(
+            "permission denied", self.WORKSPACE_UNIT, self.INVOCATION_ID,
+            returncode=1, command_stderr=(
+                f"journalctl: permission denied for {self.WORKSPACE_UNIT} "
+                f"invocation={self.INVOCATION_ID} /private/journal/path"))
+        self.assertIn("state=unavailable reason=journal-command-failed exit=1", failed)
+        self.assertIn("stderr=journalctl: permission denied for [GENERATED UNIT]", failed)
+        self.assertNotIn(self.INVOCATION_ID, failed)
+        self.assertNotIn("/private", failed)
 
     def test_real_journal_acquisition_keeps_primary_at_output_cap(self):
         primary = {
