@@ -49,6 +49,9 @@ CODE_LOCK = CONFIG / "code-update.lock"
 CODE_MARKER = CONFIG / "code-update.in-progress"
 OWNER_RECORD = CONFIG / "profile-control-owner.json"
 MAX_REQUEST = 12 * 1024
+MAX_GUEST_COMMAND_ARGUMENTS = 64
+MAX_GUEST_COMMAND_BYTES = 4 * 1024
+MAX_GUEST_COMMAND_TIMEOUT = 3600
 PROFILE_ROUTE_TRACE_TAG = "little-mester-profile-control"
 PROFILE_ROUTE_TRACE_OPERATIONS = frozenset({"ssh", "tui"})
 PROFILE_ROUTE_TRACE_PHASES = frozenset({
@@ -5965,7 +5968,9 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                               repository: str | None = None, unsafe_recurse: bool = False,
                               reassign: bool = False,
                               catalog_lock_fd: int | None = None,
-                              maintenance_lock_fd: int | None = None) -> int:
+                              maintenance_lock_fd: int | None = None,
+                              guest_command: list[str] | None = None,
+                              command_timeout_seconds: int = 300) -> int:
     _require_owner(caller_uid)
     if operation == "install":
         if name is None:
@@ -6136,6 +6141,37 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         _cleanup_stopped_profile_artifacts(instance)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0
+    if operation == "exec":
+        if vm_state != "active":
+            raise Refused("named profile VM must be active before guest command execution")
+        _verify_owner_ssh_artifacts(mapping, instance)
+        owner = pwd.getpwuid(caller_uid)
+        with _system_vm_lease(instance, mapping) as lifecycle:
+            validate_command = getattr(lifecycle, "guest_command_shell_line", None)
+            run_command = getattr(lifecycle, "run_guest_command", None)
+            if not callable(validate_command) or not callable(run_command):
+                raise Refused("the profile's pinned runtime does not support guest exec")
+            try:
+                validate_command(guest_command, command_timeout_seconds)
+            except lifecycle.Refused as error:
+                raise Refused(f"guest command request was refused: {error}") from error
+            os.environ.clear()
+            os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                               "HOME": owner.pw_dir,
+                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+            if maintenance_lock_fd is not None:
+                fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
+            _drop_privileges(owner, [])
+            try:
+                return run_command(
+                    guest_command, timeout_seconds=command_timeout_seconds,
+                    ssh_port=instance.ssh_port, identity_file=instance.control_key,
+                    known_hosts=instance.known_hosts,
+                    expected_identity_uid=owner.pw_uid,
+                    runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
+                    expected_runtime_uid=owner.pw_uid)
+            except lifecycle.Refused as error:
+                raise Refused(f"guest command SSH was refused: {error}") from error
     if operation in ("ssh", "tui"):
         if vm_state != "active":
             raise Refused("named profile VM must be active before SSH or TUI")
@@ -6185,12 +6221,16 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                      caller_uid: int, workspace_path: str | None = None,
                      repository: str | None = None, unsafe_recurse: bool = False,
                      reassign: bool = False,
-                     maintenance_lock_fd: int | None = None) -> int:
+                     maintenance_lock_fd: int | None = None,
+                     guest_command: list[str] | None = None,
+                     command_timeout_seconds: int = 300) -> int:
     if operation in ("profiles-list", "profiles-show") or name is None:
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
-            maintenance_lock_fd=maintenance_lock_fd)
+            maintenance_lock_fd=maintenance_lock_fd,
+            guest_command=guest_command,
+            command_timeout_seconds=command_timeout_seconds)
     _require_owner(caller_uid)
     if operation in ("ssh", "tui"):
         _profile_route_event(operation, "owner_authorized")
@@ -6204,7 +6244,9 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             return _owner_operation_unlocked(
                 operation, name, runtime_sha, caller_uid, workspace_path,
                 repository, unsafe_recurse, reassign,
-                maintenance_lock_fd=maintenance_lock_fd)
+                maintenance_lock_fd=maintenance_lock_fd,
+                guest_command=guest_command,
+                command_timeout_seconds=command_timeout_seconds)
         finally:
             os.close(code_lock_fd)
     if operation == "install":
@@ -6213,7 +6255,9 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
-            maintenance_lock_fd=maintenance_lock_fd)
+            maintenance_lock_fd=maintenance_lock_fd,
+            guest_command=guest_command,
+            command_timeout_seconds=command_timeout_seconds)
     if operation == "up":
         catalog_fd = _take_profile_catalog_lock(
             exclusive=workspace_path is not None, operation="profile start snapshot")
@@ -6223,7 +6267,9 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             return _owner_operation_unlocked(
                 operation, name, runtime_sha, caller_uid, workspace_path,
                 repository, unsafe_recurse, reassign, catalog_lock_fd=catalog_fd,
-                maintenance_lock_fd=maintenance_lock_fd)
+                maintenance_lock_fd=maintenance_lock_fd,
+                guest_command=guest_command,
+                command_timeout_seconds=command_timeout_seconds)
         finally:
             if profile_fd is not None:
                 os.close(profile_fd)
@@ -6239,32 +6285,97 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
-            maintenance_lock_fd=maintenance_lock_fd)
+            maintenance_lock_fd=maintenance_lock_fd,
+            guest_command=guest_command,
+            command_timeout_seconds=command_timeout_seconds)
     finally:
         os.close(lock_fd)
 
 
-def _read_request() -> dict:
+def _read_request(input_fd: int = 0) -> dict:
+    # Read the JSON envelope one byte at a time so a BufferedReader cannot
+    # consume guest stdin that follows it on the same sudo pipe. For `exec`,
+    # every byte after this newline is raw guest stdin, not command framing.
     data = bytearray()
-    while block := sys.stdin.buffer.read(min(1024, MAX_REQUEST + 1 - len(data))):
+    while len(data) <= MAX_REQUEST:
+        try:
+            block = os.read(input_fd, 1)
+        except InterruptedError:
+            continue
+        if not block:
+            break
         data.extend(block)
-        if len(data) > MAX_REQUEST:
-            raise Refused("profile control request exceeds its fixed bound")
+        if block == b"\n":
+            break
+    if len(data) > MAX_REQUEST:
+        raise Refused("profile control request exceeds its fixed bound")
+    if not data.endswith(b"\n"):
+        raise Refused("profile control request is missing its line terminator")
     try:
-        request = json.loads(data, object_pairs_hook=_reject_duplicate_pairs)
+        request = json.loads(data[:-1], object_pairs_hook=_reject_duplicate_pairs)
     except (UnicodeError, json.JSONDecodeError) as error:
         raise Refused("profile control request is malformed JSON") from error
     fields = {"schema_version", "operation", "name", "runtime_sha",
-              "workspace_path", "repository", "unsafe_recurse", "reassign"}
+              "workspace_path", "repository", "unsafe_recurse", "reassign",
+              "guest_command", "command_timeout_seconds"}
     if not isinstance(request, dict) or set(request) - fields:
         raise Refused("profile control request has unknown fields")
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
-            "install", "up", "down", "status", "ssh", "tui", "reset",
+            "install", "up", "down", "status", "ssh", "tui", "exec", "reset",
             "profiles-list", "profiles-show", "remove", "runtime-inventory",
             "runtime-prune-dry-run", "runtime-prune"):
         raise Refused("profile control operation is not allowlisted")
+    if request["operation"] == "exec":
+        if set(request) != {"schema_version", "operation", "name",
+                            "guest_command", "command_timeout_seconds"}:
+            raise Refused("guest exec request has an incomplete schema")
+        name = request.get("name")
+        policy = _core()._instance_policy()
+        if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+                or name in policy.RESERVED_NAMES):
+            raise Refused("profile selector is outside its allowed grammar")
+        command = request.get("guest_command")
+        if (not isinstance(command, list)
+                or not 1 <= len(command) <= MAX_GUEST_COMMAND_ARGUMENTS
+                or not command[0]
+                or any(not isinstance(argument, str) or "\0" in argument
+                       or any((ord(character) < 0x20 and character not in "\n\t")
+                              or ord(character) == 0x7f
+                              for character in argument)
+                       for argument in command)):
+            raise Refused("guest exec argv is malformed or outside its fixed bound")
+        try:
+            command_bytes = sum(len(argument.encode("utf-8", errors="strict"))
+                                for argument in command)
+        except UnicodeError as error:
+            raise Refused("guest exec argv is not valid UTF-8") from error
+        if command_bytes > MAX_GUEST_COMMAND_BYTES:
+            raise Refused("guest exec argv exceeds its fixed byte bound")
+        timeout_seconds = request.get("command_timeout_seconds")
+        if (type(timeout_seconds) is not int
+                or not 1 <= timeout_seconds <= MAX_GUEST_COMMAND_TIMEOUT):
+            raise Refused("guest exec timeout is outside its fixed 1..3600 second bound")
+        return {"operation": "exec", "name": name, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False,
+                "guest_command": command,
+                "command_timeout_seconds": timeout_seconds}
+
+    # Lifecycle/catalog helpers have no second input channel. Preserve their
+    # original closed request contract by rejecting trailing bytes to EOF.
+    trailing = bytearray()
+    while len(trailing) <= MAX_REQUEST:
+        try:
+            block = os.read(input_fd, min(1024, MAX_REQUEST + 1 - len(trailing)))
+        except InterruptedError:
+            continue
+        if not block:
+            break
+        trailing.extend(block)
+    if trailing:
+        raise Refused("profile control request has trailing bytes")
     if request["operation"] == "profiles-list":
         if set(request) != {"schema_version", "operation"}:
             raise Refused("profile list request has an incomplete schema")
@@ -6402,7 +6513,9 @@ def main(argv: list[str] | None = None) -> int:
                 request["operation"], request["name"], request["runtime_sha"], caller_uid,
                 request["workspace_path"], request["repository"],
                 request["unsafe_recurse"], request["reassign"],
-                maintenance_lock_fd=maintenance_fd)
+                maintenance_lock_fd=maintenance_fd,
+                guest_command=request.get("guest_command"),
+                command_timeout_seconds=request.get("command_timeout_seconds", 300))
         finally:
             os.close(maintenance_fd)
     except (OSError, KeyError, Refused, ValueError, subprocess.SubprocessError) as error:

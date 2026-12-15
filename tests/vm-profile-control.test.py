@@ -252,7 +252,7 @@ class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
 
     def test_restart_readback_requires_host_edit_and_mapped_gid(self):
         with (mock.patch.object(CI_PROFILE, "profile_workspace_secondary_gid", return_value=(44, 1002)),
-              mock.patch.object(CI_PROFILE, "profile_guest_ssh") as ssh):
+              mock.patch.object(CI_PROFILE, "profile_guest_exec") as ssh):
             CI_PROFILE.verify_profile_workspace_secondary_gid_readback(
                 SimpleNamespace(owner_uid=1000), "fixture")
         argv = shlex.split(ssh.call_args.args[1])
@@ -564,9 +564,15 @@ class ProfileRouteTraceTests(unittest.TestCase):
 
 class RequestTests(unittest.TestCase):
     def read_request(self, payload: bytes) -> dict:
-        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
-        with mock.patch.object(CONTROL.sys, "stdin", stdin):
-            return CONTROL._read_request()
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, payload)
+        finally:
+            os.close(write_fd)
+        try:
+            return CONTROL._read_request(read_fd)
+        finally:
+            os.close(read_fd)
 
     def test_lifecycle_protocol_has_only_name_and_operation(self):
         request = self.read_request(b'{"schema_version":1,"operation":"status","name":"dev"}\n')
@@ -586,6 +592,52 @@ class RequestTests(unittest.TestCase):
                 b'{"schema_version":1,"operation":"reset","name":"system"}'):
             with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
                 self.read_request(payload)
+
+    def test_exec_protocol_keeps_raw_guest_stdin_after_one_request_line(self):
+        command = ["python3", "-c", "print('argv')", "-oProxyCommand=none"]
+        request = {"schema_version": 1, "operation": "exec", "name": "dev",
+                   "guest_command": command, "command_timeout_seconds": 45}
+        header = (json.dumps(request, sort_keys=True, separators=(",", ":"))
+                  + "\n").encode("ascii")
+        raw_guest_stdin = b"binary\x00stdin\xff\n"
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, header + raw_guest_stdin)
+            os.close(write_fd)
+            write_fd = -1
+            parsed = CONTROL._read_request(read_fd)
+            self.assertEqual(parsed, {
+                "operation": "exec", "name": "dev", "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False,
+                "guest_command": command,
+                "command_timeout_seconds": 45})
+            self.assertEqual(os.read(read_fd, len(raw_guest_stdin)), raw_guest_stdin)
+        finally:
+            os.close(read_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+
+    def test_exec_protocol_rejects_target_or_timeout_injection_and_malformed_argv(self):
+        base = {"schema_version": 1, "operation": "exec", "name": "dev",
+                "guest_command": ["true"], "command_timeout_seconds": 10}
+        cases = []
+        for field, value in (("name", "system"), ("command_timeout_seconds", True),
+                             ("command_timeout_seconds", 3601),
+                             ("guest_command", []), ("guest_command", [""]),
+                             ("guest_command", ["true", "x\x01foo"]),
+                             ("guest_command", ["x" * 4097]),
+                             ("unexpected", "field")):
+            candidate = {**base, field: value}
+            cases.append(candidate)
+        for request in cases:
+            payload = (json.dumps(request, sort_keys=True, separators=(",", ":"))
+                       + "\n").encode("ascii")
+            with self.subTest(request=request), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+        trailing_guest_stdin = (json.dumps(base, sort_keys=True, separators=(",", ":"))
+                                + "\nnot-guest-stdin").encode("ascii")
+        self.assertEqual(self.read_request(trailing_guest_stdin)["operation"], "exec")
 
 
 class RuntimeInventoryTests(unittest.TestCase):
@@ -842,9 +894,15 @@ class RuntimeInventoryTests(unittest.TestCase):
 
 class ProfileCatalogRequestTests(unittest.TestCase):
     def read_request(self, payload: bytes) -> dict:
-        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
-        with mock.patch.object(CONTROL.sys, "stdin", stdin):
-            return CONTROL._read_request()
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, payload)
+        finally:
+            os.close(write_fd)
+        try:
+            return CONTROL._read_request(read_fd)
+        finally:
+            os.close(read_fd)
 
     def test_profile_catalog_protocol_is_closed_and_owner_scoped(self):
         listing = self.read_request(b'{"schema_version":1,"operation":"profiles-list"}\n')
@@ -867,14 +925,16 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                 self.read_request(payload)
 
     def test_installed_helper_lists_an_absent_first_install_catalog(self):
-        payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
-        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
         stdout = io.StringIO()
         with tempfile.TemporaryDirectory(prefix="profile-empty-catalog-") as temporary:
             catalog = pathlib.Path(temporary) / "profiles"
             maintenance_fd = os.open(os.devnull, os.O_RDONLY)
             try:
-                with (mock.patch.object(CONTROL.sys, "stdin", stdin),
+                with (mock.patch.object(CONTROL, "_read_request", return_value={
+                            "operation": "profiles-list", "name": None,
+                            "runtime_sha": None, "workspace_path": None,
+                            "repository": None, "unsafe_recurse": False,
+                            "reassign": False}),
                       contextlib.redirect_stdout(stdout),
                       mock.patch.object(CONTROL.os, "geteuid", return_value=0),
                       mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(os.getuid())}),
@@ -892,6 +952,48 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                     pass
         self.assertEqual(json.loads(stdout.getvalue()), {"profiles": []})
         self.assertFalse(catalog.exists())
+
+    def test_exec_request_parser_reaches_main_dispatch_and_leaves_guest_stdin(self):
+        owner_uid = os.getuid()
+        command = ["python3", "-c", "print('ok')", "-oProxyCommand=none"]
+        request = {
+            "schema_version": 1, "operation": "exec", "name": "dev",
+            "guest_command": command, "command_timeout_seconds": 45,
+        }
+        header = (json.dumps(request, sort_keys=True, separators=(",", ":"))
+                  + "\n").encode("ascii")
+        guest_stdin = b"unframed-stdin\x00\xff\n"
+        read_fd, write_fd = os.pipe()
+        maintenance_fd = os.open(os.devnull, os.O_RDONLY)
+        saved_stdin = os.dup(0)
+        os.write(write_fd, header + guest_stdin)
+        os.close(write_fd)
+        policy = SimpleNamespace(PROFILE_NAME=re.compile(r"^[a-z][a-z0-9-]{0,31}$"),
+                                 RESERVED_NAMES={"system", "profiles"})
+        dispatch = mock.Mock(return_value=37)
+        try:
+            os.dup2(read_fd, 0)
+            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                  mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(owner_uid)}),
+                  mock.patch.object(CONTROL, "_core",
+                                    return_value=SimpleNamespace(_instance_policy=lambda: policy)),
+                  mock.patch.object(CONTROL, "_take_maintenance_lock",
+                                    return_value=maintenance_fd),
+                  mock.patch.object(CONTROL, "_owner_operation", dispatch)):
+                self.assertEqual(CONTROL.main([]), 37)
+            self.assertEqual(os.read(0, len(guest_stdin)), guest_stdin)
+        finally:
+            os.dup2(saved_stdin, 0)
+            os.close(saved_stdin)
+            os.close(read_fd)
+            try:
+                os.close(maintenance_fd)
+            except OSError:
+                pass
+        dispatch.assert_called_once_with(
+            "exec", "dev", None, owner_uid, None, None, False, False,
+            maintenance_lock_fd=maintenance_fd, guest_command=command,
+            command_timeout_seconds=45)
 
     def test_profile_public_record_contains_only_owner_safe_fields(self):
         owner_uid = os.getuid()
@@ -1050,6 +1152,73 @@ class ProfileCatalogRequestTests(unittest.TestCase):
              "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
              "tty_opened", "tty_rebound", "privileges_dropped", "ssh_exec_started",
              "ssh_exec_returned"])
+
+    def test_guest_exec_is_owner_authorized_pinned_and_never_opens_a_tty(self):
+        owner = pwd.getpwuid(os.getuid())
+        runtime_sha = "a" * 40
+        instance = SimpleNamespace(
+            kind="profile", name="dev", runtime_sha=runtime_sha, owner_uid=owner.pw_uid,
+            ssh_port=22223, control_key=pathlib.Path("/profile/client/control_ed25519"),
+            known_hosts=pathlib.Path("/profile/client/known_hosts"),
+            vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+            workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
+        mapping = {"owner_uid": owner.pw_uid,
+                   "runtime": {"sha": runtime_sha, "manifest_sha256": "b" * 64}}
+        guest_argv = ["/usr/bin/true", "-oProxyCommand=none"]
+        lifecycle = SimpleNamespace(
+            Refused=RuntimeError,
+            guest_command_shell_line=mock.Mock(return_value="/usr/bin/true -oProxyCommand=none"),
+            run_guest_command=mock.Mock(return_value=7))
+        lease_seen = []
+
+        @contextlib.contextmanager
+        def pinned_lease(selected_instance, selected_mapping):
+            lease_seen.append((selected_instance, selected_mapping))
+            self.assertEqual(selected_instance.runtime_sha,
+                             selected_mapping["runtime"]["sha"])
+            yield lifecycle
+
+        closed = []
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_profile_operation_lock", return_value=99),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
+              mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts") as verify_artifacts,
+              mock.patch.object(CONTROL, "_system_vm_lease", side_effect=pinned_lease),
+              mock.patch.object(CONTROL, "_drop_privileges") as drop,
+              mock.patch.object(CONTROL.os, "open",
+                                side_effect=AssertionError("noninteractive exec opened /dev/tty")),
+              mock.patch.object(CONTROL.os, "close", side_effect=closed.append),
+              mock.patch.dict(CONTROL.os.environ, {"TERM": "must-not-survive"}, clear=True)):
+            result = CONTROL._owner_operation(
+                "exec", "dev", None, owner.pw_uid,
+                guest_command=guest_argv, command_timeout_seconds=45)
+            self.assertEqual(set(CONTROL.os.environ), {"PATH", "HOME", "LANG", "LC_ALL"})
+        self.assertEqual(result, 7)
+        self.assertEqual(lease_seen, [(instance, mapping)])
+        verify_artifacts.assert_called_once_with(mapping, instance)
+        lifecycle.guest_command_shell_line.assert_called_once_with(guest_argv, 45)
+        lifecycle.run_guest_command.assert_called_once_with(
+            guest_argv, timeout_seconds=45, ssh_port=22223,
+            identity_file=instance.control_key, known_hosts=instance.known_hosts,
+            expected_identity_uid=owner.pw_uid,
+            runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
+            expected_runtime_uid=owner.pw_uid)
+        drop.assert_called_once_with(owner, [])
+        self.assertEqual(closed, [99])
+
+    def test_guest_exec_refuses_unauthorized_owner_before_profile_resolution(self):
+        with (mock.patch.object(CONTROL, "_require_owner",
+                                side_effect=CONTROL.Refused("wrong owner")),
+              mock.patch.object(CONTROL, "_load_profile") as load_profile,
+              mock.patch.object(CONTROL, "_take_profile_operation_lock") as take_lock):
+            with self.assertRaisesRegex(CONTROL.Refused, "wrong owner"):
+                CONTROL._owner_operation(
+                    "exec", "dev", None, os.getuid() + 1,
+                    guest_command=["true"], command_timeout_seconds=10)
+        load_profile.assert_not_called()
+        take_lock.assert_not_called()
 
     def test_install_protocol_requires_complete_sha(self):
         request = self.read_request((json.dumps({
@@ -3857,16 +4026,22 @@ class ProfileRemovalTests(unittest.TestCase):
 
     def test_remove_protocol_accepts_exact_profile_name_only(self):
         def read(payload):
-            stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
-            with mock.patch.object(CONTROL.sys, "stdin", stdin):
-                return CONTROL._read_request()
+            read_fd, write_fd = os.pipe()
+            try:
+                os.write(write_fd, payload)
+            finally:
+                os.close(write_fd)
+            try:
+                return CONTROL._read_request(read_fd)
+            finally:
+                os.close(read_fd)
 
         parsed = read(b'{"schema_version":1,"operation":"remove","name":"dev"}\n')
         self.assertEqual(parsed["operation"], "remove")
         self.assertEqual(parsed["name"], "dev")
         with self.assertRaisesRegex(CONTROL.Refused, "incomplete"):
             read(b'{"schema_version":1,"operation":"remove","name":"dev",'
-                 b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+                 b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n')
 
 
 class RuntimeEnrollmentTests(unittest.TestCase):
@@ -3991,9 +4166,6 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                            "allocated_bytes": info.st_blocks * 512},
                 "disk": True, "base_path": str(pathlib.Path(temporary) / "base.qcow2"),
             }
-            request = io.TextIOWrapper(io.BytesIO(
-                b'{"schema_version":1,"operation":"reset","name":"dev"}'))
-
             def dispatch(operation, _name, _runtime_sha, _caller_uid, *_args, **_kwargs):
                 self.assertEqual(operation, "reset")
                 return CONTROL._verify_reset_artifact(disk, spec, core)
@@ -4002,7 +4174,10 @@ class FixedOverlayInspectorTests(unittest.TestCase):
             stderr = io.StringIO()
             with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
                   mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": "1000"}),
-                  mock.patch.object(CONTROL.sys, "stdin", request),
+                  mock.patch.object(CONTROL, "_read_request", return_value={
+                      "operation": "reset", "name": "dev", "runtime_sha": None,
+                      "workspace_path": None, "repository": None,
+                      "unsafe_recurse": False, "reassign": False}),
                   mock.patch.object(CONTROL.sys, "dont_write_bytecode",
                                     CONTROL.sys.dont_write_bytecode),
                   mock.patch.object(CONTROL, "_take_maintenance_lock",

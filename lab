@@ -181,6 +181,42 @@ warn_hooks() {
   fi
 }
 
+parse_vm_guest_exec() {
+  VM_GUEST_EXEC_TIMEOUT=300
+  VM_GUEST_EXEC_ARGV=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --timeout)
+        [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,3}$ ]] || {
+          echo "--timeout requires an integer from 1 to 3600" >&2
+          return 2
+        }
+        VM_GUEST_EXEC_TIMEOUT=$((10#$2))
+        (( VM_GUEST_EXEC_TIMEOUT <= 3600 )) || {
+          echo "--timeout requires an integer from 1 to 3600" >&2
+          return 2
+        }
+        shift 2
+        ;;
+      --)
+        shift
+        [[ $# -ge 1 ]] || {
+          echo "guest exec requires a command after --" >&2
+          return 2
+        }
+        VM_GUEST_EXEC_ARGV=("$@")
+        return 0
+        ;;
+      *)
+        echo "guest exec options must precede the explicit -- boundary" >&2
+        return 2
+        ;;
+    esac
+  done
+  echo "guest exec requires an explicit -- COMMAND boundary" >&2
+  return 2
+}
+
 # Parse flags (they must come BEFORE the subcommand or workspace path)
 # shellcheck disable=SC2034
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -219,7 +255,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       fi
       vm_operation="${1:-}"
       [[ -n "$vm_operation" ]] || {
-        echo "Usage: ./lab vm [--profile NAME] {install|up|down|status|ssh|tui|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
+        echo "Usage: ./lab vm [--profile NAME] {install|up|down|status|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
         exit 2
       }
       shift
@@ -278,18 +314,25 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
               *) echo "Unknown profile up option: $1" >&2; exit 2 ;;
             esac
           done
+        elif [[ "$profile_operation" == exec ]]; then
+          parse_vm_guest_exec "${@:3}" || exit 2
         elif [[ $# -ne 2 ]]; then
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
           exit 2
         fi
-        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui|reset|remove)$ && \
+        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui|exec|reset|remove)$ && \
            "$profile_name" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
           exit 2
         }
         if [[ "$profile_operation" == install || "$profile_operation" == up || \
-              "$profile_operation" == ssh || "$profile_operation" == tui ]]; then
-          "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+              "$profile_operation" == ssh || "$profile_operation" == tui || \
+              "$profile_operation" == exec ]]; then
+          if [[ "$profile_operation" == exec ]]; then
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production >&2
+          else
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+          fi
         fi
         profile_args=(--profile-operation "$profile_operation" --profile-name "$profile_name")
         if [[ "$profile_operation" == install ]]; then
@@ -299,6 +342,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         elif [[ ${#profile_prefix[@]} -ne 0 ]]; then
           echo "--prefix is supported only for profile install" >&2
           exit 2
+        fi
+        if [[ "$profile_operation" == exec ]]; then
+          profile_args+=(--profile-command-timeout "$VM_GUEST_EXEC_TIMEOUT" \
+            --profile-command "${VM_GUEST_EXEC_ARGV[@]}")
         fi
         if [[ "$profile_operation" == up ]]; then
           if [[ -z "$profile_dir" && "$profile_unsafe_recurse" == 1 ]]; then
@@ -334,7 +381,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm "$vm_operation" \
           --sha "$vm_sha" --repo "$LAB_DIR" "$@"
       fi
-      if [[ "$vm_operation" =~ ^(install|up|down|status|ssh|tui|reset|remove)$ ]]; then
+      if [[ "$vm_operation" =~ ^(install|up|down|status|ssh|tui|exec|reset|remove)$ ]]; then
         profile_dir=""
         profile_unsafe_recurse=0
         profile_reassign=0
@@ -348,15 +395,26 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
               *) echo "Unknown named profile up option: $1" >&2; exit 2 ;;
             esac
           done
+        elif [[ "$vm_operation" == exec ]]; then
+          parse_vm_guest_exec "$@" || exit 2
         elif [[ $# -ne 0 ]]; then
           echo "Named profile operation $vm_operation does not accept positional options" >&2
           exit 2
         fi
         if [[ "$vm_operation" == install || "$vm_operation" == up || \
-              "$vm_operation" == ssh || "$vm_operation" == tui ]]; then
-          "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+              "$vm_operation" == ssh || "$vm_operation" == tui || \
+              "$vm_operation" == exec ]]; then
+          if [[ "$vm_operation" == exec ]]; then
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production >&2
+          else
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+          fi
         fi
         profile_args=(--profile-operation "$vm_operation" --profile-name "$vm_profile")
+        if [[ "$vm_operation" == exec ]]; then
+          profile_args+=(--profile-command-timeout "$VM_GUEST_EXEC_TIMEOUT" \
+            --profile-command "${VM_GUEST_EXEC_ARGV[@]}")
+        fi
         if [[ "$vm_operation" == install ]]; then
           profile_sha="$(/usr/bin/git -C "$LAB_DIR" rev-parse --verify HEAD)" \
             || die "cannot resolve the pinned profile runtime commit"

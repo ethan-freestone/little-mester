@@ -13,8 +13,10 @@ import io
 import json
 import os
 import pathlib
+import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -22,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 
@@ -33,6 +36,17 @@ if SPEC is None or SPEC.loader is None:
 PROFILE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PROFILE
 SPEC.loader.exec_module(PROFILE)
+SHELL_READINESS_FIXTURE = ROOT / "tests/fixtures/profile-shell-readiness.py"
+
+
+def run_shell_readiness_fixture(home: pathlib.Path, token: str, operation: str,
+                                *extra_arguments: str, timeout: int = 5):
+    environment = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(
+        ["/usr/bin/python3", "-I", str(SHELL_READINESS_FIXTURE),
+         "--token", token, "--operation", operation, *extra_arguments],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
+        timeout=timeout, check=False)
 OBSERVER_SPEC = importlib.util.spec_from_file_location(
     "ci_kvm_profile_observer_tests", ROOT / "tests/ci-kvm-profile-observer.py")
 if OBSERVER_SPEC is None or OBSERVER_SPEC.loader is None:
@@ -3212,7 +3226,7 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                   mock.patch.object(PROFILE, "verify_profile_workspace",
                                     side_effect=write_workspace_fixture),
                   mock.patch.object(PROFILE, "verify_profile_workspace_readback") as readback,
-                  mock.patch.object(PROFILE, "profile_guest_ssh", return_value=b"") as guest_ssh,
+                  mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"") as guest_ssh,
                   mock.patch.object(
                       PROFILE.SYSTEM_ACCEPTANCE, "_guest_persistence_marker_command",
                       side_effect=lambda operation, *_args:
@@ -4362,6 +4376,9 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                 event_log.append("cross-isolation-complete")
                 PROFILE.shutdown_profile_qualification(
                     first, peer, marker, "token", mapping_path, {})
+                PROFILE.record_profile_stage(
+                    "interactive_ssh", "PASS",
+                    reason="guest shell readiness and sentinel passed", duration_ms=1)
                 PROFILE.finish_profile_functional_acceptance(time.monotonic() - 1)
 
             patchers = (
@@ -4388,7 +4405,7 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
                                   side_effect=service_state),
                 mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
                                   side_effect=protected_path_lstat),
-                mock.patch.object(PROFILE, "profile_guest_ssh",
+                mock.patch.object(PROFILE, "profile_guest_exec",
                                   side_effect=lambda *_args, **_kwargs:
                                   event_log.append("primary-guest-check")),
                 mock.patch.object(PROFILE, "qualification", side_effect=qualification),
@@ -4858,7 +4875,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
                 guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
                 guest_output.chmod(0o600)
 
-            with (mock.patch.object(PROFILE, "profile_guest_ssh",
+            with (mock.patch.object(PROFILE, "profile_guest_exec",
                                     side_effect=capture_workspace_write),
                   mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid")):
                 PROFILE.verify_profile_workspace(instance, workspace, expected)
@@ -4875,7 +4892,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
             with (mock.patch.object(PROFILE, "profile_workspace_secondary_gid",
                                     return_value=(1002, 1001)),
-                  mock.patch.object(PROFILE, "profile_guest_ssh",
+                  mock.patch.object(PROFILE, "profile_guest_exec",
                                     side_effect=lambda _instance, command, **_kwargs:
                                     captured.append(command))):
                 PROFILE.verify_profile_workspace_secondary_gid_readback(instance, expected)
@@ -4883,7 +4900,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
             path = workspace / ".profile-guest-fixture"
             path.write_text("guest-workspace-" + expected, encoding="ascii")
-            with (mock.patch.object(PROFILE, "profile_guest_ssh",
+            with (mock.patch.object(PROFILE, "profile_guest_exec",
                                     side_effect=lambda _instance, command, **_kwargs:
                                     captured.append(command)),
                   mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid_readback")):
@@ -4897,7 +4914,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
             b"[{}]",
         ))
         with mock.patch.object(
-                PROFILE, "profile_guest_ssh",
+                PROFILE, "profile_guest_exec",
                 side_effect=lambda _instance, command, **_kwargs: (
                     commands.append(command), next(responses))[1]):
             self.assertEqual(PROFILE.profile_metrics_identity(SimpleNamespace()),
@@ -4923,19 +4940,298 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
         self.assertIn('sys.argv[6] not in ("true","false")', script)
 
 
-class ProfileGuestSshAdapterTests(unittest.TestCase):
-    def test_public_pty_adapter_preserves_early_input_through_real_openssh(self):
-        """Exercise bounded PTY input over sshd with a gate-controlled handoff.
+class ProfileGuestExecOpenSshTests(unittest.TestCase):
+    def test_shell_readiness_fixture_preserves_existing_and_missing_bashrc(self):
+        token = "a" * 32
+        with tempfile.TemporaryDirectory(prefix="profile-shell-init-fixture-") as temporary:
+            home = pathlib.Path(temporary)
+            os.chmod(home, 0o700)
+            config = home / ".bashrc"
 
-        The static local helper models only the request pipe and /dev/tty
-        rebind. This does not exercise sudo/profile authorization, protected
-        owner records, runtime leasing, privilege drop, or VM guest/host
-        separation; those production boundaries remain out of scope.
-        """
+            def run_fixture(operation):
+                return run_shell_readiness_fixture(home, token, operation)
+
+            original = b"export PROFILE_FIXTURE='preserve-me'\n"
+            config.write_bytes(original)
+            config.chmod(0o640)
+            os.utime(config, ns=(1_600_000_001_123_456_789, 1_600_000_002_234_567_890))
+            xattrs_before = {}
+            try:
+                os.setxattr(config, "user.lm-profile-fixture", b"preserve-xattr")
+            except (AttributeError, OSError):
+                pass
+            acl_before = None
+            if shutil.which("setfacl") and shutil.which("getfacl"):
+                acl_user = (os.getuid() + 1) % 60000 + 1000
+                acl_set = subprocess.run(
+                    ["setfacl", "-m", f"u:{acl_user}:r--", str(config)],
+                    capture_output=True, timeout=5, check=False)
+                if acl_set.returncode == 0:
+                    acl_before = subprocess.run(
+                        ["getfacl", "--omit-header", str(config)], capture_output=True,
+                        timeout=5, check=True).stdout
+            if xattrs_before is not None:
+                xattrs_before = {name: os.getxattr(config, name) for name in os.listxattr(config)}
+            original_info = config.stat()
+            setup = run_fixture("setup")
+            self.assertEqual(setup.returncode, 0, setup.stderr.decode("utf-8", "replace"))
+            self.assertTrue(config.read_bytes().startswith(original))
+            self.assertIn(("LM_PROFILE_SHELL_READY_" + token).encode(), config.read_bytes())
+            staged_info = config.stat()
+            self.assertEqual((staged_info.st_dev, staged_info.st_ino),
+                             (original_info.st_dev, original_info.st_ino))
+            self.assertEqual((staged_info.st_uid, staged_info.st_gid,
+                              stat.S_IMODE(staged_info.st_mode)),
+                             (original_info.st_uid, original_info.st_gid, 0o640))
+            recovery = list(home.glob(f".bashrc.lm-profile-{token}.*"))
+            self.assertEqual({path.suffix for path in recovery}, {".bak", ".meta"})
+            for path in recovery:
+                info = path.stat()
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_uid, os.getuid())
+            self.assertEqual((home / f".bashrc.lm-profile-{token}.bak").read_bytes(), original)
+            if xattrs_before:
+                self.assertEqual({name: os.getxattr(config, name) for name in os.listxattr(config)},
+                                 xattrs_before)
+            if acl_before is not None:
+                self.assertEqual(subprocess.run(
+                    ["getfacl", "--omit-header", str(config)], capture_output=True,
+                    timeout=5, check=True).stdout, acl_before)
+            cleanup = run_fixture("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr.decode("utf-8", "replace"))
+            restored_info = config.stat()
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual((restored_info.st_dev, restored_info.st_ino,
+                              restored_info.st_uid, restored_info.st_gid,
+                              stat.S_IMODE(restored_info.st_mode), restored_info.st_atime_ns,
+                              restored_info.st_mtime_ns),
+                             (original_info.st_dev, original_info.st_ino, original_info.st_uid,
+                              original_info.st_gid, 0o640, original_info.st_atime_ns,
+                              original_info.st_mtime_ns))
+            if xattrs_before:
+                self.assertEqual({name: os.getxattr(config, name) for name in os.listxattr(config)},
+                                 xattrs_before)
+            if acl_before is not None:
+                self.assertEqual(subprocess.run(
+                    ["getfacl", "--omit-header", str(config)], capture_output=True,
+                    timeout=5, check=True).stdout, acl_before)
+            self.assertFalse(list(home.glob(".bashrc.lm-profile-*")))
+
+            config.unlink()
+            setup = run_fixture("setup")
+            self.assertNotEqual(setup.returncode, 0)
+            self.assertIn(b"refusing to create a missing .bashrc", setup.stderr)
+            self.assertFalse(config.exists())
+            cleanup = run_fixture("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr.decode("utf-8", "replace"))
+            self.assertFalse(config.exists())
+            self.assertFalse(list(home.glob(".bashrc.lm-profile-*")))
+
+            external_config = home / "external-bashrc"
+            external_config.write_bytes(b"must-not-change\n")
+            config.symlink_to(external_config.name)
+            rejected = run_fixture("setup")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertTrue(config.is_symlink())
+            self.assertEqual(external_config.read_bytes(), b"must-not-change\n")
+            cleanup = run_fixture("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr.decode("utf-8", "replace"))
+            self.assertTrue(config.is_symlink())
+            self.assertEqual(external_config.read_bytes(), b"must-not-change\n")
+
+    def test_shell_readiness_fixture_recovers_every_partial_marker_prefix(self):
+        token = "c" * 32
+        original = b"export PROFILE_PARTIAL='fixed'\n"
+        marker = (b"\n# little-mester ephemeral interactive readiness\n"
+                  b"case $- in *i*) printf '\\n%s\\n' 'LM_PROFILE_SHELL_READY_"
+                  + token.encode("ascii") + b"' ;; esac\n")
+        for prefix_length in range(len(marker) + 1):
+            with self.subTest(prefix_length=prefix_length), \
+                 tempfile.TemporaryDirectory(prefix="profile-shell-partial-") as temporary:
+                home = pathlib.Path(temporary)
+                os.chmod(home, 0o700)
+                config = home / ".bashrc"
+                config.write_bytes(original)
+                config.chmod(0o600)
+                setup = run_shell_readiness_fixture(home, token, "setup")
+                self.assertEqual(setup.returncode, 0, setup.stderr.decode("utf-8", "replace"))
+                self.assertEqual(config.read_bytes()[len(original):], marker)
+                with config.open("r+b") as stream:
+                    stream.seek(0)
+                    stream.write(original + marker[:prefix_length])
+                    stream.truncate()
+                cleanup = run_shell_readiness_fixture(home, token, "cleanup")
+                self.assertEqual(cleanup.returncode, 0,
+                                 cleanup.stderr.decode("utf-8", "replace"))
+                self.assertEqual(config.read_bytes(), original)
+                self.assertFalse(list(home.glob(".bashrc.lm-profile-*")))
+
+    def test_shell_readiness_fixture_refuses_unexpected_mutation_and_keeps_private_backup(self):
+        token = "d" * 32
+        original = b"export PROFILE_CONCURRENT='preserve'\n"
+        with tempfile.TemporaryDirectory(prefix="profile-shell-mutation-") as temporary:
+            home = pathlib.Path(temporary)
+            os.chmod(home, 0o700)
+            config = home / ".bashrc"
+            config.write_bytes(original)
+            config.chmod(0o600)
+            def run_fixture(operation):
+                return run_shell_readiness_fixture(home, token, operation)
+
+            setup = run_fixture("setup")
+            self.assertEqual(setup.returncode, 0, setup.stderr.decode("utf-8", "replace"))
+            original_inode = config.stat().st_ino
+            with config.open("ab") as stream:
+                stream.write(b"concurrent user edit\n")
+            changed = config.read_bytes()
+            cleanup = run_fixture("cleanup")
+            self.assertNotEqual(cleanup.returncode, 0)
+            self.assertIn(b"size changed unexpectedly", cleanup.stderr)
+            self.assertEqual(config.read_bytes(), changed)
+            self.assertEqual(config.stat().st_ino, original_inode)
+            for suffix in (".bak", ".meta"):
+                recovery = home / f".bashrc.lm-profile-{token}{suffix}"
+                self.assertTrue(recovery.is_file())
+                self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o600)
+            self.assertEqual((home / f".bashrc.lm-profile-{token}.bak").read_bytes(), original)
+
+        rewrite_token = "f" * 32
+        with tempfile.TemporaryDirectory(prefix="profile-shell-rewrite-mutation-") as temporary:
+            home = pathlib.Path(temporary)
+            os.chmod(home, 0o700)
+            config = home / ".bashrc"
+            config.write_bytes(original)
+            config.chmod(0o600)
+            setup = run_shell_readiness_fixture(home, rewrite_token, "setup")
+            self.assertEqual(setup.returncode, 0, setup.stderr.decode("utf-8", "replace"))
+            with config.open("r+b") as stream:
+                stream.seek(0)
+                stream.write(b"X")
+            changed = config.read_bytes()
+            cleanup = run_shell_readiness_fixture(home, rewrite_token, "cleanup")
+            self.assertNotEqual(cleanup.returncode, 0)
+            self.assertIn(b"content changed; refusing to truncate it", cleanup.stderr)
+            self.assertEqual(config.read_bytes(), changed)
+            self.assertTrue((home / f".bashrc.lm-profile-{rewrite_token}.bak").is_file())
+
+        missing_token = "e" * 32
+        with tempfile.TemporaryDirectory(prefix="profile-shell-missing-mutation-") as temporary:
+            home = pathlib.Path(temporary)
+            os.chmod(home, 0o700)
+            config = home / ".bashrc"
+            setup = run_shell_readiness_fixture(home, missing_token, "setup")
+            self.assertNotEqual(setup.returncode, 0)
+            self.assertIn(b"refusing to create a missing .bashrc", setup.stderr)
+            self.assertFalse(config.exists())
+            cleanup = run_shell_readiness_fixture(home, missing_token, "cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stderr.decode("utf-8", "replace"))
+            self.assertFalse(config.exists())
+            self.assertFalse(list(home.glob(".bashrc.lm-profile-*")))
+
+    def test_shell_readiness_cleanup_holds_kernel_lease_across_check_and_truncate(self):
+        token = "9" * 32
+        original = b"export PROFILE_LEASE_RACE='preserve-original'\n"
+        concurrent = b"concurrent edit at truncate window\n"
+        with tempfile.TemporaryDirectory(prefix="profile-shell-lease-race-") as temporary:
+            home = pathlib.Path(temporary)
+            os.chmod(home, 0o700)
+            config = home / ".bashrc"
+            config.write_bytes(original)
+            config.chmod(0o600)
+            setup = run_shell_readiness_fixture(home, token, "setup")
+            self.assertEqual(setup.returncode, 0, setup.stderr.decode("utf-8", "replace"))
+
+            cleanup = run_shell_readiness_fixture(
+                home, token, "cleanup", "--test-contention-hex", concurrent.hex(), timeout=10)
+            self.assertEqual(cleanup.returncode, 0,
+                             cleanup.stderr.decode("utf-8", "replace"))
+            self.assertEqual(config.read_bytes(), original + concurrent)
+            self.assertFalse(list(home.glob(".bashrc.lm-profile-*")))
+
+    def test_interactive_qualification_is_early_and_failure_is_mandatory(self):
+        source = inspect.getsource(PROFILE.qualification_enrolled)
+        status = source.index("timed_run(Stage.PROFILE_STATUS")
+        interactive = source.index("qualify_profile_interactive_ssh(")
+        metrics = source.index("metrics_before = profile_metrics_identity(instance)")
+        self.assertLess(status, interactive)
+        self.assertLess(interactive, metrics)
+        interactive_block = source[interactive:metrics]
+        self.assertIn("except Exception as error", interactive_block)
+        self.assertIn("interactive_ssh_failure = error", interactive_block)
+        self.assertIn('record_profile_stage(\n                    "interactive_ssh", "FAIL"', interactive_block)
+
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="named VM ready", duration_ms=1)
+            PROFILE.record_profile_stage(
+                "interactive_ssh", "FAIL", reason="shell-init token missing", duration_ms=2)
+            failure = PROFILE._mandatory_functional_failure()
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure[0], "FAIL")
+            rendered = PROFILE.render_profile_step_summary()
+        self.assertIn("Functional acceptance: **FAIL**", rendered)
+        self.assertIn("| Interactive SSH shell readiness | functional | FAIL |", rendered)
+
+        with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True), \
+             self.assertRaisesRegex(RuntimeError, "interactive SSH shell-readiness"):
+            PROFILE.finish_profile_functional_acceptance(time.monotonic() - 1)
+        self.assertNotIn("profile_functional", PROFILE.PROFILE_SUMMARY_STAGES)
+
+    def test_profile_readiness_exec_uses_static_module_and_data_only_argv(self):
+        instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
+        token = "b" * 32
+        expected = [
+            "/usr/bin/python3", "-I", "/workspace/tests/fixtures/profile-shell-readiness.py",
+            "--token", token, "--operation", "setup",
+        ]
+        self.assertEqual(shlex.split(PROFILE.profile_shell_readiness_command(token, "setup")),
+                         expected)
+        with self.assertRaisesRegex(RuntimeError, "parameters are invalid"):
+            PROFILE.profile_shell_readiness_command("not-a-token", "setup")
+        with self.assertRaisesRegex(RuntimeError, "parameters are invalid"):
+            PROFILE.profile_shell_readiness_command(token, "run")
+
+        with mock.patch.object(PROFILE, "profile_guest_exec") as guest_exec:
+            PROFILE._run_profile_shell_readiness_fixture(instance, token, "setup")
+        guest_exec.assert_called_once_with(
+            instance, shlex.join(expected),
+            phase="profile_guest_shell_readiness_setup", timeout=30)
+        with mock.patch.object(PROFILE, "profile_guest_exec") as guest_exec:
+            PROFILE._require_profile_shell_readiness_fixture(instance)
+        self.assertEqual([call.args[1] for call in guest_exec.call_args_list], [
+            "set -eu; /usr/bin/mountpoint -q /workspace; "
+            "test \"$(/usr/bin/findmnt -n -o FSTYPE --target /workspace)\" = virtiofs; "
+            "test \"$(/usr/bin/findmnt -n -o SOURCE --target /workspace)\" = workspace",
+            "/usr/bin/test -f /workspace/tests/fixtures/profile-shell-readiness.py "
+            "&& /usr/bin/test -r /workspace/tests/fixtures/profile-shell-readiness.py",
+        ])
+        with mock.patch.object(PROFILE, "profile_guest_exec",
+                               side_effect=RuntimeError("mount check failed")), \
+             self.assertRaisesRegex(RuntimeError, "workspace is not mounted at /workspace"):
+            PROFILE._require_profile_shell_readiness_fixture(instance)
+        with mock.patch.object(PROFILE, "profile_guest_exec",
+                               side_effect=[b"", RuntimeError("fixture missing")]), \
+             self.assertRaisesRegex(RuntimeError, "missing tests/fixtures/profile-shell-readiness.py"):
+            PROFILE._require_profile_shell_readiness_fixture(instance)
+        with tempfile.TemporaryDirectory(prefix="profile-readiness-workspace-") as temporary:
+            staged = PROFILE.stage_profile_shell_readiness_fixture(pathlib.Path(temporary))
+            self.assertEqual(staged.relative_to(temporary).as_posix(),
+                             "tests/fixtures/profile-shell-readiness.py")
+            self.assertEqual(staged.read_bytes(), SHELL_READINESS_FIXTURE.read_bytes())
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o644)
+
+    def test_bounded_noninteractive_exec_over_real_openssh(self):
+        """Exercise quoting, streams, stdin, status, timeout, and cleanup via sshd."""
         if os.getuid() == 0 or os.geteuid() == 0:
-            self.skipTest("run this adapter regression as the non-root enrolled owner")
+            self.skipTest("run the local OpenSSH exec regression as an unprivileged user")
+        if os.getuid() != 0 and __import__("pwd").getpwuid(os.getuid()).pw_name != "mester":
+            self.skipTest("the production SSH builder intentionally targets the fixed mester guest")
+        if not pathlib.Path("/usr/bin/ssh").is_file():
+            self.skipTest("the fixed OpenSSH client path is unavailable")
+
         contract_spec = importlib.util.spec_from_file_location(
-            "profile_pty_openssh_fixture", ROOT / "tests/ci-kvm-contract.test.py")
+            "profile_exec_openssh_fixture", ROOT / "tests/ci-kvm-contract.test.py")
         if contract_spec is None or contract_spec.loader is None:
             self.fail("local OpenSSH fixture source is unavailable")
         contract = importlib.util.module_from_spec(contract_spec)
@@ -4943,233 +5239,255 @@ class ProfileGuestSshAdapterTests(unittest.TestCase):
         contract_spec.loader.exec_module(contract)
         ssh_fixture = contract.LocalSshReadinessTests
         system_vm_spec = importlib.util.spec_from_file_location(
-            "profile_pty_shared_system_vm", ROOT / "lib/vm/system-vm.py")
+            "profile_exec_shared_system_vm", ROOT / "lib/vm/system-vm.py")
         if system_vm_spec is None or system_vm_spec.loader is None:
-            self.fail("shared system VM SSH builder is unavailable")
+            self.fail("shared system VM SSH runner is unavailable")
         system_vm = importlib.util.module_from_spec(system_vm_spec)
         sys.modules[system_vm_spec.name] = system_vm
         system_vm_spec.loader.exec_module(system_vm)
 
-        profile_name = "pty-fixture"
-        fixture_dir = ROOT / "tests/fixtures"
         try:
             try:
                 ssh_fixture.setUpClass()
             except unittest.SkipTest as error:
                 self.skipTest(str(error))
-            with tempfile.TemporaryDirectory(
-                    prefix="profile-ssh-openssh-fixture-") as raw:
+            with tempfile.TemporaryDirectory(prefix="profile-exec-openssh-") as raw:
                 root = pathlib.Path(raw)
-                handoff_socket = root / "handoff.sock"
-                login_home = root / "login-home"
-                login_home.mkdir(mode=0o700)
-                login_profile = login_home / ".bash_profile"
-                shutil.copyfile(fixture_dir / "profile-ssh-login.bash_profile",
-                                login_profile)
-                login_profile.chmod(0o600)
+                runtime = root / "runtime"
+                runtime.mkdir(mode=0o700)
+                runtime.chmod(0o700)
+                guest_fixture = ROOT / "tests/fixtures/profile-ssh-guest-command.py"
 
-                built_ssh_argv = system_vm.guest_ssh_argv(
+                def invoke_command(command: list[str], *, stdin: bytes = b"",
+                                   timeout: int = 15) -> tuple[int, bytes, bytes]:
+                    with (tempfile.TemporaryFile() as input_file,
+                          tempfile.TemporaryFile() as stdout_file,
+                          tempfile.TemporaryFile() as stderr_file):
+                        input_file.write(stdin)
+                        input_file.seek(0)
+                        saved = [os.dup(fd) for fd in (0, 1, 2)]
+                        try:
+                            os.dup2(input_file.fileno(), 0)
+                            os.dup2(stdout_file.fileno(), 1)
+                            os.dup2(stderr_file.fileno(), 2)
+                            status = system_vm.run_guest_command(
+                                command, timeout_seconds=timeout,
+                                ssh_port=ssh_fixture.port,
+                                identity_file=ssh_fixture.client_key,
+                                known_hosts=ssh_fixture.known_hosts,
+                                expected_identity_uid=os.getuid(),
+                                runtime_directory=runtime,
+                                expected_runtime_uid=os.getuid())
+                        finally:
+                            for target, source in zip((0, 1, 2), saved):
+                                os.dup2(source, target)
+                                os.close(source)
+                        stdout_file.seek(0)
+                        stderr_file.seek(0)
+                        return status, stdout_file.read(), stderr_file.read()
+
+                def invoke(arguments: list[str], *, stdin: bytes = b"",
+                           timeout: int = 15) -> tuple[int, bytes, bytes]:
+                    return invoke_command(
+                        ["/usr/bin/python3", "-I", str(guest_fixture), *arguments],
+                        stdin=stdin, timeout=timeout)
+
+                injection_marker = root / "shell-injection-marker"
+                expected_argv = [
+                    "-oProxyCommand=none",
+                    f"quote' ; $(touch {injection_marker})",
+                    "line one\nline two\ttab", "snowman-☃",
+                ]
+                status, stdout, stderr = invoke(["argv", *expected_argv])
+                self.assertEqual(status, 0, stderr.decode("utf-8", "replace"))
+                self.assertEqual(json.loads(stdout.decode("utf-8")), expected_argv)
+                self.assertFalse(injection_marker.exists(), "guest argv was interpreted by a shell")
+
+                status, stdout, stderr = invoke(["tty"])
+                self.assertEqual(status, 0, stderr.decode("utf-8", "replace"))
+                self.assertEqual(stdout, b"stdin=False stdout=False stderr=False\n")
+
+                guest_stdin = b"raw stdin\x00with binary\xff\n"
+                status, stdout, stderr = invoke(["stdin"], stdin=guest_stdin)
+                self.assertEqual(status, 7)
+                self.assertEqual(stdout, guest_stdin)
+                self.assertEqual(stderr, b"guest-stderr\n")
+
+                timeout_marker = root / "timeout-command-started"
+                status, stdout, stderr = invoke(["hang", str(timeout_marker)], timeout=1)
+                self.assertEqual(status, 255, stderr.decode("utf-8", "replace"))
+                self.assertIn(b"timeout-command-started\n", stdout)
+                self.assertEqual(stderr, b"")
+                self.assertTrue(timeout_marker.is_file(), "timeout occurred before remote execution")
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "staged SSH credentials survived an exec result/timeout")
+
+                def process_active(record):
+                    try:
+                        fields = pathlib.Path(f"/proc/{record['pid']}/stat").read_text().rsplit(") ", 1)[1].split()
+                    except (FileNotFoundError, ProcessLookupError):
+                        return False
+                    return int(fields[19]) == record["starttime"] and fields[0] != "Z"
+
+                remote_child_record = root / "remote-timeout-child.json"
+                timeout_started = time.monotonic()
+                status, _stdout, stderr = invoke(
+                    ["timeout-resistant", str(remote_child_record)], timeout=1)
+                # Immediate group KILL is abrupt: the remote shell/timeout can
+                # disappear before OpenSSH receives an exit-status packet.
+                self.assertEqual(status, 255, stderr.decode("utf-8", "replace"))
+                self.assertGreaterEqual(time.monotonic() - timeout_started, 0.8,
+                                        "the remote GNU timeout deadline must elapse")
+                self.assertLess(time.monotonic() - timeout_started, 8.0,
+                                "the local SSH transport deadline must retain grace and remain bounded")
+                remote_child = json.loads(remote_child_record.read_text(encoding="utf-8"))
+                self.assertFalse(process_active(remote_child),
+                                 "remote process group survived deadline KILL")
+                self.assertEqual(list(runtime.iterdir()), [])
+
+                parent_record_path = root / "remote-timeout-parent.json"
+                timeout_started = time.monotonic()
+                status, _stdout, stderr = invoke(
+                    ["timeout-parent-exits", str(parent_record_path)], timeout=1)
+                self.assertEqual(status, 255, stderr.decode("utf-8", "replace"))
+                self.assertLess(time.monotonic() - timeout_started, 8.0,
+                                "hard remote cleanup must remain within transport grace")
+                remote_parent = json.loads(parent_record_path.read_text(encoding="utf-8"))
+                remote_resistant_child = json.loads(
+                    pathlib.Path(str(parent_record_path) + ".child").read_text(encoding="utf-8"))
+                self.assertFalse(process_active(remote_parent),
+                                  "direct command parent survived process-group KILL")
+                self.assertFalse(process_active(remote_resistant_child),
+                                  "TERM-resistant child survived after parent exited on TERM")
+                self.assertEqual(list(runtime.iterdir()), [])
+
+                # A signal to the exec owner must unwind real credential staging
+                # and reap its local SSH group. Remote cleanup of the exec
+                # process is separately bounded by guest timeout, not claimed
+                # to be immediate on client cancellation.
+                cancel_runtime = root / "cancel-runtime"
+                cancel_runtime.mkdir(mode=0o700)
+                cancel_runtime.chmod(0o700)
+                cancel_record = root / "remote-cancel-child.json"
+                runner = root / "profile-exec-owner.py"
+                shutil.copyfile(
+                    ROOT / "tests/fixtures/profile-system-vm-guest-command-runner.py", runner)
+                runner.chmod(0o700)
+                owner_process = subprocess.Popen(
+                    ["/usr/bin/python3", "-I", str(runner),
+                     str(ROOT / "lib/vm/system-vm.py"), str(guest_fixture),
+                     str(cancel_record), str(ssh_fixture.port), str(ssh_fixture.client_key),
+                     str(ssh_fixture.known_hosts), str(cancel_runtime)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    close_fds=True)
+                local_ssh_pids = []
+                ready_deadline = time.monotonic() + 8
+                while time.monotonic() < ready_deadline:
+                    try:
+                        record = json.loads(cancel_record.read_text(encoding="utf-8"))
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        record = None
+                    staged_dirs = list(cancel_runtime.glob("lm-system-ssh-*"))
+                    try:
+                        children_text = pathlib.Path(
+                            f"/proc/{owner_process.pid}/task/{owner_process.pid}/children").read_text()
+                        local_ssh_pids = [int(value) for value in children_text.split()]
+                    except FileNotFoundError:
+                        local_ssh_pids = []
+                    if record is not None and staged_dirs and local_ssh_pids:
+                        break
+                    if owner_process.poll() is not None:
+                        break
+                    time.sleep(0.025)
+                self.assertIsNotNone(record, "remote command did not start before cancellation")
+                self.assertTrue(staged_dirs, "real credential staging did not appear")
+                self.assertTrue(local_ssh_pids, "local OpenSSH child was not observed")
+                staged_files = list(staged_dirs[0].iterdir())
+                self.assertEqual({path.name for path in staged_files}, {"identity", "known_hosts"})
+                self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600
+                                    for path in staged_files))
+                owner_process.send_signal(signal.SIGTERM)
+                _owner_stdout, owner_stderr = owner_process.communicate(timeout=5)
+                self.assertEqual(owner_process.returncode, 128 + signal.SIGTERM,
+                                 owner_stderr.decode("utf-8", "replace"))
+                self.assertEqual(list(cancel_runtime.iterdir()), [],
+                                 "SIGTERM left staged identity or known_hosts behind")
+                for local_pid in local_ssh_pids:
+                    try:
+                        local_stat = pathlib.Path(f"/proc/{local_pid}/stat").read_text()
+                    except FileNotFoundError:
+                        continue
+                    self.assertEqual(local_stat.rsplit(") ", 1)[1].split()[0], "Z",
+                                     "SIGTERM left a live local OpenSSH process")
+                remote_cleanup_deadline = time.monotonic() + 8
+                while time.monotonic() < remote_cleanup_deadline and process_active(record):
+                    time.sleep(0.05)
+                self.assertFalse(process_active(record),
+                                 "remote GNU timeout did not eventually clean up after client cancellation")
+
+                # The unique shell-init token is installed and removed through
+                # the local SSH fixture so the PTY test does not infer shell
+                # readiness from preloaded input. This remains a local SSH
+                # regression, not hosted profile authorization evidence.
+                interactive_root = root / "interactive"
+                interactive_root.mkdir(mode=0o700)
+                ssh_argv = system_vm.guest_ssh_argv(
                     ssh_port=ssh_fixture.port,
                     identity_file=ssh_fixture.client_key,
                     known_hosts=ssh_fixture.known_hosts,
                     tty=True)
-                self.assertEqual(built_ssh_argv[:4],
-                                 ["/usr/bin/ssh", "-F", "/dev/null", "-tt"])
-                self.assertEqual(built_ssh_argv[-1], "mester@127.0.0.1")
-                option_pairs = set(zip(built_ssh_argv, built_ssh_argv[1:]))
-                self.assertIn(("-o", "BatchMode=yes"), option_pairs)
-                self.assertIn(("-o", "IdentitiesOnly=yes"), option_pairs)
-                self.assertIn(("-o", "IdentityAgent=none"), option_pairs)
-                self.assertIn(("-o", "StrictHostKeyChecking=yes"), option_pairs)
-                self.assertIn(("-o", f"UserKnownHostsFile={ssh_fixture.known_hosts}"),
-                              option_pairs)
-                self.assertIn(("-o", "GlobalKnownHostsFile=/dev/null"), option_pairs)
-                self.assertIn(("-o", "ProxyCommand=none"), option_pairs)
-                self.assertIn(("-o", "ProxyJump=none"), option_pairs)
-                self.assertIn(("-o", "HostKeyAlgorithms=ssh-ed25519"), option_pairs)
-                self.assertIn(("-o", "PubkeyAcceptedAlgorithms=ssh-ed25519"), option_pairs)
-                self.assertEqual(built_ssh_argv[built_ssh_argv.index("-p") + 1],
-                                 str(ssh_fixture.port))
-                self.assertEqual(built_ssh_argv[built_ssh_argv.index("-i") + 1],
-                                 str(ssh_fixture.client_key))
-                self.assertTrue(any(
-                    line.startswith(f"[127.0.0.1]:{ssh_fixture.port} ssh-ed25519 ")
-                    for line in ssh_fixture.known_hosts.read_text(
-                        encoding="ascii").splitlines()))
-                ssh_argv = built_ssh_argv.copy()
-                ssh_argv[-1] = f"{ssh_fixture.username}@127.0.0.1"
-                self.assertEqual(ssh_argv[:-1], built_ssh_argv[:-1])
-
-                public_key = ssh_fixture.client_key.with_suffix(".pub").read_text(
-                    encoding="ascii").split()
-                self.assertGreaterEqual(len(public_key), 2)
-                forced_command = (
-                    f"/usr/bin/env HOME={shlex.quote(str(login_home))} /bin/bash -l")
-                ssh_fixture.authorized_keys.write_text(
-                    "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc,"
-                    f'command="{forced_command}" {public_key[0]} {public_key[1]}\n',
-                    encoding="ascii")
-                ssh_fixture.authorized_keys.chmod(0o600)
-
-                config = {
-                    "schema_version": 1,
-                    "profile_name": profile_name,
-                    "request": {"schema_version": 1, "operation": "ssh",
-                                "name": profile_name},
-                    "ssh_argv": ssh_argv,
-                    "handoff_socket": str(handoff_socket),
+                ssh_argv_path = interactive_root / "ssh-argv.json"
+                ssh_argv_path.write_text(json.dumps(ssh_argv), encoding="utf-8")
+                fake_lab = interactive_root / "lab"
+                shutil.copyfile(
+                    ROOT / "tests/fixtures/profile-ssh-command-launcher.py", fake_lab)
+                fake_lab.chmod(0o700)
+                interactive_env = {
+                    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                    "HOME": str(ssh_fixture.shell_home),
+                    "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                    "PROFILE_SSH_FIXTURE_ARGS": str(ssh_argv_path),
+                    "PROFILE_SSH_FIXTURE_COMMAND": shlex.join([
+                        "/bin/bash", "--noprofile", "--rcfile", str(ssh_fixture.shell_home / ".bashrc"),
+                        "-i",
+                    ]),
                 }
-                config_path = root / "profile-ssh-fixture.json"
-                config_path.write_text(
-                    json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n",
-                    encoding="ascii")
-                config_path.chmod(0o600)
-                lab = root / "lab"
-                shutil.copyfile(fixture_dir / "profile-ssh-handoff.py", lab)
-                lab.chmod(0o700)
-
-                handoff = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                handoff.bind(str(handoff_socket))
-                handoff.listen(4)
-                handoff.settimeout(0.2)
-                child_pids: list[int] = []
-                active_child_pids: set[int] = set()
-                original_fork = PROFILE.pty.fork
-                original_select = PROFILE.select.select
-                gate_next_ssh_start = [False]
-
-                def tracked_fork():
-                    child_pid, master = original_fork()
-                    if child_pid > 0:
-                        child_pids.append(child_pid)
-                        active_child_pids.add(child_pid)
-                    return child_pid, master
-
-                def receive_exact(peer: socket.socket, length: int,
-                                  deadline: float) -> bytes:
-                    data = bytearray()
-                    while len(data) < length:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("local PTY handoff frame timed out")
-                        peer.settimeout(remaining)
-                        chunk = peer.recv(length - len(data))
-                        if not chunk:
-                            raise RuntimeError("local PTY handoff frame was truncated")
-                        data.extend(chunk)
-                    return bytes(data)
-
-                def receive_frame(peer: socket.socket, deadline: float) -> bytes:
-                    (length,) = receive_exact(peer, 1, deadline)
-                    if not 0 < length <= 32:
-                        raise RuntimeError("local PTY handoff frame length is invalid")
-                    return receive_exact(peer, length, deadline)
-
-                def release_ssh_after_input(readers, writers, errors, timeout):
-                    if gate_next_ssh_start[0]:
-                        gate_next_ssh_start[0] = False
-                        ready_peer = None
-                        deadline = time.monotonic() + 5
-                        try:
-                            while ready_peer is None:
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    raise TimeoutError(
-                                        "local PTY handoff gate timed out")
-                                handoff.settimeout(min(0.2, remaining))
-                                try:
-                                    peer, _address = handoff.accept()
-                                except socket.timeout:
-                                    continue
-                                try:
-                                    message = receive_frame(peer, deadline)
-                                except BaseException:
-                                    peer.close()
-                                    raise
-                                if message == b"READY":
-                                    ready_peer = peer
-                                else:
-                                    peer.close()
-                                    raise AssertionError(
-                                        "unexpected local PTY handoff fixture message")
-                            ready_peer.sendall(b"\x07RELEASE")
-                        finally:
-                            if ready_peer is not None:
-                                ready_peer.close()
-                    return original_select(readers, writers, errors, timeout)
-
-                def assert_adapter_child_reaped(child_pid: int) -> None:
-                    try:
-                        os.waitpid(child_pid, os.WNOHANG)
-                    except ChildProcessError:
-                        pass
-                    else:
-                        self.fail("PTY adapter returned before reaping its child")
-                    active_child_pids.discard(child_pid)
-
-                def stop_children() -> None:
-                    for child_pid in tuple(active_child_pids):
-                        PROFILE._terminate_profile_guest_ssh(child_pid)
-                        assert_adapter_child_reaped(child_pid)
-
-                instance = SimpleNamespace(name=profile_name, owner_uid=os.getuid())
-                guest_script = shlex.quote(
-                    str(fixture_dir / "profile-ssh-guest-command.py"))
+                readiness_token = uuid.uuid4().hex
+                config = ssh_fixture.shell_home / ".bashrc"
+                original_config = b"# isolated local ssh shell-init fixture\n"
+                config.write_bytes(original_config)
+                config.chmod(0o600)
                 try:
-                    with (mock.patch.object(PROFILE, "REPO", root),
-                          mock.patch.object(PROFILE.pty, "fork", side_effect=tracked_fork),
-                          mock.patch.object(PROFILE, "select",
-                                            SimpleNamespace(select=release_ssh_after_input))):
-                        gate_next_ssh_start[0] = True
-                        output = PROFILE.profile_guest_ssh(
-                            instance,
-                            "\n".join((
-                                f"/usr/bin/python3 -I {guest_script} first",
-                                f"/usr/bin/python3 -I {guest_script} second",
-                                f"/usr/bin/python3 -I {guest_script} bulk")),
-                            phase="profile_guest_test_real_openssh", timeout=8)
-                        self.assertFalse(gate_next_ssh_start[0])
-                        self.assertEqual(
-                            output,
-                            b"delayed-shell-command-start\nsecond-multiline-line\n"
-                            + b"0" * 7999 + b"1")
-                        assert_adapter_child_reaped(child_pids[-1])
-
-                        gate_next_ssh_start[0] = True
-                        with self.assertRaisesRegex(
-                                RuntimeError, r"guest command failed \(7\)") as failed:
-                            PROFILE.profile_guest_ssh(
-                                instance,
-                                f"/usr/bin/python3 -I {guest_script} nonzero",
-                                phase="profile_guest_test_real_openssh_nonzero", timeout=8)
-                        self.assertFalse(gate_next_ssh_start[0])
-                        self.assertIn("nonzero-guest-output", str(failed.exception))
-                        assert_adapter_child_reaped(child_pids[-1])
-
-                        timeout_marker = root / "timeout-command-started"
-                        gate_next_ssh_start[0] = True
-                        with self.assertRaisesRegex(
-                                RuntimeError, r"public profile SSH command exceeded 2s"):
-                            PROFILE.profile_guest_ssh(
-                                instance,
-                                " ".join((
-                                    "/usr/bin/python3 -I", guest_script, "hang",
-                                    shlex.quote(str(timeout_marker)))),
-                                phase="profile_guest_test_real_openssh_timeout", timeout=2)
-                        self.assertFalse(gate_next_ssh_start[0])
-                        self.assertTrue(timeout_marker.is_file(),
-                                        "timeout must occur after the remote fixture starts")
-                        assert_adapter_child_reaped(child_pids[-1])
-
+                    status, _stdout, stderr = invoke_command(
+                        ["/usr/bin/env", f"HOME={ssh_fixture.shell_home}",
+                         "/usr/bin/python3", "-I", str(SHELL_READINESS_FIXTURE),
+                         "--token", readiness_token, "--operation", "setup"])
+                    self.assertEqual(status, 0, stderr.decode("utf-8", "replace"))
+                    with mock.patch.object(PROFILE, "REPO", interactive_root):
+                        evidence = PROFILE.pty_ssh(
+                            interactive_env, readiness_token=readiness_token, timeout=8)
+                        diagnostic = PROFILE.pty_ssh(
+                            interactive_env, readiness_token=readiness_token, timeout=8,
+                            preload_before_ready=True)
+                    self.assertEqual(evidence, {
+                        "connection_session_ready": True, "input_delivered": True,
+                        "command_executed": True, "completed": True, "ssh_exit_code": 0})
+                    self.assertIn(diagnostic["preloaded_input_classification"],
+                                  ("executed-before-rescue", "not-observed-before-rescue"))
+                    print("local_profile_ssh_preloaded_input_diagnostic="
+                          + diagnostic["preloaded_input_classification"])
                 finally:
-                    try:
-                        stop_children()
-                    finally:
-                        handoff.close()
+                    status, _stdout, stderr = invoke_command(
+                        ["/usr/bin/env", f"HOME={ssh_fixture.shell_home}",
+                         "/usr/bin/python3", "-I", str(SHELL_READINESS_FIXTURE),
+                         "--token", readiness_token, "--operation", "cleanup"])
+                    self.assertEqual(status, 0, stderr.decode("utf-8", "replace"))
+                    self.assertEqual(config.read_bytes(), original_config)
+                    self.assertFalse(list(ssh_fixture.shell_home.glob(".bashrc.lm-profile-*")))
         finally:
             ssh_fixture.doClassCleanups()
 
-    def test_metrics_guest_failure_records_phase_after_status_passes(self):
+    def test_metrics_guest_failure_records_exec_phase_after_status_passes(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
         with (mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "preflight"),
               mock.patch.object(PROFILE.SINGLETON_CI, "run",
@@ -5177,9 +5495,9 @@ class ProfileGuestSshAdapterTests(unittest.TestCase):
             PROFILE.run([str(ROOT / "lab"), "vm", "profile", "status", "ci-profile"],
                         stage=PROFILE.Stage.PROFILE_STATUS)
             self.assertEqual(PROFILE.PROFILE_QUALIFICATION_PHASE, "profile_status")
-            with (mock.patch.object(PROFILE.pty, "fork",
-                                    side_effect=RuntimeError("PTY fixture failed")),
-                  self.assertRaisesRegex(RuntimeError, "PTY fixture failed") as failure):
+            with (mock.patch.object(PROFILE, "_public_profile_guest_exec",
+                                    side_effect=RuntimeError("exec fixture failed")),
+                  self.assertRaisesRegex(RuntimeError, "exec fixture failed") as failure):
                 PROFILE.profile_metrics_identity(instance)
             snapshot = PROFILE.capture_qualification_failure_snapshot(
                 "guest-metrics", failure.exception)

@@ -25,6 +25,7 @@ import re
 import secrets
 import select
 import selectors
+import shlex
 import shutil
 import socket
 import stat
@@ -97,6 +98,16 @@ PROXY_PORT = INSTANCE.proxy_port
 WORKSPACE_SOCKET = INSTANCE.workspace_socket
 QMP_STOP_TIMEOUT = 18.0
 SSH_READY_TIMEOUT = 900.0
+GUEST_COMMAND_ARGUMENT_LIMIT = 64
+GUEST_COMMAND_BYTES_LIMIT = 4 * 1024
+GUEST_COMMAND_SHELL_BYTES_LIMIT = 24 * 1024
+GUEST_COMMAND_TIMEOUT_MAX = 3600
+# GNU timeout's TERM/KILL grace can expire without killing descendants when
+# the direct command exits on TERM. Use its group-wide KILL at the deadline;
+# the abrupt remote status is preserved rather than inferred from SSH 255.
+GUEST_COMMAND_REMOTE_TIMEOUT_SIGNAL = "KILL"
+GUEST_COMMAND_TRANSPORT_GRACE_SECONDS = 8
+GUEST_COMMAND_CANCELLATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 IMAGE_SHA256 = "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
 IMAGE_URL = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img"
 IMAGE_NAME = "base-image.part"
@@ -120,6 +131,11 @@ class GuestSSHTimeout(Refused):
     def __init__(self, message: str, *, stderr: bytes = b""):
         super().__init__(message)
         self.stderr = stderr
+
+
+class _GuestCommandCancelled(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
 
 
 def _require_fixed_file(path: pathlib.Path, *, uid: int, mode: int,
@@ -920,15 +936,16 @@ def guest_ssh_argv(*, ssh_port: int, identity_file: pathlib.Path,
         if not isinstance(text, str) or not text.startswith("/") or any(
                 character in text for character in ("\0", "\n", "\r")):
             raise Refused(f"guest SSH {label} path is not a fixed absolute path")
-    return ["/usr/bin/ssh", "-F", "/dev/null", *( ["-tt"] if tty else []),
+    return ["/usr/bin/ssh", "-F", "/dev/null", *( ["-tt"] if tty else ["-T"]),
             "-p", str(ssh_port), "-i", str(identity_file),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ProxyCommand=none",
              "-o", "ProxyJump=none", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
+             "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
              "-o", "EscapeChar=none",
              "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "PubkeyAcceptedAlgorithms=ssh-ed25519",
-            "-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no", "mester@127.0.0.1"]
+            "-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no", "--", "mester@127.0.0.1"]
 
 
 def _read_guest_ssh_asset(path: pathlib.Path, *, expected_uid: int | None,
@@ -980,8 +997,55 @@ def _write_guest_ssh_stage(path: pathlib.Path, payload: bytes) -> None:
         os.close(fd)
 
 
+def _stop_guest_ssh_process(process: subprocess.Popen, *, process_group: bool = True) -> None:
+    """Stop and reap SSH, signaling a group only when this runner owns it."""
+    if not process_group:
+        # Interactive SSH shares the caller's controlling terminal and process
+        # group. Signal only the child; its PID is not an owned process-group ID.
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    if process.poll() is None:
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    # The ssh leader can exit while a local descendant still holds its group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        # The private group may have disappeared between poll and signal.
+        # A still-live leader can still be safely targeted by its child PID.
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    if process.poll() is None:
+        process.wait(timeout=1)
+
+
+def _raise_if_guest_command_cancelled(cancellation_state: dict | None) -> None:
+    if cancellation_state is not None and cancellation_state["signum"] is not None:
+        raise _GuestCommandCancelled(cancellation_state["signum"])
+
+
 def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
-                   capture_limit: int | None, capture_stderr_limit: int):
+                   capture_limit: int | None, capture_stderr_limit: int,
+                   forward_stdin: bool = False,
+                   cancellation_state: dict | None = None):
     if capture_limit is not None and (
             type(capture_limit) is not int or not 0 < capture_limit <= GUEST_COMPAT_MAX_OUTPUT):
         raise Refused("bounded guest inspection output limit is invalid")
@@ -989,80 +1053,115 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
         raise Refused("bounded guest SSH diagnostic output limit is invalid")
     if tty and (capture_limit is not None or capture_stderr_limit):
         raise Refused("interactive guest SSH cannot capture output")
-    if capture_limit is None and capture_stderr_limit == 0:
-        result = subprocess.run(argv, stdin=None if tty else subprocess.DEVNULL,
-                                timeout=timeout, check=False)
-        return result.returncode
+    if forward_stdin and (tty or capture_limit is not None or capture_stderr_limit):
+        raise Refused("guest command stdin requires uncaptured noninteractive SSH")
 
-    process = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if capture_limit is not None else subprocess.DEVNULL,
-        stderr=subprocess.PIPE if capture_stderr_limit else subprocess.DEVNULL,
-        close_fds=True)
+    if capture_limit is None and capture_stderr_limit == 0:
+        process = None
+        try:
+            process = subprocess.Popen(
+                argv, stdin=None if tty or forward_stdin else subprocess.DEVNULL,
+                start_new_session=not tty, close_fds=True)
+            # Popen can return a live child after a signal was recorded during
+            # acquisition. Check before waiting or forwarding any more input.
+            _raise_if_guest_command_cancelled(cancellation_state)
+            if cancellation_state is None:
+                return process.wait(timeout=timeout)
+            deadline = time.monotonic() + timeout
+            while True:
+                _raise_if_guest_command_cancelled(cancellation_state)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    return_code = process.wait(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                _raise_if_guest_command_cancelled(cancellation_state)
+                return return_code
+        except subprocess.TimeoutExpired as error:
+            if process is not None:
+                _stop_guest_ssh_process(process, process_group=not tty)
+            raise subprocess.TimeoutExpired(argv, timeout) from error
+        except BaseException:
+            if process is not None:
+                _stop_guest_ssh_process(process, process_group=not tty)
+            raise
+
+    process = None
     streams = {}
     outputs: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     selector = selectors.DefaultSelector()
-    if process.stdout is not None:
-        streams[process.stdout.fileno()] = ("stdout", capture_limit)
-    if process.stderr is not None:
-        streams[process.stderr.fileno()] = ("stderr", capture_stderr_limit)
-    for stream in (process.stdout, process.stderr):
-        if stream is not None:
-            selector.register(stream, selectors.EVENT_READ)
-            os.set_blocking(stream.fileno(), False)
-    deadline = time.monotonic() + timeout
-    timed_out = False
     try:
-        while selector.get_map():
+        process = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture_limit is not None else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture_stderr_limit else subprocess.DEVNULL,
+            close_fds=True, start_new_session=True)
+        _raise_if_guest_command_cancelled(cancellation_state)
+        if process.stdout is not None:
+            streams[process.stdout.fileno()] = ("stdout", capture_limit)
+        if process.stderr is not None:
+            streams[process.stderr.fileno()] = ("stderr", capture_stderr_limit)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                selector.register(stream, selectors.EVENT_READ)
+                os.set_blocking(stream.fileno(), False)
+        deadline = time.monotonic() + timeout
+        while True:
+            _raise_if_guest_command_cancelled(cancellation_state)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timed_out = True
-                break
-            events = selector.select(min(remaining, 0.1))
-            if not events and process.poll() is not None:
-                # Drain to EOF; a child can exit with buffered pipe data.
+                raise GuestSSHTimeout("bounded guest SSH request timed out",
+                                      stderr=bytes(outputs["stderr"]))
+            if selector.get_map():
+                events = selector.select(min(remaining, 0.1))
+                _raise_if_guest_command_cancelled(cancellation_state)
+                if not events and process.poll() is not None:
+                    # Drain to EOF; a child can exit with buffered pipe data.
+                    continue
+                for key, _ in events:
+                    _raise_if_guest_command_cancelled(cancellation_state)
+                    label, limit = streams[key.fd]
+                    try:
+                        chunk = os.read(key.fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    target = outputs[label]
+                    remaining_capacity = (None if limit is None
+                                          else max(0, limit - len(target)))
+                    if remaining_capacity is not None:
+                        target.extend(chunk[:remaining_capacity])
+                    if (label == "stdout" and remaining_capacity is not None
+                            and len(chunk) > remaining_capacity):
+                        raise Refused("fixed guest compatibility response exceeded its bound")
                 continue
-            for key, _ in events:
-                label, limit = streams[key.fd]
-                try:
-                    chunk = os.read(key.fd, 4096)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                    continue
-                target = outputs[label]
-                remaining_capacity = (None if limit is None else max(0, limit - len(target)))
-                if remaining_capacity is not None:
-                    target.extend(chunk[:remaining_capacity])
-                if (label == "stdout" and remaining_capacity is not None
-                        and len(chunk) > remaining_capacity):
-                    process.kill()
-                    process.wait()
-                    raise Refused("fixed guest compatibility response exceeded its bound")
-        if timed_out:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            raise GuestSSHTimeout("bounded guest SSH request timed out",
-                                  stderr=bytes(outputs["stderr"]))
-        return_code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            # Pipe EOF can precede process exit; keep cancellation and timeout
+            # checks bounded while waiting for the leader in that case too.
+            try:
+                return_code = process.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            _raise_if_guest_command_cancelled(cancellation_state)
+            break
     except subprocess.TimeoutExpired as error:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
+        if process is not None:
+            _stop_guest_ssh_process(process)
         raise GuestSSHTimeout("bounded guest SSH request timed out",
                               stderr=bytes(outputs["stderr"])) from error
     except BaseException:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
+        if process is not None:
+            _stop_guest_ssh_process(process)
         raise
     finally:
         selector.close()
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
     if capture_limit is not None and capture_stderr_limit:
         return return_code, bytes(outputs["stdout"]), bytes(outputs["stderr"])
     if capture_limit is not None:
@@ -1072,6 +1171,8 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
 
 def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
                capture_limit: int | None = None, capture_stderr_limit: int = 0,
+               forward_stdin: bool = False,
+               cancellation_state: dict | None = None,
                ssh_port: int = SSH_PORT, identity_file: pathlib.Path = CONTROL_KEY,
                known_hosts: pathlib.Path = KNOWN_HOSTS,
                expected_identity_uid: int | None = None,
@@ -1101,15 +1202,20 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
             or runtime_info.st_uid != runtime_owner or stat.S_IMODE(runtime_info.st_mode) != 0o700):
         raise Refused("private SSH identity runtime has unsafe owner or mode")
     key_dir = runtime / f"lm-system-ssh-{secrets.token_hex(12)}"
-    key_dir.mkdir(mode=0o700)
     identity_path = key_dir / "identity"
     known_path = key_dir / "known_hosts"
     try:
+        # Keep the full staging lifecycle inside the signal-unwind scope.
+        key_dir.mkdir(mode=0o700)
         _write_guest_ssh_stage(identity_path, identity)
         _write_guest_ssh_stage(known_path, known)
+        _raise_if_guest_command_cancelled(cancellation_state)
         ssh = guest_ssh_argv(ssh_port=ssh_port, identity_file=identity_path,
                              known_hosts=known_path, tty=tty) + [command]
-        return _run_guest_ssh(ssh, tty=tty, timeout=timeout, capture_limit=capture_limit,
+        _raise_if_guest_command_cancelled(cancellation_state)
+        return _run_guest_ssh(ssh, tty=tty, timeout=timeout, forward_stdin=forward_stdin,
+                              cancellation_state=cancellation_state,
+                              capture_limit=capture_limit,
                               capture_stderr_limit=capture_stderr_limit)
     finally:
         for path in (identity_path, known_path):
@@ -1121,7 +1227,99 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                 raise Refused("temporary SSH credential changed; preserving the evidence")
             os.unlink(path)
-        os.rmdir(key_dir)
+        try:
+            os.rmdir(key_dir)
+        except FileNotFoundError:
+            pass
+
+
+def guest_command_shell_line(command_argv: list[str] | tuple[str, ...],
+                             timeout_seconds: int) -> str:
+    """Validate argv and bound it with the pinned guest's GNU coreutils timeout."""
+    if (not isinstance(command_argv, (list, tuple))
+            or not 1 <= len(command_argv) <= GUEST_COMMAND_ARGUMENT_LIMIT
+            or not command_argv[0]
+            or any(not isinstance(argument, str) or "\0" in argument
+                   or any((ord(character) < 0x20 and character not in "\n\t")
+                          or ord(character) == 0x7f
+                          for character in argument)
+                   for argument in command_argv)):
+        raise Refused("guest command must contain a bounded nonempty argv without NUL bytes")
+    if (isinstance(timeout_seconds, bool) or type(timeout_seconds) is not int
+            or not 1 <= timeout_seconds <= GUEST_COMMAND_TIMEOUT_MAX):
+        raise Refused("guest command timeout is outside its fixed 1..3600 second bound")
+    try:
+        argument_bytes = sum(len(argument.encode("utf-8", errors="strict"))
+                             for argument in command_argv)
+    except UnicodeError as error:
+        raise Refused("guest command argv is not valid UTF-8") from error
+    if argument_bytes > GUEST_COMMAND_BYTES_LIMIT:
+        raise Refused("guest command argv exceeds its fixed byte bound")
+    bounded_argv = [
+        "/usr/bin/timeout", f"--signal={GUEST_COMMAND_REMOTE_TIMEOUT_SIGNAL}",
+        f"{timeout_seconds}s", *command_argv,
+    ]
+    command = shlex.join(bounded_argv)
+    if len(command.encode("utf-8")) > GUEST_COMMAND_SHELL_BYTES_LIMIT:
+        raise Refused("safely quoted guest command exceeds its fixed byte bound")
+    return command
+
+
+def run_guest_command(command_argv: list[str] | tuple[str, ...], *,
+                      timeout_seconds: int = 300, ssh_port: int = SSH_PORT,
+                      identity_file: pathlib.Path = CONTROL_KEY,
+                      known_hosts: pathlib.Path = KNOWN_HOSTS,
+                      expected_identity_uid: int | None = None,
+                      runtime_directory: pathlib.Path | None = None,
+                      expected_runtime_uid: int | None = None) -> int:
+    """Run one bounded guest argv over strict, noninteractive SSH.
+
+    The remote shell interprets only the shlex-quoted guest argv. Local host
+    process creation always uses a fixed argv vector; stdin/stdout/stderr are
+    inherited unchanged, and OpenSSH is explicitly told not to allocate a TTY.
+    """
+    command = guest_command_shell_line(command_argv, timeout_seconds)
+    previous_handlers = {}
+    cancellation = {"signum": None}
+
+    def cancel(signum, _frame):
+        if cancellation["signum"] is not None:
+            return
+        cancellation["signum"] = signum
+
+    result = None
+    timed_out = False
+    try:
+        for watched in GUEST_COMMAND_CANCELLATION_SIGNALS:
+            previous_handlers[watched] = signal.getsignal(watched)
+        for watched in GUEST_COMMAND_CANCELLATION_SIGNALS:
+            signal.signal(watched, cancel)
+        try:
+            result = _guest_ssh(
+                command, tty=False,
+                # Remote GNU timeout hard-kills its process group at the deadline.
+                # Allow OpenSSH to report that abrupt close; a still-blocked local
+                # transport is separately bounded by this additional grace.
+                timeout=(timeout_seconds + GUEST_COMMAND_TRANSPORT_GRACE_SECONDS),
+                forward_stdin=True, ssh_port=ssh_port, identity_file=identity_file,
+                cancellation_state=cancellation,
+                known_hosts=known_hosts, expected_identity_uid=expected_identity_uid,
+                runtime_directory=runtime_directory,
+                expected_runtime_uid=expected_runtime_uid)
+        except _GuestCommandCancelled:
+            pass
+        except (GuestSSHTimeout, subprocess.TimeoutExpired):
+            timed_out = True
+    finally:
+        for watched, handler in previous_handlers.items():
+            signal.signal(watched, handler)
+    if cancellation["signum"] is not None:
+        return 128 + cancellation["signum"]
+    if timed_out:
+        print(f"guest command timed out after {timeout_seconds} seconds", file=sys.stderr)
+        return 124
+    assert result is not None
+    return result
 
 
 def _browser_auth() -> int:

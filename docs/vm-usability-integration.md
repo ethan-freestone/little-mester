@@ -1172,6 +1172,7 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm [--profile NAME] install
 ./lab vm [--profile NAME] up [WORKSPACE] [--dir WORKSPACE] [--unsafe-recurse] [--reassign]
 ./lab vm [--profile NAME] status|ssh|auth|tui|down|verify|accept
+./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
 ./lab vm [--profile NAME] settings show
 ./lab vm [--profile NAME] settings set [--model openai/<id>] [--theme <name>]
 ./lab vm profiles list
@@ -1192,10 +1193,56 @@ The fixed `system` route, `profiles`, `installations`, `prune`, `bootstrap`,
 `prepare-dependencies` are separate top-level routes and reject `--profile`;
 only named-profile commands accept that selector.
 
+`exec` is the bounded noninteractive guest-command operation for the selected
+profile (including the default `default` profile). It requires the explicit
+`--` boundary, accepts at most 64 argv elements / 4 KiB of UTF-8 argument data,
+rejects NUL, DEL and C0 control characters other than embedded newline and
+tab, and has a 300-second default timeout with a hard 3600-second maximum. A
+running VM is required; `exec` does not start or provision it. The command uses
+only the selected profile's immutable pinned
+runtime, owner-validated SSH identity and pinned host key. SSH options, target,
+proxy/agent/X11 forwarding, and host-key policy remain fixed; argv is safely
+quoted only for the remote guest shell, never interpreted by a host shell.
+Stdout and stderr pass through unchanged and normal guest exit statuses are
+returned. At the guest deadline, pinned GNU coreutils `timeout` sends KILL
+immediately to its process group; cleanup is intentionally abrupt, with no TERM
+grace. This handles an ordinary descendant that ignores TERM even if the direct
+command would exit on TERM. A process that deliberately detaches or creates a
+new session is outside the process-group guarantee. Because hard cleanup can
+kill the timeout and remote shell before an SSH exit-status packet is sent, a
+timed-out remote command can surface as SSH status 255; that value is preserved
+and is not normalized, since it can also mean an unrelated transport failure.
+The separate local SSH deadline is the guest timeout plus eight seconds; if that
+transport deadline itself expires, the owner returns 124. Ordinary guest exit
+statuses (including a genuine 255 from SSH) are passed through unchanged. The
+local-sshd regression covers both a TERM-resistant command and a parent that
+would exit on TERM while leaving a resistant child. Disconnect cancellation
+does not promise immediate remote-command termination, but the guest timeout
+remains its bounded eventual cleanup. There is no
+local/remote PTY. Bytes from redirected or piped caller stdin are forwarded as
+guest stdin;
+if caller stdin is a terminal, guest stdin is EOF. The fixed helper receives a
+bounded newline-terminated JSON request followed by raw stdin bytes; it reads
+only the request line, so stdin is not command framing or part of the
+privileged request.
+
+Interactive-shell qualification temporarily appends a unique token to an
+existing owner-writable guest `.bashrc`, then restores the original bytes and
+metadata. Setup and cleanup hold a Linux kernel write lease over each in-place
+edit, so concurrent writers block until the edit is complete; an already-open
+writer or a filesystem without write-lease support makes setup/cleanup fail
+closed; any recovery state already created is retained. If a concurrent edit
+occurs between setup and cleanup, the content checks retain the edit and
+recovery files rather than truncating it. A missing `.bashrc` is a qualification
+refusal and is never created. The acceptance precondition is therefore a regular, owner-writable
+`.bashrc` on a filesystem supporting Linux write leases; the guest enforces the
+lease and metadata checks instead of relying on an unverifiable exclusivity
+claim.
+
 ### Acceptance qualification boundary
 
-The named-profile CLI currently implements `install`, `up`, `down`, `status`,
-`ssh` and `tui`; it does not yet provide the full owner-side `verify`/`accept`
+The named-profile CLI implements `install`, `up`, `down`, `status`, `ssh`, `tui`
+and bounded noninteractive `exec`; it does not yet provide the full owner-side `verify`/`accept`
 workflow described by the broader command grammar above. Hosted named-profile
 KVM qualification exercises its real signed install, systemd workspace/VM
 startup, guest network/workspace/metrics, SSH/TUI, persistence and cleanup paths,

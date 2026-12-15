@@ -701,8 +701,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         core = helper._core()
         self.assertTrue(core._instance_policy().Instance)
         catalog = self.root / "read-only-profiles"
-        payload = b'{"schema_version":1,"operation":"profiles-list"}\n'
-        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
         output = io.StringIO()
         loaded_paths = []
         original_spec_from_file_location = importlib.util.spec_from_file_location
@@ -714,7 +712,11 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             return original_spec_from_file_location(name, location, *args, **kwargs)
 
         try:
-            with (mock.patch.object(helper.sys, "stdin", stdin),
+            with (mock.patch.object(helper, "_read_request", return_value={
+                      "operation": "profiles-list", "name": None,
+                      "runtime_sha": None, "workspace_path": None,
+                      "repository": None, "unsafe_recurse": False,
+                      "reassign": False}),
                   contextlib.redirect_stdout(output),
                   mock.patch.object(helper.os, "geteuid", return_value=0),
                   mock.patch.dict(helper.os.environ, {"SUDO_UID": str(os.getuid())}),

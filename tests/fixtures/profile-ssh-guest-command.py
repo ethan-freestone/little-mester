@@ -1,15 +1,33 @@
 #!/usr/bin/python3
-"""Static remote commands for the local OpenSSH PTY adapter regression."""
+"""Static remote commands for local OpenSSH noninteractive exec regression."""
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import signal
+import subprocess
 import sys
 import time
 
 
 def main(arguments: list[str]) -> int:
+    if arguments and arguments[0] == "argv":
+        payload = json.dumps(arguments[1:], ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")
+        os.write(1, payload)
+        return 0
+    if arguments == ["stdin"]:
+        payload = sys.stdin.buffer.read()
+        os.write(1, payload)
+        os.write(2, b"guest-stderr\n")
+        return 7
+    if arguments == ["tty"]:
+        value = " ".join(f"{name}={os.isatty(fd)}"
+                         for name, fd in (("stdin", 0), ("stdout", 1), ("stderr", 2)))
+        os.write(1, (value + "\n").encode("ascii"))
+        return 0
     if arguments == ["first"]:
         os.write(1, b"delayed-shell-command-start\n")
         return 0
@@ -29,6 +47,36 @@ def main(arguments: list[str]) -> int:
         os.write(1, b"timeout-command-started\n")
         time.sleep(30)
         return 0
+    if len(arguments) == 2 and arguments[0] == "timeout-resistant":
+        marker = pathlib.Path(arguments[1])
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        fields = pathlib.Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()
+        record = json.dumps({"pid": os.getpid(), "starttime": int(fields[19])}).encode()
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, record)
+        finally:
+            os.close(descriptor)
+        while True:
+            time.sleep(1)
+    if len(arguments) == 2 and arguments[0] == "timeout-parent-exits":
+        marker = pathlib.Path(arguments[1])
+        child_marker = pathlib.Path(str(marker) + ".child")
+        subprocess.Popen(
+            [sys.executable, "-I", __file__, "timeout-resistant", str(child_marker)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True)
+        fields = pathlib.Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()
+        record = json.dumps({"pid": os.getpid(), "starttime": int(fields[19])}).encode()
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, record)
+        finally:
+            os.close(descriptor)
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))
+        print("guest-timeout-started", flush=True)
+        while True:
+            time.sleep(1)
     return 2
 
 

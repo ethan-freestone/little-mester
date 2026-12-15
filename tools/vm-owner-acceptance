@@ -284,10 +284,160 @@ def _installed_profile_pin(name: str) -> str | None:
     return pinned
 
 
+OWNER_PROFILE_EXEC_OUTER_GRACE_SECONDS = 20
+OWNER_PROFILE_EXEC_TERM_GRACE_SECONDS = 12
+OWNER_PROFILE_EXEC_KILL_REAP_SECONDS = 2
+OWNER_PROFILE_EXEC_STDIN_CHUNK = 64 * 1024
+OWNER_PROFILE_CONTROL_REQUEST_LIMIT = 12 * 1024
+OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS = (
+    signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def _close_profile_exec_stdin(process: subprocess.Popen) -> None:
+    stream = process.stdin
+    if stream is None or stream.closed:
+        return
+    try:
+        stream.close()
+    except BrokenPipeError:
+        pass
+
+
+def _stop_profile_exec_process(process: subprocess.Popen) -> None:
+    """Stop and reap the local sudo/helper process group on cancellation."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    # sudo can exit as soon as it forwards TERM, while the helper still needs
+    # to stop SSH and run its credential-staging finally block. Wait for the
+    # whole session, not just the sudo leader, throughout the bounded grace.
+    term_deadline = time.monotonic() + OWNER_PROFILE_EXEC_TERM_GRACE_SECONDS
+    while True:
+        process.poll()  # Reap the leader without treating it as the whole group.
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        remaining = term_deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            kill_deadline = time.monotonic() + OWNER_PROFILE_EXEC_KILL_REAP_SECONDS
+            while time.monotonic() < kill_deadline:
+                process.poll()
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(min(0.05, kill_deadline - time.monotonic()))
+            break
+        time.sleep(min(0.05, remaining))
+
+    if process.poll() is None:
+        process.wait()
+
+
+def _relay_profile_exec_stdin(process: subprocess.Popen, input_fd: int, *,
+                              deadline: float, request_header: bytes = b"",
+                              read_stdin: bool = True,
+                              cancellation: dict | None = None) -> int:
+    """Deliver the bounded request before forwarding raw stdin under one deadline."""
+    stream = process.stdin
+    if stream is None:
+        raise GateError("profile exec helper has no request pipe")
+    destination_fd = stream.fileno()
+    os.set_blocking(destination_fd, False)
+    pending = request_header
+    header_delivered = not request_header
+    input_eof = False
+    pipe_closed = False
+
+    def cancel_if_requested() -> int | None:
+        if cancellation is None or cancellation["signum"] is None:
+            return None
+        _close_profile_exec_stdin(process)
+        if not cancellation["stopped"]:
+            _stop_profile_exec_process(process)
+            cancellation["stopped"] = True
+        return 128 + cancellation["signum"]
+
+    try:
+        while True:
+            cancelled = cancel_if_requested()
+            if cancelled is not None:
+                return cancelled
+            returncode = process.poll()
+            cancelled = cancel_if_requested()
+            if cancelled is not None:
+                return cancelled
+            if returncode is not None:
+                return returncode
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("profile exec helper exceeded its bounded outer deadline",
+                      file=sys.stderr)
+                _stop_profile_exec_process(process)
+                return 124
+
+            if header_delivered and not read_stdin and not pipe_closed:
+                _close_profile_exec_stdin(process)
+                pipe_closed = True
+            readers = ([input_fd] if header_delivered and read_stdin
+                       and not input_eof and not pending and not pipe_closed else [])
+            writers = [destination_fd] if pending and not pipe_closed else []
+            readable, writable, _ = select.select(
+                readers, writers, [], min(0.1, remaining))
+            cancelled = cancel_if_requested()
+            if cancelled is not None:
+                return cancelled
+            if readable:
+                try:
+                    pending = os.read(input_fd, OWNER_PROFILE_EXEC_STDIN_CHUNK)
+                except InterruptedError:
+                    continue
+                except BlockingIOError:
+                    pending = b""
+                if not pending:
+                    input_eof = True
+                    _close_profile_exec_stdin(process)
+                    pipe_closed = True
+            cancelled = cancel_if_requested()
+            if cancelled is not None:
+                return cancelled
+            if writable and pending:
+                try:
+                    written = os.write(destination_fd, pending)
+                except BrokenPipeError:
+                    pending = b""
+                    input_eof = True
+                    _close_profile_exec_stdin(process)
+                    pipe_closed = True
+                except BlockingIOError:
+                    pass
+                else:
+                    if written <= 0:
+                        raise OSError(errno.EIO, "profile exec stdin pipe made no progress")
+                    pending = pending[written:]
+                    if not pending and not header_delivered:
+                        header_delivered = True
+    finally:
+        _close_profile_exec_stdin(process)
+
+
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
-                  reassign: bool = False) -> int:
+                  reassign: bool = False,
+                  guest_command: list[str] | None = None,
+                  command_timeout_seconds: int = 300) -> int:
     """Submit the bounded named-profile protocol to the signed fixed helper."""
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise GateError("BLOCKED", "profile name is outside the fixed grammar")
@@ -314,6 +464,30 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                 install_candidate(repository, sha, prefix)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
+    elif operation == "exec":
+        if (workspace_dir is not None or unsafe_recurse or reassign
+                or not isinstance(guest_command, list)
+                or not 1 <= len(guest_command) <= 64
+                or not guest_command[0]
+                or any(not isinstance(argument, str) or "\0" in argument
+                       or any((ord(character) < 0x20 and character not in "\n\t")
+                              or ord(character) == 0x7f
+                              for character in argument)
+                       for argument in guest_command)
+                or isinstance(command_timeout_seconds, bool)
+                or type(command_timeout_seconds) is not int
+                or not 1 <= command_timeout_seconds <= 3600):
+            raise GateError("BLOCKED", "guest exec request is outside its fixed command/timeout bounds")
+        try:
+            command_bytes = sum(len(argument.encode("utf-8", errors="strict"))
+                                for argument in guest_command)
+        except UnicodeError as error:
+            raise GateError("BLOCKED", "guest command argv is not valid UTF-8") from error
+        if command_bytes > 4096:
+            raise GateError("BLOCKED", "guest command argv exceeds its fixed byte bound")
+        request = {"schema_version": 1, "operation": "exec", "name": name,
+                   "guest_command": guest_command,
+                   "command_timeout_seconds": command_timeout_seconds}
     elif operation in ("up", "down", "status", "ssh", "tui", "reset", "remove"):
         if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
             raise GateError("BLOCKED", "workspace options are supported only with profile up")
@@ -335,7 +509,10 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
             raise GateError("BLOCKED", "profile workspace flags require --profile-dir")
     else:
         raise GateError("BLOCKED", "unsupported named profile operation")
-    payload = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    payload = (json.dumps(request, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) > OWNER_PROFILE_CONTROL_REQUEST_LIMIT:
+        raise GateError("BLOCKED", "profile control request exceeds its fixed 12 KiB line bound")
     env = clean_env()
     term = os.environ.get("TERM", "")
     if (operation in ("ssh", "tui") and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term)
@@ -343,6 +520,56 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, check=False).returncode == 0):
         env["TERM"] = term
+    if operation == "exec":
+        try:
+            input_fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError) as error:
+            raise GateError("profile exec requires a readable caller stdin stream") from error
+        process = None
+        result = None
+        previous_handlers = {}
+        cancellation = {"signum": None, "stopped": False}
+
+        def cancel_profile_exec(signum, _frame):
+            if cancellation["signum"] is None:
+                cancellation["signum"] = signum
+
+        try:
+            try:
+                for watched in OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS:
+                    previous_handlers[watched] = signal.signal(
+                        watched, cancel_profile_exec)
+                process = subprocess.Popen(
+                    [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)],
+                    stdin=subprocess.PIPE, env=env, close_fds=True,
+                    start_new_session=True)
+                if cancellation["signum"] is None:
+                    assert process.stdin is not None
+                    deadline = (time.monotonic() + command_timeout_seconds
+                                + OWNER_PROFILE_EXEC_OUTER_GRACE_SECONDS)
+                    # The header and caller bytes share one readiness/deadline loop.
+                    # Raw stdin is not even selected until the entire JSON line is sent.
+                    result = _relay_profile_exec_stdin(
+                        process, input_fd, deadline=deadline, request_header=payload,
+                        read_stdin=not os.isatty(input_fd), cancellation=cancellation)
+            finally:
+                if process is not None:
+                    _close_profile_exec_stdin(process)
+                    needs_stop = cancellation["signum"] is not None
+                    if not needs_stop:
+                        needs_stop = process.poll() is None
+                    if cancellation["signum"] is not None:
+                        needs_stop = True
+                    if needs_stop and not cancellation["stopped"]:
+                        _stop_profile_exec_process(process)
+                        cancellation["stopped"] = True
+        finally:
+            for watched, handler in previous_handlers.items():
+                signal.signal(watched, handler)
+        if cancellation["signum"] is not None:
+            return 128 + cancellation["signum"]
+        assert result is not None
+        return result
     result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)],
                             input=payload, env=env, check=False)
     if result.returncode:
@@ -2781,7 +3008,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
                                                 "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "reset", "remove"),
+    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "exec", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profiles-operation", choices=("list", "show"),
@@ -2795,6 +3022,10 @@ def parser() -> argparse.ArgumentParser:
                    help="explicitly allow a named profile to share the repository")
     p.add_argument("--profile-reassign", action="store_true",
                    help="explicitly replace a stopped profile workspace assignment")
+    p.add_argument("--profile-command-timeout", type=int,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--profile-command", nargs=argparse.REMAINDER,
+                   help=argparse.SUPPRESS)
     p.add_argument("--prepare-dependencies", choices=("production", "acceptance", "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
     p.add_argument("--approve-system-vm-lifecycle", action="store_true",
@@ -2871,7 +3102,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"BLOCKED: runtime operation was refused ({error})", file=sys.stderr)
             return 3
     if (args.profile_operation or args.profile_name or args.profile_dir
-            or args.profile_unsafe_recurse or args.profile_reassign):
+            or args.profile_unsafe_recurse or args.profile_reassign
+            or args.profile_command is not None or args.profile_command_timeout is not None):
         if (not args.profile_operation or not args.profile_name or args.system_vm
                 or args.approve_system_vm_lifecycle or args.workspace_dir
                 or args.unsafe_recurse or args.reassign
@@ -2893,16 +3125,34 @@ def main(argv: list[str] | None = None) -> int:
                 parser().error("profile up --profile-dir requires --repo")
             if args.repo and not args.profile_dir:
                 parser().error("profile up --repo is valid only with --profile-dir")
+        elif args.profile_operation == "exec":
+            if (args.sha or args.repo or args.prefix is not None or args.profile_dir
+                    or args.profile_unsafe_recurse or args.profile_reassign
+                    or not args.profile_command):
+                parser().error("profile exec requires a guest command and accepts no runtime/path options")
+            timeout_seconds = (300 if args.profile_command_timeout is None
+                               else args.profile_command_timeout)
+            if not 1 <= timeout_seconds <= 3600:
+                parser().error("profile exec timeout must be between 1 and 3600 seconds")
         elif (args.sha or args.repo or args.prefix is not None or args.profile_dir
-              or args.profile_unsafe_recurse or args.profile_reassign):
+              or args.profile_unsafe_recurse or args.profile_reassign
+              or args.profile_command is not None or args.profile_command_timeout is not None):
             parser().error("profile lifecycle operations other than install/up do not accept path or SHA options")
         try:
             repo = pathlib.Path(args.repo).resolve(strict=True) if args.repo else None
+            profile_options = {
+                "repository": repo, "sha": args.sha, "prefix": args.prefix,
+                "workspace_dir": args.profile_dir,
+                "unsafe_recurse": args.profile_unsafe_recurse,
+                "reassign": args.profile_reassign,
+            }
+            if args.profile_operation == "exec":
+                profile_options.update({
+                    "guest_command": args.profile_command,
+                    "command_timeout_seconds": timeout_seconds,
+                })
             return owner_profile(args.profile_operation, args.profile_name,
-                                 repository=repo, sha=args.sha, prefix=args.prefix,
-                                 workspace_dir=args.profile_dir,
-                                 unsafe_recurse=args.profile_unsafe_recurse,
-                                 reassign=args.profile_reassign)
+                                 **profile_options)
         except (GateError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
             print(f"BLOCKED: named profile owner command refused ({error})", file=sys.stderr)
             return 3

@@ -211,6 +211,9 @@ class LocalSshReadinessTests(unittest.TestCase):
         cls.sshd_process = None
         cls.addClassCleanup(cls.cleanup_resources)
         cls.username = pwd.getpwuid(os.getuid()).pw_name
+        cls.shell_home = cls.root / "shell-home"
+        cls.shell_home.mkdir(mode=0o700)
+        cls.shell_home.chmod(0o700)
         cls.port = free_port()
         cls.client_key = cls.root / "client-key"
         cls.host_key = cls.root / "host-key"
@@ -324,6 +327,12 @@ class LocalSshReadinessTests(unittest.TestCase):
             [self.ssh], 124, b"KVM_PERSISTENCE_REMOTE_AUTHENTICATED\n", b""
         )
         self.assertEqual(self.classify(remote_timeout), "persistence-check-timeout")
+
+    def test_local_ssh_fixture_can_select_an_explicit_temporary_home(self):
+        result = self.run_remote(
+            f"HOME={shlex.quote(str(self.shell_home))}; printf '%s' \"$HOME\"")
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout, os.fsencode(self.shell_home))
 
     @staticmethod
     def generated_readiness(root: pathlib.Path, previous_boot_id: str,

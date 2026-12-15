@@ -7,6 +7,7 @@ import base64
 import contextlib
 import datetime
 import errno
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -16,9 +17,12 @@ import json
 import os
 import pathlib
 import pwd
+import pty
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -26,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import textwrap
 import time
 import unittest
@@ -1444,6 +1449,909 @@ class SystemdPolicyTests(unittest.TestCase):
                     vm._guest_ssh("true")
                 lookup.assert_called_once_with(vm.SERVICE_USER)
                 lstat.assert_called_once_with(expected_runtime)
+
+    def test_guest_command_uses_fixed_target_strict_ssh_options_and_safe_remote_argv(self):
+        port = 22226
+        identity = pathlib.Path("/run/user/1000/profile-key")
+        known_hosts = pathlib.Path("/run/user/1000/profile-known-hosts")
+        ssh = vm.guest_ssh_argv(
+            ssh_port=port, identity_file=identity, known_hosts=known_hosts, tty=False)
+        self.assertEqual(ssh[:5], ["/usr/bin/ssh", "-F", "/dev/null", "-T", "-p"])
+        self.assertEqual(ssh[-2:], ["--", "mester@127.0.0.1"])
+        self.assertNotIn("-tt", ssh)
+        options = set(zip(ssh, ssh[1:]))
+        for pair in (
+                ("-o", "StrictHostKeyChecking=yes"),
+                ("-o", f"UserKnownHostsFile={known_hosts}"),
+                ("-o", "GlobalKnownHostsFile=/dev/null"),
+                ("-o", "HostKeyAlgorithms=ssh-ed25519"),
+                ("-o", "PubkeyAcceptedAlgorithms=ssh-ed25519"),
+                ("-o", "ClearAllForwardings=yes"),
+                ("-o", "ForwardAgent=no"),
+                ("-o", "ForwardX11=no"),
+                ("-o", "ProxyCommand=none"),
+                ("-o", "ProxyJump=none")):
+            self.assertIn(pair, options)
+        guest_argv = ["-oProxyCommand=touch /tmp/host-marker",
+                      "quote' ; $(touch /tmp/guest-marker)"]
+        remote = vm.guest_command_shell_line(guest_argv, 45)
+        self.assertEqual(shlex.split(remote), [
+            "/usr/bin/timeout", "--signal=KILL", "45s", *guest_argv,
+        ])
+        full = [*ssh, remote]
+        self.assertLess(full.index("mester@127.0.0.1"), len(full) - 1)
+        self.assertEqual(full[-1], remote)
+        self.assertEqual(full.count("-o"), ssh.count("-o"))
+        self.assertEqual(
+            shlex.split(vm.guest_command_shell_line(["'" * 4096], 45)),
+            ["/usr/bin/timeout", "--signal=KILL", "45s", "'" * 4096])
+
+    def test_guest_command_cancellation_during_ssh_popen_acquisition_cleans_group_and_credentials(self):
+        previous_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in vm.GUEST_COMMAND_CANCELLATION_SIGNALS
+        }
+        with tempfile.TemporaryDirectory(prefix="guest-exec-popen-race-") as raw:
+            root = pathlib.Path(raw)
+            identity, known_hosts = root / "identity", root / "known_hosts"
+            for path in (identity, known_hosts):
+                path.write_bytes(b"fixture credential\n")
+                path.chmod(0o600)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o700)
+            real_popen = subprocess.Popen
+            children = []
+
+            def spawn(_argv, **kwargs):
+                process = real_popen(
+                    ["/bin/sleep", "30"],
+                    **kwargs)
+                children.append(process)
+                # This runs after child creation but before the caller can
+                # receive Popen's handle, deterministically exercising the gap.
+                os.kill(os.getpid(), signal.SIGTERM)
+                return process
+
+            try:
+                with mock.patch.object(vm.subprocess, "Popen", side_effect=spawn):
+                    status = vm.run_guest_command(
+                        ["true"], timeout_seconds=1, identity_file=identity,
+                        known_hosts=known_hosts, expected_identity_uid=os.getuid(),
+                        runtime_directory=runtime, expected_runtime_uid=os.getuid())
+                self.assertEqual(status, 128 + signal.SIGTERM)
+                self.assertEqual(len(children), 1)
+                self.assertIsNotNone(children[0].poll(), "cancelled SSH process must be reaped")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(children[0].pid, 0)
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "cancellation during Popen must remove staged credentials")
+                for watched, handler in previous_handlers.items():
+                    self.assertIs(signal.getsignal(watched), handler)
+            finally:
+                for process in children:
+                    if process.poll() is None:
+                        vm._stop_guest_ssh_process(process)
+                for watched, handler in previous_handlers.items():
+                    signal.signal(watched, handler)
+
+    def test_guest_command_signal_during_credential_staging_skips_ssh_and_cleans_files(self):
+        previous_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in vm.GUEST_COMMAND_CANCELLATION_SIGNALS
+        }
+        with tempfile.TemporaryDirectory(prefix="guest-exec-staging-signal-") as raw:
+            root = pathlib.Path(raw)
+            identity, known_hosts = root / "identity", root / "known_hosts"
+            for path in (identity, known_hosts):
+                path.write_bytes(b"fixture credential\n")
+                path.chmod(0o600)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o700)
+            real_write = vm._write_guest_ssh_stage
+
+            def write_and_signal(path, payload):
+                real_write(path, payload)
+                if pathlib.Path(path).name == "known_hosts":
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            try:
+                with (mock.patch.object(vm, "_read_guest_ssh_asset",
+                                        return_value=b"fixture credential\n"),
+                      mock.patch.object(vm, "_write_guest_ssh_stage",
+                                        side_effect=write_and_signal),
+                      mock.patch.object(vm.subprocess, "Popen") as popen):
+                    status = vm.run_guest_command(
+                        ["true"], timeout_seconds=1, identity_file=identity,
+                        known_hosts=known_hosts, expected_identity_uid=os.getuid(),
+                        runtime_directory=runtime, expected_runtime_uid=os.getuid())
+                self.assertEqual(status, 128 + signal.SIGTERM)
+                popen.assert_not_called()
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "staging cancellation must remove both credentials and directory")
+                for watched, handler in previous_handlers.items():
+                    self.assertIs(signal.getsignal(watched), handler)
+            finally:
+                for watched, handler in previous_handlers.items():
+                    signal.signal(watched, handler)
+
+    def test_guest_command_signal_at_ssh_group_stop_entry_still_reaps_and_restores(self):
+        previous_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in vm.GUEST_COMMAND_CANCELLATION_SIGNALS
+        }
+        replacement = lambda _signum, _frame: None
+        with tempfile.TemporaryDirectory(prefix="guest-exec-stop-entry-") as raw:
+            root = pathlib.Path(raw)
+            identity, known_hosts = root / "identity", root / "known_hosts"
+            for path in (identity, known_hosts):
+                path.write_bytes(b"fixture credential\n")
+                path.chmod(0o600)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            real_popen = subprocess.Popen
+            real_stop = vm._stop_guest_ssh_process
+            children = []
+            wait_signalled = False
+
+            class ObservedProcess:
+                def __init__(self, process):
+                    self.process = process
+                    self.pid = process.pid
+
+                def poll(self):
+                    return self.process.poll()
+
+                def wait(self, timeout=None):
+                    nonlocal wait_signalled
+                    if not wait_signalled:
+                        wait_signalled = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return self.process.wait(timeout=timeout)
+
+            def spawn(_argv, **kwargs):
+                process = real_popen(["/bin/sleep", "30"], **kwargs)
+                children.append(process)
+                return ObservedProcess(process)
+
+            stop_entries = []
+
+            def signal_at_stop_entry(process, **kwargs):
+                stop_entries.append(process.pid)
+                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), signal.SIGHUP)
+                os.kill(os.getpid(), signal.SIGINT)
+                return real_stop(process, **kwargs)
+
+            try:
+                for watched in previous_handlers:
+                    signal.signal(watched, replacement)
+                with (mock.patch.object(vm, "guest_ssh_argv", return_value=["ssh"]),
+                      mock.patch.object(vm, "_read_guest_ssh_asset",
+                                        return_value=b"fixture credential\n"),
+                      mock.patch.object(vm.subprocess, "Popen", side_effect=spawn),
+                      mock.patch.object(vm, "_stop_guest_ssh_process",
+                                        side_effect=signal_at_stop_entry)):
+                    status = vm.run_guest_command(
+                        ["true"], timeout_seconds=5, identity_file=identity,
+                        known_hosts=known_hosts, expected_identity_uid=os.getuid(),
+                        runtime_directory=runtime, expected_runtime_uid=os.getuid())
+                self.assertTrue(wait_signalled, "the bounded SSH wait must be exercised")
+                self.assertEqual(status, 128 + signal.SIGTERM)
+                self.assertEqual(len(stop_entries), 1,
+                                 "the process group must be stopped exactly once")
+                self.assertEqual(list(runtime.iterdir()), [])
+                self.assertEqual(len(children), 1)
+                self.assertIsNotNone(children[0].poll(), "SSH child must be reaped")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(children[0].pid, 0)
+                for watched in previous_handlers:
+                    self.assertIs(signal.getsignal(watched), replacement)
+            finally:
+                for process in children:
+                    if process.poll() is None:
+                        real_stop(process)
+                for watched, handler in previous_handlers.items():
+                    signal.signal(watched, handler)
+
+    def test_guest_ssh_capture_selector_polls_cancellation_and_stops_process_group(self):
+        watched = vm.GUEST_COMMAND_CANCELLATION_SIGNALS
+        previous_handlers = {signum: signal.getsignal(signum) for signum in watched}
+        cancellation = {"signum": None}
+
+        def record_signal(signum, _frame):
+            if cancellation["signum"] is None:
+                cancellation["signum"] = signum
+
+        real_popen = subprocess.Popen
+        children = []
+
+        def spawn(_argv, **kwargs):
+            process = real_popen(["/bin/sleep", "30"], **kwargs)
+            children.append(process)
+            return process
+
+        def select_and_signal(_selector, _timeout=None):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return []
+
+        try:
+            for signum in watched:
+                signal.signal(signum, record_signal)
+            with (mock.patch.object(vm.subprocess, "Popen", side_effect=spawn),
+                  mock.patch.object(vm.selectors.DefaultSelector, "select",
+                                   side_effect=select_and_signal),
+                  self.assertRaises(vm._GuestCommandCancelled)):
+                vm._run_guest_ssh(
+                    ["ssh"], tty=False, timeout=5, capture_limit=1024,
+                    capture_stderr_limit=0,
+                    cancellation_state=cancellation)
+            self.assertEqual(cancellation["signum"], signal.SIGTERM)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll(), "captured SSH child must be reaped")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(children[0].pid, 0)
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+
+    def test_guest_command_records_repeated_signals_across_ssh_and_credential_cleanup(self):
+        for first_signal_point in (
+                "credential-finalizer-entry", "before-identity-unlink",
+                "between-credential-unlinks", "during-process-wait"):
+            signal_during_wait = first_signal_point == "during-process-wait"
+            with self.subTest(first_signal_point=first_signal_point):
+                previous_handlers = {
+                    watched: signal.getsignal(watched)
+                    for watched in vm.GUEST_COMMAND_CANCELLATION_SIGNALS
+                }
+                with tempfile.TemporaryDirectory(prefix="guest-exec-cleanup-race-") as raw:
+                    root = pathlib.Path(raw)
+                    identity, known_hosts = root / "identity", root / "known_hosts"
+                    for path in (identity, known_hosts):
+                        path.write_bytes(b"fixture credential\n")
+                        path.chmod(0o600)
+                    runtime = root / "runtime"
+                    runtime.mkdir(mode=0o700)
+                    runtime.chmod(0o700)
+                    real_popen = subprocess.Popen
+                    real_unlink = os.unlink
+                    real_lstat = os.lstat
+                    children = []
+                    cleanup_points = []
+                    cleanup_files = []
+                    wait_signal_sent = False
+                    finalizer_signal_sent = False
+
+                    class ObservedProcess:
+                        def __init__(self, process):
+                            self.process = process
+                            self.pid = process.pid
+                            self.stdout = process.stdout
+                            self.stderr = process.stderr
+
+                        def poll(self):
+                            return self.process.poll()
+
+                        def wait(self, timeout=None):
+                            nonlocal wait_signal_sent
+                            if signal_during_wait and not wait_signal_sent:
+                                wait_signal_sent = True
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            return self.process.wait(timeout=timeout)
+
+                    def spawn(_argv, **kwargs):
+                        process = real_popen(
+                            ["/bin/sleep", "30"] if signal_during_wait else ["/bin/true"],
+                            **kwargs)
+                        children.append(process)
+                        return ObservedProcess(process)
+
+                    def unlink_with_signals(path, *args, **kwargs):
+                        name = pathlib.Path(path).name
+                        if name == "identity":
+                            cleanup_points.append("before-identity-unlink")
+                            cleanup_files.append(pathlib.Path(path))
+                            if first_signal_point == "before-identity-unlink":
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            if first_signal_point != "between-credential-unlinks":
+                                os.kill(os.getpid(), signal.SIGHUP)
+                                os.kill(os.getpid(), signal.SIGINT)
+                        elif name == "known_hosts":
+                            cleanup_points.append("between-credential-unlinks")
+                            cleanup_files.append(pathlib.Path(path))
+                            if first_signal_point == "between-credential-unlinks":
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), signal.SIGHUP)
+                            os.kill(os.getpid(), signal.SIGINT)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        return real_unlink(path, *args, **kwargs)
+
+                    def lstat_with_signal(path, *args, **kwargs):
+                        nonlocal finalizer_signal_sent
+                        if (first_signal_point == "credential-finalizer-entry"
+                                and pathlib.Path(path).name == "identity"
+                                and not finalizer_signal_sent):
+                            finalizer_signal_sent = True
+                            cleanup_points.append("credential-finalizer-entry")
+                            os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), signal.SIGHUP)
+                        return real_lstat(path, *args, **kwargs)
+
+                    try:
+                        with (mock.patch.object(vm, "guest_ssh_argv", return_value=["ssh"]),
+                              mock.patch.object(vm, "_read_guest_ssh_asset",
+                                                return_value=b"fixture credential\n"),
+                              mock.patch.object(vm.subprocess, "Popen", side_effect=spawn),
+                              mock.patch.object(vm.os, "lstat", side_effect=lstat_with_signal),
+                              mock.patch.object(vm.os, "unlink", side_effect=unlink_with_signals)):
+                            status = vm.run_guest_command(
+                                ["true"], timeout_seconds=5, identity_file=identity,
+                                known_hosts=known_hosts, expected_identity_uid=os.getuid(),
+                                runtime_directory=runtime,
+                                expected_runtime_uid=os.getuid())
+                        self.assertEqual(status, 128 + signal.SIGTERM)
+                        if first_signal_point == "credential-finalizer-entry":
+                            self.assertEqual(cleanup_points[0], "credential-finalizer-entry")
+                        self.assertEqual(cleanup_points, [
+                            *( ["credential-finalizer-entry"]
+                               if first_signal_point == "credential-finalizer-entry" else []),
+                            "before-identity-unlink", "between-credential-unlinks"])
+                        self.assertEqual({path.name for path in cleanup_files},
+                                         {"identity", "known_hosts"})
+                        self.assertEqual(len({path.parent for path in cleanup_files}), 1)
+                        self.assertTrue(all(not path.exists() for path in cleanup_files))
+                        self.assertFalse(cleanup_files[0].parent.exists(),
+                                         "credential staging directory must be removed")
+                        self.assertEqual(list(runtime.iterdir()), [],
+                                         "signal must not interrupt either unlink or directory removal")
+                        self.assertEqual(len(children), 1)
+                        self.assertIsNotNone(children[0].poll(), "SSH child must be reaped")
+                        with self.assertRaises(ProcessLookupError):
+                            os.killpg(children[0].pid, 0)
+                        for watched, handler in previous_handlers.items():
+                            self.assertIs(signal.getsignal(watched), handler)
+                    finally:
+                        for process in children:
+                            if process.poll() is None:
+                                vm._stop_guest_ssh_process(process)
+                        for watched, handler in previous_handlers.items():
+                            signal.signal(watched, handler)
+
+    def test_guest_command_remote_255_and_local_transport_timeout_remain_distinct(self):
+        with mock.patch.object(vm, "_guest_ssh", return_value=255):
+            self.assertEqual(vm.run_guest_command(["true"], timeout_seconds=1), 255)
+        with mock.patch.object(vm, "_guest_ssh",
+                               side_effect=subprocess.TimeoutExpired(["ssh"], 9)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(vm.run_guest_command(["true"], timeout_seconds=1), 124)
+
+    def test_guest_command_rejects_unsafe_argv_and_timeout(self):
+        invalid_commands = (
+            [], [""], ["", "argument"], ["echo", "a\x01b"], ["echo", "a\x7fb"],
+            ["echo", "a\0b"], ["x"] * (vm.GUEST_COMMAND_ARGUMENT_LIMIT + 1),
+            ["x" * (vm.GUEST_COMMAND_BYTES_LIMIT + 1)],
+        )
+        for command in invalid_commands:
+            with self.subTest(command=command), self.assertRaises(vm.Refused):
+                vm.guest_command_shell_line(command, 30)
+        for timeout in (True, 0, -1, 3601, 1.5, "30"):
+            with self.subTest(timeout=timeout), self.assertRaises(vm.Refused):
+                vm.guest_command_shell_line(["true"], timeout)
+
+    def test_guest_command_runner_forwards_raw_stdin_without_allocating_a_tty(self):
+        process = mock.Mock()
+        process.wait.return_value = 7
+        with mock.patch.object(vm.subprocess, "Popen", return_value=process) as popen:
+            self.assertEqual(vm._run_guest_ssh(
+                ["/usr/bin/ssh", "-T", "--", "mester@127.0.0.1", "true"],
+                tty=False, timeout=12, capture_limit=None, capture_stderr_limit=0,
+                forward_stdin=True), 7)
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0],
+                         ["/usr/bin/ssh", "-T", "--", "mester@127.0.0.1", "true"])
+        self.assertIsNone(popen.call_args.kwargs["stdin"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        process.wait.assert_called_once_with(timeout=12)
+        with self.assertRaisesRegex(vm.Refused, "requires uncaptured noninteractive"):
+            vm._run_guest_ssh(
+                ["ssh"], tty=True, timeout=1, capture_limit=None,
+                capture_stderr_limit=0, forward_stdin=True)
+
+    def test_interactive_ssh_inherits_foreground_group_and_stops_only_its_child(self):
+        process = mock.Mock()
+        process.wait.return_value = 0
+        with (mock.patch.object(vm.subprocess, "Popen", return_value=process) as popen,
+              mock.patch.object(vm.os, "killpg") as killpg):
+            self.assertEqual(vm._run_guest_ssh(
+                ["/usr/bin/ssh", "-tt", "--", "mester@127.0.0.1", "true"],
+                tty=True, timeout=12, capture_limit=None,
+                capture_stderr_limit=0), 0)
+        self.assertIsNone(popen.call_args.kwargs["stdin"])
+        self.assertFalse(popen.call_args.kwargs["start_new_session"])
+        process.wait.assert_called_once_with(timeout=12)
+        killpg.assert_not_called()
+
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired(["ssh"], 1),
+            subprocess.TimeoutExpired(["ssh"], 1),
+        ]
+        with (mock.patch.object(vm.subprocess, "Popen", return_value=process) as popen,
+              mock.patch.object(vm.os, "killpg") as killpg,
+              self.assertRaises(subprocess.TimeoutExpired)):
+            vm._run_guest_ssh(
+                ["/usr/bin/ssh", "-tt", "--", "mester@127.0.0.1", "true"],
+                tty=True, timeout=1, capture_limit=None,
+                capture_stderr_limit=0)
+        self.assertFalse(popen.call_args.kwargs["start_new_session"])
+        process.kill.assert_called_once_with()
+        self.assertEqual([call.kwargs for call in process.wait.call_args_list], [
+            {"timeout": 1}, {"timeout": 1},
+        ])
+        killpg.assert_not_called()
+
+
+class ProfileGuestExecCliTests(unittest.TestCase):
+    OWNER_EXEC_CHILD = ROOT / "tests/fixtures/profile-owner-exec-child.py"
+
+    def invoke_lab(self, arguments: list[str]) -> tuple[subprocess.CompletedProcess[bytes], list[list[str]]]:
+        with tempfile.TemporaryDirectory(prefix="lab-guest-exec-cli-") as raw:
+            root = pathlib.Path(raw)
+            shutil.copyfile(ROOT / "lab", root / "lab")
+            (root / "lab").chmod(0o700)
+            tools = root / "tools"
+            tools.mkdir()
+            capture = root / "calls.jsonl"
+            stub = tools / "vm-owner-acceptance"
+            shutil.copyfile(ROOT / "tests/fixtures/profile-owner-exec-cli.py", stub)
+            stub.chmod(0o700)
+            environment = os.environ.copy()
+            environment["CAPTURE_PATH"] = str(capture)
+            result = subprocess.run(
+                [str(root / "lab"), *arguments], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
+                timeout=10, check=False)
+            calls = ([json.loads(line) for line in capture.read_text().splitlines()]
+                     if capture.exists() else [])
+            return result, calls
+
+    def test_default_and_named_public_exec_routes_keep_explicit_boundary_argv(self):
+        command = ["/usr/bin/printf", "%s", "-oProxyCommand=not-an-ssh-option"]
+        cases = (
+            (["vm", "exec", "--timeout", "21", "--", *command], "default"),
+            (["vm", "--profile", "docs", "exec", "--", *command], "docs"),
+            (["vm", "profile", "exec", "dev", "--", *command], "dev"),
+        )
+        for arguments, profile in cases:
+            with self.subTest(profile=profile):
+                result, calls = self.invoke_lab(arguments)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(calls[0], ["--prepare-dependencies", "production"])
+                expected = ["--profile-operation", "exec", "--profile-name", profile,
+                            "--profile-command-timeout", "21" if profile == "default" else "300",
+                            "--profile-command", *command]
+                self.assertEqual(calls[1], expected)
+
+    def test_public_exec_keeps_preflight_diagnostics_off_guest_stdout(self):
+        for arguments in (
+                ["vm", "exec", "--", "true"],
+                ["vm", "--profile", "docs", "exec", "--", "true"],
+                ["vm", "profile", "exec", "dev", "--", "true"]):
+            with self.subTest(arguments=arguments):
+                result, calls = self.invoke_lab(arguments)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"Host prerequisites (production): PASS", result.stderr)
+                self.assertEqual(calls[0], ["--prepare-dependencies", "production"])
+                self.assertEqual(calls[1][:3], [
+                    "--profile-operation", "exec", "--profile-name"])
+
+    def test_public_exec_requires_boundary_and_bounded_timeout(self):
+        for arguments in (
+                ["vm", "exec", "echo", "missing-boundary"],
+                ["vm", "exec", "--timeout", "0", "--", "true"],
+                ["vm", "exec", "--timeout", "3601", "--", "true"],
+                ["vm", "exec", "--", "--profile", "other"]):
+            with self.subTest(arguments=arguments):
+                result, calls = self.invoke_lab(arguments)
+                if arguments[-1] == "other":
+                    # After the explicit boundary these are guest argv, not a
+                    # profile selector or local ssh option.
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    self.assertEqual(calls[1][-3:],
+                                     ["--profile-command", "--profile", "other"])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls, [])
+
+    def run_owner_exec_with_child(self, child_arguments: list[str], *, input_bytes: bytes = b"",
+                                  timeout: int = 19, cancel: bool = False,
+                                  command: list[str] | None = None,
+                                  signal_to_send: int | None = None,
+                                  signal_at_spawn: int | None = None):
+        input_fd, input_writer = os.pipe()
+        if input_bytes:
+            os.write(input_writer, input_bytes)
+        real_popen = subprocess.Popen
+        children = []
+
+        def spawn(argv, **kwargs):
+            self.assertEqual(argv, [owner.SUDO, "-n", str(owner.PROFILE_CONTROL_ENTRY)])
+            process = real_popen(
+                [sys.executable, "-I", str(self.OWNER_EXEC_CHILD), *child_arguments], **kwargs)
+            children.append(process)
+            if signal_at_spawn is not None:
+                os.kill(os.getpid(), signal_at_spawn)
+            return process
+
+        source = SimpleNamespace(fileno=lambda: input_fd)
+        try:
+            with (mock.patch.object(owner.subprocess, "Popen", side_effect=spawn),
+                  mock.patch.object(owner.sys, "stdin", source)):
+                if cancel:
+                    with mock.patch.object(owner.select, "select",
+                                           side_effect=KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            owner.owner_profile(
+                                "exec", "docs", guest_command=command or ["echo", "guest"],
+                                command_timeout_seconds=timeout)
+                    result = None
+                elif signal_to_send is not None:
+                    def deliver_signal(*_args):
+                        os.kill(os.getpid(), signal_to_send)
+                        return [], [], []
+
+                    with mock.patch.object(owner.select, "select",
+                                           side_effect=deliver_signal):
+                        result = owner.owner_profile(
+                            "exec", "docs", guest_command=command or ["echo", "guest"],
+                            command_timeout_seconds=timeout)
+                else:
+                    result = owner.owner_profile(
+                        "exec", "docs", guest_command=command or ["echo", "guest"],
+                        command_timeout_seconds=timeout)
+            self.assertEqual(len(children), 1)
+            return result, children[0]
+        finally:
+            os.close(input_fd)
+            os.close(input_writer)
+
+    def test_owner_exec_forwards_small_input_without_eof_and_keeps_header_separate(self):
+        raw_stdin = b"\x00\xff\n"
+        with tempfile.TemporaryDirectory(prefix="owner-profile-exec-stdin-") as temporary:
+            received = pathlib.Path(temporary) / "received"
+            result, process = self.run_owner_exec_with_child(
+                ["copy-input", str(received), str(len(raw_stdin))], input_bytes=raw_stdin)
+            self.assertEqual(result, 0)
+            self.assertIsNotNone(process.poll(), "the helper child must have exited")
+            self.assertTrue(process.stdin.closed)
+            self.assertEqual(received.read_bytes(), raw_stdin)
+
+    def test_owner_exec_restores_prior_cancellation_signal_handlers(self):
+        original_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in owner.OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS
+        }
+        replacement = lambda _signum, _frame: None
+        try:
+            for watched in original_handlers:
+                signal.signal(watched, replacement)
+            result, process = self.run_owner_exec_with_child(
+                ["exit", "0"])
+            self.assertEqual(result, 0)
+            self.assertIsNotNone(process.poll())
+            for watched in original_handlers:
+                self.assertIs(signal.getsignal(watched), replacement)
+        finally:
+            for watched, handler in original_handlers.items():
+                signal.signal(watched, handler)
+
+    def test_owner_exec_hup_and_int_return_signal_status_and_restore_handlers(self):
+        original_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in owner.OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS
+        }
+        replacement = lambda _signum, _frame: None
+        try:
+            for watched in original_handlers:
+                signal.signal(watched, replacement)
+            for watched in (signal.SIGHUP, signal.SIGINT):
+                with self.subTest(signal=watched):
+                    result, process = self.run_owner_exec_with_child(
+                        ["sleep", "30"],
+                        signal_to_send=watched)
+                    self.assertEqual(result, 128 + watched)
+                    self.assertIsNotNone(process.poll(), "signal cancellation must reap the helper")
+                    for installed in original_handlers:
+                        self.assertIs(signal.getsignal(installed), replacement)
+        finally:
+            for watched, handler in original_handlers.items():
+                signal.signal(watched, handler)
+
+    def test_owner_exec_sigterm_during_helper_spawn_stops_group_and_restores_handlers(self):
+        original_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in owner.OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS
+        }
+        replacement = lambda _signum, _frame: None
+        try:
+            for watched in original_handlers:
+                signal.signal(watched, replacement)
+            result, process = self.run_owner_exec_with_child(
+                ["sleep", "30"], signal_at_spawn=signal.SIGTERM)
+            self.assertEqual(result, 128 + signal.SIGTERM)
+            self.assertIsNotNone(process.poll(), "spawn-race helper must be reaped")
+            self.assertTrue(process.stdin.closed, "spawn-race request pipe must be closed")
+            self.assertFalse(self.process_group_is_running(process.pid),
+                             "spawn-race helper process group must be gone")
+            for watched in original_handlers:
+                self.assertIs(signal.getsignal(watched), replacement)
+        finally:
+            for watched, handler in original_handlers.items():
+                signal.signal(watched, handler)
+
+    def test_owner_exec_sigterm_during_relay_unwind_stops_descendant_group(self):
+        original_handlers = {
+            watched: signal.getsignal(watched)
+            for watched in owner.OWNER_PROFILE_EXEC_CANCELLATION_SIGNALS
+        }
+        replacement = lambda _signum, _frame: None
+        real_close = owner._close_profile_exec_stdin
+        signalled = False
+        with tempfile.TemporaryDirectory(prefix="owner-exec-unwind-") as temporary:
+            descendant_pid_file = pathlib.Path(temporary) / "descendant.pid"
+            try:
+                for watched in original_handlers:
+                    signal.signal(watched, replacement)
+
+                def close_during_unwind(process):
+                    nonlocal signalled
+                    if not signalled:
+                        signalled = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    real_close(process)
+
+                with mock.patch.object(owner, "_close_profile_exec_stdin",
+                                       side_effect=close_during_unwind):
+                    result, process = self.run_owner_exec_with_child(
+                        ["spawn-descendant", str(descendant_pid_file)])
+                self.assertTrue(signalled, "signal must be delivered at relay cleanup entry")
+                self.assertEqual(result, 128 + signal.SIGTERM)
+                self.assertTrue(process.stdin.closed, "unwind must close helper stdin")
+                self.assertIsNotNone(process.poll(), "unwind must reap the helper leader")
+                descendant_pid = int(descendant_pid_file.read_text(encoding="ascii"))
+                self.assertFalse(self.process_is_running(descendant_pid),
+                                 "unwind must stop the helper's descendant")
+                self.assertFalse(self.process_group_is_running(process.pid),
+                                 "unwind must stop the complete helper process group")
+                for watched in original_handlers:
+                    self.assertIs(signal.getsignal(watched), replacement)
+            finally:
+                for watched, handler in original_handlers.items():
+                    signal.signal(watched, handler)
+
+    def test_owner_exec_observes_early_child_exit_with_idle_open_stdin(self):
+        started = time.monotonic()
+        result, process = self.run_owner_exec_with_child(
+            ["exit", "23"])
+        self.assertEqual(result, 23)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNotNone(process.poll())
+        self.assertTrue(process.stdin.closed)
+
+    def test_owner_exec_observes_helper_timeout_with_idle_open_stdin(self):
+        started = time.monotonic()
+        result, process = self.run_owner_exec_with_child(["exit", "124", "--delay", "0.1"])
+        self.assertEqual(result, 124)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNotNone(process.poll())
+        self.assertTrue(process.stdin.closed)
+
+    def test_owner_exec_outer_deadline_reaps_local_helper_and_closes_pipe(self):
+        input_fd, input_writer = os.pipe()
+        process = subprocess.Popen(
+            ["/bin/sleep", "30"],
+            stdin=subprocess.PIPE, close_fds=True, start_new_session=True)
+        try:
+            process.stdin.write(b'{"operation":"exec"}\n')
+            process.stdin.flush()
+            result = owner._relay_profile_exec_stdin(
+                process, input_fd, deadline=time.monotonic() + 0.15)
+        finally:
+            owner._close_profile_exec_stdin(process)
+            if process.poll() is None:
+                owner._stop_profile_exec_process(process)
+            os.close(input_fd)
+            os.close(input_writer)
+        self.assertEqual(result, 124)
+        self.assertIsNotNone(process.poll(), "outer timeout must reap the local helper")
+        self.assertTrue(process.stdin.closed)
+
+    def test_owner_exec_cancellation_closes_pipe_and_reaps_local_helper(self):
+        result, process = self.run_owner_exec_with_child(
+            ["sleep", "30"], cancel=True)
+        self.assertIsNone(result)
+        self.assertIsNotNone(process.poll(), "cancellation must reap the local helper")
+        self.assertTrue(process.stdin.closed)
+
+    @staticmethod
+    def process_is_running(pid: int) -> bool:
+        try:
+            record = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except FileNotFoundError:
+            return False
+        state = record.rsplit(")", 1)[1].strip().split()[0]
+        return state != "Z"
+
+    @staticmethod
+    def process_group_is_running(pgid: int) -> bool:
+        for entry in pathlib.Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                fields = (entry / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if len(fields) > 2 and int(fields[2]) == pgid and fields[0] != "Z":
+                return True
+        return False
+
+    def test_public_owner_exec_sigterm_cleans_helper_session_and_staged_credential(self):
+        with tempfile.TemporaryDirectory(prefix="public-owner-exec-sigterm-") as temporary:
+            root = pathlib.Path(temporary)
+            lab_dir = root / "lab-root"
+            tools_dir = lab_dir / "tools"
+            tools_dir.mkdir(parents=True)
+            shutil.copyfile(ROOT / "lab", lab_dir / "lab")
+            (lab_dir / "lab").chmod(0o700)
+            credential = root / "staged-credential"
+            ready = root / "helper-ready"
+            cleaned = root / "credential-cleaned"
+            leader_pid_file = root / "sudo-leader.pid"
+            substitute_sudo = root / "sudo-substitute"
+            shutil.copyfile(
+                ROOT / "tests/fixtures/profile-owner-exec-sigterm-sudo.py", substitute_sudo)
+            substitute_sudo.chmod(0o700)
+            owner_wrapper = tools_dir / "vm-owner-acceptance"
+            shutil.copyfile(
+                ROOT / "tests/fixtures/profile-owner-exec-public-owner.py", owner_wrapper)
+            owner_wrapper.chmod(0o700)
+            environment = os.environ.copy()
+            environment.update({
+                "PROFILE_OWNER_EXEC_TEST_CHILD_PATH": str(
+                    ROOT / "tests/fixtures/profile-owner-exec-sigterm-child.py"),
+                "PROFILE_OWNER_EXEC_TEST_CLEANED": str(cleaned),
+                "PROFILE_OWNER_EXEC_TEST_CREDENTIAL": str(credential),
+                "PROFILE_OWNER_EXEC_TEST_LEADER_PID": str(leader_pid_file),
+                "PROFILE_OWNER_EXEC_TEST_OWNER_PATH": str(ROOT / "tools/vm-owner-acceptance"),
+                "PROFILE_OWNER_EXEC_TEST_READY": str(ready),
+                "PROFILE_OWNER_EXEC_TEST_SUDO": str(substitute_sudo),
+            })
+            public_route = subprocess.Popen(
+                [str(lab_dir / "lab"), "vm", "profile", "exec", "docs", "--", "true"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                close_fds=True, start_new_session=True, env=environment)
+            leader_pid = None
+            helper_pid = None
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if public_route.poll() is not None:
+                        stdout, stderr = public_route.communicate()
+                        self.fail(
+                            "public owner route exited before helper staging "
+                            f"(status={public_route.returncode}, stdout={stdout!r}, stderr={stderr!r})")
+                    if ready.exists() and leader_pid_file.exists():
+                        helper_pid = int(ready.read_text(encoding="ascii"))
+                        leader_pid = int(leader_pid_file.read_text(encoding="ascii"))
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("controlled helper did not stage its sentinel credential")
+
+                self.assertEqual(credential.read_text(encoding="ascii"), "sentinel")
+                # The checked-in owner fixture queues SIGTERM after helper
+                # creation but before the owner receives the Popen handle.
+                stdout, stderr = public_route.communicate(timeout=5)
+                self.assertEqual(public_route.returncode, 128 + signal.SIGTERM,
+                                 stderr.decode("utf-8", "replace"))
+                self.assertTrue(cleaned.exists(), "helper credential cleanup finally must run")
+                self.assertFalse(credential.exists(), "the staged sentinel credential must be removed")
+
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and (
+                        self.process_is_running(leader_pid)
+                        or self.process_is_running(helper_pid)):
+                    time.sleep(0.02)
+                self.assertFalse(self.process_is_running(leader_pid), "sudo substitute must be gone")
+                self.assertFalse(self.process_is_running(helper_pid), "helper descendant must be gone")
+                self.assertFalse(self.process_group_is_running(leader_pid),
+                                 "the complete public owner helper process group must be gone")
+            finally:
+                if public_route.poll() is None:
+                    public_route.send_signal(signal.SIGTERM)
+                    try:
+                        public_route.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        public_route.kill()
+                        public_route.wait(timeout=2)
+                if leader_pid is not None:
+                    try:
+                        os.killpg(leader_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_owner_exec_refuses_unsafe_arguments_before_sudo(self):
+        for command in ([], ["echo", "line\x01break"], ["x\0y"], ["x" * 4097]):
+            with self.subTest(command=command), \
+                 mock.patch.object(owner.subprocess, "Popen") as popen, \
+                 self.assertRaises(owner.GateError):
+                owner.owner_profile("exec", "default", guest_command=command)
+            popen.assert_not_called()
+
+    def test_owner_exec_serialized_header_fits_the_helpers_12k_line_limit(self):
+        with tempfile.TemporaryDirectory(prefix="owner-profile-exec-header-") as temporary:
+            captured = pathlib.Path(temporary) / "header.jsonl"
+            result, process = self.run_owner_exec_with_child(
+                ["capture-header", str(captured)],
+                input_bytes=b"raw stdin follows the header",
+                command=["\n" * 4096])
+            self.assertEqual(result, 0)
+            self.assertIsNotNone(process.poll())
+            line = captured.read_bytes()
+            self.assertLessEqual(len(line), owner.OWNER_PROFILE_CONTROL_REQUEST_LIMIT)
+            self.assertTrue(line.endswith(b"\n"))
+            self.assertEqual(json.loads(line), {
+                "schema_version": 1, "operation": "exec", "name": "docs",
+                "guest_command": ["\n" * 4096], "command_timeout_seconds": 19,
+            })
+
+        with mock.patch.object(owner, "OWNER_PROFILE_CONTROL_REQUEST_LIMIT", 32), \
+             mock.patch.object(owner.subprocess, "Popen") as popen, \
+             self.assertRaisesRegex(owner.GateError, "12 KiB line bound"):
+            owner.owner_profile("exec", "docs", guest_command=["\\" * 4096])
+        popen.assert_not_called()
+
+    def test_owner_exec_deadline_covers_a_full_request_pipe_before_reading_stdin(self):
+        raw_stdin = b"caller bytes must remain unread"
+        input_fd, input_writer = os.pipe()
+        os.write(input_writer, raw_stdin)
+        real_popen = subprocess.Popen
+        children = []
+
+        def spawn(argv, **kwargs):
+            self.assertEqual(argv, [owner.SUDO, "-n", str(owner.PROFILE_CONTROL_ENTRY)])
+            process = real_popen(["/bin/sleep", "30"], **kwargs)
+            children.append(process)
+            owner.fcntl.fcntl(process.stdin.fileno(), owner.fcntl.F_SETPIPE_SZ, 4096)
+            return process
+
+        source = SimpleNamespace(fileno=lambda: input_fd)
+        started = time.monotonic()
+        try:
+            with (mock.patch.object(owner.subprocess, "Popen", side_effect=spawn),
+                  mock.patch.object(owner.sys, "stdin", source),
+                  mock.patch.object(owner, "OWNER_PROFILE_EXEC_OUTER_GRACE_SECONDS", 0.15)):
+                result = owner.owner_profile(
+                    "exec", "docs", guest_command=["\n" * 4096],
+                    command_timeout_seconds=1)
+            self.assertEqual(result, 124)
+            self.assertGreaterEqual(time.monotonic() - started, 1.0)
+            self.assertLess(time.monotonic() - started, 3.0)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll(), "deadline must terminate and reap the helper")
+            self.assertTrue(children[0].stdin.closed)
+            self.assertEqual(os.read(input_fd, len(raw_stdin)), raw_stdin,
+                             "caller stdin must not be read before full request delivery")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    owner._stop_profile_exec_process(child)
+            os.close(input_fd)
+            os.close(input_writer)
 
     def test_cloud_init_status_classifier_requires_consistent_clean_completion(self):
         cases = (
@@ -3038,6 +3946,357 @@ class SystemdPolicyTests(unittest.TestCase):
             finally:
                 process.kill()
                 process.wait()
+
+
+class LocalGuestCommandTimeoutTests(unittest.TestCase):
+    """Exercise GNU timeout descendant cleanup through a real local sshd."""
+
+    @staticmethod
+    def process_is_running(pid: int) -> bool:
+        try:
+            record = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except FileNotFoundError:
+            return False
+        state = record.rsplit(")", 1)[1].strip().split()[0]
+        return state != "Z"
+
+    @staticmethod
+    def capture_stdout(path: pathlib.Path, operation):
+        saved_stdout = os.dup(1)
+        capture_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.dup2(capture_fd, 1)
+            return operation()
+        finally:
+            os.dup2(saved_stdout, 1)
+            os.close(saved_stdout)
+            os.close(capture_fd)
+
+    def test_remote_timeout_terminates_command_and_term_resistant_child(self):
+        sshd = shutil.which("sshd")
+        keygen = shutil.which("ssh-keygen")
+        if not sshd or not keygen or not pathlib.Path("/usr/bin/ssh").is_file():
+            self.skipTest("local OpenSSH server/client tools are unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="guest-timeout-sshd-") as temporary:
+            root = pathlib.Path(temporary)
+            client_key, host_key = root / "client", root / "host"
+            for key in (client_key, host_key):
+                subprocess.run(
+                    [keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10)
+            authorized_keys = root / "authorized_keys"
+            authorized_keys.write_text(client_key.with_suffix(".pub").read_text())
+            authorized_keys.chmod(0o600)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+
+            username = pwd.getpwuid(os.getuid()).pw_name
+            pid_file = root / "command-pids"
+            guest_fixture = ROOT / "tests/fixtures/profile-ssh-guest-command.py"
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            identity_asset = root / "identity-source"
+            known_hosts_asset = root / "known-hosts-source"
+            known_hosts_host = host_key.with_suffix(".pub").read_text().split()
+            known_hosts_asset.write_text(
+                f"[127.0.0.1]:{port} {known_hosts_host[0]} {known_hosts_host[1]}\n")
+            config = root / "sshd_config"
+            config.write_text(
+                f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\n"
+                f"PidFile {root / 'sshd.pid'}\nAuthorizedKeysFile {authorized_keys}\n"
+                "StrictModes no\nUsePAM no\nPasswordAuthentication no\n"
+                "KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
+                f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}\n"
+                f"AllowUsers {username}\nUseDNS no\nLogLevel QUIET\n")
+            config.chmod(0o600)
+            checked = subprocess.run(
+                [sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False)
+            if checked.returncode:
+                self.skipTest("local sshd cannot validate the isolated test configuration")
+            server = subprocess.Popen(
+                [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if server.poll() is not None:
+                        self.skipTest("local sshd exited during isolated server startup")
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.02)
+                else:
+                    self.skipTest("local sshd did not become ready")
+
+                original_ssh_argv = vm.guest_ssh_argv
+
+                def ssh_argv_for_current_user(**kwargs):
+                    argv = original_ssh_argv(**kwargs)
+                    argv[-1] = f"{username}@127.0.0.1"
+                    return argv
+
+                def read_asset(path, **_kwargs):
+                    if path == identity_asset:
+                        return client_key.read_bytes()
+                    if path == known_hosts_asset:
+                        return known_hosts_asset.read_bytes()
+                    self.fail(f"unexpected SSH credential asset: {path}")
+
+                def run_guest(command, timeout):
+                    with (mock.patch.object(vm, "guest_ssh_argv",
+                                            side_effect=ssh_argv_for_current_user),
+                          mock.patch.object(vm, "_read_guest_ssh_asset",
+                                            side_effect=read_asset)):
+                        return vm.run_guest_command(
+                            command, timeout_seconds=timeout, ssh_port=port,
+                            identity_file=identity_asset, known_hosts=known_hosts_asset,
+                            expected_identity_uid=os.getuid(),
+                            runtime_directory=runtime,
+                            expected_runtime_uid=os.getuid())
+
+                normal_output = root / "normal-output"
+                normal_status = self.capture_stdout(
+                    normal_output,
+                    lambda: run_guest(
+                        ["/bin/sh", "-c", "printf normal-output; exit 7"], 10))
+                self.assertEqual(normal_status, 7)
+                self.assertEqual(normal_output.read_bytes(), b"normal-output")
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "normal SSH execution must remove staged credentials")
+
+                timeout_output = root / "timeout-output"
+                timeout_status = self.capture_stdout(
+                    timeout_output,
+                    lambda: run_guest(
+                        ["/usr/bin/python3", "-I", str(guest_fixture),
+                         "timeout-parent-exits", str(pid_file)], 1))
+                self.assertTrue(pid_file.exists(), "remote command must publish both PIDs")
+                command_pid = json.loads(pid_file.read_text(encoding="utf-8"))["pid"]
+                child_pid = json.loads(
+                    pathlib.Path(str(pid_file) + ".child").read_text(encoding="utf-8"))["pid"]
+                self.assertEqual(
+                    timeout_status, 255,
+                    f"timeout stdout={timeout_output.read_bytes()!r}, "
+                    f"command-running={self.process_is_running(command_pid)}, "
+                    f"child-running={self.process_is_running(child_pid)}")
+                self.assertEqual(timeout_output.read_bytes(), b"guest-timeout-started\n")
+
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and (
+                        self.process_is_running(command_pid)
+                        or self.process_is_running(child_pid)):
+                    time.sleep(0.02)
+                self.assertFalse(self.process_is_running(command_pid),
+                                 "remote command process must be terminated")
+                self.assertFalse(self.process_is_running(child_pid),
+                                 "TERM-resistant remote descendant must be killed")
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "timed-out SSH execution must remove staged credentials")
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait(timeout=2)
+
+
+class LocalGuestSSHPTYResizeTests(unittest.TestCase):
+    """Verify real TTY SSH forwards local PTY resizes through the shared runner."""
+
+    @staticmethod
+    def read_pty_until(master_fd: int, output: bytearray, marker: bytes,
+                       timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while marker not in output and time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], min(0.1, deadline - time.monotonic()))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.extend(chunk)
+        return marker in output
+
+    def test_interactive_ssh_receives_pty_resize_and_remote_stty_updates(self):
+        sshd = shutil.which("sshd")
+        keygen = shutil.which("ssh-keygen")
+        if not sshd or not keygen or not pathlib.Path("/usr/bin/ssh").is_file():
+            self.skipTest("local OpenSSH server/client tools are unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="guest-tty-sshd-") as temporary:
+            root = pathlib.Path(temporary)
+            client_key, host_key = root / "client", root / "host"
+            for key in (client_key, host_key):
+                subprocess.run(
+                    [keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10)
+            authorized_keys = root / "authorized_keys"
+            authorized_keys.write_text(client_key.with_suffix(".pub").read_text())
+            authorized_keys.chmod(0o600)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+
+            username = pwd.getpwuid(os.getuid()).pw_name
+            known_hosts = root / "known_hosts"
+            host_key_fields = host_key.with_suffix(".pub").read_text().split()
+            known_hosts.write_text(
+                f"[127.0.0.1]:{port} {host_key_fields[0]} {host_key_fields[1]}\n")
+            known_hosts.chmod(0o600)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o700)
+            config = root / "sshd_config"
+            config.write_text(
+                f"Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\n"
+                f"PidFile {root / 'sshd.pid'}\nAuthorizedKeysFile {authorized_keys}\n"
+                "StrictModes no\nUsePAM no\nPasswordAuthentication no\n"
+                "KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n"
+                f"PermitRootLogin {'yes' if os.getuid() == 0 else 'no'}\n"
+                f"AllowUsers {username}\nAllowTcpForwarding no\n"
+                "X11Forwarding no\nPermitTunnel no\nUseDNS no\nLogLevel QUIET\n")
+            config.chmod(0o600)
+            checked = subprocess.run(
+                [sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False)
+            if checked.returncode:
+                self.skipTest("local sshd cannot validate the isolated TTY configuration")
+
+            server = subprocess.Popen(
+                [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True, start_new_session=True)
+            child = None
+            master_fd = None
+            child_reaped = False
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if server.poll() is not None:
+                        self.skipTest("local sshd exited during isolated TTY server startup")
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                            break
+                    except OSError:
+                        time.sleep(0.02)
+                else:
+                    self.skipTest("local sshd did not become ready for TTY test")
+
+                command_script = (
+                    "initial=$(stty size) || exit 90; "
+                    "printf 'PTY_SIZE:%s\\n' \"$initial\"; "
+                    "i=0; while [ \"$i\" -lt 200 ]; do "
+                    "current=$(stty size) || exit 91; "
+                    "if [ \"$current\" != \"$initial\" ]; then "
+                    "printf 'PTY_SIZE:%s\\n' \"$current\"; exit 0; fi; "
+                    "i=$((i + 1)); sleep 0.05; done; exit 92")
+                command = shlex.join(["/bin/sh", "-c", command_script])
+                child, master_fd = pty.fork()
+                if child == 0:
+                    try:
+                        fcntl.ioctl(0, termios.TIOCSWINSZ,
+                                    struct.pack("HHHH", 24, 80, 0, 0))
+                        original_ssh_argv = vm.guest_ssh_argv
+
+                        def ssh_argv_for_current_user(**kwargs):
+                            argv = original_ssh_argv(**kwargs)
+                            argv[-1] = f"{username}@127.0.0.1"
+                            return argv
+
+                        with mock.patch.object(
+                                vm, "guest_ssh_argv", side_effect=ssh_argv_for_current_user):
+                            status = vm._guest_ssh(
+                                command, tty=True, timeout=20, ssh_port=port,
+                                identity_file=client_key, known_hosts=known_hosts,
+                                expected_identity_uid=os.getuid(),
+                                runtime_directory=runtime,
+                                expected_runtime_uid=os.getuid())
+                    except BaseException as error:
+                        os.write(2, f"TTY SSH child failed: {type(error).__name__}: {error}\n".encode())
+                        status = 1
+                    os._exit(status if type(status) is int and 0 <= status <= 255 else 1)
+
+                output = bytearray()
+                initial_size = b"PTY_SIZE:24 80"
+                resized_size = b"PTY_SIZE:40 100"
+                self.assertTrue(
+                    self.read_pty_until(master_fd, output, initial_size, 8),
+                    f"remote command did not report initial PTY size; output={bytes(output)!r}")
+                fcntl.ioctl(master_fd, termios.TIOCSWINSZ,
+                            struct.pack("HHHH", 40, 100, 0, 0))
+                self.assertTrue(
+                    self.read_pty_until(master_fd, output, resized_size, 8),
+                    f"remote TTY did not receive 40x100 resize; output={bytes(output)!r}")
+
+                reap_deadline = time.monotonic() + 3
+                while time.monotonic() < reap_deadline:
+                    waited, status = os.waitpid(child, os.WNOHANG)
+                    if waited == child:
+                        child_reaped = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(child_reaped, "interactive SSH child did not exit after resize")
+                self.assertTrue(os.WIFEXITED(status), f"PTY child status was {status}")
+                self.assertEqual(os.WEXITSTATUS(status), 0, bytes(output).decode(errors="replace"))
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "interactive SSH must clean staged credentials")
+            finally:
+                if child is not None and not child_reaped:
+                    try:
+                        children = [int(pid) for pid in pathlib.Path(
+                            f"/proc/{child}/task/{child}/children").read_text().split()]
+                    except (FileNotFoundError, ProcessLookupError):
+                        children = []
+                    for child_pid in children:
+                        try:
+                            os.kill(child_pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        os.killpg(child, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    reap_deadline = time.monotonic() + 1
+                    while time.monotonic() < reap_deadline:
+                        waited, _status = os.waitpid(child, os.WNOHANG)
+                        if waited == child:
+                            child_reaped = True
+                            break
+                        time.sleep(0.02)
+                    if not child_reaped:
+                        for child_pid in children:
+                            try:
+                                os.kill(child_pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        try:
+                            os.killpg(child, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        os.waitpid(child, 0)
+                if master_fd is not None:
+                    os.close(master_fd)
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait(timeout=2)
 
 
 class StageTimerTests(unittest.TestCase):

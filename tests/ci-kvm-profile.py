@@ -263,6 +263,8 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
+    "interactive_ssh": ("Interactive SSH shell readiness", "functional",
+                        Stage.PROFILE_INTERACTIVE_SSH),
     "peer_profile_install": ("Peer profile install", "functional", Stage.PROFILE_INSTALL),
     "peer_resource_check": ("Initial peer-resource denial check", "functional",
                             Stage.PROFILE_WORKSPACE_SERVICES),
@@ -472,8 +474,8 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
     """Return the earliest reached mandatory functional failure, if any."""
     reached = (("workspace_unit", "workspace_services")
                if PROFILE_JOB_MODE == "workspace-services-only" else
-               ("workspace_unit", "profile_vm_start", "peer_profile_install",
-                "peer_resource_check", "profile_functional"))
+               ("workspace_unit", "profile_vm_start", "interactive_ssh",
+                "peer_profile_install", "peer_resource_check", "profile_functional"))
     for key in reached:
         record = PROFILE_SUMMARY_STAGES.get(key)
         if record is not None and record.get("status") == "FAIL":
@@ -984,7 +986,107 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     return private_key, public_key, bundle_path, signature_path
 
 
-def pty_ssh(env: dict[str, str], *, timeout: int = 90, reporter=None) -> None:
+PROFILE_SHELL_READINESS_FIXTURE = "/workspace/tests/fixtures/profile-shell-readiness.py"
+
+
+def profile_shell_readiness_command(token: str, operation: str) -> str:
+    """Return the static fixture argv as a shell-quoted, data-only command."""
+    if re.fullmatch(r"[a-f0-9]{32}", token) is None or operation not in ("setup", "cleanup"):
+        raise RuntimeError("interactive shell readiness fixture parameters are invalid")
+    return shlex.join([
+        "/usr/bin/python3", "-I", PROFILE_SHELL_READINESS_FIXTURE,
+        "--token", token, "--operation", operation,
+    ])
+
+
+def _require_profile_shell_readiness_fixture(instance) -> None:
+    try:
+        profile_guest_exec(
+            instance,
+            "set -eu; /usr/bin/mountpoint -q /workspace; "
+            "test \"$(/usr/bin/findmnt -n -o FSTYPE --target /workspace)\" = virtiofs; "
+            "test \"$(/usr/bin/findmnt -n -o SOURCE --target /workspace)\" = workspace",
+            phase="profile_guest_shell_readiness_workspace_mount", timeout=30)
+    except Exception as error:
+        raise RuntimeError(
+            "named-profile guest workspace is not mounted at /workspace; "
+            "cannot run the static shell readiness fixture") from error
+    try:
+        profile_guest_exec(
+            instance,
+            "/usr/bin/test -f /workspace/tests/fixtures/profile-shell-readiness.py "
+            "&& /usr/bin/test -r /workspace/tests/fixtures/profile-shell-readiness.py",
+            phase="profile_guest_shell_readiness_fixture_present", timeout=30)
+    except Exception as error:
+        raise RuntimeError(
+            "mounted named-profile workspace is missing "
+            "tests/fixtures/profile-shell-readiness.py") from error
+
+
+def _run_profile_shell_readiness_fixture(instance, token: str, operation: str) -> None:
+    profile_guest_exec(
+        instance, profile_shell_readiness_command(token, operation),
+        phase=f"profile_guest_shell_readiness_{operation}", timeout=30)
+
+
+def stage_profile_shell_readiness_fixture(workspace: pathlib.Path) -> pathlib.Path:
+    """Place the checked-in static module in the host directory mounted at /workspace."""
+    source = REPO / "tests/fixtures/profile-shell-readiness.py"
+    try:
+        source_info = os.lstat(source)
+        if (not stat.S_ISREG(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode)
+                or source_info.st_nlink != 1):
+            raise RuntimeError("checked-in shell readiness fixture has unsafe file metadata")
+        payload = source.read_bytes()
+    except OSError as error:
+        raise RuntimeError("checked-in static shell readiness fixture is unavailable") from error
+
+    tests_directory = workspace / "tests"
+    fixtures_directory = tests_directory / "fixtures"
+    tests_directory.mkdir(mode=0o700)
+    fixtures_directory.mkdir(mode=0o700)
+    destination = fixtures_directory / source.name
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o644)
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise RuntimeError("static shell readiness fixture copy made no progress")
+            view = view[written:]
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if destination.read_bytes() != payload or stat.S_IMODE(os.lstat(destination).st_mode) != 0o644:
+        raise RuntimeError("mounted-workspace shell readiness fixture copy did not verify")
+    return destination
+
+
+def pty_ssh(env: dict[str, str], *, readiness_token: str,
+            timeout: int = 90, reporter=None,
+            preload_before_ready: bool = False) -> dict[str, object]:
+    """Prove shell-init readiness and completion; optionally classify preloaded input."""
+    if re.fullmatch(r"[a-f0-9]{32}", readiness_token) is None:
+        raise RuntimeError("interactive profile SSH readiness token is invalid")
+    if type(preload_before_ready) is not bool:
+        raise RuntimeError("interactive SSH preload diagnostic selector is invalid")
+    readiness_marker = f"LM_PROFILE_SHELL_READY_{readiness_token}"
+    command_marker = f"LM_PROFILE_SENTINEL_EXECUTED_{readiness_token}"
+    preloaded_marker = f"LM_PROFILE_PRELOADED_EXECUTED_{readiness_token}"
+
+    def marker_line(marker: str) -> bytes:
+        return f"\n{marker}\n".encode("ascii")
+
+    def write_all(descriptor: int, payload: bytes) -> None:
+        view = memoryview(payload)
+        while view:
+            count = os.write(descriptor, view)
+            if count <= 0:
+                raise RuntimeError("interactive profile SSH input made no progress")
+            view = view[count:]
+
     pid, master = pty.fork()
     if pid == 0:
         os.execve(str(REPO / "lab"), [str(REPO / "lab"), "vm", "profile", "ssh", PROFILE_NAME], env)
@@ -992,69 +1094,156 @@ def pty_ssh(env: dict[str, str], *, timeout: int = 90, reporter=None) -> None:
     deadline = time.monotonic() + timeout
     started = time.monotonic()
     next_progress = started + 15
-    sent_exit = False
+    session_ready = False
+    input_delivered = False
+    command_executed = False
+    exit_delivered = False
+    pty_eof = False
+    child_reaped = False
     status = None
     try:
+        terminal = termios.tcgetattr(master)
+        terminal[3] &= ~termios.ECHO
+        termios.tcsetattr(master, termios.TCSANOW, terminal)
+        if preload_before_ready:
+            preloaded_command = (
+                "printf '\\n%s\\n' "
+                f"'{preloaded_marker}'\n").encode("ascii")
+            write_all(master, preloaded_command)
         while time.monotonic() < deadline:
-            ready, _, _ = select.select([master], [], [], min(1.0, deadline - time.monotonic()))
-            if ready:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    chunk = b""
-                if chunk:
-                    output.extend(chunk)
-                    if len(output) > 32768:
-                        del output[:-16384]
-                    if not sent_exit and (b"$ " in output or b"# " in output):
-                        os.write(master, b"exit\n")
-                        sent_exit = True
-                elif status is None:
-                    waited, raw_status = os.waitpid(pid, os.WNOHANG)
-                    if waited == pid:
-                        status = raw_status
-                        break
-            if not sent_exit and time.monotonic() + 5 >= deadline:
-                os.write(master, b"exit\n")
-                sent_exit = True
+            if not pty_eof:
+                ready, _, _ = select.select(
+                    [master], [], [], min(1.0, deadline - time.monotonic()))
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        chunk = b""
+                    if chunk:
+                        output.extend(chunk)
+                        if len(output) > 64 * 1024:
+                            raise RuntimeError("interactive profile SSH output exceeded its fixed bound")
+                        normalized = re.sub(rb"\r+\n", b"\n", bytes(output))
+                        if (not session_ready
+                                and marker_line(readiness_marker) in normalized):
+                            session_ready = True
+                            # This token came from guest bash initialization,
+                            # not from input. Only now send the harmless test.
+                            sentinel = (
+                                "stty -echo; printf '\\n%s\\n' "
+                                f"'{command_marker}'\n").encode("ascii")
+                            write_all(master, sentinel)
+                            input_delivered = True
+                        if (session_ready and not command_executed
+                                and marker_line(command_marker) in normalized):
+                            command_executed = True
+                            write_all(master, b"exit\n")
+                            exit_delivered = True
+                    else:
+                        pty_eof = True
+            else:
+                select.select([], [], [], min(0.1, max(0.0, deadline - time.monotonic())))
             now = time.monotonic()
             if reporter is not None and now >= next_progress:
                 reporter.progress(
                     Stage.PROFILE_INTERACTIVE_SSH,
                     elapsed_ms=max(0, round((now - started) * 1000)),
-                    phase="waiting-for-interactive-prompt" if not sent_exit else "closing-session",
+                    phase=("waiting-for-shell-readiness-token" if not session_ready else
+                           "waiting-for-command-execution-marker" if not command_executed else
+                           "waiting-for-session-completion"),
                     bytes_received=len(output))
                 next_progress = now + 15
-            waited, raw_status = os.waitpid(pid, os.WNOHANG)
-            if waited == pid:
-                status = raw_status
+            if not child_reaped:
+                waited, raw_status = os.waitpid(pid, os.WNOHANG)
+                if waited == pid:
+                    child_reaped = True
+                    status = raw_status
+            if pty_eof and child_reaped:
                 break
-        if status is None:
-            os.killpg(pid, signal.SIGTERM)
-            try:
-                _, status = os.waitpid(pid, 0)
-            except ChildProcessError:
-                status = None
-            raise RuntimeError(f"public profile SSH session exceeded {timeout}s: "
-                               f"{SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors='replace'))[-2000:]}")
+        if not child_reaped or not pty_eof:
+            raise RuntimeError(
+                f"public profile SSH interactive qualification exceeded {timeout}s "
+                f"(session_ready={session_ready}, input_delivered={input_delivered}, "
+                f"command_executed={command_executed}, completion={pty_eof and child_reaped}): "
+                f"{SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors='replace'))[-2000:]}")
+        require(status is not None, "public profile SSH child exited without a wait status")
         exit_code = os.waitstatus_to_exitcode(status)
         require(exit_code == 0, "public profile SSH command failed: "
                 + SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors="replace"))[-2000:])
-        require(sent_exit, "public profile SSH did not reach an interactive shell prompt")
+        require(session_ready,
+                "guest interactive shell initialization emitted no independent readiness token")
+        require(input_delivered, "interactive sentinel input was not delivered to the local PTY")
+        require(command_executed, "guest interactive shell did not execute the post-readiness sentinel")
+        require(exit_delivered, "interactive SSH completion request was not delivered")
+        evidence = {
+            "connection_session_ready": session_ready,
+            "input_delivered": input_delivered,
+            "command_executed": command_executed,
+            "completed": pty_eof and child_reaped and exit_code == 0,
+            "ssh_exit_code": exit_code,
+        }
+        if preload_before_ready:
+            normalized = re.sub(rb"\r+\n", b"\n", bytes(output))
+            preload_position = normalized.find(marker_line(preloaded_marker))
+            rescue_position = normalized.find(marker_line(command_marker))
+            before_rescue = preload_position >= 0 and rescue_position >= 0 \
+                and preload_position < rescue_position
+            evidence["preloaded_input_classification"] = (
+                "executed-before-rescue" if before_rescue else "not-observed-before-rescue")
+        return evidence
     finally:
+        if not child_reaped:
+            _terminate_profile_interactive_ssh(pid)
         try:
             os.close(master)
         except OSError:
             pass
 
 
-PROFILE_GUEST_SSH_COMMAND_LIMIT = 3500
-PROFILE_GUEST_SSH_OUTPUT_LIMIT = 1024 * 1024
-PROFILE_GUEST_SSH_TIMEOUT_LIMIT = 300
+def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=None) -> dict[str, object]:
+    """Install a unique guest-shell init token, qualify the public PTY route, and restore config."""
+    token = uuid.uuid4().hex
+    primary_error = None
+    try:
+        _require_profile_shell_readiness_fixture(instance)
+        _run_profile_shell_readiness_fixture(instance, token, "setup")
+        evidence = pty_ssh(env, readiness_token=token, reporter=reporter)
+        try:
+            comparison = pty_ssh(
+                env, readiness_token=token, reporter=None, preload_before_ready=True)
+            diagnostic = {"classification": comparison["preloaded_input_classification"]}
+        except Exception as error:
+            diagnostic = {
+                "classification": "inconclusive",
+                "reason": (f"{type(error).__name__}: "
+                           + SINGLETON_CI.sanitize_diagnostic_output(str(error))[:512]),
+            }
+        print("profile_ssh_preloaded_input_diagnostic="
+              + json.dumps(diagnostic, sort_keys=True), flush=True)
+        evidence["preloaded_input_diagnostic"] = diagnostic
+        return evidence
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        try:
+            _run_profile_shell_readiness_fixture(instance, token, "cleanup")
+        except BaseException as cleanup_error:
+            if primary_error is not None:
+                raise RuntimeError(
+                    f"interactive SSH failed and guest shell-init cleanup failed: {cleanup_error}") from primary_error
+            raise
 
 
-def _terminate_profile_guest_ssh(pid: int) -> int | None:
-    """Terminate the PTY process group and reap its exact leader, with escalation."""
+PROFILE_GUEST_EXEC_COMMAND_LIMIT = 3500
+PROFILE_GUEST_EXEC_OUTPUT_LIMIT = 1024 * 1024
+PROFILE_GUEST_EXEC_TIMEOUT_LIMIT = 300
+
+
+def _terminate_profile_interactive_ssh(pid: int) -> int | None:
+    """Terminate the interactive SSH PTY process group and reap its leader."""
     try:
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -1086,166 +1275,66 @@ def _terminate_profile_guest_ssh(pid: int) -> int | None:
         return None
 
 
-def _public_profile_guest_shell(instance, command: str, *, timeout: float) -> bytes:
-    """Drive one fixed command through the public interactive owner CLI route."""
+def _public_profile_guest_exec(instance, command: str, *, timeout: int) -> bytes:
+    """Run bounded guest shell code through the public noninteractive exec route."""
     if not isinstance(command, str):
         raise RuntimeError("profile guest command must be text")
-    command_bytes = command.encode("utf-8")
-    if (not command_bytes or len(command_bytes) > PROFILE_GUEST_SSH_COMMAND_LIMIT
-            or command.endswith("\\")
-            or any((ord(character) < 0x20 and character != "\n")
-                   or ord(character) == 0x7f
-                   for character in command)):
-        raise RuntimeError("profile guest command is outside its bounded terminal-safe form")
-    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or not 0 < timeout <= PROFILE_GUEST_SSH_TIMEOUT_LIMIT):
-        raise RuntimeError("profile guest SSH timeout is outside its fixed bound")
+    try:
+        command_bytes = command.encode("utf-8", errors="strict")
+    except UnicodeError as error:
+        raise RuntimeError("profile guest command is not valid UTF-8") from error
+    if (not command_bytes or len(command_bytes) > PROFILE_GUEST_EXEC_COMMAND_LIMIT
+            or any((ord(character) < 0x20 and character not in "\n\t")
+                   or ord(character) == 0x7f for character in command)):
+        raise RuntimeError("profile guest command is outside its bounded exec form")
+    if (type(timeout) is not int
+            or not 1 <= timeout <= PROFILE_GUEST_EXEC_TIMEOUT_LIMIT):
+        raise RuntimeError("profile guest exec timeout is outside its fixed 1..300 second bound")
     if (type(instance.owner_uid) is not int or os.getuid() != instance.owner_uid
             or os.geteuid() != instance.owner_uid):
-        raise RuntimeError("public profile SSH must run in the enrolled owner context")
+        raise RuntimeError("public profile exec must run in the enrolled owner context")
     name = instance.name
     if not isinstance(name, str) or re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) is None:
         raise RuntimeError("profile selector is outside its bounded public CLI form")
 
-    token = uuid.uuid4().hex
-    begin_marker = f"LM_PROFILE_{token}_BEGIN"
-    status_marker = f"LM_PROFILE_{token}_STATUS:"
-    end_marker = f"LM_PROFILE_{token}_END"
-    payload = (
-        f"printf '\\n{begin_marker}\\n'; "
-        f"{{ {command}; }}; "
-        "__lm_profile_guest_status=$?; "
-        f"printf '{status_marker}%s\\n' \"$__lm_profile_guest_status\"; "
-        f"printf '{end_marker}\\n'\n"
-        "exit\n"
-    ).encode("utf-8")
-
     env = {
         "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": pwd.getpwuid(instance.owner_uid).pw_dir,
-        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TERM": "xterm-256color",
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
     }
-    argv = [str(REPO / "lab"), "vm", "profile", "ssh", name]
-    pid, master = pty.fork()
-    if pid == 0:
-        try:
-            os.execve(argv[0], argv, env)
-        except BaseException:
-            os._exit(127)
-
-    output = bytearray()
-    child_reaped = False
-    child_status = None
-    pty_eof = False
-    deadline = time.monotonic() + timeout
-    guest_output = None
-    guest_status = None
+    argv = [str(REPO / "lab"), "vm", "profile", "exec", name,
+            "--timeout", str(timeout), "--", "/bin/bash", "-lc", command]
     try:
-        terminal = termios.tcgetattr(master)
-        terminal[3] &= ~termios.ECHO
-        termios.tcsetattr(master, termios.TCSANOW, terminal)
-        view = memoryview(payload)
-        while view:
-            written = os.write(master, view)
-            if written <= 0:
-                raise RuntimeError("profile SSH PTY input made no progress")
-            view = view[written:]
-
-        while time.monotonic() < deadline:
-            if not pty_eof:
-                ready, _, _ = select.select(
-                    [master], [], [], min(0.2, max(0.0, deadline - time.monotonic())))
-                if ready:
-                    try:
-                        chunk = os.read(master, 4096)
-                    except OSError as error:
-                        if error.errno not in (errno.EIO, errno.EBADF):
-                            raise
-                        chunk = b""
-                    if chunk:
-                        output.extend(chunk)
-                        if len(output) > PROFILE_GUEST_SSH_OUTPUT_LIMIT:
-                            raise RuntimeError(
-                                "profile guest SSH output exceeded its fixed bound")
-                    else:
-                        pty_eof = True
-            else:
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-
-            if not child_reaped:
-                try:
-                    waited, raw_status = os.waitpid(pid, os.WNOHANG)
-                except ChildProcessError:
-                    waited, raw_status = pid, None
-                if waited == pid:
-                    child_reaped = True
-                    child_status = raw_status
-            if pty_eof and child_reaped:
-                break
-
-        if not child_reaped or not pty_eof:
-            raise RuntimeError(f"public profile SSH command exceeded {timeout:g}s: "
-                               f"{SINGLETON_CI.sanitize_diagnostic_output(
-                                   bytes(output).decode('utf-8', errors='replace'))[-1200:]}")
-
-        normalized = re.sub(rb"\r+\n", b"\n", bytes(output))
-        begin = normalized.find(begin_marker.encode("ascii") + b"\n")
-        if begin >= 0:
-            content_start = begin + len(begin_marker) + 1
-            status_start = normalized.find(status_marker.encode("ascii"), content_start)
+        result = STAGE_REPORTING.run_process(
+            argv, timeout=timeout + 10, capture=True, stream=False,
+            output_limit=PROFILE_GUEST_EXEC_OUTPUT_LIMIT,
+            kill_on_output_limit=True,
+            env=env, operation="profile-guest-exec")
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"public profile exec route exceeded its bounded {timeout + 10}s outer deadline") from error
+    if getattr(result, "output_truncated", False):
+        raise RuntimeError("public profile guest exec output exceeded its fixed bound")
+    if result.returncode:
+        if result.returncode == 124:
+            reason = f"guest command timed out or returned 124 after its {timeout}s bound"
         else:
-            content_start = -1
-            status_start = -1
-        if status_start >= 0:
-            status_end = normalized.find(b"\n", status_start)
-        else:
-            status_end = -1
-        if status_end >= 0:
-            status_text = normalized[status_start + len(status_marker):status_end]
-            if not status_text.isdigit() or len(status_text) > 3:
-                raise RuntimeError("public profile SSH returned an invalid status frame")
-            guest_status = int(status_text)
-            if guest_status > 255:
-                raise RuntimeError("public profile SSH returned an invalid status frame")
-            end = normalized.find(end_marker.encode("ascii") + b"\n", status_end + 1)
-            if end >= 0:
-                guest_output = normalized[content_start:status_start]
-        if guest_output is None or guest_status is None:
-            code = (os.waitstatus_to_exitcode(child_status)
-                    if child_status is not None else "unknown")
-            raise RuntimeError("public profile SSH shell exited before command framing "
-                               f"completed (shell_status={code}): "
-                               f"{SINGLETON_CI.sanitize_diagnostic_output(
-                                   bytes(output).decode('utf-8', errors='replace'))[-1200:]}")
-        if child_status is None:
-            raise RuntimeError("public profile SSH child was reaped without an exit status")
-        shell_status = os.waitstatus_to_exitcode(child_status)
-        if shell_status != 0:
-            raise RuntimeError(f"public profile SSH shell failed ({shell_status}): "
-                               f"{SINGLETON_CI.sanitize_diagnostic_output(
-                                   bytes(output).decode('utf-8', errors='replace'))[-1200:]}")
-        if guest_status:
-            detail = SINGLETON_CI.sanitize_diagnostic_output(
-                guest_output.decode("utf-8", errors="replace"))[-1200:]
-            raise RuntimeError(f"public profile guest command failed ({guest_status}): {detail}")
-        return guest_output
-    finally:
-        if not child_reaped or not pty_eof:
-            _terminate_profile_guest_ssh(pid)
-        try:
-            os.close(master)
-        except OSError:
-            pass
+            reason = f"guest command failed ({result.returncode})"
+        detail = SINGLETON_CI.sanitize_diagnostic_output(
+            ((result.stdout or b"") + (result.stderr or b"")).decode(
+                "utf-8", errors="replace"))[-1200:]
+        raise RuntimeError(f"public profile {reason}: {detail}")
+    return result.stdout or b""
 
 
-def profile_guest_ssh(instance, command: str, *, phase: str,
-                      timeout: float = 45) -> bytes:
-    """Run one bounded command through the authorized interactive profile route."""
+def profile_guest_exec(instance, command: str, *, phase: str,
+                       timeout: int = 45) -> bytes:
+    """Run bounded guest code through the authorized noninteractive profile route."""
     global PROFILE_QUALIFICATION_PHASE
     if not isinstance(phase, str) or re.fullmatch(r"[a-z0-9_]{1,96}", phase) is None:
-        raise RuntimeError("profile guest SSH phase label is invalid")
+        raise RuntimeError("profile guest exec phase label is invalid")
     PROFILE_QUALIFICATION_PHASE = phase
-    return _public_profile_guest_shell(instance, command, timeout=timeout)
+    return _public_profile_guest_exec(instance, command, timeout=timeout)
 
 
 def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
@@ -1340,7 +1429,7 @@ def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -
         " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
     )
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, f"python3 -I -c {shlex.quote(script)}",
         phase="profile_guest_workspace_write")
     written = workspace / guest_output
@@ -1418,7 +1507,7 @@ def verify_profile_workspace_secondary_gid(instance, workspace: pathlib.Path, ex
     original = os.lstat(source)
     require(original.st_uid == instance.owner_uid and original.st_gid == host_gid,
             "owner-owned secondary-GID fixture did not inherit its host group")
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, "python3 -I -c " + shlex.quote(
             profile_workspace_secondary_gid_script(expected, guest_gid)),
         phase="profile_guest_workspace_secondary_gid_write")
@@ -1438,7 +1527,7 @@ def verify_profile_workspace_secondary_gid(instance, workspace: pathlib.Path, ex
     with created.open("ab") as stream:
         stream.write(b"-host-edit")
     verify_profile_workspace_secondary_gid_readback(instance, expected)
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, "python3 -I -c " + shlex.quote(
             "import os; os.unlink('/workspace/.profile-secondary-gid/renamed')"),
         phase="profile_guest_workspace_secondary_gid_unlink")
@@ -1463,7 +1552,7 @@ def verify_profile_workspace_secondary_gid_readback(instance, expected: str) -> 
         f" assert os.read(fd,4096)=={('secondary-guest-' + expected + '-host-edit')!r}.encode('ascii')\n"
         "finally: os.close(fd)\n"
     )
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, "python3 -I -c " + shlex.quote(script),
         phase="profile_guest_workspace_secondary_gid_readback")
 
@@ -1481,7 +1570,7 @@ def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: st
         f" assert os.read(fd,4096)=={('guest-workspace-' + expected)!r}.encode('ascii')\n"
         "finally: os.close(fd)\n"
     )
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, f"python3 -I -c {shlex.quote(script)}",
         phase="profile_guest_workspace_readback")
     verify_profile_workspace_secondary_gid_readback(instance, expected)
@@ -1586,7 +1675,7 @@ def qualify_public_workspace_reassignment(
     verify_profile_workspace_service(
         reassigned, reassigned.owner_uid, workspace_b, allow_proc_inconclusive=True)
     require_peer_unchanged(initial_peer, "public A→B reassignment")
-    profile_guest_ssh(
+    profile_guest_exec(
         reassigned, profile_workspace_export_absence_command(".profile-host-fixture"),
         phase="profile_guest_workspace_reassignment_export_absence")
     workspace_b_token = "workspace-b-token"
@@ -1598,7 +1687,7 @@ def qualify_public_workspace_reassignment(
     require(workspace_b_guest_file.read_text(encoding="ascii")
             == "guest-workspace-" + workspace_b_token,
             "guest write after A→B reassignment did not reach workspace B")
-    profile_guest_ssh(reassigned, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+    profile_guest_exec(reassigned, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
         "verify", persistence_marker, persistence_value),
         phase="profile_guest_persistence_reassignment_verify")
     print("profile_public_workspace_reassign=PASS from=A to=B old_export=isolated "
@@ -1625,10 +1714,10 @@ def qualify_public_workspace_reassignment(
         retained, retained.owner_uid, workspace_b, allow_proc_inconclusive=True)
     verify_profile_workspace_readback(
         retained, workspace_b_guest_file, workspace_b_token)
-    profile_guest_ssh(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+    profile_guest_exec(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
         "verify", persistence_marker, persistence_value),
         phase="profile_guest_persistence_retained_verify")
-    profile_guest_ssh(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+    profile_guest_exec(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
         "remove", persistence_marker, persistence_value),
         phase="profile_guest_persistence_retained_remove")
     require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
@@ -1647,7 +1736,7 @@ def profile_metrics_identity(instance) -> tuple[str, int]:
         "python3 -I -c 'import json,urllib.request; "
         "r=urllib.request.urlopen(\"http://10.0.2.100:19532/metrics\",timeout=3); "
         "print(json.dumps(json.load(r),separators=(\",\",\":\")))'")
-    payload = json.loads(profile_guest_ssh(
+    payload = json.loads(profile_guest_exec(
         instance, command, phase="profile_guest_metrics_identity"))
     require(isinstance(payload.get("run_id"), str)
             and re.fullmatch(r"[0-9a-f]{32}", payload["run_id"]) is not None
@@ -1663,7 +1752,7 @@ def profile_metrics_history(instance) -> list[dict[str, object]]:
         "python3 -I -c 'import json,urllib.request; "
         "r=urllib.request.urlopen(\"http://10.0.2.100:19532/history?n=60\",timeout=3); "
         "print(json.dumps(json.load(r),separators=(\",\",\":\")))'")
-    history = json.loads(profile_guest_ssh(
+    history = json.loads(profile_guest_exec(
         instance, command, phase="profile_guest_metrics_history"))
     require(isinstance(history, list) and history
             and all(type(item) is dict for item in history),
@@ -5274,7 +5363,7 @@ def shutdown_profile_qualification(
             f"peer profile did not stop independently: {peer_states}")
     require(SINGLETON_CI.service_state(instance.vm_unit).get("ActiveState") == "active",
             "stopping the peer profile affected the first profile VM")
-    profile_guest_ssh(
+    profile_guest_exec(
         instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
         phase="profile_guest_metrics_after_peer_down")
     print("profile_peer_down=PASS primary_vm_remained_active=true persistent_state=retained",
@@ -5313,6 +5402,8 @@ def shutdown_profile_qualification(
 
 def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
     """Report functional completion after shutdown; security uncertainty still fails."""
+    if PROFILE_SUMMARY_STAGES.get("interactive_ssh", {}).get("status") != "PASS":
+        raise RuntimeError("required interactive SSH shell-readiness qualification did not pass")
     record_profile_stage(
         "profile_functional", "PASS",
         reason="install, production readiness, guest, persistence, isolation, and shutdown passed",
@@ -5382,6 +5473,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         workspace_info = os.lstat(workspace)
         require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
                 "hosted workspace fixture has unsafe ownership or mode")
+        fixture_in_workspace = stage_profile_shell_readiness_fixture(workspace)
+        require(fixture_in_workspace.is_file(),
+                "static shell readiness fixture was not staged in the assigned workspace")
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
         timed_run(Stage.PROFILE_INSTALL,
                   [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
@@ -5499,6 +5593,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         # Now exercise the normal owner command, which starts workspace first,
         # verifies the live daemon, and only then starts QEMU.
         profile_functional_started = time.monotonic()
+        interactive_ssh_failure = None
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_VM_START_READINESS.value
         startup_timer = STAGE_REPORTING.StageTimer()
         with profile_acceptance_stage("profile_vm_start", report_timing=False):
@@ -5517,6 +5612,35 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             timed_run(Stage.PROFILE_STATUS,
                       [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                       timeout=30, env=env)
+            interactive_started = time.monotonic()
+            PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+            ssh_timer = STAGE_REPORTING.StageTimer()
+            try:
+                with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
+                    interactive_evidence = qualify_profile_interactive_ssh(
+                        instance, env, reporter=ssh_timer)
+            except Exception as error:
+                interactive_ssh_failure = error
+                PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+                record_profile_stage(
+                    "interactive_ssh", "FAIL",
+                    reason=f"{type(error).__name__}: {error}",
+                    duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+                print("profile_ssh=FAIL connection_session=not-qualified "
+                      "input_delivered=not-qualified command_executed=not-qualified "
+                      "completion=not-qualified", file=sys.stderr, flush=True)
+            else:
+                PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+                record_profile_stage(
+                    "interactive_ssh", "PASS",
+                    reason="guest shell-init token, post-ready sentinel, and SSH completion passed",
+                    duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+                print("profile_ssh=PASS "
+                      f"connection_session={'ready_from_guest_shell_init' if interactive_evidence['connection_session_ready'] else 'failed'} "
+                      f"input_delivered={'local_pty_write_complete' if interactive_evidence['input_delivered'] else 'failed'} "
+                      f"command_executed={'guest_marker_observed' if interactive_evidence['command_executed'] else 'failed'} "
+                      f"completion={'pty_eof_and_ssh_exit_0' if interactive_evidence['completed'] else 'failed'} "
+                      "readiness=guest_shell_init_token", flush=True)
             workspace_service_evidence = verify_profile_workspace_service(
                 instance, owner_uid, workspace, allow_proc_inconclusive=True)
             print("profile_workspace_process=" + json.dumps(
@@ -5538,10 +5662,10 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
               flush=True)
         verify_profile_network(instance)
         metrics_before = profile_metrics_identity(instance)
-        profile_guest_ssh(
+        profile_guest_exec(
             instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
             phase="profile_guest_metrics_contract")
-        profile_guest_ssh(
+        profile_guest_exec(
             instance, SYSTEM_ACCEPTANCE.direct_egress_blocked_command(),
             phase="profile_guest_direct_egress")
         workspace_token = uuid.uuid4().hex
@@ -5550,15 +5674,11 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         persistence_value = "profile-disk-" + uuid.uuid4().hex
         persistence_command = SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
             "create", persistence_marker, persistence_value)
-        profile_guest_ssh(
+        profile_guest_exec(
             instance, persistence_command,
             phase="profile_guest_persistence_create")
         print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
               flush=True)
-        ssh_timer = STAGE_REPORTING.StageTimer()
-        with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
-            pty_ssh(env, reporter=ssh_timer)
-        print("profile_ssh=PASS strict_host_key_pinned_interactive_session=true", flush=True)
         tui_timer = STAGE_REPORTING.StageTimer()
         with tui_timer.timed_stage(Stage.PROFILE_TUI):
             pty_tui(env, reporter=tui_timer)
@@ -5597,10 +5717,10 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         metrics_after = profile_metrics_identity(instance)
         require(metrics_after[0] != metrics_before[0],
                 "profile metrics process identity did not rotate after forced-stop recovery")
-        profile_guest_ssh(
+        profile_guest_exec(
             instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
             phase="profile_guest_metrics_after_recovery")
-        profile_guest_ssh(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+        profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
             "verify", persistence_marker, persistence_value),
             phase="profile_guest_persistence_after_recovery")
         verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
@@ -5701,7 +5821,11 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         shutdown_profile_qualification(
             instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
 
-    finish_profile_functional_acceptance(profile_functional_started)
+        if interactive_ssh_failure is not None:
+            raise RuntimeError(
+                "required interactive SSH shell-readiness qualification failed: "
+                      f"{type(interactive_ssh_failure).__name__}: {interactive_ssh_failure}")
+        finish_profile_functional_acceptance(profile_functional_started)
 
 
 def main() -> int:

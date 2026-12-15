@@ -1282,6 +1282,18 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix,
             workspace_dir=None, unsafe_recurse=False, reassign=False)
 
+    def test_profile_exec_cli_passes_the_bounded_guest_argv_and_timeout(self):
+        command = ["/usr/bin/printf", "-n", "literal-guest-argument"]
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "exec", "--profile-name", "ci-profile",
+                "--profile-command-timeout", "29", "--profile-command", *command])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "exec", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            guest_command=command, command_timeout_seconds=29)
+
     def test_existing_profile_install_uses_its_recorded_sha_after_checkout_switch(self):
         pinned, checkout = "a" * 40, "b" * 40
         catalog = json.dumps({"profiles": [{
