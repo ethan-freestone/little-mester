@@ -15,6 +15,7 @@ import os
 import pathlib
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -4815,92 +4816,250 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
 
 class ProfileGuestSshAdapterTests(unittest.TestCase):
-    @staticmethod
-    def make_public_shell_fixture(directory: pathlib.Path, profile_name: str) -> pathlib.Path:
-        lab = directory / "lab"
-        lab.write_text(
-            "#!/bin/sh\n"
-            "[ \"$#\" -eq 4 ] || exit 91\n"
-            "[ \"$1\" = vm ] || exit 92\n"
-            "[ \"$2\" = profile ] || exit 93\n"
-            "[ \"$3\" = ssh ] || exit 94\n"
-            f"[ \"$4\" = {profile_name} ] || exit 95\n"
-            "exec /bin/bash --noprofile --norc -i\n",
-            encoding="ascii")
-        lab.chmod(0o700)
-        return lab
+    def test_public_pty_adapter_preserves_early_input_through_real_openssh(self):
+        """Exercise bounded PTY input over sshd with a gate-controlled handoff.
 
-    def assert_child_reaped(self, pid: int) -> None:
-        with self.assertRaises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
-
-    def test_actual_public_pty_adapter_frames_status_and_reaps_failures(self):
+        The static local helper models only the request pipe and /dev/tty
+        rebind. This does not exercise sudo/profile authorization, protected
+        owner records, runtime leasing, privilege drop, or VM guest/host
+        separation; those production boundaries remain out of scope.
+        """
         if os.getuid() == 0 or os.geteuid() == 0:
             self.skipTest("run this adapter regression as the non-root enrolled owner")
+        contract_spec = importlib.util.spec_from_file_location(
+            "profile_pty_openssh_fixture", ROOT / "tests/ci-kvm-contract.test.py")
+        if contract_spec is None or contract_spec.loader is None:
+            self.fail("local OpenSSH fixture source is unavailable")
+        contract = importlib.util.module_from_spec(contract_spec)
+        sys.modules[contract_spec.name] = contract
+        contract_spec.loader.exec_module(contract)
+        ssh_fixture = contract.LocalSshReadinessTests
+        system_vm_spec = importlib.util.spec_from_file_location(
+            "profile_pty_shared_system_vm", ROOT / "lib/vm/system-vm.py")
+        if system_vm_spec is None or system_vm_spec.loader is None:
+            self.fail("shared system VM SSH builder is unavailable")
+        system_vm = importlib.util.module_from_spec(system_vm_spec)
+        sys.modules[system_vm_spec.name] = system_vm
+        system_vm_spec.loader.exec_module(system_vm)
+
         profile_name = "pty-fixture"
-        instance = SimpleNamespace(name=profile_name, owner_uid=os.getuid())
-        with tempfile.TemporaryDirectory(prefix="profile-ssh-pty-fixture-") as raw:
-            root = pathlib.Path(raw)
-            self.make_public_shell_fixture(root, profile_name)
-            original_fork = PROFILE.pty.fork
-            child_pids = []
+        fixture_dir = ROOT / "tests/fixtures"
+        try:
+            try:
+                ssh_fixture.setUpClass()
+            except unittest.SkipTest as error:
+                self.skipTest(str(error))
+            with tempfile.TemporaryDirectory(
+                    prefix="profile-ssh-openssh-fixture-") as raw:
+                root = pathlib.Path(raw)
+                handoff_socket = root / "handoff.sock"
+                login_home = root / "login-home"
+                login_home.mkdir(mode=0o700)
+                login_profile = login_home / ".bash_profile"
+                shutil.copyfile(fixture_dir / "profile-ssh-login.bash_profile",
+                                login_profile)
+                login_profile.chmod(0o600)
 
-            def tracked_fork():
-                child_pid, master = original_fork()
-                if child_pid > 0:
-                    child_pids.append(child_pid)
-                return child_pid, master
+                built_ssh_argv = system_vm.guest_ssh_argv(
+                    ssh_port=ssh_fixture.port,
+                    identity_file=ssh_fixture.client_key,
+                    known_hosts=ssh_fixture.known_hosts,
+                    tty=True)
+                self.assertEqual(built_ssh_argv[:4],
+                                 ["/usr/bin/ssh", "-F", "/dev/null", "-tt"])
+                self.assertEqual(built_ssh_argv[-1], "mester@127.0.0.1")
+                option_pairs = set(zip(built_ssh_argv, built_ssh_argv[1:]))
+                self.assertIn(("-o", "BatchMode=yes"), option_pairs)
+                self.assertIn(("-o", "IdentitiesOnly=yes"), option_pairs)
+                self.assertIn(("-o", "IdentityAgent=none"), option_pairs)
+                self.assertIn(("-o", "StrictHostKeyChecking=yes"), option_pairs)
+                self.assertIn(("-o", f"UserKnownHostsFile={ssh_fixture.known_hosts}"),
+                              option_pairs)
+                self.assertIn(("-o", "GlobalKnownHostsFile=/dev/null"), option_pairs)
+                self.assertIn(("-o", "ProxyCommand=none"), option_pairs)
+                self.assertIn(("-o", "ProxyJump=none"), option_pairs)
+                self.assertIn(("-o", "HostKeyAlgorithms=ssh-ed25519"), option_pairs)
+                self.assertIn(("-o", "PubkeyAcceptedAlgorithms=ssh-ed25519"), option_pairs)
+                self.assertEqual(built_ssh_argv[built_ssh_argv.index("-p") + 1],
+                                 str(ssh_fixture.port))
+                self.assertEqual(built_ssh_argv[built_ssh_argv.index("-i") + 1],
+                                 str(ssh_fixture.client_key))
+                self.assertTrue(any(
+                    line.startswith(f"[127.0.0.1]:{ssh_fixture.port} ssh-ed25519 ")
+                    for line in ssh_fixture.known_hosts.read_text(
+                        encoding="ascii").splitlines()))
+                ssh_argv = built_ssh_argv.copy()
+                ssh_argv[-1] = f"{ssh_fixture.username}@127.0.0.1"
+                self.assertEqual(ssh_argv[:-1], built_ssh_argv[:-1])
 
-            with (mock.patch.object(PROFILE, "REPO", root),
-                  mock.patch.object(
-                      PROFILE.CONTROL, "_system_vm",
-                      side_effect=AssertionError("root lifecycle access is forbidden")) as system_vm,
-                  mock.patch.object(PROFILE.pty, "fork", side_effect=tracked_fork)):
-                output = PROFILE.profile_guest_ssh(
-                    instance, "printf 'framed-guest-output\\n'",
-                    phase="profile_guest_test_frame")
-                self.assertEqual(output, b"framed-guest-output\n")
-                self.assert_child_reaped(child_pids[-1])
+                public_key = ssh_fixture.client_key.with_suffix(".pub").read_text(
+                    encoding="ascii").split()
+                self.assertGreaterEqual(len(public_key), 2)
+                forced_command = (
+                    f"/usr/bin/env HOME={shlex.quote(str(login_home))} /bin/bash -l")
+                ssh_fixture.authorized_keys.write_text(
+                    "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc,"
+                    f'command="{forced_command}" {public_key[0]} {public_key[1]}\n',
+                    encoding="ascii")
+                ssh_fixture.authorized_keys.chmod(0o600)
 
-                multiline_script = (
-                    "print('first-multiline-line')\n"
-                    "print('second-multiline-line')")
-                output = PROFILE.profile_guest_ssh(
-                    instance, "python3 -I -c " + shlex.quote(multiline_script),
-                    phase="profile_guest_test_multiline")
-                self.assertEqual(output,
-                                 b"first-multiline-line\nsecond-multiline-line\n")
-                self.assert_child_reaped(child_pids[-1])
+                config = {
+                    "schema_version": 1,
+                    "profile_name": profile_name,
+                    "request": {"schema_version": 1, "operation": "ssh",
+                                "name": profile_name},
+                    "ssh_argv": ssh_argv,
+                    "handoff_socket": str(handoff_socket),
+                }
+                config_path = root / "profile-ssh-fixture.json"
+                config_path.write_text(
+                    json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n",
+                    encoding="ascii")
+                config_path.chmod(0o600)
+                lab = root / "lab"
+                shutil.copyfile(fixture_dir / "profile-ssh-handoff.py", lab)
+                lab.chmod(0o700)
 
+                handoff = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                handoff.bind(str(handoff_socket))
+                handoff.listen(4)
+                handoff.settimeout(0.2)
+                child_pids: list[int] = []
+                active_child_pids: set[int] = set()
+                original_fork = PROFILE.pty.fork
                 original_select = PROFILE.select.select
-                delay_first_read = [True]
+                gate_next_ssh_start = [False]
 
-                def delayed_first_read(readers, writers, errors, timeout):
-                    if delay_first_read[0]:
-                        delay_first_read[0] = False
-                        time.sleep(0.15)
+                def tracked_fork():
+                    child_pid, master = original_fork()
+                    if child_pid > 0:
+                        child_pids.append(child_pid)
+                        active_child_pids.add(child_pid)
+                    return child_pid, master
+
+                def receive_exact(peer: socket.socket, length: int,
+                                  deadline: float) -> bytes:
+                    data = bytearray()
+                    while len(data) < length:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("local PTY handoff frame timed out")
+                        peer.settimeout(remaining)
+                        chunk = peer.recv(length - len(data))
+                        if not chunk:
+                            raise RuntimeError("local PTY handoff frame was truncated")
+                        data.extend(chunk)
+                    return bytes(data)
+
+                def receive_frame(peer: socket.socket, deadline: float) -> bytes:
+                    (length,) = receive_exact(peer, 1, deadline)
+                    if not 0 < length <= 32:
+                        raise RuntimeError("local PTY handoff frame length is invalid")
+                    return receive_exact(peer, length, deadline)
+
+                def release_ssh_after_input(readers, writers, errors, timeout):
+                    if gate_next_ssh_start[0]:
+                        gate_next_ssh_start[0] = False
+                        ready_peer = None
+                        deadline = time.monotonic() + 5
+                        try:
+                            while ready_peer is None:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError(
+                                        "local PTY handoff gate timed out")
+                                handoff.settimeout(min(0.2, remaining))
+                                try:
+                                    peer, _address = handoff.accept()
+                                except socket.timeout:
+                                    continue
+                                try:
+                                    message = receive_frame(peer, deadline)
+                                except BaseException:
+                                    peer.close()
+                                    raise
+                                if message == b"READY":
+                                    ready_peer = peer
+                                else:
+                                    peer.close()
+                                    raise AssertionError(
+                                        "unexpected local PTY handoff fixture message")
+                            ready_peer.sendall(b"\x07RELEASE")
+                        finally:
+                            if ready_peer is not None:
+                                ready_peer.close()
                     return original_select(readers, writers, errors, timeout)
 
-                with mock.patch.object(PROFILE.select, "select",
-                                       side_effect=delayed_first_read):
-                    output = PROFILE.profile_guest_ssh(
-                        instance, "printf '%08000d' 1",
-                        phase="profile_guest_test_buffered_output")
-                self.assertEqual(output, b"0" * 7999 + b"1")
-                self.assert_child_reaped(child_pids[-1])
+                def assert_adapter_child_reaped(child_pid: int) -> None:
+                    try:
+                        os.waitpid(child_pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+                    else:
+                        self.fail("PTY adapter returned before reaping its child")
+                    active_child_pids.discard(child_pid)
 
-                with self.assertRaisesRegex(RuntimeError, r"guest command failed \(7\)") as failed:
-                    PROFILE.profile_guest_ssh(
-                        instance, "printf 'nonzero-guest-output\\n'; sh -c 'exit 7'",
-                        phase="profile_guest_test_nonzero")
-                self.assertIn("nonzero-guest-output", str(failed.exception))
-                self.assert_child_reaped(child_pids[-1])
+                def stop_children() -> None:
+                    for child_pid in tuple(active_child_pids):
+                        PROFILE._terminate_profile_guest_ssh(child_pid)
+                        assert_adapter_child_reaped(child_pid)
 
-                with self.assertRaisesRegex(RuntimeError, "exceeded 0.3s"):
-                    PROFILE.profile_guest_ssh(
-                        instance, "sleep 5", phase="profile_guest_test_timeout", timeout=0.3)
-                self.assert_child_reaped(child_pids[-1])
-                system_vm.assert_not_called()
+                instance = SimpleNamespace(name=profile_name, owner_uid=os.getuid())
+                guest_script = shlex.quote(
+                    str(fixture_dir / "profile-ssh-guest-command.py"))
+                try:
+                    with (mock.patch.object(PROFILE, "REPO", root),
+                          mock.patch.object(PROFILE.pty, "fork", side_effect=tracked_fork),
+                          mock.patch.object(PROFILE, "select",
+                                            SimpleNamespace(select=release_ssh_after_input))):
+                        gate_next_ssh_start[0] = True
+                        output = PROFILE.profile_guest_ssh(
+                            instance,
+                            "\n".join((
+                                f"/usr/bin/python3 -I {guest_script} first",
+                                f"/usr/bin/python3 -I {guest_script} second",
+                                f"/usr/bin/python3 -I {guest_script} bulk")),
+                            phase="profile_guest_test_real_openssh", timeout=8)
+                        self.assertFalse(gate_next_ssh_start[0])
+                        self.assertEqual(
+                            output,
+                            b"delayed-shell-command-start\nsecond-multiline-line\n"
+                            + b"0" * 7999 + b"1")
+                        assert_adapter_child_reaped(child_pids[-1])
+
+                        gate_next_ssh_start[0] = True
+                        with self.assertRaisesRegex(
+                                RuntimeError, r"guest command failed \(7\)") as failed:
+                            PROFILE.profile_guest_ssh(
+                                instance,
+                                f"/usr/bin/python3 -I {guest_script} nonzero",
+                                phase="profile_guest_test_real_openssh_nonzero", timeout=8)
+                        self.assertFalse(gate_next_ssh_start[0])
+                        self.assertIn("nonzero-guest-output", str(failed.exception))
+                        assert_adapter_child_reaped(child_pids[-1])
+
+                        timeout_marker = root / "timeout-command-started"
+                        gate_next_ssh_start[0] = True
+                        with self.assertRaisesRegex(
+                                RuntimeError, r"public profile SSH command exceeded 2s"):
+                            PROFILE.profile_guest_ssh(
+                                instance,
+                                " ".join((
+                                    "/usr/bin/python3 -I", guest_script, "hang",
+                                    shlex.quote(str(timeout_marker)))),
+                                phase="profile_guest_test_real_openssh_timeout", timeout=2)
+                        self.assertFalse(gate_next_ssh_start[0])
+                        self.assertTrue(timeout_marker.is_file(),
+                                        "timeout must occur after the remote fixture starts")
+                        assert_adapter_child_reaped(child_pids[-1])
+
+                finally:
+                    try:
+                        stop_children()
+                    finally:
+                        handoff.close()
+        finally:
+            ssh_fixture.doClassCleanups()
 
     def test_metrics_guest_failure_records_phase_after_status_passes(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
