@@ -517,6 +517,51 @@ class WorkspaceServiceAccountTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], ["/usr/sbin/groupdel", name])
 
 
+class ProfileRouteTraceTests(unittest.TestCase):
+    def test_trace_emits_only_fixed_route_fields(self):
+        journal_socket = mock.Mock()
+        socket_context = mock.MagicMock()
+        socket_context.__enter__.return_value = journal_socket
+        socket_flags = (CONTROL.socket.SOCK_DGRAM | CONTROL.socket.SOCK_NONBLOCK
+                        | CONTROL.socket.SOCK_CLOEXEC)
+        with mock.patch.object(CONTROL.socket, "socket", return_value=socket_context) as create:
+            CONTROL._profile_route_event("ssh", "request_received")
+            CONTROL._profile_route_event("tui", "ssh_exec_returned", status=255)
+
+        self.assertEqual(create.call_count, 2)
+        self.assertTrue(all(call.args == (CONTROL.socket.AF_UNIX, socket_flags)
+                            for call in create.call_args_list))
+        expected_prefix = (
+            f"<{CONTROL.syslog.LOG_AUTHPRIV | CONTROL.syslog.LOG_NOTICE}>"
+            f"{CONTROL.PROFILE_ROUTE_TRACE_TAG}[{os.getpid()}]: ")
+        self.assertEqual(CONTROL.syslog.LOG_AUTHPRIV | CONTROL.syslog.LOG_NOTICE, 85)
+        journal_socket.sendto.assert_has_calls([
+            mock.call((expected_prefix
+                       + "lm_profile_route operation=ssh phase=request_received").encode("ascii"),
+                      "/dev/log"),
+            mock.call((expected_prefix
+                       + "lm_profile_route operation=tui phase=ssh_exec_returned status=255"
+                       ).encode("ascii"), "/dev/log"),
+        ])
+        for call in journal_socket.sendto.call_args_list:
+            self.assertNotIn(b"profile-name", call.args[0])
+            self.assertNotIn(b"/home/", call.args[0])
+
+    def test_trace_rejects_unbounded_fields_and_logging_failures_are_nonfatal(self):
+        with mock.patch.object(CONTROL.socket, "socket") as create:
+            CONTROL._profile_route_event("profile-name", "request_received")
+            CONTROL._profile_route_event("ssh", "request_received", status=999)
+            create.assert_not_called()
+
+        with mock.patch.object(CONTROL.socket, "socket", side_effect=OSError("offline")):
+            CONTROL._profile_route_event("ssh", "request_received")
+
+        socket_context = mock.MagicMock()
+        socket_context.__enter__.return_value.sendto.side_effect = BlockingIOError("full")
+        with mock.patch.object(CONTROL.socket, "socket", return_value=socket_context):
+            CONTROL._profile_route_event("ssh", "request_received")
+
+
 class RequestTests(unittest.TestCase):
     def read_request(self, payload: bytes) -> dict:
         stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
@@ -935,7 +980,8 @@ class ProfileCatalogRequestTests(unittest.TestCase):
              mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)), \
              mock.patch.object(CONTROL, "_load_profile",
-                               side_effect=CONTROL.Refused("profile is not ready")) as load_profile:
+                                side_effect=CONTROL.Refused("profile is not ready")) as load_profile, \
+             mock.patch.object(CONTROL, "_profile_route_event"):
             with self.assertRaisesRegex(CONTROL.Refused, "not ready"):
                 CONTROL._owner_operation("ssh", "dev", None, owner_uid)
         self.assertEqual(load_profile.call_args.kwargs["require_ready"], True)
@@ -971,6 +1017,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         lifecycle = SimpleNamespace(guest_ssh_argv=mock.Mock(return_value=ssh_argv))
         result = SimpleNamespace(returncode=37)
         with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_profile_route_event") as route_event,
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 return_value=99),
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
@@ -996,6 +1043,13 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertEqual(dup2.call_count, 3)
         self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
         drop.assert_called_once_with(owner, [])
+        self.assertEqual(
+            [call.args[1] for call in route_event.call_args_list],
+            ["owner_authorized", "profile_lock_wait", "profile_lock_acquired",
+             "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
+             "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
+             "tty_opened", "tty_rebound", "privileges_dropped", "ssh_exec_started",
+             "ssh_exec_returned"])
 
     def test_install_protocol_requires_complete_sha(self):
         request = self.read_request((json.dumps({

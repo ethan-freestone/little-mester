@@ -1152,10 +1152,16 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertIn("operation=unshare", text)
             self.assert_private_journal_values_absent(text)
             self.assert_private_journal_values_absent(output.getvalue())
-            self.assertEqual(run.call_count, 4)
+            route_calls = [call.args[0] for call in run.call_args_list
+                           if "--identifier=little-mester-profile-control" in call.args[0]]
+            other_run_calls = [call.args[0] for call in run.call_args_list
+                               if "--identifier=little-mester-profile-control"
+                               not in call.args[0]]
+            self.assertEqual(len(route_calls), 1)
+            self.assertEqual(len(other_run_calls), 4)
             self.assertFalse(any(
-                any("journalctl" in str(arg) for arg in call.args[0])
-                for call in run.call_args_list))
+                any("journalctl" in str(arg) for arg in argv)
+                for argv in other_run_calls))
             journal_calls = [call.args[0] for call in bounded.call_args_list
                              if any("journalctl" in str(arg) for arg in call.args[0])]
             self.assertEqual(len(journal_calls), 1)
@@ -1273,8 +1279,13 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("--after-cursor=cursor-test", kernel)
         self.assertIn("--output=json", kernel)
         self.assertIn("-k", kernel)
-        self.assertEqual(len(workspace_journal_calls), 1)
-        workspace_argv, workspace_kwargs = workspace_journal_calls[0]
+        route_journal_calls = [(argv, kwargs) for argv, kwargs in workspace_journal_calls
+                               if "--identifier=little-mester-profile-control" in argv]
+        workspace_unit_calls = [(argv, kwargs) for argv, kwargs in workspace_journal_calls
+                                if "--unit" in argv]
+        self.assertEqual(len(route_journal_calls), 1)
+        self.assertEqual(len(workspace_unit_calls), 1)
+        workspace_argv, workspace_kwargs = workspace_unit_calls[0]
         self.assertEqual(workspace_argv[:4], [
             "/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager"])
         self.assertIn("--after-cursor=cursor-test", workspace_argv)
@@ -1393,8 +1404,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertNotIn("stage=mount-readonly-procfs syscall=mount errno=1 (EPERM)", text)
             self.assertNotIn(self.INVOCATION_ID, text)
             self.assert_private_journal_values_absent(text)
-        self.assertEqual(len(run_process.call_args_list), 2)
-        commands = [call.args[0] for call in run_process.call_args_list]
+        route_calls = [call.args[0] for call in run_process.call_args_list
+                       if "--identifier=little-mester-profile-control" in call.args[0]]
+        commands = [call.args[0] for call in run_process.call_args_list
+                    if "--identifier=little-mester-profile-control" not in call.args[0]]
+        self.assertEqual(len(route_calls), 1)
+        self.assertEqual(len(commands), 2)
         for argv in commands:
             self.assertIn("--boot=0", argv)
             self.assertIn("--after-cursor=cursor-test", argv)
@@ -1932,12 +1947,19 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertNotIn("VM_FAILURE_PATH", diagnostic_text)
             self.assertNotIn("VM_FAILURE_SECRET", diagnostic_text)
             self.assertNotIn(vm_invocation, diagnostic_text)
-        self.assertEqual(len(journal_calls), 2)
+        route_calls = [(argv, kwargs) for argv, kwargs in journal_calls
+                       if "--identifier=little-mester-profile-control" in argv]
+        unit_journal_calls = [(argv, kwargs) for argv, kwargs in journal_calls
+                              if "--unit" in argv]
+        self.assertEqual(len(route_calls), 1)
+        self.assertEqual(len(unit_journal_calls), 2)
+        self.assertIn("--after-cursor=cursor-test", route_calls[0][0])
+        self.assertIn("--lines=64", route_calls[0][0])
         vm_argv, kwargs = next(
-            (argv, kwargs) for argv, kwargs in journal_calls
+            (argv, kwargs) for argv, kwargs in unit_journal_calls
             if argv[argv.index("--unit") + 1] == instance.vm_unit)
         workspace_argv, _workspace_kwargs = next(
-            (argv, kwargs) for argv, kwargs in journal_calls
+            (argv, kwargs) for argv, kwargs in unit_journal_calls
             if instance.workspace_unit in argv)
         self.assertIn("--boot=0", vm_argv)
         self.assertFalse(any(str(argument).startswith("--invocation=")
@@ -2103,10 +2125,16 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertIn("[REDACTED URL]", report)
             self.assertNotIn("JOURNAL_SECRET_CANARY", report)
             self.assertLessEqual(len(report.encode("utf-8")), PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
-        self.assertEqual(len(journal_calls), 2)
+        route_calls = [(argv, kwargs) for argv, kwargs in journal_calls
+                       if "--identifier=little-mester-profile-control" in argv]
+        unit_journal_calls = [(argv, kwargs) for argv, kwargs in journal_calls
+                              if "--unit" in argv]
+        self.assertEqual(len(route_calls), 1)
+        self.assertEqual(len(unit_journal_calls), 2)
+        self.assertIn("--identifier=little-mester-profile-control", route_calls[0][0])
         vm_argv, vm_kwargs = next(
             call for call in journal_calls
-            if instance.vm_unit in call[0])
+            if instance.vm_unit in call[0] and "--unit" in call[0])
         self.assertIn("--boot=0", vm_argv)
         self.assertEqual(vm_argv[vm_argv.index("--unit") + 1], instance.vm_unit)
         self.assertIn("--after-cursor=cursor-test", vm_argv)
@@ -2159,12 +2187,14 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                     mock.patch.object(PROFILE.CONTROL, "_instance", return_value=instance), \
                     mock.patch.object(PROFILE.SINGLETON_CI, "bounded_diagnostic_command",
                                       side_effect=bounded_command), \
-                    mock.patch.object(PROFILE, "profile_unit_journal_diagnostic_command",
-                                      return_value=command), \
-                    mock.patch.object(PROFILE, "workspace_unit_journal_diagnostic_command",
-                                      return_value=command), \
-                    mock.patch.object(PROFILE, "profile_workspace_process_evidence",
-                                      return_value={}), \
+                     mock.patch.object(PROFILE, "profile_unit_journal_diagnostic_command",
+                                       return_value=command), \
+                     mock.patch.object(PROFILE, "workspace_unit_journal_diagnostic_command",
+                                       return_value=command), \
+                     mock.patch.object(PROFILE, "profile_route_journal_diagnostic_command",
+                                       return_value=["/usr/bin/true"]), \
+                     mock.patch.object(PROFILE, "profile_workspace_process_evidence",
+                                       return_value={}), \
                     mock.patch.object(PROFILE, "profile_workspace_socket_evidence",
                                       return_value={}), \
                     mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
@@ -2215,8 +2245,12 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertNotIn(invocation_id, report)
             self.assertLessEqual(len(report.encode("utf-8")),
                                  PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
-        self.assertEqual(len(runner_calls), 2)
-        profile_call = next(call for call in runner_calls
+        route_calls = [call for call in runner_calls if call.args[0] == ["/usr/bin/true"]]
+        unit_runner_calls = [call for call in runner_calls
+                             if call.args[0] != ["/usr/bin/true"]]
+        self.assertEqual(len(route_calls), 1)
+        self.assertEqual(len(unit_runner_calls), 2)
+        profile_call = next(call for call in unit_runner_calls
                             if call.kwargs.get("output_limit")
                             == PROFILE.PROFILE_UNIT_JOURNAL_MAX_BYTES)
         self.assertFalse(profile_call.kwargs["kill_on_output_limit"])
@@ -2250,7 +2284,10 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertNotIn("NONZERO_TOKEN_CANARY", report)
             self.assertLessEqual(len(report.encode("utf-8")),
                                  PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
-        self.assertEqual(len(runner_calls), 2)
+        self.assertEqual(sum(call.args[0] == ["/usr/bin/true"]
+                             for call in runner_calls), 1)
+        self.assertEqual(sum(call.args[0] != ["/usr/bin/true"]
+                             for call in runner_calls), 2)
 
     def test_real_runner_timeout_keeps_complete_prefix_in_final_report(self):
         instance = self.profile_instance()
@@ -2274,7 +2311,10 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
             self.assertNotIn(invocation_id, report)
             self.assertLessEqual(len(report.encode("utf-8")),
                                  PROFILE.PROFILE_DIAGNOSTIC_LIMIT)
-        self.assertEqual(len(runner_calls), 2)
+        self.assertEqual(sum(call.args[0] == ["/usr/bin/true"]
+                             for call in runner_calls), 1)
+        self.assertEqual(sum(call.args[0] != ["/usr/bin/true"]
+                             for call in runner_calls), 2)
 
     def test_real_workspace_collector_keeps_over_64kib_partial_refusal_in_final_report(self):
         instance = self.profile_instance()
@@ -3016,6 +3056,74 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertEqual(unavailable,
                          "state=unavailable reason=journal-command-unavailable")
         self.assertNotIn("/sensitive/path", unavailable)
+
+
+class ProfileRouteJournalDiagnosticTests(unittest.TestCase):
+    def test_route_journal_query_is_fixed_bounded_and_cursor_scoped(self):
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "cursor-value"):
+            command = PROFILE.profile_route_journal_diagnostic_command()
+        self.assertIsNotNone(command)
+        self.assertIn("--boot=0", command)
+        self.assertIn("--after-cursor=cursor-value", command)
+        self.assertIn("--identifier=little-mester-profile-control", command)
+        self.assertIn("--lines=64", command)
+        self.assertIn("--output=json", command)
+        self.assertIn("--output-fields=SYSLOG_IDENTIFIER,MESSAGE", command)
+        self.assertIn("-n", command)  # sudo's non-interactive flag only
+        self.assertNotIn("-n", command[command.index("/usr/bin/journalctl") + 1:])
+        with mock.patch.object(PROFILE, "PROFILE_JOURNAL_CURSOR", "unsafe cursor"):
+            self.assertIsNone(PROFILE.profile_route_journal_diagnostic_command())
+
+    def test_route_summary_projects_only_allowlisted_phases_and_status(self):
+        identifier = PROFILE.PROFILE_ROUTE_JOURNAL_IDENTIFIER
+        records = [
+            {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "lm_profile_route operation=ssh phase=request_received",
+             "PRIVATE_FIELD": "ROUTE_SECRET_CANARY"},
+            {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "lm_profile_route operation=tui phase=ssh_exec_returned status=255"},
+            {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "lm_profile_route operation=ssh phase=ssh_exec_returned status=999"},
+            {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "lm_profile_route operation=ssh phase=unknown_phase"},
+            {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "unstructured token=ROUTE_SECRET_CANARY"},
+        ]
+        summary = PROFILE.summarize_profile_route_journal_output(
+            "\n".join(json.dumps(record) for record in records))
+        self.assertIn("state=available records=2 malformed=1", summary)
+        self.assertIn("route_event[1]=operation=ssh phase=request_received", summary)
+        self.assertIn("route_event[2]=operation=tui phase=ssh_exec_returned status=255", summary)
+        self.assertNotIn("unknown_phase", summary)
+        self.assertNotIn("ROUTE_SECRET_CANARY", summary)
+
+    def test_route_summary_fails_closed_on_command_and_capture_limits(self):
+        self.assertEqual(
+            PROFILE.summarize_profile_route_journal_output("", returncode=1),
+            "state=unavailable reason=journal-command-failed")
+        self.assertEqual(
+            PROFILE.summarize_profile_route_journal_output("", command_timed_out=True),
+            "state=unavailable reason=journal-command-timeout")
+        self.assertEqual(
+            PROFILE.summarize_profile_route_journal_output("x", truncated=True),
+            "state=unavailable reason=output-truncated")
+
+    def test_route_summary_retains_the_newest_events_in_journal_order(self):
+        identifier = PROFILE.PROFILE_ROUTE_JOURNAL_IDENTIFIER
+        records = [
+            json.dumps({
+                "SYSLOG_IDENTIFIER": identifier,
+                "MESSAGE": ("lm_profile_route operation="
+                            + ("ssh" if index % 2 == 0 else "tui")
+                            + f" phase=ssh_exec_returned status={index}"),
+            })
+            for index in range(34)
+        ]
+        summary = PROFILE.summarize_profile_route_journal_output("\n".join(records))
+        self.assertIn("state=available records=34 malformed=0", summary)
+        self.assertIn("route_event[1]=operation=ssh phase=ssh_exec_returned status=2", summary)
+        self.assertIn("route_event[32]=operation=tui phase=ssh_exec_returned status=33", summary)
+        self.assertIn("additional_route_events_omitted=2", summary)
 
 
 class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):

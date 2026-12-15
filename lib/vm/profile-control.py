@@ -30,6 +30,7 @@ import stat
 import struct
 import subprocess
 import sys
+import syslog
 import time
 import uuid
 from typing import Any, TypedDict
@@ -48,6 +49,16 @@ CODE_LOCK = CONFIG / "code-update.lock"
 CODE_MARKER = CONFIG / "code-update.in-progress"
 OWNER_RECORD = CONFIG / "profile-control-owner.json"
 MAX_REQUEST = 12 * 1024
+PROFILE_ROUTE_TRACE_TAG = "little-mester-profile-control"
+PROFILE_ROUTE_TRACE_OPERATIONS = frozenset({"ssh", "tui"})
+PROFILE_ROUTE_TRACE_PHASES = frozenset({
+    "request_received", "maintenance_lock_wait",
+    "maintenance_lock_acquired", "owner_authorized", "profile_lock_wait",
+    "profile_lock_acquired", "profile_resolve_started", "profile_resolved",
+    "ssh_artifacts_verified", "runtime_lease_wait", "runtime_lease_acquired",
+    "tty_open_started", "tty_opened", "tty_rebound", "privileges_dropped",
+    "ssh_exec_started", "ssh_exec_returned",
+})
 QMP_STOP_SECONDS = 18.0
 LEGACY_PROFILE_BASE_MANIFEST = hashlib.sha256(
     b"little-mester-approved-noble-base-v1\0"
@@ -160,6 +171,28 @@ PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
 
 class Refused(RuntimeError):
     """A host/profile identity or lifecycle check failed closed."""
+
+
+def _profile_route_event(operation: str, phase: str, *, status: int | None = None) -> None:
+    """Record only fixed, bounded SSH/TUI lifecycle markers; never affect the route."""
+    if (operation not in PROFILE_ROUTE_TRACE_OPERATIONS
+            or phase not in PROFILE_ROUTE_TRACE_PHASES
+            or (status is not None and (type(status) is not int or not 0 <= status <= 255))):
+        return
+    message = f"lm_profile_route operation={operation} phase={phase}"
+    if status is not None:
+        message += f" status={status}"
+    priority = syslog.LOG_AUTHPRIV | syslog.LOG_NOTICE
+    payload = (
+        f"<{priority}>{PROFILE_ROUTE_TRACE_TAG}[{os.getpid()}]: {message}"
+    ).encode("ascii")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM
+                           | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC) as journal_socket:
+            journal_socket.sendto(payload, "/dev/log")
+    except Exception:
+        # Nonblocking journald is diagnostic only; failure must not alter the SSH route.
+        pass
 
 
 class OwnerEnrollment(TypedDict):
@@ -5989,10 +6022,14 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             name, owner_uid=caller_uid, verify_runtime=False,
             require_ready=True, allow_blank_account_marker=True)
     else:
+        if operation in ("ssh", "tui"):
+            _profile_route_event(operation, "profile_resolve_started")
         core, mapping, instance = _load_profile(
             name, owner_uid=caller_uid,
             verify_runtime=operation != "status",
             require_ready=operation != "status")
+        if operation in ("ssh", "tui"):
+            _profile_route_event(operation, "profile_resolved")
     if operation == "status" and mapping["state"] not in ("ready", "unprovisioned"):
         raise Refused("named profile has an incomplete lifecycle transaction")
     unit_states = {unit: _systemd_state(unit) for unit in (
@@ -6103,18 +6140,24 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         if vm_state != "active":
             raise Refused("named profile VM must be active before SSH or TUI")
         _verify_owner_ssh_artifacts(mapping, instance)
+        _profile_route_event(operation, "ssh_artifacts_verified")
         owner = pwd.getpwuid(caller_uid)
+        _profile_route_event(operation, "runtime_lease_wait")
         with _system_vm_lease(instance, mapping) as lifecycle:
+            _profile_route_event(operation, "runtime_lease_acquired")
+            _profile_route_event(operation, "tty_open_started")
             try:
                 tty = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
             except OSError as error:
                 raise Refused("profile SSH/TUI requires an interactive controlling terminal") from error
+            _profile_route_event(operation, "tty_opened")
             for target in (0, 1, 2):
                 os.dup2(tty, target, inheritable=True)
             if tty > 2:
                 os.close(tty)
             if not all(os.isatty(descriptor) for descriptor in (0, 1, 2)):
                 raise Refused("profile SSH/TUI requires a terminal on stdin, stdout, and stderr")
+            _profile_route_event(operation, "tty_rebound")
             term = os.environ.get("TERM", "")
             os.environ.clear()
             os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
@@ -6124,11 +6167,17 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             if maintenance_lock_fd is not None:
                 fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
             _drop_privileges(owner, [])
+            _profile_route_event(operation, "privileges_dropped")
             ssh_argv = lifecycle.guest_ssh_argv(
                 ssh_port=instance.ssh_port, identity_file=instance.control_key,
                 known_hosts=instance.known_hosts, tty=True)
             remote_command = "/usr/local/bin/lm-opencode" if operation == "tui" else "/bin/bash -l"
-            return subprocess.run([*ssh_argv, remote_command], stdin=None, check=False).returncode
+            _profile_route_event(operation, "ssh_exec_started")
+            result = subprocess.run([*ssh_argv, remote_command], stdin=None, check=False)
+            _profile_route_event(
+                operation, "ssh_exec_returned",
+                status=(result.returncode if 0 <= result.returncode <= 255 else None))
+            return result.returncode
     raise Refused("unsupported named profile owner operation")
 
 
@@ -6143,6 +6192,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             unsafe_recurse, reassign,
             maintenance_lock_fd=maintenance_lock_fd)
     _require_owner(caller_uid)
+    if operation in ("ssh", "tui"):
+        _profile_route_event(operation, "owner_authorized")
     policy = _core()._instance_policy()
     if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
             or name in policy.RESERVED_NAMES):
@@ -6179,8 +6230,12 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             os.close(catalog_fd)
     # First install is serialized by its catalog reservation and install.lock.
     # Other profile operations share the directory-inode lifecycle lock.
+    if operation in ("ssh", "tui"):
+        _profile_route_event(operation, "profile_lock_wait")
     lock_fd = _take_profile_operation_lock(name)
     try:
+        if operation in ("ssh", "tui"):
+            _profile_route_event(operation, "profile_lock_acquired")
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
@@ -6329,13 +6384,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             raise Refused("unsupported fixed profile service invocation")
         request = _read_request()
+        if request["operation"] in ("ssh", "tui"):
+            _profile_route_event(request["operation"], "request_received")
         raw_uid = os.environ.get("SUDO_UID", "")
         if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_uid):
             raise Refused("profile control request has no valid sudo invoking UID")
         caller_uid = int(raw_uid)
         if caller_uid >= 2**32 - 1:
             raise Refused("profile control request has an out-of-range sudo invoking UID")
+        if request["operation"] in ("ssh", "tui"):
+            _profile_route_event(request["operation"], "maintenance_lock_wait")
         maintenance_fd = _take_maintenance_lock(exclusive=False)
+        if request["operation"] in ("ssh", "tui"):
+            _profile_route_event(request["operation"], "maintenance_lock_acquired")
         try:
             return _owner_operation(
                 request["operation"], request["name"], request["runtime_sha"], caller_uid,

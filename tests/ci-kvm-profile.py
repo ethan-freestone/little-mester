@@ -76,6 +76,23 @@ WORKSPACE_JOURNAL_MAX_MESSAGE_BYTES = 512
 PROFILE_UNIT_JOURNAL_LIMIT = 20
 PROFILE_UNIT_JOURNAL_MAX_BYTES = 8 * 1024
 PROFILE_JOURNAL_COMMAND_STDERR_LIMIT = 320
+PROFILE_ROUTE_JOURNAL_IDENTIFIER = "little-mester-profile-control"
+PROFILE_ROUTE_JOURNAL_LIMIT = 64
+PROFILE_ROUTE_JOURNAL_MAX_BYTES = 16 * 1024
+PROFILE_ROUTE_JOURNAL_MAX_RECORD_BYTES = 2048
+PROFILE_ROUTE_JOURNAL_MAX_EVENTS = 32
+PROFILE_ROUTE_JOURNAL_TIMEOUT = 5
+PROFILE_ROUTE_JOURNAL_PHASES = frozenset((
+    "request_received", "maintenance_lock_wait", "maintenance_lock_acquired",
+    "owner_authorized", "profile_lock_wait", "profile_lock_acquired",
+    "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
+    "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
+    "tty_opened", "tty_rebound", "privileges_dropped", "ssh_exec_started",
+    "ssh_exec_returned",
+))
+PROFILE_ROUTE_JOURNAL_MESSAGE_RE = re.compile(
+    r"lm_profile_route operation=(ssh|tui) phase=([a-z_]+)"
+    r"(?: status=(0|[1-9][0-9]{0,2}))?\Z")
 PROFILE_PROC_CANDIDATE_DIAGNOSTIC_LIMIT = 16
 PROFILE_DIAGNOSTIC_STDOUT_FOOTER_RESERVE = 256
 WORKSPACE_JOURNAL_SAFE_PATHS = frozenset((
@@ -4647,6 +4664,109 @@ def append_profile_unit_journal_diagnostic(
     lines.extend(profile_unit_journal_diagnostic_summary(unit, invocation_id).splitlines())
 
 
+def profile_route_journal_diagnostic_command() -> list[str] | None:
+    """Build a bounded cursor-scoped query for fixed profile SSH/TUI markers."""
+    cursor = PROFILE_JOURNAL_CURSOR
+    if (not isinstance(cursor, str)
+            or KERNEL_JOURNAL_CURSOR_RE.fullmatch(cursor) is None):
+        return None
+    fields = "SYSLOG_IDENTIFIER,MESSAGE"
+    return ["/usr/bin/sudo", "-n", "/usr/bin/journalctl", "--no-pager",
+            "--boot=0", f"--after-cursor={cursor}",
+            f"--identifier={PROFILE_ROUTE_JOURNAL_IDENTIFIER}",
+            f"--lines={PROFILE_ROUTE_JOURNAL_LIMIT}", "--output=json",
+            f"--output-fields={fields}"]
+
+
+def summarize_profile_route_journal_output(
+        output: str, *, returncode: int = 0, truncated: bool = False,
+        command_timed_out: bool = False) -> str:
+    """Project only fixed SSH/TUI phases and numeric SSH exit status."""
+    if returncode != 0:
+        return "state=unavailable reason=journal-command-failed"
+    if command_timed_out:
+        return "state=unavailable reason=journal-command-timeout"
+    if truncated:
+        return "state=unavailable reason=output-truncated"
+    if not isinstance(output, str):
+        return "state=unavailable reason=invalid-output"
+    if len(output.encode("utf-8", "replace")) > PROFILE_ROUTE_JOURNAL_MAX_BYTES:
+        return "state=unavailable reason=output-oversized"
+
+    records = output.splitlines()
+    if len(records) > PROFILE_ROUTE_JOURNAL_LIMIT:
+        return "state=unavailable reason=record-count-exceeded"
+    events: list[str] = []
+    malformed = 0
+    for record in records:
+        if not record:
+            continue
+        if len(record.encode("utf-8", "replace")) > PROFILE_ROUTE_JOURNAL_MAX_RECORD_BYTES:
+            malformed += 1
+            continue
+        try:
+            value = json.loads(record)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            malformed += 1
+            continue
+        if (type(value) is not dict
+                or value.get("SYSLOG_IDENTIFIER") != PROFILE_ROUTE_JOURNAL_IDENTIFIER
+                or not isinstance(value.get("MESSAGE"), str)):
+            malformed += 1
+            continue
+        match = PROFILE_ROUTE_JOURNAL_MESSAGE_RE.fullmatch(value["MESSAGE"])
+        if match is None:
+            continue
+        operation, phase, raw_status = match.groups()
+        if phase not in PROFILE_ROUTE_JOURNAL_PHASES:
+            continue
+        if raw_status is not None and (phase != "ssh_exec_returned"
+                                       or int(raw_status) > 255):
+            malformed += 1
+            continue
+        event = f"operation={operation} phase={phase}"
+        if raw_status is not None:
+            event += f" status={raw_status}"
+        events.append(event)
+
+    lines = [f"state=available records={len(events)} malformed={malformed}"]
+    selected_events = events[-PROFILE_ROUTE_JOURNAL_MAX_EVENTS:]
+    for index, event in enumerate(selected_events, start=1):
+        lines.append(f"route_event[{index}]={event}")
+    if len(events) > PROFILE_ROUTE_JOURNAL_MAX_EVENTS:
+        lines.append(f"additional_route_events_omitted="
+                     f"{len(events) - PROFILE_ROUTE_JOURNAL_MAX_EVENTS}")
+    return "\n".join(lines)
+
+
+def profile_route_journal_diagnostic_summary() -> str:
+    command = profile_route_journal_diagnostic_command()
+    if command is None:
+        reason = ("no-qualification-cursor" if not PROFILE_JOURNAL_CURSOR
+                  else "invalid-qualification-cursor")
+        return f"state=unavailable reason={reason}"
+    try:
+        result = STAGE_REPORTING.run_process(
+            command, timeout=PROFILE_ROUTE_JOURNAL_TIMEOUT, capture=True, stream=False,
+            output_limit=PROFILE_ROUTE_JOURNAL_MAX_BYTES, kill_on_output_limit=False,
+            preserve_capture_prefix=True)
+        raw_output = result.stdout or b""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        return summarize_profile_route_journal_output(
+            raw_output, returncode=result.returncode,
+            truncated=bool(getattr(result, "output_truncated", False)))
+    except subprocess.TimeoutExpired:
+        return "state=unavailable reason=journal-command-timeout"
+    except Exception:
+        return "state=unavailable reason=journal-command-unavailable"
+
+
+def append_profile_route_journal_diagnostic(lines: list[str]) -> None:
+    lines.append("--- named-profile-ssh-tui-route-journal ---")
+    lines.extend(profile_route_journal_diagnostic_summary().splitlines())
+
+
 def _append_captured_command_diagnostic(lines: list[str], label: str,
                                         argv: list[str]) -> None:
     command = SINGLETON_CI.sanitize_diagnostic_output(
@@ -4707,6 +4827,7 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         f"qualification_phase={_diagnostic_text(diagnostic_phase, limit=256)}",
     ]
     priority_failure_lines: list[str] = []
+    append_profile_route_journal_diagnostic(priority_failure_lines)
     try:
         groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
     except OSError:
