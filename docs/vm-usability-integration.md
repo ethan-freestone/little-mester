@@ -1268,18 +1268,13 @@ bounded newline-terminated JSON request followed by raw stdin bytes; it reads
 only the request line, so stdin is not command framing or part of the
 privileged request.
 
-Interactive-shell qualification temporarily appends a unique token to an
-existing owner-writable guest `.bashrc`, then restores the original bytes and
-metadata. Setup and cleanup hold a Linux kernel write lease over each in-place
-edit, so concurrent writers block until the edit is complete; an already-open
-writer or a filesystem without write-lease support makes setup/cleanup fail
-closed; any recovery state already created is retained. If a concurrent edit
-occurs between setup and cleanup, the content checks retain the edit and
-recovery files rather than truncating it. A missing `.bashrc` is a qualification
-refusal and is never created. The acceptance precondition is therefore a regular, owner-writable
-`.bashrc` on a filesystem supporting Linux write leases; the guest enforces the
-lease and metadata checks instead of relying on an unverifiable exclusivity
-claim.
+Interactive-shell qualification uses the public strict host-key-pinned SSH
+route. The fixed helper consumes the bounded authorization request before
+opening the controlling TTY, drops privileges, and passes that TTY descriptor
+to the shared authenticated SSH runner; request bytes and terminal input remain
+separate. The local PTY queues a unique shell command and exit, and qualification
+requires its guest output marker plus clean SSH completion. It does not edit,
+create, or require `.bashrc` or any other guest startup file.
 
 ### Acceptance qualification boundary
 

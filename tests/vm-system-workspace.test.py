@@ -3135,6 +3135,7 @@ class ServiceBoundaryTests(unittest.TestCase):
                           unit.split(relationship, 1)[1].splitlines()[0])
         metrics = (ROOT / "systemd/little-mester-vm-metrics.service").read_text()
         self.assertIn("User=lm-vm", metrics)
+        self.assertIn("UMask=0177", metrics)
         self.assertIn("NoNewPrivileges=yes", metrics)
         self.assertIn("locked-service metrics", metrics)
         self.assertIn('"system-vm-metrics.py"',

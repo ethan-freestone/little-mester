@@ -920,10 +920,13 @@ def provenance_log_values(paths: list[pathlib.Path], root: pathlib.Path,
             continue
         text = sanitize_text(text, secrets)
         for line in text.splitlines():
+            line = line.strip()
             for key in keys:
-                match = re.search(rf"\b{re.escape(key)}=([^\s]+)", line)
+                match = re.fullmatch(rf"{re.escape(key)}=([^\s]+)", line)
                 if match and "REDACTED" not in match.group(1):
                     value = match.group(1)
+                    if key == "event" and value in {"START", "END"}:
+                        continue
                     if key in {"source_head_sha", "workflow_sha", "pr_merge_commit_second_parent"} and not SHA_RE.fullmatch(value):
                         continue
                     if key == "event" and not re.fullmatch(r"[A-Za-z0-9_-]+", value):

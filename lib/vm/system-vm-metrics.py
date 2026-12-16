@@ -203,19 +203,33 @@ class UnixMetricsServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def __init__(self, socket_path: pathlib.Path | str = SOCKET_PATH):
         self.socket_path = pathlib.Path(socket_path)
         self.socket_identity: tuple[int, int, int, int] | None = None
-        super().__init__(str(self.socket_path), MetricsHandler, bind_and_activate=True)
         try:
-            os.chmod(self.socket_path, 0o600, follow_symlinks=False)
-            info = os.lstat(self.socket_path)
-            self.socket_identity = (info.st_dev, info.st_ino, info.st_uid, info.st_gid)
-            if (not stat.S_ISSOCK(info.st_mode)
-                    or info.st_uid != os.geteuid() or info.st_gid != os.getegid()
-                    or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_nlink != 1):
-                raise PermissionError("metrics Unix socket metadata is unsafe")
+            # The service's UMask=0177 makes the socket private in the bind()
+            # itself. Validate before server_activate() starts listening; a
+            # post-bind chmod would leave a readiness window with mode 0700.
+            super().__init__(str(self.socket_path), MetricsHandler, bind_and_activate=True)
+            self._require_bound_socket_metadata()
         except BaseException:
-            super().server_close()
+            self.server_close()
             raise
+
+    def server_bind(self):
+        super().server_bind()
+        self._require_bound_socket_metadata()
+
+    def _require_bound_socket_metadata(self) -> None:
+        info = os.lstat(self.socket_path)
+        identity = (info.st_dev, info.st_ino, info.st_uid, info.st_gid)
+        if self.socket_identity is not None and identity != self.socket_identity:
+            raise PermissionError("metrics Unix socket identity changed during startup")
+        # Remember the inode immediately after bind so a failed metadata check
+        # can remove only the socket this server instance just created.
+        self.socket_identity = identity
+        if (not stat.S_ISSOCK(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_gid != os.getegid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1):
+            raise PermissionError("metrics Unix socket metadata is unsafe at bind time")
 
     def server_close(self):
         super().server_close()
@@ -228,7 +242,6 @@ class UnixMetricsServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             return
         if ((info.st_dev, info.st_ino, info.st_uid, info.st_gid) != identity
                 or not stat.S_ISSOCK(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600
                 or info.st_nlink != 1):
             return
         os.unlink(self.socket_path)

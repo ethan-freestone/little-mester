@@ -272,14 +272,29 @@ def _validate_runtime_directory(path: pathlib.Path = QMP_RUNTIME, *,
 
 def _validate_metrics_socket(path: pathlib.Path, *, service_uid: int,
                              service_gid: int) -> None:
+    def evidence(info=None, *, error: OSError | None = None) -> str:
+        if info is None:
+            if isinstance(error, FileNotFoundError):
+                return "type=missing uid=- gid=- mode=- nlink=-"
+            number = error.errno if isinstance(error, OSError) else 0
+            return f"type=unavailable errno={number} uid=- gid=- mode=- nlink=-"
+        kind = ("socket" if stat.S_ISSOCK(info.st_mode) else
+                "symlink" if stat.S_ISLNK(info.st_mode) else
+                "directory" if stat.S_ISDIR(info.st_mode) else
+                "regular" if stat.S_ISREG(info.st_mode) else "other")
+        return (f"type={kind} uid={info.st_uid} gid={info.st_gid} "
+                f"mode={stat.S_IMODE(info.st_mode):04o} nlink={info.st_nlink}")
+
     try:
         info = os.lstat(path)
     except OSError as error:
-        raise Refused("profile-private metrics socket is unavailable") from error
+        raise Refused("profile-private metrics socket is unavailable; "
+                      + evidence(error=error)) from error
     if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or info.st_uid != service_uid or info.st_gid != service_gid
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-        raise Refused("profile-private metrics socket identity or permissions are unsafe")
+        raise Refused("profile-private metrics socket identity or permissions are unsafe; "
+                      + evidence(info))
 
 
 def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0,
@@ -300,6 +315,7 @@ def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0,
     elif os.geteuid() != service.pw_uid or os.getegid() != service.pw_gid:
         raise Refused("metrics readiness check must run as its service identity")
     deadline = time.monotonic() + timeout_seconds
+    last_unavailable = None
     while time.monotonic() < deadline:
         try:
             _validate_metrics_socket(instance.metrics_socket,
@@ -320,8 +336,10 @@ def metrics_ready(instance=INSTANCE, *, timeout_seconds: float = 10.0,
         except Refused as error:
             if "unavailable" not in str(error):
                 raise
+            last_unavailable = str(error)
             time.sleep(0.05)
-    raise Refused("private host metrics socket did not become ready")
+    detail = f"; {last_unavailable}" if last_unavailable else ""
+    raise Refused("private host metrics socket did not become ready" + detail)
 
 
 def _qemu_process_context() -> str:
@@ -1045,6 +1063,7 @@ def _raise_if_guest_command_cancelled(cancellation_state: dict | None) -> None:
 def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
                    capture_limit: int | None, capture_stderr_limit: int,
                    forward_stdin: bool = False,
+                   terminal_fd: int | None = None,
                    cancellation_state: dict | None = None):
     if capture_limit is not None and (
             type(capture_limit) is not int or not 0 < capture_limit <= GUEST_COMPAT_MAX_OUTPUT):
@@ -1053,15 +1072,27 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
         raise Refused("bounded guest SSH diagnostic output limit is invalid")
     if tty and (capture_limit is not None or capture_stderr_limit):
         raise Refused("interactive guest SSH cannot capture output")
+    if terminal_fd is not None:
+        if (not tty or type(terminal_fd) is not int or terminal_fd < 0
+                or not os.isatty(terminal_fd)):
+            raise Refused("interactive guest SSH terminal descriptor is invalid")
     if forward_stdin and (tty or capture_limit is not None or capture_stderr_limit):
         raise Refused("guest command stdin requires uncaptured noninteractive SSH")
+    # Interactive SSH must remain in the caller's foreground process group so
+    # the controlling TTY delivers SIGINT/SIGWINCH and OpenSSH forwards them.
+    # Noninteractive commands keep their private group for bounded cleanup.
+    own_process_group = not tty
 
     if capture_limit is None and capture_stderr_limit == 0:
         process = None
         try:
             process = subprocess.Popen(
-                argv, stdin=None if tty or forward_stdin else subprocess.DEVNULL,
-                start_new_session=not tty, close_fds=True)
+                argv,
+                stdin=(terminal_fd if terminal_fd is not None else
+                       None if tty or forward_stdin else subprocess.DEVNULL),
+                stdout=terminal_fd if terminal_fd is not None else None,
+                stderr=terminal_fd if terminal_fd is not None else None,
+                start_new_session=own_process_group, close_fds=True)
             # Popen can return a live child after a signal was recorded during
             # acquisition. Check before waiting or forwarding any more input.
             _raise_if_guest_command_cancelled(cancellation_state)
@@ -1081,11 +1112,11 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
                 return return_code
         except subprocess.TimeoutExpired as error:
             if process is not None:
-                _stop_guest_ssh_process(process, process_group=not tty)
+                _stop_guest_ssh_process(process, process_group=own_process_group)
             raise subprocess.TimeoutExpired(argv, timeout) from error
         except BaseException:
             if process is not None:
-                _stop_guest_ssh_process(process, process_group=not tty)
+                _stop_guest_ssh_process(process, process_group=own_process_group)
             raise
 
     process = None
@@ -1172,6 +1203,7 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
 def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
                capture_limit: int | None = None, capture_stderr_limit: int = 0,
                forward_stdin: bool = False,
+               terminal_fd: int | None = None,
                cancellation_state: dict | None = None,
                ssh_port: int = SSH_PORT, identity_file: pathlib.Path = CONTROL_KEY,
                known_hosts: pathlib.Path = KNOWN_HOSTS,
@@ -1214,6 +1246,7 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
                              known_hosts=known_path, tty=tty) + [command]
         _raise_if_guest_command_cancelled(cancellation_state)
         return _run_guest_ssh(ssh, tty=tty, timeout=timeout, forward_stdin=forward_stdin,
+                              terminal_fd=terminal_fd,
                               cancellation_state=cancellation_state,
                               capture_limit=capture_limit,
                               capture_stderr_limit=capture_stderr_limit)
@@ -1231,6 +1264,25 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
             os.rmdir(key_dir)
         except FileNotFoundError:
             pass
+
+
+def run_interactive_guest_ssh(command: str, *, terminal_fd: int,
+                              ssh_port: int = SSH_PORT,
+                              identity_file: pathlib.Path = CONTROL_KEY,
+                              known_hosts: pathlib.Path = KNOWN_HOSTS,
+                              expected_identity_uid: int | None = None,
+                              runtime_directory: pathlib.Path | None = None,
+                              expected_runtime_uid: int | None = None) -> int:
+    """Run strict pinned interactive SSH through an explicit terminal FD."""
+    if not isinstance(command, str) or not command or "\0" in command:
+        raise Refused("interactive guest SSH command is invalid")
+    if type(terminal_fd) is not int or terminal_fd < 0 or not os.isatty(terminal_fd):
+        raise Refused("interactive guest SSH requires a terminal descriptor")
+    return _guest_ssh(
+        command, tty=True, timeout=24 * 3600, terminal_fd=terminal_fd,
+        ssh_port=ssh_port, identity_file=identity_file, known_hosts=known_hosts,
+        expected_identity_uid=expected_identity_uid,
+        runtime_directory=runtime_directory, expected_runtime_uid=expected_runtime_uid)
 
 
 def guest_command_shell_line(command_argv: list[str] | tuple[str, ...],

@@ -45,7 +45,7 @@ _EFFECTIVE_DIAGNOSTIC_PROPERTIES = frozenset({
     "NeedDaemonReload", "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop",
     "ExecStopPost", "Requires", "BindsTo", "SupplementaryGroups", "ProtectHome",
     "NoExecPaths", "ExecPaths", "ReadWritePaths", "BindPaths", "BindReadOnlyPaths",
-    "RestrictAddressFamilies", "RuntimeDirectory", "TimeoutStartUSec",
+    "RestrictAddressFamilies", "RuntimeDirectory", "TimeoutStartUSec", "UMask",
 })
 _FIXED_FRAGMENT_PATHS = {
     UNIT: "/etc/systemd/system/little-mester-vm.service",
@@ -71,105 +71,76 @@ _PROFILE_GUARD_BYTES = (
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 DISK = "/var/lib/little-mester-vm/disk.qcow2"
 GUEST_PERSISTENCE_STATE = "/home/mester/.local/state"
-GUEST_PERSISTENCE_MARKER_SCRIPT = r'''import os, stat, sys
+GUEST_PERSISTENCE_MARKER_SCRIPT = r'''import os,stat,sys
 ROOT_PATH = "/"
 SYSFS_ROOT = "/sys"
-action, name, expected = sys.argv[1:4]
-if "/" in name or name in ("", ".", ".."):
-    raise SystemExit("invalid persistence marker name")
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-root_fd = os.open(ROOT_PATH, flags)
-fds = [root_fd]
+action,name,expected=sys.argv[1:4]
+def require(value,reason):
+ if not value: raise SystemExit(reason)
+require("/" not in name and name not in ("",".",".."),"marker_name")
+uid=os.getuid()
+flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+fds=[os.open(ROOT_PATH,flags)]
 try:
-    for component in ("home", "mester", ".local", "state"):
-        fd = os.open(component, flags, dir_fd=fds[-1])
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise SystemExit("persistence directory component is not a directory")
-        if component == "home" and stat.S_IMODE(info.st_mode) & 0o022:
-            raise SystemExit("guest home parent is group or world writable")
-        if component == "mester" and info.st_uid != os.getuid():
-            raise SystemExit("guest home owner mismatch")
-        if component == "mester" and stat.S_IMODE(info.st_mode) & 0o022:
-            raise SystemExit("guest home is group or world writable")
-        if component in (".local", "state") and (
-            info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
-        ):
-            raise SystemExit("private guest state ownership or mode mismatch")
-        fds.append(fd)
-    state_fd = fds[-1]
-    root_info = os.fstat(root_fd)
-    state_info = os.fstat(state_fd)
-
-    def mount_id(fd):
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
-            for line in stream:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-        raise SystemExit("mount identity unavailable")
-
-    root_mount_id = mount_id(root_fd)
-    if mount_id(state_fd) != root_mount_id or state_info.st_dev != root_info.st_dev:
-        raise SystemExit("guest state is not on the root mount")
-    mount_types = {}
-    with open("/proc/self/mountinfo", encoding="ascii") as stream:
-        for line in stream:
-            fields = line.split()
-            dash = fields.index("-")
-            mount_types[int(fields[0])] = fields[dash + 1]
-    if root_mount_id not in mount_types or mount_types[root_mount_id] == "virtiofs":
-        raise SystemExit("guest root mount identity/type unavailable or virtiofs")
-
-    major, minor = os.major(root_info.st_dev), os.minor(root_info.st_dev)
-    block = os.path.realpath(f"{SYSFS_ROOT}/dev/block/{major}:{minor}")
-    if not os.path.exists(block):
-        raise SystemExit("guest root block topology unavailable")
-    if os.path.exists(os.path.join(block, "partition")):
-        block = os.path.dirname(block)
-    driver = os.path.realpath(os.path.join(block, "device", "driver"))
-    if os.path.basename(driver) != "virtio_blk":
-        raise SystemExit("guest root is not backed by virtio_blk")
-
-    if action == "create":
-        marker_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o600, dir_fd=state_fd)
-        try:
-            info = os.fstat(marker_fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != state_info.st_dev
-                    or mount_id(marker_fd) != root_mount_id):
-                raise SystemExit("new persistence marker identity mismatch")
-            data = expected.encode("ascii")
-            if os.write(marker_fd, data) != len(data):
-                raise SystemExit("short persistence marker write")
-            os.fsync(marker_fd)
-        finally:
-            os.close(marker_fd)
-    elif action in ("verify", "remove"):
-        marker_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=state_fd)
-        try:
-            info = os.fstat(marker_fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != state_info.st_dev
-                    or mount_id(marker_fd) != root_mount_id):
-                raise SystemExit("persistence marker identity mismatch")
-            if os.read(marker_fd, 256) != expected.encode("ascii"):
-                raise SystemExit("persistence marker content mismatch")
-        finally:
-            os.close(marker_fd)
-        if action == "remove":
-            current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
-            if (current.st_dev != info.st_dev or current.st_ino != info.st_ino
-                    or not stat.S_ISREG(current.st_mode)):
-                raise SystemExit("persistence marker changed before removal")
-            os.unlink(name, dir_fd=state_fd)
-            os.fsync(state_fd)
-    else:
-        raise SystemExit("invalid persistence marker action")
+ for component in ("home","mester",".local","state"):
+  fd=os.open(component,flags,dir_fd=fds[-1]); info=os.fstat(fd); mode=stat.S_IMODE(info.st_mode)
+  require(stat.S_ISDIR(info.st_mode),"directory_type")
+  if component=="home": require(not mode&0o022,"home_mode")
+  elif component=="mester": require(info.st_uid==uid and not mode&0o022,"home_identity")
+  elif component in (".local","state"):
+   require(info.st_uid==uid and mode==0o700,"state_identity")
+  fds.append(fd)
+ root_fd,state_fd=fds[0],fds[-1]
+ root_info,state_info=os.fstat(root_fd),os.fstat(state_fd)
+ def mount_id(fd):
+  with open("/proc/self/fdinfo/%d"%fd,encoding="ascii") as stream:
+   for line in stream:
+    if line.startswith("mnt_id:"): return int(line.split()[1])
+  raise SystemExit("mount_identity")
+ root_mount_id=mount_id(root_fd)
+ require(mount_id(state_fd)==root_mount_id and state_info.st_dev==root_info.st_dev,"state_mount")
+ mount_type=None
+ with open("/proc/self/mountinfo",encoding="ascii") as stream:
+  for line in stream:
+   fields=line.split()
+   if fields and fields[0]==str(root_mount_id):
+    mount_type=line.split(" - ",1)[1].split()[0]; break
+ require(mount_type is not None and mount_type!="virtiofs","root_mount_type")
+ major,minor=os.major(root_info.st_dev),os.minor(root_info.st_dev)
+ block=os.path.realpath(SYSFS_ROOT+"/dev/block/%d:%d"%(major,minor))
+ require(os.path.exists(block),"root_block")
+ if os.path.exists(os.path.join(block,"partition")): block=os.path.dirname(block)
+ driver=os.path.realpath(os.path.join(block,"device","driver"))
+ require(os.path.basename(driver)=="virtio_blk","root_driver")
+ def valid_marker(fd):
+  info=os.fstat(fd)
+  return (stat.S_ISREG(info.st_mode) and info.st_uid==uid
+          and stat.S_IMODE(info.st_mode)==0o600 and info.st_dev==state_info.st_dev
+          and mount_id(fd)==root_mount_id)
+ if action=="create":
+  marker_fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=state_fd)
+  try:
+   require(valid_marker(marker_fd),"new_marker_identity")
+   view=memoryview(expected.encode("ascii"))
+   while view:
+    count=os.write(marker_fd,view); require(count>0,"short_marker_write"); view=view[count:]
+   os.fsync(marker_fd)
+  finally: os.close(marker_fd)
+ elif action in ("verify","remove"):
+  marker_fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=state_fd)
+  try:
+   info=os.fstat(marker_fd)
+   require(valid_marker(marker_fd),"marker_identity")
+   require(os.read(marker_fd,256)==expected.encode("ascii"),"marker_content")
+  finally: os.close(marker_fd)
+  if action=="remove":
+   current=os.stat(name,dir_fd=state_fd,follow_symlinks=False)
+   require((current.st_dev,current.st_ino)==(info.st_dev,info.st_ino)
+           and stat.S_ISREG(current.st_mode),"marker_changed")
+   os.unlink(name,dir_fd=state_fd); os.fsync(state_fd)
+ else: raise SystemExit("marker_action")
 finally:
-    for fd in reversed(fds):
-        os.close(fd)
+ for fd in reversed(fds): os.close(fd)
 '''
 
 
@@ -185,6 +156,14 @@ def _guest_persistence_marker_command(action: str, marker: str, expected: str) -
 
 class AcceptanceError(RuntimeError):
     safe_report_message = True
+
+
+class WorkspaceNoSyncCoherenceError(AcceptanceError):
+    """A completed no-sync fixture did not retain the expected bytes."""
+
+
+class WorkspaceNoSyncSecurityError(AcceptanceError):
+    """A no-sync fixture violated its fixed type, identity, or confinement."""
 
 
 class EffectivePropertiesError(AcceptanceError):
@@ -900,7 +879,8 @@ def verify(root: pathlib.Path, progress=None, *,
                        "--property=ExecStopPost", "--property=ProtectHome",
                        "--property=RestrictAddressFamilies", "--property=ReadWritePaths",
                        "--property=ReadOnlyPaths", "--property=RuntimeDirectory",
-                       "--property=RuntimeDirectoryMode", "--property=TimeoutStartUSec",
+                        "--property=RuntimeDirectoryMode", "--property=TimeoutStartUSec",
+                        "--property=UMask",
                        "--property=BindPaths", "--property=BindReadOnlyPaths",
                        "--property=Requires", "--property=BindsTo", "--property=After",
                        "--property=SupplementaryGroups",
@@ -1107,9 +1087,10 @@ def verify(root: pathlib.Path, progress=None, *,
     if METRICS_UNIT in unit_properties:
         for name, expected in (("User", "lm-vm"), ("Group", "lm-vm"),
                                ("ProtectSystem", "strict"), ("NoNewPrivileges", "yes"),
-                               ("DevicePolicy", "closed"),
-                               ("RuntimeDirectory", "little-mester-vm-metrics"),
-                               ("RuntimeDirectoryMode", "0700")):
+                                ("DevicePolicy", "closed"),
+                                ("RuntimeDirectory", "little-mester-vm-metrics"),
+                                ("RuntimeDirectoryMode", "0700"),
+                                ("UMask", "0177")):
             observed = metrics_properties.get(name, "")
             compare(METRICS_UNIT, name, expected, observed, observed == expected)
         families = set(metrics_properties.get("RestrictAddressFamilies", "").split())
@@ -1358,6 +1339,183 @@ def direct_egress_blocked_command() -> str:
             "r=s.connect_ex((\"1.1.1.1\",443)); s.close(); assert r != 0'")
 
 
+def guest_workspace_write_close_command(name: str, expected: str) -> str:
+    """Create one exact workspace fixture in the guest and close without syncing."""
+    if (type(name) is not str or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) is None
+            or name in (".", "..") or type(expected) is not str
+            or not expected or len(expected.encode("ascii", "strict")) > 256):
+        raise ValueError("workspace fixture name or content is outside its fixed bound")
+    script = (
+        "import os,stat\n"
+        f"path='/workspace/{name}'\n"
+        "fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " if not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 or stat.S_IMODE(st.st_mode)!=0o600:\n"
+        "  raise PermissionError('unsafe guest workspace fixture identity')\n"
+        f" view=memoryview({expected!r}.encode('ascii'))\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('workspace fixture write made no progress')\n"
+        "  view=view[count:]\n"
+        "finally: os.close(fd)\n"
+    )
+    return "python3 -I -c " + shlex.quote(script)
+
+
+def guest_workspace_read_assert_command(name: str, expected: str) -> str:
+    """Open a fresh guest workspace FD and assert exact fixture identity/content."""
+    if (type(name) is not str or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) is None
+            or name in (".", "..") or type(expected) is not str
+            or not expected or len(expected.encode("ascii", "strict")) > 256):
+        raise ValueError("workspace fixture name or content is outside its fixed bound")
+    script = (
+        "import os,stat\n"
+        f"path='/workspace/{name}'\n"
+        "fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " data=os.read(fd,257)\n"
+        " if not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 or stat.S_IMODE(st.st_mode)!=0o600:\n"
+        "  raise PermissionError('unsafe guest workspace fixture identity')\n"
+        f" if data!={expected!r}.encode('ascii'): raise RuntimeError('workspace fixture content mismatch')\n"
+        "finally: os.close(fd)\n"
+    )
+    return "python3 -I -c " + shlex.quote(script)
+
+
+def _workspace_host_file_identity(path: pathlib.Path, *, owner_uid: int,
+                                  owner_gid: int, expected: bytes) -> tuple[int, int]:
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+            or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1):
+        raise WorkspaceNoSyncSecurityError(
+            "workspace no-sync fixture has unsafe host metadata")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != owner_uid
+                or opened.st_gid != owner_gid or stat.S_IMODE(opened.st_mode) != 0o600
+                or opened.st_nlink != 1):
+            raise WorkspaceNoSyncSecurityError(
+                "workspace no-sync fixture host identity changed")
+        if os.read(fd, 257) != expected:
+            raise WorkspaceNoSyncCoherenceError(
+                "workspace no-sync fixture host readback differed")
+    finally:
+        os.close(fd)
+    return info.st_dev, info.st_ino
+
+
+def _workspace_immediate_no_sync_guest_exec(
+        context: object, command: str, *, operation: str) -> None:
+    if context is not None:
+        raise ValueError("singleton workspace probe does not accept guest context")
+    _guest_ssh(command, operation=operation)
+
+
+def workspace_immediate_no_sync_probe(workspace: pathlib.Path, *, owner_uid: int,
+                                      owner_gid: int, guest_exec=None,
+                                      guest_context: object = None) -> None:
+    """Prove both write/close/new-open directions without fsync or retry."""
+    if guest_exec is None:
+        if guest_context is not None:
+            raise ValueError("guest context requires an explicit workspace executor")
+        guest_exec = _workspace_immediate_no_sync_guest_exec
+    workspace = pathlib.Path(workspace)
+    host_name = ".lm-workspace-host-" + uuid.uuid4().hex
+    guest_name = ".lm-workspace-guest-" + uuid.uuid4().hex
+    host_path, guest_path = workspace / host_name, workspace / guest_name
+    host_data = ("host-no-sync-" + uuid.uuid4().hex).encode("ascii")
+    guest_data_text = "guest-no-sync-" + uuid.uuid4().hex
+    guest_data = guest_data_text.encode("ascii")
+    identities: dict[pathlib.Path, tuple[int, int]] = {}
+    expected_contents = {host_path: host_data, guest_path: guest_data}
+    primary: BaseException | None = None
+    try:
+        fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchown(fd, -1, owner_gid)
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                    or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600):
+                raise WorkspaceNoSyncSecurityError(
+                    "workspace no-sync host fixture identity was unsafe")
+            identities[host_path] = (info.st_dev, info.st_ino)
+            view = memoryview(host_data)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise WorkspaceNoSyncCoherenceError(
+                        "workspace no-sync host write made no progress")
+                view = view[count:]
+        finally:
+            os.close(fd)
+        _workspace_host_file_identity(
+            host_path, owner_uid=owner_uid, owner_gid=owner_gid, expected=host_data)
+        guest_exec(
+            guest_context,
+            guest_workspace_read_assert_command(host_name, host_data.decode("ascii")),
+            operation="verify_workspace_host_write_close_without_sync")
+
+        guest_exec(
+            guest_context, guest_workspace_write_close_command(guest_name, guest_data_text),
+            operation="verify_workspace_guest_write_close_without_sync")
+        identities[guest_path] = _workspace_host_file_identity(
+            guest_path, owner_uid=owner_uid, owner_gid=owner_gid, expected=guest_data)
+    except BaseException as error:
+        primary = error
+
+    cleanup_errors = []
+    for path in (host_path, guest_path):
+        try:
+            current = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            cleanup_errors.append(type(error).__name__)
+            continue
+        identity = identities.get(path)
+        if identity is None:
+            try:
+                identity = _workspace_host_file_identity(
+                    path, owner_uid=owner_uid, owner_gid=owner_gid,
+                    expected=expected_contents[path])
+                identities[path] = identity
+            except FileNotFoundError:
+                continue
+            except (OSError, AcceptanceError) as error:
+                cleanup_errors.append(type(error).__name__)
+                continue
+        if (identity is None or not stat.S_ISREG(current.st_mode)
+                or current.st_uid != owner_uid or current.st_gid != owner_gid
+                or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
+                or (current.st_dev, current.st_ino) != identity):
+            cleanup_errors.append("identity-mismatch")
+            continue
+        try:
+            os.unlink(path)
+        except OSError as error:
+            cleanup_errors.append(type(error).__name__)
+    if primary is not None:
+        if cleanup_errors and hasattr(primary, "add_note"):
+            primary.add_note("workspace no-sync fixture cleanup was incomplete")
+        raise primary
+    if cleanup_errors:
+        raise AcceptanceError("workspace no-sync fixture cleanup could not be verified")
+
+
+def verify_workspace_immediate_no_sync(workspace: pathlib.Path, *, owner_uid: int,
+                                       owner_gid: int) -> None:
+    """Run the shared no-sync probe through the singleton guest SSH route."""
+    workspace_immediate_no_sync_probe(
+        workspace, owner_uid=owner_uid, owner_gid=owner_gid)
+
+
 def _host_metrics_check() -> None:
     _guest_ssh(host_metrics_contract_command(), operation="verify_host_metrics_transport")
 
@@ -1543,6 +1701,11 @@ def accept(root: pathlib.Path, progress=None) -> int:
     vm_running = _initial_running_state(initial_vm, initial_proxy)
     sys.dont_write_bytecode = True
     _lifecycle_preflight(root)
+    workspace_policy = _load_workspace_policy(root)
+    workspace_assignment = _optional_workspace_assignment(
+        workspace_policy, uid=os.getuid(), required=True)
+    if workspace_assignment is None:
+        raise AcceptanceError("owner acceptance requires its verified workspace assignment")
     _proxy_policy_checks()
     before_disk = disk_identity()
     _mark(progress, "preflight", initial_vm_running=vm_running,
@@ -1584,6 +1747,14 @@ def accept(root: pathlib.Path, progress=None) -> int:
             _host_metrics_check()
         _mark(progress, "host_metrics_transport")
         print("system_vm_gate=host_metrics_transport:PASS source=host")
+        stage = "workspace_immediate_coherence"
+        operation = "verify_workspace_write_close_without_sync"
+        with timer.timed_stage(Stage.WORKSPACE_IMMEDIATE_COHERENCE):
+            verify_workspace_immediate_no_sync(
+                workspace_assignment.path, owner_uid=workspace_assignment.uid,
+                owner_gid=pwd.getpwuid(workspace_assignment.uid).pw_gid)
+        _mark(progress, "workspace_immediate_coherence")
+        print("system_vm_gate=workspace_immediate_coherence:PASS sync_before_observation=not_requested")
         stage = "persistence_fixture"
         operation = "create_and_verify_persistence_marker"
         with timer.timed_stage(Stage.PERSISTENCE_FIXTURE):

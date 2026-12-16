@@ -2286,6 +2286,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"Before={instance.vm_unit}\nPartOf={instance.vm_unit}\n\n"
             "[Service]\nType=exec\n"
             f"User={instance.vm_user}\nGroup={instance.vm_user}\n"
+            "UMask=0177\n"
             f"ExecStart=+/usr/bin/python3 -B -I {helper} service metrics {instance.name}\n"
             "Restart=no\nKillMode=control-group\nTimeoutStopSec=5s\n"
             "NoNewPrivileges=yes\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID\n"
@@ -6200,24 +6201,27 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
                 _drop_privileges(owner, [])
                 _profile_route_event(operation, "privileges_dropped")
-                ssh_argv = lifecycle.guest_ssh_argv(
-                    ssh_port=instance.ssh_port, identity_file=instance.control_key,
-                    known_hosts=instance.known_hosts, tty=True)
                 remote_command = ("/usr/local/bin/lm-opencode" if operation == "tui"
                                   else "/bin/bash -l")
                 _profile_route_event(operation, "ssh_exec_started")
-                # Keep the authorization request on sudo's input pipe. OpenSSH
-                # receives the controlling terminal as a separate, explicit
-                # stdio handoff after the request has been consumed and the
-                # helper has dropped privileges; do not rebind the helper's
-                # request descriptors to /dev/tty.
-                result = subprocess.run(
-                    [*ssh_argv, remote_command], stdin=tty, stdout=tty, stderr=tty,
-                    check=False)
+                # The shared pinned runner stages credentials and gives this
+                # TTY FD to OpenSSH only after the request pipe has been read
+                # and privileges have been dropped. Keep request framing and
+                # interactive terminal input on separate descriptors.
+                run_interactive = getattr(lifecycle, "run_interactive_guest_ssh", None)
+                if not callable(run_interactive):
+                    raise Refused("the profile's pinned runtime does not support interactive SSH")
+                result = run_interactive(
+                    remote_command, terminal_fd=tty,
+                    ssh_port=instance.ssh_port, identity_file=instance.control_key,
+                    known_hosts=instance.known_hosts,
+                    expected_identity_uid=owner.pw_uid,
+                    runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
+                    expected_runtime_uid=owner.pw_uid)
                 _profile_route_event(
                     operation, "ssh_exec_returned",
-                    status=(result.returncode if 0 <= result.returncode <= 255 else None))
-                return result.returncode
+                    status=(result if type(result) is int and 0 <= result <= 255 else None))
+                return result
             finally:
                 os.close(tty)
     raise Refused("unsupported named profile owner operation")

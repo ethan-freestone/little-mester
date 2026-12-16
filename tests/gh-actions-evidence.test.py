@@ -107,7 +107,7 @@ class EvidenceCliTests(unittest.TestCase):
         log = self.evidence_root / "provenance.txt"
         log.write_text(
             f"source_head_sha={SOURCE_SHA}\nworkflow_sha={MERGE_SHA}\n"
-            "event=pull_request\n"
+            "event=START\n##[debug] event=push\nevent=pull_request\nevent=END\n"
             f"pr_merge_commit_second_parent={SOURCE_SHA}\n",
             encoding="utf-8")
 

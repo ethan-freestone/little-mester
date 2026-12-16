@@ -65,7 +65,11 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
 
     @staticmethod
     def _start_server(socket_path):
-        server = metrics.UnixMetricsServer(socket_path)
+        previous_umask = os.umask(0o177)
+        try:
+            server = metrics.UnixMetricsServer(socket_path)
+        finally:
+            os.umask(previous_umask)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return server, thread
@@ -207,6 +211,45 @@ class MetricsHttpBoundaryTests(unittest.TestCase):
             metrics.UnixMetricsServer(self.socket_path)
         self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
         self.assertEqual(self.request("/metrics")[0], 200)
+
+    def test_socket_is_private_at_bind_before_listen_and_readiness(self):
+        observed = []
+        activate = metrics.UnixMetricsServer.server_activate
+        observed_path = self.socket_path.with_name("bind-order.sock")
+
+        def inspect_bound_socket(server):
+            info = os.lstat(server.socket_path)
+            observed.append((stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid,
+                             info.st_nlink, server.socket_identity))
+            activate(server)
+
+        with mock.patch.object(metrics.UnixMetricsServer, "server_activate",
+                                inspect_bound_socket):
+            server, thread = self._start_server(observed_path)
+        self.addCleanup(self._stop_server, server, thread)
+
+        self.assertEqual(len(observed), 1)
+        mode, uid, gid, links, identity = observed[0]
+        self.assertEqual((mode, uid, gid, links), (0o600, os.geteuid(), os.getegid(), 1))
+        info = os.lstat(observed_path)
+        self.assertEqual(identity, (info.st_dev, info.st_ino, uid, gid))
+        connection = UnixHTTPConnection(observed_path)
+        try:
+            connection.request("GET", "/metrics", headers={"Host": "10.0.2.100:19532"})
+            self.assertEqual(connection.getresponse().status, 200)
+        finally:
+            connection.close()
+
+    def test_socket_is_not_repaired_after_an_unsafe_bind_umask(self):
+        unsafe_path = self.socket_path.with_name("unsafe-metrics.sock")
+        previous_umask = os.umask(0o077)
+        try:
+            with self.assertRaisesRegex(
+                    PermissionError, "unsafe at bind time"):
+                metrics.UnixMetricsServer(unsafe_path)
+        finally:
+            os.umask(previous_umask)
+        self.assertFalse(unsafe_path.exists(), "failed bind must remove only its own socket")
 
     def test_canonical_snapshot_is_labeled_and_projected_without_guest_values(self):
         cpu = {"model": "Host CPU", "load_avg_1m": 0.1, "load_avg_5m": 0.2,

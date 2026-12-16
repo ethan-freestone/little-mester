@@ -40,9 +40,11 @@ class Stage(str, enum.Enum):
     PERSISTENCE_FIXTURE = "persistence_fixture"
     HOST_METRICS_TRANSPORT = "host_metrics_transport"
     DIRECT_EGRESS_BLOCKED = "direct_egress_blocked"
+    WORKSPACE_IMMEDIATE_COHERENCE = "workspace_immediate_coherence"
     OPENCODE_TUI = "opencode_tui"
     PROFILE_VM_START_READINESS = "profile_vm_start_readiness"
     PROFILE_CANDIDATE_INSTALL = "profile_candidate_install"
+    PROFILE_PREFLIGHT = "profile_preflight"
     PROFILE_HOST_ENROLLMENT = "profile_host_enrollment"
     PROFILE_CONTROL_INSTALL = "profile_control_install"
     PROFILE_SIGNATURE = "profile_signature"
@@ -217,6 +219,86 @@ class StageTimer:
                   "timestamp": timestamp.isoformat().replace("+00:00", "Z"), **extra}
         self.stream.write("system_vm_stage=" + json.dumps(record, separators=(",", ":")) + "\n")
         self.stream.flush()
+
+
+def terminal_stage_outcomes(records: Mapping[str, Mapping[str, object]],
+                            order: tuple[str, ...], *,
+                            dependencies: Mapping[str, tuple[str, ...]] | None = None,
+                            not_applicable: Mapping[str, str] | None = None
+                            ) -> list[dict[str, object]]:
+    """Resolve concise terminal outcomes without turning blocked work into failures.
+
+    Only records for work actually attempted contribute to the failure list.
+    Missing outcomes are N/A only when explicitly excluded for the lane. All
+    other missing stages remain NOT RUN, with blocking prerequisite outcomes named.
+    """
+    allowed = {"PASS", "FAIL", "NOT RUN"}
+    dependencies = {} if dependencies is None else dependencies
+    not_applicable = {} if not_applicable is None else not_applicable
+    keys = set(order)
+    positions = {key: index for index, key in enumerate(order)}
+    if (len(keys) != len(order)
+            or set(records) - keys
+            or set(dependencies) - keys
+            or set(not_applicable) - keys
+            or any(type(reason) is not str for reason in not_applicable.values())
+            or any(dependency not in keys or positions[dependency] >= positions[key]
+                   for key, requirements in dependencies.items()
+                   for dependency in requirements)):
+        raise ValueError("stage outcome dependency graph is invalid")
+    resolved: dict[str, dict[str, object]] = {}
+    for key in order:
+        record = records.get(key)
+        if record is not None:
+            status = record.get("status")
+            reason = record.get("reason")
+            duration = record.get("duration_ms")
+            if (status not in allowed or type(reason) is not str
+                    or (duration is not None and (type(duration) is not int or duration < 0))):
+                raise ValueError("stage outcome record is invalid")
+            resolved[key] = {**record, "stage": key}
+            continue
+        if key in not_applicable:
+            status, reason = "N/A", not_applicable[key]
+        else:
+            blocked = [dependency for dependency in dependencies.get(key, ())
+                       if dependency in resolved
+                       and resolved[dependency].get("status") != "PASS"]
+            if blocked:
+                status = "NOT RUN"
+                reason = "prerequisite did not pass: " + ", ".join(
+                    f"{dependency} ({resolved[dependency]['status']})" for dependency in blocked)
+            else:
+                status, reason = "NOT RUN", "stage not reached"
+        resolved[key] = {
+            "stage": key, "status": status,
+            "reason": sanitize_output(str(reason), limit=200) or "[no detail]",
+            "duration_ms": None,
+        }
+    return [resolved[key] for key in order]
+
+
+def emit_stage_outcome_summary(prefix: str,
+                              records: Mapping[str, Mapping[str, object]],
+                              order: tuple[str, ...], *,
+                              dependencies: Mapping[str, tuple[str, ...]] | None = None,
+                              not_applicable: Mapping[str, str] | None = None,
+                              stream=None) -> tuple[list[dict[str, object]], list[str]]:
+    """Emit one bounded, secret-free summary and return outcomes/failures."""
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", prefix):
+        raise ValueError("stage summary prefix is invalid")
+    outcomes = terminal_stage_outcomes(
+        records, order, dependencies=dependencies, not_applicable=not_applicable)
+    failures = [str(item["stage"]) for item in outcomes
+                if item["status"] == "FAIL"]
+    outcome = ("FAIL" if failures else
+               "NOT RUN" if any(item["status"] == "NOT RUN" for item in outcomes) else "PASS")
+    payload = {"schema": 1, "outcome": outcome,
+               "attempted_failures": failures, "stages": outcomes}
+    target = sys.stdout if stream is None else stream
+    target.write(prefix + "=" + json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+    target.flush()
+    return outcomes, failures
 
 
 class _LineRedactor:

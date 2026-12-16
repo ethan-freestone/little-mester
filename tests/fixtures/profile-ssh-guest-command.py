@@ -51,10 +51,18 @@ def main(arguments: list[str]) -> int:
         marker = pathlib.Path(arguments[1])
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         fields = pathlib.Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()
-        record = json.dumps({"pid": os.getpid(), "starttime": int(fields[19])}).encode()
+        record = json.dumps({
+            "pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp(),
+            "sid": os.getsid(0), "starttime": int(fields[19]),
+        }).encode()
         descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(descriptor, record)
+            view = memoryview(record)
+            while view:
+                count = os.write(descriptor, view)
+                if count <= 0:
+                    raise OSError("timeout process record write made no progress")
+                view = view[count:]
         finally:
             os.close(descriptor)
         while True:
@@ -67,10 +75,18 @@ def main(arguments: list[str]) -> int:
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, close_fds=True)
         fields = pathlib.Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()
-        record = json.dumps({"pid": os.getpid(), "starttime": int(fields[19])}).encode()
+        record = json.dumps({
+            "pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp(),
+            "sid": os.getsid(0), "starttime": int(fields[19]),
+        }).encode()
         descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(descriptor, record)
+            view = memoryview(record)
+            while view:
+                count = os.write(descriptor, view)
+                if count <= 0:
+                    raise OSError("timeout process record write made no progress")
+                view = view[count:]
         finally:
             os.close(descriptor)
         signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(0))

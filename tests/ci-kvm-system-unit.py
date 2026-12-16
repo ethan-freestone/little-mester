@@ -155,6 +155,48 @@ DIAGNOSTIC_OUTPUT_LIMIT = 24 * 1024
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 _SYSTEM_UNIT_HELPER_SOURCE = REPO / "tests/ci-kvm-system-unit-helper.py"
 _SYSTEM_UNIT_HELPER_INSTALLED: pathlib.Path | None = None
+SYSTEM_UNIT_SUMMARY_ORDER = (
+    "preflight", "candidate_install", "fresh_provisioning", "unit_validation",
+    "workspace_setup", "acceptance_checks", "forced_stop_recovery", "cleanup",
+)
+SYSTEM_UNIT_SUMMARY_DEPENDENCIES = {
+    "candidate_install": ("preflight",),
+    "fresh_provisioning": ("candidate_install",),
+    "unit_validation": ("fresh_provisioning",),
+    "workspace_setup": ("unit_validation",),
+    "acceptance_checks": ("workspace_setup",),
+    "forced_stop_recovery": ("acceptance_checks",),
+}
+SYSTEM_UNIT_SUMMARY_STAGES: dict[str, dict[str, object]] = {}
+
+
+def record_system_unit_stage(stage: str, status: str, *, reason: str,
+                             duration_ms: int | None = None) -> None:
+    if (stage not in SYSTEM_UNIT_SUMMARY_ORDER
+            or status not in ("PASS", "FAIL", "NOT RUN")
+            or (duration_ms is not None
+                and (type(duration_ms) is not int or duration_ms < 0))):
+        raise ValueError("production system-unit stage outcome is invalid")
+    record = {
+        "stage": stage, "status": status,
+        "reason": STAGE_REPORTING.sanitize_output(str(reason)[:2048], limit=200)
+                 or "[no detail]",
+        "duration_ms": duration_ms,
+    }
+    SYSTEM_UNIT_SUMMARY_STAGES[stage] = record
+    print("production_unit_acceptance_stage=" + json.dumps(
+        record, sort_keys=True, separators=(",", ":")), flush=True)
+
+
+def emit_system_unit_terminal_summary() -> None:
+    try:
+        STAGE_REPORTING.emit_stage_outcome_summary(
+            "production_system_unit_summary", SYSTEM_UNIT_SUMMARY_STAGES,
+            SYSTEM_UNIT_SUMMARY_ORDER,
+            dependencies=SYSTEM_UNIT_SUMMARY_DEPENDENCIES)
+    except (OSError, ValueError) as error:
+        print(f"production_system_unit_summary=unavailable ({type(error).__name__})",
+              file=sys.stderr, flush=True)
 
 
 def run(argv: list[str], *, timeout: int = 30, check: bool = True,
@@ -2941,17 +2983,27 @@ def main() -> int:
         print("production_workspace_boundary=PASS sibling_sentinel=unreadable")
         return 0
     if sys.argv[1:] == ["--cleanup"]:
+        SYSTEM_UNIT_SUMMARY_STAGES.clear()
         try:
-            return cleanup_only()
+            result = cleanup_only()
+            record_system_unit_stage(
+                "cleanup", "PASS", reason="workflow-level cleanup gate completed")
+            emit_system_unit_terminal_summary()
+            return result
         except BaseException as error:  # noqa: BLE001 - always report cleanup failure, including cancellation
+            record_system_unit_stage(
+                "cleanup", "FAIL", reason=f"{type(error).__name__}: {error}")
             print(f"production_unit_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
+            emit_system_unit_terminal_summary()
             return 1
     require(not sys.argv[1:], "unsupported argument")
+    SYSTEM_UNIT_SUMMARY_STAGES.clear()
     installed_root: pathlib.Path | None = None
     workspace_path: pathlib.Path | None = None
     escape_evidence = None
     start_attempted = False
     failure: BaseException | None = None
+    active_stage = "preflight"
     try:
         hosted_kvm_guard()
         production_host_preflight()
@@ -2982,19 +3034,31 @@ def main() -> int:
         require(stat.S_ISDIR(runtime_info.st_mode) and runtime_info.st_uid == os.getuid()
                 and stat.S_IMODE(runtime_info.st_mode) == 0o700,
                 "runner private runtime path is unsafe")
+        record_system_unit_stage(
+            "preflight", "PASS", reason="hosted runner, host policy, candidate identity, and runtime verified")
+        active_stage = "candidate_install"
         with _timed_ci_stage(Stage.CANDIDATE_INSTALL) as stage_timer:
             install_pinned_candidate(
                 sha, command_runner=lambda argv, **options: run(
                     argv, reporter=stage_timer, stage=Stage.CANDIDATE_INSTALL,
                     progress_interval=15, stream=True, capture=False, **options))
+        record_system_unit_stage(
+            "candidate_install", "PASS", reason="exact candidate runtime installed and verified")
         installed_root = CI_INSTALL_PARENT / sha
+        active_stage = "fresh_provisioning"
         with _timed_ci_stage(Stage.FRESH_PROVISIONING) as stage_timer:
             run(["/usr/bin/sudo", "-n", str(installed_root / "tools/vm-system-install")],
                 timeout=300, capture=False, reporter=stage_timer,
                 stage=Stage.FRESH_PROVISIONING, progress_interval=15)
+        record_system_unit_stage(
+            "fresh_provisioning", "PASS", reason="fresh fixed-system assets provisioned")
+        active_stage = "unit_validation"
         verify_installed_files()
         require_fixed_units_loaded()
         unit_identity_checks()
+        record_system_unit_stage(
+            "unit_validation", "PASS", reason="installed units and exact system assets verified")
+        active_stage = "workspace_setup"
         workspace_path = disposable_workspace_path()
         write_start_marker(sha)
         start_attempted = True
@@ -3007,19 +3071,30 @@ def main() -> int:
             "target_creator": "systemd RuntimeDirectory before namespace setup",
         }, sort_keys=True, separators=(",", ":")), flush=True)
         escape_evidence = create_escape_sentinel(workspace_path)
+        record_system_unit_stage(
+            "workspace_setup", "PASS", reason="disposable workspace and escape sentinel prepared")
+        active_stage = "acceptance_checks"
         with _timed_ci_stage(Stage.ACCEPTANCE_CHECKS) as stage_timer:
             invoke_shared_acceptance(sha, reporter=stage_timer)
         verify_workspace_startup_post()
         verify_guest_cannot_read_escape()
+        record_system_unit_stage(
+            "acceptance_checks", "PASS", reason="shared VM lifecycle, workspace, and guest checks passed")
+        active_stage = "forced_stop_recovery"
         with _timed_ci_stage(Stage.FORCED_STOP_RECOVERY) as stage_timer:
             force_systemd_fallback(installed_root, reporter=stage_timer)
+        record_system_unit_stage(
+            "forced_stop_recovery", "PASS", reason="forced-stop recovery and cleanup checks passed")
     except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation
         failure = error
+        record_system_unit_stage(
+            active_stage, "FAIL", reason=f"{type(error).__name__}: {error}")
         print(f"production_unit_result=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
         if start_attempted:
             report_startup_diagnostics()
     finally:
         if start_attempted and installed_root is not None:
+            active_stage = "cleanup"
             try:
                 with _timed_ci_stage(Stage.FINAL_CLEANUP) as stage_timer:
                     invoke_lab(installed_root, "down", 45, reporter=stage_timer,
@@ -3028,10 +3103,18 @@ def main() -> int:
                     remove_escape_sentinel(escape_evidence)
                     remove_disposable_workspace()
                     print("production_unit_cleanup=PASS")
+                record_system_unit_stage(
+                    "cleanup", "PASS", reason="all fixed units stopped and exact fixtures removed")
             except BaseException as error:  # noqa: BLE001 - preserve both primary and cleanup failures
+                record_system_unit_stage(
+                    "cleanup", "FAIL", reason=f"{type(error).__name__}: {error}")
                 print(f"production_unit_cleanup=FAIL error={type(error).__name__}: {error}", file=sys.stderr)
                 report_startup_diagnostics()
                 failure = failure or error
+        else:
+            record_system_unit_stage(
+                "cleanup", "NOT RUN", reason="no production unit start was attempted")
+        emit_system_unit_terminal_summary()
     if failure:
         return 1
     print("production_unit_result=PASS")

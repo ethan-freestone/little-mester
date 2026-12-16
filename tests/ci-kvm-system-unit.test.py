@@ -3660,6 +3660,33 @@ class HostedSystemUnitTests(unittest.TestCase):
                     self.assertNotIn("production_unit_cleanup=PASS", stdout.getvalue())
                     self.assertIn("production_unit_cleanup=FAIL", stderr.getvalue())
 
+    def test_terminal_summary_marks_blocked_stages_and_unattempted_cleanup_not_run(self):
+        output = io.StringIO()
+        with (mock.patch.dict(unit.SYSTEM_UNIT_SUMMARY_STAGES, {}, clear=True),
+              contextlib.redirect_stdout(output)):
+            unit.record_system_unit_stage(
+                "preflight", "FAIL", reason="injected preflight refusal", duration_ms=2)
+            unit.record_system_unit_stage(
+                "cleanup", "NOT RUN", reason="no production unit start was attempted")
+            unit.emit_system_unit_terminal_summary()
+
+        terminal = next(line for line in output.getvalue().splitlines()
+                        if line.startswith("production_system_unit_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        statuses = {item["stage"]: item["status"] for item in payload["stages"]}
+        self.assertEqual(payload["outcome"], "FAIL")
+        self.assertEqual(payload["attempted_failures"], ["preflight"])
+        self.assertEqual(statuses["candidate_install"], "NOT RUN")
+        self.assertEqual(statuses["acceptance_checks"], "NOT RUN")
+        self.assertEqual(statuses["cleanup"], "NOT RUN")
+        stages = {item["stage"]: item for item in payload["stages"]}
+        self.assertEqual(
+            stages["candidate_install"]["reason"],
+            "prerequisite did not pass: preflight (FAIL)")
+        self.assertEqual(
+            stages["acceptance_checks"]["reason"],
+            "prerequisite did not pass: workspace_setup (NOT RUN)")
+
     def test_system_assets_are_installed_before_pinned_file_verification(self):
         source = SCRIPT.read_text()
         tree = ast.parse(source)

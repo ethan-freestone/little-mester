@@ -4226,6 +4226,8 @@ class ProfileProcNamespaceEvidenceTests(unittest.TestCase):
             for patcher in patchers:
                 stack.enter_context(patcher)
             PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=1)
+            PROFILE.record_profile_stage(
                 "profile_vm_start", "PASS", reason="fixture", duration_ms=1)
             with (contextlib.redirect_stdout(stdout_capture),
                   contextlib.redirect_stderr(stderr_capture)):
@@ -4555,13 +4557,15 @@ class ProfileObserverRunnerTests(unittest.TestCase):
 
 
 class ProfileMainSummaryAccountingTests(unittest.TestCase):
-    def run_main(self, qualification, *, argv=("ci-kvm-profile.py",)):
+    def run_main(self, qualification, *, argv=("ci-kvm-profile.py",),
+                 profile_started=False, cleanup_side_effect=None,
+                 real_qualification=False):
         stdout = io.StringIO()
         stderr = io.StringIO()
         patchers = (
             mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
             mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile"),
-            mock.patch.object(PROFILE, "PROFILE_STARTED", False),
+            mock.patch.object(PROFILE, "PROFILE_STARTED", profile_started),
             mock.patch.object(PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
             mock.patch.object(PROFILE, "PROFILE_QUALIFICATION_PHASE", "main_summary_fixture"),
             mock.patch.object(PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
@@ -4569,8 +4573,7 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
             mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
             mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILURE_STATUS", None),
             mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0),
-            mock.patch.object(PROFILE, "qualification", side_effect=qualification),
-            mock.patch.object(PROFILE, "cleanup_profile"),
+            mock.patch.object(PROFILE, "cleanup_profile", side_effect=cleanup_side_effect),
             mock.patch.object(PROFILE, "report_profile_startup_diagnostics"),
             mock.patch.object(PROFILE, "write_profile_step_summary"),
             mock.patch.dict(os.environ, {
@@ -4582,21 +4585,48 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for patcher in patchers:
                 stack.enter_context(patcher)
+            if not real_qualification:
+                stack.enter_context(mock.patch.object(
+                    PROFILE, "qualification", side_effect=qualification))
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 result = PROFILE.main()
                 summary = PROFILE.render_profile_step_summary()
             stages = {key: dict(value) for key, value in PROFILE.PROFILE_SUMMARY_STAGES.items()}
             mode = PROFILE.PROFILE_JOB_MODE
-        return result, summary, stages, mode, stderr.getvalue()
+        return result, summary, stages, mode, stderr.getvalue(), stdout.getvalue()
+
+    def test_early_main_preflight_refusal_is_failed_and_cleanup_remains_separate(self):
+        with mock.patch.object(
+                PROFILE, "assert_kvm",
+                side_effect=RuntimeError("injected hosted KVM preflight refusal")):
+            result, summary, stages, mode, _stderr, stdout = self.run_main(
+                None, real_qualification=True)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(mode, "named-profile")
+        self.assertEqual(stages["preflight"]["status"], "FAIL")
+        self.assertEqual(stages["cleanup"]["status"], "NOT RUN")
+        self.assertIn("| Hosted profile preflight | prerequisite | FAIL |", summary)
+        self.assertIn("| Disposable profile cleanup | cleanup | NOT RUN |", summary)
+        terminal = next(line for line in stdout.splitlines()
+                        if line.startswith("profile_acceptance_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        self.assertEqual(payload["outcome"], "FAIL")
+        self.assertEqual(payload["attempted_failures"], ["preflight"])
+        self.assertEqual(
+            next(stage["status"] for stage in payload["stages"]
+                 if stage["stage"] == "cleanup"), "NOT RUN")
 
     def test_main_peer_install_failure_keeps_later_aggregate_stages_not_run(self):
         def fail_during_peer_install():
+            PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=10)
             PROFILE.record_profile_stage(
                 "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
             with PROFILE.profile_acceptance_stage("peer_profile_install", report_timing=False):
                 raise RuntimeError("injected peer install failure")
 
-        result, summary, stages, mode, _stderr = self.run_main(fail_during_peer_install)
+        result, summary, stages, mode, _stderr, stdout = self.run_main(fail_during_peer_install)
 
         self.assertEqual(result, 1)
         self.assertEqual(mode, "named-profile")
@@ -4610,14 +4640,24 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
         self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |", summary)
         self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
                       summary)
+        terminal = next(line for line in stdout.splitlines()
+                        if line.startswith("profile_acceptance_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        statuses = {item["stage"]: item["status"] for item in payload["stages"]}
+        self.assertEqual(payload["outcome"], "FAIL")
+        self.assertEqual(payload["attempted_failures"], ["peer_profile_install"])
+        self.assertEqual(statuses["peer_resource_check"], "NOT RUN")
+        self.assertEqual(statuses["profile_functional"], "NOT RUN")
 
     def test_main_untracked_post_readiness_failure_still_fails_aggregate_functional_stage(self):
         def fail_in_untracked_functional_segment():
             PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=10)
+            PROFILE.record_profile_stage(
                 "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
             raise RuntimeError("injected untracked post-readiness failure")
 
-        result, summary, stages, mode, _stderr = self.run_main(
+        result, summary, stages, mode, _stderr, _stdout = self.run_main(
             fail_in_untracked_functional_segment)
 
         self.assertEqual(result, 1)
@@ -4637,7 +4677,7 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
             with PROFILE.profile_acceptance_stage("workspace_services", report_timing=False):
                 raise RuntimeError("injected workspace-services failure")
 
-        result, summary, stages, mode, _stderr = self.run_main(
+        result, summary, stages, mode, _stderr, _stdout = self.run_main(
             fail_workspace_services,
             argv=("ci-kvm-profile.py", "--workspace-services-only"))
 
@@ -4647,10 +4687,51 @@ class ProfileMainSummaryAccountingTests(unittest.TestCase):
         self.assertNotIn("profile_functional", stages)
         self.assertIn("Functional acceptance: **FAIL**", summary)
         self.assertIn("| Workspace-services functional acceptance | functional | FAIL |", summary)
-        self.assertIn("| Production VM readiness | functional | NOT RUN |", summary)
-        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |", summary)
+        self.assertIn("| Production VM readiness | functional | N/A |", summary)
+        self.assertIn("| Named-profile functional acceptance | functional | N/A |", summary)
         self.assertIn("| Workspace proc observer security acceptance | security | NOT RUN |",
                       summary)
+
+    def test_successful_qualification_with_cleanup_failure_is_not_reported_as_success(self):
+        def qualify():
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
+            PROFILE.record_profile_stage(
+                "profile_functional", "PASS", reason="functional checks passed", duration_ms=30)
+
+        result, _summary, stages, _mode, stderr, stdout = self.run_main(
+            qualify, profile_started=True,
+            cleanup_side_effect=RuntimeError("injected cleanup failure"))
+
+        self.assertEqual(result, 1)
+        self.assertEqual(stages["profile_functional"]["status"], "PASS")
+        self.assertEqual(stages["cleanup"]["status"], "FAIL")
+        self.assertIn("profile_cleanup=FAIL", stderr)
+        terminal = next(line for line in stdout.splitlines()
+                        if line.startswith("profile_acceptance_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        self.assertEqual(payload["outcome"], "FAIL")
+        self.assertEqual(payload["attempted_failures"], ["cleanup"])
+
+    def test_primary_and_cleanup_failures_are_both_preserved(self):
+        def fail_qualification():
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=20)
+            raise RuntimeError("injected primary failure")
+
+        result, _summary, stages, _mode, stderr, stdout = self.run_main(
+            fail_qualification, profile_started=True,
+            cleanup_side_effect=RuntimeError("injected cleanup failure"))
+
+        self.assertEqual(result, 1)
+        self.assertEqual(stages["profile_functional"]["status"], "FAIL")
+        self.assertEqual(stages["cleanup"]["status"], "FAIL")
+        self.assertIn("named_profile_kvm_qualification=FAIL", stderr)
+        self.assertIn("profile_cleanup=FAIL", stderr)
+        terminal = next(line for line in stdout.splitlines()
+                        if line.startswith("profile_acceptance_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        self.assertEqual(payload["attempted_failures"], ["profile_functional", "cleanup"])
 
 
 class ProfileNativeSummaryTests(unittest.TestCase):
@@ -4676,6 +4757,8 @@ class ProfileNativeSummaryTests(unittest.TestCase):
         with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
               mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
             PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=1)
+            PROFILE.record_profile_stage(
                 "profile_vm_start", "PASS", reason="VM ready", duration_ms=1000)
             PROFILE.record_profile_stage(
                 "peer_profile_install", "PASS", reason="peer ready mapping installed",
@@ -4689,6 +4772,29 @@ class ProfileNativeSummaryTests(unittest.TestCase):
         self.assertIn("| Peer profile install | functional | PASS | 0.800s |", rendered)
         self.assertIn("| Initial peer-resource denial check | functional | FAIL | 0.030s |",
                       rendered)
+        self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |",
+                      rendered)
+
+    def test_unreached_profile_functional_acceptance_keeps_not_run_aggregate(self):
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
+            PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=1)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                PROFILE.emit_profile_terminal_summary()
+            rendered = PROFILE.render_profile_step_summary()
+
+        terminal = next(line for line in output.getvalue().splitlines()
+                        if line.startswith("profile_acceptance_summary="))
+        payload = json.loads(terminal.split("=", 1)[1])
+        statuses = {item["stage"]: item["status"] for item in payload["stages"]}
+        self.assertEqual(payload["outcome"], "NOT RUN")
+        self.assertEqual(payload["attempted_failures"], [])
+        self.assertEqual(statuses["workspace_services"], "N/A")
+        self.assertEqual(statuses["profile_vm_start"], "NOT RUN")
+        self.assertEqual(statuses["profile_functional"], "NOT RUN")
+        self.assertIn("Functional acceptance: **NOT RUN**", rendered)
         self.assertIn("| Named-profile functional acceptance | functional | NOT RUN |",
                       rendered)
 
@@ -4718,6 +4824,8 @@ class ProfileNativeSummaryTests(unittest.TestCase):
               mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
               mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_ERROR", ""),
               mock.patch.object(PROFILE, "PROFILE_PROC_SECURITY_DURATION_MS", 0)):
+            PROFILE.record_profile_stage(
+                "workspace_unit", "PASS", reason="workspace unit passed", duration_ms=1)
             PROFILE.record_profile_stage(
                 "profile_functional", "PASS", reason="guest checks passed", duration_ms=1200)
             initial = PROFILE.render_profile_step_summary()
@@ -4806,6 +4914,41 @@ class ProfileNativeSummaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid outcome"):
                 PROFILE._merge_stage_report(report)
 
+            report.write_text(json.dumps({"schema": 1, "stages": [{
+                "stage": "workspace_coherence", "status": "N/A",
+                "category": "functional", "reason": "not attempted", "duration_ms": None,
+            }]}), encoding="utf-8")
+            report.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "invalid outcome"):
+                PROFILE._merge_stage_report(report)
+
+    def test_child_stage_report_merges_only_recorded_child_outcomes(self):
+        with tempfile.TemporaryDirectory(prefix="profile-child-report-") as temporary:
+            runner_temp = pathlib.Path(temporary) / "runner-temp"
+            runner_temp.mkdir(mode=0o700)
+            report = runner_temp / "profile-stage-report.json"
+            with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
+                PROFILE.record_profile_stage(
+                    "preflight", "PASS", reason="parent preflight passed", duration_ms=4)
+
+                # A separate child process has no recorded preflight result;
+                # terminal NOT RUN/N/A fillers must never enter its report.
+                with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
+                    PROFILE.record_profile_stage(
+                        "workspace_coherence", "PASS",
+                        reason="child workspace probe passed", duration_ms=8)
+                    PROFILE._write_stage_report(report)
+
+                child_payload = json.loads(report.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [record["stage"] for record in child_payload["stages"]],
+                    ["workspace_coherence"])
+                PROFILE._merge_stage_report(report)
+                self.assertEqual(
+                    PROFILE.PROFILE_SUMMARY_STAGES["preflight"]["status"], "PASS")
+                self.assertEqual(
+                    PROFILE.PROFILE_SUMMARY_STAGES["workspace_coherence"]["status"], "PASS")
+
     def test_always_run_cleanup_appends_compact_outcome_after_main_summary(self):
         with tempfile.TemporaryDirectory(prefix="profile-summary-retry-") as raw:
             root = pathlib.Path(raw)
@@ -4883,7 +5026,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
                         "content_truncated": False, "guest_open_elapsed_ns": 1,
                     }
                     return json.dumps(evidence, separators=(",", ":")).encode("ascii")
-                if "target='/workspace/.profile-guest-fixture'" in source:
+                if "path='/workspace/.profile-guest-fixture'" in source:
                     guest_output = workspace / ".profile-guest-fixture"
                     guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
                     guest_output.chmod(0o600)
@@ -4891,10 +5034,13 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
             with (mock.patch.object(PROFILE, "profile_guest_exec",
                                     side_effect=capture_workspace_write),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_no_sync"),
                   mock.patch.object(PROFILE, "verify_profile_workspace_secondary_gid"),
                   mock.patch.object(PROFILE, "verify_profile_workspace_immediate_coherence")):
                 PROFILE.verify_profile_workspace(instance, workspace, expected)
-            self.assertGreaterEqual(len(captured), 3)
+            # The fixture write and its independent pre-mutation guest identity
+            # observation both use fixed Python workspace commands.
+            self.assertEqual(len(captured), 2)
             for index, command in enumerate(captured):
                 self.assertLessEqual(len(command.encode("utf-8")),
                                      PROFILE.PROFILE_GUEST_EXEC_COMMAND_LIMIT)
@@ -4937,6 +5083,188 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
                 PROFILE.verify_profile_workspace_readback(instance, path, expected)
             self.assertEqual(len(captured), 1)
             self._compile_command(captured.pop(), "workspace-fixture-readback")
+
+    def test_named_profile_adapter_uses_shared_bidirectional_no_sync_probe(self):
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-no-sync-") as temporary:
+            workspace = pathlib.Path(temporary)
+            instance = SimpleNamespace(owner_uid=os.getuid(), name="ci-profile")
+            phases = []
+
+            def run_profile_workspace(current, command, *, phase):
+                self.assertIs(current, instance)
+                phases.append(phase)
+                argv = shlex.split(command)
+                self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+                source = argv[3]
+                self.assertNotIn("os.fsync", source)
+                match = re.search(r"path='/workspace/([^']+)'", source)
+                self.assertIsNotNone(match)
+                target = workspace / match.group(1)
+                source = source.replace(match.group(0), f"path={str(target)!r}")
+                source = source.replace("st.st_uid!=1000", f"st.st_uid!={os.getuid()}")
+                source = source.replace("st.st_gid!=1000", f"st.st_gid!={os.getgid()}")
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", source], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+            with (mock.patch.object(PROFILE, "profile_workspace_exec",
+                                    side_effect=run_profile_workspace),
+                  mock.patch.object(PROFILE.SYSTEM_ACCEPTANCE.os, "fsync",
+                                    side_effect=AssertionError("no-sync probe called fsync"))):
+                PROFILE.verify_profile_workspace_no_sync(instance, workspace)
+
+            self.assertEqual(phases, [
+                "profile_workspace_no_sync_host_observation",
+                "profile_workspace_no_sync_guest_observation",
+            ])
+            self.assertEqual(list(workspace.iterdir()), [])
+
+        persistence_source = PROFILE.SYSTEM_ACCEPTANCE.GUEST_PERSISTENCE_MARKER_SCRIPT
+        self.assertIn("os.fsync(marker_fd)", persistence_source)
+        self.assertIn("os.fsync(state_fd)", persistence_source)
+        shared_writer = PROFILE.SYSTEM_ACCEPTANCE.guest_workspace_write_close_command(
+            ".profile-guest-fixture", "guest-workspace-test-token")
+        self.assertNotIn("os.fsync", shared_writer)
+
+    def test_real_workspace_coherence_keeps_host_and_guest_identities_view_local(self):
+        def exercise(identity_replacement=None):
+            with tempfile.TemporaryDirectory(prefix="profile-view-local-identity-") as temporary:
+                workspace = pathlib.Path(temporary)
+                host_file = workspace / ".profile-host-fixture"
+                instance = SimpleNamespace(owner_uid=os.getuid(), name="ci-profile")
+                owner_gid = PROFILE.pwd.getpwuid(instance.owner_uid).pw_gid
+                expected = "view-local-identity"
+                expected_bytes = expected.encode("ascii")
+                fd = os.open(host_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.fchown(fd, -1, owner_gid)
+                    os.write(fd, expected_bytes)
+                finally:
+                    os.close(fd)
+
+                real_host_file_evidence = PROFILE.profile_workspace_host_file_evidence
+                real_host_directory_evidence = PROFILE.profile_workspace_host_directory_evidence
+                initial_host = real_host_file_evidence(host_file)
+                initial_host_identity = (initial_host["device"], initial_host["inode"])
+
+                def make_guest_evidence(leaf):
+                    host = real_host_file_evidence(workspace / leaf)
+                    return {
+                        **host,
+                        "device": host["device"] + 1_000_000_000,
+                        "inode": host["inode"] + 1_000_000_000,
+                        "uid": 1000, "gid": 1000,
+                        "guest_open_elapsed_ns": 1,
+                    }
+
+                initial_guest = make_guest_evidence(host_file.name)
+                initial_guest_identity = (
+                    initial_guest["device"], initial_guest["inode"])
+                self.assertNotEqual(initial_host_identity[0], initial_guest_identity[0])
+                PROFILE.profile_workspace_require_file_security(
+                    "test-initial-view-local-identity", initial_host, initial_guest,
+                    owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600)
+                self.assertEqual(
+                    base64.b64decode(initial_host["content_b64"], validate=True), expected_bytes)
+                self.assertEqual(
+                    base64.b64decode(initial_guest["content_b64"], validate=True), expected_bytes)
+
+                host_replaced = False
+                guest_replaced = False
+
+                def observe_host_file(path):
+                    nonlocal host_replaced
+                    evidence = real_host_file_evidence(path)
+                    if (identity_replacement == "host" and path == host_file
+                            and not host_replaced):
+                        evidence["inode"] += 1
+                        host_replaced = True
+                    return evidence
+
+                def observe_guest_file(_instance, leaf, *, phase):
+                    nonlocal guest_replaced
+                    evidence = make_guest_evidence(leaf)
+                    if (identity_replacement == "guest" and leaf == host_file.name
+                            and not guest_replaced):
+                        evidence["inode"] += 1
+                        guest_replaced = True
+                    return evidence
+
+                def execute_guest_fixture(_instance, command, *, phase):
+                    argv = shlex.split(command)
+                    self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+                    source = argv[3].replace("/workspace/", f"{workspace}/")
+                    source = source.replace("st.st_uid!=1000", f"st.st_uid!={os.getuid()}")
+                    source = source.replace("st.st_gid!=1000", f"st.st_gid!={os.getgid()}")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", source], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3, check=False)
+                    if result.returncode:
+                        raise RuntimeError(result.stderr.decode(errors="replace"))
+                    return result.stdout
+
+                def guest_directory(_instance, *, phase):
+                    return real_host_directory_evidence(workspace)
+
+                output = io.StringIO()
+                with (mock.patch.object(PROFILE, "profile_workspace_host_file_evidence",
+                                        side_effect=observe_host_file),
+                      mock.patch.object(PROFILE, "profile_workspace_guest_file_evidence",
+                                        side_effect=observe_guest_file),
+                      mock.patch.object(PROFILE, "profile_workspace_guest_directory_evidence",
+                                        side_effect=guest_directory),
+                      mock.patch.object(PROFILE, "profile_workspace_exec",
+                                        side_effect=execute_guest_fixture),
+                      contextlib.redirect_stdout(output)):
+                    if identity_replacement is None:
+                        PROFILE.verify_profile_workspace_immediate_coherence(
+                            instance, workspace, host_file, initial_host_identity,
+                            initial_guest_identity, expected)
+                    else:
+                        with self.assertRaises(PROFILE.ProfileWorkspaceCoherenceError):
+                            PROFILE.verify_profile_workspace_immediate_coherence(
+                                instance, workspace, host_file, initial_host_identity,
+                                initial_guest_identity, expected)
+
+                records = [
+                    json.loads(line.split("=", 1)[1])
+                    for line in output.getvalue().splitlines()
+                    if line.startswith("profile_workspace_coherence_evidence=")]
+                self.assertTrue(records)
+                if identity_replacement is None:
+                    self.assertTrue(all(record["result"] == "PASS" for record in records))
+                    first = records[0]
+                    self.assertNotEqual(
+                        first["host"]["device"], first["guest"]["device"])
+                else:
+                    self.assertEqual(records[0]["result"], "FAIL")
+                    self.assertEqual(
+                        records[0]["operation"], "host-append-then-new-guest-open")
+
+        exercise()
+        exercise("host")
+        exercise("guest")
+
+    def test_tui_runs_when_disk_persistence_fixture_setup_fails(self):
+        output = io.StringIO()
+        with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
+              mock.patch.object(PROFILE, "profile_guest_exec",
+                                side_effect=RuntimeError("injected persistence failure")) as guest,
+              mock.patch.object(PROFILE, "pty_tui") as tui,
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+            marker, value, created, failure = PROFILE.qualify_profile_tui_independently(
+                SimpleNamespace(name="ci-profile"), {"PATH": "/usr/bin"})
+            tui_status = PROFILE.PROFILE_SUMMARY_STAGES["interactive_tui"]["status"]
+
+        self.assertTrue(marker.startswith(".lm-system-accept-"))
+        self.assertTrue(value.startswith("profile-disk-"))
+        self.assertFalse(created)
+        self.assertIn("guest disk-persistence fixture failed", failure)
+        guest.assert_called_once()
+        tui.assert_called_once()
+        self.assertEqual(tui_status, "PASS")
+        self.assertIn("continuing independent TUI/lifecycle checks", output.getvalue())
 
     def test_workspace_security_mismatches_are_not_coherence_failures(self):
         host = {"regular": True, "uid": 100, "gid": 202, "mode": 0o600}
@@ -5112,6 +5440,23 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
 
 class ProfileGuestExecOpenSshTests(unittest.TestCase):
+    def test_tui_qualification_requires_the_exit_dialog_marker_and_confirms_it(self):
+        with tempfile.TemporaryDirectory(prefix="profile-tui-state-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            fake_lab.write_text(
+                "#!/usr/bin/python3\n"
+                "import os,tty\n"
+                "tty.setraw(0)\n"
+                "os.write(1,b'prerequisite-output-'*20)\n"
+                "if os.read(0,1)!=b'\\x03': raise SystemExit(91)\n"
+                "os.write(1,b'\\r\\nClose Little Mester?\\r\\n')\n"
+                "if os.read(0,1)!=b'y': raise SystemExit(92)\n",
+                encoding="ascii")
+            fake_lab.chmod(0o755)
+            with mock.patch.object(PROFILE, "REPO", root):
+                PROFILE.pty_tui({"PATH": "/usr/bin"}, timeout=5)
+
     def test_interactive_qualification_does_not_modify_guest_shell_init(self):
         instance = SimpleNamespace(name="ci-profile")
         result = {"session_established": True, "input_delivered": True,
@@ -5131,9 +5476,11 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
         start = source.index('with profile_acceptance_stage("profile_vm_start"')
         noninteractive = source.index("qualify_profile_noninteractive_guest_exec(")
         interactive = source.index("qualify_profile_interactive_ssh(")
-        tui = source.index("pty_tui(env, reporter=tui_timer)")
+        tui = source.index("qualify_profile_tui_independently(instance, env)")
         forced_stop = source.index("Stage.PROFILE_FORCED_PROCESS_STOP", tui)
         end = source.index('workspace_service_evidence =', interactive)
+        self.assertIn("pty_tui(env, reporter=tui_timer)",
+                      inspect.getsource(PROFILE.qualify_profile_tui_independently))
         self.assertLess(start, interactive)
         self.assertLess(noninteractive, interactive)
         self.assertLess(tui, forced_stop)

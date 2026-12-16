@@ -264,8 +264,13 @@ CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
 CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
 
 PROFILE_SUMMARY_STAGE_SPECS = {
+    "preflight": ("Hosted profile preflight", "prerequisite", Stage.PROFILE_PREFLIGHT),
     "candidate_install": ("Candidate install", "prerequisite", Stage.PROFILE_CANDIDATE_INSTALL),
     "host_enrollment": ("Host enrollment", "prerequisite", Stage.PROFILE_HOST_ENROLLMENT),
+    "profile_signature": ("Profile-control signature", "prerequisite", Stage.PROFILE_SIGNATURE),
+    "profile_control_install": ("Profile-control install", "prerequisite",
+                                Stage.PROFILE_CONTROL_INSTALL),
+    "profile_install": ("Primary profile install", "prerequisite", Stage.PROFILE_INSTALL),
     "workspace_unit": ("Workspace unit and socket checks", "functional",
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
     "profile_vm_start": ("Production VM readiness", "functional",
@@ -289,6 +294,30 @@ PROFILE_SUMMARY_STAGE_SPECS = {
     "proc_security": ("Workspace proc observer security acceptance", "security",
                       Stage.PROFILE_WORKSPACE_PROC_SECURITY),
     "cleanup": ("Disposable profile cleanup", "cleanup", Stage.PROFILE_FINAL_CLEANUP),
+}
+PROFILE_SUMMARY_STAGE_ORDER = tuple(PROFILE_SUMMARY_STAGE_SPECS)
+PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
+    "candidate_install": ("preflight",),
+    "host_enrollment": ("candidate_install",),
+    "profile_signature": ("host_enrollment",),
+    "profile_control_install": ("profile_signature",),
+    "profile_install": ("profile_control_install",),
+    "workspace_unit": ("profile_install",),
+    "profile_vm_start": ("workspace_unit",),
+    "noninteractive_guest_exec": ("profile_vm_start",),
+    "interactive_ssh": ("profile_vm_start",),
+    "interactive_tui": ("profile_vm_start",),
+    "workspace_coherence": ("profile_vm_start",),
+    "workspace_persistence": ("profile_vm_start",),
+    "peer_profile_install": ("profile_vm_start",),
+    "peer_resource_check": ("peer_profile_install",),
+    "workspace_services": ("workspace_unit",),
+    "proc_security": ("workspace_unit",),
+    "profile_functional": (
+        "profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
+        "interactive_tui", "workspace_coherence", "workspace_persistence",
+        "peer_resource_check",
+    ),
 }
 PROFILE_SUMMARY_REPORT_LIMIT = 16 * 1024
 # Each lane performs five accepted workspace descriptor observations and two
@@ -483,30 +512,54 @@ def finalize_proc_security(lane: str) -> bool:
     return True
 
 
+def _profile_summary_not_applicable() -> dict[str, str]:
+    not_applicable = {}
+    if PROFILE_JOB_MODE == "workspace-services-only":
+        for key in ("profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
+                    "interactive_tui", "workspace_coherence", "workspace_persistence",
+                    "peer_profile_install", "peer_resource_check", "profile_functional"):
+            not_applicable[key] = "workspace-services-only lane"
+    else:
+        not_applicable["workspace_services"] = "named-profile integration lane"
+    return not_applicable
+
+
+def profile_terminal_outcomes() -> list[dict[str, object]]:
+    return STAGE_REPORTING.terminal_stage_outcomes(
+        PROFILE_SUMMARY_STAGES, PROFILE_SUMMARY_STAGE_ORDER,
+        dependencies=PROFILE_SUMMARY_STAGE_DEPENDENCIES,
+        not_applicable=_profile_summary_not_applicable())
+
+
+def emit_profile_terminal_summary() -> None:
+    try:
+        STAGE_REPORTING.emit_stage_outcome_summary(
+            "profile_acceptance_summary", PROFILE_SUMMARY_STAGES,
+            PROFILE_SUMMARY_STAGE_ORDER,
+            dependencies=PROFILE_SUMMARY_STAGE_DEPENDENCIES,
+            not_applicable=_profile_summary_not_applicable())
+    except (OSError, ValueError) as error:
+        print(f"profile_terminal_summary=unavailable ({type(error).__name__})",
+              file=sys.stderr, flush=True)
+
+
 def _summary_status(stage: str) -> tuple[str, str, int | None]:
-    record = PROFILE_SUMMARY_STAGES.get(stage)
-    if record is not None:
-        return (str(record["status"]), str(record["reason"]),
-                record.get("duration_ms") if type(record.get("duration_ms")) is int else None)
-    if stage == "workspace_services" and PROFILE_JOB_MODE != "workspace-services-only":
-        return "NOT RUN", "named-profile integration lane", None
-    if stage in ("profile_vm_start", "profile_functional") \
-            and PROFILE_JOB_MODE == "workspace-services-only":
-        return "NOT RUN", "workspace-services-only lane", None
-    if stage in ("workspace_coherence", "workspace_persistence") \
-            and PROFILE_JOB_MODE == "workspace-services-only":
-        return "NOT RUN", "workspace-services-only lane", None
-    if stage in ("noninteractive_guest_exec", "interactive_ssh", "interactive_tui") \
-            and PROFILE_JOB_MODE == "workspace-services-only":
-        return "NOT RUN", "workspace-services-only lane", None
-    return "NOT RUN", "stage not reached", None
+    if stage not in PROFILE_SUMMARY_STAGE_SPECS:
+        raise ValueError("profile acceptance stage is not registered")
+    outcomes = profile_terminal_outcomes()
+    record = next(item for item in outcomes if item["stage"] == stage)
+    return (str(record["status"]), str(record["reason"]),
+            record.get("duration_ms") if type(record.get("duration_ms")) is int else None)
 
 
 def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
     """Return the earliest reached mandatory functional failure, if any."""
-    reached = (("workspace_unit", "workspace_services")
+    reached = (("preflight", "candidate_install", "host_enrollment", "profile_signature",
+                "profile_control_install", "profile_install", "workspace_unit", "workspace_services")
                if PROFILE_JOB_MODE == "workspace-services-only" else
-               ("workspace_unit", "profile_vm_start", "noninteractive_guest_exec",
+               ("preflight", "candidate_install", "host_enrollment", "profile_signature",
+                "profile_control_install", "profile_install", "workspace_unit",
+                "profile_vm_start", "noninteractive_guest_exec",
                 "interactive_ssh", "interactive_tui",
                 "workspace_coherence", "workspace_persistence", "peer_profile_install",
                 "peer_resource_check",
@@ -522,10 +575,11 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
 
 def _functional_summary_status(stage: str) -> tuple[str, str, int | None]:
     """Promote reached mandatory functional failures without marking later work run."""
+    failure = _mandatory_functional_failure()
+    if failure is not None:
+        return failure
     status = _summary_status(stage)
-    if status[0] != "NOT RUN":
-        return status
-    return _mandatory_functional_failure() or status
+    return status
 
 
 def _profile_unit_role(unit: object) -> str | None:
@@ -658,11 +712,19 @@ def validate_stage_report_path(value: str | None) -> pathlib.Path | None:
 def _write_stage_report(path: pathlib.Path | None) -> None:
     if path is None:
         return
+    # A child may merge into a parent summary. Terminal rendering synthesizes
+    # NOT RUN/N/A for every stage in the lane, including stages owned by the
+    # parent, so the handoff must contain only outcomes actually recorded here.
+    outcomes = [PROFILE_SUMMARY_STAGES[key]
+                for key in PROFILE_SUMMARY_STAGE_ORDER
+                if key in PROFILE_SUMMARY_STAGES]
     data = {
         "schema": 1,
-        "stages": [PROFILE_SUMMARY_STAGES[key]
-                   for key in PROFILE_SUMMARY_STAGE_SPECS
-                   if key in PROFILE_SUMMARY_STAGES],
+        "stages": [
+            {**record,
+             "category": PROFILE_SUMMARY_STAGE_SPECS[record["stage"]][1]}
+            for record in outcomes
+        ],
     }
     payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(payload) > PROFILE_SUMMARY_REPORT_LIMIT:
@@ -1158,30 +1220,33 @@ def _terminate_profile_interactive_ssh(pid: int) -> int | None:
     except ProcessLookupError:
         pass
     deadline = time.monotonic() + 1.0
-    child_status = None
-    child_reaped = False
     while time.monotonic() < deadline:
         try:
-            waited, status = os.waitpid(pid, os.WNOHANG)
+            status = os.waitid(
+                os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            child_reaped = True
-            break
-        if waited == pid:
-            child_status = status
-            child_reaped = True
+            # Without the unreaped direct child as an identity anchor, the
+            # process-group number may already have been reused.
+            return None
+        if status is not None and status.si_pid == pid:
             break
         time.sleep(0.05)
+    # Keep the direct child unreaped through the group KILL so its PID/PGID
+    # cannot be recycled while ordinary same-group descendants are cleaned up.
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    if child_reaped:
-        return child_status
-    try:
-        _waited, status = os.waitpid(pid, 0)
-        return status
-    except ChildProcessError:
-        return None
+    reap_deadline = time.monotonic() + 1.0
+    while time.monotonic() < reap_deadline:
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if waited == pid:
+            return status
+        time.sleep(0.02)
+    return None
 
 
 def _public_profile_guest_exec(instance, command: str, *, timeout: int) -> bytes:
@@ -1248,6 +1313,7 @@ def profile_guest_exec(instance, command: str, *, phase: str,
 
 def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
     """Exercise the public TUI route without submitting a prompt or making a model call."""
+    exit_dialog_marker = b"Close Little Mester?"
     pid, master = pty.fork()
     if pid == 0:
         os.execve(str(REPO / "lab"),
@@ -1258,6 +1324,9 @@ def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
     interrupt_at = started + 8
     next_progress = started + 10
     interrupted = False
+    exit_dialog_observed = False
+    exit_confirmed = False
+    marker_tail = bytearray()
     status = None
     try:
         while time.monotonic() < deadline:
@@ -1271,7 +1340,14 @@ def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
                     output.extend(chunk)
                     if len(output) > 32768:
                         del output[:-16384]
-            if not interrupted and (time.monotonic() >= interrupt_at or len(output) >= 256):
+                    marker_input = bytes(marker_tail) + chunk
+                    if exit_dialog_marker in marker_input and not exit_dialog_observed:
+                        exit_dialog_observed = True
+                        os.write(master, b"y")
+                        exit_confirmed = True
+                    marker_tail[:] = marker_input[-(len(exit_dialog_marker) - 1):]
+            if (not interrupted and not exit_dialog_observed
+                    and (time.monotonic() >= interrupt_at or len(output) >= 256)):
                 os.write(master, b"\x03")
                 interrupted = True
             waited, raw_status = os.waitpid(pid, os.WNOHANG)
@@ -1282,24 +1358,62 @@ def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
             if reporter is not None and now >= next_progress:
                 reporter.progress(Stage.PROFILE_TUI,
                                   elapsed_ms=round((time.monotonic()-started)*1000),
-                                  bytes_received=len(output), interrupted=interrupted)
+                                  bytes_received=len(output), interrupted=interrupted,
+                                  exit_dialog_observed=exit_dialog_observed)
                 next_progress = now + 10
         if status is None:
-            os.killpg(pid, signal.SIGTERM)
-            try:
-                _, status = os.waitpid(pid, 0)
-            except ChildProcessError:
-                status = None
             raise RuntimeError("public profile TUI route did not exit after Ctrl+C")
         exit_code = os.waitstatus_to_exitcode(status)
         require(exit_code in (0, 130), f"profile TUI returned unexpected SSH status {exit_code}")
-        require(interrupted and len(output) >= 32,
-                "profile TUI did not produce an interactive terminal session")
+        require(interrupted and exit_dialog_observed and exit_confirmed,
+                "profile TUI did not render and accept the unique exit-confirmation state")
     finally:
+        if status is None:
+            _terminate_profile_interactive_ssh(pid)
         try:
             os.close(master)
         except OSError:
             pass
+
+
+def qualify_profile_tui_independently(instance, env: dict[str, str]
+                                      ) -> tuple[str, str, bool, str | None]:
+    """Attempt disk persistence setup and TUI independently after VM readiness."""
+    marker = f".lm-system-accept-{uuid.uuid4().hex}"
+    value = "profile-disk-" + uuid.uuid4().hex
+    persistence_failure = None
+    try:
+        profile_guest_exec(
+            instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                "create", marker, value),
+            phase="profile_guest_persistence_create")
+    except Exception as error:  # noqa: BLE001 - do not suppress the independent TUI check
+        persistence_failure = (
+            f"guest disk-persistence fixture failed ({type(error).__name__})")
+        print("profile_disk_persistence_fixture=FAIL error="
+              f"{type(error).__name__}; continuing independent TUI/lifecycle checks",
+              file=sys.stderr, flush=True)
+
+    tui_started = time.monotonic()
+    tui_timer = STAGE_REPORTING.StageTimer()
+    try:
+        with tui_timer.timed_stage(Stage.PROFILE_TUI):
+            pty_tui(env, reporter=tui_timer)
+    except Exception as error:  # noqa: BLE001 - continue lifecycle after TUI failure
+        record_profile_stage(
+            "interactive_tui", "FAIL",
+            reason=f"{type(error).__name__}: {error}",
+            duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
+        print("profile_tui=FAIL public_tty_route=not-qualified model_calls=0",
+              file=sys.stderr, flush=True)
+    else:
+        record_profile_stage(
+            "interactive_tui", "PASS",
+            reason="public terminal route rendered and confirmed the unique exit dialog without a model call",
+            duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
+        print("profile_tui=PASS public_tty_route=true "
+              "unique_exit_dialog=observed_and_confirmed model_calls=0", flush=True)
+    return marker, value, persistence_failure is None, persistence_failure
 
 
 def verify_profile_network(instance) -> None:
@@ -1465,6 +1579,34 @@ def profile_workspace_exec(instance, command: str, *, phase: str) -> bytes:
     return raw
 
 
+def profile_workspace_no_sync_guest_exec(instance, command: str, *, operation: str) -> None:
+    """Adapt the shared fixed no-sync commands to the named-profile route."""
+    phases = {
+        "verify_workspace_host_write_close_without_sync":
+            "profile_workspace_no_sync_host_observation",
+        "verify_workspace_guest_write_close_without_sync":
+            "profile_workspace_no_sync_guest_observation",
+    }
+    phase = phases.get(operation)
+    if phase is None:
+        raise ValueError("shared workspace no-sync operation is not registered")
+    profile_workspace_exec(instance, command, phase=phase)
+
+
+def verify_profile_workspace_no_sync(instance, workspace: pathlib.Path) -> None:
+    """Run both no-fsync directions through the common probe and profile executor."""
+    try:
+        SYSTEM_ACCEPTANCE.workspace_immediate_no_sync_probe(
+            workspace, owner_uid=instance.owner_uid,
+            owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+            guest_exec=profile_workspace_no_sync_guest_exec,
+            guest_context=instance)
+    except SYSTEM_ACCEPTANCE.WorkspaceNoSyncSecurityError as error:
+        raise ProfileWorkspaceSecurityError(str(error)) from error
+    except SYSTEM_ACCEPTANCE.AcceptanceError as error:
+        raise ProfileWorkspaceCoherenceError(str(error)) from error
+
+
 def profile_workspace_require_file_security(
         operation: str, host: dict[str, object], guest: dict[str, object] | None, *,
         owner_uid: int, owner_gid: int, mode: int,
@@ -1504,6 +1646,7 @@ def profile_workspace_emit_coherence_evidence(operation: str, host: object, gues
                                                initiator_to_cross_view_observation_ns: int) -> None:
     record = {
         "operation": operation, "result": "PASS" if passed else "FAIL",
+        "sync_before_observation": "not_requested",
         "initiator_to_cross_view_observation_ns": max(
             0, initiator_to_cross_view_observation_ns),
         "host": host, "guest": guest,
@@ -1571,7 +1714,6 @@ def verify_profile_workspace_immediate_coherence(
             if count <= 0:
                 raise RuntimeError("host workspace append made no progress")
             view = view[count:]
-        os.fsync(host_fd)
     finally:
         os.close(host_fd)
     host = profile_workspace_host_file_evidence(host_file)
@@ -1611,7 +1753,6 @@ def verify_profile_workspace_immediate_coherence(
         "  count=os.write(fd,view)\n"
         "  if count<=0: raise OSError('append made no progress')\n"
         "  view=view[count:]\n"
-        " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
     )
     profile_workspace_exec(
@@ -1716,7 +1857,6 @@ def verify_profile_workspace_immediate_coherence(
     try:
         os.fchown(host_fd, -1, pwd.getpwuid(instance.owner_uid).pw_gid)
         os.write(host_fd, b"host-entry")
-        os.fsync(host_fd)
     finally:
         os.close(host_fd)
     host_info = profile_workspace_host_file_evidence(host_path)
@@ -1865,8 +2005,8 @@ def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -
 def _verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_fixture"
+    verify_profile_workspace_no_sync(instance, workspace)
     host_input = workspace / ".profile-host-fixture"
-    host_started = time.monotonic_ns()
     host_fd = os.open(host_input, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                       | getattr(os, "O_NOFOLLOW", 0)
                       | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -1879,63 +2019,33 @@ def _verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) 
             if written <= 0:
                 raise RuntimeError("host workspace fixture write made no progress")
             view = view[written:]
-        os.fsync(host_fd)
     finally:
         os.close(host_fd)
     host_evidence = profile_workspace_host_file_evidence(host_input)
     guest_evidence = profile_workspace_guest_file_evidence(
-        instance, host_input.name, phase="profile_guest_workspace_host_create_read")
+        instance, host_input.name, phase="profile_guest_workspace_identity_baseline")
     profile_workspace_require_file_security(
-        "host-create-then-new-guest-open", host_evidence, guest_evidence,
+        "host-append-fixture", host_evidence, guest_evidence,
         owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
         mode=0o600)
+    initial_bytes = expected.encode("ascii")
+    passed = (
+        not host_evidence["content_truncated"]
+        and not guest_evidence["content_truncated"]
+        and base64.b64decode(host_evidence["content_b64"], validate=True) == initial_bytes
+        and base64.b64decode(guest_evidence["content_b64"], validate=True) == initial_bytes
+        and host_evidence["size"] == guest_evidence["size"] == len(initial_bytes))
+    profile_workspace_emit_coherence_evidence(
+        "host-write-close-new-guest-open", host_evidence, guest_evidence,
+        passed=passed, initiator_to_cross_view_observation_ns=0)
     host_identity = (host_evidence["device"], host_evidence["inode"])
     guest_identity = (guest_evidence["device"], guest_evidence["inode"])
-    initial_bytes = expected.encode("ascii")
-    profile_workspace_emit_coherence_evidence(
-        "host-create-then-new-guest-open", host_evidence, guest_evidence,
-        passed=(not host_evidence["content_truncated"]
-                and not guest_evidence["content_truncated"]
-                and base64.b64decode(host_evidence["content_b64"], validate=True) == initial_bytes
-                and base64.b64decode(guest_evidence["content_b64"], validate=True) == initial_bytes
-                and host_evidence["size"] == guest_evidence["size"] == len(initial_bytes)),
-        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
     guest_output = ".profile-guest-fixture"
-    script = (
-        "import os\n"
-        f"target='/workspace/{guest_output}'\n"
-        "fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
-        f"data={('guest-workspace-' + expected)!r}.encode('ascii')\n"
-        "try:\n"
-        " view=memoryview(data)\n"
-        " while view:\n"
-        "  count=os.write(fd,view)\n"
-        "  if count<=0: raise OSError('workspace write made no progress')\n"
-        "  view=view[count:]\n"
-        " os.fsync(fd)\n"
-        "finally: os.close(fd)\n"
-    )
-    guest_started = time.monotonic_ns()
     profile_workspace_exec(
-        instance, f"python3 -I -c {shlex.quote(script)}",
+        instance, SYSTEM_ACCEPTANCE.guest_workspace_write_close_command(
+            guest_output, "guest-workspace-" + expected),
         phase="profile_guest_workspace_write")
     written = workspace / guest_output
-    host_written = profile_workspace_host_file_evidence(written)
-    guest_written = profile_workspace_guest_file_evidence(
-        instance, guest_output, phase="profile_guest_workspace_create_readback")
-    output_bytes = ("guest-workspace-" + expected).encode("ascii")
-    profile_workspace_require_file_security(
-        "guest-create-then-new-host-open", host_written, guest_written,
-        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
-        mode=0o600)
-    profile_workspace_emit_coherence_evidence(
-        "guest-create-then-new-host-open", host_written, guest_written,
-        passed=(not host_written["content_truncated"]
-                and not guest_written["content_truncated"]
-                and base64.b64decode(host_written["content_b64"], validate=True) == output_bytes
-                and base64.b64decode(guest_written["content_b64"], validate=True) == output_bytes
-                and host_written["size"] == guest_written["size"] == len(output_bytes)),
-        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
     verify_profile_workspace_immediate_coherence(
         instance, workspace, host_input, host_identity, guest_identity, expected)
     return written
@@ -1979,7 +2089,6 @@ def profile_workspace_secondary_gid_script(expected: str, guest_gid: int) -> str
         "  count=os.write(fd,view)\n"
         "  if count<=0: raise OSError('secondary-GID write made no progress')\n"
         "  view=view[count:]\n"
-        " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
         "os.rename(source,root+'/renamed')\n"
         "fd=os.open(root+'/guest',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
@@ -1990,7 +2099,6 @@ def profile_workspace_secondary_gid_script(expected: str, guest_gid: int) -> str
         "  count=os.write(fd,view)\n"
         "  if count<=0: raise OSError('secondary-GID create made no progress')\n"
         "  view=view[count:]\n"
-        " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
     )
 
@@ -2042,7 +2150,6 @@ def _verify_profile_workspace_secondary_gid(
             if count <= 0:
                 raise RuntimeError("secondary-GID fixture write made no progress")
             view = view[count:]
-        os.fsync(fd)
     finally:
         os.close(fd)
     host_before = profile_workspace_host_file_evidence(source)
@@ -2097,7 +2204,6 @@ def _verify_profile_workspace_secondary_gid(
             raise ProfileWorkspaceSecurityError(
                 "secondary-GID host edit target has unsafe identity or mode")
         os.write(fd, b"-host-edit")
-        os.fsync(fd)
     finally:
         os.close(fd)
     verify_profile_workspace_secondary_gid_readback(instance, workspace, expected)
@@ -5855,6 +5961,8 @@ def qualification(*, service_only: bool = False) -> None:
     global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
     global PROFILE_JOB_MODE
     PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
+    preflight_started = time.monotonic()
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_PREFLIGHT.value
     if not service_only:
         assert_kvm()
     sha = os.environ.get("GITHUB_SHA", "")
@@ -5909,6 +6017,9 @@ def qualification(*, service_only: bool = False) -> None:
         else:
             raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
 
+    record_profile_stage(
+        "preflight", "PASS", reason="hosted runner, candidate identity, and disposable targets verified",
+        duration_ms=max(0, round((time.monotonic() - preflight_started) * 1000)))
     capture_profile_journal_cursor()
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CANDIDATE_INSTALL.value
     candidate_timer = STAGE_REPORTING.StageTimer()
@@ -6091,22 +6202,24 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="lm-profile-signing-",
                                      dir=os.environ.get("RUNNER_TEMP")) as raw_temp:
         temp = pathlib.Path(raw_temp)
-        with STAGE_REPORTING.StageTimer().timed_stage(Stage.PROFILE_SIGNATURE):
-            _, public_key, bundle, signature = create_signed_bundle(sha, temp)
+        with profile_acceptance_stage("profile_signature", report_timing=False):
+            with STAGE_REPORTING.StageTimer().timed_stage(Stage.PROFILE_SIGNATURE):
+                _, public_key, bundle, signature = create_signed_bundle(sha, temp)
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CONTROL_INSTALL.value
         control_timer = STAGE_REPORTING.StageTimer()
-        with control_timer.timed_stage(Stage.PROFILE_CONTROL_INSTALL):
-            run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
-                 "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15,
-                reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
-                capture_diagnostics=True)
-            run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
-                 str(candidate / "tools/vm-system-install"), "--install-profile-control",
-                 "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
-                reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
-                capture_diagnostics=True)
-            SINGLETON_CI.verify_profile_control_assets(sha)
-            assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+        with profile_acceptance_stage("profile_control_install", report_timing=False):
+            with control_timer.timed_stage(Stage.PROFILE_CONTROL_INSTALL):
+                run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "root",
+                     "-m", "0644", str(public_key), str(TRUST_KEY)], timeout=15,
+                    reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
+                    capture_diagnostics=True)
+                run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I",
+                     str(candidate / "tools/vm-system-install"), "--install-profile-control",
+                     "--bundle", str(bundle), "--signature", str(signature)], timeout=90,
+                    reporter=control_timer, stage=Stage.PROFILE_CONTROL_INSTALL, progress_interval=15,
+                    capture_diagnostics=True)
+                SINGLETON_CI.verify_profile_control_assets(sha)
+                assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
         print("profile_control_signature=PASS signature=ephemeral-ed25519 key=runner-only", flush=True)
         print("profile_control_singleton_provisioner=ABSENT selected_runtime_only=true", flush=True)
         root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
@@ -6128,10 +6241,11 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
                 "hosted workspace fixture has unsafe ownership or mode")
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
-        timed_run(Stage.PROFILE_INSTALL,
-                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
-                   "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
-                  capture_diagnostics=True)
+        with profile_acceptance_stage("profile_install", report_timing=False):
+            timed_run(Stage.PROFILE_INSTALL,
+                      [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
+                       "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+                      capture_diagnostics=True)
         mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
         mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
         require(mapping.get("state") == "ready" and mapping.get("transaction") is None
@@ -6375,33 +6489,10 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         except OSError as error:
             workspace_persistence_failure = (
                 f"host fixture operation failed ({type(error).__name__})")
-        persistence_marker = f".lm-system-accept-{uuid.uuid4().hex}"
-        persistence_value = "profile-disk-" + uuid.uuid4().hex
-        persistence_command = SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
-            "create", persistence_marker, persistence_value)
-        profile_guest_exec(
-            instance, persistence_command,
-            phase="profile_guest_persistence_create")
         print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
               flush=True)
-        tui_started = time.monotonic()
-        tui_timer = STAGE_REPORTING.StageTimer()
-        try:
-            with tui_timer.timed_stage(Stage.PROFILE_TUI):
-                pty_tui(env, reporter=tui_timer)
-        except Exception as error:  # noqa: BLE001 - continue lifecycle after TUI failure
-            record_profile_stage(
-                "interactive_tui", "FAIL",
-                reason=f"{type(error).__name__}: {error}",
-                duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
-            print("profile_tui=FAIL public_tty_route=not-qualified model_calls=0",
-                  file=sys.stderr, flush=True)
-        else:
-            record_profile_stage(
-                "interactive_tui", "PASS",
-                reason="public terminal route reached the TUI and exited without a model call",
-                duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
-            print("profile_tui=PASS public_tty_route=true model_calls=0", flush=True)
+        (persistence_marker, persistence_value, disk_persistence_created,
+         disk_persistence_failure) = qualify_profile_tui_independently(instance, env)
 
         timed_run(Stage.PROFILE_FORCED_PROCESS_STOP,
                   ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
@@ -6439,10 +6530,15 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         profile_guest_exec(
             instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
             phase="profile_guest_metrics_after_recovery")
-        profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
-            "verify", persistence_marker, persistence_value),
-            phase="profile_guest_persistence_after_recovery")
-        workspace_persistence_post_failure = None
+        workspace_persistence_post_failure = disk_persistence_failure
+        if disk_persistence_created:
+            try:
+                profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                    "verify", persistence_marker, persistence_value),
+                    phase="profile_guest_persistence_after_recovery")
+            except Exception as error:  # noqa: BLE001 - retain independent workspace readback
+                workspace_persistence_post_failure = (
+                    f"guest disk-persistence verification failed ({type(error).__name__})")
         try:
             verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
         except (ProfileWorkspaceCoherenceError, OSError) as error:
@@ -6614,6 +6710,7 @@ def main() -> int:
             record_profile_stage(
                 "cleanup", "PASS", reason="final cleanup confirmed stopped services",
                 duration_ms=max(0, round((time.monotonic() - cleanup_started) * 1000)))
+            emit_profile_terminal_summary()
             write_profile_step_summary(fallback=True)
             return 0
         except BaseException as error:  # noqa: BLE001 - cleanup is an explicit hosted gate
@@ -6626,6 +6723,7 @@ def main() -> int:
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 print("::error title=VM profile cleanup failed::"
                       "Disposable workspace/profile services did not stop cleanly.", flush=True)
+            emit_profile_terminal_summary()
             write_profile_step_summary(fallback=True)
             return 1
 
@@ -6663,6 +6761,10 @@ def main() -> int:
             exit_status = 0
     except BaseException as error:  # noqa: BLE001 - retain evidence but stop a started guest
         exit_status = 1
+        if (PROFILE_QUALIFICATION_PHASE == Stage.PROFILE_PREFLIGHT.value
+                and "preflight" not in PROFILE_SUMMARY_STAGES):
+            record_profile_stage(
+                "preflight", "FAIL", reason=f"{type(error).__name__}: {error}")
         if (PROFILE_JOB_MODE == "named-profile"
                 and PROFILE_SUMMARY_STAGES.get("profile_vm_start", {}).get("status") == "PASS"
                 and "profile_functional" not in PROFILE_SUMMARY_STAGES
@@ -6698,6 +6800,8 @@ def main() -> int:
                 reason=("one or more cleanup operations failed" if cleanup_failed
                         else "cleanup attempted for started disposable profiles"),
                 duration_ms=max(0, round((time.monotonic() - cleanup_started) * 1000)))
+            if cleanup_failed:
+                exit_status = 1
         elif "cleanup" not in PROFILE_SUMMARY_STAGES:
             if PROFILE_VERIFIED_SHUTDOWN_DURATION_MS is not None:
                 record_profile_stage(
@@ -6709,6 +6813,7 @@ def main() -> int:
                     "cleanup", "NOT RUN",
                     reason="no started services; always-run cleanup performs final verification",
                     duration_ms=None)
+        emit_profile_terminal_summary()
         if PROFILE_STAGE_REPORT_PATH is not None:
             try:
                 _write_stage_report(PROFILE_STAGE_REPORT_PATH)

@@ -1126,9 +1126,8 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
             workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
         mapping = {"runtime": {"sha": "a" * 40}}
-        ssh_argv = ["/usr/bin/ssh", "-tt", "-p", "22223", "mester@127.0.0.1"]
-        lifecycle = SimpleNamespace(guest_ssh_argv=mock.Mock(return_value=ssh_argv))
-        result = SimpleNamespace(returncode=37)
+        lifecycle = SimpleNamespace(
+            run_interactive_guest_ssh=mock.Mock(return_value=37))
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_profile_route_event") as route_event,
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
@@ -1141,17 +1140,20 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                mock.patch.object(CONTROL.os, "open", return_value=20),
                mock.patch.object(CONTROL.os, "close") as close,
                mock.patch.object(CONTROL.os, "isatty", return_value=True) as isatty,
-              mock.patch.object(CONTROL, "_drop_privileges") as drop,
-              mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run,
-               mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
+               mock.patch.object(CONTROL, "_drop_privileges") as drop,
+               mock.patch.object(CONTROL.subprocess, "run") as run,
+                mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
             self.assertEqual(CONTROL._owner_operation("tui", "dev", None, owner.pw_uid), 37)
             self.assertEqual(set(CONTROL.os.environ),
                              {"PATH", "HOME", "LANG", "LC_ALL", "TERM"})
-        lifecycle.guest_ssh_argv.assert_called_once_with(
+        lifecycle.run_interactive_guest_ssh.assert_called_once_with(
+            "/usr/local/bin/lm-opencode", terminal_fd=20,
             ssh_port=22223, identity_file=instance.control_key,
-            known_hosts=instance.known_hosts, tty=True)
-        run.assert_called_once_with([*ssh_argv, "/usr/local/bin/lm-opencode"],
-                                    stdin=20, stdout=20, stderr=20, check=False)
+            known_hosts=instance.known_hosts,
+            expected_identity_uid=owner.pw_uid,
+            runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
+            expected_runtime_uid=owner.pw_uid)
+        run.assert_not_called()
         isatty.assert_called_once_with(20)
         self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
         drop.assert_called_once_with(owner, [])
@@ -1400,6 +1402,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                                      vm_uid=410, vm_gid=411)
         unit = CONTROL._expected_unit_text(instance, role="metrics").decode("ascii")
         self.assertIn("RestrictAddressFamilies=AF_UNIX\n", unit)
+        self.assertIn("UMask=0177\n", unit)
         self.assertIn(f"ReadWritePaths={instance.qmp_runtime}\n", unit)
         self.assertIn("ExecStartPost=+/usr/bin/python3 -B -I "
                       f"{CONTROL.FIXED_HELPER} service metrics-ready dev\n", unit)
