@@ -1200,6 +1200,134 @@ def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=N
     return pty_ssh(env, command_token=uuid.uuid4().hex, reporter=reporter)
 
 
+def verify_restricted_interactive_authorization(instance, owner_uid: int) -> None:
+    """Exercise the installed sudo policy as a control-group caller, not the owner."""
+    control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    caller = "lm-policy-" + uuid.uuid4().hex[:16]
+    try:
+        pwd.getpwnam(caller)
+    except KeyError:
+        pass
+    else:
+        raise RuntimeError("restricted sudo-policy probe account unexpectedly exists")
+
+    expected_policy = PROFILE_INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES
+    require(SINGLETON_CI.protected_file_bytes(CONTROL_SUDOERS, limit=4096) == expected_policy,
+            "installed interactive sudo policy differs from the signed candidate")
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+    mapping_before = SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024)
+
+    def unit_signature() -> dict[str, tuple[str | None, ...]]:
+        result = {}
+        for unit in (instance.vm_unit, instance.proxy_unit,
+                     instance.workspace_unit, instance.metrics_unit):
+            state = SINGLETON_CI.service_state(unit, timeout=10)
+            result[unit] = tuple(state.get(key) for key in (
+                "LoadState", "ActiveState", "SubState", "MainPID", "Result"))
+        return result
+
+    units_before = unit_signature()
+    require(all(state[0] == "loaded" and state[1] == "inactive" and state[3] == "0"
+                for state in units_before.values()),
+            "restricted authorization probe requires an installed but stopped profile")
+
+    owner = pwd.getpwuid(owner_uid)
+    clean_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                 "LANG": "C", "LC_ALL": "C", "TERM": "dumb"}
+
+    def host_sudo(arguments: list[str], *, timeout: int = 15) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["/usr/bin/sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+            check=False, env=clean_env)
+
+    def restricted_sudo(arguments: list[str], *, input_data: bytes = b"") -> tuple[int, str]:
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "-u", caller, "--",
+             "/usr/bin/sudo", "-n", *arguments],
+            input=input_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=10, check=False, env=clean_env)
+        output = (result.stdout or b"") + (result.stderr or b"")
+        require(len(output) <= 8192, "restricted sudo-policy probe output exceeded its bound")
+        return result.returncode, output.decode("utf-8", "replace")
+
+    created_uid: int | None = None
+    try:
+        added = host_sudo([
+            "/usr/sbin/useradd", "--system", "--no-create-home", "--no-user-group",
+            "--gid", "lm-vm-control", "--shell", "/usr/sbin/nologin", caller,
+        ])
+        require(added.returncode == 0, "could not create the restricted sudo-policy probe account")
+        account = pwd.getpwnam(caller)
+        created_uid = account.pw_uid
+        require(account.pw_uid not in (0, owner_uid) and account.pw_gid == control_gid
+                and set(os.getgrouplist(caller, account.pw_gid)) == {control_gid},
+                "restricted sudo-policy probe account has unexpected group privileges")
+
+        def permitted(arguments: tuple[str, ...]) -> None:
+            status, _output = restricted_sudo([
+                "-l", "-u", "root", "--", str(CONTROL_HELPER), *arguments])
+            require(status == 0,
+                    f"installed policy did not authorize the intended interactive route: {arguments[1]}")
+
+        def refused_by_policy(arguments: tuple[str, ...], label: str) -> None:
+            status, output = restricted_sudo(["--", str(CONTROL_HELPER), *arguments])
+            require(status != 0 and "REFUSED:" not in output,
+                    f"restricted caller reached the helper through forbidden {label} authorization")
+
+        for operation in ("ssh", "tui"):
+            permitted(("interactive", operation, instance.name))
+            status, output = restricted_sudo([
+                "--", str(CONTROL_HELPER), "interactive", operation, instance.name])
+            require(status == 2 and "not from the enrolled owner" in output,
+                    f"restricted control-group caller accessed another owner's profile via {operation}")
+
+        for malformed in (
+                ("interactive", "ssh", instance.name, "extra"),
+                ("interactive", "tui", "..")):
+            permitted(malformed)
+            status, output = restricted_sudo(["--", str(CONTROL_HELPER), *malformed])
+            require(status == 2 and "REFUSED: unsupported fixed interactive profile invocation" in output,
+                    "root helper did not reject malformed arguments admitted by the narrow wildcard")
+
+        refused_by_policy(("interactive", "unexpected", instance.name), "unexpected operation")
+        refused_by_policy(("service", "workspace-socket-ready", instance.name),
+                          "internal service dispatch")
+        status, output = restricted_sudo(
+            ["--", str(CONTROL_HELPER)],
+            input_data=b'{"schema_version":1,"operation":"service"}\n')
+        require(status == 2 and "profile control operation is not allowlisted" in output,
+                "no-argument owner protocol accepted an internal service operation")
+
+    finally:
+        if created_uid is not None:
+            try:
+                account = pwd.getpwnam(caller)
+            except KeyError:
+                account = None
+            if account is not None:
+                require(account.pw_uid == created_uid and account.pw_gid == control_gid
+                        and account.pw_shell == "/usr/sbin/nologin",
+                        "restricted sudo-policy probe account identity changed before cleanup")
+                removed = host_sudo(["/usr/sbin/userdel", caller])
+                require(removed.returncode == 0, "restricted sudo-policy probe account cleanup failed")
+                try:
+                    pwd.getpwnam(caller)
+                except KeyError:
+                    pass
+                else:
+                    raise RuntimeError("restricted sudo-policy probe account remained after cleanup")
+
+    require(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024) == mapping_before,
+            "restricted authorization probe changed the profile mapping")
+    require(unit_signature() == units_before,
+            "restricted authorization probe changed profile service state")
+    print("profile_interactive_sudo_authorization=PASS caller=restricted ssh=true tui=true "
+          "malformed=helper-refused unexpected=policy-denied service=policy-denied "
+          "protocol-unexpected=helper-refused non-owner=helper-refused "
+          "profile-state=unchanged", flush=True)
+
+
 GNU_TIMEOUT_VERSION_OUTPUT_LIMIT = 4096
 GNU_TIMEOUT_VERSION_OUTPUT_RE = re.compile(
     rb"timeout \(GNU coreutils\) (?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?)\n"
@@ -6356,6 +6484,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
               "approved_base=true sparse_overlay=64GiB", flush=True)
         verify_profile_runtime_checkpoint("after-profile-provisioning", sha)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+        verify_restricted_interactive_authorization(instance, owner_uid)
 
         # Independently start the installed workspace unit first. The protected
         # installer has created the real unit; only its fixed assignment helper

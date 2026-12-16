@@ -132,9 +132,9 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
     def test_both_workflow_jobs_have_separately_bounded_update_and_install_steps(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         transient = workflow.split("  transient-qemu-integration:", 1)[1].split(
-            "  # ── 5. Exact installed production", 1)[0]
+            "  # ── 5. Exploratory systemd namespace", 1)[0]
         production = workflow.split("  production-systemd-vm-acceptance:", 1)[1].split(
-            "  # ── 6.", 1)[0]
+            "  # Actual workspace services", 1)[0]
         for job in (transient, production):
             self.assertIn("run: bash tests/ci-kvm-host-dependencies.sh update", job)
             self.assertIn("bash tests/ci-kvm-host-dependencies.sh install", job)
@@ -144,7 +144,20 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
                             job.index("ci-kvm-host-dependencies.sh install"))
         self.assertIn("id: host_dependencies", production)
         self.assertIn("steps.host_dependencies.outcome == 'success'", production)
-        self.assertNotIn("needs:", transient + production)
+        self.assertNotIn("needs:", transient)
+        self.assertNotIn("needs:", production)
+
+    def test_native_sudo_policy_preflight_gates_only_profile_qualification(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        preflight = workflow.split("  profile-sudo-policy:", 1)[1].split(
+            "  # ── 4.", 1)[0]
+        workspace = workflow.split("  vm-workspace-services:", 1)[1].split(
+            "  # ── 7.", 1)[0]
+        profile = workflow.split("  vm-profile-integration:", 1)[1].split(
+            "  # ── 8.", 1)[0]
+        self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo", preflight)
+        self.assertIn("needs: profile-sudo-policy", workspace)
+        self.assertIn("needs: profile-sudo-policy", profile)
 
 
 if __name__ == "__main__":

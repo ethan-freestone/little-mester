@@ -277,14 +277,16 @@ PROFILE_CONTROL_TMPFILES_PAYLOAD = (
 PROFILE_CONTROL_LOCK_ROOT = pathlib.Path("/run/little-mester-vm-control")
 PROFILE_MAPPING_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 PROFILE_CONTROL_SUDOERS_BYTES = (
-    b"# Signed, fixed owner protocol for the minimum named-profile lifecycle.\n"
+    b"# Fixed owner protocol and narrowly scoped interactive profile routes.\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
     b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
     b"/usr/libexec/little-mester-vm/profile-control "
-    b"^interactive (ssh|tui) [a-z][a-z0-9-]{0,31}$\n"
+    b"interactive ssh *\n"
+    b"%lm-vm-control ALL=(root) NOPASSWD: "
+    b"/usr/libexec/little-mester-vm/profile-control "
+    b"interactive tui *\n"
 )
-SUDO_ARGUMENT_REGEX_MIN_VERSION = (1, 9, 10)
 PROFILE_VIRTIOFS_ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
@@ -317,25 +319,6 @@ PROFILE_CONTROL_BUNDLE_FILES = {
 
 def refuse(message: str) -> None:
     raise RuntimeError(message)
-
-
-def require_sudo_argument_regex_support() -> tuple[int, int, int]:
-    """Require sudo 1.9.10+, which introduced anchored argument regex matching."""
-    try:
-        result = subprocess.run(
-            ["/usr/bin/sudo", "--version"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("sudo version could not be verified for the narrow interactive rule") from error
-    match = re.search(r"(?m)^Sudo version ([0-9]+)\.([0-9]+)\.([0-9]+)(?:p[0-9]+)?(?:\s|$)",
-                      result.stdout or "")
-    if result.returncode or match is None:
-        refuse("sudo version is unavailable; the anchored interactive authorization is not installed")
-    version = tuple(int(part) for part in match.groups())
-    if version < SUDO_ARGUMENT_REGEX_MIN_VERSION:
-        refuse("sudo 1.9.10 or newer is required for anchored profile SSH/TUI argument authorization")
-    return version
 
 
 def _profile_virtiofs_recipe(payload: bytes) -> dict:
@@ -1291,7 +1274,6 @@ def install_profile_control(root: pathlib.Path, owner: str,
         bundle = _read_bundle_input(bundle_path, limit=2 * 1024 * 1024)
         signature = _read_bundle_input(signature_path, limit=64)
         payloads = _verify_profile_control_bundle(bundle, signature)
-        require_sudo_argument_regex_support()
         if payloads["lib/vm/profile-control.py"] != (root / "lib/vm/profile-control.py").read_bytes():
             refuse("signed profile-control helper does not match the exact pinned candidate")
         if payloads["lib/vm/profile-virtiofs-root.json"] != (

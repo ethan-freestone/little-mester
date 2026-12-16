@@ -6453,25 +6453,25 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(payloads["systemd/little-mester-vm.service.d/95-profile-exclusion.conf"],
                          INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
 
-    def test_anchored_sudo_regex_requires_sudo_1910_and_parses(self):
-        with mock.patch.object(INSTALLER.subprocess, "run", return_value=
-                               SimpleNamespace(returncode=0, stdout="Sudo version 1.9.10\n")) as run:
-            self.assertEqual(INSTALLER.require_sudo_argument_regex_support(), (1, 9, 10))
-        self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "--version"])
-        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
-
-        for version in ("Sudo version 1.9.9\n", "unknown sudo version\n"):
-            with self.subTest(version=version), \
-                 mock.patch.object(INSTALLER.subprocess, "run", return_value=
-                                   SimpleNamespace(returncode=0, stdout=version)):
-                with self.assertRaisesRegex(RuntimeError, "sudo version|sudo 1.9.10"):
-                    INSTALLER.require_sudo_argument_regex_support()
-
+    def test_operation_scoped_sudoers_rules_parse_with_native_visudo(self):
+        expected = (
+            b"# Fixed owner protocol and narrowly scoped interactive profile routes.\n"
+            b"%lm-vm-control ALL=(root) NOPASSWD: "
+            b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
+            b"%lm-vm-control ALL=(root) NOPASSWD: "
+            b"/usr/libexec/little-mester-vm/profile-control interactive ssh *\n"
+            b"%lm-vm-control ALL=(root) NOPASSWD: "
+            b"/usr/libexec/little-mester-vm/profile-control interactive tui *\n"
+        )
+        self.assertEqual(INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES, expected)
+        self.assertEqual((ROOT / "sudoers/little-mester-vm-profile-control").read_bytes(), expected)
+        self.assertNotIn(b"interactive *", expected)
+        self.assertNotIn(b"^", expected)
         visudo = pathlib.Path("/usr/sbin/visudo")
         if not visudo.is_file():
-            self.skipTest("visudo is unavailable for parsing the signed interactive rule")
-        policy = self.directory / "interactive-sudoers"
-        policy.write_bytes(INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
+            self.skipTest("native visudo is unavailable for parsing the signed policy")
+        policy = self.directory / "profile-control-sudoers"
+        policy.write_bytes(expected)
         policy.chmod(0o440)
         parsed = subprocess.run(
             [str(visudo), "-cf", str(policy)], stdin=subprocess.DEVNULL,

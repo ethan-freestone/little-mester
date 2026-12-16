@@ -71,6 +71,32 @@ jobs:
       - name: Run complete locally runnable Python unit and contract suites
         run: scripts/validate python-tests
 
+  # Cheap native-policy check blocks profile qualification before any KVM work.
+  profile-sudo-policy:
+    name: Native sudo policy preflight
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Identify the runner's native sudo implementation
+        shell: bash
+        run: |
+          sudo_path="$(readlink -f -- /usr/bin/sudo)"
+          visudo_path="$(readlink -f -- /usr/sbin/visudo)"
+          printf 'sudo_path=%s\nvisudo_path=%s\n' "$sudo_path" "$visudo_path"
+          /usr/bin/sudo --version 2>&1 | sed -n '1,2p' || true
+          /usr/sbin/visudo --version 2>&1 | sed -n '1,2p' || true
+          dpkg-query -S "$sudo_path" "$visudo_path" || true
+          dpkg-query -W -f='${binary:Package}=${Version}\n' sudo sudo-rs 2>/dev/null || true
+      - name: Parse the exact signed profile policy with native visudo
+        run: |
+          test -x /usr/sbin/visudo
+          python3 tests/vm-profile-control.test.py \
+            SignedBundleTests.test_operation_scoped_sudoers_rules_parse_with_native_visudo
+
   # ── 4. Transient hosted QEMU guest integration; no TCG fallback ───
   transient-qemu-integration:
     name: VM guest integration tests
@@ -259,6 +285,7 @@ jobs:
   # Actual workspace services qualify independently of KVM availability.
   vm-workspace-services:
     name: VM workspace production services
+    needs: profile-sudo-policy
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -309,6 +336,7 @@ jobs:
   # ── 7. Exact named-profile production acceptance on its own hosted KVM runner ──
   vm-profile-integration:
     name: VM profile integration tests
+    needs: profile-sudo-policy
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
