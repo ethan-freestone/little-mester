@@ -1126,44 +1126,93 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
             workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service")
         mapping = {"runtime": {"sha": "a" * 40}}
-        lifecycle = SimpleNamespace(
-            run_interactive_guest_ssh=mock.Mock(return_value=37))
+        invocation = {}
+
+        def run_interactive(remote_command, *, terminal_fd, ssh_port, identity_file,
+                            known_hosts, expected_identity_uid, runtime_directory,
+                            expected_runtime_uid, on_exec_started):
+            invocation.update(locals())
+            on_exec_started()
+            return 37
+
+        lifecycle = SimpleNamespace(run_interactive_guest_ssh=run_interactive)
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_profile_route_event") as route_event,
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 return_value=99),
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
-              mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
-              mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
-               mock.patch.object(CONTROL, "_system_vm_lease",
-                                 side_effect=lambda *_args: use_lifecycle(lifecycle)),
-               mock.patch.object(CONTROL.os, "open", return_value=20),
-               mock.patch.object(CONTROL.os, "close") as close,
-               mock.patch.object(CONTROL.os, "isatty", return_value=True) as isatty,
-               mock.patch.object(CONTROL, "_drop_privileges") as drop,
-               mock.patch.object(CONTROL.subprocess, "run") as run,
-                mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
+                mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
+                mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
+                mock.patch.object(CONTROL, "_system_vm_lease",
+                                  side_effect=lambda *_args: use_lifecycle(lifecycle)),
+                mock.patch.object(CONTROL, "_inherited_interactive_terminal_fd",
+                                  return_value=0) as terminal,
+                mock.patch.object(CONTROL.os, "close") as close,
+                mock.patch.object(CONTROL, "_drop_privileges") as drop,
+                mock.patch.object(CONTROL.subprocess, "run") as run,
+                 mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
             self.assertEqual(CONTROL._owner_operation("tui", "dev", None, owner.pw_uid), 37)
             self.assertEqual(set(CONTROL.os.environ),
                              {"PATH", "HOME", "LANG", "LC_ALL", "TERM"})
-        lifecycle.run_interactive_guest_ssh.assert_called_once_with(
-            "/usr/local/bin/lm-opencode", terminal_fd=20,
-            ssh_port=22223, identity_file=instance.control_key,
-            known_hosts=instance.known_hosts,
-            expected_identity_uid=owner.pw_uid,
-            runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
-            expected_runtime_uid=owner.pw_uid)
+        self.assertEqual(invocation["remote_command"], "/usr/local/bin/lm-opencode")
+        self.assertEqual(invocation["terminal_fd"], 0)
+        self.assertEqual(invocation["ssh_port"], 22223)
+        self.assertEqual(invocation["identity_file"], instance.control_key)
+        self.assertEqual(invocation["known_hosts"], instance.known_hosts)
+        self.assertEqual(invocation["expected_identity_uid"], owner.pw_uid)
+        self.assertEqual(invocation["runtime_directory"], pathlib.Path(f"/run/user/{owner.pw_uid}"))
+        self.assertEqual(invocation["expected_runtime_uid"], owner.pw_uid)
+        terminal.assert_called_once_with()
         run.assert_not_called()
-        isatty.assert_called_once_with(20)
-        self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
+        close.assert_called_once_with(99)
         drop.assert_called_once_with(owner, [])
         self.assertEqual(
             [call.args[1] for call in route_event.call_args_list],
             ["owner_authorized", "profile_lock_wait", "profile_lock_acquired",
-             "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
-             "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
-              "tty_opened", "privileges_dropped", "ssh_exec_started",
-             "ssh_exec_returned"])
+              "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
+              "runtime_lease_wait", "runtime_lease_acquired", "terminal_stdio_verified",
+              "privileges_dropped", "ssh_exec_started",
+              "ssh_exec_returned"])
+
+    def test_fixed_interactive_arguments_are_dispatched_without_reading_json_stdin(self):
+        owner_uid = os.getuid()
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_take_maintenance_lock", return_value=99),
+              mock.patch.object(CONTROL, "_owner_operation", return_value=37) as operation,
+              mock.patch.object(CONTROL, "_read_request",
+                                side_effect=AssertionError("interactive route read JSON stdin")),
+              mock.patch.object(CONTROL.os, "close") as close,
+              mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(owner_uid)}, clear=True),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(CONTROL.main(["interactive", "ssh", "dev"]), 37)
+        operation.assert_called_once_with(
+            "ssh", "dev", None, owner_uid, None, None, False, False,
+            maintenance_lock_fd=99, guest_command=None, command_timeout_seconds=300)
+        close.assert_called_once_with(99)
+
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_read_request",
+                                side_effect=AssertionError("invalid args read JSON stdin")),
+              mock.patch.dict(CONTROL.os.environ, {"SUDO_UID": str(owner_uid)}, clear=True),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(CONTROL.main(["interactive", "ssh", "../dev"]), 2)
+
+    def test_inherited_interactive_terminal_requires_one_foreground_tty(self):
+        same_tty = SimpleNamespace(st_dev=1, st_ino=2, st_rdev=3)
+        with (mock.patch.object(CONTROL.os, "isatty", return_value=True) as isatty,
+              mock.patch.object(CONTROL.os, "fstat", return_value=same_tty) as fstat,
+              mock.patch.object(CONTROL.os, "tcgetpgrp", return_value=77),
+              mock.patch.object(CONTROL.os, "getpgrp", return_value=77)):
+            self.assertEqual(CONTROL._inherited_interactive_terminal_fd(), 0)
+        self.assertEqual(isatty.call_args_list, [mock.call(0), mock.call(1), mock.call(2)])
+        self.assertEqual(fstat.call_args_list, [mock.call(0), mock.call(1), mock.call(2)])
+
+        with (mock.patch.object(CONTROL.os, "isatty", return_value=True),
+              mock.patch.object(CONTROL.os, "fstat", return_value=same_tty),
+              mock.patch.object(CONTROL.os, "tcgetpgrp", return_value=76),
+              mock.patch.object(CONTROL.os, "getpgrp", return_value=77)):
+            with self.assertRaisesRegex(CONTROL.Refused, "foreground terminal"):
+                CONTROL._inherited_interactive_terminal_fd()
 
     def test_guest_exec_is_owner_authorized_pinned_and_never_opens_a_tty(self):
         owner = pwd.getpwuid(os.getuid())
@@ -1384,6 +1433,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         instance = CONTROL._instance("dev", 1000, "a" * 40)
         unit = CONTROL._expected_unit_text(instance, role="vm").decode("ascii")
         self.assertIn("User=1000\n", unit)
+        self.assertIn("User=1000\nUMask=0077\n", unit)
         self.assertIn("ExecStart=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service qemu dev\n",
                       unit)
         self.assertIn("ExecStartPost=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service guest-ready dev $MAINPID\n",
@@ -1396,6 +1446,96 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}\n", unit)
         self.assertIn(f"MemoryMax={CONTROL._profile_cgroup_cap_bytes(instance)}\n", unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
+
+    def test_vm_unit_umask_migration_replaces_only_exact_legacy_bytes_when_stopped(self):
+        instance = CONTROL._instance("dev", 1000, "a" * 40)
+        expected = CONTROL._expected_unit_text(instance, role="vm")
+        legacy = expected.replace(b"UMask=0077\n", b"", 1)
+        with tempfile.TemporaryDirectory(prefix="profile-vm-unit-upgrade-") as temporary:
+            unit_root = pathlib.Path(temporary)
+            workspace_policy = SimpleNamespace(
+                BOOTSTRAP_CAP_NAMES="CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID")
+            unit_paths = {
+                role: unit_root / getattr(instance, f"{role}_unit")
+                for role in CONTROL.PROFILE_UNIT_ROLES
+            }
+            with mock.patch.object(CONTROL, "_workspace_policy", return_value=workspace_policy):
+                for role, path in unit_paths.items():
+                    payload = legacy if role == "vm" else CONTROL._expected_unit_text(
+                        instance, role=role)
+                    path.write_bytes(payload)
+                    path.chmod(0o644)
+            legacy_inode = unit_paths["vm"].stat().st_ino
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            class RootOwnedStat:
+                def __init__(self, info):
+                    self.info = info
+                    self.st_uid = 0
+                    self.st_gid = 0
+
+                def __getattr__(self, name):
+                    return getattr(self.info, name)
+
+            def fake_lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if pathlib.Path(path).parent == unit_root:
+                    return RootOwnedStat(info)
+                return info
+
+            def fake_fstat(fd):
+                info = real_fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    return RootOwnedStat(info)
+                return info
+
+            with (mock.patch.object(CONTROL, "PROFILE_UNIT_DIRECTORY", unit_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_workspace_policy",
+                                    return_value=workspace_policy),
+                  mock.patch.object(CONTROL, "_require_profile_units_stopped") as stopped,
+                  mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fake_fstat),
+                  mock.patch.object(CONTROL.os, "fchown"),
+                  mock.patch.object(CONTROL.subprocess, "run", return_value=
+                                    subprocess.CompletedProcess([], 0)) as systemctl):
+                CONTROL._migrate_profile_vm_unit_umask(instance)
+                stopped.assert_called_once_with(instance)
+                systemctl.assert_called_once_with(
+                    ["/usr/bin/systemctl", "daemon-reload"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=30, check=True)
+
+            self.assertNotEqual(unit_paths["vm"].stat().st_ino, legacy_inode)
+            self.assertEqual(unit_paths["vm"].read_bytes(), expected)
+            with mock.patch.object(CONTROL, "_workspace_policy", return_value=workspace_policy):
+                for role, path in unit_paths.items():
+                    self.assertEqual(path.read_bytes(), CONTROL._expected_unit_text(
+                        instance, role=role))
+            self.assertEqual(set(path.name for path in unit_root.iterdir()),
+                             set(path.name for path in unit_paths.values()))
+
+            tampered = legacy.replace(b"TimeoutStartSec=16min", b"TimeoutStartSec=15min", 1)
+            unit_paths["vm"].write_bytes(tampered)
+            unit_paths["vm"].chmod(0o644)
+            tampered_inode = unit_paths["vm"].stat().st_ino
+            with (mock.patch.object(CONTROL, "PROFILE_UNIT_DIRECTORY", unit_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_workspace_policy",
+                                    return_value=workspace_policy),
+                  mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                  mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=fake_fstat),
+                  mock.patch.object(CONTROL.os, "fchown"),
+                  mock.patch.object(CONTROL.subprocess, "run") as systemctl,
+                  self.assertRaisesRegex(CONTROL.Refused, "fixed renderer")):
+                CONTROL._migrate_profile_vm_unit_umask(instance)
+            self.assertEqual(unit_paths["vm"].read_bytes(), tampered)
+            self.assertEqual(unit_paths["vm"].stat().st_ino, tampered_inode)
+            systemctl.assert_not_called()
 
     def test_profile_metrics_unit_uses_only_its_private_unix_socket(self):
         instance = CONTROL._instance("dev", 1000, "a" * 40,
@@ -1444,7 +1584,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             vm_unit="little-mester-vm-profile-0123456789ab.service",
             qmp_runtime=pathlib.Path("/run/profile/vm"),
             qmp_socket=pathlib.Path("/run/profile/vm/qmp.sock"))
-        mapping = {"accounts": {"vm": {"uid": service_uid}}}
+        mapping = {"accounts": {"vm": {"uid": service_uid, "gid": 411}}}
         user = SimpleNamespace(pw_uid=service_uid, pw_gid=411)
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
               mock.patch.object(CONTROL, "_load_profile",
@@ -1462,7 +1602,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         stop.assert_called_once_with(
             123, timeout_seconds=CONTROL.QMP_STOP_SECONDS,
             qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
-            service_uid=service_uid)
+            service_uid=service_uid, service_gid=411)
 
         output = io.StringIO()
         observation = {"status": "running", "running": True, "singlestep": False}
@@ -1479,7 +1619,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             CONTROL._service_qmp_status("dev", "123")
         query.assert_called_once_with(
             123, qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
-            service_uid=service_uid, timeout_seconds=2.0)
+            service_uid=service_uid, service_gid=411, timeout_seconds=2.0)
         self.assertEqual(json.loads(output.getvalue().split("=", 1)[1]), observation)
 
     def test_fixed_qmp_protocol_binds_to_peer_pid_and_returns_only_status_fields(self):
@@ -2120,6 +2260,7 @@ server.close()
                         ("_admit_profile_start", {}),
                         ("_ensure_runtime_dirs", {}),
                         ("_verify_profile_virtiofs_root", {}),
+                        ("_migrate_profile_vm_unit_umask", {}),
                         ("_expected_unit_text", {"return_value": b"unit"}),
                         ("_verify_unit_bytes", {}),
                         ("_expected_workspace_dropin", {"return_value": b"dropin"}),
@@ -2404,6 +2545,7 @@ server.close()
                     ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
                     ("_ensure_runtime_dirs", {}),
                     ("_verify_profile_virtiofs_root", {}),
+                    ("_migrate_profile_vm_unit_umask", {}),
                     ("_expected_unit_text", {"return_value": b"unit"}),
                     ("_expected_workspace_dropin", {"return_value": b"dropin"}),
                     ("_verify_unit_bytes", {}),
@@ -3172,6 +3314,7 @@ server.close()
 
             @staticmethod
             def exec_qemu(instance, *, lock_fd, profile_artifacts):
+                umask.assert_called_once_with(0o077)
                 raise LifecycleRefused("profile QEMU assets are inaccessible")
 
         lock_fd = os.open(os.devnull, os.O_RDONLY)
@@ -3209,6 +3352,7 @@ server.close()
               mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
               mock.patch.object(CONTROL, "_provision", side_effect=verified_provisioner) as provision_context,
               mock.patch.object(CONTROL, "_system_vm", return_value=Lifecycle),
+              mock.patch.object(CONTROL.os, "umask") as umask,
               self.assertRaisesRegex(CONTROL.Refused, "profile QEMU assets are inaccessible")):
             CONTROL._service_qemu("dev")
         take_lock.assert_called_once_with()
@@ -6309,6 +6453,32 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(payloads["systemd/little-mester-vm.service.d/95-profile-exclusion.conf"],
                          INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
 
+    def test_anchored_sudo_regex_requires_sudo_1910_and_parses(self):
+        with mock.patch.object(INSTALLER.subprocess, "run", return_value=
+                               SimpleNamespace(returncode=0, stdout="Sudo version 1.9.10\n")) as run:
+            self.assertEqual(INSTALLER.require_sudo_argument_regex_support(), (1, 9, 10))
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/sudo", "--version"])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+        for version in ("Sudo version 1.9.9\n", "unknown sudo version\n"):
+            with self.subTest(version=version), \
+                 mock.patch.object(INSTALLER.subprocess, "run", return_value=
+                                   SimpleNamespace(returncode=0, stdout=version)):
+                with self.assertRaisesRegex(RuntimeError, "sudo version|sudo 1.9.10"):
+                    INSTALLER.require_sudo_argument_regex_support()
+
+        visudo = pathlib.Path("/usr/sbin/visudo")
+        if not visudo.is_file():
+            self.skipTest("visudo is unavailable for parsing the signed interactive rule")
+        policy = self.directory / "interactive-sudoers"
+        policy.write_bytes(INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES)
+        policy.chmod(0o440)
+        parsed = subprocess.run(
+            [str(visudo), "-cf", str(policy)], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=5, check=False)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
     def test_signed_install_adopts_only_complete_verified_default_root(self):
         bundle = self.bundle()
         payloads = self.verify(bundle, self.sign(bundle))
@@ -6395,16 +6565,27 @@ class SignedBundleTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=True)
         candidate_sha = result.stdout.decode("ascii").strip()
-        _private_key, public_key, bundle_path, signature_path = CI_PROFILE.create_signed_bundle(
-            candidate_sha, self.directory)
-        bundle = bundle_path.read_bytes()
-        signature = signature_path.read_bytes()
-
-        payloads = self.verify(bundle, signature, trust_key=public_key)
+        committed_payloads = {
+            relative: CI_PROFILE.SINGLETON_CI.git_object_bytes(candidate_sha, relative)
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
+        }
+        if committed_payloads == self.payloads:
+            _private_key, public_key, bundle_path, signature_path = CI_PROFILE.create_signed_bundle(
+                candidate_sha, self.directory)
+            bundle = bundle_path.read_bytes()
+            signature = signature_path.read_bytes()
+            payloads = self.verify(bundle, signature, trust_key=public_key)
+        else:
+            # Local review commonly has uncommitted helper changes. Exercise
+            # the same production verifier against the working-tree bundle
+            # with this test class's ephemeral signing key; clean CI still
+            # exercises the exact candidate-commit bundle path above.
+            bundle = self.bundle()
+            signature = self.sign(bundle)
+            payloads = self.verify(bundle, signature)
         self.assertEqual(set(payloads), set(INSTALLER.PROFILE_CONTROL_BUNDLE_FILES))
         for relative, payload in payloads.items():
-            self.assertEqual(payload, CI_PROFILE.SINGLETON_CI.git_object_bytes(
-                candidate_sha, relative), relative)
+            self.assertEqual(payload, self.payloads[relative], relative)
 
     def test_tampered_signature_and_extra_tar_member_are_rejected(self):
         bundle = self.bundle()

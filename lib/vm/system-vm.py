@@ -108,6 +108,7 @@ GUEST_COMMAND_TIMEOUT_MAX = 3600
 GUEST_COMMAND_REMOTE_TIMEOUT_SIGNAL = "KILL"
 GUEST_COMMAND_TRANSPORT_GRACE_SECONDS = 8
 GUEST_COMMAND_CANCELLATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+GUEST_TIMEOUT_BINARY = "/usr/bin/timeout"
 IMAGE_SHA256 = "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
 IMAGE_URL = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img"
 IMAGE_NAME = "base-image.part"
@@ -681,6 +682,10 @@ def exec_qemu(instance=INSTANCE, *, lock_fd: int,
     os.setgid(service.pw_gid)
     os.setuid(service.pw_uid)
     _set_no_new_privs()
+    # The fixed singleton unit also declares UMask=0077. Enforce the shared
+    # QMP socket contract here for both singleton and independently rendered
+    # profile units, after dropping identity and before QEMU creates sockets.
+    os.umask(0o077)
     argv: list[str] = []
     descriptors: tuple[int, ...] = ()
     try:
@@ -791,17 +796,18 @@ def _recv_qmp_line(client: socket.socket, deadline: float, buffer: bytearray) ->
 
 def _open_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
                    qmp_socket_path: pathlib.Path, service_uid: int,
-                   deadline: float, pidfd: int):
+                   deadline: float, pidfd: int, service_gid: int | None = None):
     _check_qmp_pidfd(pidfd)
     _validate_runtime_directory(qmp_runtime, service_uid=service_uid)
     if qmp_socket_path != qmp_runtime / "qmp.sock":
         raise Refused("QMP socket is outside its fixed private runtime directory")
-    try:
-        sock_info = os.lstat(qmp_socket_path)
-    except OSError as error:
-        raise Refused("private QMP socket is unavailable") from error
-    if not stat.S_ISSOCK(sock_info.st_mode) or sock_info.st_uid != service_uid:
-        raise Refused("QMP socket has unsafe type or owner")
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            raise Refused("QMP service group is unavailable") from error
+    _validate_qmp_socket_metadata(
+        qmp_socket_path, service_uid=service_uid, service_gid=service_gid)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.settimeout(min(2.0, max(0.1, deadline - time.monotonic())))
@@ -839,16 +845,32 @@ def _check_qmp_pidfd(pidfd: int) -> None:
         raise Refused("QEMU MainPID exited during identity-bound QMP operation")
 
 
+def _validate_qmp_socket_metadata(path: pathlib.Path, *, service_uid: int,
+                                  service_gid: int):
+    """Use the shared instance policy for live QMP socket metadata."""
+    try:
+        return INSTANCE_POLICY.validate_qmp_socket(
+            path, uid=service_uid, gid=service_gid)
+    except INSTANCE_POLICY.InvalidInstance as error:
+        raise Refused(str(error)) from error
+
+
 def qmp_powerdown_and_wait(pid: int, *, timeout_seconds: float = QMP_STOP_TIMEOUT,
                            qmp_runtime: pathlib.Path | None = None,
                            qmp_socket_path: pathlib.Path | None = None,
-                           service_uid: int | None = None) -> None:
+                           service_uid: int | None = None,
+                           service_gid: int | None = None) -> None:
     """Send identity-bound QMP powerdown and wait for actual QEMU process exit."""
     if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 20:
         raise Refused("invalid fixed QMP stop request")
     qmp_runtime = QMP_RUNTIME if qmp_runtime is None else pathlib.Path(qmp_runtime)
     qmp_socket_path = QMP_SOCKET_PATH if qmp_socket_path is None else pathlib.Path(qmp_socket_path)
     service_uid = os.geteuid() if service_uid is None else service_uid
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            raise Refused("QMP service group is unavailable") from error
     try:
         pidfd = os.pidfd_open(pid, 0)
     except OSError as error:
@@ -861,7 +883,8 @@ def qmp_powerdown_and_wait(pid: int, *, timeout_seconds: float = QMP_STOP_TIMEOU
     try:
         client, pidfd, buffer = _open_qmp_peer(
             pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
-            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+            service_uid=service_uid, service_gid=service_gid,
+            deadline=deadline, pidfd=pidfd)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise Refused("QMP exchange exceeded its bounded deadline")
@@ -891,6 +914,7 @@ def qmp_powerdown_and_wait(pid: int, *, timeout_seconds: float = QMP_STOP_TIMEOU
 def qmp_query_status(pid: int, *, qmp_runtime: pathlib.Path | None = None,
                      qmp_socket_path: pathlib.Path | None = None,
                      service_uid: int | None = None,
+                     service_gid: int | None = None,
                      timeout_seconds: float = 2.0) -> dict[str, bool | str]:
     """Return only allowlisted QMP status fields from the identity-pinned peer."""
     if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 5:
@@ -898,6 +922,11 @@ def qmp_query_status(pid: int, *, qmp_runtime: pathlib.Path | None = None,
     qmp_runtime = QMP_RUNTIME if qmp_runtime is None else pathlib.Path(qmp_runtime)
     qmp_socket_path = QMP_SOCKET_PATH if qmp_socket_path is None else pathlib.Path(qmp_socket_path)
     service_uid = os.geteuid() if service_uid is None else service_uid
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            raise Refused("QMP service group is unavailable") from error
     deadline = time.monotonic() + timeout_seconds
     try:
         pidfd = os.pidfd_open(pid, 0)
@@ -906,7 +935,8 @@ def qmp_query_status(pid: int, *, qmp_runtime: pathlib.Path | None = None,
     try:
         client, pidfd, buffer = _open_qmp_peer(
             pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
-            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+            service_uid=service_uid, service_gid=service_gid,
+            deadline=deadline, pidfd=pidfd)
     except BaseException:
         os.close(pidfd)
         raise
@@ -1064,7 +1094,8 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
                    capture_limit: int | None, capture_stderr_limit: int,
                    forward_stdin: bool = False,
                    terminal_fd: int | None = None,
-                   cancellation_state: dict | None = None):
+                   cancellation_state: dict | None = None,
+                   on_exec_started=None):
     if capture_limit is not None and (
             type(capture_limit) is not int or not 0 < capture_limit <= GUEST_COMPAT_MAX_OUTPUT):
         raise Refused("bounded guest inspection output limit is invalid")
@@ -1093,6 +1124,8 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
                 stdout=terminal_fd if terminal_fd is not None else None,
                 stderr=terminal_fd if terminal_fd is not None else None,
                 start_new_session=own_process_group, close_fds=True)
+            if on_exec_started is not None:
+                on_exec_started()
             # Popen can return a live child after a signal was recorded during
             # acquisition. Check before waiting or forwarding any more input.
             _raise_if_guest_command_cancelled(cancellation_state)
@@ -1202,10 +1235,11 @@ def _run_guest_ssh(argv: list[str], *, tty: bool, timeout: float,
 
 def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
                capture_limit: int | None = None, capture_stderr_limit: int = 0,
-               forward_stdin: bool = False,
-               terminal_fd: int | None = None,
-               cancellation_state: dict | None = None,
-               ssh_port: int = SSH_PORT, identity_file: pathlib.Path = CONTROL_KEY,
+                forward_stdin: bool = False,
+                terminal_fd: int | None = None,
+                cancellation_state: dict | None = None,
+                on_exec_started=None,
+                ssh_port: int = SSH_PORT, identity_file: pathlib.Path = CONTROL_KEY,
                known_hosts: pathlib.Path = KNOWN_HOSTS,
                expected_identity_uid: int | None = None,
                runtime_directory: pathlib.Path | None = None,
@@ -1248,6 +1282,7 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
         return _run_guest_ssh(ssh, tty=tty, timeout=timeout, forward_stdin=forward_stdin,
                               terminal_fd=terminal_fd,
                               cancellation_state=cancellation_state,
+                              on_exec_started=on_exec_started,
                               capture_limit=capture_limit,
                               capture_stderr_limit=capture_stderr_limit)
     finally:
@@ -1267,6 +1302,7 @@ def _guest_ssh(command: str, *, tty: bool = False, timeout: float = 20,
 
 
 def run_interactive_guest_ssh(command: str, *, terminal_fd: int,
+                              on_exec_started=None,
                               ssh_port: int = SSH_PORT,
                               identity_file: pathlib.Path = CONTROL_KEY,
                               known_hosts: pathlib.Path = KNOWN_HOSTS,
@@ -1280,6 +1316,7 @@ def run_interactive_guest_ssh(command: str, *, terminal_fd: int,
         raise Refused("interactive guest SSH requires a terminal descriptor")
     return _guest_ssh(
         command, tty=True, timeout=24 * 3600, terminal_fd=terminal_fd,
+        on_exec_started=on_exec_started,
         ssh_port=ssh_port, identity_file=identity_file, known_hosts=known_hosts,
         expected_identity_uid=expected_identity_uid,
         runtime_directory=runtime_directory, expected_runtime_uid=expected_runtime_uid)
@@ -1308,7 +1345,7 @@ def guest_command_shell_line(command_argv: list[str] | tuple[str, ...],
     if argument_bytes > GUEST_COMMAND_BYTES_LIMIT:
         raise Refused("guest command argv exceeds its fixed byte bound")
     bounded_argv = [
-        "/usr/bin/timeout", f"--signal={GUEST_COMMAND_REMOTE_TIMEOUT_SIGNAL}",
+        GUEST_TIMEOUT_BINARY, f"--signal={GUEST_COMMAND_REMOTE_TIMEOUT_SIGNAL}",
         f"{timeout_seconds}s", *command_argv,
     ]
     command = shlex.join(bounded_argv)

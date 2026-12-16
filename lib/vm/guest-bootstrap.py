@@ -501,7 +501,38 @@ export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128
 export http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128
 @WORKSPACE@
 apt-get update
-apt-get install -y ca-certificates curl uidmap dbus-user-session slirp4netns fuse-overlayfs kmod iptables
+# Resolute build-essential requires the uutils provider. That provider also
+# installs GNU coreutils as gnu-coreutils, but owns /usr/bin/timeout with a
+# uutils symlink; divert only that leaf so the service contract stays GNU.
+apt-get install -y ca-certificates coreutils coreutils-from-uutils curl uidmap dbus-user-session slirp4netns fuse-overlayfs kmod iptables
+expected_timeout_diversion='local diversion of /usr/bin/timeout to /usr/bin/timeout.uutils'
+timeout_diversion="$(dpkg-divert --list /usr/bin/timeout)"
+if [[ "$timeout_diversion" == "$expected_timeout_diversion" ]]; then
+  [[ -L /usr/bin/timeout.uutils && "$(readlink /usr/bin/timeout.uutils)" == '../lib/cargo/bin/coreutils/timeout' ]] \
+    || { echo 'the existing uutils timeout diversion is not the expected package link' >&2; exit 1; }
+  [[ -L /usr/bin/timeout && "$(readlink /usr/bin/timeout)" == 'gnutimeout' ]] \
+    || { echo 'the existing GNU timeout selection is not the expected package link' >&2; exit 1; }
+elif [[ -z "$timeout_diversion" ]]; then
+  [[ -L /usr/bin/timeout && "$(readlink /usr/bin/timeout)" == '../lib/cargo/bin/coreutils/timeout' ]] \
+    || { echo 'the installed uutils timeout path differs from the Resolute package contract' >&2; exit 1; }
+  dpkg-divert --local --add --rename --divert /usr/bin/timeout.uutils /usr/bin/timeout
+  [[ -L /usr/bin/timeout.uutils && "$(readlink /usr/bin/timeout.uutils)" == '../lib/cargo/bin/coreutils/timeout' \
+     && ! -e /usr/bin/timeout && ! -L /usr/bin/timeout ]] \
+    || { echo 'the uutils timeout path could not be safely diverted' >&2; exit 1; }
+  ln -s gnutimeout /usr/bin/timeout
+else
+  echo 'the existing timeout diversion is not the approved GNU selection' >&2
+  exit 1
+fi
+[[ "$(dpkg-query -W -f='${Status}' coreutils-from-uutils)" == 'install ok installed' \
+   && "$(dpkg-query -W -f='${Status}' gnu-coreutils)" == 'install ok installed' \
+   && "$(dpkg-query -S /usr/bin/gnutimeout)" == 'gnu-coreutils: /usr/bin/gnutimeout' \
+   && "$(readlink -f /usr/bin/timeout)" == '/usr/bin/gnutimeout' ]] \
+  || { echo 'GNU timeout package ownership or path verification failed' >&2; exit 1; }
+timeout_version="$(LC_ALL=C /usr/bin/timeout --version)"
+timeout_version_first_line="${timeout_version%%$'\n'*}"
+[[ "$timeout_version_first_line" =~ ^timeout\ \(GNU\ coreutils\)\ [0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
+  || { echo 'the provisioned /usr/bin/timeout is not GNU coreutils' >&2; exit 1; }
 apt-get install -y --no-install-recommends nodejs libnode-dev build-essential
 python3 -I @NPM_BOOTSTRAP@ install-npm
 modprobe nf_tables

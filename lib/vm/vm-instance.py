@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import pathlib
 import re
+import stat
 
 
 PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
@@ -22,6 +23,38 @@ PROFILE_PORT_LAST_START = 23220
 
 class InvalidInstance(ValueError):
     """A protected instance record cannot safely describe a VM instance."""
+
+
+def _socket_metadata(info, *, uid: int, gid: int,
+                     modes: tuple[int, ...] = (0o600, 0o700)):
+    """Validate one captured private QMP socket stat result without following links."""
+    mode = stat.S_IMODE(info.st_mode)
+    kind = ("socket" if stat.S_ISSOCK(info.st_mode) else
+            "symlink" if stat.S_ISLNK(info.st_mode) else
+            "directory" if stat.S_ISDIR(info.st_mode) else
+            "regular" if stat.S_ISREG(info.st_mode) else "other")
+    evidence = (f"type={kind} uid={info.st_uid} gid={info.st_gid} "
+                f"mode={mode:04o} nlink={info.st_nlink}")
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+            or mode not in modes or info.st_nlink != 1):
+        raise InvalidInstance("QMP socket metadata is unsafe; " + evidence)
+    return info
+
+
+def validate_qmp_socket(path: pathlib.Path, *, uid: int, gid: int,
+                        modes: tuple[int, ...] = (0o600, 0o700)):
+    """Validate the exact type, service identity, private mode, and link count."""
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise InvalidInstance("QMP socket metadata is unavailable") from error
+    return _socket_metadata(info, uid=uid, gid=gid, modes=modes)
+
+
+def validate_qmp_socket_stat(info, *, uid: int, gid: int,
+                             modes: tuple[int, ...] = (0o600, 0o700)):
+    """Validate an already captured lstat result for race-safe cleanup checks."""
+    return _socket_metadata(info, uid=uid, gid=gid, modes=modes)
 
 
 @dataclasses.dataclass(frozen=True)

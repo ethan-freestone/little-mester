@@ -37,6 +37,25 @@ class TTYBuffer(io.StringIO):
 
 
 class OwnerAcceptanceTests(unittest.TestCase):
+    def test_interactive_profile_uses_static_sudo_arguments_and_inherits_terminal(self):
+        results = [
+            subprocess.CompletedProcess([], 0, b"", b""),
+            subprocess.CompletedProcess([], 130, b"", b""),
+        ]
+        with (mock.patch.dict(acceptance.os.environ, {"TERM": "xterm-256color"}),
+              mock.patch.object(acceptance.subprocess, "run", side_effect=results) as run):
+            self.assertEqual(acceptance.owner_profile("ssh", "dev"), 130)
+
+        self.assertEqual(run.call_count, 2)  # fixed terminfo check, then sudo
+        command, options = run.call_args_list[-1].args[0], run.call_args_list[-1].kwargs
+        self.assertEqual(command, [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY),
+            "interactive", "ssh", "dev"])
+        self.assertNotIn("input", options)
+        self.assertNotIn("stdin", options)
+        self.assertEqual(options["env"]["TERM"], "xterm-256color")
+        self.assertNotIn("SUDO_UID", options["env"])
+
     def test_protected_sudoers_bytes_are_read_only_and_still_available_for_integrity_check(self):
         expected = b"%lm-vm-control ALL=(root) NOPASSWD: fixed-command\n"
         path = pathlib.Path("/protected/install/sudoers/little-mester-vm")

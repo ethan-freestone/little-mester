@@ -520,6 +520,16 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, check=False).returncode == 0):
         env["TERM"] = term
+    if operation in ("ssh", "tui"):
+        # Interactive traffic must use the caller's inherited terminal. Do not
+        # frame JSON on sudo stdin, which is also where queued terminal input
+        # would otherwise be consumed.
+        result = subprocess.run(
+            [SUDO, "-n", str(PROFILE_CONTROL_ENTRY), "interactive", operation, name],
+            env=env, check=False)
+        # Preserve the fixed helper/SSH result. Journald's bounded route event
+        # distinguishes helper refusal from an SSH/application exit code.
+        return result.returncode
     if operation == "exec":
         try:
             input_fd = sys.stdin.fileno()

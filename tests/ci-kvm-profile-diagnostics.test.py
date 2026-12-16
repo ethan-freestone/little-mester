@@ -3087,6 +3087,8 @@ class ProfileRouteJournalDiagnosticTests(unittest.TestCase):
             {"SYSLOG_IDENTIFIER": identifier,
              "MESSAGE": "lm_profile_route operation=tui phase=ssh_exec_returned status=255"},
             {"SYSLOG_IDENTIFIER": identifier,
+             "MESSAGE": "lm_profile_route operation=ssh phase=helper_refused"},
+            {"SYSLOG_IDENTIFIER": identifier,
              "MESSAGE": "lm_profile_route operation=ssh phase=ssh_exec_returned status=999"},
             {"SYSLOG_IDENTIFIER": identifier,
              "MESSAGE": "lm_profile_route operation=ssh phase=unknown_phase"},
@@ -3095,11 +3097,26 @@ class ProfileRouteJournalDiagnosticTests(unittest.TestCase):
         ]
         summary = PROFILE.summarize_profile_route_journal_output(
             "\n".join(json.dumps(record) for record in records))
-        self.assertIn("state=available records=2 malformed=1", summary)
+        self.assertIn("state=available records=3 malformed=1", summary)
         self.assertIn("route_event[1]=operation=ssh phase=request_received", summary)
         self.assertIn("route_event[2]=operation=tui phase=ssh_exec_returned status=255", summary)
+        self.assertIn("route_event[3]=operation=ssh phase=helper_refused", summary)
+        self.assertIn("route_result[ssh]=helper_refused", summary)
+        self.assertIn("route_result[tui]=ssh_exit status=255", summary)
         self.assertNotIn("unknown_phase", summary)
         self.assertNotIn("ROUTE_SECRET_CANARY", summary)
+
+    def test_route_failure_classification_uses_only_the_fixed_route_summary(self):
+        with mock.patch.object(PROFILE, "profile_route_journal_diagnostic_summary",
+                               return_value=("state=available\n"
+                                             "route_result[ssh]=helper_refused")):
+            self.assertEqual(
+                PROFILE.profile_route_failure_classification("ssh"), "helper_refused")
+        with mock.patch.object(PROFILE, "profile_route_journal_diagnostic_summary",
+                               return_value="state=unavailable reason=journal-command-failed"):
+            self.assertEqual(
+                PROFILE.profile_route_failure_classification("tui"),
+                "route-outcome-unavailable")
 
     def test_route_summary_fails_closed_on_command_and_capture_limits(self):
         self.assertEqual(
@@ -5484,6 +5501,13 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
         self.assertLess(start, interactive)
         self.assertLess(noninteractive, interactive)
         self.assertLess(tui, forced_stop)
+        for result_label in (
+                "profile_forced_stop_signal=PASS", "profile_forced_stop_death=PASS",
+                "profile_forced_stop_down=PASS", "profile_forced_stop_artifact_cleanup=PASS",
+                "profile_forced_stop_restart=PASS", "profile_forced_stop_persistence="):
+            self.assertIn(result_label, source)
+        self.assertIn("disk_marker_retained and workspace_marker_retained", source)
+        self.assertNotIn('profile_forced_stop_recovery=PASS disk_marker=true', source)
         self.assertIn('record_profile_stage(\n                "interactive_ssh", "FAIL"',
                       source[interactive:end])
         self.assertIn("with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS)",
@@ -5513,23 +5537,57 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
     def test_noninteractive_guest_exec_requires_exact_public_stdout(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
         observed = []
+        realistic_gnu_version = (
+            b"timeout (GNU coreutils) 9.4\n"
+            b"Copyright (C) 2023 Free Software Foundation, Inc.\n"
+            b"License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
+            b"This is free software: you are free to change and redistribute it.\n"
+            b"There is NO WARRANTY, to the extent permitted by law.\n\n"
+            b"Written by P\xc3\xa1draig Brady.\n")
 
-        def guest_exec(_instance, command, *, phase, timeout):
-            observed.append((command, phase, timeout))
-            match = re.fullmatch(r"printf '%s' (LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32})",
-                                 command)
-            self.assertIsNotNone(match)
-            self.assertEqual(phase, "profile_guest_noninteractive_exec")
-            self.assertEqual(timeout, 30)
-            return match.group(1).encode("ascii")
+        def guest_exec_for(version_output):
+            def guest_exec(_instance, command, *, phase, timeout):
+                observed.append((command, phase, timeout))
+                if command == "LC_ALL=C /usr/bin/timeout --version":
+                    self.assertEqual(phase, "profile_guest_timeout_tool_qualification")
+                    self.assertEqual(timeout, 30)
+                    return version_output
+                match = re.fullmatch(
+                    r"printf '%s' (LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32})", command)
+                self.assertIsNotNone(match)
+                self.assertEqual(phase, "profile_guest_noninteractive_exec")
+                self.assertEqual(timeout, 30)
+                return match.group(1).encode("ascii")
+            return guest_exec
 
-        with mock.patch.object(PROFILE, "profile_guest_exec", side_effect=guest_exec):
+        with mock.patch.object(PROFILE, "profile_guest_exec",
+                               side_effect=guest_exec_for(realistic_gnu_version)):
             result = PROFILE.qualify_profile_noninteractive_guest_exec(instance)
             self.assertRegex(result.decode("ascii"), r"^LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32}$")
-            with mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"wrong"), \
-                 self.assertRaisesRegex(RuntimeError, "unexpected output"):
+        self.assertEqual(len(observed), 2)
+        observed.clear()
+
+        bad_versions = (
+            b"timeout (GNU coreutils) 9.4\n",
+            b"notice: timeout version follows\n" + realistic_gnu_version,
+            realistic_gnu_version + b"unexpected extra output\n",
+            realistic_gnu_version.replace(
+                b"timeout (GNU coreutils)", b"timeout (uutils coreutils)", 1),
+            realistic_gnu_version.replace(b"9.4\n", b"9.x\n", 1),
+            b"timeout (GNU coreutils) 9.4\r\n" + realistic_gnu_version.split(b"\n", 1)[1],
+            b"x" * (PROFILE.GNU_TIMEOUT_VERSION_OUTPUT_LIMIT + 1),
+        )
+        for version_output in bad_versions:
+            with (self.subTest(version_output=version_output[:60]),
+                  mock.patch.object(PROFILE, "profile_guest_exec",
+                                    side_effect=guest_exec_for(version_output)),
+                  self.assertRaisesRegex(
+                      RuntimeError, "explicitly provisioned GNU coreutils")):
                 PROFILE.qualify_profile_noninteractive_guest_exec(instance)
-        self.assertEqual(len(observed), 1)
+
+        with mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"wrong"), \
+             self.assertRaisesRegex(RuntimeError, "unexpected output"):
+            PROFILE.qualify_profile_noninteractive_guest_exec(instance)
 
     def test_bounded_noninteractive_exec_over_real_openssh(self):
         """Exercise quoting, streams, stdin, status, timeout, and cleanup via sshd."""

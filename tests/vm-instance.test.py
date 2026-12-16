@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
+import socket
+import stat
 import sys
+import tempfile
 import unittest
 
 
@@ -106,6 +110,42 @@ class InstanceDescriptorTests(unittest.TestCase):
                 {"workspace_path": "/tmp/x\nExecStart=/bin/sh"}):
             with self.subTest(changes=changes), self.assertRaises(instance_module.InvalidInstance):
                 self.profile(**changes)
+
+    def test_qmp_socket_validator_requires_private_owned_single_link_socket(self):
+        with tempfile.TemporaryDirectory(prefix="vm-instance-qmp-") as temporary:
+            path = pathlib.Path(temporary) / "qmp.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                listener.bind(str(path))
+                os.chmod(path, 0o700)
+                info = instance_module.validate_qmp_socket(
+                    path, uid=os.getuid(), gid=os.getgid())
+                self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                self.assertEqual((info.st_uid, info.st_gid), (os.getuid(), os.getgid()))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+                self.assertEqual(info.st_nlink, 1)
+
+                with self.assertRaisesRegex(instance_module.InvalidInstance, "mode=0755"):
+                    os.chmod(path, 0o755)
+                    instance_module.validate_qmp_socket(
+                        path, uid=os.getuid(), gid=os.getgid())
+                os.chmod(path, 0o700)
+                with self.assertRaisesRegex(instance_module.InvalidInstance, "gid="):
+                    instance_module.validate_qmp_socket(
+                        path, uid=os.getuid(), gid=os.getgid() + 1)
+                link = pathlib.Path(temporary) / "qmp-link"
+                link.symlink_to(path)
+                with self.assertRaisesRegex(instance_module.InvalidInstance, "type=symlink"):
+                    instance_module.validate_qmp_socket(
+                        link, uid=os.getuid(), gid=os.getgid())
+            finally:
+                listener.close()
+
+            regular = pathlib.Path(temporary) / "regular"
+            regular.write_text("not a socket", encoding="ascii")
+            with self.assertRaisesRegex(instance_module.InvalidInstance, "type=regular"):
+                instance_module.validate_qmp_socket(
+                    regular, uid=os.getuid(), gid=os.getgid())
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import grp
 import hashlib
 import importlib.abc
 import importlib.util
+import inspect
 import json
 import os
 import pathlib
@@ -38,6 +39,7 @@ from typing import Any, TypedDict
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 FIXED_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
+PROFILE_UNIT_DIRECTORY = pathlib.Path("/etc/systemd/system")
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 MAPPING_ROOT = CONFIG / "profiles"
 STATE_ROOT = pathlib.Path("/var/lib/little-mester-vm/profiles")
@@ -59,8 +61,8 @@ PROFILE_ROUTE_TRACE_PHASES = frozenset({
     "maintenance_lock_acquired", "owner_authorized", "profile_lock_wait",
     "profile_lock_acquired", "profile_resolve_started", "profile_resolved",
     "ssh_artifacts_verified", "runtime_lease_wait", "runtime_lease_acquired",
-    "tty_open_started", "tty_opened", "privileges_dropped",
-    "ssh_exec_started", "ssh_exec_returned",
+    "terminal_stdio_verified", "privileges_dropped", "ssh_exec_started",
+    "ssh_exec_returned", "helper_refused",
 })
 QMP_STOP_SECONDS = 18.0
 LEGACY_PROFILE_BASE_MANIFEST = hashlib.sha256(
@@ -2059,7 +2061,7 @@ def _seed_profile(instance, *, owner_uid: int) -> None:
 
 
 def _write_units(instance) -> None:
-    unit_root = pathlib.Path("/etc/systemd/system")
+    unit_root = PROFILE_UNIT_DIRECTORY
     for role, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
                        ("workspace", instance.workspace_unit),
                        ("metrics", instance.metrics_unit)):
@@ -2168,6 +2170,140 @@ def _publish_profile_dropin(path: pathlib.Path, payload: bytes,
         raise
 
 
+MAX_PROFILE_UNIT_BYTES = 64 * 1024
+
+
+def _read_profile_unit_fd(fd: int) -> bytes:
+    content = bytearray()
+    while len(content) <= MAX_PROFILE_UNIT_BYTES:
+        chunk = os.read(fd, min(8192, MAX_PROFILE_UNIT_BYTES + 1 - len(content)))
+        if not chunk:
+            break
+        content.extend(chunk)
+    if len(content) > MAX_PROFILE_UNIT_BYTES:
+        raise Refused("profile unit exceeds its fixed byte limit")
+    return bytes(content)
+
+
+def _replace_legacy_profile_unit(path: pathlib.Path, payload: bytes,
+                                 previous: bytes) -> None:
+    """Atomically replace only a protected profile unit with exact approved old bytes."""
+    parent = path.parent
+    _check_protected_ancestry(parent)
+    _safe_root_dir(parent, mode=0o755)
+    parent_fd = os.open(
+        parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    temp_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+    temp_created = False
+    try:
+        old_fd = os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd)
+        try:
+            old_info = os.fstat(old_fd)
+            if (not stat.S_ISREG(old_info.st_mode) or old_info.st_uid != 0
+                    or old_info.st_gid != 0 or stat.S_IMODE(old_info.st_mode) != 0o644
+                    or old_info.st_nlink != 1):
+                raise Refused("preserving profile unit with unsafe migration metadata")
+            if _read_profile_unit_fd(old_fd) != previous:
+                raise Refused("preserving profile unit changed before its authorized migration")
+        finally:
+            os.close(old_fd)
+
+        temp_fd = os.open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600, dir_fd=parent_fd)
+        temp_created = True
+        try:
+            view = memoryview(payload)
+            while view:
+                count = os.write(temp_fd, view)
+                if count <= 0:
+                    raise Refused("profile unit migration write made no progress")
+                view = view[count:]
+            os.fchown(temp_fd, 0, 0)
+            os.fchmod(temp_fd, 0o644)
+            os.fsync(temp_fd)
+        finally:
+            os.close(temp_fd)
+
+        current_fd = os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd)
+        try:
+            current_info = os.fstat(current_fd)
+            if ((current_info.st_dev, current_info.st_ino) !=
+                    (old_info.st_dev, old_info.st_ino)
+                    or not stat.S_ISREG(current_info.st_mode)
+                    or current_info.st_uid != 0 or current_info.st_gid != 0
+                    or stat.S_IMODE(current_info.st_mode) != 0o644
+                    or current_info.st_nlink != 1
+                    or _read_profile_unit_fd(current_fd) != previous):
+                raise Refused("preserving profile unit changed before atomic migration")
+        finally:
+            os.close(current_fd)
+
+        os.replace(temp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        temp_created = False
+        os.fsync(parent_fd)
+    except Refused:
+        raise
+    except OSError as error:
+        raise Refused("profile unit could not be atomically migrated") from error
+    finally:
+        if temp_created:
+            try:
+                os.unlink(temp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def _migrate_profile_vm_unit_umask(instance) -> None:
+    """Upgrade only the exact prior VM unit, after proving the profile is stopped."""
+    _require_profile_units_stopped(instance)
+    _check_protected_ancestry(PROFILE_UNIT_DIRECTORY)
+    _safe_root_dir(PROFILE_UNIT_DIRECTORY, mode=0o755)
+    for role in ("proxy", "workspace", "metrics"):
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+
+    expected = _expected_unit_text(instance, role="vm")
+    umask_line = b"UMask=0077\n"
+    if expected.count(umask_line) != 1:
+        raise Refused("fixed VM unit renderer has no unique private umask")
+    legacy = expected.replace(umask_line, b"", 1)
+    path = PROFILE_UNIT_DIRECTORY / instance.vm_unit
+    try:
+        current_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(current_fd)
+            current = _read_profile_unit_fd(current_fd)
+        finally:
+            os.close(current_fd)
+    except OSError as error:
+        raise Refused(f"protected profile unit is unavailable: {instance.vm_unit}") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+        raise Refused("preserving profile VM unit with unsafe migration metadata")
+    if current == legacy:
+        _replace_legacy_profile_unit(path, expected, legacy)
+    elif current != expected:
+        raise Refused(
+            f"preserving profile unit that differs from its fixed renderer: {instance.vm_unit}")
+
+    # Reload even when the file is already current: this also recovers a prior
+    # crash after atomic rename but before systemd observed the new bytes.
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=30, check=True)
+    for role in PROFILE_UNIT_ROLES:
+        unit = getattr(instance, f"{role}_unit")
+        _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+
+
 def _expected_unit_text(instance, *, role: str) -> bytes:
     # Unit bytes are regenerated by the same fixed, signed renderer used at install.
     helper = str(FIXED_HELPER)
@@ -2180,6 +2316,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
             f"BindsTo={instance.proxy_unit} {instance.workspace_unit} {instance.metrics_unit}\n\n"
             "[Service]\nType=exec\n"
             f"User={instance.owner_uid}\n"
+            "UMask=0077\n"
             f"ExecStart=!/usr/bin/python3 -I {helper} service qemu {instance.name}\n"
             f"ExecStartPost=!/usr/bin/python3 -I {helper} service guest-ready {instance.name} $MAINPID\n"
             f"ExecStop=!/usr/bin/python3 -I {helper} service qmp-stop {instance.name} $MAINPID\n"
@@ -2314,7 +2451,7 @@ def _expected_workspace_dropin(instance) -> bytes:
 
 
 def _verify_unit_bytes(unit: str, expected: bytes) -> None:
-    path = pathlib.Path("/etc/systemd/system") / unit
+    path = PROFILE_UNIT_DIRECTORY / unit
     try:
         info = os.lstat(path)
         actual = path.read_bytes()
@@ -3231,6 +3368,24 @@ def _drop_privileges(user: pwd.struct_passwd, supplementary: list[int]) -> None:
         raise Refused("profile service could not set no_new_privs after identity drop")
 
 
+def _inherited_interactive_terminal_fd() -> int:
+    """Require the invocation's inherited stdio to be one foreground terminal."""
+    descriptors = (0, 1, 2)
+    if not all(os.isatty(fd) for fd in descriptors):
+        raise Refused("profile SSH/TUI requires inherited terminal stdin, stdout, and stderr")
+    try:
+        identities = []
+        for fd in descriptors:
+            info = os.fstat(fd)
+            identities.append((info.st_dev, info.st_ino, info.st_rdev))
+        foreground = os.tcgetpgrp(0)
+    except OSError as error:
+        raise Refused("profile SSH/TUI inherited terminal is unavailable") from error
+    if len(set(identities)) != 1 or foreground != os.getpgrp():
+        raise Refused("profile SSH/TUI requires one inherited foreground terminal")
+    return 0
+
+
 def _service_qemu(name: str) -> None:
     if os.geteuid() != 0:
         raise Refused("profile QEMU service entrypoint must be invoked by its fixed systemd unit")
@@ -3265,6 +3420,10 @@ def _service_qemu(name: str) -> None:
             os.set_inheritable(maintenance_fd, True)
             os.set_inheritable(sha_lock_fd, True)
             try:
+                # This fixed helper is shared across pinned profile runtimes;
+                # set the QMP socket umask here so even older immutable
+                # system-vm launchers create a private socket.
+                os.umask(0o077)
                 lifecycle.exec_qemu(
                     instance, lock_fd=code_lock_fd,
                     profile_artifacts=mapping["provisioning"]["artifacts"])
@@ -3360,9 +3519,29 @@ def _check_profile_qmp_pidfd(pidfd: int) -> None:
         raise Refused("QEMU MainPID exited during identity-bound QMP operation")
 
 
+def _validate_profile_qmp_socket_metadata(path: pathlib.Path, *, service_uid: int,
+                                          service_gid: int):
+    """Validate QMP socket metadata using the shared fixed instance policy."""
+    policy = _core()._instance_policy()
+    try:
+        return policy.validate_qmp_socket(path, uid=service_uid, gid=service_gid)
+    except policy.InvalidInstance as error:
+        raise Refused(str(error)) from error
+
+
+def _validate_profile_qmp_socket_stat(info, *, service_uid: int, service_gid: int):
+    policy = _core()._instance_policy()
+    try:
+        return policy.validate_qmp_socket_stat(
+            info, uid=service_uid, gid=service_gid)
+    except policy.InvalidInstance as error:
+        raise Refused(str(error)) from error
+
+
 def _open_profile_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
                            qmp_socket_path: pathlib.Path, service_uid: int,
-                           deadline: float, pidfd: int):
+                           deadline: float, pidfd: int,
+                           service_gid: int | None = None):
     _check_profile_qmp_pidfd(pidfd)
     try:
         runtime_info = os.lstat(qmp_runtime)
@@ -3374,12 +3553,13 @@ def _open_profile_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
         raise Refused("QMP RuntimeDirectory must be private to the dedicated VM service identity")
     if qmp_socket_path != qmp_runtime / "qmp.sock":
         raise Refused("QMP socket is outside its fixed private runtime directory")
-    try:
-        socket_info = os.lstat(qmp_socket_path)
-    except OSError as error:
-        raise Refused("private QMP socket is unavailable") from error
-    if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid != service_uid:
-        raise Refused("QMP socket has unsafe type or owner")
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            raise Refused("QMP service group is unavailable") from error
+    _validate_profile_qmp_socket_metadata(
+        qmp_socket_path, service_uid=service_uid, service_gid=service_gid)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.settimeout(min(2.0, max(0.1, deadline - time.monotonic())))
@@ -3413,7 +3593,8 @@ def _open_profile_qmp_peer(pid: int, *, qmp_runtime: pathlib.Path,
 
 def _fixed_profile_qmp_powerdown_and_wait(
         pid: int, *, timeout_seconds: float, qmp_runtime: pathlib.Path,
-        qmp_socket_path: pathlib.Path, service_uid: int) -> None:
+        qmp_socket_path: pathlib.Path, service_uid: int,
+        service_gid: int | None = None) -> None:
     if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 20:
         raise Refused("invalid fixed QMP stop request")
     try:
@@ -3424,10 +3605,17 @@ def _fixed_profile_qmp_powerdown_and_wait(
         raise Refused("could not bind shutdown to the systemd MainPID") from error
     deadline = time.monotonic() + timeout_seconds
     client = None
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            os.close(pidfd)
+            raise Refused("QMP service group is unavailable") from error
     try:
         client, buffer = _open_profile_qmp_peer(
             pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
-            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+            service_uid=service_uid, service_gid=service_gid,
+            deadline=deadline, pidfd=pidfd)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise Refused("QMP exchange exceeded its bounded deadline")
@@ -3456,7 +3644,8 @@ def _fixed_profile_qmp_powerdown_and_wait(
 
 def _fixed_profile_qmp_query_status(
         pid: int, *, qmp_runtime: pathlib.Path, qmp_socket_path: pathlib.Path,
-        service_uid: int, timeout_seconds: float = 2.0) -> dict[str, bool | str]:
+        service_uid: int, service_gid: int | None = None,
+        timeout_seconds: float = 2.0) -> dict[str, bool | str]:
     if type(pid) is not int or pid <= 1 or not 0 < timeout_seconds <= 5:
         raise Refused("invalid bounded QMP observation request")
     deadline = time.monotonic() + timeout_seconds
@@ -3464,10 +3653,17 @@ def _fixed_profile_qmp_query_status(
         pidfd = os.pidfd_open(pid, 0)
     except OSError as error:
         raise Refused("could not bind QMP observation to the exact QEMU PID") from error
+    if service_gid is None:
+        try:
+            service_gid = pwd.getpwuid(service_uid).pw_gid
+        except KeyError as error:
+            os.close(pidfd)
+            raise Refused("QMP service group is unavailable") from error
     try:
         client, buffer = _open_profile_qmp_peer(
             pid, qmp_runtime=qmp_runtime, qmp_socket_path=qmp_socket_path,
-            service_uid=service_uid, deadline=deadline, pidfd=pidfd)
+            service_uid=service_uid, service_gid=service_gid,
+            deadline=deadline, pidfd=pidfd)
     except BaseException:
         os.close(pidfd)
         raise
@@ -3505,7 +3701,8 @@ def _service_qmp_stop(name: str, pid_text: str) -> None:
     _fixed_profile_qmp_powerdown_and_wait(
         int(pid_text), timeout_seconds=QMP_STOP_SECONDS,
         qmp_runtime=instance.qmp_runtime, qmp_socket_path=instance.qmp_socket,
-        service_uid=mapping["accounts"]["vm"]["uid"])
+        service_uid=mapping["accounts"]["vm"]["uid"],
+        service_gid=mapping["accounts"]["vm"]["gid"])
 
 
 def _service_qmp_status(name: str, pid_text: str) -> None:
@@ -3517,7 +3714,8 @@ def _service_qmp_status(name: str, pid_text: str) -> None:
     observation = _fixed_profile_qmp_query_status(
         int(pid_text), qmp_runtime=instance.qmp_runtime,
         qmp_socket_path=instance.qmp_socket,
-        service_uid=mapping["accounts"]["vm"]["uid"], timeout_seconds=2.0)
+        service_uid=mapping["accounts"]["vm"]["uid"],
+        service_gid=mapping["accounts"]["vm"]["gid"], timeout_seconds=2.0)
     print("profile_qmp_status=" + json.dumps(observation, sort_keys=True,
                                              separators=(",", ":")), flush=True)
 
@@ -3724,10 +3922,8 @@ def _cleanup_qmp_socket(instance) -> None:
         info = os.lstat(path)
     except FileNotFoundError:
         return
-    if (not stat.S_ISSOCK(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != vm_user.pw_uid or info.st_gid != vm_user.pw_gid
-            or stat.S_IMODE(info.st_mode) not in (0o600, 0o700) or info.st_nlink != 1):
-        raise Refused("preserving unexpected profile QMP socket evidence")
+    _validate_profile_qmp_socket_stat(
+        info, service_uid=vm_user.pw_uid, service_gid=vm_user.pw_gid)
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         probe.settimeout(1.0)
@@ -3745,10 +3941,10 @@ def _cleanup_qmp_socket(instance) -> None:
         current = os.lstat(path)
     except FileNotFoundError:
         return
+    _validate_profile_qmp_socket_stat(
+        current, service_uid=vm_user.pw_uid, service_gid=vm_user.pw_gid)
     if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-            or not stat.S_ISSOCK(current.st_mode) or current.st_uid != vm_user.pw_uid
-            or current.st_gid != vm_user.pw_gid
-            or stat.S_IMODE(current.st_mode) not in (0o600, 0o700)):
+            or current.st_nlink != info.st_nlink):
         raise Refused("profile QMP socket changed during stale cleanup")
     os.unlink(path)
 
@@ -6079,10 +6275,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                 fcntl.flock(catalog_lock_fd, fcntl.LOCK_UN)
             _ensure_runtime_dirs(instance)
             _verify_profile_virtiofs_root()
-            for role, unit in (("vm", instance.vm_unit), ("proxy", instance.proxy_unit),
-                               ("workspace", instance.workspace_unit),
-                               ("metrics", instance.metrics_unit)):
-                _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+            _migrate_profile_vm_unit_umask(instance)
             _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
             _verify_owner_ssh_artifacts(mapping, instance)
             _cleanup_proxy_port_file(instance)
@@ -6182,48 +6375,42 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         _profile_route_event(operation, "runtime_lease_wait")
         with _system_vm_lease(instance, mapping) as lifecycle:
             _profile_route_event(operation, "runtime_lease_acquired")
-            _profile_route_event(operation, "tty_open_started")
-            try:
-                tty = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
-            except OSError as error:
-                raise Refused("profile SSH/TUI requires an interactive controlling terminal") from error
-            try:
-                if not os.isatty(tty):
-                    raise Refused("profile SSH/TUI requires an interactive controlling terminal")
-                _profile_route_event(operation, "tty_opened")
-                term = os.environ.get("TERM", "")
-                os.environ.clear()
-                os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
-                                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
-                if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
-                    os.environ["TERM"] = term
-                if maintenance_lock_fd is not None:
-                    fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
-                _drop_privileges(owner, [])
-                _profile_route_event(operation, "privileges_dropped")
-                remote_command = ("/usr/local/bin/lm-opencode" if operation == "tui"
-                                  else "/bin/bash -l")
-                _profile_route_event(operation, "ssh_exec_started")
-                # The shared pinned runner stages credentials and gives this
-                # TTY FD to OpenSSH only after the request pipe has been read
-                # and privileges have been dropped. Keep request framing and
-                # interactive terminal input on separate descriptors.
-                run_interactive = getattr(lifecycle, "run_interactive_guest_ssh", None)
-                if not callable(run_interactive):
-                    raise Refused("the profile's pinned runtime does not support interactive SSH")
-                result = run_interactive(
-                    remote_command, terminal_fd=tty,
-                    ssh_port=instance.ssh_port, identity_file=instance.control_key,
-                    known_hosts=instance.known_hosts,
-                    expected_identity_uid=owner.pw_uid,
-                    runtime_directory=pathlib.Path(f"/run/user/{owner.pw_uid}"),
-                    expected_runtime_uid=owner.pw_uid)
-                _profile_route_event(
-                    operation, "ssh_exec_returned",
-                    status=(result if type(result) is int and 0 <= result <= 255 else None))
-                return result
-            finally:
-                os.close(tty)
+            terminal_fd = _inherited_interactive_terminal_fd()
+            _profile_route_event(operation, "terminal_stdio_verified")
+            term = os.environ.get("TERM", "")
+            os.environ.clear()
+            os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+            if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
+                os.environ["TERM"] = term
+            if maintenance_lock_fd is not None:
+                fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
+            _drop_privileges(owner, [])
+            _profile_route_event(operation, "privileges_dropped")
+            remote_command = ("/usr/local/bin/lm-opencode" if operation == "tui"
+                              else "/bin/bash -l")
+            run_interactive = getattr(lifecycle, "run_interactive_guest_ssh", None)
+            if not callable(run_interactive):
+                raise Refused("the profile's pinned runtime does not support interactive SSH")
+            arguments = {
+                "terminal_fd": terminal_fd,
+                "ssh_port": instance.ssh_port, "identity_file": instance.control_key,
+                "known_hosts": instance.known_hosts,
+                "expected_identity_uid": owner.pw_uid,
+                "runtime_directory": pathlib.Path(f"/run/user/{owner.pw_uid}"),
+                "expected_runtime_uid": owner.pw_uid,
+            }
+            # New runtimes can report the real post-Popen boundary. Older
+            # pinned runtimes remain usable through the same inherited FD but
+            # are not credited with an unobserved SSH-start event.
+            if "on_exec_started" in inspect.signature(run_interactive).parameters:
+                arguments["on_exec_started"] = lambda: _profile_route_event(
+                    operation, "ssh_exec_started")
+            result = run_interactive(remote_command, **arguments)
+            _profile_route_event(
+                operation, "ssh_exec_returned",
+                status=(result if type(result) is int and 0 <= result <= 255 else None))
+            return result
     raise Refused("unsupported named profile owner operation")
 
 
@@ -6460,6 +6647,8 @@ def main(argv: list[str] | None = None) -> int:
     # -I isolates imports/environment but still permits bytecode-cache writes.
     sys.dont_write_bytecode = True
     argv = sys.argv[1:] if argv is None else argv
+    route_operation = None
+    request: dict[str, Any] | None = None
     try:
         if os.geteuid() != 0:
             raise Refused("profile control requires its fixed root-owned sudo entrypoint")
@@ -6467,7 +6656,22 @@ def main(argv: list[str] | None = None) -> int:
             if argv == ["singleton-start-guard"]:
                 _singleton_start_guard()
                 return 0
-            if (len(argv) == 3 and argv[0] == "service"
+            if argv and argv[0] == "interactive":
+                if (len(argv) != 3 or argv[1] not in ("ssh", "tui")
+                        or re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2]) is None
+                        or argv[2] in _core()._instance_policy().RESERVED_NAMES):
+                    raise Refused("unsupported fixed interactive profile invocation")
+                route_operation = argv[1]
+                request = {
+                    "operation": argv[1], "name": argv[2], "runtime_sha": None,
+                    "workspace_path": None, "repository": None,
+                    "unsafe_recurse": False, "reassign": False,
+                }
+            else:
+                request = None
+            if request is not None:
+                pass
+            elif (len(argv) == 3 and argv[0] == "service"
                     and argv[1] in ("qemu", "proxy", "proxy-ready", "metrics", "metrics-ready",
                                     "workspace", "workspace-socket-ready")
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
@@ -6491,21 +6695,24 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 _service_proxy_ready(argv[2])
                 return 0
-            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-stop"
+            elif (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-stop"
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 _service_qmp_stop(argv[2], argv[3])
                 return 0
-            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "guest-ready"
+            elif (len(argv) == 4 and argv[0] == "service" and argv[1] == "guest-ready"
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 _service_guest_ready(argv[2], argv[3])
                 return 0
-            if (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-status"
+            elif (len(argv) == 4 and argv[0] == "service" and argv[1] == "qmp-status"
                     and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2])):
                 _service_qmp_status(argv[2], argv[3])
                 return 0
-            raise Refused("unsupported fixed profile service invocation")
-        request = _read_request()
+            elif request is None:
+                raise Refused("unsupported fixed profile service invocation")
+        else:
+            request = _read_request()
         if request["operation"] in ("ssh", "tui"):
+            route_operation = request["operation"]
             _profile_route_event(request["operation"], "request_received")
         raw_uid = os.environ.get("SUDO_UID", "")
         if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_uid):
@@ -6529,6 +6736,8 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             os.close(maintenance_fd)
     except (OSError, KeyError, Refused, ValueError, subprocess.SubprocessError) as error:
+        if route_operation in PROFILE_ROUTE_TRACE_OPERATIONS:
+            _profile_route_event(route_operation, "helper_refused")
         print(f"REFUSED: {error}", file=sys.stderr)
         return 2
 

@@ -53,6 +53,8 @@ vm = load("system_vm", ROOT / "lib/vm/system-vm.py")
 owner = load("vm_owner_acceptance", ROOT / "tools/vm-owner-acceptance")
 system_installer = load("vm_system_install", ROOT / "tools/vm-system-install")
 contract = load("parent_session_contract", ROOT / "lib/vm/parent-session-contract.py")
+gnu_timeout_fixture = load(
+    "gnu_timeout_fixture", ROOT / "tests/fixtures/gnu-timeout-package.py")
 bootstrap = load("guest_bootstrap", ROOT / "lib/vm/guest-bootstrap.py")
 acceptance = load("system_acceptance", ROOT / "lib/vm/system-acceptance.py")
 host_metrics_contract = load(
@@ -689,6 +691,7 @@ class SystemdPolicyTests(unittest.TestCase):
                       mock.patch.object(vm.os, "setgid", side_effect=event("setgid")),
                       mock.patch.object(vm.os, "setuid", side_effect=event("setuid")),
                       mock.patch.object(vm, "_set_no_new_privs", side_effect=event("nnp")),
+                      mock.patch.object(vm.os, "umask", side_effect=event("umask")) as umask,
                       mock.patch.object(vm, "prepare_qemu_launch", side_effect=prepare),
                       mock.patch.object(vm.os, "set_inheritable", side_effect=event("inherit")),
                       mock.patch.object(vm.os, "execv", side_effect=ExecReached),
@@ -699,11 +702,13 @@ class SystemdPolicyTests(unittest.TestCase):
 
                 validate_lock.assert_called_once_with(41)
                 setgroups.assert_called_once_with(groups)
+                umask.assert_called_once_with(0o077)
                 close.assert_called_once_with(descriptor)
                 self.assertLess(events.index("setgroups"), events.index("setgid"))
                 self.assertLess(events.index("setgid"), events.index("setuid"))
                 self.assertLess(events.index("setuid"), events.index("nnp"))
-                self.assertLess(events.index("nnp"), events.index("prepare"))
+                self.assertLess(events.index("nnp"), events.index("umask"))
+                self.assertLess(events.index("umask"), events.index("prepare"))
                 self.assertLess(events.index("prepare"), events.index("inherit"))
 
     def test_profile_qemu_provisioner_cache_is_sha_scoped_and_path_bound(self):
@@ -3534,6 +3539,19 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("prepare 1000", provision)
         self.assertIn("prepare 1000", provision)
         self.assertIn("@opencode/cli@2.2.5", provision)
+        self.assertIn(
+            "apt-get install -y ca-certificates coreutils coreutils-from-uutils curl uidmap",
+            provision)
+        self.assertIn(
+            "dpkg-divert --local --add --rename --divert /usr/bin/timeout.uutils /usr/bin/timeout",
+            provision)
+        self.assertIn("ln -s gnutimeout /usr/bin/timeout", provision)
+        self.assertIn("dpkg-query -S /usr/bin/gnutimeout", provision)
+        self.assertIn("readlink -f /usr/bin/timeout", provision)
+        self.assertLess(provision.index("coreutils-from-uutils"),
+                        provision.index("expected_timeout_diversion"))
+        self.assertLess(provision.index("GNU timeout package ownership"),
+                        provision.index("apt-get install -y --no-install-recommends nodejs"))
         self.assertIn("apt-get install -y --no-install-recommends nodejs libnode-dev build-essential",
                       provision)
         self.assertNotIn("nodejs npm", provision)
@@ -3926,6 +3944,54 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 control_public="ssh-ed25519 AAAA control\n")
             self.assertTrue(any(item["path"].endswith("/tui.tsx") for item in data["write_files"]))
 
+    def test_native_qemu_qmp_socket_mode_tracks_umask_and_shared_validator(self):
+        qemu = pathlib.Path("/usr/bin/qemu-system-x86_64")
+        if not qemu.is_file():
+            self.skipTest("native QEMU executable is unavailable")
+        policy = vm.INSTANCE_POLICY
+        with tempfile.TemporaryDirectory(prefix="native-qmp-umask-") as temporary:
+            root = pathlib.Path(temporary)
+            for mask, expected_mode, accepted in (
+                    (0o022, 0o755, False), (0o077, 0o700, True)):
+                with self.subTest(umask=oct(mask)):
+                    path = root / f"qmp-{mask:o}.sock"
+                    launch = (
+                        "import os,sys; mask=int(sys.argv[1],8); qemu=sys.argv[2]; "
+                        "path=sys.argv[3]; os.umask(mask); "
+                        "os.execv(qemu,[qemu,'-nodefaults','-machine','none',"
+                        "'-display','none','-S','-qmp',"
+                        "'unix:'+path+',server=on,wait=off'])")
+                    process = subprocess.Popen(
+                        ["/usr/bin/python3", "-c", launch, f"{mask:o}", str(qemu), str(path)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+                    try:
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline and process.poll() is None:
+                            if path.exists():
+                                break
+                            time.sleep(0.01)
+                        self.assertIsNone(process.poll(), "native QEMU exited before creating QMP")
+                        info = path.lstat()
+                        self.assertTrue(stat.S_ISSOCK(info.st_mode))
+                        self.assertEqual(stat.S_IMODE(info.st_mode), expected_mode)
+                        self.assertEqual((info.st_uid, info.st_gid), (os.getuid(), os.getgid()))
+                        if accepted:
+                            policy.validate_qmp_socket(
+                                path, uid=os.getuid(), gid=os.getgid())
+                        else:
+                            with self.assertRaises(policy.InvalidInstance):
+                                policy.validate_qmp_socket(
+                                    path, uid=os.getuid(), gid=os.getgid())
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=2)
+
     def test_qmp_handshake_powerdown_and_pidfd_wait(self):
         with tempfile.TemporaryDirectory(prefix="lm-qmp-test-") as directory:
             path = pathlib.Path(directory) / "qmp.sock"
@@ -4257,6 +4323,35 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="guest-timeout-sshd-") as temporary:
             root = pathlib.Path(temporary)
+            source_timeout = gnu_timeout_fixture.extract_verified_timeout(
+                root / "verified-gnu-coreutils")
+            self.assertTrue(source_timeout.is_absolute(),
+                            "the extracted GNU timeout fixture path must be absolute")
+            source_info = source_timeout.stat()
+            self.assertTrue(stat.S_ISREG(source_info.st_mode),
+                            "the extracted GNU timeout fixture must be a regular executable")
+            self.assertTrue(os.access(source_timeout, os.X_OK),
+                            "the configured GNU timeout fixture is not executable")
+            private_bin = root / "private-coreutils" / "bin"
+            private_bin.mkdir(parents=True, mode=0o700)
+            private_timeout = private_bin / "timeout"
+            shutil.copyfile(source_timeout, private_timeout)
+            private_timeout.chmod(0o555)
+            source_version = subprocess.run(
+                [str(source_timeout), "--version"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=5, check=False)
+            self.assertEqual(source_version.returncode, 0, source_version.stderr)
+            private_version = subprocess.run(
+                [str(private_timeout), "--version"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=5, check=True).stdout
+            source_first_line = source_version.stdout.splitlines()[0]
+            self.assertRegex(
+                source_first_line.decode("ascii"),
+                r"^timeout \(GNU coreutils\) [0-9]+\.[0-9]+(?:\.[0-9]+)?$")
+            self.assertEqual(private_version, source_version.stdout,
+                             "the copied fixture must retain its complete GNU version output")
             client_key, host_key = root / "client", root / "host"
             for key in (client_key, host_key):
                 subprocess.run(
@@ -4325,7 +4420,9 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                     self.fail(f"unexpected SSH credential asset: {path}")
 
                 def run_guest(command, timeout):
-                    with (mock.patch.object(vm, "guest_ssh_argv",
+                    with (mock.patch.object(vm, "GUEST_TIMEOUT_BINARY",
+                                            str(private_timeout)),
+                          mock.patch.object(vm, "guest_ssh_argv",
                                             side_effect=ssh_argv_for_current_user),
                           mock.patch.object(vm, "_read_guest_ssh_asset",
                                             side_effect=read_asset)):
@@ -4358,11 +4455,12 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 timeout_version_output = root / "timeout-version"
                 timeout_version_status = self.capture_stdout(
                     timeout_version_output,
-                    lambda: run_guest(["/usr/bin/timeout", "--version"], 10))
+                    lambda: run_guest([str(private_timeout), "--version"], 10))
                 timeout_version = timeout_version_output.read_bytes()
                 self.assertEqual(timeout_version_status, 0)
                 self.assertTrue(timeout_version.startswith(b"timeout (GNU coreutils) "),
                                 timeout_version)
+                self.assertEqual(timeout_version.splitlines()[0], source_first_line)
                 self.assertEqual(list(runtime.iterdir()), [])
 
                 # Repeated real-OpenSSH runs distinguish a timeout by its
@@ -4387,7 +4485,9 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
 
                     timeout_argv = ["/usr/bin/python3", "-I", str(guest_fixture),
                                     "timeout-parent-exits", str(attempt_pid_file)]
-                    timeout_invocation = vm.guest_command_shell_line(timeout_argv, 1)
+                    with mock.patch.object(vm, "GUEST_TIMEOUT_BINARY",
+                                           str(private_timeout)):
+                        timeout_invocation = vm.guest_command_shell_line(timeout_argv, 1)
                     timeout_started = time.monotonic()
                     try:
                         with mock.patch.object(vm.subprocess, "Popen",
@@ -4430,7 +4530,7 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                         self.assertEqual(command["pgid"], descendant["pgid"], evidence)
                         self.assertEqual(command["sid"], descendant["sid"], evidence)
                         self.assertTrue(timeout_invocation.startswith(
-                            "/usr/bin/timeout --signal=KILL 1s "), evidence)
+                            f"{private_timeout} --signal=KILL 1s "), evidence)
                         self.assertEqual(running_after_wait, [False, False],
                                          "GNU timeout SIGKILL did not clean the shared process group; "
                                          + evidence)
@@ -4640,6 +4740,60 @@ class LocalGuestSSHPTYResizeTests(unittest.TestCase):
                 self.assertEqual(os.WEXITSTATUS(status), 0, bytes(output).decode(errors="replace"))
                 self.assertEqual(list(runtime.iterdir()), [],
                                  "interactive SSH must clean staged credentials")
+
+                cancel_script = (
+                    "import signal,sys,time\n"
+                    "def interrupted(_signum, _frame):\n"
+                    " print('PTY_CANCELLED', flush=True)\n"
+                    " raise SystemExit(42)\n"
+                    "signal.signal(signal.SIGINT, interrupted)\n"
+                    "print('PTY_CANCEL_READY', flush=True)\n"
+                    "while True: time.sleep(0.05)\n")
+                cancel_command = shlex.join(["/usr/bin/python3", "-c", cancel_script])
+                child, master_fd = pty.fork()
+                child_reaped = False
+                if child == 0:
+                    try:
+                        original_ssh_argv = vm.guest_ssh_argv
+
+                        def ssh_argv_for_current_user(**kwargs):
+                            argv = original_ssh_argv(**kwargs)
+                            argv[-1] = f"{username}@127.0.0.1"
+                            return argv
+
+                        with mock.patch.object(
+                                vm, "guest_ssh_argv", side_effect=ssh_argv_for_current_user):
+                            status = vm._guest_ssh(
+                                cancel_command, tty=True, terminal_fd=0, timeout=20,
+                                ssh_port=port, identity_file=client_key,
+                                known_hosts=known_hosts, expected_identity_uid=os.getuid(),
+                                runtime_directory=runtime, expected_runtime_uid=os.getuid())
+                    except BaseException as error:
+                        os.write(2, f"TTY cancellation child failed: {type(error).__name__}: {error}\n".encode())
+                        status = 1
+                    os._exit(status if type(status) is int and 0 <= status <= 255 else 1)
+
+                cancel_output = bytearray()
+                self.assertTrue(self.read_pty_until_full_line(
+                    master_fd, cancel_output, b"PTY_CANCEL_READY", 8),
+                    f"interactive remote cancellation fixture did not start: {bytes(cancel_output)!r}")
+                os.write(master_fd, b"\x03")
+                self.assertTrue(self.read_pty_until(
+                    master_fd, cancel_output, b"PTY_CANCELLED", 8),
+                    f"Ctrl+C did not reach the remote interactive PTY: {bytes(cancel_output)!r}")
+                reap_deadline = time.monotonic() + 3
+                while time.monotonic() < reap_deadline:
+                    waited, status = os.waitpid(child, os.WNOHANG)
+                    if waited == child:
+                        child_reaped = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(child_reaped, "interactive SSH did not exit after remote Ctrl+C")
+                self.assertTrue(os.WIFEXITED(status), f"canceled PTY child status was {status}")
+                self.assertEqual(os.WEXITSTATUS(status), 42,
+                                 bytes(cancel_output).decode(errors="replace"))
+                self.assertEqual(list(runtime.iterdir()), [],
+                                 "canceled interactive SSH must clean staged credentials")
             finally:
                 if child is not None and not child_reaped:
                     try:
@@ -4686,7 +4840,7 @@ class LocalGuestSSHPTYResizeTests(unittest.TestCase):
 
 
 class LocalSudoInteractiveRouteTests(unittest.TestCase):
-    """Exercise request-pipe and controlling-TTY boundaries through shared SSH."""
+    """Exercise static sudo arguments and inherited terminal traffic through SSH."""
 
     @staticmethod
     def process_identity(pid: int) -> dict[str, int] | None:
@@ -4730,7 +4884,7 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                     return
                 time.sleep(0.02)
 
-    def test_sudo_request_pipe_preserves_controlling_tty_and_foreground_session_groups(self):
+    def test_sudo_static_route_preserves_terminal_input_and_foreground_session_groups(self):
         sshd = shutil.which("sshd")
         keygen = shutil.which("ssh-keygen")
         sudo = pathlib.Path("/usr/bin/sudo")
@@ -4784,7 +4938,6 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                 [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 close_fds=True, start_new_session=True)
-            request_read, request_write = os.pipe()
             child = None
             master = None
             child_reaped = False
@@ -4802,48 +4955,50 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                 else:
                     self.skipTest("local sshd did not become ready")
 
-                fixture = ROOT / "tests/fixtures/profile-ssh-interactive-driver.py"
-                driver_args = [
-                    username, str(owner.pw_uid), str(owner.pw_gid), str(port),
-                    str(client_key), str(known_hosts), str(runtime), str(record_path),
-                ]
+                fixture_source = (ROOT / "tests/fixtures/profile-ssh-interactive-driver.py").read_text(
+                    encoding="utf-8")
+                fixture_config = {
+                    "username": username, "uid": owner.pw_uid, "gid": owner.pw_gid,
+                    "port": port, "identity": str(client_key),
+                    "known_hosts": str(known_hosts), "runtime": str(runtime),
+                    "record": str(record_path), "repo_root": str(ROOT),
+                }
+                fixture = root / "profile-ssh-interactive-driver.py"
+                rendered_fixture = fixture_source.replace(
+                    "FIXTURE_CONFIG = None", f"FIXTURE_CONFIG = {fixture_config!r}")
+                self.assertNotEqual(rendered_fixture, fixture_source,
+                                    "local route fixture configuration placeholder drifted")
+                fixture.write_text(rendered_fixture, encoding="utf-8")
+                fixture.chmod(0o755)
                 child, master = pty.fork()
                 if child == 0:
-                    os.close(request_write)
-                    os.dup2(request_read, 0)
-                    os.close(request_read)
                     os.execve(str(sudo), [str(sudo), "-n", sys.executable, "-I",
-                                          str(fixture), *driver_args], {
+                                          str(fixture), "interactive", "ssh", "local-test"], {
                         "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
                         "HOME": owner.pw_dir, "TERM": "xterm-256color", "LANG": "C.UTF-8",
                     })
-                os.close(request_read)
-                request_read = -1
-                payload = b'{"schema_version":1,"operation":"ssh","name":"local-test"}\n'
-                os.write(request_write, payload)
-                os.close(request_write)
-                request_write = -1
 
                 terminal = termios.tcgetattr(master)
                 terminal[3] &= ~termios.ECHO
                 termios.tcsetattr(master, termios.TCSANOW, terminal)
                 output = bytearray()
-                ready_marker = b"PROFILE_TEST_REQUEST_CONSUMED"
+                ready_marker = b"PROFILE_TEST_TERMINAL_VERIFIED"
                 command_token = "LM_PROFILE_SUDO_TTY_" + uuid.uuid4().hex
                 command_line = "printf '\\n%s\\n' " + shlex.quote(command_token)
                 input_payload = (command_line + "\nexit\n").encode("ascii")
-                # The request pipe is distinct from the controlling terminal.
-                # Queue shell input before the helper reports request consumption;
-                # the interactive SSH child must later receive it from /dev/tty.
-                os.write(master, input_payload)
                 self.assertTrue(
                     LocalGuestSSHPTYResizeTests.read_pty_until_full_line(
                         master, output, ready_marker, 8),
-                    f"sudo helper did not consume its request/open its TTY: {bytes(output)!r}")
+                    f"sudo helper did not verify inherited terminal stdio: {bytes(output)!r}")
+                # There is deliberately no JSON request on sudo stdin. Queue
+                # shell input on the inherited terminal while the helper stages
+                # credentials, before its OpenSSH child starts.
+                os.write(master, input_payload)
                 self.assertTrue(
                     LocalGuestSSHPTYResizeTests.read_pty_until_full_line(
                         master, output, command_token.encode("ascii"), 12),
                     f"remote interactive shell did not execute queued TTY input: {bytes(output)!r}")
+                self.assertIn(b"PROFILE_TEST_SSH_STARTED", output)
                 self.assertNotIn(command_line.encode("ascii"), output,
                                  "interactive marker evidence must come from output, not echoed input")
                 exit_deadline = time.monotonic() + 5
@@ -4862,16 +5017,12 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                 # sudo's local monitor keeps the controlling TTY's foreground
                 # group; the interactive SSH child must remain in the helper's
                 # group and the same session, without starting a private session.
-                self.assertEqual(process["tty_foreground_pgid"], process["driver_sid"], process)
+                self.assertEqual(process["tty_foreground_pgid"], process["driver_pgid"], process)
                 self.assertEqual(process["pgid"], process["driver_pgid"], process)
                 self.assertEqual(process["sid"], process["driver_sid"], process)
                 self.assertEqual(list(runtime.iterdir()), [],
                                  "interactive SSH credentials were not removed")
             finally:
-                if request_read >= 0:
-                    os.close(request_read)
-                if request_write >= 0:
-                    os.close(request_write)
                 self.stop_recorded_ssh(record_path)
                 if child is not None and not child_reaped:
                     try:

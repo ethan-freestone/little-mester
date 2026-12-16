@@ -93,9 +93,8 @@ PROFILE_ROUTE_JOURNAL_PHASES = frozenset((
     "request_received", "maintenance_lock_wait", "maintenance_lock_acquired",
     "owner_authorized", "profile_lock_wait", "profile_lock_acquired",
     "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
-    "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
-    "tty_opened", "privileges_dropped", "ssh_exec_started",
-    "ssh_exec_returned",
+    "runtime_lease_wait", "runtime_lease_acquired", "terminal_stdio_verified",
+    "privileges_dropped", "ssh_exec_started", "ssh_exec_returned", "helper_refused",
 ))
 PROFILE_ROUTE_JOURNAL_MESSAGE_RE = re.compile(
     r"lm_profile_route operation=(ssh|tui) phase=([a-z_]+)"
@@ -1170,8 +1169,12 @@ def pty_ssh(env: dict[str, str], *, command_token: str,
                 f"{SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors='replace'))[-2000:]}")
         require(status is not None, "public profile SSH child exited without a wait status")
         exit_code = os.waitstatus_to_exitcode(status)
-        require(exit_code == 0, "public profile SSH command failed: "
-                + SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors="replace"))[-2000:])
+        if exit_code != 0:
+            classification = profile_route_failure_classification("ssh")
+            raise RuntimeError(
+                f"public profile SSH route failed ({classification}): "
+                + SINGLETON_CI.sanitize_diagnostic_output(
+                    output.decode(errors="replace"))[-2000:])
         require(input_delivered, "interactive command input was not delivered to the local PTY")
         require(command_executed, "interactive guest shell did not execute the sentinel command")
         evidence = {
@@ -1197,6 +1200,27 @@ def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=N
     return pty_ssh(env, command_token=uuid.uuid4().hex, reporter=reporter)
 
 
+GNU_TIMEOUT_VERSION_OUTPUT_LIMIT = 4096
+GNU_TIMEOUT_VERSION_OUTPUT_RE = re.compile(
+    rb"timeout \(GNU coreutils\) (?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?)\n"
+    rb"Copyright \(C\) [0-9]{4}(?:-[0-9]{4})? Free Software Foundation, Inc\.\n"
+    rb"License GPLv3\+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\.\n"
+    rb"This is free software: you are free to change and redistribute it\.\n"
+    rb"There is NO WARRANTY, to the extent permitted by law\.\n\n"
+    rb"Written by [^\r\n\x00-\x1f\x7f]+\.\n"
+)
+
+
+def parse_gnu_timeout_version(output: bytes) -> str | None:
+    """Accept only bounded, complete GNU coreutils timeout version output."""
+    if not isinstance(output, bytes) or len(output) > GNU_TIMEOUT_VERSION_OUTPUT_LIMIT:
+        return None
+    match = GNU_TIMEOUT_VERSION_OUTPUT_RE.fullmatch(output)
+    if match is None:
+        return None
+    return match.group("version").decode("ascii")
+
+
 def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
     """Prove a unique bounded guest command and its exact stdout over public exec."""
     token = "LM_PROFILE_GUEST_EXECUTED_" + uuid.uuid4().hex
@@ -1205,6 +1229,15 @@ def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
         instance, command, phase="profile_guest_noninteractive_exec", timeout=30)
     require(result == token.encode("ascii"),
             "public noninteractive guest exec returned unexpected output")
+    timeout_version = profile_guest_exec(
+        instance, "LC_ALL=C /usr/bin/timeout --version",
+        phase="profile_guest_timeout_tool_qualification", timeout=30)
+    parsed_timeout_version = parse_gnu_timeout_version(timeout_version)
+    require(parsed_timeout_version is not None,
+        "pinned guest timeout tool is not the explicitly provisioned GNU coreutils implementation")
+    print("profile_guest_timeout=PASS package=coreutils tool=GNU-coreutils version="
+          + parsed_timeout_version,
+          flush=True)
     return result
 
 
@@ -1364,7 +1397,10 @@ def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
         if status is None:
             raise RuntimeError("public profile TUI route did not exit after Ctrl+C")
         exit_code = os.waitstatus_to_exitcode(status)
-        require(exit_code in (0, 130), f"profile TUI returned unexpected SSH status {exit_code}")
+        if exit_code not in (0, 130):
+            classification = profile_route_failure_classification("tui")
+            raise RuntimeError(
+                f"profile TUI returned unexpected route status {exit_code} ({classification})")
         require(interrupted and exit_dialog_observed and exit_confirmed,
                 "profile TUI did not render and accept the unique exit-confirmation state")
     finally:
@@ -5525,6 +5561,7 @@ def summarize_profile_route_journal_output(
     if len(records) > PROFILE_ROUTE_JOURNAL_LIMIT:
         return "state=unavailable reason=record-count-exceeded"
     events: list[str] = []
+    route_results: dict[str, str] = {}
     malformed = 0
     for record in records:
         if not record:
@@ -5556,6 +5593,13 @@ def summarize_profile_route_journal_output(
         if raw_status is not None:
             event += f" status={raw_status}"
         events.append(event)
+        if phase == "request_received":
+            route_results[operation] = "incomplete"
+        elif phase == "helper_refused":
+            route_results[operation] = "helper_refused"
+        elif phase == "ssh_exec_returned":
+            route_results[operation] = (
+                f"ssh_exit status={raw_status}" if raw_status is not None else "ssh_returned")
 
     lines = [f"state=available records={len(events)} malformed={malformed}"]
     selected_events = events[-PROFILE_ROUTE_JOURNAL_MAX_EVENTS:]
@@ -5564,6 +5608,9 @@ def summarize_profile_route_journal_output(
     if len(events) > PROFILE_ROUTE_JOURNAL_MAX_EVENTS:
         lines.append(f"additional_route_events_omitted="
                      f"{len(events) - PROFILE_ROUTE_JOURNAL_MAX_EVENTS}")
+    for operation in ("ssh", "tui"):
+        if operation in route_results:
+            lines.append(f"route_result[{operation}]={route_results[operation]}")
     return "\n".join(lines)
 
 
@@ -5588,6 +5635,18 @@ def profile_route_journal_diagnostic_summary() -> str:
         return "state=unavailable reason=journal-command-timeout"
     except Exception:
         return "state=unavailable reason=journal-command-unavailable"
+
+
+def profile_route_failure_classification(operation: str) -> str:
+    """Distinguish fixed-helper refusal from an SSH/application exit status."""
+    if operation not in ("ssh", "tui"):
+        return "invalid-operation"
+    summary = profile_route_journal_diagnostic_summary()
+    prefix = f"route_result[{operation}]="
+    for line in summary.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    return "route-outcome-unavailable"
 
 
 def append_profile_route_journal_diagnostic(lines: list[str]) -> None:
@@ -6494,11 +6553,15 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         (persistence_marker, persistence_value, disk_persistence_created,
          disk_persistence_failure) = qualify_profile_tui_independently(instance, env)
 
-        timed_run(Stage.PROFILE_FORCED_PROCESS_STOP,
-                  ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
-                   "--signal=KILL", "--kill-who=main", instance.vm_unit],
-                  timeout=30, env=env)
+        forced_kill = timed_run(
+            Stage.PROFILE_FORCED_PROCESS_STOP,
+            ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
+             "--signal=KILL", "--kill-who=main", instance.vm_unit],
+            timeout=30, env=env)
+        print(f"profile_forced_stop_signal=PASS signal=KILL status={forced_kill.returncode}",
+              flush=True)
         forced_deadline = time.monotonic() + 30
+        forced_state = None
         while time.monotonic() < forced_deadline:
             forced_state = SINGLETON_CI.service_state(instance.vm_unit)
             if (forced_state.get("ActiveState") in ("inactive", "failed")
@@ -6507,21 +6570,35 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             time.sleep(0.25)
         else:
             raise RuntimeError("forced profile QEMU stop did not reach a dead systemd state")
-        timed_run(Stage.PROFILE_FORCED_STOP_RECOVERY_CLEANUP,
-                  [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
-                  timeout=90, env=env, progress=_profile_shutdown_progress(instance))
-        require(SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
-                and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None
-                and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
-                and SINGLETON_CI.protected_path_lstat(
-                    pathlib.Path(str(instance.workspace_socket) + ".pid")) is None
-                and SINGLETON_CI.protected_path_lstat(instance.proxy_port_file) is None,
+        print("profile_forced_stop_death=PASS active_state="
+              f"{forced_state.get('ActiveState')} main_pid=0", flush=True)
+        down_result = timed_run(
+            Stage.PROFILE_FORCED_STOP_RECOVERY_CLEANUP,
+            [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+            timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+        print(f"profile_forced_stop_down=PASS status={down_result.returncode}", flush=True)
+        stale_artifacts = {
+            "qmp_socket": instance.qmp_socket,
+            "metrics_socket": instance.metrics_socket,
+            "workspace_socket": instance.workspace_socket,
+            "workspace_pid": pathlib.Path(str(instance.workspace_socket) + ".pid"),
+            "proxy_port": instance.proxy_port_file,
+        }
+        retained_artifacts = [
+            label for label, path in stale_artifacts.items()
+            if SINGLETON_CI.protected_path_lstat(path) is not None]
+        require(not retained_artifacts,
                 "forced-stop cleanup left stale QMP, workspace socket/pid, or proxy evidence")
-        timed_run(Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART,
-                  [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
-                  timeout=1050, env=env, reporter=startup_timer,
-                  stage=Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART, progress_interval=15,
-                  progress=_profile_startup_progress(instance))
+        print("profile_forced_stop_artifact_cleanup=PASS "
+              "qmp_socket=absent metrics_socket=absent workspace_socket=absent "
+              "workspace_pid=absent proxy_port=absent", flush=True)
+        restart_result = timed_run(
+            Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART,
+            [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+            timeout=1050, env=env, reporter=startup_timer,
+            stage=Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART, progress_interval=15,
+            progress=_profile_startup_progress(instance))
+        print(f"profile_forced_stop_restart=PASS status={restart_result.returncode}", flush=True)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
         verify_profile_network(instance)
         metrics_after = profile_metrics_identity(instance)
@@ -6531,11 +6608,13 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
             phase="profile_guest_metrics_after_recovery")
         workspace_persistence_post_failure = disk_persistence_failure
+        disk_marker_retained = False
         if disk_persistence_created:
             try:
                 profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
                     "verify", persistence_marker, persistence_value),
                     phase="profile_guest_persistence_after_recovery")
+                disk_marker_retained = True
             except Exception as error:  # noqa: BLE001 - retain independent workspace readback
                 workspace_persistence_post_failure = (
                     f"guest disk-persistence verification failed ({type(error).__name__})")
@@ -6583,8 +6662,14 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 duration_ms=max(0, round((time.monotonic() - persistence_started) * 1000)))
             if workspace_coherence_failure is None:
                 workspace_coherence_failure = ProfileWorkspaceCoherenceError(str(failure))
-        print("profile_forced_stop_recovery=PASS disk_marker=true "
-              f"workspace={str(workspace_marker_retained).lower()} metrics_run_id_rotated=true",
+        persistence_status = (
+            "PASS" if disk_marker_retained and workspace_marker_retained
+            and workspace_persistence_failure is None
+            and workspace_persistence_post_failure is None else "FAIL")
+        print(f"profile_forced_stop_persistence={persistence_status} "
+              f"disk_marker={str(disk_marker_retained).lower()} "
+              f"workspace_marker={str(workspace_marker_retained).lower()} "
+              "metrics_run_id_rotated=true",
               flush=True)
 
         # Keep the first real VM up while a second profile with the same

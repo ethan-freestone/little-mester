@@ -80,6 +80,10 @@ identical on Ubuntu, Debian, Arch and CachyOS; the prerequisite adapter maps
 only those four validated distribution IDs. Missing trust enrollment or a
 missing/incompatible helper is reported as a bootstrap prerequisite, not a
 checkout-based `sudo` fallback.
+The narrowly anchored profile SSH/TUI sudoers argument rule requires sudo
+1.9.10 or newer (the release that added sudoers regular-expression matching);
+the signed control installer checks this version before installing or updating
+the helper and refuses rather than widening authorization on older sudo.
 
 `./lab vm bootstrap [--recover]` is the explicit administrator-authorized
 first-time/recovery setup; `./lab vm control update [--recover]` is the

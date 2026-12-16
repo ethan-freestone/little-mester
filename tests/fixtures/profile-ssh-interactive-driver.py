@@ -12,7 +12,11 @@ import subprocess
 import sys
 
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+FIXTURE_CONFIG = None
+ROOT = (pathlib.Path(FIXTURE_CONFIG["repo_root"])
+        if isinstance(FIXTURE_CONFIG, dict) and isinstance(
+            FIXTURE_CONFIG.get("repo_root"), str)
+        else pathlib.Path(__file__).resolve().parents[2])
 spec = importlib.util.spec_from_file_location(
     "profile_interactive_test_system_vm", ROOT / "lib/vm/system-vm.py")
 if spec is None or spec.loader is None:
@@ -30,34 +34,42 @@ def process_identity(pid: int) -> dict[str, int]:
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) != 8:
+    if (arguments != ["interactive", "ssh", "local-test"]
+            or not isinstance(FIXTURE_CONFIG, dict)
+            or set(FIXTURE_CONFIG) != {
+                "username", "uid", "gid", "port", "identity", "known_hosts",
+                "runtime", "record", "repo_root"}):
         return 64
-    username, uid_text, gid_text, port_text, key_text, hosts_text, runtime_text, record_text = arguments
-    request_line = sys.stdin.buffer.readline(12 * 1024 + 1)
-    try:
-        request = json.loads(request_line)
-    except (UnicodeError, json.JSONDecodeError):
-        return 65
-    if (len(request_line) > 12 * 1024 or request_line != request_line.rstrip(b"\n") + b"\n"
-            or request != {"schema_version": 1, "operation": "ssh", "name": "local-test"}
-            or sys.stdin.buffer.read(1)):
-        return 66
-
+    username = FIXTURE_CONFIG["username"]
+    uid, gid = FIXTURE_CONFIG["uid"], FIXTURE_CONFIG["gid"]
+    port = FIXTURE_CONFIG["port"]
+    key = pathlib.Path(FIXTURE_CONFIG["identity"])
+    hosts = pathlib.Path(FIXTURE_CONFIG["known_hosts"])
+    runtime = pathlib.Path(FIXTURE_CONFIG["runtime"])
+    record_path = pathlib.Path(FIXTURE_CONFIG["record"])
     account = pwd.getpwnam(username)
-    uid, gid = int(uid_text), int(gid_text)
     if (account.pw_uid != uid or account.pw_gid != gid
             or os.geteuid() not in (0, uid)):
         return 67
-    terminal_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
+    if not all(os.isatty(fd) for fd in (0, 1, 2)):
+        return 68
+    identities = []
+    for fd in (0, 1, 2):
+        info = os.fstat(fd)
+        identities.append((info.st_dev, info.st_ino, info.st_rdev))
+    if len(set(identities)) != 1:
+        return 69
     driver_group = os.getpgrp()
     driver_session = os.getsid(0)
-    foreground_group = os.tcgetpgrp(terminal_fd)
+    foreground_group = os.tcgetpgrp(0)
+    if foreground_group != driver_group:
+        return 70
 
     if os.geteuid() == 0 and uid != 0:
         os.setgroups(os.getgrouplist(username, gid))
         os.setgid(gid)
         os.setuid(uid)
-    os.write(1, b"PROFILE_TEST_REQUEST_CONSUMED\n")
+    os.write(1, b"PROFILE_TEST_TERMINAL_VERIFIED\n")
 
     original_argv = vm.guest_ssh_argv
 
@@ -77,7 +89,7 @@ def main(arguments: list[str]) -> int:
                              "driver_sid": driver_session,
                              "tty_foreground_pgid": foreground_group})
             payload = json.dumps(identity, sort_keys=True).encode("ascii")
-            fd = os.open(record_text, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 os.write(fd, payload)
             finally:
@@ -85,14 +97,12 @@ def main(arguments: list[str]) -> int:
         return process
 
     vm.subprocess.Popen = record_ssh_popen
-    try:
-        return vm.run_interactive_guest_ssh(
-            "exec /bin/bash --noprofile --norc -i", terminal_fd=terminal_fd,
-            ssh_port=int(port_text), identity_file=pathlib.Path(key_text),
-            known_hosts=pathlib.Path(hosts_text), expected_identity_uid=uid,
-            runtime_directory=pathlib.Path(runtime_text), expected_runtime_uid=uid)
-    finally:
-        os.close(terminal_fd)
+    return vm.run_interactive_guest_ssh(
+        "exec /bin/bash --noprofile --norc -i", terminal_fd=0,
+        ssh_port=port, identity_file=key,
+        known_hosts=hosts, expected_identity_uid=uid,
+        runtime_directory=runtime, expected_runtime_uid=uid,
+        on_exec_started=lambda: os.write(1, b"PROFILE_TEST_SSH_STARTED\n"))
 
 
 if __name__ == "__main__":
