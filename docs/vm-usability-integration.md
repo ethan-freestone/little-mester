@@ -588,6 +588,48 @@ and reads that edit again after restart. These are qualification requirements,
 two-service hosted confinement under normal host policy, and the
 full OpenCode/TUI stop/restart run are still pending. The legacy launch path
 described below must not be treated as qualifying this contract.
+
+The live workspace contract is immediate bidirectional visibility of completed
+ordinary filesystem operations while the VM stays running; it is not a sync
+service, eventual-consistency window, cache-flush recipe, or restart contract.
+The pinned production virtiofsd 1.13.2 argv now selects `--cache=never` for every
+shared workspace. In that release, `Never` returns zero attribute and entry
+validity, disables readdir-plus and directory caching, and uses direct I/O for
+regular files; the upstream default `auto` instead has nonzero metadata and
+entry validity. See the [1.13.2 cache policy source](https://gitlab.com/virtio-fs/virtiofsd/-/raw/v1.13.2/src/passthrough/mod.rs)
+and [CLI configuration](https://gitlab.com/virtio-fs/virtiofsd/-/raw/v1.13.2/src/main.rs).
+This native policy provides the appropriate subsequent-open/stat/directory
+coherence for an export also modified outside the guest. It is a correction to
+the observed default policy, not proof that caching caused Run #403: that run
+did not retain the actual stale bytes or metadata.
+
+The named-profile qualification now records bounded base64 fixture contents,
+sizes, host and guest file identities, modes, mtimes, and cross-view observation
+timings. It probes new guest opens after host create/append/metadata changes,
+new host opens after guest create/append/metadata changes, and immediate
+directory-entry create/rename/unlink visibility in both directions. No delays,
+retries, cache-flushes, or VM restart are used for this live-coherence check.
+Noninteractive guest execution, interactive SSH and the TUI route have separate
+required outcomes and timings from production VM startup. Where prerequisites
+and security gates remain valid, an SSH/TUI/live-coherence failure does not
+prevent independent lifecycle, guest-originated workspace persistence, and
+two-profile isolation/concurrency checks. Workspace persistence uses a
+guest-created marker observed on the host before and after forced-stop recovery.
+The local checkout does not have the pinned virtiofsd executable on `PATH`, so
+native daemon behavior still requires the hosted KVM run.
+
+There are deliberate native filesystem compatibility limits. With `cache=never`,
+virtiofsd uses FUSE direct I/O. Shared `mmap` is not enabled by default; 1.13.2
+offers `--allow-mmap`, but its documentation restricts that option to a shared
+directory with exclusive access. The host and guest here both modify the same
+directory, so enabling it would violate the stated precondition and weaken the
+coherence design. Private mappings remain distinct from shared mapping support;
+tools that require `MAP_SHARED` on workspace files may be incompatible. Also,
+host-originated changes are not pushed as guest inotify/fanotify events by this
+native export. Subsequent filesystem operations observe the host changes, but
+event-driven guest tools may need their own polling/manual reload behavior.
+These are filesystem/daemon limits, not evidence that Git or another particular
+tool fails; hosted qualification should report any actual tool incompatibility.
 The hosted profile workflow no longer disables AppArmor's unprivileged-userns
 restriction. It reports the runner policy unchanged; a profile startup refusal
 is a failure, not a reason to relax policy.

@@ -1448,10 +1448,16 @@ def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str
 
 
 def build_virtiofsd_argv() -> list[str]:
-    """Use upstream confinement; /usr/bin is resolved after entering RUNTIME_ROOT."""
+    """Use upstream confinement and coherent uncached workspace I/O.
+
+    /usr/bin is resolved after entering RUNTIME_ROOT. The pinned 1.13.2
+    ``never`` policy disables regular-file page caching, metadata/entry TTLs,
+    readdir-plus and directory caching for this externally writable share.
+    """
     return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
             "--shared-dir", "/workspace", "--sandbox", "namespace",
-            "--no-announce-submounts", "--inode-file-handles=never"]
+            "--no-announce-submounts", "--inode-file-handles=never",
+            "--cache=never"]
 
 
 def _publish_listener(listener: socket.socket, path: pathlib.Path, *,

@@ -3045,6 +3045,7 @@ class ServiceBoundaryTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--fd") + 1], str(workspace.LISTENER_FD))
         self.assertEqual(argv[argv.index("--sandbox") + 1], "namespace")
         self.assertIn("--no-announce-submounts", argv)
+        self.assertIn("--cache=never", argv)
         self.assertFalse(any(arg.startswith(("--uid-map", "--gid-map", "--socket-path",
                                              "--socket-group")) for arg in argv))
         self.assertEqual(workspace.RUNTIME_VIRTIOFSD,

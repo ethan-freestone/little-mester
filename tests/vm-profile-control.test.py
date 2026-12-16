@@ -240,26 +240,37 @@ class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
     def test_guest_script_exercises_owner_bits_without_membership_sync(self):
         script = CI_PROFILE.profile_workspace_secondary_gid_script("fixture-token", 1002)
         compile(script, "secondary-gid-guest-fixture", "exec")
-        self.assertIn("st.st_uid==1000 and st.st_gid==1002", script)
-        self.assertIn("stat.S_IMODE(st.st_mode)==0o600", script)
-        self.assertIn("os.O_RDWR|os.O_NOFOLLOW", script)
+        self.assertIn("st.st_uid!=1000 or st.st_gid!=1002", script)
+        self.assertIn("stat.S_IMODE(st.st_mode)!=0o600", script)
+        self.assertIn("os.O_RDWR|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK", script)
         self.assertIn("os.rename(source,root+'/renamed')", script)
-        self.assertIn("os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600", script)
+        self.assertIn("os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600", script)
         self.assertNotIn("setgroups", script)
         self.assertNotIn("chown", script)
         self.assertNotIn("chmod", script)
         self.assertNotIn("0o060", script)
 
     def test_restart_readback_requires_host_edit_and_mapped_gid(self):
+        expected = b"secondary-guest-fixture-host-edit"
+        host = {
+            "regular": True, "uid": 1000, "gid": 44, "mode": 0o600,
+            "content_b64": base64.b64encode(expected).decode("ascii"),
+            "content_truncated": False, "device": 1, "inode": 2,
+            "size": len(expected), "mtime_ns": 1, "host_read_elapsed_ns": 1,
+        }
+        guest = {**host, "uid": 1000, "gid": 1002, "guest_open_elapsed_ns": 1}
+        workspace = pathlib.Path("/workspace/fixture")
         with (mock.patch.object(CI_PROFILE, "profile_workspace_secondary_gid", return_value=(44, 1002)),
-              mock.patch.object(CI_PROFILE, "profile_guest_exec") as ssh):
+              mock.patch.object(CI_PROFILE, "profile_workspace_host_file_evidence",
+                                return_value=host) as host_evidence,
+              mock.patch.object(CI_PROFILE, "profile_workspace_guest_file_evidence",
+                                return_value=guest) as guest_evidence):
             CI_PROFILE.verify_profile_workspace_secondary_gid_readback(
-                SimpleNamespace(owner_uid=1000), "fixture")
-        argv = shlex.split(ssh.call_args.args[1])
-        self.assertEqual(argv[:3], ["python3", "-I", "-c"])
-        compile(argv[3], "secondary-gid-restart-readback", "exec")
-        self.assertIn("st.st_gid==1002", argv[3])
-        self.assertIn("secondary-guest-fixture-host-edit", argv[3])
+                SimpleNamespace(owner_uid=1000), workspace, "fixture")
+        host_evidence.assert_called_once_with(workspace / ".profile-secondary-gid/guest")
+        guest_evidence.assert_called_once_with(
+            mock.ANY, ".profile-secondary-gid/guest",
+            phase="profile_guest_workspace_secondary_gid_readback")
 
 
 class WorkspaceCommitRevocationTests(unittest.TestCase):
@@ -1125,12 +1136,11 @@ class ProfileCatalogRequestTests(unittest.TestCase):
               mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
               mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
               mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
-              mock.patch.object(CONTROL, "_system_vm_lease",
-                                side_effect=lambda *_args: use_lifecycle(lifecycle)),
-              mock.patch.object(CONTROL.os, "open", return_value=20),
-              mock.patch.object(CONTROL.os, "dup2") as dup2,
-              mock.patch.object(CONTROL.os, "close") as close,
-              mock.patch.object(CONTROL.os, "isatty", return_value=True),
+               mock.patch.object(CONTROL, "_system_vm_lease",
+                                 side_effect=lambda *_args: use_lifecycle(lifecycle)),
+               mock.patch.object(CONTROL.os, "open", return_value=20),
+               mock.patch.object(CONTROL.os, "close") as close,
+               mock.patch.object(CONTROL.os, "isatty", return_value=True) as isatty,
               mock.patch.object(CONTROL, "_drop_privileges") as drop,
               mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run,
                mock.patch.dict(CONTROL.os.environ, {"TERM": "xterm-256color"}, clear=True)):
@@ -1141,8 +1151,8 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             ssh_port=22223, identity_file=instance.control_key,
             known_hosts=instance.known_hosts, tty=True)
         run.assert_called_once_with([*ssh_argv, "/usr/local/bin/lm-opencode"],
-                                    stdin=None, check=False)
-        self.assertEqual(dup2.call_count, 3)
+                                    stdin=20, stdout=20, stderr=20, check=False)
+        isatty.assert_called_once_with(20)
         self.assertCountEqual(close.call_args_list, [mock.call(20), mock.call(99)])
         drop.assert_called_once_with(owner, [])
         self.assertEqual(
@@ -1150,7 +1160,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             ["owner_authorized", "profile_lock_wait", "profile_lock_acquired",
              "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
              "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
-             "tty_opened", "tty_rebound", "privileges_dropped", "ssh_exec_started",
+              "tty_opened", "privileges_dropped", "ssh_exec_started",
              "ssh_exec_returned"])
 
     def test_guest_exec_is_owner_authorized_pinned_and_never_opens_a_tty(self):

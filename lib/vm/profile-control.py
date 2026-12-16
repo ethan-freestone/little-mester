@@ -59,7 +59,7 @@ PROFILE_ROUTE_TRACE_PHASES = frozenset({
     "maintenance_lock_acquired", "owner_authorized", "profile_lock_wait",
     "profile_lock_acquired", "profile_resolve_started", "profile_resolved",
     "ssh_artifacts_verified", "runtime_lease_wait", "runtime_lease_acquired",
-    "tty_open_started", "tty_opened", "tty_rebound", "privileges_dropped",
+    "tty_open_started", "tty_opened", "privileges_dropped",
     "ssh_exec_started", "ssh_exec_returned",
 })
 QMP_STOP_SECONDS = 18.0
@@ -6186,34 +6186,40 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                 tty = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
             except OSError as error:
                 raise Refused("profile SSH/TUI requires an interactive controlling terminal") from error
-            _profile_route_event(operation, "tty_opened")
-            for target in (0, 1, 2):
-                os.dup2(tty, target, inheritable=True)
-            if tty > 2:
+            try:
+                if not os.isatty(tty):
+                    raise Refused("profile SSH/TUI requires an interactive controlling terminal")
+                _profile_route_event(operation, "tty_opened")
+                term = os.environ.get("TERM", "")
+                os.environ.clear()
+                os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
+                if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
+                    os.environ["TERM"] = term
+                if maintenance_lock_fd is not None:
+                    fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
+                _drop_privileges(owner, [])
+                _profile_route_event(operation, "privileges_dropped")
+                ssh_argv = lifecycle.guest_ssh_argv(
+                    ssh_port=instance.ssh_port, identity_file=instance.control_key,
+                    known_hosts=instance.known_hosts, tty=True)
+                remote_command = ("/usr/local/bin/lm-opencode" if operation == "tui"
+                                  else "/bin/bash -l")
+                _profile_route_event(operation, "ssh_exec_started")
+                # Keep the authorization request on sudo's input pipe. OpenSSH
+                # receives the controlling terminal as a separate, explicit
+                # stdio handoff after the request has been consumed and the
+                # helper has dropped privileges; do not rebind the helper's
+                # request descriptors to /dev/tty.
+                result = subprocess.run(
+                    [*ssh_argv, remote_command], stdin=tty, stdout=tty, stderr=tty,
+                    check=False)
+                _profile_route_event(
+                    operation, "ssh_exec_returned",
+                    status=(result.returncode if 0 <= result.returncode <= 255 else None))
+                return result.returncode
+            finally:
                 os.close(tty)
-            if not all(os.isatty(descriptor) for descriptor in (0, 1, 2)):
-                raise Refused("profile SSH/TUI requires a terminal on stdin, stdout, and stderr")
-            _profile_route_event(operation, "tty_rebound")
-            term = os.environ.get("TERM", "")
-            os.environ.clear()
-            os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
-                               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
-            if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
-                os.environ["TERM"] = term
-            if maintenance_lock_fd is not None:
-                fcntl.flock(maintenance_lock_fd, fcntl.LOCK_UN)
-            _drop_privileges(owner, [])
-            _profile_route_event(operation, "privileges_dropped")
-            ssh_argv = lifecycle.guest_ssh_argv(
-                ssh_port=instance.ssh_port, identity_file=instance.control_key,
-                known_hosts=instance.known_hosts, tty=True)
-            remote_command = "/usr/local/bin/lm-opencode" if operation == "tui" else "/bin/bash -l"
-            _profile_route_event(operation, "ssh_exec_started")
-            result = subprocess.run([*ssh_argv, remote_command], stdin=None, check=False)
-            _profile_route_event(
-                operation, "ssh_exec_returned",
-                status=(result.returncode if 0 <= result.returncode <= 255 else None))
-            return result.returncode
     raise Refused("unsupported named profile owner operation")
 
 

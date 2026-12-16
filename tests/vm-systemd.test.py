@@ -3952,13 +3952,21 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
     """Exercise GNU timeout descendant cleanup through a real local sshd."""
 
     @staticmethod
-    def process_is_running(pid: int) -> bool:
+    def process_is_running(pid: int | dict[str, int]) -> bool:
+        expected_starttime = None
+        if type(pid) is dict:
+            expected_starttime = pid.get("starttime")
+            pid = pid.get("pid")
+        if type(pid) is not int or pid < 1:
+            return False
         try:
             record = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
         except FileNotFoundError:
             return False
-        state = record.rsplit(")", 1)[1].strip().split()[0]
-        return state != "Z"
+        fields = record.rsplit(")", 1)[1].strip().split()
+        if expected_starttime is not None and int(fields[19]) != expected_starttime:
+            return False
+        return fields[0] != "Z"
 
     @staticmethod
     def capture_stdout(path: pathlib.Path, operation):
@@ -3994,7 +4002,6 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 port = listener.getsockname()[1]
 
             username = pwd.getpwuid(os.getuid()).pw_name
-            pid_file = root / "command-pids"
             guest_fixture = ROOT / "tests/fixtures/profile-ssh-guest-command.py"
             runtime = root / "runtime"
             runtime.mkdir(mode=0o700)
@@ -4070,34 +4077,87 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 self.assertEqual(list(runtime.iterdir()), [],
                                  "normal SSH execution must remove staged credentials")
 
-                timeout_output = root / "timeout-output"
-                timeout_status = self.capture_stdout(
-                    timeout_output,
-                    lambda: run_guest(
-                        ["/usr/bin/python3", "-I", str(guest_fixture),
-                         "timeout-parent-exits", str(pid_file)], 1))
-                self.assertTrue(pid_file.exists(), "remote command must publish both PIDs")
-                command_pid = json.loads(pid_file.read_text(encoding="utf-8"))["pid"]
-                child_pid = json.loads(
-                    pathlib.Path(str(pid_file) + ".child").read_text(encoding="utf-8"))["pid"]
-                self.assertEqual(
-                    timeout_status, 255,
-                    f"timeout stdout={timeout_output.read_bytes()!r}, "
-                    f"command-running={self.process_is_running(command_pid)}, "
-                    f"child-running={self.process_is_running(child_pid)}")
-                self.assertEqual(timeout_output.read_bytes(), b"guest-timeout-started\n")
+                ordinary_124_output = root / "ordinary-124-output"
+                ordinary_124_status = self.capture_stdout(
+                    ordinary_124_output,
+                    lambda: run_guest(["/bin/sh", "-c", "exit 124"], 10))
+                self.assertEqual(ordinary_124_status, 124,
+                                 "ordinary guest exit 124 must be preserved unchanged")
+                self.assertEqual(ordinary_124_output.read_bytes(), b"")
+                self.assertEqual(list(runtime.iterdir()), [])
 
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and (
-                        self.process_is_running(command_pid)
-                        or self.process_is_running(child_pid)):
-                    time.sleep(0.02)
-                self.assertFalse(self.process_is_running(command_pid),
-                                 "remote command process must be terminated")
-                self.assertFalse(self.process_is_running(child_pid),
-                                 "TERM-resistant remote descendant must be killed")
-                self.assertEqual(list(runtime.iterdir()), [],
-                                 "timed-out SSH execution must remove staged credentials")
+                # Repeated real-OpenSSH runs distinguish a timeout by its
+                # elapsed deadline, published command/child identities, and
+                # eventual cleanup—not by 124 or 255 in isolation. Collect
+                # cleanup and reaping evidence before asserting the status.
+                for attempt in range(3):
+                    attempt_pid_file = root / f"command-pids-{attempt}"
+                    timeout_output = root / f"timeout-output-{attempt}"
+                    ssh_children = []
+                    real_popen = subprocess.Popen
+
+                    def capture_ssh_child(*args, _real_popen=real_popen,
+                                          _ssh_children=ssh_children, **kwargs):
+                        process = _real_popen(*args, **kwargs)
+                        if args and args[0] and args[0][0] == "/usr/bin/ssh":
+                            _ssh_children.append(process)
+                        return process
+
+                    timeout_started = time.monotonic()
+                    with mock.patch.object(vm.subprocess, "Popen",
+                                            side_effect=capture_ssh_child):
+                        timeout_status = self.capture_stdout(
+                            timeout_output,
+                            lambda _pid_file=attempt_pid_file: run_guest(
+                                ["/usr/bin/python3", "-I", str(guest_fixture),
+                                 "timeout-parent-exits", str(_pid_file)], 1))
+                    timeout_elapsed = time.monotonic() - timeout_started
+                    timeout_bytes = timeout_output.read_bytes()
+                    records = []
+                    record_errors = []
+                    for record_path in (attempt_pid_file,
+                                        pathlib.Path(str(attempt_pid_file) + ".child")):
+                        try:
+                            records.append(json.loads(record_path.read_text(encoding="utf-8")))
+                        except (FileNotFoundError, json.JSONDecodeError, OSError) as error:
+                            record_errors.append(type(error).__name__)
+
+                    running_before_wait = [
+                        self.process_is_running(record) for record in records]
+                    cleanup_deadline = time.monotonic() + 5
+                    while (time.monotonic() < cleanup_deadline and len(records) == 2
+                           and any(self.process_is_running(record) for record in records)):
+                        time.sleep(0.02)
+                    running_after_wait = [
+                        self.process_is_running(record) for record in records]
+                    ssh_reaped = [process.returncode is not None for process in ssh_children]
+                    staged_credentials = list(runtime.iterdir())
+                    evidence = (
+                        f"attempt={attempt} status={timeout_status} elapsed={timeout_elapsed:.3f}s "
+                        f"stdout={timeout_bytes!r} records={records!r} "
+                        f"record_errors={record_errors!r} running_before_wait={running_before_wait!r} "
+                        f"running_after_wait={running_after_wait!r} "
+                        f"ssh_reaped={ssh_reaped!r} staged_credentials={staged_credentials!r}")
+                    self.assertEqual(len(records), 2, evidence)
+                    self.assertEqual(timeout_bytes, b"guest-timeout-started\n", evidence)
+                    self.assertGreaterEqual(timeout_elapsed, 0.8, evidence)
+                    self.assertLess(timeout_elapsed, 8.0, evidence)
+                    self.assertTrue(all(
+                        type(record) is dict and type(record.get("pid")) is int
+                        and type(record.get("starttime")) is int for record in records),
+                        "fixture must publish command and resistant-child identities; " + evidence)
+                    self.assertEqual(running_after_wait, [False, False],
+                                     "GNU timeout SIGKILL did not clean the shared process group; "
+                                     + evidence)
+                    self.assertEqual(ssh_reaped, [True],
+                                     "local OpenSSH must be reaped before return; " + evidence)
+                    self.assertEqual(staged_credentials, [],
+                                     "timed-out SSH execution must remove staged credentials; "
+                                     + evidence)
+                    self.assertIn(timeout_status, (124, 255),
+                                  "only GNU timeout's native status or the abrupt SSH transport "
+                                  "status is valid after the deadline and cleanup evidence above; "
+                                  + evidence)
             finally:
                 if server.poll() is None:
                     server.terminate()

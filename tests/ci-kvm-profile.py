@@ -53,6 +53,13 @@ PROFILE_PROC_SECURITY_FAILURE_STATUS: str | None = None
 PROFILE_PROC_SECURITY_DURATION_MS = 0
 PROFILE_PROC_SECURITY_CHECKS = {"descriptor": 0, "namespace": 0}
 PROFILE_SUMMARY_STAGES: dict[str, dict[str, object]] = {}
+PROFILE_WORKSPACE_EVIDENCE_LIMIT = 4096
+PROFILE_WORKSPACE_SECURITY_ERRNOS = frozenset((
+    errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR, errno.EROFS,
+    errno.EEXIST, errno.ENXIO, errno.ENODEV, errno.EISDIR))
+PROFILE_WORKSPACE_SECONDARY_GID_LEAVES = frozenset((
+    ".profile-secondary-gid/host", ".profile-secondary-gid/renamed",
+    ".profile-secondary-gid/guest"))
 PROFILE_LAST_COMMAND: list[str] | None = None
 PROFILE_LAST_COMMAND_STAGE: str | None = None
 PROFILE_LAST_COMMAND_RESULT: dict[str, object] | None = None
@@ -87,7 +94,7 @@ PROFILE_ROUTE_JOURNAL_PHASES = frozenset((
     "owner_authorized", "profile_lock_wait", "profile_lock_acquired",
     "profile_resolve_started", "profile_resolved", "ssh_artifacts_verified",
     "runtime_lease_wait", "runtime_lease_acquired", "tty_open_started",
-    "tty_opened", "tty_rebound", "privileges_dropped", "ssh_exec_started",
+    "tty_opened", "privileges_dropped", "ssh_exec_started",
     "ssh_exec_returned",
 ))
 PROFILE_ROUTE_JOURNAL_MESSAGE_RE = re.compile(
@@ -263,8 +270,15 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
-    "interactive_ssh": ("Interactive SSH shell readiness", "functional",
+    "noninteractive_guest_exec": ("Noninteractive guest execution", "functional",
+                                  Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+    "interactive_ssh": ("Interactive SSH session", "functional",
                         Stage.PROFILE_INTERACTIVE_SSH),
+    "interactive_tui": ("Interactive TUI route", "functional", Stage.PROFILE_TUI),
+    "workspace_coherence": ("Immediate workspace coherence", "functional",
+                            Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+    "workspace_persistence": ("Workspace persistence across restart", "functional",
+                               Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "peer_profile_install": ("Peer profile install", "functional", Stage.PROFILE_INSTALL),
     "peer_resource_check": ("Initial peer-resource denial check", "functional",
                             Stage.PROFILE_WORKSPACE_SERVICES),
@@ -291,6 +305,18 @@ class ProfileProcEvidenceError(RuntimeError):
     def __init__(self, message: str, *, status: str = "invalid"):
         self.status = status
         super().__init__(message)
+
+
+class ProfileWorkspaceCoherenceError(RuntimeError):
+    """Completed host/guest workspace operations were not immediately coherent."""
+
+
+class ProfileWorkspaceSecurityError(RuntimeError):
+    """Workspace ownership, type, permission, or authorization contract failed."""
+
+
+class ProfileWorkspaceEvidenceInvalid(RuntimeError):
+    """A workspace observer response was malformed and cannot be trusted."""
 
 
 @contextlib.contextmanager
@@ -467,6 +493,12 @@ def _summary_status(stage: str) -> tuple[str, str, int | None]:
     if stage in ("profile_vm_start", "profile_functional") \
             and PROFILE_JOB_MODE == "workspace-services-only":
         return "NOT RUN", "workspace-services-only lane", None
+    if stage in ("workspace_coherence", "workspace_persistence") \
+            and PROFILE_JOB_MODE == "workspace-services-only":
+        return "NOT RUN", "workspace-services-only lane", None
+    if stage in ("noninteractive_guest_exec", "interactive_ssh", "interactive_tui") \
+            and PROFILE_JOB_MODE == "workspace-services-only":
+        return "NOT RUN", "workspace-services-only lane", None
     return "NOT RUN", "stage not reached", None
 
 
@@ -474,8 +506,11 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
     """Return the earliest reached mandatory functional failure, if any."""
     reached = (("workspace_unit", "workspace_services")
                if PROFILE_JOB_MODE == "workspace-services-only" else
-               ("workspace_unit", "profile_vm_start", "interactive_ssh",
-                "peer_profile_install", "peer_resource_check", "profile_functional"))
+               ("workspace_unit", "profile_vm_start", "noninteractive_guest_exec",
+                "interactive_ssh", "interactive_tui",
+                "workspace_coherence", "workspace_persistence", "peer_profile_install",
+                "peer_resource_check",
+                "profile_functional"))
     for key in reached:
         record = PROFILE_SUMMARY_STAGES.get(key)
         if record is not None and record.get("status") == "FAIL":
@@ -986,95 +1021,12 @@ def create_signed_bundle(sha: str, directory: pathlib.Path) -> tuple[pathlib.Pat
     return private_key, public_key, bundle_path, signature_path
 
 
-PROFILE_SHELL_READINESS_FIXTURE = "/workspace/tests/fixtures/profile-shell-readiness.py"
-
-
-def profile_shell_readiness_command(token: str, operation: str) -> str:
-    """Return the static fixture argv as a shell-quoted, data-only command."""
-    if re.fullmatch(r"[a-f0-9]{32}", token) is None or operation not in ("setup", "cleanup"):
-        raise RuntimeError("interactive shell readiness fixture parameters are invalid")
-    return shlex.join([
-        "/usr/bin/python3", "-I", PROFILE_SHELL_READINESS_FIXTURE,
-        "--token", token, "--operation", operation,
-    ])
-
-
-def _require_profile_shell_readiness_fixture(instance) -> None:
-    try:
-        profile_guest_exec(
-            instance,
-            "set -eu; /usr/bin/mountpoint -q /workspace; "
-            "test \"$(/usr/bin/findmnt -n -o FSTYPE --target /workspace)\" = virtiofs; "
-            "test \"$(/usr/bin/findmnt -n -o SOURCE --target /workspace)\" = workspace",
-            phase="profile_guest_shell_readiness_workspace_mount", timeout=30)
-    except Exception as error:
-        raise RuntimeError(
-            "named-profile guest workspace is not mounted at /workspace; "
-            "cannot run the static shell readiness fixture") from error
-    try:
-        profile_guest_exec(
-            instance,
-            "/usr/bin/test -f /workspace/tests/fixtures/profile-shell-readiness.py "
-            "&& /usr/bin/test -r /workspace/tests/fixtures/profile-shell-readiness.py",
-            phase="profile_guest_shell_readiness_fixture_present", timeout=30)
-    except Exception as error:
-        raise RuntimeError(
-            "mounted named-profile workspace is missing "
-            "tests/fixtures/profile-shell-readiness.py") from error
-
-
-def _run_profile_shell_readiness_fixture(instance, token: str, operation: str) -> None:
-    profile_guest_exec(
-        instance, profile_shell_readiness_command(token, operation),
-        phase=f"profile_guest_shell_readiness_{operation}", timeout=30)
-
-
-def stage_profile_shell_readiness_fixture(workspace: pathlib.Path) -> pathlib.Path:
-    """Place the checked-in static module in the host directory mounted at /workspace."""
-    source = REPO / "tests/fixtures/profile-shell-readiness.py"
-    try:
-        source_info = os.lstat(source)
-        if (not stat.S_ISREG(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode)
-                or source_info.st_nlink != 1):
-            raise RuntimeError("checked-in shell readiness fixture has unsafe file metadata")
-        payload = source.read_bytes()
-    except OSError as error:
-        raise RuntimeError("checked-in static shell readiness fixture is unavailable") from error
-
-    tests_directory = workspace / "tests"
-    fixtures_directory = tests_directory / "fixtures"
-    tests_directory.mkdir(mode=0o700)
-    fixtures_directory.mkdir(mode=0o700)
-    destination = fixtures_directory / source.name
-    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o644)
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise RuntimeError("static shell readiness fixture copy made no progress")
-            view = view[written:]
-        os.fchmod(fd, 0o644)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    if destination.read_bytes() != payload or stat.S_IMODE(os.lstat(destination).st_mode) != 0o644:
-        raise RuntimeError("mounted-workspace shell readiness fixture copy did not verify")
-    return destination
-
-
-def pty_ssh(env: dict[str, str], *, readiness_token: str,
-            timeout: int = 90, reporter=None,
-            preload_before_ready: bool = False) -> dict[str, object]:
-    """Prove shell-init readiness and completion; optionally classify preloaded input."""
-    if re.fullmatch(r"[a-f0-9]{32}", readiness_token) is None:
-        raise RuntimeError("interactive profile SSH readiness token is invalid")
-    if type(preload_before_ready) is not bool:
-        raise RuntimeError("interactive SSH preload diagnostic selector is invalid")
-    readiness_marker = f"LM_PROFILE_SHELL_READY_{readiness_token}"
-    command_marker = f"LM_PROFILE_SENTINEL_EXECUTED_{readiness_token}"
-    preloaded_marker = f"LM_PROFILE_PRELOADED_EXECUTED_{readiness_token}"
+def pty_ssh(env: dict[str, str], *, command_token: str,
+            timeout: int = 90, reporter=None) -> dict[str, object]:
+    """Prove the public interactive route executes one command and exits cleanly."""
+    if re.fullmatch(r"[a-f0-9]{32}", command_token) is None:
+        raise RuntimeError("interactive profile SSH command token is invalid")
+    command_marker = f"LM_PROFILE_INTERACTIVE_EXECUTED_{command_token}"
 
     def marker_line(marker: str) -> bytes:
         return f"\n{marker}\n".encode("ascii")
@@ -1094,10 +1046,8 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
     deadline = time.monotonic() + timeout
     started = time.monotonic()
     next_progress = started + 15
-    session_ready = False
     input_delivered = False
     command_executed = False
-    exit_delivered = False
     pty_eof = False
     child_reaped = False
     status = None
@@ -1105,11 +1055,13 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
         terminal = termios.tcgetattr(master)
         terminal[3] &= ~termios.ECHO
         termios.tcsetattr(master, termios.TCSANOW, terminal)
-        if preload_before_ready:
-            preloaded_command = (
-                "printf '\\n%s\\n' "
-                f"'{preloaded_marker}'\n").encode("ascii")
-            write_all(master, preloaded_command)
+        # Exercise queued input through the production terminal handoff. The
+        # random output marker, rather than a prompt heuristic or guest-shell
+        # modification, proves that the interactive shell ran the input.
+        payload = ("printf '\\n%s\\n' "
+                   f"'{command_marker}'\nexit\n").encode("ascii")
+        write_all(master, payload)
+        input_delivered = True
         while time.monotonic() < deadline:
             if not pty_eof:
                 ready, _, _ = select.select(
@@ -1126,21 +1078,8 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
                         if len(output) > 64 * 1024:
                             raise RuntimeError("interactive profile SSH output exceeded its fixed bound")
                         normalized = re.sub(rb"\r+\n", b"\n", bytes(output))
-                        if (not session_ready
-                                and marker_line(readiness_marker) in normalized):
-                            session_ready = True
-                            # This token came from guest bash initialization,
-                            # not from input. Only now send the harmless test.
-                            sentinel = (
-                                "stty -echo; printf '\\n%s\\n' "
-                                f"'{command_marker}'\n").encode("ascii")
-                            write_all(master, sentinel)
-                            input_delivered = True
-                        if (session_ready and not command_executed
-                                and marker_line(command_marker) in normalized):
+                        if not command_executed and marker_line(command_marker) in normalized:
                             command_executed = True
-                            write_all(master, b"exit\n")
-                            exit_delivered = True
                     else:
                         pty_eof = True
             else:
@@ -1150,8 +1089,7 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
                 reporter.progress(
                     Stage.PROFILE_INTERACTIVE_SSH,
                     elapsed_ms=max(0, round((now - started) * 1000)),
-                    phase=("waiting-for-shell-readiness-token" if not session_ready else
-                           "waiting-for-command-execution-marker" if not command_executed else
+                    phase=("waiting-for-interactive-command" if not command_executed else
                            "waiting-for-session-completion"),
                     bytes_received=len(output))
                 next_progress = now + 15
@@ -1165,33 +1103,22 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
         if not child_reaped or not pty_eof:
             raise RuntimeError(
                 f"public profile SSH interactive qualification exceeded {timeout}s "
-                f"(session_ready={session_ready}, input_delivered={input_delivered}, "
+                f"(input_delivered={input_delivered}, "
                 f"command_executed={command_executed}, completion={pty_eof and child_reaped}): "
                 f"{SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors='replace'))[-2000:]}")
         require(status is not None, "public profile SSH child exited without a wait status")
         exit_code = os.waitstatus_to_exitcode(status)
         require(exit_code == 0, "public profile SSH command failed: "
                 + SINGLETON_CI.sanitize_diagnostic_output(output.decode(errors="replace"))[-2000:])
-        require(session_ready,
-                "guest interactive shell initialization emitted no independent readiness token")
-        require(input_delivered, "interactive sentinel input was not delivered to the local PTY")
-        require(command_executed, "guest interactive shell did not execute the post-readiness sentinel")
-        require(exit_delivered, "interactive SSH completion request was not delivered")
+        require(input_delivered, "interactive command input was not delivered to the local PTY")
+        require(command_executed, "interactive guest shell did not execute the sentinel command")
         evidence = {
-            "connection_session_ready": session_ready,
+            "session_established": command_executed,
             "input_delivered": input_delivered,
             "command_executed": command_executed,
             "completed": pty_eof and child_reaped and exit_code == 0,
             "ssh_exit_code": exit_code,
         }
-        if preload_before_ready:
-            normalized = re.sub(rb"\r+\n", b"\n", bytes(output))
-            preload_position = normalized.find(marker_line(preloaded_marker))
-            rescue_position = normalized.find(marker_line(command_marker))
-            before_rescue = preload_position >= 0 and rescue_position >= 0 \
-                and preload_position < rescue_position
-            evidence["preloaded_input_classification"] = (
-                "executed-before-rescue" if before_rescue else "not-observed-before-rescue")
         return evidence
     finally:
         if not child_reaped:
@@ -1203,38 +1130,20 @@ def pty_ssh(env: dict[str, str], *, readiness_token: str,
 
 
 def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=None) -> dict[str, object]:
-    """Install a unique guest-shell init token, qualify the public PTY route, and restore config."""
-    token = uuid.uuid4().hex
-    primary_error = None
-    try:
-        _require_profile_shell_readiness_fixture(instance)
-        _run_profile_shell_readiness_fixture(instance, token, "setup")
-        evidence = pty_ssh(env, readiness_token=token, reporter=reporter)
-        try:
-            comparison = pty_ssh(
-                env, readiness_token=token, reporter=None, preload_before_ready=True)
-            diagnostic = {"classification": comparison["preloaded_input_classification"]}
-        except Exception as error:
-            diagnostic = {
-                "classification": "inconclusive",
-                "reason": (f"{type(error).__name__}: "
-                           + SINGLETON_CI.sanitize_diagnostic_output(str(error))[:512]),
-            }
-        print("profile_ssh_preloaded_input_diagnostic="
-              + json.dumps(diagnostic, sort_keys=True), flush=True)
-        evidence["preloaded_input_diagnostic"] = diagnostic
-        return evidence
-    except BaseException as error:
-        primary_error = error
-        raise
-    finally:
-        try:
-            _run_profile_shell_readiness_fixture(instance, token, "cleanup")
-        except BaseException as cleanup_error:
-            if primary_error is not None:
-                raise RuntimeError(
-                    f"interactive SSH failed and guest shell-init cleanup failed: {cleanup_error}") from primary_error
-            raise
+    """Qualify the public route without modifying guest shell initialization."""
+    del instance
+    return pty_ssh(env, command_token=uuid.uuid4().hex, reporter=reporter)
+
+
+def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
+    """Prove a unique bounded guest command and its exact stdout over public exec."""
+    token = "LM_PROFILE_GUEST_EXECUTED_" + uuid.uuid4().hex
+    command = "printf '%s' " + shlex.quote(token)
+    result = profile_guest_exec(
+        instance, command, phase="profile_guest_noninteractive_exec", timeout=30)
+    require(result == token.encode("ascii"),
+            "public noninteractive guest exec returned unexpected output")
+    return result
 
 
 PROFILE_GUEST_EXEC_COMMAND_LIMIT = 3500
@@ -1405,40 +1314,630 @@ def verify_profile_network(instance) -> None:
         state_reader=SINGLETON_CI.service_state)
 
 
-def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
-    global PROFILE_QUALIFICATION_PHASE
-    PROFILE_QUALIFICATION_PHASE = "profile_workspace_fixture"
-    host_input = workspace / ".profile-host-fixture"
-    host_input.write_text(expected, encoding="ascii")
-    host_input.chmod(0o600)
-    guest_output = ".profile-guest-fixture"
+def profile_workspace_host_file_evidence(path: pathlib.Path) -> dict[str, object]:
+    """Capture bounded actual contents and stable host identity for one fixture file."""
+    started = time.monotonic_ns()
+    try:
+        path_info = os.lstat(path)
+    except FileNotFoundError as error:
+        raise ProfileWorkspaceCoherenceError(
+            "host workspace observer did not find the completed fixture") from error
+    except OSError as error:
+        if error.errno in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"host workspace observer encountered unsafe access ({error.errno})") from error
+        raise ProfileWorkspaceCoherenceError(
+            f"host workspace observer failed ({error.errno})") from error
+    if not stat.S_ISREG(path_info.st_mode):
+        raise ProfileWorkspaceSecurityError(
+            "host workspace observer found a non-regular fixture object")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError as error:
+        raise ProfileWorkspaceCoherenceError(
+            "host workspace observer did not find the completed fixture") from error
+    except OSError as error:
+        if error.errno in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"host workspace observer encountered unsafe access ({error.errno})") from error
+        raise ProfileWorkspaceCoherenceError(
+            f"host workspace observer failed ({error.errno})") from error
+    try:
+        info = os.fstat(fd)
+        content = (os.read(fd, PROFILE_WORKSPACE_EVIDENCE_LIMIT + 1)
+                   if stat.S_ISREG(info.st_mode) else b"")
+    except OSError as error:
+        if error.errno in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"host workspace observer encountered unsafe access ({error.errno})") from error
+        raise ProfileWorkspaceCoherenceError(
+            f"host workspace observer failed ({error.errno})") from error
+    finally:
+        os.close(fd)
+    return {
+        "device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
+        "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+        "regular": stat.S_ISREG(info.st_mode),
+        "mtime_ns": info.st_mtime_ns,
+        "content_b64": base64.b64encode(content[:PROFILE_WORKSPACE_EVIDENCE_LIMIT]).decode("ascii"),
+        "content_truncated": len(content) > PROFILE_WORKSPACE_EVIDENCE_LIMIT,
+        "host_read_elapsed_ns": max(0, time.monotonic_ns() - started),
+    }
+
+
+def profile_workspace_guest_file_evidence(
+        instance, leaf: str, *, phase: str) -> dict[str, object]:
+    """Read a fresh guest FD and return bounded real bytes plus stat identity."""
+    single_leaf = (type(leaf) is str
+                   and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", leaf) is not None
+                   and leaf not in (".", ".."))
+    secondary_leaf = (type(leaf) is str
+                      and leaf in PROFILE_WORKSPACE_SECONDARY_GID_LEAVES)
+    if not single_leaf and not secondary_leaf:
+        raise ProfileWorkspaceEvidenceInvalid(
+            "workspace evidence requires one allowlisted relative path")
     script = (
-        "import os,stat\n"
-        f"source='/workspace/{host_input.name}'\n"
-        "fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW)\n"
+        "import base64,errno,json,os,stat,time\n"
+        f"path='/workspace/{leaf}'\n"
+        "started=time.monotonic_ns()\n"
+        "path_info=os.lstat(path)\n"
+        "if not stat.S_ISREG(path_info.st_mode):\n"
+        " raise PermissionError(errno.EACCES,'unsafe workspace file type')\n"
+        "fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+        "try:\n"
+        " st=os.fstat(fd); data=os.read(fd,4097) if stat.S_ISREG(st.st_mode) else b''\n"
+        "finally: os.close(fd)\n"
+        "print(json.dumps({'device':st.st_dev,'inode':st.st_ino,'size':st.st_size,"
+        "'mode':stat.S_IMODE(st.st_mode),'uid':st.st_uid,'gid':st.st_gid,"
+        "'regular':stat.S_ISREG(st.st_mode),"
+        "'mtime_ns':st.st_mtime_ns,'content_b64':base64.b64encode(data[:4096]).decode('ascii'),"
+        "'content_truncated':len(data)>4096,"
+        "'guest_open_elapsed_ns':max(0,time.monotonic_ns()-started)},"
+        "sort_keys=True,separators=(',',':')))\n"
+    )
+    raw = profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(script), phase=phase)
+    try:
+        evidence = json.loads(raw.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace evidence was malformed") from error
+    required = {"device", "inode", "size", "mode", "uid", "gid", "regular", "mtime_ns",
+                "content_b64", "content_truncated", "guest_open_elapsed_ns"}
+    if type(evidence) is not dict or set(evidence) != required:
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace evidence fields were invalid")
+    if (type(evidence["content_b64"]) is not str
+            or len(evidence["content_b64"]) > 4 * ((PROFILE_WORKSPACE_EVIDENCE_LIMIT + 2) // 3)
+            or type(evidence["content_truncated"]) is not bool
+            or type(evidence["regular"]) is not bool
+            or any(type(evidence[key]) is not int or evidence[key] < 0
+                   for key in ("device", "inode", "size", "mode", "uid", "gid",
+                               "mtime_ns", "guest_open_elapsed_ns"))):
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace evidence values were invalid")
+    return evidence
+
+
+def profile_workspace_exec(instance, command: str, *, phase: str) -> bytes:
+    """Run one fixed workspace Python probe and preserve typed filesystem failures."""
+    argv = shlex.split(command)
+    if len(argv) != 4 or argv[:3] != ["python3", "-I", "-c"]:
+        raise ProfileWorkspaceEvidenceInvalid("workspace probe was outside its fixed Python form")
+    error_prefix = "LM_PROFILE_WORKSPACE_OSERROR="
+    wrapped = (
+        "import json\n"
+        "try:\n"
+        f" exec(compile({argv[3]!r},'<profile-workspace-probe>','exec'),"
+        "{'__name__':'__main__'})\n"
+        "except OSError as error:\n"
+        f" print(" + repr(error_prefix) + " + json.dumps({'errno':error.errno},"
+        "separators=(',',':')))\n"
+    )
+    try:
+        raw = profile_guest_exec(
+            instance, shlex.join(("python3", "-I", "-c", wrapped)), phase=phase)
+    except ProfileWorkspaceEvidenceInvalid:
+        raise
+    except RuntimeError as error:
+        raise ProfileWorkspaceCoherenceError(
+            f"workspace probe command did not complete during {phase} "
+            f"({type(error).__name__})") from error
+    lines = raw.decode("utf-8", "replace").splitlines()
+    error_lines = [line[len(error_prefix):] for line in lines
+                   if line.startswith(error_prefix)]
+    if error_lines:
+        if len(error_lines) != 1:
+            raise ProfileWorkspaceEvidenceInvalid("workspace probe returned multiple OS errors")
+        try:
+            error_record = json.loads(error_lines[0])
+        except json.JSONDecodeError as error:
+            raise ProfileWorkspaceEvidenceInvalid("workspace probe OS error was malformed") from error
+        error_number = error_record.get("errno") if type(error_record) is dict else None
+        if type(error_number) is not int or error_number < 0:
+            raise ProfileWorkspaceEvidenceInvalid("workspace probe OS error value was invalid")
+        if error_number in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"guest workspace operation encountered unsafe access ({error_number})")
+        if error_number == errno.ENOENT:
+            raise ProfileWorkspaceCoherenceError(
+                f"guest workspace observer did not find the completed fixture during {phase}")
+        raise ProfileWorkspaceCoherenceError(
+            f"guest workspace operation failed during {phase} ({error_number})")
+    return raw
+
+
+def profile_workspace_require_file_security(
+        operation: str, host: dict[str, object], guest: dict[str, object] | None, *,
+        owner_uid: int, owner_gid: int, mode: int,
+        guest_gid: int = 1000) -> None:
+    """Fail closed on file type, UID/GID mapping, or permission mismatches."""
+    issues = []
+    if host.get("regular") is not True:
+        issues.append("host_type")
+    if host.get("uid") != owner_uid:
+        issues.append("host_uid")
+    if host.get("gid") != owner_gid:
+        issues.append("host_gid")
+    if host.get("mode") != mode:
+        issues.append("host_mode")
+    if guest is not None:
+        if guest.get("regular") is not True:
+            issues.append("guest_type")
+        if guest.get("uid") != 1000:
+            issues.append("guest_uid")
+        if guest.get("gid") != guest_gid:
+            issues.append("guest_gid")
+        if guest.get("mode") != mode:
+            issues.append("guest_mode")
+    if issues:
+        record = {
+            "operation": operation, "result": "FAIL", "failure_class": "security",
+            "issues": issues, "host": host, "guest": guest,
+        }
+        print("profile_workspace_security_evidence=" + json.dumps(
+            record, sort_keys=True, separators=(",", ":")), flush=True)
+        raise ProfileWorkspaceSecurityError(
+            f"workspace file security contract failed during {operation}: {','.join(issues)}")
+
+
+def profile_workspace_emit_coherence_evidence(operation: str, host: object, guest: object,
+                                               *, passed: bool,
+                                               initiator_to_cross_view_observation_ns: int) -> None:
+    record = {
+        "operation": operation, "result": "PASS" if passed else "FAIL",
+        "initiator_to_cross_view_observation_ns": max(
+            0, initiator_to_cross_view_observation_ns),
+        "host": host, "guest": guest,
+    }
+    print("profile_workspace_coherence_evidence=" + json.dumps(
+        record, sort_keys=True, separators=(",", ":")), flush=True)
+    if not passed:
+        raise ProfileWorkspaceCoherenceError(
+            f"immediate workspace coherence failed during {operation}; "
+            "bounded host/guest bytes, sizes, identities, and timings were emitted")
+
+
+def profile_workspace_guest_directory_evidence(instance, *, phase: str) -> list[str]:
+    script = (
+        "import json,os\n"
+        "names=sorted(name for name in os.listdir('/workspace') "
+        "if name.startswith('.profile-coherence-'))\n"
+        "print(json.dumps(names,separators=(',',':')))\n"
+    )
+    raw = profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(script), phase=phase)
+    try:
+        names = json.loads(raw.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace directory evidence was malformed") from error
+    if (type(names) is not list or len(names) > 16
+            or any(type(name) is not str
+                   or re.fullmatch(r"\.profile-coherence-[a-z-]{1,32}", name) is None
+                   for name in names)):
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace directory evidence was invalid")
+    return names
+
+
+def profile_workspace_host_directory_evidence(workspace: pathlib.Path) -> list[str]:
+    names = sorted(name for name in os.listdir(workspace)
+                   if name.startswith(".profile-coherence-"))
+    if (len(names) > 16
+            or any(re.fullmatch(r"\.profile-coherence-[a-z-]{1,32}", name) is None
+                   for name in names)):
+        raise ProfileWorkspaceEvidenceInvalid("host workspace directory evidence was invalid")
+    return names
+
+
+def verify_profile_workspace_immediate_coherence(
+        instance, workspace: pathlib.Path, host_file: pathlib.Path,
+        initial_host_identity: tuple[int, int], initial_guest_identity: tuple[int, int],
+        expected: str) -> None:
+    """Probe completed data, metadata, and directory operations without delay or retry."""
+    expected_bytes = expected.encode("ascii")
+    host_started = time.monotonic_ns()
+    host_fd = os.open(host_file, os.O_WRONLY | os.O_APPEND
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(host_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != instance.owner_uid
+                or info.st_gid != pwd.getpwuid(instance.owner_uid).pw_gid
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ProfileWorkspaceSecurityError(
+                "host append target has unsafe type, identity, or permissions")
+        data = b"-host-" + expected_bytes
+        view = memoryview(data)
+        while view:
+            count = os.write(host_fd, view)
+            if count <= 0:
+                raise RuntimeError("host workspace append made no progress")
+            view = view[count:]
+        os.fsync(host_fd)
+    finally:
+        os.close(host_fd)
+    host = profile_workspace_host_file_evidence(host_file)
+    guest = profile_workspace_guest_file_evidence(
+        instance, host_file.name, phase="profile_workspace_host_append_guest_read")
+    profile_workspace_require_file_security(
+        "host-append-then-new-guest-open", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    actual_guest = base64.b64decode(guest["content_b64"], validate=True)
+    expected_host_edit = expected_bytes + b"-host-" + expected_bytes
+    passed = (
+        not host["content_truncated"] and not guest["content_truncated"]
+        and base64.b64decode(host["content_b64"], validate=True) == expected_host_edit
+        and actual_guest == expected_host_edit
+        and host["size"] == guest["size"] == len(expected_host_edit)
+        and (host["device"], host["inode"]) == initial_host_identity
+        and (guest["device"], guest["inode"]) == initial_guest_identity
+    )
+    profile_workspace_emit_coherence_evidence(
+        "host-append-then-new-guest-open", host, guest, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+
+    guest_started = time.monotonic_ns()
+    guest_append_script = (
+        "import errno,os,stat\n"
+        f"p='/workspace/{host_file.name}'\n"
+        "fd=os.open(p,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
         "try:\n"
         " st=os.fstat(fd)\n"
-        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
-        f" assert os.read(fd,4096)=={expected!r}.encode('ascii')\n"
-        "finally: os.close(fd)\n"
-        f"target='/workspace/{guest_output}'\n"
-        "fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
-        "try:\n"
-        f" data={('guest-workspace-' + expected)!r}.encode('ascii')\n"
-        " assert os.write(fd,data)==len(data)\n"
+        " if (not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 "
+        "or stat.S_IMODE(st.st_mode)!=0o600):\n"
+        "  raise PermissionError(errno.EACCES,'unsafe workspace file')\n"
+        f" data={('-guest-' + expected)!r}.encode('ascii')\n"
+        " view=memoryview(data)\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('append made no progress')\n"
+        "  view=view[count:]\n"
         " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
     )
-    profile_guest_exec(
+    profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(guest_append_script),
+        phase="profile_workspace_guest_append")
+    guest = profile_workspace_guest_file_evidence(
+        instance, host_file.name, phase="profile_workspace_guest_append_readback")
+    host = profile_workspace_host_file_evidence(host_file)
+    expected_guest_edit = expected_host_edit + b"-guest-" + expected_bytes
+    profile_workspace_require_file_security(
+        "guest-append-then-new-host-open", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    passed = (
+        not host["content_truncated"] and not guest["content_truncated"]
+        and base64.b64decode(host["content_b64"], validate=True) == expected_guest_edit
+        and base64.b64decode(guest["content_b64"], validate=True) == expected_guest_edit
+        and guest["size"] == len(expected_guest_edit)
+        and (host["device"], host["inode"]) == initial_host_identity
+        and (guest["device"], guest["inode"]) == initial_guest_identity
+    )
+    profile_workspace_emit_coherence_evidence(
+        "guest-append-then-new-host-open", host, guest, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+
+    host_timestamp = 1_700_000_000_123_456_789
+    host_started = time.monotonic_ns()
+    host_fd = os.open(host_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(host_fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != instance.owner_uid
+                or info.st_gid != pwd.getpwuid(instance.owner_uid).pw_gid
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ProfileWorkspaceSecurityError(
+                "host metadata target has unsafe type, identity, or permissions")
+        os.fchmod(host_fd, 0o640)
+        os.utime(host_fd, ns=(host_timestamp, host_timestamp))
+    finally:
+        os.close(host_fd)
+    host = profile_workspace_host_file_evidence(host_file)
+    guest = profile_workspace_guest_file_evidence(
+        instance, host_file.name, phase="profile_workspace_host_metadata_guest_stat")
+    profile_workspace_require_file_security(
+        "host-chmod-utime-then-guest-stat", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o640)
+    passed = (host["mode"] == guest["mode"] == 0o640
+              and host["mtime_ns"] == guest["mtime_ns"] == host_timestamp
+              and base64.b64decode(host["content_b64"], validate=True) == expected_guest_edit
+              and base64.b64decode(guest["content_b64"], validate=True) == expected_guest_edit
+              and (guest["device"], guest["inode"]) == initial_guest_identity)
+    profile_workspace_emit_coherence_evidence(
+        "host-chmod-utime-then-guest-stat", host, guest, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+
+    guest_timestamp = 1_710_000_000_987_654_321
+    guest_started = time.monotonic_ns()
+    guest_metadata_script = (
+        "import errno,os,stat\n"
+        f"p='/workspace/{host_file.name}'\n"
+        "fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " if (not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 "
+        "or stat.S_IMODE(st.st_mode)!=0o640):\n"
+        "  raise PermissionError(errno.EACCES,'unsafe workspace file')\n"
+        " os.fchmod(fd,0o600)\n"
+        f" os.utime(fd,ns=({guest_timestamp},{guest_timestamp}))\n"
+        "finally: os.close(fd)\n"
+    )
+    profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(guest_metadata_script),
+        phase="profile_workspace_guest_metadata")
+    host = profile_workspace_host_file_evidence(host_file)
+    guest = profile_workspace_guest_file_evidence(
+        instance, host_file.name, phase="profile_workspace_guest_metadata_stat")
+    profile_workspace_require_file_security(
+        "guest-chmod-utime-then-host-stat", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    passed = (host["mode"] == guest["mode"] == 0o600
+              and host["mtime_ns"] == guest["mtime_ns"] == guest_timestamp
+              and base64.b64decode(host["content_b64"], validate=True) == expected_guest_edit
+              and base64.b64decode(guest["content_b64"], validate=True) == expected_guest_edit
+              and (host["device"], host["inode"]) == initial_host_identity
+              and (guest["device"], guest["inode"]) == initial_guest_identity)
+    profile_workspace_emit_coherence_evidence(
+        "guest-chmod-utime-then-host-stat", host, guest, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+
+    host_name = ".profile-coherence-host-created"
+    host_renamed = ".profile-coherence-host-renamed"
+    guest_name = ".profile-coherence-guest-created"
+    guest_renamed = ".profile-coherence-guest-renamed"
+    host_path = workspace / host_name
+    guest_path = workspace / guest_name
+    host_started = time.monotonic_ns()
+    host_fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.fchown(host_fd, -1, pwd.getpwuid(instance.owner_uid).pw_gid)
+        os.write(host_fd, b"host-entry")
+        os.fsync(host_fd)
+    finally:
+        os.close(host_fd)
+    host_info = profile_workspace_host_file_evidence(host_path)
+    guest_info = profile_workspace_guest_file_evidence(
+        instance, host_name, phase="profile_workspace_host_create_guest_stat")
+    profile_workspace_require_file_security(
+        "host-create-then-guest-readdir", host_info, guest_info,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    host_names = profile_workspace_host_directory_evidence(workspace)
+    guest_names = profile_workspace_guest_directory_evidence(
+        instance, phase="profile_workspace_host_create_guest_readdir")
+    passed = (host_name in host_names and host_name in guest_names
+              and host_renamed not in guest_names)
+    profile_workspace_emit_coherence_evidence(
+        "host-create-then-guest-readdir",
+        {"name": host_name, "device": host_info["device"], "inode": host_info["inode"],
+         "size": host_info["size"], "entries": host_names},
+        {"entries": guest_names}, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+
+    guest_started = time.monotonic_ns()
+    profile_workspace_exec(
+        instance,
+        "python3 -I -c " + shlex.quote(
+            "import os; p='/workspace/" + guest_name + "'; "
+            "fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600); "
+            "os.write(fd,b'guest-entry'); os.close(fd)"),
+        phase="profile_workspace_guest_create")
+    host_guest_create = profile_workspace_host_file_evidence(guest_path)
+    guest_guest_create = profile_workspace_guest_file_evidence(
+        instance, guest_name, phase="profile_workspace_guest_create_readback")
+    profile_workspace_require_file_security(
+        "guest-create-then-new-host-open", host_guest_create, guest_guest_create,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    passed = (host_guest_create["regular"] and guest_guest_create["regular"]
+              and base64.b64decode(host_guest_create["content_b64"], validate=True)
+              == b"guest-entry"
+              and base64.b64decode(guest_guest_create["content_b64"], validate=True)
+              == b"guest-entry"
+              and host_guest_create["size"] == guest_guest_create["size"]
+              == len(b"guest-entry"))
+    profile_workspace_emit_coherence_evidence(
+        "guest-create-then-new-host-open", host_guest_create, guest_guest_create,
+        passed=passed, initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+
+    host_started = time.monotonic_ns()
+    os.rename(host_path, workspace / host_renamed)
+    guest_names = profile_workspace_guest_directory_evidence(
+        instance, phase="profile_workspace_host_rename_guest_readdir")
+    host_names = profile_workspace_host_directory_evidence(workspace)
+    host_renamed_evidence = profile_workspace_host_file_evidence(workspace / host_renamed)
+    guest_renamed_evidence = profile_workspace_guest_file_evidence(
+        instance, host_renamed, phase="profile_workspace_host_rename_guest_stat")
+    profile_workspace_require_file_security(
+        "host-rename-then-guest-readdir", host_renamed_evidence, guest_renamed_evidence,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    passed = (host_renamed in host_names and host_name not in host_names
+              and host_renamed in guest_names and host_name not in guest_names)
+    profile_workspace_emit_coherence_evidence(
+        "host-rename-then-guest-readdir", {"entries": host_names},
+        {"entries": guest_names}, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+
+    guest_started = time.monotonic_ns()
+    profile_workspace_exec(
+        instance,
+        "python3 -I -c " + shlex.quote(
+            "import os; os.rename('/workspace/" + guest_name + "','/workspace/"
+            + guest_renamed + "')"),
+        phase="profile_workspace_guest_rename")
+    host_names = profile_workspace_host_directory_evidence(workspace)
+    guest_names = profile_workspace_guest_directory_evidence(
+        instance, phase="profile_workspace_guest_rename_readback")
+    host_guest_renamed = profile_workspace_host_file_evidence(workspace / guest_renamed)
+    guest_guest_renamed = profile_workspace_guest_file_evidence(
+        instance, guest_renamed, phase="profile_workspace_guest_rename_readback")
+    profile_workspace_require_file_security(
+        "guest-rename-then-host-stat", host_guest_renamed, guest_guest_renamed,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    old_guest_exists = guest_path.exists()
+    passed = (not old_guest_exists
+              and guest_renamed in host_names and guest_name not in host_names
+              and guest_renamed in guest_names and guest_name not in guest_names
+              and host_guest_renamed["size"] == len(b"guest-entry")
+              and guest_guest_renamed["size"] == len(b"guest-entry")
+              and base64.b64decode(host_guest_renamed["content_b64"], validate=True)
+              == b"guest-entry"
+              and base64.b64decode(guest_guest_renamed["content_b64"], validate=True)
+              == b"guest-entry")
+    profile_workspace_emit_coherence_evidence(
+        "guest-rename-then-host-stat",
+        {"old_name_exists": old_guest_exists, "new_name": guest_renamed,
+         "device": host_guest_renamed["device"], "inode": host_guest_renamed["inode"],
+         "size": host_guest_renamed["size"]},
+        {"entries": guest_names}, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+
+    guest_started = time.monotonic_ns()
+    profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(
+            "import os; os.unlink('/workspace/" + guest_renamed + "')"),
+        phase="profile_workspace_guest_unlink")
+    host_names = profile_workspace_host_directory_evidence(workspace)
+    guest_names = profile_workspace_guest_directory_evidence(
+        instance, phase="profile_workspace_guest_unlink_readback")
+    guest_unlink_exists = (workspace / guest_renamed).exists()
+    passed = (not guest_unlink_exists and guest_renamed not in host_names
+              and guest_renamed not in guest_names)
+    profile_workspace_emit_coherence_evidence(
+        "guest-unlink-then-host-stat", {"entries": host_names},
+        {"entries": guest_names}, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+
+    host_started = time.monotonic_ns()
+    (workspace / host_renamed).unlink()
+    host_names = profile_workspace_host_directory_evidence(workspace)
+    guest_names = profile_workspace_guest_directory_evidence(
+        instance, phase="profile_workspace_host_unlink_guest_readdir")
+    passed = (host_renamed not in host_names and host_name not in host_names
+              and host_renamed not in guest_names and host_name not in guest_names)
+    profile_workspace_emit_coherence_evidence(
+        "host-unlink-then-guest-readdir", {"entries": host_names},
+        {"entries": guest_names}, passed=passed,
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+
+
+def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
+    """Keep ordinary workspace I/O failures functional, but stop on security errors."""
+    try:
+        return _verify_profile_workspace(instance, workspace, expected)
+    except (ProfileWorkspaceCoherenceError, ProfileWorkspaceSecurityError,
+            ProfileWorkspaceEvidenceInvalid):
+        raise
+    except OSError as error:
+        if error.errno in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"host workspace operation encountered unsafe access ({error.errno})") from error
+        raise ProfileWorkspaceCoherenceError(
+            f"host workspace operation failed ({error.errno})") from error
+
+
+def _verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
+    global PROFILE_QUALIFICATION_PHASE
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_fixture"
+    host_input = workspace / ".profile-host-fixture"
+    host_started = time.monotonic_ns()
+    host_fd = os.open(host_input, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.fchown(host_fd, -1, pwd.getpwuid(instance.owner_uid).pw_gid)
+        payload = expected.encode("ascii")
+        view = memoryview(payload)
+        while view:
+            written = os.write(host_fd, view)
+            if written <= 0:
+                raise RuntimeError("host workspace fixture write made no progress")
+            view = view[written:]
+        os.fsync(host_fd)
+    finally:
+        os.close(host_fd)
+    host_evidence = profile_workspace_host_file_evidence(host_input)
+    guest_evidence = profile_workspace_guest_file_evidence(
+        instance, host_input.name, phase="profile_guest_workspace_host_create_read")
+    profile_workspace_require_file_security(
+        "host-create-then-new-guest-open", host_evidence, guest_evidence,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    host_identity = (host_evidence["device"], host_evidence["inode"])
+    guest_identity = (guest_evidence["device"], guest_evidence["inode"])
+    initial_bytes = expected.encode("ascii")
+    profile_workspace_emit_coherence_evidence(
+        "host-create-then-new-guest-open", host_evidence, guest_evidence,
+        passed=(not host_evidence["content_truncated"]
+                and not guest_evidence["content_truncated"]
+                and base64.b64decode(host_evidence["content_b64"], validate=True) == initial_bytes
+                and base64.b64decode(guest_evidence["content_b64"], validate=True) == initial_bytes
+                and host_evidence["size"] == guest_evidence["size"] == len(initial_bytes)),
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - host_started))
+    guest_output = ".profile-guest-fixture"
+    script = (
+        "import os\n"
+        f"target='/workspace/{guest_output}'\n"
+        "fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
+        f"data={('guest-workspace-' + expected)!r}.encode('ascii')\n"
+        "try:\n"
+        " view=memoryview(data)\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('workspace write made no progress')\n"
+        "  view=view[count:]\n"
+        " os.fsync(fd)\n"
+        "finally: os.close(fd)\n"
+    )
+    guest_started = time.monotonic_ns()
+    profile_workspace_exec(
         instance, f"python3 -I -c {shlex.quote(script)}",
         phase="profile_guest_workspace_write")
     written = workspace / guest_output
-    info = os.lstat(written)
-    require(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
-            and info.st_uid == instance.owner_uid and stat.S_IMODE(info.st_mode) == 0o600
-            and written.read_text(encoding="ascii") == "guest-workspace-" + expected,
-            "guest workspace writes did not reach the exact assigned host directory")
-    verify_profile_workspace_secondary_gid(instance, workspace, expected)
+    host_written = profile_workspace_host_file_evidence(written)
+    guest_written = profile_workspace_guest_file_evidence(
+        instance, guest_output, phase="profile_guest_workspace_create_readback")
+    output_bytes = ("guest-workspace-" + expected).encode("ascii")
+    profile_workspace_require_file_security(
+        "guest-create-then-new-host-open", host_written, guest_written,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    profile_workspace_emit_coherence_evidence(
+        "guest-create-then-new-host-open", host_written, guest_written,
+        passed=(not host_written["content_truncated"]
+                and not guest_written["content_truncated"]
+                and base64.b64decode(host_written["content_b64"], validate=True) == output_bytes
+                and base64.b64decode(guest_written["content_b64"], validate=True) == output_bytes
+                and host_written["size"] == guest_written["size"] == len(output_bytes)),
+        initiator_to_cross_view_observation_ns=max(0, time.monotonic_ns() - guest_started))
+    verify_profile_workspace_immediate_coherence(
+        instance, workspace, host_input, host_identity, guest_identity, expected)
     return written
 
 
@@ -1463,33 +1962,57 @@ def profile_workspace_secondary_gid(owner_uid: int) -> tuple[int, int]:
 def profile_workspace_secondary_gid_script(expected: str, guest_gid: int) -> str:
     """Real guest FUSE requests; owner permission bits, never group-only 0060."""
     return (
-        "import os,stat\n"
+        "import errno,os,stat\n"
         "root='/workspace/.profile-secondary-gid'\n"
         "source=root+'/host'\n"
-        "fd=os.open(source,os.O_RDWR|os.O_NOFOLLOW)\n"
+        "fd=os.open(source,os.O_RDWR|os.O_APPEND|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
         "try:\n"
         " st=os.fstat(fd)\n"
-        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
-        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
-        f" assert os.read(fd,4096)=={expected!r}.encode('ascii')\n"
+        f" if (not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!={guest_gid} "
+        "or stat.S_IMODE(st.st_mode)!=0o600):\n"
+        "  raise PermissionError(errno.EACCES,'unsafe secondary-GID fixture metadata')\n"
+        f" if os.read(fd,4096)!={expected!r}.encode('ascii'):\n"
+        "  raise RuntimeError('secondary-GID fixture content mismatch')\n"
         f" data={('-guest-' + expected)!r}.encode('ascii')\n"
-        " assert os.write(fd,data)==len(data)\n"
+        " view=memoryview(data)\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('secondary-GID write made no progress')\n"
+        "  view=view[count:]\n"
         " os.fsync(fd)\n"
         "finally: os.close(fd)\n"
         "os.rename(source,root+'/renamed')\n"
-        "fd=os.open(root+'/guest',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+        "fd=os.open(root+'/guest',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
         "try:\n"
         f" data={('secondary-guest-' + expected)!r}.encode('ascii')\n"
-        " assert os.write(fd,data)==len(data)\n"
+        " view=memoryview(data)\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('secondary-GID create made no progress')\n"
+        "  view=view[count:]\n"
         " os.fsync(fd)\n"
-        " st=os.fstat(fd)\n"
-        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
-        " assert stat.S_IMODE(st.st_mode)==0o600\n"
         "finally: os.close(fd)\n"
     )
 
 
-def verify_profile_workspace_secondary_gid(instance, workspace: pathlib.Path, expected: str) -> None:
+def verify_profile_workspace_secondary_gid(
+        instance, workspace: pathlib.Path, expected: str) -> None:
+    """Run the independent GID contract with typed functional/security outcomes."""
+    try:
+        _verify_profile_workspace_secondary_gid(instance, workspace, expected)
+    except (ProfileWorkspaceCoherenceError, ProfileWorkspaceSecurityError,
+            ProfileWorkspaceEvidenceInvalid):
+        raise
+    except OSError as error:
+        if error.errno in PROFILE_WORKSPACE_SECURITY_ERRNOS:
+            raise ProfileWorkspaceSecurityError(
+                f"secondary-GID workspace operation encountered unsafe access ({error.errno})") from error
+        raise ProfileWorkspaceCoherenceError(
+            f"secondary-GID workspace operation failed ({error.errno})") from error
+
+
+def _verify_profile_workspace_secondary_gid(
+        instance, workspace: pathlib.Path, expected: str) -> None:
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_secondary_gid_fixture"
     require(os.geteuid() == instance.owner_uid,
@@ -1500,80 +2023,187 @@ def verify_profile_workspace_secondary_gid(instance, workspace: pathlib.Path, ex
     # These are newly created CI fixtures, not permission repairs to user data.
     os.chown(directory, -1, host_gid)
     directory.chmod(0o2700)
+    directory_info = os.lstat(directory)
+    if (not stat.S_ISDIR(directory_info.st_mode)
+            or directory_info.st_uid != instance.owner_uid
+            or directory_info.st_gid != host_gid
+            or stat.S_IMODE(directory_info.st_mode) != 0o2700):
+        raise ProfileWorkspaceSecurityError(
+            "secondary-GID workspace fixture directory has unsafe identity or mode")
     source = directory / "host"
-    with source.open("xb") as stream:
-        stream.write(expected.encode("ascii"))
-    source.chmod(0o600)
-    original = os.lstat(source)
-    require(original.st_uid == instance.owner_uid and original.st_gid == host_gid,
-            "owner-owned secondary-GID fixture did not inherit its host group")
-    profile_guest_exec(
+    fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.fchown(fd, -1, host_gid)
+        data = expected.encode("ascii")
+        view = memoryview(data)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise RuntimeError("secondary-GID fixture write made no progress")
+            view = view[count:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    host_before = profile_workspace_host_file_evidence(source)
+    guest_before = profile_workspace_guest_file_evidence(
+        instance, ".profile-secondary-gid/host",
+        phase="profile_guest_workspace_secondary_gid_initial_readback")
+    profile_workspace_require_file_security(
+        "secondary-GID-host-fixture-before-guest-edit", host_before, guest_before,
+        owner_uid=instance.owner_uid, owner_gid=host_gid, guest_gid=guest_gid, mode=0o600)
+    profile_workspace_emit_coherence_evidence(
+        "secondary-GID-host-fixture-before-guest-edit", host_before, guest_before,
+        passed=(base64.b64decode(host_before["content_b64"], validate=True)
+                == expected.encode("ascii")
+                and base64.b64decode(guest_before["content_b64"], validate=True)
+                == expected.encode("ascii")),
+        initiator_to_cross_view_observation_ns=0)
+    original_identity = (host_before["device"], host_before["inode"])
+    profile_workspace_exec(
         instance, "python3 -I -c " + shlex.quote(
             profile_workspace_secondary_gid_script(expected, guest_gid)),
         phase="profile_guest_workspace_secondary_gid_write")
     renamed = directory / "renamed"
     created = directory / "guest"
-    for path, contents in ((renamed, expected + "-guest-" + expected),
-                           (created, "secondary-guest-" + expected)):
-        info = os.lstat(path)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == instance.owner_uid
-                and info.st_gid == host_gid and stat.S_IMODE(info.st_mode) == 0o600
-                and path.read_text(encoding="ascii") == contents,
-                "guest changed secondary-GID owner/mode/group or lost workspace data")
-        if path == renamed:
-            require((info.st_dev, info.st_ino) == (original.st_dev, original.st_ino),
-                    "guest rename replaced the secondary-GID fixture inode")
+    for path, leaf, contents in (
+            (renamed, ".profile-secondary-gid/renamed", expected + "-guest-" + expected),
+            (created, ".profile-secondary-gid/guest", "secondary-guest-" + expected)):
+        host_evidence = profile_workspace_host_file_evidence(path)
+        guest_evidence = profile_workspace_guest_file_evidence(
+            instance, leaf, phase="profile_guest_workspace_secondary_gid_postwrite_readback")
+        profile_workspace_require_file_security(
+            "secondary-GID-guest-write-readback", host_evidence, guest_evidence,
+            owner_uid=instance.owner_uid, owner_gid=host_gid,
+            guest_gid=guest_gid, mode=0o600)
+        if path == renamed and (host_evidence["device"], host_evidence["inode"]) != original_identity:
+            raise ProfileWorkspaceSecurityError(
+                "secondary-GID guest rename did not preserve the fixture inode")
+        expected_contents = contents.encode("ascii")
+        profile_workspace_emit_coherence_evidence(
+            "secondary-GID-guest-write-readback", host_evidence, guest_evidence,
+            passed=(base64.b64decode(host_evidence["content_b64"], validate=True)
+                    == expected_contents
+                    and base64.b64decode(guest_evidence["content_b64"], validate=True)
+                    == expected_contents),
+            initiator_to_cross_view_observation_ns=0)
     # Ordinary host owner writes must remain possible after guest create/write.
-    with created.open("ab") as stream:
-        stream.write(b"-host-edit")
-    verify_profile_workspace_secondary_gid_readback(instance, expected)
-    profile_guest_exec(
+    fd = os.open(created, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != instance.owner_uid
+                or info.st_gid != host_gid or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ProfileWorkspaceSecurityError(
+                "secondary-GID host edit target has unsafe identity or mode")
+        os.write(fd, b"-host-edit")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    verify_profile_workspace_secondary_gid_readback(instance, workspace, expected)
+    profile_workspace_exec(
         instance, "python3 -I -c " + shlex.quote(
             "import os; os.unlink('/workspace/.profile-secondary-gid/renamed')"),
         phase="profile_guest_workspace_secondary_gid_unlink")
-    require(not renamed.exists(), "guest could not unlink the owner-owned secondary-GID fixture")
-    require(stat.S_IMODE(directory.stat().st_mode) == 0o2700,
-            "guest changed the secondary-GID fixture directory mode")
+    if renamed.exists():
+        raise ProfileWorkspaceCoherenceError(
+            "guest unlink was not immediately visible in the host workspace")
+    directory_info = os.lstat(directory)
+    if (not stat.S_ISDIR(directory_info.st_mode)
+            or directory_info.st_uid != instance.owner_uid
+            or directory_info.st_gid != host_gid
+            or stat.S_IMODE(directory_info.st_mode) != 0o2700):
+        raise ProfileWorkspaceSecurityError(
+            "guest changed the secondary-GID fixture directory identity or mode")
     print("profile_workspace_secondary_gid=PASS owner_owned=true host_edit=true "
           "guest_read_write_create_rename_unlink=true", flush=True)
 
 
-def verify_profile_workspace_secondary_gid_readback(instance, expected: str) -> None:
+def verify_profile_workspace_secondary_gid_readback(
+        instance, workspace: pathlib.Path, expected: str) -> None:
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_guest_workspace_secondary_gid_readback"
-    _host_gid, guest_gid = profile_workspace_secondary_gid(instance.owner_uid)
-    script = (
-        "import os,stat\n"
-        "fd=os.open('/workspace/.profile-secondary-gid/guest',os.O_RDONLY|os.O_NOFOLLOW)\n"
-        "try:\n"
-        " st=os.fstat(fd)\n"
-        f" assert st.st_uid==1000 and st.st_gid=={guest_gid}\n"
-        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
-        f" assert os.read(fd,4096)=={('secondary-guest-' + expected + '-host-edit')!r}.encode('ascii')\n"
-        "finally: os.close(fd)\n"
-    )
-    profile_guest_exec(
-        instance, "python3 -I -c " + shlex.quote(script),
+    host_gid, guest_gid = profile_workspace_secondary_gid(instance.owner_uid)
+    host = profile_workspace_host_file_evidence(
+        workspace / ".profile-secondary-gid/guest")
+    guest = profile_workspace_guest_file_evidence(
+        instance, ".profile-secondary-gid/guest",
         phase="profile_guest_workspace_secondary_gid_readback")
+    profile_workspace_require_file_security(
+        "secondary-GID-host-edit-readback", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=host_gid,
+        guest_gid=guest_gid, mode=0o600)
+    expected_bytes = ("secondary-guest-" + expected + "-host-edit").encode("ascii")
+    profile_workspace_emit_coherence_evidence(
+        "secondary-GID-host-edit-readback", host, guest,
+        passed=(base64.b64decode(host["content_b64"], validate=True) == expected_bytes
+                and base64.b64decode(guest["content_b64"], validate=True) == expected_bytes),
+        initiator_to_cross_view_observation_ns=0)
 
 
 def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: str) -> None:
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_guest_workspace_readback"
+    host = profile_workspace_host_file_evidence(path)
+    guest = profile_workspace_guest_file_evidence(
+        instance, path.name, phase="profile_guest_workspace_readback")
+    profile_workspace_require_file_security(
+        "workspace-file-after-vm-restart", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    expected_bytes = ("guest-workspace-" + expected).encode("ascii")
+    profile_workspace_emit_coherence_evidence(
+        "workspace-file-after-vm-restart", host, guest,
+        passed=(not host["content_truncated"] and not guest["content_truncated"]
+                and base64.b64decode(host["content_b64"], validate=True) == expected_bytes
+                and base64.b64decode(guest["content_b64"], validate=True) == expected_bytes
+                and host["size"] == guest["size"] == len(expected_bytes)),
+        initiator_to_cross_view_observation_ns=0)
+
+
+def create_profile_workspace_persistence_marker(
+        instance, workspace: pathlib.Path, token: str) -> pathlib.Path:
+    """Create a guest-originated workspace fixture and prove host visibility before stop."""
+    if re.fullmatch(r"[a-f0-9]{32}", token) is None:
+        raise ProfileWorkspaceEvidenceInvalid("workspace persistence token is invalid")
+    path = workspace / ".profile-persistence-fixture"
+    payload = ("guest-workspace-" + token).encode("ascii")
     script = (
-        "import os,stat\n"
-        f"p='/workspace/{path.name}'\n"
-        "fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)\n"
-        "try:\n"
-        " st=os.fstat(fd)\n"
-        " assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==0o600\n"
-        f" assert os.read(fd,4096)=={('guest-workspace-' + expected)!r}.encode('ascii')\n"
-        "finally: os.close(fd)\n"
+        "import os\n"
+        "p='/workspace/.profile-persistence-fixture'\n"
+        "fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n"
+        f"data={payload!r}\n"
+        "assert os.write(fd,data)==len(data)\n"
+        "os.fsync(fd)\n"
+        "os.close(fd)\n"
     )
-    profile_guest_exec(
-        instance, f"python3 -I -c {shlex.quote(script)}",
-        phase="profile_guest_workspace_readback")
-    verify_profile_workspace_secondary_gid_readback(instance, expected)
+    started = time.monotonic_ns()
+    profile_workspace_exec(
+        instance, "python3 -I -c " + shlex.quote(script),
+        phase="profile_workspace_persistence_create")
+    host = profile_workspace_host_file_evidence(path)
+    guest = profile_workspace_guest_file_evidence(
+        instance, path.name, phase="profile_workspace_persistence_pre_restart_readback")
+    profile_workspace_require_file_security(
+        "guest-created-workspace-persistence-before-restart", host, guest,
+        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
+        mode=0o600)
+    passed = (
+        not host["content_truncated"] and not guest["content_truncated"]
+        and host["size"] == guest["size"] == len(payload)
+        and base64.b64decode(host["content_b64"], validate=True) == payload
+        and base64.b64decode(guest["content_b64"], validate=True) == payload
+    )
+    print("profile_workspace_persistence_evidence=" + json.dumps({
+        "phase": "before-restart", "result": "PASS" if passed else "FAIL",
+        "initiator_to_cross_view_observation_ns": max(
+            0, time.monotonic_ns() - started),
+        "host": host, "guest": guest,
+    }, sort_keys=True, separators=(",", ":")), flush=True)
+    if not passed:
+        raise ProfileWorkspaceCoherenceError(
+            "guest-created workspace persistence marker was not immediately visible on host")
+    return path
 
 
 def profile_workspace_export_absence_command(filename: str) -> str:
@@ -2600,20 +3230,22 @@ def profile_proc_candidate_diagnostic_lines(
         return value if type(value) is int and 0 <= value <= 512 else None
 
     candidate_count = count("candidate_count")
+    accepted_descriptors = count("accepted_count")
     unavailable_count = count("observation_error_count")
     violation_count = count("violation_count")
     invalid_count = count("invalid_count")
     observer_omitted = count("candidate_reports_omitted")
     reports = proc["candidate_reports"]
     if any(value is None for value in (
-            candidate_count, unavailable_count, violation_count, invalid_count,
+            candidate_count, accepted_descriptors, unavailable_count, violation_count, invalid_count,
             observer_omitted)):
         return ["profile_workspace_proc_observation=unavailable reason=invalid-counts"]
 
     lines = [
         "profile_workspace_proc_observation="
         f"status={proc['status']} reason={proc['reason']} "
-        f"candidate_count={candidate_count} observation_errors={unavailable_count} "
+        f"candidate_count={candidate_count} accepted_descriptors={accepted_descriptors} "
+        f"observation_errors={unavailable_count} "
         f"violations={violation_count} invalid={invalid_count} "
         f"observer_reports_omitted={observer_omitted}"
     ]
@@ -2889,7 +3521,8 @@ def verify_profile_workspace_service(
     if proc_status == "unavailable":
         print("profile_workspace_proc_exposure=FAIL status=unavailable "
               f"reason={proc_exposure['reason']} "
-              f"accepted_candidates={proc_exposure['accepted_count']} "
+              f"candidate_count={proc_exposure['candidate_count']} "
+              f"accepted_descriptors={proc_exposure['accepted_count']} "
               f"observation_errors={proc_exposure['observation_error_count']}", flush=True)
     return {**evidence, "proc_exposure": proc_exposure,
             "socket_metadata": socket_metadata}
@@ -5390,20 +6023,41 @@ def shutdown_profile_qualification(
             and SINGLETON_CI.protected_path_lstat(instance.qmp_socket) is None
             and SINGLETON_CI.protected_path_lstat(instance.metrics_socket) is None,
             "profile workspace socket/pid or QMP socket remained after down")
-    require(workspace_marker.read_text(encoding="ascii")
-            == "guest-workspace-" + workspace_token,
-            "profile down changed the assigned host workspace")
     PROFILE_VERIFIED_SHUTDOWN_DURATION_MS = max(
         0, round((time.monotonic() - verified_shutdown_started) * 1000))
     PROFILE_STARTED = False
-    print("profile_down=PASS all_units_stopped=true persistent_disk_seed_workspace=retained",
-          flush=True)
+    workspace_retained = False
+    try:
+        evidence = profile_workspace_host_file_evidence(workspace_marker)
+        profile_workspace_require_file_security(
+            "workspace-marker-after-profile-down", evidence, None,
+            owner_uid=instance.owner_uid,
+            owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid, mode=0o600)
+        workspace_retained = (
+            not evidence["content_truncated"]
+            and base64.b64decode(evidence["content_b64"], validate=True)
+            == ("guest-workspace-" + workspace_token).encode("ascii"))
+    except (ProfileWorkspaceCoherenceError, OSError):
+        workspace_retained = False
+    if not workspace_retained:
+        record_profile_stage(
+            "workspace_persistence", "FAIL",
+            reason="guest-originated workspace marker was not retained unchanged after profile down",
+            duration_ms=max(0, round((time.monotonic() - verified_shutdown_started) * 1000)))
+    print("profile_down=PASS all_units_stopped=true persistent_disk_seed=true "
+          f"workspace_marker_retained={str(workspace_retained).lower()}", flush=True)
 
 
 def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
-    """Report functional completion after shutdown; security uncertainty still fails."""
-    if PROFILE_SUMMARY_STAGES.get("interactive_ssh", {}).get("status") != "PASS":
-        raise RuntimeError("required interactive SSH shell-readiness qualification did not pass")
+    """Report functional completion after shutdown; retain earlier stage failures."""
+    failure = _mandatory_functional_failure()
+    if failure is not None:
+        record_profile_stage(
+            "profile_functional", "FAIL", reason=failure[1],
+            duration_ms=max(0, round((time.monotonic() - profile_functional_started) * 1000)))
+        finalize_proc_security("named-profile")
+        raise RuntimeError("one or more mandatory named-profile functional stages failed: "
+                           + failure[1])
     record_profile_stage(
         "profile_functional", "PASS",
         reason="install, production readiness, guest, persistence, isolation, and shutdown passed",
@@ -5473,9 +6127,6 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         workspace_info = os.lstat(workspace)
         require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
                 "hosted workspace fixture has unsafe ownership or mode")
-        fixture_in_workspace = stage_profile_shell_readiness_fixture(workspace)
-        require(fixture_in_workspace.is_file(),
-                "static shell readiness fixture was not staged in the assigned workspace")
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
         timed_run(Stage.PROFILE_INSTALL,
                   [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME,
@@ -5593,7 +6244,6 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         # Now exercise the normal owner command, which starts workspace first,
         # verifies the live daemon, and only then starts QEMU.
         profile_functional_started = time.monotonic()
-        interactive_ssh_failure = None
         PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_VM_START_READINESS.value
         startup_timer = STAGE_REPORTING.StageTimer()
         with profile_acceptance_stage("profile_vm_start", report_timing=False):
@@ -5612,51 +6262,65 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             timed_run(Stage.PROFILE_STATUS,
                       [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
                       timeout=30, env=env)
-            interactive_started = time.monotonic()
+
+        # Keep interactive SSH mandatory but independent from production VM
+        # readiness timing and from the later safe lifecycle/concurrency checks.
+        try:
+            with profile_acceptance_stage(
+                    "noninteractive_guest_exec",
+                    reason="public bounded guest command preserved exact stdout"):
+                qualify_profile_noninteractive_guest_exec(instance)
+        except Exception as error:  # noqa: BLE001 - preserve the failed independent exec stage
+            print(f"profile_guest_exec=FAIL error={type(error).__name__}",
+                  file=sys.stderr, flush=True)
+        else:
+            print("profile_guest_exec=PASS public_route=true exact_stdout=true", flush=True)
+
+        interactive_started = time.monotonic()
+        PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+        ssh_timer = STAGE_REPORTING.StageTimer()
+        try:
+            with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
+                interactive_evidence = qualify_profile_interactive_ssh(
+                    instance, env, reporter=ssh_timer)
+        except Exception as error:  # noqa: BLE001 - continue lifecycle after interactive SSH failure
             PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
-            ssh_timer = STAGE_REPORTING.StageTimer()
-            try:
-                with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
-                    interactive_evidence = qualify_profile_interactive_ssh(
-                        instance, env, reporter=ssh_timer)
-            except Exception as error:
-                interactive_ssh_failure = error
-                PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
-                record_profile_stage(
-                    "interactive_ssh", "FAIL",
-                    reason=f"{type(error).__name__}: {error}",
-                    duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
-                print("profile_ssh=FAIL connection_session=not-qualified "
-                      "input_delivered=not-qualified command_executed=not-qualified "
-                      "completion=not-qualified", file=sys.stderr, flush=True)
-            else:
-                PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
-                record_profile_stage(
-                    "interactive_ssh", "PASS",
-                    reason="guest shell-init token, post-ready sentinel, and SSH completion passed",
-                    duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
-                print("profile_ssh=PASS "
-                      f"connection_session={'ready_from_guest_shell_init' if interactive_evidence['connection_session_ready'] else 'failed'} "
-                      f"input_delivered={'local_pty_write_complete' if interactive_evidence['input_delivered'] else 'failed'} "
-                      f"command_executed={'guest_marker_observed' if interactive_evidence['command_executed'] else 'failed'} "
-                      f"completion={'pty_eof_and_ssh_exit_0' if interactive_evidence['completed'] else 'failed'} "
-                      "readiness=guest_shell_init_token", flush=True)
-            workspace_service_evidence = verify_profile_workspace_service(
-                instance, owner_uid, workspace, allow_proc_inconclusive=True)
-            print("profile_workspace_process=" + json.dumps(
-                workspace_service_evidence["process"], sort_keys=True,
-                separators=(",", ":")), flush=True)
-            print("profile_workspace_socket=" + json.dumps(
-                workspace_service_evidence["socket_metadata"], sort_keys=True,
-                separators=(",", ":")), flush=True)
-            proc_view = workspace_service_evidence["proc_exposure"]
-            if proc_view["status"] == "accepted":
-                read_only = ("unobserved" if proc_view["descriptor_views"][0]["read_only"] is None
-                             else "true" if proc_view["descriptor_views"][0]["read_only"]
-                             else "false")
-                print("profile_workspace_proc_exposure=PASS native_fd_directory=true "
-                      "descriptor_identity=true bounded_numeric_fd_entries=true detached_mount=true "
-                      f"mount_read_only={read_only} namespace_bound=true", flush=True)
+            record_profile_stage(
+                "interactive_ssh", "FAIL",
+                reason=f"{type(error).__name__}: {error}",
+                duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+            print("profile_ssh=FAIL session_established=not-qualified "
+                  "input_delivered=not-qualified command_executed=not-qualified "
+                  "completion=not-qualified", file=sys.stderr, flush=True)
+        else:
+            PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+            record_profile_stage(
+                "interactive_ssh", "PASS",
+                reason="public interactive route executed its command and exited cleanly",
+                duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+            print("profile_ssh=PASS "
+                  f"session_established={'command_executed' if interactive_evidence['session_established'] else 'failed'} "
+                  f"input_delivered={'local_pty_write_complete' if interactive_evidence['input_delivered'] else 'failed'} "
+                  f"command_executed={'guest_marker_observed' if interactive_evidence['command_executed'] else 'failed'} "
+                  f"completion={'pty_eof_and_ssh_exit_0' if interactive_evidence['completed'] else 'failed'} "
+                  "startup_file_mutation=false", flush=True)
+
+        workspace_service_evidence = verify_profile_workspace_service(
+            instance, owner_uid, workspace, allow_proc_inconclusive=True)
+        print("profile_workspace_process=" + json.dumps(
+            workspace_service_evidence["process"], sort_keys=True,
+            separators=(",", ":")), flush=True)
+        print("profile_workspace_socket=" + json.dumps(
+            workspace_service_evidence["socket_metadata"], sort_keys=True,
+            separators=(",", ":")), flush=True)
+        proc_view = workspace_service_evidence["proc_exposure"]
+        if proc_view["status"] == "accepted":
+            read_only = ("unobserved" if proc_view["descriptor_views"][0]["read_only"] is None
+                         else "true" if proc_view["descriptor_views"][0]["read_only"]
+                         else "false")
+            print("profile_workspace_proc_exposure=PASS native_fd_directory=true "
+                  "descriptor_identity=true bounded_numeric_fd_entries=true detached_mount=true "
+                  f"mount_read_only={read_only} namespace_bound=true", flush=True)
         print("profile_workspace_service=PASS effective_unit=true process_identity=true "
               "unit_minimal_root=true daemon_workspace_root=true namespace=true",
               flush=True)
@@ -5669,7 +6333,48 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             instance, SYSTEM_ACCEPTANCE.direct_egress_blocked_command(),
             phase="profile_guest_direct_egress")
         workspace_token = uuid.uuid4().hex
-        workspace_marker = verify_profile_workspace(instance, workspace, workspace_token)
+        workspace_coherence_failure = None
+        workspace_secondary_gid_qualified = False
+        coherence_started = time.monotonic()
+        try:
+            workspace_marker = verify_profile_workspace(instance, workspace, workspace_token)
+        except ProfileWorkspaceCoherenceError as error:
+            workspace_coherence_failure = error
+            record_profile_stage(
+                "workspace_coherence", "FAIL", reason=str(error),
+                duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+        else:
+            record_profile_stage(
+                "workspace_coherence", "PASS",
+                reason="immediate bidirectional data, metadata, and directory visibility passed",
+                duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+
+        # The secondary-GID path is an independent ownership/mapping contract.
+        # Run it even if ordinary live coherence failed; its security assertions
+        # remain fail-closed rather than being folded into a coherence result.
+        if not workspace_secondary_gid_qualified:
+            try:
+                verify_profile_workspace_secondary_gid(instance, workspace, workspace_token)
+            except ProfileWorkspaceCoherenceError as error:
+                if workspace_coherence_failure is None:
+                    workspace_coherence_failure = error
+                record_profile_stage(
+                    "workspace_coherence", "FAIL", reason=str(error),
+                    duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+            else:
+                workspace_secondary_gid_qualified = True
+
+        workspace_persistence_failure = None
+        workspace_marker = workspace / ".profile-persistence-fixture"
+        persistence_started = time.monotonic()
+        try:
+            workspace_marker = create_profile_workspace_persistence_marker(
+                instance, workspace, workspace_token)
+        except ProfileWorkspaceCoherenceError as error:
+            workspace_persistence_failure = str(error)
+        except OSError as error:
+            workspace_persistence_failure = (
+                f"host fixture operation failed ({type(error).__name__})")
         persistence_marker = f".lm-system-accept-{uuid.uuid4().hex}"
         persistence_value = "profile-disk-" + uuid.uuid4().hex
         persistence_command = SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
@@ -5679,10 +6384,24 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             phase="profile_guest_persistence_create")
         print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
               flush=True)
+        tui_started = time.monotonic()
         tui_timer = STAGE_REPORTING.StageTimer()
-        with tui_timer.timed_stage(Stage.PROFILE_TUI):
-            pty_tui(env, reporter=tui_timer)
-        print("profile_tui=PASS public_tty_route=true model_calls=0", flush=True)
+        try:
+            with tui_timer.timed_stage(Stage.PROFILE_TUI):
+                pty_tui(env, reporter=tui_timer)
+        except Exception as error:  # noqa: BLE001 - continue lifecycle after TUI failure
+            record_profile_stage(
+                "interactive_tui", "FAIL",
+                reason=f"{type(error).__name__}: {error}",
+                duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
+            print("profile_tui=FAIL public_tty_route=not-qualified model_calls=0",
+                  file=sys.stderr, flush=True)
+        else:
+            record_profile_stage(
+                "interactive_tui", "PASS",
+                reason="public terminal route reached the TUI and exited without a model call",
+                duration_ms=max(0, round((time.monotonic() - tui_started) * 1000)))
+            print("profile_tui=PASS public_tty_route=true model_calls=0", flush=True)
 
         timed_run(Stage.PROFILE_FORCED_PROCESS_STOP,
                   ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
@@ -5723,10 +6442,53 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
             "verify", persistence_marker, persistence_value),
             phase="profile_guest_persistence_after_recovery")
-        verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
-        require(workspace_marker.read_text(encoding="ascii") == "guest-workspace-" + workspace_token,
-                "workspace fixture changed across forced-stop recovery")
-        print("profile_forced_stop_recovery=PASS disk_marker=true workspace=true metrics_run_id_rotated=true",
+        workspace_persistence_post_failure = None
+        try:
+            verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
+        except (ProfileWorkspaceCoherenceError, OSError) as error:
+            workspace_persistence_post_failure = (
+                str(error) if isinstance(error, ProfileWorkspaceCoherenceError)
+                else f"workspace guest readback failed ({type(error).__name__})")
+
+        try:
+            marker_evidence = profile_workspace_host_file_evidence(workspace_marker)
+            profile_workspace_require_file_security(
+                "workspace-marker-after-forced-stop-recovery", marker_evidence, None,
+                owner_uid=instance.owner_uid,
+                owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid, mode=0o600)
+            workspace_marker_retained = (
+                not marker_evidence["content_truncated"]
+                and base64.b64decode(marker_evidence["content_b64"], validate=True)
+                == ("guest-workspace-" + workspace_token).encode("ascii"))
+        except ProfileWorkspaceCoherenceError:
+            workspace_marker_retained = False
+        if not workspace_marker_retained and workspace_persistence_post_failure is None:
+            workspace_persistence_post_failure = (
+                "host workspace marker was not retained unchanged after forced stop")
+
+        # Secondary-GID identity is a security/authorization gate, independent
+        # from the ordinary workspace content-persistence result.
+        try:
+            verify_profile_workspace_secondary_gid_readback(
+                instance, workspace, workspace_token)
+        except ProfileWorkspaceCoherenceError as error:
+            if workspace_persistence_post_failure is None:
+                workspace_persistence_post_failure = str(error)
+        if (workspace_persistence_failure is None
+                and workspace_persistence_post_failure is None):
+            record_profile_stage(
+                "workspace_persistence", "PASS",
+                reason="guest-originated workspace marker was verified before and after VM restart",
+                duration_ms=max(0, round((time.monotonic() - persistence_started) * 1000)))
+        else:
+            failure = workspace_persistence_failure or workspace_persistence_post_failure
+            record_profile_stage(
+                "workspace_persistence", "FAIL", reason=str(failure),
+                duration_ms=max(0, round((time.monotonic() - persistence_started) * 1000)))
+            if workspace_coherence_failure is None:
+                workspace_coherence_failure = ProfileWorkspaceCoherenceError(str(failure))
+        print("profile_forced_stop_recovery=PASS disk_marker=true "
+              f"workspace={str(workspace_marker_retained).lower()} metrics_run_id_rotated=true",
               flush=True)
 
         # Keep the first real VM up while a second profile with the same
@@ -5785,12 +6547,16 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                 and not any(denied_workspace.iterdir()),
                 "active-reassignment refusal fixture has unsafe identity or contents")
         PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassignment"
-        instance = qualify_public_workspace_reassignment(
-            instance, peer_instance, workspace, reassigned_workspace, denied_workspace,
-            workspace_token, persistence_marker, persistence_value, env)
-        workspace = reassigned_workspace
-        workspace_marker = workspace / ".profile-guest-fixture"
-        workspace_token = "workspace-b-token"
+        if workspace_coherence_failure is None:
+            instance = qualify_public_workspace_reassignment(
+                instance, peer_instance, workspace, reassigned_workspace, denied_workspace,
+                workspace_token, persistence_marker, persistence_value, env)
+            workspace = reassigned_workspace
+            workspace_marker = workspace / ".profile-guest-fixture"
+            workspace_token = "workspace-b-token"
+        else:
+            print("profile_public_workspace_reassign=NOT_RUN "
+                  "prerequisite=workspace-coherence-or-persistence-failed", flush=True)
         denied_workspace.rmdir()
 
         first_marker = create_workspace_marker(
@@ -5821,10 +6587,6 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         shutdown_profile_qualification(
             instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
 
-        if interactive_ssh_failure is not None:
-            raise RuntimeError(
-                "required interactive SSH shell-readiness qualification failed: "
-                      f"{type(interactive_ssh_failure).__name__}: {interactive_ssh_failure}")
         finish_profile_functional_acceptance(profile_functional_started)
 
 
