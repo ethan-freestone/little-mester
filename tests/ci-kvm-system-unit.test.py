@@ -369,7 +369,8 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("tests/ci-kvm-profile.py", production)
         self.assertIn("tests/ci-kvm-profile.py", profile)
         self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
-        self.assertIn("needs: profile-sudo-policy", profile)
+        self.assertNotIn("needs: profile-sudo-policy", profile)
+        self.assertNotIn("profile-sudo-policy:", workflow)
         self.assertIn("named-profile install, KVM boot, SSH, and shutdown", profile)
         self.assertIn("Report ordinary runner user-namespace policy without changing it", profile)
         self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
@@ -760,7 +761,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                     mock.patch.object(ci_cloud_init_status, "_read_status_command",
                                       return_value=(return_code, json.dumps(document).encode(),
                                                     "COMPLETE")):
-                self.assertEqual(ci_cloud_init_status.main(), expected_code)
+                self.assertEqual(ci_cloud_init_status.main([]), expected_code)
             self.assertTrue(output.getvalue().startswith(expected_output))
             if expected_code == 0:
                 self.assertEqual(output.getvalue(), expected_output)
@@ -784,7 +785,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         with mock.patch.object(ci_cloud_init_status.subprocess, "Popen",
                                side_effect=OSError("sensitive spawn detail")), \
                 contextlib.redirect_stdout(spawn_output):
-            self.assertEqual(ci_cloud_init_status.main(), 42)
+            self.assertEqual(ci_cloud_init_status.main([]), 42)
         self.assertIn("command=SPAWN_ERROR", spawn_output.getvalue())
         self.assertNotIn("sensitive spawn detail", spawn_output.getvalue())
 
@@ -1322,7 +1323,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                                 return_value=(0, status_bytes, "COMPLETE")) as read_status,
               mock.patch.object(ci_cloud_init_status.json, "loads", loads),
               contextlib.redirect_stdout(output)):
-            self.assertEqual(ci_cloud_init_status.main(), 42)
+            self.assertEqual(ci_cloud_init_status.main([]), 42)
             self.assertEqual(loads.call_count, 1)
         read_status.assert_called_once_with()
 
@@ -1426,7 +1427,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         with (mock.patch.object(ci_cloud_init_status, "_read_status_command",
                                 return_value=(0, json.dumps(running).encode(), "COMPLETE")),
               contextlib.redirect_stdout(running_output)):
-            self.assertEqual(ci_cloud_init_status.main(), 10)
+            self.assertEqual(ci_cloud_init_status.main([]), 10)
         self.assertIn("CLOUD_INIT_RUNNING\n", running_output.getvalue())
         self.assertNotIn(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX,
                          running_output.getvalue())
@@ -1440,7 +1441,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         with (mock.patch.object(ci_cloud_init_status, "_read_status_command",
                                 return_value=(0, json.dumps(many).encode(), "COMPLETE")),
               contextlib.redirect_stdout(many_output)):
-            self.assertEqual(ci_cloud_init_status.main(), 42)
+            self.assertEqual(ci_cloud_init_status.main([]), 42)
         many_lines = many_output.getvalue().splitlines()
         self.assertEqual(sum(line.startswith(ci_cloud_init_status.CLOUD_INIT_MESSAGE_PREFIX)
                              for line in many_lines), 8)
@@ -3552,6 +3553,7 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_script_uses_production_fixed_operations_and_bounded_stop_cleanup(self):
         source = SCRIPT.read_text()
         shared = (ROOT / "lib/vm/system-acceptance.py").read_text()
+        tui = (ROOT / "lib/vm/tui-acceptance.py").read_text()
         for required in (
             '"--install", "--sha", sha',
             '"--prefix", str(CI_INSTALL_PREFIX)',
@@ -3584,10 +3586,20 @@ class HostedSystemUnitTests(unittest.TestCase):
         for required in ('b"restrict=on"', 'f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22"',
                          'guestfwd=tcp:10.0.2.100:3128-cmd:socat',
                          'guestfwd=tcp:10.0.2.100:19532-cmd:socat',
-                         '1.1.1.1', 'child.expect(b"Ask anything"',
-                         'child.sendcontrol("c")', 'same_disk_persistence:PASS',
+                         '1.1.1.1', 'same_disk_persistence:PASS',
                          '_proxy_policy_checks()', '_is_allowed_public_destination'):
             self.assertIn(required, shared)
+        self.assertIn("_TUI_ACCEPTANCE.qualify_tui(", shared)
+        for required in ('READINESS_MARKER = b"Ask anything"',
+                         'EXIT_DIALOG_MARKER = b"Close Little Mester?"',
+                         'select.select([fd]', 'os.read(fd, 4096)',
+                         'output.pre_interrupt', 'output.post_interrupt',
+                         '_drain_pre_interrupt_output(child, output)',
+                         'child.sendcontrol("c")',
+                         'child.send(b"q")'):
+            self.assertIn(required, tui)
+        self.assertNotIn("child.buffer", tui)
+        self.assertNotIn("child._before", tui)
         for forbidden in ("systemctl enable", "systemctl disable", "shutil.rmtree", "rm -rf"):
             self.assertNotIn(forbidden, source)
         repro = source[source.index("def run_production_dependency_reproduction"):

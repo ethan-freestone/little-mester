@@ -46,7 +46,7 @@ run_python_tests() {
   local test
   for test in "${tests[@]}"; do
     printf '\n--- %s ---\n' "${test#"$ROOT/"}"
-    "$PYTHON" "$test"
+    "$PYTHON" "$test" -v
   done
 }
 

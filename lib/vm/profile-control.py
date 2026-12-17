@@ -139,6 +139,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/profile-virtiofs-root.json": 0o644,
     "lib/vm/runtime-root.py": 0o644,
     "lib/vm/system-acceptance.py": 0o644,
+    "lib/vm/tui-acceptance.py": 0o644,
     "lib/vm/host-dependencies.py": 0o644,
     "scripts/parent-readonly-safety-gate.py": 0o644,
     "tools/vm-system-install": 0o755,
@@ -865,10 +866,19 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
             set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
         legacy_without_code_lock = sorted(
             set(PROFILE_RUNTIME_FILES) - {"lib/vm/vm-code-lock.py"})
+        legacy_without_tui_acceptance = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/tui-acceptance.py"})
+        legacy_without_tui_and_root_verifier = sorted(
+            set(PROFILE_RUNTIME_FILES) - {
+                "lib/vm/tui-acceptance.py", "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
+        legacy_without_tui_and_code_lock = sorted(
+            set(PROFILE_RUNTIME_FILES) - {"lib/vm/tui-acceptance.py", "lib/vm/vm-code-lock.py"})
         if (all(type(row) is dict and type(row.get("path")) is str
                 for row in manifest["files"])
                 and sorted(row["path"] for row in manifest["files"])
-                in (legacy_without_root_verifier, legacy_without_code_lock)):
+                in (legacy_without_root_verifier, legacy_without_code_lock,
+                    legacy_without_tui_acceptance, legacy_without_tui_and_root_verifier,
+                    legacy_without_tui_and_code_lock)):
             expected_paths = sorted(row["path"] for row in manifest["files"])
         file_rows: dict[str, dict] = {}
         normalized_rows = []

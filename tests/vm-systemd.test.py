@@ -55,6 +55,8 @@ system_installer = load("vm_system_install", ROOT / "tools/vm-system-install")
 contract = load("parent_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 gnu_timeout_fixture = load(
     "gnu_timeout_fixture", ROOT / "tests/fixtures/gnu-timeout-package.py")
+gnu_timeout_contract = load(
+    "gnu_timeout_contract", ROOT / "lib/vm/gnu-timeout-contract.py")
 bootstrap = load("guest_bootstrap", ROOT / "lib/vm/guest-bootstrap.py")
 acceptance = load("system_acceptance", ROOT / "lib/vm/system-acceptance.py")
 host_metrics_contract = load(
@@ -442,7 +444,7 @@ class SystemdPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="vm-installer-bytecode-") as temporary:
             root = pathlib.Path(temporary) / "candidate"
             for relative in ("tools/vm-system-install", "lib/vm/system-acceptance.py",
-                             "lib/vm/vm-stage-reporting.py"):
+                             "lib/vm/vm-stage-reporting.py", "lib/vm/tui-acceptance.py"):
                 source = ROOT / relative
                 destination = root / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1225,6 +1227,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertTrue(required.issubset(owner.INSTALL_FILES))
         self.assertIn("cloud-init-status.py", acceptance.SYSTEM_RUNTIME_ASSETS)
         self.assertIn("lib/vm/system-acceptance.py", owner.INSTALL_FILES)
+        self.assertIn("lib/vm/tui-acceptance.py", owner.INSTALL_FILES)
         self.assertIn("lib/vm/host-dependencies.py", owner.INSTALL_FILES)
         self.assertEqual(owner.INSTALL_FILES["sudoers/little-mester-vm"], 0o444)
         self.assertTrue({"systemd", "sudoers"}.issubset(owner.INSTALL_DIRS))
@@ -2717,30 +2720,46 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         class FakeChild:
             exitstatus = 0
             signalstatus = None
+            closed = False
 
-            def expect(self, _pattern, timeout=None):
-                return None
+            def __init__(self):
+                self.read_fd, self.write_fd = os.pipe()
+                self.controls = []
+                self.sent = []
+                os.write(self.write_fd, b"Ask anything")
 
-            def sendcontrol(self, _value):
-                return None
+            def fileno(self):
+                return self.read_fd
 
-            def send(self, _value):
-                return None
+            def sendcontrol(self, value):
+                self.controls.append(value)
+                if value != "c":
+                    raise AssertionError(f"unexpected TUI control: {value!r}")
+                os.write(self.write_fd, b"Close Little Mester?")
+
+            def send(self, value):
+                self.sent.append(value)
+
+            def expect(self, pattern, timeout=None):
+                if (pattern is not fake_pexpect.EOF
+                        or self.controls != ["c"] or self.sent != [b"q"]):
+                    raise AssertionError("TUI completion was not awaited after both markers")
 
             def close(self, force=False):
-                return None
-
-            def isalive(self):
-                return False
+                self.closed = True
+                os.close(self.read_fd)
+                os.close(self.write_fd)
 
         child = FakeChild()
-        fake_pexpect = type("Pexpect", (), {"EOF": object(), "spawn": mock.Mock(return_value=child)})()
+        fake_pexpect = type("Pexpect", (), {
+            "EOF": object(), "TIMEOUT": type("TIMEOUT", (Exception,), {}),
+            "spawn": mock.Mock(return_value=child)})()
         with mock.patch.dict("sys.modules", {"pexpect": fake_pexpect}):
             acceptance._tui_check(pathlib.Path("/opt/candidate"))
         args, kwargs = fake_pexpect.spawn.call_args
         self.assertEqual(args[:2], ("/opt/candidate/lab-vm", ["system", "tui"]))
         self.assertEqual(kwargs["encoding"], None)
-        self.assertEqual(kwargs["timeout"], 90)
+        self.assertEqual(kwargs["timeout"], 1.0)
 
     def test_owner_acceptance_no_longer_depends_on_sg_but_ci_group_activation_remains(self):
         acceptance_source = (ROOT / "lib/vm/system-acceptance.py").read_text()
@@ -4222,18 +4241,30 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
         for pgid, sid in groups:
             members = [record for record in records
                        if record.get("pgid") == pgid and record.get("sid") == sid]
-            # Never signal the test runner's own process group or an unverified
-            # group; fixture identities must still match before each signal.
+            # Recovery never targets a reusable PGID. Open a pidfd only after
+            # validating the recorded identity, recheck after open, then signal
+            # that exact process (not its group).
             if (type(pgid) is not int or type(sid) is not int or pgid <= 1 or sid <= 1
                     or pgid == os.getpgrp()):
                 continue
             for signum, wait_seconds in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.5)):
-                if not any(cls.process_is_running(record) for record in members):
-                    break
-                try:
-                    os.killpg(pgid, signum)
-                except ProcessLookupError:
-                    break
+                for record in members:
+                    if not cls.process_is_running(record):
+                        continue
+                    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+                        continue
+                    try:
+                        pidfd = os.pidfd_open(record["pid"], 0)
+                    except (ProcessLookupError, OSError):
+                        continue
+                    try:
+                        if cls.process_is_running(record):
+                            try:
+                                signal.pidfd_send_signal(pidfd, signum)
+                            except (ProcessLookupError, OSError):
+                                pass
+                    finally:
+                        os.close(pidfd)
                 deadline = time.monotonic() + wait_seconds
                 while (time.monotonic() < deadline
                        and any(cls.process_is_running(record) for record in members)):
@@ -4315,11 +4346,193 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=1)
 
+    def test_generated_gnu_timeout_fixture_and_status_output_have_exact_two_lines(self):
+        with tempfile.TemporaryDirectory(prefix="timeout-status-output-") as temporary:
+            root = pathlib.Path(temporary)
+            records_directory = root / "records"
+            records_directory.mkdir(mode=0o700)
+            timeout_binary = gnu_timeout_fixture.extract_verified_timeout(
+                root / "verified-gnu-coreutils")
+            record_path = records_directory / "command-pids"
+            record_paths = (record_path, pathlib.Path(str(record_path) + ".child"))
+            records = []
+            command = gnu_timeout_contract.timeout_status_command(
+                ROOT / "tests/fixtures/profile-ssh-guest-command.py", record_path,
+                timeout_binary=timeout_binary)
+            for invalid_binary in (
+                    "relative-timeout", str(root / ".." / "unsafe-timeout"),
+                    str(root / "timeout\nunsafe")):
+                with self.subTest(timeout_binary=invalid_binary), self.assertRaisesRegex(
+                        ValueError, "binary path is invalid"):
+                    gnu_timeout_contract.timeout_status_command(
+                        ROOT / "tests/fixtures/profile-ssh-guest-command.py", record_path,
+                        timeout_binary=invalid_binary)
+            active_error = None
+            try:
+                started = time.monotonic()
+                result = subprocess.run(
+                    ["/bin/bash", "-lc", command], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8, check=False)
+                elapsed = time.monotonic() - started
+                self.assertEqual(result.returncode, 0,
+                                 result.stderr.decode("utf-8", "replace"))
+                self.assertEqual(
+                    result.stdout, b"guest-timeout-started\nLM_PROFILE_TIMEOUT_STATUS=137\n")
+                self.assertEqual(
+                    gnu_timeout_contract.parse_timeout_status_output(result.stdout), 137)
+                self.assertGreaterEqual(elapsed, 0.8)
+                self.assertLess(elapsed, 5.0)
+
+                records, errors = self.read_timeout_fixture_records(record_paths)
+                self.assertEqual(len(records), 2, errors)
+                self.assertEqual(errors, [])
+                parent, descendant = records
+                self.assertEqual(parent["pgid"], parent["ppid"])
+                self.assertEqual(descendant["ppid"], parent["pid"])
+                self.assertEqual(descendant["pgid"], parent["pgid"])
+                self.assertEqual(descendant["sid"], parent["sid"])
+                self.assertEqual([self.process_is_running(record) for record in records],
+                                 [False, False])
+
+                inspection = subprocess.run(
+                    ["/usr/bin/python3", "-I",
+                     str(ROOT / "tests/fixtures/profile-ssh-guest-command.py"),
+                     "inspect-timeout", str(record_path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=6, check=False)
+                self.assertEqual(inspection.returncode, 0,
+                                 inspection.stderr.decode("utf-8", "replace"))
+                evidence = json.loads(inspection.stdout)
+                self.assertEqual(evidence["record_errors"], [])
+                self.assertEqual(evidence["cleanup_signals"], [],
+                                 "GNU timeout should kill its complete process group itself")
+                self.assertTrue(evidence["anchors_removed"])
+                self.assertEqual(list(records_directory.iterdir()), [])
+            except BaseException as error:
+                active_error = error
+                raise
+            finally:
+                if record_path.exists() or pathlib.Path(str(record_path) + ".child").exists():
+                    recovered, cleanup_errors, survivors = self.cleanup_timeout_fixture_records(
+                        record_paths, records)
+                    if cleanup_errors or survivors:
+                        detail = (f"records={recovered!r} errors={cleanup_errors!r} "
+                                  f"survivors={survivors!r}")
+                        if active_error is not None and hasattr(active_error, "add_note"):
+                            active_error.add_note("timeout fixture exception cleanup: " + detail)
+                        else:
+                            self.fail("timeout fixture exception cleanup failed: " + detail)
+
+    def test_timeout_fixture_parent_record_failure_does_not_launch_an_untracked_child(self):
+        with tempfile.TemporaryDirectory(prefix="timeout-fixture-setup-failure-") as temporary:
+            root = pathlib.Path(temporary)
+            timeout_binary = gnu_timeout_fixture.extract_verified_timeout(
+                root / "verified-gnu-coreutils")
+            fixture = ROOT / "tests/fixtures/profile-ssh-guest-command.py"
+            record_path = root / "occupied-parent.record"
+            child_record_path = pathlib.Path(str(record_path) + ".child")
+            sentinel = subprocess.Popen(
+                ["/usr/bin/python3", "-I", str(fixture),
+                 "timeout-resistant", str(record_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            observed_records = []
+
+            def fixture_children() -> list[dict[str, int]]:
+                children = []
+                fixture_bytes = os.fsencode(fixture)
+                record_bytes = os.fsencode(child_record_path)
+                for process_path in pathlib.Path("/proc").iterdir():
+                    if not process_path.name.isdecimal():
+                        continue
+                    try:
+                        command_line = (process_path / "cmdline").read_bytes()
+                    except (FileNotFoundError, PermissionError, ProcessLookupError):
+                        continue
+                    if fixture_bytes not in command_line or record_bytes not in command_line:
+                        continue
+                    identity = self.process_identity(int(process_path.name))
+                    if identity is not None:
+                        children.append({
+                            key: int(identity[key])
+                            for key in self.TIMEOUT_RECORD_FIELDS
+                        })
+                return children
+
+            try:
+                ready_deadline = time.monotonic() + 3
+                while time.monotonic() < ready_deadline and not record_path.exists():
+                    if sentinel.poll() is not None:
+                        self.fail("sentinel process exited before creating the occupied record")
+                    time.sleep(0.01)
+                sentinel_record, errors = self.read_timeout_fixture_records((record_path,))
+                self.assertEqual(len(sentinel_record), 1, errors)
+                original_record = record_path.read_bytes()
+
+                result = subprocess.run(
+                    [str(timeout_binary), "--signal=KILL", "3s",
+                     "/usr/bin/python3", "-I", str(fixture),
+                     "timeout-parent-exits", str(record_path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=5, check=False)
+                self.assertEqual(result.returncode, 1,
+                                 result.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"FileExistsError", result.stderr)
+
+                scan_deadline = time.monotonic() + 0.25
+                while time.monotonic() < scan_deadline:
+                    observed_records = fixture_children()
+                    if observed_records or child_record_path.exists():
+                        break
+                    time.sleep(0.01)
+                self.assertFalse(child_record_path.exists(),
+                                 "setup failure launched a child that published a record")
+                self.assertEqual(observed_records, [],
+                                 "setup failure left a timeout fixture child running")
+                self.assertTrue(self.process_is_running(sentinel_record[0]),
+                                "O_EXCL failure must not signal or kill the existing record owner")
+                self.assertEqual(record_path.read_bytes(), original_record,
+                                 "failed setup must preserve the pre-existing recovery anchor")
+            finally:
+                child_records, _child_errors = self.read_timeout_fixture_records(
+                    (child_record_path,))
+                cleanup_records = [*fixture_children(), *observed_records, *child_records]
+                sentinel_records, _sentinel_errors = self.read_timeout_fixture_records(
+                    (record_path,))
+                cleanup_records.extend(sentinel_records)
+                survivors = self.stop_recorded_timeout_groups(cleanup_records)
+                if sentinel.poll() is None:
+                    sentinel.kill()
+                sentinel.wait(timeout=2)
+                if survivors:
+                    self.fail(f"timeout setup failure cleanup left fixture processes: {survivors!r}")
+
+    def test_timeout_inspector_preserves_recovery_anchor_when_record_is_malformed(self):
+        with tempfile.TemporaryDirectory(prefix="timeout-inspection-anchor-") as temporary:
+            root = pathlib.Path(temporary)
+            record_path = root / "command-pids"
+            original = b'{"pid":'
+            record_path.write_bytes(original)
+            record_path.chmod(0o600)
+            result = subprocess.run(
+                ["/usr/bin/python3", "-I",
+                 str(ROOT / "tests/fixtures/profile-ssh-guest-command.py"),
+                 "inspect-timeout", str(record_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=5, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+            evidence = json.loads(result.stdout)
+            self.assertIn("command-pids:unreadable", evidence["record_errors"])
+            self.assertIn("command-pids.child:missing", evidence["record_errors"])
+            self.assertFalse(evidence["anchors_removed"])
+            self.assertEqual(record_path.read_bytes(), original,
+                             "failed identity inspection must retain its recovery anchor")
+
     def test_remote_timeout_terminates_command_and_term_resistant_child(self):
         sshd = shutil.which("sshd")
         keygen = shutil.which("ssh-keygen")
         if not sshd or not keygen or not pathlib.Path("/usr/bin/ssh").is_file():
-            self.skipTest("local OpenSSH server/client tools are unavailable")
+            self.fail("mandatory local OpenSSH server/client tools are unavailable")
 
         with tempfile.TemporaryDirectory(prefix="guest-timeout-sshd-") as temporary:
             root = pathlib.Path(temporary)
@@ -4346,12 +4559,12 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 [str(private_timeout), "--version"], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=5, check=True).stdout
-            source_first_line = source_version.stdout.splitlines()[0]
-            self.assertRegex(
-                source_first_line.decode("ascii"),
-                r"^timeout \(GNU coreutils\) [0-9]+\.[0-9]+(?:\.[0-9]+)?$")
-            self.assertEqual(private_version, source_version.stdout,
-                             "the copied fixture must retain its complete GNU version output")
+            source_timeout_version = gnu_timeout_contract.parse_version(source_version.stdout)
+            private_timeout_version = gnu_timeout_contract.parse_version(private_version)
+            self.assertIsNotNone(source_timeout_version,
+                                 "pinned fixture must identify itself as GNU coreutils timeout")
+            self.assertEqual(private_timeout_version, source_timeout_version,
+                             "the copied fixture must retain its GNU timeout identity/version")
             client_key, host_key = root / "client", root / "host"
             for key in (client_key, host_key):
                 subprocess.run(
@@ -4387,7 +4600,7 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 [sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=5, check=False)
             if checked.returncode:
-                self.skipTest("local sshd cannot validate the isolated test configuration")
+                self.fail("local sshd cannot validate the isolated timeout test configuration")
             server = subprocess.Popen(
                 [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -4396,14 +4609,14 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if server.poll() is not None:
-                        self.skipTest("local sshd exited during isolated server startup")
+                        self.fail("local sshd exited during isolated timeout test startup")
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                             break
                     except OSError:
                         time.sleep(0.02)
                 else:
-                    self.skipTest("local sshd did not become ready")
+                    self.fail("local sshd did not become ready for timeout test")
 
                 original_ssh_argv = vm.guest_ssh_argv
 
@@ -4458,9 +4671,8 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                     lambda: run_guest([str(private_timeout), "--version"], 10))
                 timeout_version = timeout_version_output.read_bytes()
                 self.assertEqual(timeout_version_status, 0)
-                self.assertTrue(timeout_version.startswith(b"timeout (GNU coreutils) "),
-                                timeout_version)
-                self.assertEqual(timeout_version.splitlines()[0], source_first_line)
+                self.assertEqual(gnu_timeout_contract.parse_version(timeout_version),
+                                 source_timeout_version)
                 self.assertEqual(list(runtime.iterdir()), [])
 
                 # Repeated real-OpenSSH runs distinguish a timeout by its
@@ -4483,8 +4695,8 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                             _ssh_children.append(process)
                         return process
 
-                    timeout_argv = ["/usr/bin/python3", "-I", str(guest_fixture),
-                                    "timeout-parent-exits", str(attempt_pid_file)]
+                    timeout_argv = list(gnu_timeout_contract.behavior_fixture_argv(
+                        guest_fixture, "timeout-parent-exits", attempt_pid_file))
                     with mock.patch.object(vm, "GUEST_TIMEOUT_BINARY",
                                            str(private_timeout)):
                         timeout_invocation = vm.guest_command_shell_line(timeout_argv, 1)
@@ -4620,7 +4832,7 @@ class LocalGuestSSHPTYResizeTests(unittest.TestCase):
         sshd = shutil.which("sshd")
         keygen = shutil.which("ssh-keygen")
         if not sshd or not keygen or not pathlib.Path("/usr/bin/ssh").is_file():
-            self.skipTest("local OpenSSH server/client tools are unavailable")
+            self.fail("mandatory local OpenSSH server/client tools are unavailable")
 
         with tempfile.TemporaryDirectory(prefix="guest-tty-sshd-") as temporary:
             root = pathlib.Path(temporary)
@@ -4660,7 +4872,7 @@ class LocalGuestSSHPTYResizeTests(unittest.TestCase):
                 [sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=5, check=False)
             if checked.returncode:
-                self.skipTest("local sshd cannot validate the isolated TTY configuration")
+                self.fail("local sshd cannot validate the isolated TTY test configuration")
 
             server = subprocess.Popen(
                 [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
@@ -4673,14 +4885,14 @@ class LocalGuestSSHPTYResizeTests(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if server.poll() is not None:
-                        self.skipTest("local sshd exited during isolated TTY server startup")
+                        self.fail("local sshd exited during isolated TTY test startup")
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                             break
                     except OSError:
                         time.sleep(0.02)
                 else:
-                    self.skipTest("local sshd did not become ready for TTY test")
+                    self.fail("local sshd did not become ready for TTY test")
 
                 command_script = (
                     "initial=$(stty size) || exit 90; "
@@ -4889,7 +5101,7 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
         keygen = shutil.which("ssh-keygen")
         sudo = pathlib.Path("/usr/bin/sudo")
         if not sshd or not keygen or not pathlib.Path("/usr/bin/ssh").is_file() or not sudo.is_file():
-            self.skipTest("local OpenSSH and sudo tools are unavailable")
+            self.fail("mandatory local OpenSSH and sudo tools are unavailable")
         permission = subprocess.run(
             [str(sudo), "-n", "/usr/bin/id", "-u"], capture_output=True,
             timeout=3, check=False)
@@ -4933,7 +5145,7 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                 [sshd, "-t", "-f", str(config)], stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=5, check=False)
             if checked.returncode:
-                self.skipTest("local sshd cannot validate the isolated sudo/TTY config")
+                self.fail("local sshd cannot validate the isolated sudo/TTY test configuration")
             server = subprocess.Popen(
                 [sshd, "-D", "-e", "-f", str(config)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -4946,14 +5158,14 @@ class LocalSudoInteractiveRouteTests(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     if server.poll() is not None:
-                        self.skipTest("local sshd exited during isolated startup")
+                        self.fail("local sshd exited during isolated sudo/TTY test startup")
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                             break
                     except OSError:
                         time.sleep(0.02)
                 else:
-                    self.skipTest("local sshd did not become ready")
+                    self.fail("local sshd did not become ready for sudo/TTY test")
 
                 fixture_source = (ROOT / "tests/fixtures/profile-ssh-interactive-driver.py").read_text(
                     encoding="utf-8")

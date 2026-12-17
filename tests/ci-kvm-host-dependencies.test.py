@@ -147,17 +147,23 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertNotIn("needs:", transient)
         self.assertNotIn("needs:", production)
 
-    def test_native_sudo_policy_preflight_gates_only_profile_qualification(self):
+    def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        preflight = workflow.split("  profile-sudo-policy:", 1)[1].split(
-            "  # ── 4.", 1)[0]
-        workspace = workflow.split("  vm-workspace-services:", 1)[1].split(
-            "  # ── 7.", 1)[0]
         profile = workflow.split("  vm-profile-integration:", 1)[1].split(
             "  # ── 8.", 1)[0]
-        self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo", preflight)
-        self.assertIn("needs: profile-sudo-policy", workspace)
-        self.assertIn("needs: profile-sudo-policy", profile)
+        control_tests = (ROOT / "tests/vm-profile-control.test.py").read_text(encoding="utf-8")
+        profile_source = (ROOT / "tests/ci-kvm-profile.py").read_text(encoding="utf-8")
+        self.assertNotIn("profile-sudo-policy", workflow)
+        self.assertIn("scripts/validate python-tests", workflow)
+        self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo",
+                      control_tests)
+        self.assertIn("run: python3 tests/ci-kvm-profile.py", profile)
+        enrolled_source = profile_source[profile_source.index("def qualification_enrolled("):]
+        policy_check = enrolled_source.index(
+            "verify_restricted_interactive_authorization(instance, owner_uid)")
+        profile_vm_start = enrolled_source.index(
+            '[str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,')
+        self.assertLess(policy_check, profile_vm_start)
 
 
 if __name__ == "__main__":

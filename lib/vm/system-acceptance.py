@@ -466,6 +466,12 @@ _STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
 _STAGE_REPORTING_SPEC.loader.exec_module(_STAGE_REPORTING)
 StageTimer = _STAGE_REPORTING.StageTimer
 Stage = _STAGE_REPORTING.Stage
+_TUI_ACCEPTANCE_SPEC = importlib.util.spec_from_file_location(
+    "system_acceptance_tui", pathlib.Path(__file__).with_name("tui-acceptance.py"))
+if _TUI_ACCEPTANCE_SPEC is None or _TUI_ACCEPTANCE_SPEC.loader is None:
+    raise RuntimeError("shared VM TUI acceptance is unavailable")
+_TUI_ACCEPTANCE = importlib.util.module_from_spec(_TUI_ACCEPTANCE_SPEC)
+_TUI_ACCEPTANCE_SPEC.loader.exec_module(_TUI_ACCEPTANCE)
 _DIAGNOSTIC_OUTPUT_LIMIT = 1200
 
 
@@ -1545,24 +1551,11 @@ def _guest_ssh(command: str, *, timeout: int = 30,
 
 def _tui_check(root: pathlib.Path) -> None:
     try:
-        import pexpect
-    except ImportError as error:
-        raise AcceptanceError("python3-pexpect is required for the OpenCode TUI acceptance check") from error
-    child = pexpect.spawn(str(root / "lab-vm"), ["system", "tui"],
-                          env={**os.environ, "TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"},
-                          encoding=None, timeout=90, dimensions=(32, 100))
-    try:
-        child.expect(b"Ask anything", timeout=90)
-        child.sendcontrol("c")
-        child.expect(b"Close Little Mester?", timeout=10)
-        child.send(b"q")
-        child.expect(pexpect.EOF, timeout=20)
-        child.close()
-        if child.exitstatus != 0 or child.signalstatus is not None:
-            raise AcceptanceError("OpenCode TUI did not close cleanly")
-    finally:
-        if child.isalive():
-            child.close(force=True)
+        _TUI_ACCEPTANCE.qualify_tui(
+            [str(root / "lab-vm"), "system", "tui"],
+            {**os.environ, "TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"})
+    except _TUI_ACCEPTANCE.TuiAcceptanceError as error:
+        raise AcceptanceError(str(error)) from error
 
 
 def _lifecycle_preflight(root: pathlib.Path) -> None:

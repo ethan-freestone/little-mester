@@ -257,6 +257,8 @@ OWNER_ACCEPTANCE = load_module(
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 PROFILE_OBSERVER = load_module("ci_kvm_profile_observer", PROFILE_OBSERVER_SOURCE)
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
+TUI_ACCEPTANCE = load_module("ci_tui_acceptance", REPO / "lib/vm/tui-acceptance.py")
+GNU_TIMEOUT = load_module("ci_gnu_timeout_contract", REPO / "lib/vm/gnu-timeout-contract.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 Stage = STAGE_REPORTING.Stage
 CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
@@ -275,7 +277,9 @@ PROFILE_SUMMARY_STAGE_SPECS = {
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
     "noninteractive_guest_exec": ("Noninteractive guest execution", "functional",
-                                  Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+                                   Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
+    "guest_timeout": ("Guest GNU timeout qualification", "functional",
+                      Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "interactive_ssh": ("Interactive SSH session", "functional",
                         Stage.PROFILE_INTERACTIVE_SSH),
     "interactive_tui": ("Interactive TUI route", "functional", Stage.PROFILE_TUI),
@@ -304,6 +308,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_unit": ("profile_install",),
     "profile_vm_start": ("workspace_unit",),
     "noninteractive_guest_exec": ("profile_vm_start",),
+    "guest_timeout": ("profile_vm_start", "noninteractive_guest_exec"),
     "interactive_ssh": ("profile_vm_start",),
     "interactive_tui": ("profile_vm_start",),
     "workspace_coherence": ("profile_vm_start",),
@@ -313,7 +318,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_services": ("workspace_unit",),
     "proc_security": ("workspace_unit",),
     "profile_functional": (
-        "profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
+        "profile_vm_start", "noninteractive_guest_exec", "guest_timeout", "interactive_ssh",
         "interactive_tui", "workspace_coherence", "workspace_persistence",
         "peer_resource_check",
     ),
@@ -345,6 +350,19 @@ class ProfileWorkspaceSecurityError(RuntimeError):
 
 class ProfileWorkspaceEvidenceInvalid(RuntimeError):
     """A workspace observer response was malformed and cannot be trusted."""
+
+
+class ProfileGuestExecError(RuntimeError):
+    """A public guest exec failed, retaining bounded status and stream evidence."""
+
+    def __init__(self, message: str, *, route_status: int | None,
+                 stdout: bytes = b"", stderr: bytes = b"",
+                 local_transport_deadline: bool = False):
+        self.route_status = route_status
+        self.stdout = stdout
+        self.stderr = stderr
+        self.local_transport_deadline = local_transport_deadline
+        super().__init__(message)
 
 
 @contextlib.contextmanager
@@ -515,7 +533,7 @@ def _profile_summary_not_applicable() -> dict[str, str]:
     not_applicable = {}
     if PROFILE_JOB_MODE == "workspace-services-only":
         for key in ("profile_vm_start", "noninteractive_guest_exec", "interactive_ssh",
-                    "interactive_tui", "workspace_coherence", "workspace_persistence",
+                    "guest_timeout", "interactive_tui", "workspace_coherence", "workspace_persistence",
                     "peer_profile_install", "peer_resource_check", "profile_functional"):
             not_applicable[key] = "workspace-services-only lane"
     else:
@@ -559,7 +577,7 @@ def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
                ("preflight", "candidate_install", "host_enrollment", "profile_signature",
                 "profile_control_install", "profile_install", "workspace_unit",
                 "profile_vm_start", "noninteractive_guest_exec",
-                "interactive_ssh", "interactive_tui",
+                "guest_timeout", "interactive_ssh", "interactive_tui",
                 "workspace_coherence", "workspace_persistence", "peer_profile_install",
                 "peer_resource_check",
                 "profile_functional"))
@@ -1329,44 +1347,394 @@ def verify_restricted_interactive_authorization(instance, owner_uid: int) -> Non
 
 
 GNU_TIMEOUT_VERSION_OUTPUT_LIMIT = 4096
-GNU_TIMEOUT_VERSION_OUTPUT_RE = re.compile(
-    rb"timeout \(GNU coreutils\) (?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?)\n"
-    rb"Copyright \(C\) [0-9]{4}(?:-[0-9]{4})? Free Software Foundation, Inc\.\n"
-    rb"License GPLv3\+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\.\n"
-    rb"This is free software: you are free to change and redistribute it\.\n"
-    rb"There is NO WARRANTY, to the extent permitted by law\.\n\n"
-    rb"Written by [^\r\n\x00-\x1f\x7f]+\.\n"
-)
-
-
 def parse_gnu_timeout_version(output: bytes) -> str | None:
-    """Accept only bounded, complete GNU coreutils timeout version output."""
-    if not isinstance(output, bytes) or len(output) > GNU_TIMEOUT_VERSION_OUTPUT_LIMIT:
-        return None
-    match = GNU_TIMEOUT_VERSION_OUTPUT_RE.fullmatch(output)
-    if match is None:
-        return None
-    return match.group("version").decode("ascii")
+    """Use the common bounded GNU identity parser, ignoring incidental banner text."""
+    return GNU_TIMEOUT.parse_version(output)
 
 
 def qualify_profile_noninteractive_guest_exec(instance) -> bytes:
-    """Prove a unique bounded guest command and its exact stdout over public exec."""
+    """Prove ordinary public guest execution and exact stdout, independent of timeout."""
     token = "LM_PROFILE_GUEST_EXECUTED_" + uuid.uuid4().hex
     command = "printf '%s' " + shlex.quote(token)
     result = profile_guest_exec(
         instance, command, phase="profile_guest_noninteractive_exec", timeout=30)
     require(result == token.encode("ascii"),
             "public noninteractive guest exec returned unexpected output")
-    timeout_version = profile_guest_exec(
-        instance, "LC_ALL=C /usr/bin/timeout --version",
-        phase="profile_guest_timeout_tool_qualification", timeout=30)
-    parsed_timeout_version = parse_gnu_timeout_version(timeout_version)
-    require(parsed_timeout_version is not None,
-        "pinned guest timeout tool is not the explicitly provisioned GNU coreutils implementation")
-    print("profile_guest_timeout=PASS package=coreutils tool=GNU-coreutils version="
-          + parsed_timeout_version,
-          flush=True)
+    print("profile_guest_noninteractive_exec=PASS exact_stdout=true "
+          f"output_bytes={len(result)}", flush=True)
     return result
+
+
+def _profile_guest_timeout_identity_output(instance) -> bytes:
+    command = (
+        "set -eu; printf 'resolved_path='; readlink -f -- /usr/bin/timeout; "
+        "printf 'package_owner='; dpkg-query -S /usr/bin/gnutimeout; "
+        "printf 'package_version='; dpkg-query -W -f='${Version}' gnu-coreutils; "
+        "printf '\\nversion_output_begin\\n'; LC_ALL=C /usr/bin/timeout --version")
+    return profile_guest_exec(
+        instance, command, phase="profile_guest_timeout_tool_qualification", timeout=30)
+
+
+def _parse_profile_guest_timeout_identity(output: bytes) -> dict[str, str] | None:
+    if not isinstance(output, bytes) or len(output) > GNU_TIMEOUT.VERSION_OUTPUT_LIMIT:
+        return None
+    prefix, separator, version_output = output.partition(b"version_output_begin\n")
+    if not separator:
+        return None
+    lines = prefix.splitlines()
+    if len(lines) != 3:
+        return None
+    resolved = lines[0].partition(b"=")
+    owner = lines[1].partition(b"=")
+    package_version = lines[2].partition(b"=")
+    if (not resolved[1] or not owner[1] or not package_version[1]
+            or resolved[0] != b"resolved_path"
+            or owner[0] != b"package_owner"
+            or package_version[0] != b"package_version"
+            or resolved[2] != b"/usr/bin/gnutimeout"
+            or owner[2] != b"gnu-coreutils: /usr/bin/gnutimeout"
+            or not GNU_TIMEOUT.valid_package_version(package_version[2])):
+        return None
+    version = GNU_TIMEOUT.parse_version(version_output)
+    if version is None:
+        return None
+    return {"path": "/usr/bin/timeout", "resolved_path": "/usr/bin/gnutimeout",
+            "package": "gnu-coreutils",
+            "package_version": package_version[2].decode("ascii"), "version": version}
+
+
+PROFILE_TIMEOUT_FIXTURE_SOURCE = REPO / "tests/fixtures/profile-ssh-guest-command.py"
+PROFILE_TIMEOUT_FIXTURE_GUEST_DIRECTORY = pathlib.PurePosixPath("/workspace")
+
+
+def _stage_profile_timeout_guest_fixture(instance, token: str) -> tuple[pathlib.Path, str, tuple[int, int], bytes]:
+    """Stage the checked-in static timeout fixture through the shared workspace."""
+    if re.fullmatch(r"[a-f0-9]{32}", token) is None:
+        raise RuntimeError("profile timeout fixture token is invalid")
+    workspace = pathlib.Path(instance.workspace_path)
+    try:
+        workspace_info = os.lstat(workspace)
+    except OSError as error:
+        raise RuntimeError("profile timeout fixture workspace is unavailable") from error
+    if (not stat.S_ISDIR(workspace_info.st_mode) or stat.S_ISLNK(workspace_info.st_mode)
+            or workspace_info.st_uid != os.getuid()):
+        raise RuntimeError("profile timeout fixture workspace has unsafe identity")
+    try:
+        source_info = os.lstat(PROFILE_TIMEOUT_FIXTURE_SOURCE)
+        if (not stat.S_ISREG(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode)
+                or source_info.st_nlink != 1 or source_info.st_uid not in (0, os.getuid())
+                or source_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or source_info.st_size > 64 * 1024):
+            raise RuntimeError("checked-in profile timeout fixture is not protected")
+        source = PROFILE_TIMEOUT_FIXTURE_SOURCE.read_bytes()
+    except OSError as error:
+        raise RuntimeError("checked-in profile timeout fixture is unavailable") from error
+    if len(source) != source_info.st_size:
+        raise RuntimeError("checked-in profile timeout fixture changed while reading")
+    fixture = workspace / f".lm-profile-timeout-fixture-{token}.py"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(fixture, flags, 0o500)
+    except OSError as error:
+        raise RuntimeError("profile timeout fixture staging path is unavailable") from error
+    try:
+        os.fchmod(descriptor, 0o500)
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or stat.S_IMODE(opened.st_mode) != 0o500 or opened.st_nlink != 1):
+            raise RuntimeError("profile timeout fixture staging metadata is unsafe")
+        view = memoryview(source)
+        while view:
+            count = os.write(descriptor, view)
+            if count <= 0:
+                raise OSError("profile timeout fixture staging made no progress")
+            view = view[count:]
+        os.fsync(descriptor)
+        identity = (opened.st_dev, opened.st_ino)
+    finally:
+        os.close(descriptor)
+    digest = hashlib.sha256(source).digest()
+    guest_path = str(PROFILE_TIMEOUT_FIXTURE_GUEST_DIRECTORY / fixture.name)
+    return fixture, guest_path, identity, digest
+
+
+def _remove_staged_profile_timeout_fixture(path: pathlib.Path,
+                                           expected_identity: tuple[int, int],
+                                           expected_digest: bytes) -> None:
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+            or (before.st_dev, before.st_ino) != expected_identity
+            or before.st_uid != os.getuid() or stat.S_IMODE(before.st_mode) != 0o500
+            or before.st_nlink != 1 or before.st_size > 64 * 1024):
+        raise RuntimeError("profile timeout fixture staging identity changed; preserving it")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(descriptor)
+        if ((opened.st_dev, opened.st_ino) != expected_identity
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or stat.S_IMODE(opened.st_mode) != 0o500 or opened.st_nlink != 1
+                or opened.st_size != before.st_size):
+            raise RuntimeError("profile timeout fixture changed while opening; preserving it")
+        content = bytearray()
+        while len(content) <= 64 * 1024:
+            block = os.read(descriptor, min(4096, 64 * 1024 + 1 - len(content)))
+            if not block:
+                break
+            content.extend(block)
+    finally:
+        os.close(descriptor)
+    if hashlib.sha256(content).digest() != expected_digest:
+        raise RuntimeError("profile timeout fixture contents changed; preserving it")
+    os.unlink(path)
+
+
+def _profile_timeout_guest_fixture_command(fixture_path: str, marker: str) -> str:
+    return shlex.join(GNU_TIMEOUT.behavior_fixture_argv(
+        fixture_path, "timeout-parent-exits", marker))
+
+
+def _profile_timeout_guest_inspection_command(fixture_path: str, marker: str) -> str:
+    return shlex.join(GNU_TIMEOUT.behavior_fixture_argv(
+        fixture_path, "inspect-timeout", marker))
+
+
+def _profile_ssh_staging_directories() -> tuple[str, ...]:
+    runtime = pathlib.Path(f"/run/user/{os.getuid()}")
+    try:
+        info = os.lstat(runtime)
+    except OSError as error:
+        raise RuntimeError("private owner runtime is unavailable for timeout credential check") from error
+    require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+            and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+            "private owner runtime is unsafe for timeout credential check")
+    return tuple(sorted(path.name for path in runtime.iterdir()
+                        if path.name.startswith("lm-system-ssh-")))
+
+
+PROFILE_TIMEOUT_INSPECTION_FIELDS = frozenset({
+    "records", "before", "after", "cleanup_signals", "record_errors", "anchors_removed",
+})
+PROFILE_TIMEOUT_RECORD_FIELDS = frozenset({"pid", "ppid", "pgid", "sid", "starttime"})
+PROFILE_TIMEOUT_PROCESS_VIEW_FIELDS = frozenset({
+    "pid", "ppid", "state", "pgid", "sid", "starttime",
+})
+PROFILE_TIMEOUT_PID_LIMIT = (1 << 31) - 1
+PROFILE_TIMEOUT_STARTTIME_LIMIT = (1 << 63) - 1
+
+
+def _profile_timeout_inspection_evidence_valid(evidence: object) -> bool:
+    """Require the complete, bounded JSON schema emitted by the fixed guest inspector."""
+    if (type(evidence) is not dict
+            or set(evidence) != PROFILE_TIMEOUT_INSPECTION_FIELDS):
+        return False
+    records = evidence["records"]
+    if (type(records) is not list or len(records) != 2
+            or any(type(record) is not dict
+                   or set(record) != PROFILE_TIMEOUT_RECORD_FIELDS
+                   for record in records)):
+        return False
+
+    def valid_positive_integer(value: object, limit: int) -> bool:
+        return type(value) is int and 0 < value <= limit
+
+    def valid_record(record: dict[str, object]) -> bool:
+        return (all(valid_positive_integer(record[key], PROFILE_TIMEOUT_PID_LIMIT)
+                    for key in ("pid", "ppid", "pgid", "sid"))
+                and valid_positive_integer(record["starttime"],
+                                           PROFILE_TIMEOUT_STARTTIME_LIMIT))
+
+    if not all(valid_record(record) for record in records):
+        return False
+
+    for view_name in ("before", "after"):
+        views = evidence[view_name]
+        if type(views) is not list or len(views) != 2:
+            return False
+        for view, record in zip(views, records):
+            if view is None:
+                continue
+            if (type(view) is not dict
+                    or set(view) != PROFILE_TIMEOUT_PROCESS_VIEW_FIELDS
+                    or type(view["state"]) is not str
+                    or re.fullmatch(r"[A-Za-z]", view["state"]) is None
+                    or not all(valid_positive_integer(view[key], PROFILE_TIMEOUT_PID_LIMIT)
+                               for key in ("pid", "ppid", "pgid", "sid"))
+                    or not valid_positive_integer(
+                        view["starttime"], PROFILE_TIMEOUT_STARTTIME_LIMIT)
+                    or view["pid"] != record["pid"]):
+                return False
+
+    return (type(evidence["cleanup_signals"]) is list
+            and not evidence["cleanup_signals"]
+            and type(evidence["record_errors"]) is list
+            and not evidence["record_errors"]
+            and type(evidence["anchors_removed"]) is bool)
+
+
+def qualify_profile_guest_timeout(instance) -> None:
+    """Qualify the public managed-guest timeout route and its GNU process-group behavior."""
+    identity_output = _profile_guest_timeout_identity_output(instance)
+    identity = _parse_profile_guest_timeout_identity(identity_output)
+    if identity is None:
+        print("profile_guest_timeout_identity=FAIL output_bytes="
+              f"{len(identity_output)} output=omitted", file=sys.stderr, flush=True)
+        raise RuntimeError(
+            "managed guest timeout identity does not match the provisioned GNU coreutils contract")
+    print("profile_guest_timeout_identity=PASS "
+          f"path={identity['path']} resolved={identity['resolved_path']} "
+          f"package={identity['package']} package_version={identity['package_version']} "
+          f"version={identity['version']}", flush=True)
+
+    before_directories = _profile_ssh_staging_directories()
+    require(not before_directories,
+            "SSH credential staging directory remained before timeout behavior qualification")
+    token = uuid.uuid4().hex
+    staged_fixture, guest_fixture, fixture_identity, fixture_digest = (
+        _stage_profile_timeout_guest_fixture(instance, token))
+    marker = f"/workspace/.lm-profile-timeout-{token}"
+    timeout_command = _profile_timeout_guest_fixture_command(guest_fixture, marker)
+    inspection_command = _profile_timeout_guest_inspection_command(guest_fixture, marker)
+    started = time.monotonic()
+    timeout_output = None
+    timeout_error: BaseException | None = None
+    timeout_elapsed_ms = 0
+    inspection_output = None
+    inspection_error: BaseException | None = None
+    credential_error: BaseException | None = None
+    fixture_error: BaseException | None = None
+    try:
+        try:
+            timeout_output = profile_guest_exec(
+                instance, timeout_command, phase="profile_guest_timeout_behavior", timeout=1)
+        except Exception as error:  # inspect anchors before classifying route failure
+            timeout_error = error
+        timeout_elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+        try:
+            inspection_output = profile_guest_exec(
+                instance, inspection_command,
+                phase="profile_guest_timeout_behavior_inspection", timeout=20)
+        except Exception as error:  # anchors remain staged if inspection cannot finish
+            inspection_error = error
+    finally:
+        # This check is deliberately independent of the remote inspection result:
+        # failure to inspect guest PIDs must not skip local credential cleanup.
+        try:
+            after_directories = _profile_ssh_staging_directories()
+            if after_directories:
+                credential_error = RuntimeError(
+                    "SSH credential staging directory remained after timeout qualification")
+        except Exception as error:
+            credential_error = error
+        try:
+            _remove_staged_profile_timeout_fixture(
+                staged_fixture, fixture_identity, fixture_digest)
+        except Exception as error:
+            fixture_error = error
+
+    failures: list[str] = []
+    if timeout_error is None:
+        if timeout_output is None:
+            failures.append("public managed guest timeout route returned no output")
+        else:
+            failures.append("public managed guest timeout route returned before its deadline")
+    elif isinstance(timeout_error, ProfileGuestExecError):
+        if timeout_error.local_transport_deadline:
+            failures.append("local guest-exec transport deadline expired")
+        if timeout_error.route_status != 255:
+            failures.append(
+                f"public guest timeout route returned unexpected status={timeout_error.route_status}")
+        if timeout_error.stdout != GNU_TIMEOUT.FIXTURE_READY_LINE:
+            failures.append("remote timeout route did not preserve its fixture readiness line")
+    else:
+        failures.append(f"public guest timeout route failed ({type(timeout_error).__name__})")
+    if not 800 <= timeout_elapsed_ms < 10000:
+        failures.append("public managed guest timeout did not complete within its remote-only window")
+    if inspection_error is not None:
+        failures.append(f"remote timeout identity inspection failed ({type(inspection_error).__name__})")
+    evidence = None
+    if (not isinstance(inspection_output, bytes)
+            or len(inspection_output) > PROFILE_GUEST_EXEC_OUTPUT_LIMIT):
+        failures.append("managed guest timeout process evidence is malformed or incomplete")
+    else:
+        try:
+            evidence = json.loads(inspection_output)
+        except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+            evidence = None
+        if not _profile_timeout_inspection_evidence_valid(evidence):
+            evidence = None
+            failures.append("managed guest timeout process evidence is malformed or incomplete")
+
+    if evidence is not None:
+        records = evidence.get("records") if type(evidence) is dict else None
+        before = evidence.get("before") if type(evidence) is dict else None
+        after = evidence.get("after") if type(evidence) is dict else None
+        required_fields = {"pid", "ppid", "pgid", "sid", "starttime"}
+        valid_records = (
+            isinstance(records, list) and len(records) == 2
+            and all(type(item) is dict and set(item) == required_fields
+                    and all(type(item.get(key)) is int and item[key] > 0
+                            for key in required_fields) for item in records))
+        if not valid_records:
+            failures.append("managed guest timeout omitted valid bounded process identities")
+        else:
+            parent, descendant = records
+            if (parent["pgid"] != parent["ppid"]
+                    or descendant["ppid"] != parent["pid"]
+                    or descendant["pgid"] != parent["pgid"]
+                    or descendant["sid"] != parent["sid"]):
+                failures.append("managed guest timeout fixture did not share the command process group")
+
+            def same_identity_alive(record, view) -> bool:
+                return (type(view) is dict and view.get("pid") == record["pid"]
+                        and view.get("starttime") == record["starttime"]
+                        and view.get("pgid") == record["pgid"]
+                        and view.get("sid") == record["sid"]
+                        and view.get("state") != "Z")
+
+            def valid_process_views(views) -> bool:
+                view_fields = {"pid", "ppid", "state", "pgid", "sid", "starttime"}
+                return (isinstance(views, list) and len(views) == 2
+                        and all(view is None or (
+                            type(view) is dict and set(view) == view_fields
+                            and type(view.get("state")) is str
+                            and re.fullmatch(r"[A-Za-z]", view["state"]) is not None
+                            and all(type(view.get(key)) is int and view[key] > 0
+                                    for key in view_fields - {"state"})
+                            and view["pid"] == record["pid"])
+                                for view, record in zip(views, records)))
+
+            if not valid_process_views(before) or not valid_process_views(after):
+                failures.append("managed guest timeout inspection omitted current process views")
+            else:
+                if any(same_identity_alive(record, view)
+                       for record, view in zip(records, before)):
+                    failures.append("GNU timeout left a recorded command-group process alive")
+                if any(same_identity_alive(record, view)
+                       for record, view in zip(records, after)):
+                    failures.append("bounded identity-checked cleanup left a recorded process alive")
+            if evidence.get("record_errors") != []:
+                failures.append("managed guest timeout recovery anchors were invalid or not inspectable")
+            if evidence.get("cleanup_signals") != []:
+                failures.append("GNU timeout required identity-checked recovery cleanup")
+            if evidence.get("anchors_removed") is not True:
+                failures.append("managed guest timeout recovery anchors were not safely retired")
+    if credential_error is not None:
+        failures.append(f"SSH credential cleanup assertion failed ({type(credential_error).__name__})")
+    if fixture_error is not None:
+        failures.append(f"timeout fixture cleanup failed ({type(fixture_error).__name__})")
+    if failures:
+        details = "; ".join(failures)
+        cause = (inspection_error or timeout_error or credential_error or fixture_error)
+        if cause is not None:
+            raise RuntimeError("managed guest timeout qualification failed: " + details) from cause
+        raise RuntimeError("managed guest timeout qualification failed: " + details)
+    print("profile_guest_timeout_behavior=PASS timeout_source=remote-gnu-timeout "
+          f"route_status=255 local_transport_deadline=false elapsed_ms={timeout_elapsed_ms} "
+          "same_pgid=true descendants_dead=true recovery_cleanup=false "
+          "identity_checked=true ssh_credentials=clean", flush=True)
 
 
 PROFILE_GUEST_EXEC_COMMAND_LIMIT = 3500
@@ -1446,8 +1814,17 @@ def _public_profile_guest_exec(instance, command: str, *, timeout: int) -> bytes
             kill_on_output_limit=True,
             env=env, operation="profile-guest-exec")
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(
-            f"public profile exec route exceeded its bounded {timeout + 10}s outer deadline") from error
+        def output_bytes(value: object) -> bytes:
+            if isinstance(value, bytes):
+                return value[:PROFILE_GUEST_EXEC_OUTPUT_LIMIT]
+            if isinstance(value, str):
+                return value.encode("utf-8", errors="replace")[:PROFILE_GUEST_EXEC_OUTPUT_LIMIT]
+            return b""
+
+        raise ProfileGuestExecError(
+            f"public profile exec route exceeded its bounded {timeout + 10}s local deadline",
+            route_status=None, stdout=output_bytes(error.stdout),
+            stderr=output_bytes(error.stderr), local_transport_deadline=True) from error
     if getattr(result, "output_truncated", False):
         raise RuntimeError("public profile guest exec output exceeded its fixed bound")
     if result.returncode:
@@ -1455,10 +1832,18 @@ def _public_profile_guest_exec(instance, command: str, *, timeout: int) -> bytes
             reason = f"guest command timed out or returned 124 after its {timeout}s bound"
         else:
             reason = f"guest command failed ({result.returncode})"
+        stdout = result.stdout if isinstance(result.stdout, bytes) else b""
+        stderr = result.stderr if isinstance(result.stderr, bytes) else b""
         detail = SINGLETON_CI.sanitize_diagnostic_output(
-            ((result.stdout or b"") + (result.stderr or b"")).decode(
+            (stdout + stderr).decode(
                 "utf-8", errors="replace"))[-1200:]
-        raise RuntimeError(f"public profile {reason}: {detail}")
+        local_transport_deadline = (
+            result.returncode == 124
+            and re.search(rb"guest command timed out after [0-9]+ seconds", stderr) is not None)
+        raise ProfileGuestExecError(
+            f"public profile {reason}: {detail}", route_status=result.returncode,
+            stdout=stdout, stderr=stderr,
+            local_transport_deadline=local_transport_deadline)
     return result.stdout or b""
 
 
@@ -1474,70 +1859,13 @@ def profile_guest_exec(instance, command: str, *, phase: str,
 
 def pty_tui(env: dict[str, str], *, timeout: int = 45, reporter=None) -> None:
     """Exercise the public TUI route without submitting a prompt or making a model call."""
-    exit_dialog_marker = b"Close Little Mester?"
-    pid, master = pty.fork()
-    if pid == 0:
-        os.execve(str(REPO / "lab"),
-                  [str(REPO / "lab"), "vm", "profile", "tui", PROFILE_NAME], env)
-    output = bytearray()
-    started = time.monotonic()
-    deadline = started + timeout
-    interrupt_at = started + 8
-    next_progress = started + 10
-    interrupted = False
-    exit_dialog_observed = False
-    exit_confirmed = False
-    marker_tail = bytearray()
-    status = None
     try:
-        while time.monotonic() < deadline:
-            ready, _, _ = select.select([master], [], [], min(1.0, deadline-time.monotonic()))
-            if ready:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    chunk = b""
-                if chunk:
-                    output.extend(chunk)
-                    if len(output) > 32768:
-                        del output[:-16384]
-                    marker_input = bytes(marker_tail) + chunk
-                    if exit_dialog_marker in marker_input and not exit_dialog_observed:
-                        exit_dialog_observed = True
-                        os.write(master, b"y")
-                        exit_confirmed = True
-                    marker_tail[:] = marker_input[-(len(exit_dialog_marker) - 1):]
-            if (not interrupted and not exit_dialog_observed
-                    and (time.monotonic() >= interrupt_at or len(output) >= 256)):
-                os.write(master, b"\x03")
-                interrupted = True
-            waited, raw_status = os.waitpid(pid, os.WNOHANG)
-            if waited == pid:
-                status = raw_status
-                break
-            now = time.monotonic()
-            if reporter is not None and now >= next_progress:
-                reporter.progress(Stage.PROFILE_TUI,
-                                  elapsed_ms=round((time.monotonic()-started)*1000),
-                                  bytes_received=len(output), interrupted=interrupted,
-                                  exit_dialog_observed=exit_dialog_observed)
-                next_progress = now + 10
-        if status is None:
-            raise RuntimeError("public profile TUI route did not exit after Ctrl+C")
-        exit_code = os.waitstatus_to_exitcode(status)
-        if exit_code not in (0, 130):
-            classification = profile_route_failure_classification("tui")
-            raise RuntimeError(
-                f"profile TUI returned unexpected route status {exit_code} ({classification})")
-        require(interrupted and exit_dialog_observed and exit_confirmed,
-                "profile TUI did not render and accept the unique exit-confirmation state")
-    finally:
-        if status is None:
-            _terminate_profile_interactive_ssh(pid)
-        try:
-            os.close(master)
-        except OSError:
-            pass
+        TUI_ACCEPTANCE.qualify_tui(
+            [str(REPO / "lab"), "vm", "profile", "tui", PROFILE_NAME], env,
+            readiness_timeout=timeout, reporter=reporter, stage=Stage.PROFILE_TUI)
+    except TUI_ACCEPTANCE.TuiAcceptanceError as error:
+        classification = profile_route_failure_classification("tui")
+        raise RuntimeError(f"public profile TUI qualification failed ({classification})") from error
 
 
 def qualify_profile_tui_independently(instance, env: dict[str, str]
@@ -6578,6 +6906,15 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         else:
             print("profile_guest_exec=PASS public_route=true exact_stdout=true", flush=True)
 
+        try:
+            with profile_acceptance_stage(
+                    "guest_timeout",
+                    reason="managed GNU identity and remote same-process-group cleanup passed"):
+                qualify_profile_guest_timeout(instance)
+        except Exception as error:  # noqa: BLE001 - keep timeout qualification distinct
+            print(f"profile_guest_timeout=FAIL error={type(error).__name__}",
+                  file=sys.stderr, flush=True)
+
         interactive_started = time.monotonic()
         PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
         ssh_timer = STAGE_REPORTING.StageTimer()
@@ -6724,9 +7061,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         restart_result = timed_run(
             Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART,
             [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
-            timeout=1050, env=env, reporter=startup_timer,
-            stage=Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART, progress_interval=15,
-            progress=_profile_startup_progress(instance))
+            timeout=1050, env=env, progress=_profile_startup_progress(instance))
         print(f"profile_forced_stop_restart=PASS status={restart_result.returncode}", flush=True)
         _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
         verify_profile_network(instance)

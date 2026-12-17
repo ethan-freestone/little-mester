@@ -37,6 +37,13 @@ if SPEC is None or SPEC.loader is None:
 PROFILE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PROFILE
 SPEC.loader.exec_module(PROFILE)
+TIMEOUT_PACKAGE_SPEC = importlib.util.spec_from_file_location(
+    "ci_gnu_timeout_package_fixture", ROOT / "tests/fixtures/gnu-timeout-package.py")
+if TIMEOUT_PACKAGE_SPEC is None or TIMEOUT_PACKAGE_SPEC.loader is None:
+    raise RuntimeError("could not load the pinned GNU timeout package fixture")
+GNU_TIMEOUT_PACKAGE = importlib.util.module_from_spec(TIMEOUT_PACKAGE_SPEC)
+sys.modules[TIMEOUT_PACKAGE_SPEC.name] = GNU_TIMEOUT_PACKAGE
+TIMEOUT_PACKAGE_SPEC.loader.exec_module(GNU_TIMEOUT_PACKAGE)
 OBSERVER_SPEC = importlib.util.spec_from_file_location(
     "ci_kvm_profile_observer_tests", ROOT / "tests/ci-kvm-profile-observer.py")
 if OBSERVER_SPEC is None or OBSERVER_SPEC.loader is None:
@@ -5457,22 +5464,211 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
 
 class ProfileGuestExecOpenSshTests(unittest.TestCase):
-    def test_tui_qualification_requires_the_exit_dialog_marker_and_confirms_it(self):
+    def test_profile_tui_waits_for_prompt_then_uses_unique_dialog_q_confirmation(self):
         with tempfile.TemporaryDirectory(prefix="profile-tui-state-") as temporary:
             root = pathlib.Path(temporary)
             fake_lab = root / "lab"
             fake_lab.write_text(
                 "#!/usr/bin/python3\n"
-                "import os,tty\n"
+                "import os,select,time,tty\n"
                 "tty.setraw(0)\n"
-                "os.write(1,b'prerequisite-output-'*20)\n"
+                "os.write(1,b'checking OpenCode prerequisites...\\r\\n')\n"
+                "ready,_,_=select.select([0],[],[],0.2)\n"
+                "if ready: raise SystemExit(91)\n"
+                "time.sleep(0.15)\n"
+                "os.write(1,b'Ask anything'+b' ordinary readiness tail '*8)\n"
                 "if os.read(0,1)!=b'\\x03': raise SystemExit(91)\n"
-                "os.write(1,b'\\r\\nClose Little Mester?\\r\\n')\n"
-                "if os.read(0,1)!=b'y': raise SystemExit(92)\n",
+                "os.write(1,b'\\r\\nClose Little Mester?'+b' ordinary dialog tail '*8+b'\\r\\n')\n"
+                "if os.read(0,1)!=b'q': raise SystemExit(92)\n",
                 encoding="ascii")
             fake_lab.chmod(0o755)
             with mock.patch.object(PROFILE, "REPO", root):
                 PROFILE.pty_tui({"PATH": "/usr/bin"}, timeout=5)
+
+    def test_tui_does_not_accept_an_exit_dialog_emitted_before_ctrl_c(self):
+        import pexpect
+
+        with tempfile.TemporaryDirectory(prefix="profile-tui-preinterrupt-dialog-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            pid_path = root / "tui.pid"
+            fake_lab.write_text(
+                "#!/usr/bin/python3\n"
+                "import os,signal,time,tty\n"
+                "tty.setraw(0)\n"
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                f"open({str(pid_path)!r},'w').write(str(os.getpid()))\n"
+                "os.write(1,b'Ask anything\\r\\nClose Little Mester?')\n"
+                "if os.read(0,1)!=b'\\x03': raise SystemExit(91)\n"
+                "while True: time.sleep(1)\n",
+                encoding="ascii")
+            fake_lab.chmod(0o755)
+            children = []
+            real_spawn = pexpect.spawn
+
+            def capture_spawn(*args, **kwargs):
+                child = real_spawn(*args, **kwargs)
+                children.append(child)
+                return child
+
+            with (mock.patch.object(pexpect, "spawn", side_effect=capture_spawn),
+                  self.assertRaisesRegex(
+                      PROFILE.TUI_ACCEPTANCE.TuiAcceptanceError,
+                      "unique exit-confirmation dialog")):
+                PROFILE.TUI_ACCEPTANCE.qualify_tui(
+                    [str(fake_lab)], {"PATH": "/usr/bin"}, readiness_timeout=2,
+                    dialog_timeout=0.2, cleanup_timeout=0.4)
+
+            self.assertEqual(len(children), 1)
+            child = children[0]
+            self.assertTrue(child.closed, "pre-interrupt false-positive left the PTY open")
+            self.assertEqual(child.signalstatus, signal.SIGKILL)
+            pid = int(pid_path.read_text(encoding="ascii"))
+            self.assertEqual(pid, child.pid)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def test_tui_readiness_timeout_kills_and_reaps_the_real_pty_child(self):
+        import pexpect
+
+        with tempfile.TemporaryDirectory(prefix="profile-tui-timeout-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            pid_path = root / "tui.pid"
+            fake_lab.write_text(
+                "#!/usr/bin/python3\n"
+                "import os,signal,time\n"
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                f"open({str(pid_path)!r},'w').write(str(os.getpid()))\n"
+                "while True: time.sleep(1)\n",
+                encoding="ascii")
+            fake_lab.chmod(0o755)
+            children = []
+            real_spawn = pexpect.spawn
+
+            def capture_spawn(*args, **kwargs):
+                child = real_spawn(*args, **kwargs)
+                children.append(child)
+                return child
+
+            with (mock.patch.object(pexpect, "spawn", side_effect=capture_spawn),
+                  self.assertRaisesRegex(
+                      PROFILE.TUI_ACCEPTANCE.TuiAcceptanceError,
+                      "did not reach the Ask anything prompt")):
+                PROFILE.TUI_ACCEPTANCE.qualify_tui(
+                    [str(fake_lab)], {"PATH": "/usr/bin"},
+                    readiness_timeout=0.2, cleanup_timeout=0.4)
+
+            self.assertEqual(len(children), 1)
+            child = children[0]
+            self.assertTrue(child.closed, "timeout left the real PTY child open")
+            self.assertEqual(child.signalstatus, signal.SIGKILL,
+                             "timeout cleanup did not escalate and stop the PTY process")
+            pid = int(pid_path.read_text(encoding="ascii"))
+            self.assertEqual(pid, child.pid)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def test_tui_output_budget_exception_kills_and_reaps_the_real_pty_child(self):
+        import pexpect
+
+        with tempfile.TemporaryDirectory(prefix="profile-tui-output-budget-") as temporary:
+            root = pathlib.Path(temporary)
+            pid_path = root / "tui.pid"
+            fixture = ROOT / "tests/fixtures/profile-tui-output-budget.py"
+            children = []
+            real_spawn = pexpect.spawn
+
+            def capture_spawn(*args, **kwargs):
+                child = real_spawn(*args, **kwargs)
+                children.append(child)
+                return child
+
+            started = time.monotonic()
+            with (mock.patch.object(pexpect, "spawn", side_effect=capture_spawn),
+                  self.assertRaisesRegex(
+                      PROFILE.TUI_ACCEPTANCE.TuiAcceptanceError,
+                      "exceeded its bounded terminal output")):
+                PROFILE.TUI_ACCEPTANCE.qualify_tui(
+                    ["/usr/bin/python3", "-I", str(fixture), str(pid_path)],
+                    {"PATH": "/usr/bin"}, readiness_timeout=2,
+                    cleanup_timeout=0.5)
+
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 4.0, "output-budget cleanup exceeded its bound")
+            self.assertEqual(len(children), 1)
+            child = children[0]
+            self.assertTrue(child.closed, "output-budget failure left the real PTY child open")
+            self.assertEqual(child.signalstatus, signal.SIGKILL,
+                             "output-budget cleanup did not escalate against the TERM-resistant child")
+            pid = int(pid_path.read_text(encoding="ascii"))
+            self.assertEqual(pid, child.pid)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
+    def test_static_cancellation_runner_rejects_unsafe_timeout_fixture_paths(self):
+        runner = ROOT / "tests/fixtures/profile-system-vm-guest-command-runner.py"
+        with tempfile.TemporaryDirectory(prefix="cancel-runner-timeout-path-") as temporary:
+            root = pathlib.Path(temporary)
+            symlink = root / "timeout"
+            symlink.symlink_to("/usr/bin/timeout")
+            invalid_paths = (
+                "relative-timeout", str(root / ".." / "escape-timeout"),
+                str(root / "unsafe\ntimeout"), str(root / "missing" / "timeout"),
+                str(symlink),
+            )
+            for invalid_path in invalid_paths:
+                with self.subTest(timeout_binary=invalid_path):
+                    result = subprocess.run(
+                        ["/usr/bin/python3", "-I", str(runner),
+                         str(ROOT / "lib/vm/system-vm.py"),
+                         str(ROOT / "tests/fixtures/profile-ssh-guest-command.py"),
+                         str(root / "record"), "2222", str(root / "identity"),
+                         str(root / "known-hosts"), str(root / "runtime"), invalid_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, timeout=3, check=False)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(b"GNU timeout fixture", result.stderr)
+
+    def test_default_and_profile_tui_adapters_use_the_shared_qualification_contract(self):
+        with tempfile.TemporaryDirectory(prefix="shared-tui-adapters-") as temporary:
+            root = pathlib.Path(temporary)
+            singleton = PROFILE.SYSTEM_ACCEPTANCE._TUI_ACCEPTANCE
+            with (mock.patch.object(singleton, "qualify_tui") as singleton_check,
+                  mock.patch.object(PROFILE.TUI_ACCEPTANCE, "qualify_tui") as profile_check,
+                  mock.patch.object(PROFILE, "REPO", root)):
+                PROFILE.SYSTEM_ACCEPTANCE._tui_check(root)
+                env = {"PATH": "/usr/bin", "TERM": "xterm-256color"}
+                PROFILE.pty_tui(env, timeout=17)
+
+        singleton_check.assert_called_once()
+        self.assertEqual(singleton_check.call_args.args[0],
+                         [str(root / "lab-vm"), "system", "tui"])
+        self.assertEqual(singleton_check.call_args.args[1]["LM_VM_TERM_VALIDATED"], "1")
+        profile_check.assert_called_once()
+        self.assertEqual(profile_check.call_args.args[0],
+                         [str(root / "lab"), "vm", "profile", "tui", PROFILE.PROFILE_NAME])
+        self.assertEqual(profile_check.call_args.kwargs["readiness_timeout"], 17)
+
+    def test_forced_stop_restart_uses_supported_shared_timed_run_reporting_without_vm(self):
+        restart = PROFILE.Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART
+        source = inspect.getsource(PROFILE.qualification_enrolled)
+        start = source.index("restart_result = timed_run(")
+        end = source.index('print(f"profile_forced_stop_restart=PASS', start)
+        restart_invocation = source[start:end]
+        self.assertIn("progress=_profile_startup_progress(instance)", restart_invocation)
+        self.assertNotIn("reporter=", restart_invocation)
+        self.assertNotIn("stage=", restart_invocation)
+        self.assertNotIn("progress_interval=", restart_invocation)
+
+        with mock.patch.object(PROFILE, "run", wraps=PROFILE.run) as shared_run:
+            result = PROFILE.timed_run(restart, ["/usr/bin/true"], timeout=5)
+
+        self.assertEqual(result.returncode, 0)
+        shared_run.assert_called_once()
+        self.assertIs(shared_run.call_args.kwargs["stage"], restart)
+        self.assertIsNotNone(shared_run.call_args.kwargs["reporter"])
+        self.assertEqual(shared_run.call_args.kwargs["progress_interval"], 15)
 
     def test_interactive_qualification_does_not_modify_guest_shell_init(self):
         instance = SimpleNamespace(name="ci-profile")
@@ -5492,6 +5688,7 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
         source = inspect.getsource(PROFILE.qualification_enrolled)
         start = source.index('with profile_acceptance_stage("profile_vm_start"')
         noninteractive = source.index("qualify_profile_noninteractive_guest_exec(")
+        timeout = source.index("qualify_profile_guest_timeout(instance)")
         interactive = source.index("qualify_profile_interactive_ssh(")
         tui = source.index("qualify_profile_tui_independently(instance, env)")
         forced_stop = source.index("Stage.PROFILE_FORCED_PROCESS_STOP", tui)
@@ -5500,6 +5697,8 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                       inspect.getsource(PROFILE.qualify_profile_tui_independently))
         self.assertLess(start, interactive)
         self.assertLess(noninteractive, interactive)
+        self.assertLess(noninteractive, timeout)
+        self.assertLess(timeout, interactive)
         self.assertLess(tui, forced_stop)
         for result_label in (
                 "profile_forced_stop_signal=PASS", "profile_forced_stop_death=PASS",
@@ -5521,6 +5720,9 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                 "noninteractive_guest_exec", "PASS",
                 reason="public bounded guest command preserved exact stdout", duration_ms=120)
             PROFILE.record_profile_stage(
+                "guest_timeout", "FAIL", reason="managed timeout identity did not qualify",
+                duration_ms=880)
+            PROFILE.record_profile_stage(
                 "interactive_ssh", "FAIL", reason="public interactive route timed out",
                 duration_ms=95185)
             PROFILE.record_profile_stage(
@@ -5530,6 +5732,7 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             self.assertEqual(PROFILE._mandatory_functional_failure()[0], "FAIL")
         self.assertIn("| Production VM readiness | functional | PASS | 281.707s |", rendered)
         self.assertIn("| Noninteractive guest execution | functional | PASS | 0.120s |", rendered)
+        self.assertIn("| Guest GNU timeout qualification | functional | FAIL | 0.880s |", rendered)
         self.assertIn("| Interactive SSH session | functional | FAIL | 95.185s |", rendered)
         self.assertIn("| Interactive TUI route | functional | FAIL | 45.120s |", rendered)
         self.assertIn("Functional acceptance: **FAIL**", rendered)
@@ -5537,66 +5740,227 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
     def test_noninteractive_guest_exec_requires_exact_public_stdout(self):
         instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
         observed = []
-        realistic_gnu_version = (
-            b"timeout (GNU coreutils) 9.4\n"
-            b"Copyright (C) 2023 Free Software Foundation, Inc.\n"
-            b"License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n"
-            b"This is free software: you are free to change and redistribute it.\n"
-            b"There is NO WARRANTY, to the extent permitted by law.\n\n"
-            b"Written by P\xc3\xa1draig Brady.\n")
 
-        def guest_exec_for(version_output):
-            def guest_exec(_instance, command, *, phase, timeout):
-                observed.append((command, phase, timeout))
-                if command == "LC_ALL=C /usr/bin/timeout --version":
-                    self.assertEqual(phase, "profile_guest_timeout_tool_qualification")
-                    self.assertEqual(timeout, 30)
-                    return version_output
-                match = re.fullmatch(
-                    r"printf '%s' (LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32})", command)
-                self.assertIsNotNone(match)
-                self.assertEqual(phase, "profile_guest_noninteractive_exec")
-                self.assertEqual(timeout, 30)
-                return match.group(1).encode("ascii")
-            return guest_exec
+        def guest_exec(_instance, command, *, phase, timeout):
+            observed.append((command, phase, timeout))
+            match = re.fullmatch(
+                r"printf '%s' (LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32})", command)
+            self.assertIsNotNone(match)
+            self.assertEqual(phase, "profile_guest_noninteractive_exec")
+            self.assertEqual(timeout, 30)
+            return match.group(1).encode("ascii")
 
-        with mock.patch.object(PROFILE, "profile_guest_exec",
-                               side_effect=guest_exec_for(realistic_gnu_version)):
+        report = io.StringIO()
+        with (mock.patch.object(PROFILE, "profile_guest_exec", side_effect=guest_exec),
+              contextlib.redirect_stdout(report)):
             result = PROFILE.qualify_profile_noninteractive_guest_exec(instance)
-            self.assertRegex(result.decode("ascii"), r"^LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32}$")
-        self.assertEqual(len(observed), 2)
-        observed.clear()
-
-        bad_versions = (
-            b"timeout (GNU coreutils) 9.4\n",
-            b"notice: timeout version follows\n" + realistic_gnu_version,
-            realistic_gnu_version + b"unexpected extra output\n",
-            realistic_gnu_version.replace(
-                b"timeout (GNU coreutils)", b"timeout (uutils coreutils)", 1),
-            realistic_gnu_version.replace(b"9.4\n", b"9.x\n", 1),
-            b"timeout (GNU coreutils) 9.4\r\n" + realistic_gnu_version.split(b"\n", 1)[1],
-            b"x" * (PROFILE.GNU_TIMEOUT_VERSION_OUTPUT_LIMIT + 1),
-        )
-        for version_output in bad_versions:
-            with (self.subTest(version_output=version_output[:60]),
-                  mock.patch.object(PROFILE, "profile_guest_exec",
-                                    side_effect=guest_exec_for(version_output)),
-                  self.assertRaisesRegex(
-                      RuntimeError, "explicitly provisioned GNU coreutils")):
-                PROFILE.qualify_profile_noninteractive_guest_exec(instance)
+        self.assertRegex(result.decode("ascii"), r"^LM_PROFILE_GUEST_EXECUTED_[a-f0-9]{32}$")
+        self.assertIn("profile_guest_noninteractive_exec=PASS exact_stdout=true", report.getvalue())
+        self.assertEqual(len(observed), 1)
 
         with mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"wrong"), \
-             self.assertRaisesRegex(RuntimeError, "unexpected output"):
+              self.assertRaisesRegex(RuntimeError, "unexpected output"):
             PROFILE.qualify_profile_noninteractive_guest_exec(instance)
+
+    def test_profile_guest_timeout_identity_uses_bounded_shared_gnu_contract(self):
+        version_output = (
+            b"timeout (GNU coreutils) 9.7\n"
+            b"Copyright wording may vary across supported coreutils releases.\n")
+        identity_output = (
+            b"resolved_path=/usr/bin/gnutimeout\n"
+            b"package_owner=gnu-coreutils: /usr/bin/gnutimeout\n"
+            b"package_version=9.7-1ubuntu2\nversion_output_begin\n" + version_output)
+        expected = {
+            "path": "/usr/bin/timeout", "resolved_path": "/usr/bin/gnutimeout",
+            "package": "gnu-coreutils", "package_version": "9.7-1ubuntu2",
+            "version": "9.7",
+        }
+        self.assertEqual(PROFILE._parse_profile_guest_timeout_identity(identity_output), expected)
+        self.assertEqual(PROFILE.parse_gnu_timeout_version(version_output), "9.7")
+        self.assertIsNone(PROFILE.parse_gnu_timeout_version(
+            b"notice: GNU timeout\ntimeout (GNU coreutils) 9.7\n"))
+        self.assertIsNone(PROFILE.parse_gnu_timeout_version(
+            b"timeout (uutils coreutils) 0.0\n"))
+        self.assertIsNone(PROFILE.parse_gnu_timeout_version(
+            b"x" * (PROFILE.GNU_TIMEOUT_VERSION_OUTPUT_LIMIT + 1)))
+        for bad in (
+                identity_output.replace(b"/usr/bin/gnutimeout", b"/usr/bin/timeout", 1),
+                identity_output.replace(b"gnu-coreutils: /usr/bin/gnutimeout", b"uutils: /usr/bin/timeout"),
+                identity_output.replace(b"package_version=9.7-1ubuntu2", b"package_version=unknown")):
+            self.assertIsNone(PROFILE._parse_profile_guest_timeout_identity(bad))
+
+    def test_profile_guest_timeout_qualification_keeps_live_timeout_separate_from_exec(self):
+        temporary = tempfile.TemporaryDirectory(prefix="profile-timeout-contract-")
+        self.addCleanup(temporary.cleanup)
+        instance = SimpleNamespace(
+            name="ci-profile", owner_uid=os.getuid(),
+            workspace_path=pathlib.Path(temporary.name))
+        identity_output = (
+            b"resolved_path=/usr/bin/gnutimeout\n"
+            b"package_owner=gnu-coreutils: /usr/bin/gnutimeout\n"
+            b"package_version=9.7-1ubuntu2\nversion_output_begin\n"
+            b"timeout (GNU coreutils) 9.7\nCopyright changed\n")
+        parent = {"pid": 100, "ppid": 99, "pgid": 99, "sid": 90, "starttime": 1000}
+        descendant = {"pid": 101, "ppid": 100, "pgid": 99, "sid": 90, "starttime": 1001}
+        inspection = json.dumps({
+            "records": [parent, descendant], "before": [None, None],
+            "after": [None, None], "cleanup_signals": [],
+            "record_errors": [], "anchors_removed": True,
+        }, separators=(",", ":")).encode("ascii")
+        calls = []
+
+        def guest_exec(_instance, command, *, phase, timeout):
+            calls.append((command, phase, timeout))
+            if phase == "profile_guest_timeout_behavior":
+                time.sleep(0.85)
+                raise PROFILE.ProfileGuestExecError(
+                    "public profile guest command failed (255)", route_status=255,
+                    stdout=PROFILE.GNU_TIMEOUT.FIXTURE_READY_LINE)
+            if phase == "profile_guest_timeout_behavior_inspection":
+                return inspection
+            return identity_output
+
+        with (mock.patch.object(PROFILE, "profile_guest_exec", side_effect=guest_exec),
+              mock.patch.object(PROFILE, "_profile_ssh_staging_directories", return_value=()),
+              contextlib.redirect_stdout(io.StringIO())):
+            PROFILE.qualify_profile_guest_timeout(instance)
+
+        self.assertEqual([item[1] for item in calls], [
+            "profile_guest_timeout_tool_qualification",
+            "profile_guest_timeout_behavior",
+            "profile_guest_timeout_behavior_inspection",
+        ])
+        self.assertEqual(calls[1][2], 1,
+                         "the managed public exec timeout must be the tested remote deadline")
+        command = shlex.split(calls[1][0])
+        self.assertEqual(command[:2], ["/usr/bin/python3", "-I"])
+        self.assertEqual(command[3], "timeout-parent-exits")
+        self.assertTrue(command[2].startswith("/workspace/.lm-profile-timeout-fixture-"))
+        self.assertTrue(command[4].startswith("/workspace/.lm-profile-timeout-"))
+        self.assertEqual(calls[2][2], 20)
+        self.assertEqual(shlex.split(calls[2][0])[3], "inspect-timeout")
+        self.assertEqual(list(pathlib.Path(temporary.name).iterdir()), [])
+
+    def test_profile_guest_timeout_null_and_malformed_inspection_cannot_qualify(self):
+        malformed_roots = (
+            None, [], {}, {"records": []},
+            {"records": "not-a-list"},
+        )
+        for evidence in malformed_roots:
+            with self.subTest(evidence=evidence):
+                self.assertFalse(
+                    PROFILE._profile_timeout_inspection_evidence_valid(evidence))
+
+        temporary = tempfile.TemporaryDirectory(prefix="profile-timeout-null-evidence-")
+        self.addCleanup(temporary.cleanup)
+        instance = SimpleNamespace(
+            name="ci-profile", owner_uid=os.getuid(),
+            workspace_path=pathlib.Path(temporary.name))
+        identity_output = (
+            b"resolved_path=/usr/bin/gnutimeout\n"
+            b"package_owner=gnu-coreutils: /usr/bin/gnutimeout\n"
+            b"package_version=9.7-1ubuntu2\nversion_output_begin\n"
+            b"timeout (GNU coreutils) 9.7\n")
+        calls = []
+
+        def guest_exec(_instance, command, *, phase, timeout):
+            calls.append((command, phase, timeout))
+            if phase == "profile_guest_timeout_tool_qualification":
+                return identity_output
+            if phase == "profile_guest_timeout_behavior":
+                time.sleep(0.85)
+                raise PROFILE.ProfileGuestExecError(
+                    "public profile guest command failed (255)", route_status=255,
+                    stdout=PROFILE.GNU_TIMEOUT.FIXTURE_READY_LINE)
+            return b"null\n"
+
+        report = io.StringIO()
+        with (mock.patch.object(PROFILE, "profile_guest_exec", side_effect=guest_exec),
+              mock.patch.object(PROFILE, "_profile_ssh_staging_directories", return_value=()),
+              contextlib.redirect_stdout(report),
+              self.assertRaisesRegex(
+                  RuntimeError, "process evidence is malformed or incomplete")):
+            PROFILE.qualify_profile_guest_timeout(instance)
+
+        self.assertEqual([call[1] for call in calls], [
+            "profile_guest_timeout_tool_qualification",
+            "profile_guest_timeout_behavior",
+            "profile_guest_timeout_behavior_inspection",
+        ])
+        self.assertNotIn("profile_guest_timeout_behavior=PASS", report.getvalue())
+        self.assertEqual(list(pathlib.Path(temporary.name).iterdir()), [])
+
+    def test_profile_guest_timeout_checks_credentials_even_if_remote_inspection_fails(self):
+        temporary = tempfile.TemporaryDirectory(prefix="profile-timeout-failure-")
+        self.addCleanup(temporary.cleanup)
+        instance = SimpleNamespace(
+            name="ci-profile", owner_uid=os.getuid(),
+            workspace_path=pathlib.Path(temporary.name))
+        identity_output = (
+            b"resolved_path=/usr/bin/gnutimeout\n"
+            b"package_owner=gnu-coreutils: /usr/bin/gnutimeout\n"
+            b"package_version=9.7-1ubuntu2\nversion_output_begin\n"
+            b"timeout (GNU coreutils) 9.7\n")
+        phases = []
+
+        def guest_exec(_instance, command, *, phase, timeout):
+            phases.append((phase, command, timeout))
+            if phase == "profile_guest_timeout_tool_qualification":
+                return identity_output
+            if phase == "profile_guest_timeout_behavior":
+                time.sleep(0.85)
+                raise PROFILE.ProfileGuestExecError(
+                    "remote timeout disconnected the SSH command", route_status=255,
+                    stdout=PROFILE.GNU_TIMEOUT.FIXTURE_READY_LINE)
+            raise RuntimeError("injected guest inspection failure")
+
+        with (mock.patch.object(PROFILE, "profile_guest_exec", side_effect=guest_exec),
+              mock.patch.object(PROFILE, "_profile_ssh_staging_directories",
+                                side_effect=[(), ()]) as credentials,
+              contextlib.redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(RuntimeError, "remote timeout identity inspection failed")):
+            PROFILE.qualify_profile_guest_timeout(instance)
+
+        self.assertEqual(credentials.call_count, 2,
+                         "credential cleanup must run even after guest inspection fails")
+        self.assertEqual([item[0] for item in phases], [
+            "profile_guest_timeout_tool_qualification",
+            "profile_guest_timeout_behavior",
+            "profile_guest_timeout_behavior_inspection",
+        ])
+        self.assertEqual(phases[1][2], 1)
+        self.assertEqual(list(pathlib.Path(temporary.name).iterdir()), [])
+
+    def test_profile_guest_exec_classifies_public_transport_deadline_separately(self):
+        instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
+        command_result = subprocess.CompletedProcess(
+            ["lab"], 124, stdout=b"", stderr=b"guest command timed out after 1 seconds\n")
+        with mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                               return_value=command_result) as run_process:
+            with self.assertRaises(PROFILE.ProfileGuestExecError) as raised:
+                PROFILE._public_profile_guest_exec(instance, "true", timeout=1)
+        self.assertEqual(raised.exception.route_status, 124)
+        self.assertTrue(raised.exception.local_transport_deadline)
+        self.assertEqual(run_process.call_args.args[0], [
+            str(PROFILE.REPO / "lab"), "vm", "profile", "exec", "ci-profile",
+            "--timeout", "1", "--", "/bin/bash", "-lc", "true",
+        ])
+
+        command_result.returncode = 255
+        command_result.stderr = b""
+        with mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                               return_value=command_result):
+            with self.assertRaises(PROFILE.ProfileGuestExecError) as raised:
+                PROFILE._public_profile_guest_exec(instance, "true", timeout=1)
+        self.assertEqual(raised.exception.route_status, 255)
+        self.assertFalse(raised.exception.local_transport_deadline)
 
     def test_bounded_noninteractive_exec_over_real_openssh(self):
         """Exercise quoting, streams, stdin, status, timeout, and cleanup via sshd."""
         if os.getuid() == 0 or os.geteuid() == 0:
             self.skipTest("run the local OpenSSH exec regression as an unprivileged user")
-        if os.getuid() != 0 and __import__("pwd").getpwuid(os.getuid()).pw_name != "mester":
-            self.skipTest("the production SSH builder intentionally targets the fixed mester guest")
         if not pathlib.Path("/usr/bin/ssh").is_file():
-            self.skipTest("the fixed OpenSSH client path is unavailable")
+            self.fail("required profile OpenSSH regression lacks /usr/bin/ssh")
 
         contract_spec = importlib.util.spec_from_file_location(
             "profile_exec_openssh_fixture", ROOT / "tests/ci-kvm-contract.test.py")
@@ -5618,9 +5982,18 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             try:
                 ssh_fixture.setUpClass()
             except unittest.SkipTest as error:
-                self.skipTest(str(error))
+                self.fail(f"required local OpenSSH fixture prerequisites are unavailable: {error}")
             with tempfile.TemporaryDirectory(prefix="profile-exec-openssh-") as raw:
                 root = pathlib.Path(raw)
+                private_timeout = GNU_TIMEOUT_PACKAGE.extract_verified_timeout(
+                    root / "verified-gnu-coreutils")
+                original_guest_ssh_argv = system_vm.guest_ssh_argv
+
+                def local_fixture_ssh_argv(**kwargs):
+                    argv = original_guest_ssh_argv(**kwargs)
+                    argv[-1] = f"{ssh_fixture.username}@127.0.0.1"
+                    return argv
+
                 runtime = root / "runtime"
                 runtime.mkdir(mode=0o700)
                 runtime.chmod(0o700)
@@ -5638,14 +6011,20 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                             os.dup2(input_file.fileno(), 0)
                             os.dup2(stdout_file.fileno(), 1)
                             os.dup2(stderr_file.fileno(), 2)
-                            status = system_vm.run_guest_command(
-                                command, timeout_seconds=timeout,
-                                ssh_port=ssh_fixture.port,
-                                identity_file=ssh_fixture.client_key,
-                                known_hosts=ssh_fixture.known_hosts,
-                                expected_identity_uid=os.getuid(),
-                                runtime_directory=runtime,
-                                expected_runtime_uid=os.getuid())
+                            with mock.patch.object(
+                                    system_vm, "GUEST_TIMEOUT_BINARY",
+                                    str(private_timeout)), \
+                                    mock.patch.object(
+                                        system_vm, "guest_ssh_argv",
+                                        side_effect=local_fixture_ssh_argv):
+                                status = system_vm.run_guest_command(
+                                    command, timeout_seconds=timeout,
+                                    ssh_port=ssh_fixture.port,
+                                    identity_file=ssh_fixture.client_key,
+                                    known_hosts=ssh_fixture.known_hosts,
+                                    expected_identity_uid=os.getuid(),
+                                    runtime_directory=runtime,
+                                    expected_runtime_uid=os.getuid())
                         finally:
                             for target, source in zip((0, 1, 2), saved):
                                 os.dup2(source, target)
@@ -5659,6 +6038,12 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                     return invoke_command(
                         ["/usr/bin/python3", "-I", str(guest_fixture), *arguments],
                         stdin=stdin, timeout=timeout)
+
+                def invoke_timeout_fixture(mode: str, record: pathlib.Path,
+                                           *, timeout: int = 1):
+                    return invoke_command(
+                        list(PROFILE.GNU_TIMEOUT.behavior_fixture_argv(
+                            guest_fixture, mode, record)), timeout=timeout)
 
                 injection_marker = root / "shell-injection-marker"
                 expected_argv = [
@@ -5699,8 +6084,8 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
 
                 remote_child_record = root / "remote-timeout-child.json"
                 timeout_started = time.monotonic()
-                status, _stdout, stderr = invoke(
-                    ["timeout-resistant", str(remote_child_record)], timeout=1)
+                status, _stdout, stderr = invoke_timeout_fixture(
+                    "timeout-resistant", remote_child_record, timeout=1)
                 # Immediate group KILL is abrupt: the remote shell/timeout can
                 # disappear before OpenSSH receives an exit-status packet.
                 self.assertEqual(status, 255, stderr.decode("utf-8", "replace"))
@@ -5715,8 +6100,8 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
 
                 parent_record_path = root / "remote-timeout-parent.json"
                 timeout_started = time.monotonic()
-                status, _stdout, stderr = invoke(
-                    ["timeout-parent-exits", str(parent_record_path)], timeout=1)
+                status, _stdout, stderr = invoke_timeout_fixture(
+                    "timeout-parent-exits", parent_record_path, timeout=1)
                 self.assertEqual(status, 255, stderr.decode("utf-8", "replace"))
                 self.assertLess(time.monotonic() - timeout_started, 8.0,
                                 "hard remote cleanup must remain within transport grace")
@@ -5745,7 +6130,7 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                     ["/usr/bin/python3", "-I", str(runner),
                      str(ROOT / "lib/vm/system-vm.py"), str(guest_fixture),
                      str(cancel_record), str(ssh_fixture.port), str(ssh_fixture.client_key),
-                     str(ssh_fixture.known_hosts), str(cancel_runtime)],
+                     str(ssh_fixture.known_hosts), str(cancel_runtime), str(private_timeout)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     close_fds=True)
                 local_ssh_pids = []
@@ -5799,7 +6184,7 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                 # exercises the installed account's normal login shell.
                 interactive_root = root / "interactive"
                 interactive_root.mkdir(mode=0o700)
-                ssh_argv = system_vm.guest_ssh_argv(
+                ssh_argv = local_fixture_ssh_argv(
                     ssh_port=ssh_fixture.port,
                     identity_file=ssh_fixture.client_key,
                     known_hosts=ssh_fixture.known_hosts,

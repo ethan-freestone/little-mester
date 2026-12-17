@@ -52,6 +52,7 @@ HOST_INSTALLATION_DEPENDENCIES = (
     "lib/vm/parent-metrics-collect.py",
     "lib/vm/guest-opencode-preferences.py",
     "lib/vm/system-acceptance.py",
+    "lib/vm/tui-acceptance.py",
     "lib/vm/host-dependencies.py",
     "lib/vm/guest-bootstrap.py",
     "lib/vm/host-metrics-contract.py",

@@ -744,9 +744,11 @@ class RuntimeInventoryTests(unittest.TestCase):
             manifest = json.loads(path.read_bytes())
             manifest["files"] = [row for row in manifest["files"]
                                  if row["path"] not in {
-                                     "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"}]
+                                     "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py",
+                                     "lib/vm/tui-acceptance.py"}]
             (tree / "lib/vm/runtime-root.py").unlink()
             (tree / "lib/vm/vm-code-lock.py").unlink()
+            (tree / "lib/vm/tui-acceptance.py").unlink()
             payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True) + "\n").encode("ascii")
             path.chmod(0o644)
@@ -770,8 +772,31 @@ class RuntimeInventoryTests(unittest.TestCase):
             path = tree / "manifest.json"
             manifest = json.loads(path.read_bytes())
             manifest["files"] = [row for row in manifest["files"]
-                                 if row["path"] != "lib/vm/vm-code-lock.py"]
+                                 if row["path"] not in {
+                                     "lib/vm/vm-code-lock.py", "lib/vm/tui-acceptance.py"}]
             (tree / "lib/vm/vm-code-lock.py").unlink()
+            (tree / "lib/vm/tui-acceptance.py").unlink()
+            payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True) + "\n").encode("ascii")
+            path.chmod(0o644)
+            path.write_bytes(payload)
+            path.chmod(0o444)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), hashlib.sha256(payload).hexdigest())
+
+    def test_runtime_without_tui_acceptance_helper_keeps_its_exact_manifest(self):
+        sha = "d" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-legacy-tui-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, _digest = self.make_runtime(runtime_root, sha)
+            path = tree / "manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["files"] = [row for row in manifest["files"]
+                                 if row["path"] != "lib/vm/tui-acceptance.py"]
+            (tree / "lib/vm/tui-acceptance.py").unlink()
             payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True) + "\n").encode("ascii")
             path.chmod(0o644)

@@ -80,10 +80,12 @@ identical on Ubuntu, Debian, Arch and CachyOS; the prerequisite adapter maps
 only those four validated distribution IDs. Missing trust enrollment or a
 missing/incompatible helper is reported as a bootstrap prerequisite, not a
 checkout-based `sudo` fallback.
-The narrowly anchored profile SSH/TUI sudoers argument rule requires sudo
-1.9.10 or newer (the release that added sudoers regular-expression matching);
-the signed control installer checks this version before installing or updating
-the helper and refuses rather than widening authorization on older sudo.
+The signed sudoers policy authorizes only the fixed owner protocol and the two
+operation-specific interactive routes (`interactive ssh *` and
+`interactive tui *`). These rules use ordinary sudoers argument matching; no
+sudo version or regular-expression feature is required. The helper strictly
+validates the route, profile name, and request before dispatch, and refuses
+anything outside those operations.
 
 `./lab vm bootstrap [--recover]` is the explicit administrator-authorized
 first-time/recovery setup; `./lab vm control update [--recover]` is the
@@ -113,7 +115,7 @@ service wrapper use no-follow opens and validate identities on every
 acquisition; no service account can replace a lock file.
 Enrollment is one owner UID per host, recorded in root-owned
 `/etc/little-mester-vm/control-owner.json` and added to
-`lm-vm-profile-control`; the helper verifies both that record and effective
+`lm-vm-control`; the helper verifies both that record and effective
 group membership. A new login is required after group membership changes.
 
 Every ordinary owner helper request acquires a shared
@@ -366,10 +368,13 @@ Candidate code remains data throughout installation;
 later lifecycle execution is only from the verified pinned tree under its
 profile service identity.
 
-The owner-facing helper is invoked only as the literal sudoers command
+The fixed owner protocol invokes
 `/usr/libexec/little-mester-vm/profile-control` with **no arguments** by members
-of `lm-vm-profile-control`; the installed sudoers rule grants no shell, wildcard, `SETENV`
-or environment preservation. The helper also has a separate fixed internal
+of `lm-vm-control`; the two interactive routes pass only the operation-specific
+`interactive ssh <profile>` or `interactive tui <profile>` arguments. The
+installed sudoers rules contain wildcards only in those two route-specific
+argument positions; strict helper validation rejects other arguments. No rule
+grants a shell, `SETENV`, or environment preservation. The helper also has a separate fixed internal
 systemd-only `singleton-start-guard` mode named literally in the artifact-owned
 drop-in, plus a fixed `profile-unit-stop` mode named by generated profile units;
 neither is available through the sudoers rule or owner request schema.
@@ -1272,6 +1277,18 @@ bounded newline-terminated JSON request followed by raw stdin bytes; it reads
 only the request line, so stdin is not command framing or part of the
 privileged request.
 
+Managed guest provisioning selects `/usr/bin/timeout` as the package-owned GNU
+coreutils executable; the Resolute path resolves to `/usr/bin/gnutimeout` from
+`gnu-coreutils`. Acceptance checks the resolved path, package owner/version and
+bounded GNU version identity line, not incidental copyright/license banner
+wording. The shared local OpenSSH regression uses a privately extracted,
+integrity-pinned GNU binary rather than the host's `timeout`. It verifies normal
+exit statuses, remote timeout and same-process-group descendant cleanup,
+PID/start-time identity checks, SSH reaping, staged-credential cleanup, and the
+distinction between remote timeout and the local transport deadline. Hosted
+profile qualification checks the actual managed guest binary and remote timeout
+behavior independently of the ordinary guest-exec marker.
+
 Interactive-shell qualification uses the public strict host-key-pinned SSH
 route. The fixed helper consumes the bounded authorization request before
 opening the controlling TTY, drops privileges, and passes that TTY descriptor
@@ -1296,6 +1313,13 @@ Before named profiles receive final owner acceptance, extend the existing owner
 acceptance workflow to exercise the equivalent production-installed profile
 paths and shared acceptance contracts; a separate profile-only probe is not a
 substitute for that workflow.
+
+The singleton/default and named-profile TUI checks share
+`lib/vm/tui-acceptance.py`: both wait for the rendered `Ask anything` prompt,
+send Ctrl+C only after readiness, wait for the unique `Close Little Mester?`
+dialog, send `q`, and require a clean exit. Launch commands and validated
+environments remain route-specific. The check retains no raw terminal transcript,
+uses bounded output and cleanup, and never submits a prompt or makes a model call.
 
 #### CI lane source comparison and deferred consolidation (2026-12)
 
@@ -1326,7 +1350,13 @@ jobs. This is a source comparison, not evidence that any hosted lane passed:
   path enabled. It tests the signed named-profile install and sparse overlay,
   the standalone workspace-unit gate, public profile boot/SSH/workspace/network/
   metrics/TUI paths, forced-stop recovery, and a concurrently running same-SHA
-  peer with cross-profile isolation and independent shutdown.
+  peer with cross-profile isolation and independent shutdown. Before workspace
+  service startup or QEMU boot, it also checks the installed restricted-caller
+  sudo policy; native `visudo` parsing remains in the Python contract suite.
+
+There is no standalone `profile-sudo-policy` CI job or `needs:` dependency:
+the parser regression runs with the VM Python suite, and the actual installed
+policy is qualified on the profile integration runner that consumes it.
 
 There is real implementation reuse, but not one interchangeable acceptance
 contract. The fixed singleton/default acceptance job does **not** invoke
