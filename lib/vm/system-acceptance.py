@@ -126,6 +126,7 @@ try:
     count=os.write(marker_fd,view); require(count>0,"short_marker_write"); view=view[count:]
    os.fsync(marker_fd)
   finally: os.close(marker_fd)
+  os.fsync(state_fd)
  elif action in ("verify","remove"):
   marker_fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=state_fd)
   try:

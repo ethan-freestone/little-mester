@@ -3179,24 +3179,141 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
             denied = root / "workspace-denied"
             for path in (workspace_a, workspace_b, denied):
                 path.mkdir(mode=0o700)
+            owner_uid = os.getuid()
+            owner_gid = PROFILE.pwd.getpwuid(owner_uid).pw_gid
+            disk_path = root / "profile-disk.qcow2"
+            disk_fd = os.open(disk_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.fchown(disk_fd, owner_uid, owner_gid)
+                os.fchmod(disk_fd, 0o600)
+            finally:
+                os.close(disk_fd)
+            disk_info = os.lstat(disk_path)
+            disk_identity = (disk_info.st_dev, disk_info.st_ino,
+                             disk_info.st_uid, disk_info.st_gid,
+                             stat.S_IMODE(disk_info.st_mode))
             old_token = "workspace-a-token"
-            (workspace_a / ".profile-host-fixture").write_text(old_token, encoding="ascii")
+            workspace_b_token = "workspace-b-token"
+            persistence_token = "c" * 32
+            disk_marker = ".lm-system-accept-" + "d" * 32
+            disk_value = "disk-value"
             primary = SimpleNamespace(
-                name="ci-profile", owner_uid=1000, runtime_sha=sha,
+                name="ci-profile", owner_uid=owner_uid, runtime_sha=sha,
                 vm_unit="ci-profile.service", proxy_unit="ci-profile-proxy.service",
                 workspace_unit="ci-profile-workspace.service",
-                metrics_unit="ci-profile-metrics.service", workspace_path=workspace_a)
+                metrics_unit="ci-profile-metrics.service", workspace_path=workspace_a,
+                disk=disk_path, vm_uid=owner_uid, vm_gid=owner_gid)
             peer = SimpleNamespace(
-                name="ci-profile-peer", owner_uid=1000, runtime_sha=sha,
+                name="ci-profile-peer", owner_uid=owner_uid, runtime_sha=sha,
                 vm_unit="ci-profile-peer.service", proxy_unit="ci-profile-peer-proxy.service",
                 workspace_unit="ci-profile-peer-workspace.service",
                 metrics_unit="ci-profile-peer-metrics.service", workspace_path=root / "peer")
             states = {unit: {"ActiveState": "active", "MainPID": str(100 + index)}
                       for index, unit in enumerate((
-                          primary.vm_unit, primary.proxy_unit, primary.workspace_unit,
-                          primary.metrics_unit, peer.vm_unit, peer.proxy_unit,
-                          peer.workspace_unit, peer.metrics_unit))}
+                           primary.vm_unit, primary.proxy_unit, primary.workspace_unit,
+                           primary.metrics_unit, peer.vm_unit, peer.proxy_unit,
+                           peer.workspace_unit, peer.metrics_unit))}
             assigned = {"path": workspace_a}
+            mapping_path = (pathlib.Path("/etc/little-mester-vm/profiles")
+                            / PROFILE.PROFILE_NAME / "profile.json")
+            mapping_identity = {"device": 1, "inode": 2}
+            mapping_bytes = b"unchanged-mapping"
+            initial_states = {unit: dict(value) for unit, value in states.items()}
+            refusal_observations = []
+            mapping_identity_reads = []
+            mapping_byte_reads = []
+            mapping_identity_values = []
+            mapping_byte_values = []
+            disk_identity_reads = []
+            loaded_paths = []
+            service_checks = []
+            no_sync_calls = []
+            guest_file_phases = []
+            immediate_coherence_paths = []
+            sentinel_identities = []
+            workspace_exec_phases = []
+            guest_directory_phases = []
+            public_guest_phases = []
+            disk_marker_state = {"present": True, "value": disk_value}
+            disk_marker_events = []
+            reassigned_workspace_b_entries = []
+
+            coherence_fixture = ".profile-coherence-fixture"
+            guest_fixture = ".profile-guest-fixture"
+            persistence_fixture = ".profile-persistence-fixture"
+            sentinel_fixture = PROFILE.PROFILE_REASSIGNMENT_SENTINEL
+            guest_file_by_phase = {
+                "profile_guest_workspace_identity_baseline": coherence_fixture,
+                "profile_workspace_host_append_guest_read": coherence_fixture,
+                "profile_workspace_guest_append_readback": coherence_fixture,
+                "profile_workspace_host_metadata_guest_stat": coherence_fixture,
+                "profile_workspace_guest_metadata_stat": coherence_fixture,
+                "profile_workspace_host_create_guest_stat": ".profile-coherence-host-created",
+                "profile_workspace_guest_create_readback": ".profile-coherence-guest-created",
+                "profile_workspace_host_rename_guest_stat": ".profile-coherence-host-renamed",
+                "profile_workspace_guest_rename_readback": ".profile-coherence-guest-renamed",
+                "profile_workspace_reassignment_sentinel_initial": sentinel_fixture,
+                "profile_workspace_reassignment_sentinel_refusal": sentinel_fixture,
+                "profile_workspace_persistence_pre_restart_readback": persistence_fixture,
+                "profile_guest_workspace_readback": guest_fixture,
+            }
+            guest_directory_phases_expected = {
+                "profile_workspace_host_create_guest_readdir",
+                "profile_workspace_host_rename_guest_readdir",
+                "profile_workspace_guest_rename_readback",
+                "profile_workspace_guest_unlink_readback",
+                "profile_workspace_host_unlink_guest_readdir",
+            }
+            exec_fixture_by_phase = {
+                "profile_guest_workspace_write": (guest_fixture,),
+                "profile_workspace_guest_append": (coherence_fixture,),
+                "profile_workspace_guest_metadata": (coherence_fixture,),
+                "profile_workspace_guest_create": (".profile-coherence-guest-created",),
+                "profile_workspace_guest_rename": (
+                    ".profile-coherence-guest-created",
+                    ".profile-coherence-guest-renamed"),
+                "profile_workspace_guest_unlink": (".profile-coherence-guest-renamed",),
+                "profile_workspace_persistence_create": (persistence_fixture,),
+            }
+            coherence_tokens = {workspace_a: old_token, workspace_b: workspace_b_token}
+
+            def write_fixture(workspace, leaf, payload, *, sync=False):
+                safe_leaf = PROFILE.profile_workspace_fixture_name(leaf)
+                self.assertLessEqual(len(payload), PROFILE.PROFILE_WORKSPACE_EVIDENCE_LIMIT)
+                path = workspace / safe_leaf
+                self.assertEqual(path.parent, workspace)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.fchown(fd, -1, owner_gid)
+                    os.fchmod(fd, 0o600)
+                    view = memoryview(payload)
+                    while view:
+                        count = os.write(fd, view)
+                        self.assertGreater(count, 0)
+                        view = view[count:]
+                    if sync:
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+                return path
+
+            def append_fixture(workspace, leaf, payload):
+                safe_leaf = PROFILE.profile_workspace_fixture_name(leaf)
+                self.assertLessEqual(len(payload), PROFILE.PROFILE_WORKSPACE_EVIDENCE_LIMIT)
+                path = workspace / safe_leaf
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    info = os.fstat(fd)
+                    self.assertTrue(stat.S_ISREG(info.st_mode))
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                    view = memoryview(payload)
+                    while view:
+                        count = os.write(fd, view)
+                        self.assertGreater(count, 0)
+                        view = view[count:]
+                finally:
+                    os.close(fd)
 
             def switch_command(argv, **_kwargs):
                 operation = argv[3]
@@ -3204,7 +3321,19 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                 if name == primary.name and operation == "up" and "--dir" in argv:
                     requested = pathlib.Path(argv[argv.index("--dir") + 1])
                     if requested == denied:
+                        refusal_observations.append({
+                            "assigned": assigned["path"],
+                            "states": {unit: dict(value) for unit, value in states.items()},
+                            "denied_entries": list(denied.iterdir()),
+                            "denied_identity": PROFILE.profile_workspace_directory_identity(
+                                denied, owner_uid),
+                            "peer": {unit: dict(states[unit]) for unit in (
+                                peer.vm_unit, peer.proxy_unit,
+                                peer.workspace_unit, peer.metrics_unit)},
+                        })
                         return subprocess.CompletedProcess(argv, 3, "", "active refusal")
+                    if requested == workspace_b:
+                        reassigned_workspace_b_entries.append(list(workspace_b.iterdir()))
                     assigned["path"] = requested
                 if name == primary.name:
                     active = operation == "up"
@@ -3215,49 +3344,313 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
                                         {"ActiveState": "inactive", "MainPID": "0"})
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
-            def load_instance(name, owner_uid, runtime_sha):
+            def load_instance(name, owner, runtime_sha):
                 current = primary if name == primary.name else peer
                 loaded = SimpleNamespace(**vars(current))
                 if name == primary.name:
                     loaded.workspace_path = assigned["path"]
+                    loaded_paths.append(loaded.workspace_path)
                 return ({"workspace": {"path": str(loaded.workspace_path)},
                          "runtime": {"sha": runtime_sha}}, loaded)
 
-            def write_workspace_fixture(instance, workspace, expected):
-                host_input = workspace / ".profile-host-fixture"
-                host_input.write_text(expected, encoding="ascii")
-                guest_output = workspace / ".profile-guest-fixture"
-                guest_output.write_text("guest-workspace-" + expected, encoding="ascii")
-                return guest_output
+            def protected_path_lstat(path):
+                if path == disk_path:
+                    info = os.lstat(disk_path)
+                    observed = (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                                stat.S_IMODE(info.st_mode))
+                    disk_identity_reads.append(observed)
+                    return {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "mode": info.st_mode, "uid": info.st_uid, "gid": info.st_gid,
+                        "nlink": info.st_nlink,
+                    }
+                self.assertEqual(path, mapping_path)
+                mapping_identity_reads.append(path)
+                mapping_identity_values.append(dict(mapping_identity))
+                return dict(mapping_identity)
 
+            def protected_file_bytes(path, *, limit):
+                self.assertEqual(path, mapping_path)
+                self.assertEqual(limit, 1024 * 1024)
+                mapping_byte_reads.append(path)
+                mapping_byte_values.append(mapping_bytes)
+                return mapping_bytes
+
+            def guest_file_evidence(current, leaf, *, phase):
+                self.assertIn(phase, guest_file_by_phase)
+                expected_leaf = guest_file_by_phase[phase]
+                self.assertEqual(leaf, expected_leaf,
+                                 f"unexpected fixture for guest evidence phase {phase}")
+                self.assertEqual(current.workspace_path, assigned["path"])
+                guest_file_phases.append((current.workspace_path, leaf, phase))
+                # The verifier passes host_file.name to this first cross-view read;
+                # record the actual immediate path selected by verify_profile_workspace.
+                if phase == "profile_workspace_host_append_guest_read":
+                    immediate_coherence_paths.append(current.workspace_path / leaf)
+                host = PROFILE.profile_workspace_host_file_evidence(
+                    current.workspace_path / leaf)
+                if phase in (
+                        "profile_workspace_reassignment_sentinel_initial",
+                        "profile_workspace_reassignment_sentinel_refusal"):
+                    sentinel_identities.append((
+                        phase, (host["device"], host["inode"]),
+                        base64.b64decode(host["content_b64"], validate=True)))
+                return {
+                    **host, "device": host["device"] + 1_000_000_000,
+                    "inode": host["inode"] + 1_000_000_000,
+                    "uid": 1000, "gid": 1000, "guest_open_elapsed_ns": 1,
+                }
+
+            def guest_directory_evidence(current, *, phase):
+                self.assertIn(phase, guest_directory_phases_expected)
+                self.assertEqual(current.workspace_path, assigned["path"])
+                guest_directory_phases.append((current.workspace_path, phase))
+                return PROFILE.profile_workspace_host_directory_evidence(
+                    current.workspace_path)
+
+            def workspace_exec(current, command, *, phase):
+                self.assertLessEqual(len(command.encode("utf-8")),
+                                     PROFILE.PROFILE_GUEST_EXEC_COMMAND_LIMIT)
+                self.assertIn(phase, exec_fixture_by_phase)
+                expected_leaves = exec_fixture_by_phase[phase]
+                for leaf in expected_leaves:
+                    self.assertEqual(PROFILE.profile_workspace_fixture_name(leaf), leaf)
+                workspace = current.workspace_path
+                self.assertEqual(workspace, assigned["path"])
+                workspace_exec_phases.append((workspace, phase, expected_leaves))
+
+                if phase == "profile_guest_workspace_write":
+                    token = coherence_tokens[workspace]
+                    write_fixture(workspace, guest_fixture,
+                                  ("guest-workspace-" + token).encode("ascii"))
+                elif phase == "profile_workspace_guest_append":
+                    token = coherence_tokens[workspace]
+                    append_fixture(workspace, coherence_fixture,
+                                   ("-guest-" + token).encode("ascii"))
+                elif phase == "profile_workspace_guest_metadata":
+                    path = workspace / coherence_fixture
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        info = os.fstat(fd)
+                        self.assertTrue(stat.S_ISREG(info.st_mode))
+                        self.assertEqual(stat.S_IMODE(info.st_mode), 0o640)
+                        os.fchmod(fd, 0o600)
+                        guest_timestamp = 1_710_000_000_987_654_321
+                        os.utime(fd, ns=(guest_timestamp, guest_timestamp))
+                    finally:
+                        os.close(fd)
+                elif phase == "profile_workspace_guest_create":
+                    write_fixture(workspace, expected_leaves[0], b"guest-entry")
+                elif phase == "profile_workspace_guest_rename":
+                    source, target = expected_leaves
+                    os.rename(workspace / source, workspace / target)
+                elif phase == "profile_workspace_guest_unlink":
+                    (workspace / expected_leaves[0]).unlink()
+                elif phase == "profile_workspace_persistence_create":
+                    write_fixture(
+                        workspace, persistence_fixture,
+                        ("guest-workspace-" + persistence_token).encode("ascii"), sync=True)
+                else:
+                    self.fail(f"unhandled guest workspace phase: {phase}")
+                return b""
+
+            def verify_workspace_service(current, owner, workspace, *, allow_proc_inconclusive):
+                self.assertEqual(current.workspace_path, workspace)
+                self.assertEqual(owner, current.owner_uid)
+                self.assertTrue(allow_proc_inconclusive)
+                service_checks.append(workspace)
+                return {"unit": {"ActiveState": "active"}}
+
+            def public_guest_exec(current, command, *, phase, timeout=45):
+                self.assertLessEqual(timeout, 45)
+                public_guest_phases.append((current.workspace_path, phase, command))
+                self.assertEqual(current.workspace_path, workspace_b)
+                if phase in (
+                        "profile_guest_workspace_reassignment_export_absence",
+                        "profile_guest_workspace_reassignment_retained_export_absence"):
+                    self.assertEqual(
+                        command, PROFILE.profile_workspace_export_absence_command(
+                            PROFILE.PROFILE_REASSIGNMENT_SENTINEL))
+                    self.assertFalse((workspace_b / PROFILE.PROFILE_REASSIGNMENT_SENTINEL).exists())
+                elif phase in (
+                        "profile_guest_persistence_reassignment_verify",
+                        "profile_guest_persistence_retained_verify"):
+                    self.assertEqual(command,
+                                     PROFILE.SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                                         "verify", disk_marker, disk_value))
+                    self.assertTrue(disk_marker_state["present"])
+                    self.assertEqual(disk_marker_state["value"], disk_value)
+                    disk_marker_events.append((phase, "verified"))
+                elif phase == "profile_guest_persistence_retained_remove":
+                    self.assertEqual(command,
+                                     PROFILE.SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                                         "remove", disk_marker, disk_value))
+                    self.assertTrue(disk_marker_state["present"])
+                    disk_marker_state["present"] = False
+                    disk_marker_events.append((phase, "removed"))
+                else:
+                    self.fail(f"unexpected public guest phase: {phase}")
+                return b""
+
+            # The shared two-direction no-fsync probe has its own adapter regression;
+            # this lifecycle test isolates the mutating coherence path rather than
+            # coupling in random no-sync fixtures.
+            def skip_established_no_sync_probe(current, workspace):
+                self.assertIn(workspace, (workspace_a, workspace_b))
+                self.assertEqual(current.workspace_path, workspace)
+                no_sync_calls.append(workspace)
+
+            env = {"PATH": "/usr/bin"}
+            output = io.StringIO()
             with (mock.patch.object(PROFILE, "run", side_effect=switch_command) as run,
                   mock.patch.object(PROFILE, "load_qualification_instance",
                                     side_effect=load_instance),
                   mock.patch.object(PROFILE.SINGLETON_CI, "service_state",
                                     side_effect=lambda unit: dict(states[unit])),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                    side_effect=protected_path_lstat),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                    side_effect=protected_file_bytes),
+                  mock.patch.object(PROFILE, "profile_workspace_guest_file_evidence",
+                                    side_effect=guest_file_evidence),
+                  mock.patch.object(PROFILE, "profile_workspace_guest_directory_evidence",
+                                    side_effect=guest_directory_evidence),
+                  mock.patch.object(PROFILE, "profile_workspace_exec",
+                                    side_effect=workspace_exec),
+                  mock.patch.object(PROFILE, "verify_profile_workspace_no_sync",
+                                    side_effect=skip_established_no_sync_probe),
                   mock.patch.object(PROFILE, "verify_profile_workspace_service",
-                                    return_value={"unit": {"ActiveState": "active"}}),
-                  mock.patch.object(PROFILE, "verify_profile_workspace",
-                                    side_effect=write_workspace_fixture),
-                  mock.patch.object(PROFILE, "verify_profile_workspace_readback") as readback,
-                  mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"") as guest_ssh,
-                  mock.patch.object(
-                      PROFILE.SYSTEM_ACCEPTANCE, "_guest_persistence_marker_command",
-                      side_effect=lambda operation, *_args:
-                      f"{operation} persistent guest disk marker")):
+                                    side_effect=verify_workspace_service),
+                  mock.patch.object(PROFILE, "profile_guest_exec",
+                                    side_effect=public_guest_exec),
+                  contextlib.redirect_stdout(output)):
+                # These are production calls: the coherence fixture is mutated by the
+                # real immediate probe before the real public reassignment lifecycle.
+                workspace_a_guest_file = PROFILE.verify_profile_workspace(
+                    primary, workspace_a, old_token)
+                persistence_path = PROFILE.create_profile_workspace_persistence_marker(
+                    primary, workspace_a, persistence_token)
                 result = PROFILE.qualify_public_workspace_reassignment(
                     primary, peer, workspace_a, workspace_b, denied, old_token,
-                    "disk-marker", "disk-value", {"PATH": "/usr/bin"})
+                    disk_marker, disk_value, env)
+
+            expected_a_coherence = (
+                old_token + "-host-" + old_token + "-guest-" + old_token).encode("ascii")
+            expected_b_coherence = (
+                workspace_b_token + "-host-" + workspace_b_token
+                + "-guest-" + workspace_b_token).encode("ascii")
+            self.assertEqual(workspace_a_guest_file, workspace_a / guest_fixture)
+            self.assertEqual(workspace_a_guest_file.read_bytes(),
+                             ("guest-workspace-" + old_token).encode("ascii"))
+            self.assertEqual((workspace_a / coherence_fixture).read_bytes(),
+                             expected_a_coherence)
+            self.assertEqual((workspace_b / coherence_fixture).read_bytes(),
+                             expected_b_coherence)
+            self.assertEqual((workspace_b / guest_fixture).read_bytes(),
+                             ("guest-workspace-" + workspace_b_token).encode("ascii"))
+            self.assertEqual(persistence_path, workspace_a / persistence_fixture)
+            self.assertEqual(persistence_path.read_bytes(),
+                             ("guest-workspace-" + persistence_token).encode("ascii"))
+
+            # This is observed in the real coherence probe's first post-append guest
+            # read, whose filename is taken from verify_profile_workspace's host path.
+            self.assertEqual(immediate_coherence_paths, [
+                workspace_a / coherence_fixture, workspace_b / coherence_fixture])
+            self.assertEqual([path.name for path in immediate_coherence_paths], [
+                ".profile-coherence-fixture", ".profile-coherence-fixture"])
+            self.assertNotEqual(
+                (workspace_a / coherence_fixture).stat().st_ino,
+                (workspace_b / coherence_fixture).stat().st_ino)
+            self.assertEqual(PROFILE.PROFILE_REASSIGNMENT_SENTINEL,
+                             ".profile-reassignment-sentinel")
+            self.assertIn((workspace_a, sentinel_fixture,
+                           "profile_workspace_reassignment_sentinel_initial"),
+                          guest_file_phases)
+            self.assertIn((workspace_a, sentinel_fixture,
+                           "profile_workspace_reassignment_sentinel_refusal"),
+                          guest_file_phases)
+            self.assertEqual(len(sentinel_identities), 2)
+            self.assertEqual(sentinel_identities[0][0],
+                             "profile_workspace_reassignment_sentinel_initial")
+            self.assertEqual(sentinel_identities[1][0],
+                             "profile_workspace_reassignment_sentinel_refusal")
+            self.assertEqual(sentinel_identities[1][1], sentinel_identities[0][1])
+            self.assertEqual(sentinel_identities[0][2], old_token.encode("ascii"))
+            self.assertEqual(sentinel_identities[1][2], old_token.encode("ascii"))
+            sentinel_a = workspace_a / PROFILE.PROFILE_REASSIGNMENT_SENTINEL
+            self.assertEqual(sentinel_a.read_bytes(), old_token.encode("ascii"))
+            self.assertFalse((workspace_b / PROFILE.PROFILE_REASSIGNMENT_SENTINEL).exists())
 
             self.assertEqual(result.workspace_path, workspace_b)
-            self.assertEqual((workspace_a / ".profile-host-fixture").read_text(), old_token)
-            self.assertEqual((workspace_b / ".profile-host-fixture").read_text(),
-                             "workspace-b-token")
-            self.assertEqual(readback.call_count, 1)
-            guest_commands = [call.args[1] for call in guest_ssh.call_args_list]
-            self.assertIn("verify persistent guest disk marker", guest_commands)
-            self.assertEqual(guest_commands.count("verify persistent guest disk marker"), 2)
-            self.assertEqual(guest_commands.count("remove persistent guest disk marker"), 1)
+            self.assertEqual(assigned["path"], workspace_b)
+            self.assertEqual(loaded_paths, [workspace_a, workspace_b, workspace_b])
+            self.assertEqual(reassigned_workspace_b_entries, [[]])
+            self.assertEqual(no_sync_calls, [workspace_a, workspace_b])
+            self.assertEqual(service_checks, [workspace_b, workspace_b])
+            self.assertEqual(len(refusal_observations), 1)
+            refusal = refusal_observations[0]
+            self.assertEqual(refusal["assigned"], workspace_a)
+            self.assertEqual(refusal["states"], initial_states)
+            self.assertEqual(refusal["peer"], {
+                unit: initial_states[unit] for unit in (
+                    peer.vm_unit, peer.proxy_unit, peer.workspace_unit, peer.metrics_unit)})
+            self.assertEqual(refusal["denied_entries"], [])
+            self.assertEqual(refusal["denied_identity"],
+                             PROFILE.profile_workspace_directory_identity(denied, owner_uid))
+            self.assertEqual(list(denied.iterdir()), [])
+            self.assertEqual([dict(states[unit]) for unit in (
+                peer.vm_unit, peer.proxy_unit, peer.workspace_unit, peer.metrics_unit)], [
+                    initial_states[unit] for unit in (
+                        peer.vm_unit, peer.proxy_unit, peer.workspace_unit, peer.metrics_unit)])
+            self.assertEqual(mapping_identity_reads, [mapping_path, mapping_path])
+            self.assertEqual(mapping_byte_reads, [mapping_path, mapping_path])
+            self.assertEqual(mapping_identity_values, [mapping_identity, mapping_identity])
+            self.assertEqual(mapping_byte_values, [mapping_bytes, mapping_bytes])
+            self.assertTrue(disk_identity_reads)
+            self.assertTrue(all(identity == disk_identity for identity in disk_identity_reads),
+                            (disk_identity, disk_identity_reads))
+            self.assertEqual(disk_marker_events, [
+                ("profile_guest_persistence_reassignment_verify", "verified"),
+                ("profile_guest_persistence_retained_verify", "verified"),
+                ("profile_guest_persistence_retained_remove", "removed"),
+            ])
+            self.assertFalse(disk_marker_state["present"])
+            self.assertEqual(
+                [phase for _workspace, phase, _command in public_guest_phases].count(
+                    "profile_guest_workspace_reassignment_export_absence"), 1)
+            self.assertEqual(
+                [phase for _workspace, phase, _command in public_guest_phases].count(
+                    "profile_guest_workspace_reassignment_retained_export_absence"), 1)
+            self.assertIn((workspace_b, "profile_guest_workspace_readback"), [
+                (workspace, phase) for workspace, _leaf, phase in guest_file_phases
+                if phase == "profile_guest_workspace_readback"])
+            self.assertEqual(len({(path.stat().st_dev, path.stat().st_ino) for path in (
+                workspace_a / coherence_fixture, sentinel_a, persistence_path,
+                workspace_a_guest_file)}), 4)
+            self.assertEqual(len({(path.stat().st_dev, path.stat().st_ino) for path in (
+                workspace_b / coherence_fixture, workspace_b / guest_fixture)}), 2)
+            self.assertEqual(
+                [phase for workspace, phase, _leaves in workspace_exec_phases
+                 if workspace == workspace_a],
+                ["profile_guest_workspace_write", "profile_workspace_guest_append",
+                 "profile_workspace_guest_metadata", "profile_workspace_guest_create",
+                 "profile_workspace_guest_rename", "profile_workspace_guest_unlink",
+                 "profile_workspace_persistence_create"])
+            self.assertEqual(
+                [phase for workspace, phase, _leaves in workspace_exec_phases
+                 if workspace == workspace_b],
+                ["profile_guest_workspace_write", "profile_workspace_guest_append",
+                 "profile_workspace_guest_metadata", "profile_workspace_guest_create",
+                 "profile_workspace_guest_rename", "profile_workspace_guest_unlink"])
+            for workspace in (workspace_a, workspace_b):
+                self.assertEqual(
+                    [phase for current, phase in guest_directory_phases if current == workspace],
+                    ["profile_workspace_host_create_guest_readdir",
+                     "profile_workspace_host_rename_guest_readdir",
+                     "profile_workspace_guest_rename_readback",
+                     "profile_workspace_guest_unlink_readback",
+                     "profile_workspace_host_unlink_guest_readdir"])
+
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(len(commands), 5)
             self.assertEqual(commands[0][3:5], ["up", "ci-profile"])
@@ -3269,6 +3662,114 @@ class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
             self.assertEqual(commands[3][3:5], ["down", "ci-profile"])
             self.assertEqual(commands[4][3:5], ["up", "ci-profile"])
             self.assertNotIn("--dir", commands[4])
+
+    def test_actual_fixture_setup_keeps_coherence_sentinel_and_persistence_independent(self):
+        owner_uid = os.getuid()
+        owner_gid = PROFILE.pwd.getpwuid(owner_uid).pw_gid
+        instance = SimpleNamespace(owner_uid=owner_uid)
+        coherence_bytes = b"immutable-coherence-seed"
+        sentinel_bytes = b"immutable-reassignment-token"
+        persistence_token = "a" * 32
+        persistence_bytes = ("guest-workspace-" + persistence_token).encode("ascii")
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-fixture-sequence-") as raw:
+            workspace = pathlib.Path(raw)
+            expected_by_leaf = {
+                ".profile-coherence-fixture": coherence_bytes,
+                PROFILE.PROFILE_REASSIGNMENT_SENTINEL: sentinel_bytes,
+                ".profile-persistence-fixture": persistence_bytes,
+            }
+            guest_reads = []
+            guest_writes = []
+
+            def guest_file_evidence(current, leaf, *, phase):
+                self.assertIs(current, instance)
+                self.assertIn(leaf, expected_by_leaf)
+                guest_reads.append((leaf, phase))
+                host = PROFILE.profile_workspace_host_file_evidence(workspace / leaf)
+                return {
+                    **host, "device": host["device"] + 1_000_000_000,
+                    "inode": host["inode"] + 1_000_000_000,
+                    "uid": 1000, "gid": 1000, "guest_open_elapsed_ns": 1,
+                }
+
+            def guest_workspace_exec(current, command, *, phase):
+                self.assertIs(current, instance)
+                self.assertLessEqual(len(command.encode("utf-8")),
+                                     PROFILE.PROFILE_GUEST_EXEC_COMMAND_LIMIT)
+                self.assertEqual(phase, "profile_workspace_persistence_create")
+                leaf = ".profile-persistence-fixture"
+                self.assertEqual(PROFILE.profile_workspace_fixture_name(leaf), leaf)
+                guest_writes.append((phase, leaf))
+                fd = os.open(workspace / leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.fchown(fd, -1, owner_gid)
+                    self.assertEqual(os.write(fd, persistence_bytes), len(persistence_bytes))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                return b""
+
+            with (mock.patch.object(PROFILE, "profile_workspace_guest_file_evidence",
+                                    side_effect=guest_file_evidence),
+                  mock.patch.object(PROFILE, "profile_workspace_exec",
+                                    side_effect=guest_workspace_exec),
+                  contextlib.redirect_stdout(io.StringIO())):
+                coherence, coherence_host, coherence_guest, coherence_initial = (
+                    PROFILE.prepare_profile_workspace_fixture(
+                        instance, workspace, ".profile-coherence-fixture", coherence_bytes,
+                        phase="fixture-sequence-coherence-initial",
+                        operation="fixture-sequence-coherence-initial",
+                        owner_uid=owner_uid, owner_gid=owner_gid, mode=0o600))
+                sentinel, sentinel_host, sentinel_guest, sentinel_initial = (
+                    PROFILE.prepare_profile_workspace_fixture(
+                        instance, workspace, PROFILE.PROFILE_REASSIGNMENT_SENTINEL,
+                        sentinel_bytes, phase="fixture-sequence-sentinel-initial",
+                        operation="fixture-sequence-sentinel-initial",
+                        owner_uid=owner_uid, owner_gid=owner_gid, mode=0o600))
+                persistence = PROFILE.create_profile_workspace_persistence_marker(
+                    instance, workspace, persistence_token)
+
+                identities = {}
+                for path, expected in (
+                        (coherence, coherence_bytes), (sentinel, sentinel_bytes),
+                        (persistence, persistence_bytes)):
+                    host, guest, passed = PROFILE.profile_workspace_fixture_evidence(
+                        instance, path, phase="fixture-sequence-independent-readback",
+                        operation="fixture-sequence-independent-readback", expected=expected,
+                        owner_uid=owner_uid, owner_gid=owner_gid, mode=0o600)
+                    self.assertIsNotNone(guest)
+                    self.assertTrue(passed)
+                    identities[path] = (host["device"], host["inode"])
+
+                self.assertEqual(tuple(path.name for path in (coherence, sentinel, persistence)),
+                                 (".profile-coherence-fixture",
+                                  PROFILE.PROFILE_REASSIGNMENT_SENTINEL,
+                                  ".profile-persistence-fixture"))
+                self.assertEqual(len(set(identities.values())), 3)
+                self.assertTrue(coherence_initial)
+                self.assertTrue(sentinel_initial)
+                self.assertIsNotNone(coherence_guest)
+                self.assertIsNotNone(sentinel_guest)
+                self.assertEqual(coherence_host["inode"], identities[coherence][1])
+                self.assertEqual(sentinel_host["inode"], identities[sentinel][1])
+                self.assertEqual(guest_writes, [
+                    ("profile_workspace_persistence_create", ".profile-persistence-fixture")])
+
+                sentinel.write_bytes(b"corrupted-reassignment-token")
+                _, _, corrupted_sentinel_matches = PROFILE.profile_workspace_fixture_evidence(
+                    instance, sentinel, phase="fixture-sequence-corrupted",
+                    operation="fixture-sequence-corrupted", expected=sentinel_bytes,
+                    owner_uid=owner_uid, owner_gid=owner_gid, mode=0o600,
+                    expected_host_identity=identities[sentinel])
+                self.assertFalse(corrupted_sentinel_matches)
+
+                self.assertIn((".profile-coherence-fixture",
+                               "fixture-sequence-coherence-initial"), guest_reads)
+                self.assertIn((PROFILE.PROFILE_REASSIGNMENT_SENTINEL,
+                               "fixture-sequence-sentinel-initial"), guest_reads)
+                self.assertIn((".profile-persistence-fixture",
+                               "profile_workspace_persistence_pre_restart_readback"), guest_reads)
 
 
 class ProfileOnlyHostPreparationTests(unittest.TestCase):
@@ -5155,7 +5656,7 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
         def exercise(identity_replacement=None):
             with tempfile.TemporaryDirectory(prefix="profile-view-local-identity-") as temporary:
                 workspace = pathlib.Path(temporary)
-                host_file = workspace / ".profile-host-fixture"
+                host_file = workspace / ".profile-coherence-fixture"
                 instance = SimpleNamespace(owner_uid=os.getuid(), name="ci-profile")
                 owner_gid = PROFILE.pwd.getpwuid(instance.owner_uid).pw_gid
                 expected = "view-local-identity"

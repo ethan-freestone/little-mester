@@ -3362,6 +3362,10 @@ class ProfileGuestExecCliTests(unittest.TestCase):
 
     def test_guest_persistence_marker_script_uses_no_follow_dirfds_and_virtio_blk_topology(self):
         script = acceptance.GUEST_PERSISTENCE_MARKER_SCRIPT
+        create = script.split('if action=="create":', 1)[1].split(
+            'elif action in ("verify","remove"):', 1)[0]
+        self.assertIn("os.fsync(marker_fd)", create)
+        self.assertIn("os.fsync(state_fd)", create)
         for component in ('"home"', '"mester"', '".local"', '"state"'):
             self.assertIn(component, script)
         self.assertIn("os.open(component", script)
@@ -3459,11 +3463,18 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             self.assertEqual(created.returncode, 0, created.stderr)
             marker_path = guest_root / "home/mester/.local/state" / marker
             self.assertEqual(marker_path.read_text(), expected)
+            marker_path.write_text(expected + "-changed", encoding="ascii")
+            changed = invoke("verify")
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn("marker_content", changed.stderr)
+            marker_path.write_text(expected, encoding="ascii")
             verified = invoke("verify")
             self.assertEqual(verified.returncode, 0, verified.stderr)
             removed = invoke("remove")
             self.assertEqual(removed.returncode, 0, removed.stderr)
             self.assertFalse(marker_path.exists())
+            missing = invoke("verify")
+            self.assertNotEqual(missing.returncode, 0)
 
     def test_guest_persistence_marker_refuses_symlink_at_every_path_component(self):
         components = ("home", "mester", ".local", "state")

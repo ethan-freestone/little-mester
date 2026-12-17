@@ -439,6 +439,245 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("concurrency:", production)
         self.assertNotIn("concurrency:", profile)
 
+    def test_default_recovery_primitive_shares_cleanup_and_gates_marker_by_scenario(self):
+        root = pathlib.Path("/pinned")
+        artifacts = (
+            pathlib.Path("/run/little-mester-vm/qmp.sock"),
+            pathlib.Path("/run/little-mester-vm-metrics/metrics.sock"),
+            pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock"),
+            pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
+            pathlib.Path("/run/lm-vm-proxy/port"),
+        )
+        for scenario, expected_result, active_state, marker in (
+                ("sigstop-fallback", "exit-code", "failed", None),
+                ("sigkill-recovery", "signal", "inactive",
+                 (".lm-system-accept-sigkill-" + "a" * 32,
+                  "sigkill-recovery-" + "b" * 64))):
+            with self.subTest(scenario=scenario):
+                events = []
+                stopped = {"ActiveState": active_state, "MainPID": "0",
+                           "Result": expected_result}
+                recovered = {"ActiveState": "active", "MainPID": "222"}
+                unit_states = [stopped, stopped, recovered]
+
+                def service_state(unit_name):
+                    events.append(("state", unit_name))
+                    if unit_name == unit.UNIT:
+                        return unit_states.pop(0)
+                    return {"ActiveState": "inactive", "MainPID": "0"}
+
+                def invoke_lab(_root, operation, _timeout, **_kwargs):
+                    events.append(("lab", operation))
+                    return subprocess.CompletedProcess(["lab", operation],
+                                                       1 if operation == "down" else 0)
+
+                poller = mock.Mock()
+                poller.poll.return_value = [(91, unit.select.POLLIN)]
+                with (mock.patch.object(unit, "service_state", side_effect=service_state),
+                      mock.patch.object(unit, "invoke_lab", side_effect=invoke_lab),
+                      mock.patch.object(unit, "fixed_disk_identity", return_value=(7, 11)),
+                      mock.patch.object(unit, "system_qemu_pids",
+                                        side_effect=[[], [222]]) as qemu_pids,
+                      mock.patch.object(unit.select, "poll", return_value=poller),
+                      mock.patch.object(unit, "_require_protected_paths_absent",
+                                        side_effect=lambda paths, reason:
+                                        events.append(("artifacts-absent", tuple(paths)))),
+                      mock.patch.object(unit, "_require_protected_paths_present",
+                                        side_effect=lambda paths, reason:
+                                        events.append(("artifacts-present", tuple(paths)))),
+                      mock.patch.object(unit, "invoke_sigkill_guest_marker",
+                                        side_effect=lambda action, _name, _value:
+                                        events.append(("marker", action))) as guest_marker,
+                      mock.patch.object(unit, "run") as run,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    unit.assert_default_systemd_recovery_cleanup(
+                        root, scenario=scenario, expected_result=expected_result,
+                        pid=111, pidfd=91, disk_before=(7, 11),
+                        durable_disk_marker=marker)
+
+                lab_operations = [event[1] for event in events if event[0] == "lab"]
+                self.assertEqual(lab_operations, ["down", "up"])
+                first_state = next(i for i, event in enumerate(events) if event[0] == "state")
+                down = next(i for i, event in enumerate(events)
+                            if event == ("lab", "down"))
+                if scenario == "sigstop-fallback":
+                    self.assertLess(down, first_state)
+                    guest_marker.assert_not_called()
+                else:
+                    self.assertLess(first_state, down)
+                    guest_marker.assert_has_calls([
+                        mock.call("verify", *marker), mock.call("remove", *marker)])
+                self.assertEqual(
+                    [event for event in events if event[0].startswith("artifacts-")],
+                    [("artifacts-absent", artifacts), ("artifacts-present", artifacts)])
+                self.assertEqual(qemu_pids.call_count, 2)
+                run.assert_called_once_with(
+                    ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed",
+                     unit.UNIT], timeout=5)
+                poller.poll.assert_called_once_with(1000)
+                self.assertEqual(unit_states, [])
+
+    def test_default_recovery_primitive_rejects_crossed_result_and_marker_contract(self):
+        root = pathlib.Path("/pinned")
+        with mock.patch.object(unit, "invoke_lab") as invoke_lab:
+            with self.assertRaisesRegex(RuntimeError, "Result=exit-code"):
+                unit.assert_default_systemd_recovery_cleanup(
+                    root, scenario="sigstop-fallback", expected_result="signal",
+                    pid=111, pidfd=91, disk_before=(7, 11))
+            with self.assertRaisesRegex(RuntimeError, "durable disk marker data"):
+                unit.assert_default_systemd_recovery_cleanup(
+                    root, scenario="sigkill-recovery", expected_result="signal",
+                    pid=111, pidfd=91, disk_before=(7, 11))
+        invoke_lab.assert_not_called()
+
+        with (mock.patch.object(unit, "invoke_lab", return_value=subprocess.CompletedProcess(
+                    ["lab", "down"], 0)),
+              mock.patch.object(unit, "service_state", return_value={
+                  "ActiveState": "failed", "MainPID": "0", "Result": "signal"}),
+              mock.patch.object(unit.select, "poll") as poll):
+            with self.assertRaisesRegex(RuntimeError, "systemd result differs from exit-code"):
+                unit.assert_default_systemd_recovery_cleanup(
+                    root, scenario="sigstop-fallback", expected_result="exit-code",
+                    pid=111, pidfd=91, disk_before=(7, 11))
+            poll.assert_not_called()
+
+    def test_fault_injection_wrappers_keep_signal_and_result_contracts_separate(self):
+        root = pathlib.Path("/pinned")
+        opened = ({"TimeoutStopUSec": "25s"}, 111, (7, 11), 91)
+        unit_text = "\n".join((
+            "ExecStop=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py qmp-stop $MAINPID",
+            "TimeoutStopSec=25s", "KillMode=control-group", "SendSIGKILL=yes",
+        ))
+        events = []
+        with (mock.patch.object(unit, "_open_fixed_qemu_target", return_value=opened),
+              mock.patch.object(unit, "_require_fixed_qemu_target_identity",
+                                side_effect=lambda pid, pidfd:
+                                events.append(("guard", pid, pidfd))),
+              mock.patch.object(unit.pathlib.Path, "read_text", return_value=unit_text),
+              mock.patch.object(unit, "run", side_effect=lambda *args, **kwargs:
+                                events.append(("signal", args[0]))),
+              mock.patch.object(unit, "assert_default_systemd_recovery_cleanup",
+                                side_effect=lambda *args, **kwargs:
+                                events.append(("recovery", kwargs))),
+              mock.patch.object(unit, "invoke_sigkill_guest_marker",
+                                side_effect=lambda action, marker, value:
+                                events.append(("marker", action, marker, value))),
+              mock.patch.object(unit.secrets, "token_hex",
+                                side_effect=["a" * 32, "b" * 64]),
+              mock.patch.object(unit.os, "close") as close,
+              contextlib.redirect_stdout(io.StringIO())):
+            unit.force_systemd_fallback(root)
+            sigstop_signal = next(event[1] for event in events if event[0] == "signal")
+            sigstop_recovery = next(event[1] for event in events if event[0] == "recovery")
+            self.assertIn("--signal=SIGSTOP", sigstop_signal)
+            self.assertEqual(sigstop_recovery["scenario"], "sigstop-fallback")
+            self.assertEqual(sigstop_recovery["expected_result"], "exit-code")
+            self.assertIsNone(sigstop_recovery.get("durable_disk_marker"))
+            self.assertFalse(any(event[0] == "marker" for event in events))
+
+            events.clear()
+            unit.force_systemd_sigkill_recovery(root)
+            sigkill_signal = next(event[1] for event in events if event[0] == "signal")
+            sigkill_recovery = next(event[1] for event in events if event[0] == "recovery")
+            marker_create = next(event for event in events if event[0] == "marker")
+            self.assertIn("--signal=SIGKILL", sigkill_signal)
+            self.assertEqual(sigkill_recovery["scenario"], "sigkill-recovery")
+            self.assertEqual(sigkill_recovery["expected_result"], "signal")
+            self.assertEqual(sigkill_recovery["durable_disk_marker"],
+                             (marker_create[2], marker_create[3]))
+            self.assertEqual([event[1] for event in events if event[0] == "marker"],
+                             ["create"])
+            self.assertLess(events.index(marker_create), next(
+                i for i, event in enumerate(events) if event[0] == "signal"))
+            self.assertLess(next(i for i, event in enumerate(events) if event[0] == "guard"),
+                            next(i for i, event in enumerate(events) if event[0] == "signal"))
+            self.assertEqual(close.call_count, 2)
+
+    def test_default_lane_orchestrates_both_fault_cases_in_order(self):
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = sorted(
+            ((node.lineno, node.func.id) for node in ast.walk(main)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)),
+            key=lambda item: item[0])
+        fallback_line = next(line for line, name in calls
+                             if name == "force_systemd_fallback")
+        sigkill_line = next(line for line, name in calls
+                            if name == "force_systemd_sigkill_recovery")
+        self.assertLess(fallback_line, sigkill_line)
+
+    def test_fixed_qemu_pidfd_guard_refuses_changed_mainpid_before_proc_inspection(self):
+        pid = os.getpid()
+        pidfd = os.pidfd_open(pid, 0)
+        try:
+            with (mock.patch.object(unit, "service_state", return_value={
+                    "ActiveState": "active", "MainPID": str(pid + 1)}),
+                  mock.patch.object(unit.select, "poll") as poll):
+                with self.assertRaisesRegex(RuntimeError, "MainPID changed after pidfd open"):
+                    unit._require_fixed_qemu_target_identity(pid, pidfd)
+            poll.assert_not_called()
+        finally:
+            os.close(pidfd)
+
+    def test_protected_artifact_absence_does_not_hide_child_under_inaccessible_parent(self):
+        with tempfile.TemporaryDirectory(prefix="protected-child-absence-") as raw:
+            parent = pathlib.Path(raw) / "service-owned"
+            parent.mkdir()
+            artifact = parent / "qmp.sock"
+            artifact.write_text("present", encoding="ascii")
+            parent.chmod(0)
+
+            def root_lstat(path):
+                self.assertEqual(path, artifact)
+                parent.chmod(0o700)
+                try:
+                    info = os.lstat(path)
+                finally:
+                    parent.chmod(0)
+                return {"mode": info.st_mode, "device": info.st_dev, "inode": info.st_ino}
+
+            try:
+                with (mock.patch.object(unit, "protected_path_lstat",
+                                        side_effect=root_lstat) as protected_lstat,
+                      mock.patch.object(pathlib.Path, "exists", return_value=False) as exists,
+                      mock.patch.object(pathlib.Path, "is_symlink", return_value=False) as is_symlink):
+                    with self.assertRaisesRegex(RuntimeError, "stale service artifact"):
+                        unit._require_protected_paths_absent((artifact,),
+                                                             "stale service artifact")
+                protected_lstat.assert_called_once_with(artifact)
+                exists.assert_not_called()
+                is_symlink.assert_not_called()
+            finally:
+                parent.chmod(0o700)
+
+    def test_sigkill_guest_marker_uses_fixed_dirfd_safe_acceptance_api(self):
+        marker = ".lm-system-accept-sigkill-" + "a" * 32
+        value = "sigkill-recovery-" + "b" * 64
+        acceptance = unit.SYSTEM_ACCEPTANCE
+        with (mock.patch.object(acceptance, "_guest_ssh") as guest_ssh,
+              mock.patch.object(unit.sys, "argv", [
+                  str(SCRIPT), "--guest-persistence-marker", "verify", marker, value])):
+            self.assertEqual(unit.main(), 0)
+            guest_ssh.assert_called_once_with(
+                acceptance._guest_persistence_marker_command("verify", marker, value),
+                timeout=30, operation="SIGKILL recovery guest disk marker verify")
+            guest_ssh.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "parameters are invalid"):
+                unit.sigkill_guest_persistence_marker_only(
+                    "verify", ".lm-system-accept-unrelated", value)
+            guest_ssh.assert_not_called()
+
+        with mock.patch.object(unit, "run") as run:
+            unit.invoke_sigkill_guest_marker("create", marker, value)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:3], ["/usr/bin/sg", "lm-vm-control", "-c"])
+        self.assertEqual(shlex.split(argv[3]), [
+            sys.executable, "-I", str(SCRIPT), "--guest-persistence-marker",
+            "create", marker, value,
+        ])
+        self.assertEqual(run.call_args.kwargs, {"timeout": 45, "capture": False})
+
     def test_retired_procfs_and_candidate_order_experiments_are_absent(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         harness = (ROOT / "tests/ci-kvm-profile.py").read_text()
@@ -3563,13 +3802,12 @@ class HostedSystemUnitTests(unittest.TestCase):
             'f"{root}/lab-vm system {operation}"',
             '"up", 16 * 60 + 45',
             '"down", 45',
-            'invoke_lab(root, "down", 60, check=False, reporter=reporter,',
             'same_disk=true',
             '"/usr/bin/systemctl", "kill", "--signal=SIGSTOP"',
             '"--kill-whom=main", UNIT',
-            'stopped.get("Result") == "exit-code"',
+            'stopped.get("Result") == expected_result',
             'system_qemu_pids()',
-            'fixed production disk identity changed during forced fallback',
+            'fixed production disk identity changed during {scenario}',
             '"reset-failed", UNIT',
             'production_unit_forced_stop_recovery=PASS same_disk=true',
             'poller.poll(1000)',

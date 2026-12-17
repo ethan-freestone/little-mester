@@ -39,6 +39,13 @@ if _WORKSPACE_MODULE_SPEC is None or _WORKSPACE_MODULE_SPEC.loader is None:
 WORKSPACE_MODULE = importlib.util.module_from_spec(_WORKSPACE_MODULE_SPEC)
 sys.modules[_WORKSPACE_MODULE_SPEC.name] = WORKSPACE_MODULE
 _WORKSPACE_MODULE_SPEC.loader.exec_module(WORKSPACE_MODULE)
+_SYSTEM_ACCEPTANCE_SPEC = importlib.util.spec_from_file_location(
+    "ci_system_unit_acceptance", REPO / "lib/vm/system-acceptance.py")
+if _SYSTEM_ACCEPTANCE_SPEC is None or _SYSTEM_ACCEPTANCE_SPEC.loader is None:
+    raise RuntimeError("shared system acceptance helpers are unavailable")
+SYSTEM_ACCEPTANCE = importlib.util.module_from_spec(_SYSTEM_ACCEPTANCE_SPEC)
+sys.modules[_SYSTEM_ACCEPTANCE_SPEC.name] = SYSTEM_ACCEPTANCE
+_SYSTEM_ACCEPTANCE_SPEC.loader.exec_module(SYSTEM_ACCEPTANCE)
 _SYSTEM_UNIT_HELPER_SPEC = importlib.util.spec_from_file_location(
     "ci_kvm_system_unit_helper", REPO / "tests/ci-kvm-system-unit-helper.py")
 if _SYSTEM_UNIT_HELPER_SPEC is None or _SYSTEM_UNIT_HELPER_SPEC.loader is None:
@@ -300,7 +307,7 @@ def _run_system_unit_helper(operation: str, request: dict[str, object] | None = 
 
 
 def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
-    """Inspect protected path metadata with a fixed read-only root probe."""
+    """Inspect protected path metadata; only a missing component is reported absent."""
     result = _run_system_unit_helper("path-lstat", {"path": str(path)}, timeout=10)
     if result.returncode == 3:
         return None
@@ -318,6 +325,18 @@ def protected_path_lstat(path: pathlib.Path | str) -> dict[str, int] | None:
             and all(type(value) is int for value in info.values()),
             "privileged path inspection returned an unsupported metadata record")
     return info
+
+
+def _require_protected_paths_absent(paths, reason: str) -> None:
+    """Require protected artifacts absent without mistaking denied traversal for absence."""
+    remaining = [str(path) for path in paths if protected_path_lstat(path) is not None]
+    require(not remaining, f"{reason}: {remaining}" if remaining else reason)
+
+
+def _require_protected_paths_present(paths, reason: str) -> None:
+    """Require protected artifacts present; privileged lstat also sees dangling links."""
+    missing = [str(path) for path in paths if protected_path_lstat(path) is None]
+    require(not missing, f"{reason}: {missing}" if missing else reason)
 
 
 def protected_file_bytes(path: pathlib.Path | str, *, limit: int) -> bytes:
@@ -722,6 +741,17 @@ def invoke_lab(root: pathlib.Path, operation: str, timeout: int, *, check: bool 
                capture=False, check=check, reporter=reporter, stage=stage,
                progress_interval=15 if reporter is not None else 0,
                progress=_fixed_unit_progress if progress is None else progress)
+
+
+def invoke_sigkill_guest_marker(action: str, marker: str, expected: str) -> None:
+    """Run one fixed disk-marker operation with the owner control group applied."""
+    require(action in ("create", "verify", "remove")
+            and re.fullmatch(r"\.lm-system-accept-sigkill-[a-f0-9]{32}", marker)
+            and re.fullmatch(r"sigkill-recovery-[a-f0-9]{64}", expected),
+            "SIGKILL recovery guest marker parameters are invalid")
+    command = shlex.join((sys.executable, "-I", str(REPO / "tests/ci-kvm-system-unit.py"),
+                          "--guest-persistence-marker", action, marker, expected))
+    run(["/usr/bin/sg", "lm-vm-control", "-c", command], timeout=45, capture=False)
 
 
 def invoke_verified_cleanup(sha: str) -> None:
@@ -2703,13 +2733,15 @@ def system_qemu_pids() -> list[int]:
     return matches
 
 
-def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
-    """Freeze only this unit's verified QEMU MainPID and prove systemd kills it."""
+def _require_fixed_qemu_target_identity(pid: int, pidfd: int) -> None:
+    """Require the live fixed-unit MainPID to remain the expected lm-vm QEMU."""
     state = service_state(UNIT)
-    require(state.get("ActiveState") == "active", "forced-stop case requires the active fixed unit")
-    pid = int(state.get("MainPID", "0"))
-    disk_before = fixed_disk_identity()
-    require(pid > 1, "fixed systemd unit has no QEMU MainPID for fallback test")
+    require(state.get("ActiveState") == "active" and state.get("MainPID") == str(pid),
+            "refusing signal because the fixed unit MainPID changed after pidfd open")
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    require(not poller.poll(0),
+            "refusing signal because the opened fixed-unit MainPID has already exited")
     cmdline_path = pathlib.Path(f"/proc/{pid}/cmdline")
     argv = cmdline_path.read_bytes().replace(b"\0", b" ").decode()
     require("qemu-system-x86_64" in argv and "little-mester-system-vm" in argv
@@ -2719,51 +2751,192 @@ def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
     uid_line = next((line for line in status.splitlines() if line.startswith("Uid:")), "")
     require(uid_line.split()[1:2] == [str(pwd.getpwnam("lm-vm").pw_uid)],
             "fixed unit MainPID is not owned by lm-vm")
+    state = service_state(UNIT)
+    require(state.get("ActiveState") == "active" and state.get("MainPID") == str(pid),
+            "refusing signal because the fixed unit MainPID changed after pidfd open")
+    require(not poller.poll(0),
+            "refusing signal because the opened fixed-unit MainPID has already exited")
+
+
+def _open_fixed_qemu_target() -> tuple[dict[str, str], int, tuple[int, int], int]:
+    """Open a pidfd only for the active fixed-unit QEMU and verify that binding."""
+    state = service_state(UNIT)
+    require(state.get("ActiveState") == "active",
+            "forced-stop case requires the active fixed unit")
+    pid = int(state.get("MainPID", "0"))
+    require(pid > 1, "fixed systemd unit has no QEMU MainPID for forced-stop test")
+    disk_before = fixed_disk_identity()
+    pidfd = os.pidfd_open(pid, 0)
+    try:
+        _require_fixed_qemu_target_identity(pid, pidfd)
+    except BaseException:
+        os.close(pidfd)
+        raise
+    return state, pid, disk_before, pidfd
+
+
+def assert_default_systemd_recovery_cleanup(
+        root: pathlib.Path, *, scenario: str, expected_result: str,
+        pid: int, pidfd: int, disk_before: tuple[int, int],
+        durable_disk_marker: tuple[str, str] | None = None, reporter=None) -> None:
+    """Prove default fixed-unit death, cleanup, and restart for one explicit fault case.
+
+    The SIGSTOP lane invokes orderly ``down`` first so the frozen QMP ExecStop
+    fails and systemd exercises its configured fallback. SIGKILL is observed
+    dead with Result=signal before ``down`` cleans the already-dead service.
+    This is specific to the default fixed-unit layout, not named profiles.
+    """
+    marker_valid = (durable_disk_marker is None
+                    or (type(durable_disk_marker) is tuple
+                        and len(durable_disk_marker) == 2
+                        and all(type(value) is str for value in durable_disk_marker)))
+    require(marker_valid, "default recovery durable disk marker data is malformed")
+    if scenario == "sigstop-fallback":
+        require(expected_result == "exit-code" and durable_disk_marker is None,
+                "SIGSTOP fallback requires Result=exit-code and no disk marker")
+        stopped_states = ("failed",)
+    elif scenario == "sigkill-recovery":
+        require(expected_result == "signal" and durable_disk_marker is not None,
+                "SIGKILL recovery requires Result=signal and durable disk marker data")
+        stopped_states = ("inactive", "failed")
+    else:
+        raise RuntimeError("unsupported default systemd recovery scenario")
+
+    down_result = None
+    if scenario == "sigstop-fallback":
+        down_result = invoke_lab(
+            root, "down", 60, check=False, reporter=reporter,
+            stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
+        stopped = service_state(UNIT)
+        require(stopped.get("ActiveState") == "failed" and stopped.get("MainPID") == "0",
+                f"systemd did not finish forced fallback stop: {stopped}")
+    else:
+        deadline = time.monotonic() + 30
+        stopped = {}
+        while time.monotonic() < deadline:
+            stopped = service_state(UNIT)
+            if (stopped.get("ActiveState") in stopped_states
+                    and stopped.get("MainPID") == "0"):
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("SIGKILL did not leave the fixed systemd unit dead")
+    require(stopped.get("Result") == expected_result,
+            f"{scenario} systemd result differs from {expected_result}: {stopped}")
+
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    require(bool(poller.poll(1000)),
+            f"pidfd did not report exit of the {scenario} QEMU MainPID")
+    require(not system_qemu_pids(),
+            f"a QEMU process with the fixed production VM identity remains after {scenario}")
+    require(fixed_disk_identity() == disk_before,
+            f"fixed production disk identity changed during {scenario}")
+
+    if scenario == "sigkill-recovery":
+        print("production_unit_sigkill_death=PASS active_state="
+              f"{stopped.get('ActiveState')} main_pid=0 pidfd_exit=true same_disk=true",
+              flush=True)
+        down_result = invoke_lab(
+            root, "down", 60, check=False, reporter=reporter,
+            stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
+    else:
+        print("production_unit_forced_stop=PASS result=exit-code qmp_execstop_failed=true "
+              "systemd_term_fallback=true pidfd_exit=true no_qemu=true same_disk=true")
+
+    require(down_result is not None and down_result.returncode in (0, 1),
+            f"fixed system down returned an unexpected status after {scenario}: "
+            f"{None if down_result is None else down_result.returncode}")
+    for unit_name in (UNIT, PROXY_UNIT, WORKSPACE_UNIT, METRICS_UNIT):
+        unit_state = service_state(unit_name)
+        require(unit_state.get("ActiveState") in ("inactive", "failed")
+                and unit_state.get("MainPID") == "0",
+                f"{scenario} cleanup left a fixed VM dependency active: {unit_name}")
+
+    recovery_artifacts = (
+        pathlib.Path("/run/little-mester-vm/qmp.sock"),
+        pathlib.Path("/run/little-mester-vm-metrics/metrics.sock"),
+        pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock"),
+        pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
+        pathlib.Path("/run/lm-vm-proxy/port"),
+    )
+    _require_protected_paths_absent(
+        recovery_artifacts,
+        f"{scenario} cleanup left stale QMP, workspace, metrics, or proxy artifacts")
+    if scenario == "sigkill-recovery":
+        print("production_unit_sigkill_artifact_cleanup=PASS qmp=absent metrics=absent "
+              "workspace_socket_pid=absent proxy_port=absent", flush=True)
+    else:
+        print("production_unit_forced_stop_artifact_cleanup=PASS qmp=absent metrics=absent "
+              "workspace_socket_pid=absent proxy_port=absent", flush=True)
+
+    run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", UNIT], timeout=5)
+    invoke_lab(root, "up", 16 * 60 + 45, reporter=reporter,
+               stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
+    recovered = service_state(UNIT)
+    recovered_pid = int(recovered.get("MainPID", "0"))
+    require(recovered.get("ActiveState") == "active" and recovered_pid > 1
+            and recovered_pid != pid,
+            f"fixed production VM did not recover after {scenario}: {recovered}")
+    require(system_qemu_pids() == [recovered_pid],
+            f"{scenario} recovery did not start exactly the fixed production QEMU identity")
+    require(fixed_disk_identity() == disk_before,
+            f"fixed production restart changed disk identity after {scenario}")
+    _require_protected_paths_present(
+        recovery_artifacts,
+        f"{scenario} recovery did not recreate all fixed VM runtime artifacts")
+
+    if durable_disk_marker is not None:
+        marker, marker_value = durable_disk_marker
+        invoke_sigkill_guest_marker("verify", marker, marker_value)
+        invoke_sigkill_guest_marker("remove", marker, marker_value)
+        print("production_unit_sigkill_disk_persistence=PASS marker=verified_and_removed",
+              flush=True)
+        print("production_unit_sigkill_recovery=PASS new_mainpid=true same_disk=true "
+              "disk_contents=true", flush=True)
+    else:
+        print("production_unit_forced_stop_recovery=PASS same_disk=true")
+
+
+def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
+    """Freeze only this unit's verified QEMU MainPID and prove systemd kills it."""
     unit_text = pathlib.Path("/etc/systemd/system/little-mester-vm.service").read_text()
     for directive in (
         "ExecStop=/usr/bin/python3 -I /usr/lib/little-mester-vm/system-vm.py qmp-stop $MAINPID",
         "TimeoutStopSec=25s", "KillMode=control-group", "SendSIGKILL=yes",
     ):
         require(directive in unit_text, f"production systemd fallback directive is absent: {directive}")
-    require(state.get("TimeoutStopUSec") == "25s",
-            f"loaded systemd stop timeout differs from fixed 25s policy: {state}")
-    pidfd = os.pidfd_open(pid, 0)
+    state, pid, disk_before, pidfd = _open_fixed_qemu_target()
     try:
+        require(state.get("TimeoutStopUSec") == "25s",
+                f"loaded systemd stop timeout differs from fixed 25s policy: {state}")
+        _require_fixed_qemu_target_identity(pid, pidfd)
         run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill", "--signal=SIGSTOP",
              "--kill-whom=main", UNIT], timeout=5)
         print(f"production_unit_forced_stop_started=pidfd_bound_mainpid={pid} signal=SIGSTOP")
-        down_result = invoke_lab(root, "down", 60, check=False, reporter=reporter,
-                                 stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
-        stopped = service_state(UNIT)
-        require(stopped.get("ActiveState") == "failed" and stopped.get("MainPID") == "0",
-                f"systemd did not finish forced fallback stop: {stopped}")
-        require(stopped.get("Result") == "exit-code",
-                f"systemd did not record the failed identity-bound QMP ExecStop: {stopped}")
-        poller = select.poll()
-        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-        require(bool(poller.poll(1000)), "pidfd did not report exit of the exact frozen QEMU MainPID")
-        require(not system_qemu_pids(),
-                "a QEMU process with the fixed production VM identity remains after fallback")
-        require(fixed_disk_identity() == disk_before,
-                "fixed production disk identity changed during forced fallback")
-        require(down_result.returncode in (0, 1),
-                f"fixed system down returned an unexpected status after proven fallback: {down_result.returncode}")
-        print("production_unit_forced_stop=PASS result=exit-code qmp_execstop_failed=true "
-              "systemd_term_fallback=true pidfd_exit=true no_qemu=true same_disk=true")
+        assert_default_systemd_recovery_cleanup(
+            root, scenario="sigstop-fallback", expected_result="exit-code",
+            pid=pid, pidfd=pidfd, disk_before=disk_before, reporter=reporter)
+    finally:
+        os.close(pidfd)
 
-        # A failed unit is expected when ExecStop cannot perform graceful QMP
-        # shutdown. Reset only this test's expected failed state, then prove the
-        # protected disk is still bootable and retains the canary.
-        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", UNIT], timeout=5)
-        invoke_lab(root, "up", 16 * 60 + 45, reporter=reporter,
-                   stage=Stage.FORCED_STOP_RECOVERY if reporter is not None else None)
-        restarted = service_state(UNIT)
-        require(restarted.get("ActiveState") == "active"
-                and int(restarted.get("MainPID", "0")) > 1,
-                f"production VM did not restart after expected forced-stop failure: {restarted}")
-        require(fixed_disk_identity() == disk_before,
-                "fixed production restart did not retain the same disk identity")
-        print("production_unit_forced_stop_recovery=PASS same_disk=true")
+
+def force_systemd_sigkill_recovery(root: pathlib.Path, *, reporter=None) -> None:
+    """Prove SIGKILL death, fixed-unit artifact cleanup, and disk-content recovery."""
+    _state, pid, disk_before, pidfd = _open_fixed_qemu_target()
+    try:
+        marker = ".lm-system-accept-sigkill-" + secrets.token_hex(16)
+        marker_value = "sigkill-recovery-" + secrets.token_hex(32)
+        invoke_sigkill_guest_marker("create", marker, marker_value)
+        _require_fixed_qemu_target_identity(pid, pidfd)
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
+             "--signal=SIGKILL", "--kill-whom=main", UNIT], timeout=5)
+        print(f"production_unit_sigkill_started=pidfd_bound_mainpid={pid} signal=SIGKILL",
+              flush=True)
+        assert_default_systemd_recovery_cleanup(
+            root, scenario="sigkill-recovery", expected_result="signal",
+            pid=pid, pidfd=pidfd, disk_before=disk_before,
+            durable_disk_marker=(marker, marker_value), reporter=reporter)
     finally:
         os.close(pidfd)
 
@@ -2965,9 +3138,24 @@ def namespace_diagnostics_only() -> int:
     return 0
 
 
+def sigkill_guest_persistence_marker_only(action: str, marker: str, expected: str) -> int:
+    """Execute only the fixed dirfd-safe disk-marker API for the SG wrapper."""
+    require(action in ("create", "verify", "remove")
+            and re.fullmatch(r"\.lm-system-accept-sigkill-[a-f0-9]{32}", marker)
+            and re.fullmatch(r"sigkill-recovery-[a-f0-9]{64}", expected),
+            "SIGKILL recovery guest marker parameters are invalid")
+    SYSTEM_ACCEPTANCE._guest_ssh(
+        SYSTEM_ACCEPTANCE._guest_persistence_marker_command(action, marker, expected),
+        timeout=30, operation=f"SIGKILL recovery guest disk marker {action}")
+    return 0
+
+
 def main() -> int:
     if sys.argv[1:] == ["--namespace-diagnostics"]:
         return namespace_diagnostics_only()
+    if sys.argv[1:2] == ["--guest-persistence-marker"]:
+        require(len(sys.argv) == 5, "SIGKILL recovery guest marker arguments are malformed")
+        return sigkill_guest_persistence_marker_only(*sys.argv[2:])
     if sys.argv[1:] == ["--guest-workspace-boundary"]:
         hosted_kvm_guard()
         root = CI_INSTALL_PARENT / os.environ["GITHUB_SHA"]
@@ -3083,6 +3271,7 @@ def main() -> int:
         active_stage = "forced_stop_recovery"
         with _timed_ci_stage(Stage.FORCED_STOP_RECOVERY) as stage_timer:
             force_systemd_fallback(installed_root, reporter=stage_timer)
+            force_systemd_sigkill_recovery(installed_root, reporter=stage_timer)
         record_system_unit_stage(
             "forced_stop_recovery", "PASS", reason="forced-stop recovery and cleanup checks passed")
     except BaseException as error:  # noqa: BLE001 - finally below must stop a started unit on cancellation

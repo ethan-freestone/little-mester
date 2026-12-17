@@ -106,9 +106,13 @@ class EvidenceCliTests(unittest.TestCase):
     def test_historical_provenance_uses_run_refs_and_logged_merge_not_live_pr(self):
         log = self.evidence_root / "provenance.txt"
         log.write_text(
-            f"source_head_sha={SOURCE_SHA}\nworkflow_sha={MERGE_SHA}\n"
-            "event=START\n##[debug] event=push\nevent=pull_request\nevent=END\n"
-            f"pr_merge_commit_second_parent={SOURCE_SHA}\n",
+            f"2026-12-17T13:56:53.1705734Z source_head_sha={SOURCE_SHA}\n"
+            f"2026-12-17T13:56:53.1706374Z workflow_sha={MERGE_SHA}\n"
+            "2026-12-17T13:56:53.1707000Z event=START\n"
+            "##[debug] event=push\n"
+            "2026-12-17T13:56:53.1708000Z event=pull_request\n"
+            "2026-12-17T13:56:53.1709000Z event=END\n"
+            f"2026-12-17T13:56:53.1710000Z pr_merge_commit_second_parent={SOURCE_SHA}\n",
             encoding="utf-8")
 
         class API:
@@ -149,6 +153,21 @@ class EvidenceCliTests(unittest.TestCase):
         self.assertEqual(result["historical_workflow_commit_parents"], [BASE_SHA, SOURCE_SHA])
         self.assertIn(f"/commits/{MERGE_SHA}", api.paths)
         self.assertFalse(any(path.startswith("/pulls/") for path in api.paths))
+
+    def test_timestamp_normalization_preserves_conflict_and_redaction_handling(self):
+        other_source = "e" * 40
+        log = self.evidence_root / "conflicting-provenance.txt"
+        log.write_text(
+            f"2026-12-17T13:56:53.1705734Z source_head_sha={SOURCE_SHA}\n"
+            f"2026-12-17T13:56:53.1706374Z source_head_sha={other_source}\n"
+            "2026-12-17T13:56:53.1707000Z workflow_sha=[REDACTED]\n"
+            "2026-12-17T13:56:53.1708000Z event=END\n",
+            encoding="utf-8")
+
+        values = EVIDENCE.provenance_log_values([log], self.evidence_root, ())
+        self.assertEqual(values["source_head_sha"], [SOURCE_SHA, other_source])
+        self.assertEqual(values["workflow_sha"], [])
+        self.assertEqual(values["event"], [])
 
     def test_artifact_download_does_not_claim_attempt_without_artifact_metadata(self):
         archive_data = io.BytesIO()

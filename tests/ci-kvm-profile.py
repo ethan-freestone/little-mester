@@ -54,6 +54,7 @@ PROFILE_PROC_SECURITY_DURATION_MS = 0
 PROFILE_PROC_SECURITY_CHECKS = {"descriptor": 0, "namespace": 0}
 PROFILE_SUMMARY_STAGES: dict[str, dict[str, object]] = {}
 PROFILE_WORKSPACE_EVIDENCE_LIMIT = 4096
+PROFILE_REASSIGNMENT_SENTINEL = ".profile-reassignment-sentinel"
 PROFILE_WORKSPACE_SECURITY_ERRNOS = frozenset((
     errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR, errno.EROFS,
     errno.EEXIST, errno.ENXIO, errno.ENODEV, errno.EISDIR))
@@ -2133,6 +2134,107 @@ def profile_workspace_require_file_security(
             f"workspace file security contract failed during {operation}: {','.join(issues)}")
 
 
+def profile_workspace_fixture_name(filename: str) -> str:
+    """Accept one fixed-shape workspace leaf for independent qualification fixtures."""
+    if (type(filename) is not str
+            or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", filename) is None
+            or filename in (".", "..")):
+        raise ProfileWorkspaceEvidenceInvalid(
+            "workspace fixture requires one safe relative filename")
+    return filename
+
+
+def create_profile_workspace_host_fixture(
+        workspace: pathlib.Path, filename: str, expected: bytes, *,
+        owner_uid: int, owner_gid: int, mode: int) -> pathlib.Path:
+    """Create one exclusive host fixture; callers own distinct filenames and payloads."""
+    filename = profile_workspace_fixture_name(filename)
+    if (type(expected) is not bytes or not expected
+            or len(expected) > PROFILE_WORKSPACE_EVIDENCE_LIMIT
+            or type(owner_uid) is not int or type(owner_gid) is not int
+            or type(mode) is not int or mode not in (0o600, 0o640)):
+        raise ProfileWorkspaceEvidenceInvalid("workspace fixture parameters are invalid")
+    path = workspace / filename
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0), mode)
+    try:
+        os.fchown(fd, -1, owner_gid)
+        os.fchmod(fd, mode)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != mode
+                or info.st_nlink != 1):
+            raise ProfileWorkspaceSecurityError(
+                "new host workspace fixture has unsafe identity or permissions")
+        view = memoryview(expected)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise ProfileWorkspaceCoherenceError(
+                    "host workspace fixture write made no progress")
+            view = view[written:]
+    finally:
+        os.close(fd)
+    return path
+
+
+def profile_workspace_fixture_matches(
+        host: dict[str, object], guest: dict[str, object] | None, expected: bytes, *,
+        expected_host_identity: tuple[int, int] | None = None,
+        expected_guest_identity: tuple[int, int] | None = None) -> bool:
+    """Compare exact bytes, sizes, and optional view-local identities for one fixture."""
+    host_identity = (host.get("device"), host.get("inode"))
+    host_matches = (
+        not host.get("content_truncated")
+        and base64.b64decode(host["content_b64"], validate=True) == expected
+        and host.get("size") == len(expected)
+        and (expected_host_identity is None or host_identity == expected_host_identity))
+    if guest is None:
+        return host_matches
+    guest_identity = (guest.get("device"), guest.get("inode"))
+    return (
+        host_matches and not guest.get("content_truncated")
+        and base64.b64decode(guest["content_b64"], validate=True) == expected
+        and guest.get("size") == len(expected)
+        and (expected_guest_identity is None or guest_identity == expected_guest_identity))
+
+
+def profile_workspace_fixture_evidence(
+        instance, path: pathlib.Path, *, phase: str, operation: str,
+        expected: bytes, owner_uid: int, owner_gid: int, mode: int,
+        guest: bool = True,
+        expected_host_identity: tuple[int, int] | None = None,
+        expected_guest_identity: tuple[int, int] | None = None
+        ) -> tuple[dict[str, object], dict[str, object] | None, bool]:
+    """Read one caller-named fixture from host and (when assigned) guest views."""
+    profile_workspace_fixture_name(path.name)
+    host_evidence = profile_workspace_host_file_evidence(path)
+    guest_evidence = (profile_workspace_guest_file_evidence(
+        instance, path.name, phase=phase) if guest else None)
+    profile_workspace_require_file_security(
+        operation, host_evidence, guest_evidence,
+        owner_uid=owner_uid, owner_gid=owner_gid, mode=mode)
+    passed = profile_workspace_fixture_matches(
+        host_evidence, guest_evidence, expected,
+        expected_host_identity=expected_host_identity,
+        expected_guest_identity=expected_guest_identity)
+    return host_evidence, guest_evidence, passed
+
+
+def prepare_profile_workspace_fixture(
+        instance, workspace: pathlib.Path, filename: str, expected: bytes, *,
+        phase: str, operation: str, owner_uid: int, owner_gid: int,
+        mode: int) -> tuple[pathlib.Path, dict[str, object], dict[str, object] | None, bool]:
+    """Create and independently read back one named host/guest qualification fixture."""
+    path = create_profile_workspace_host_fixture(
+        workspace, filename, expected, owner_uid=owner_uid, owner_gid=owner_gid, mode=mode)
+    host, guest, passed = profile_workspace_fixture_evidence(
+        instance, path, phase=phase, operation=operation, expected=expected,
+        owner_uid=owner_uid, owner_gid=owner_gid, mode=mode)
+    return path, host, guest, passed
+
+
 def profile_workspace_emit_coherence_evidence(operation: str, host: object, guest: object,
                                                *, passed: bool,
                                                initiator_to_cross_view_observation_ns: int) -> None:
@@ -2495,44 +2597,27 @@ def verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -
 
 
 def _verify_profile_workspace(instance, workspace: pathlib.Path, expected: str) -> pathlib.Path:
+    """Own the mutable coherence fixture and guest output, never the reassignment sentinel."""
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_fixture"
     verify_profile_workspace_no_sync(instance, workspace)
-    host_input = workspace / ".profile-host-fixture"
-    host_fd = os.open(host_input, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                      | getattr(os, "O_NOFOLLOW", 0)
-                      | getattr(os, "O_CLOEXEC", 0), 0o600)
-    try:
-        os.fchown(host_fd, -1, pwd.getpwuid(instance.owner_uid).pw_gid)
-        payload = expected.encode("ascii")
-        view = memoryview(payload)
-        while view:
-            written = os.write(host_fd, view)
-            if written <= 0:
-                raise RuntimeError("host workspace fixture write made no progress")
-            view = view[written:]
-    finally:
-        os.close(host_fd)
-    host_evidence = profile_workspace_host_file_evidence(host_input)
-    guest_evidence = profile_workspace_guest_file_evidence(
-        instance, host_input.name, phase="profile_guest_workspace_identity_baseline")
-    profile_workspace_require_file_security(
-        "host-append-fixture", host_evidence, guest_evidence,
-        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
-        mode=0o600)
+    host_filename = profile_workspace_fixture_name(".profile-coherence-fixture")
+    guest_filename = profile_workspace_fixture_name(".profile-guest-fixture")
+    owner_gid = pwd.getpwuid(instance.owner_uid).pw_gid
     initial_bytes = expected.encode("ascii")
-    passed = (
-        not host_evidence["content_truncated"]
-        and not guest_evidence["content_truncated"]
-        and base64.b64decode(host_evidence["content_b64"], validate=True) == initial_bytes
-        and base64.b64decode(guest_evidence["content_b64"], validate=True) == initial_bytes
-        and host_evidence["size"] == guest_evidence["size"] == len(initial_bytes))
+    host_input, host_evidence, guest_evidence, passed = prepare_profile_workspace_fixture(
+        instance, workspace, host_filename, initial_bytes,
+        phase="profile_guest_workspace_identity_baseline",
+        operation="host-write-close-new-guest-open",
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600)
     profile_workspace_emit_coherence_evidence(
         "host-write-close-new-guest-open", host_evidence, guest_evidence,
         passed=passed, initiator_to_cross_view_observation_ns=0)
+    if guest_evidence is None:
+        raise ProfileWorkspaceEvidenceInvalid("guest workspace fixture evidence is unavailable")
     host_identity = (host_evidence["device"], host_evidence["inode"])
     guest_identity = (guest_evidence["device"], guest_evidence["inode"])
-    guest_output = ".profile-guest-fixture"
+    guest_output = guest_filename
     profile_workspace_exec(
         instance, SYSTEM_ACCEPTANCE.guest_workspace_write_close_command(
             guest_output, "guest-workspace-" + expected),
@@ -2742,26 +2827,21 @@ def verify_profile_workspace_secondary_gid_readback(
 def verify_profile_workspace_readback(instance, path: pathlib.Path, expected: str) -> None:
     global PROFILE_QUALIFICATION_PHASE
     PROFILE_QUALIFICATION_PHASE = "profile_guest_workspace_readback"
-    host = profile_workspace_host_file_evidence(path)
-    guest = profile_workspace_guest_file_evidence(
-        instance, path.name, phase="profile_guest_workspace_readback")
-    profile_workspace_require_file_security(
-        "workspace-file-after-vm-restart", host, guest,
-        owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
-        mode=0o600)
     expected_bytes = ("guest-workspace-" + expected).encode("ascii")
+    owner_gid = pwd.getpwuid(instance.owner_uid).pw_gid
+    host, guest, passed = profile_workspace_fixture_evidence(
+        instance, path, phase="profile_guest_workspace_readback",
+        operation="workspace-file-after-vm-restart", expected=expected_bytes,
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600)
     profile_workspace_emit_coherence_evidence(
         "workspace-file-after-vm-restart", host, guest,
-        passed=(not host["content_truncated"] and not guest["content_truncated"]
-                and base64.b64decode(host["content_b64"], validate=True) == expected_bytes
-                and base64.b64decode(guest["content_b64"], validate=True) == expected_bytes
-                and host["size"] == guest["size"] == len(expected_bytes)),
+        passed=passed,
         initiator_to_cross_view_observation_ns=0)
 
 
 def create_profile_workspace_persistence_marker(
         instance, workspace: pathlib.Path, token: str) -> pathlib.Path:
-    """Create a guest-originated workspace fixture and prove host visibility before stop."""
+    """Create the independent persistence fixture and prove host visibility before stop."""
     if re.fullmatch(r"[a-f0-9]{32}", token) is None:
         raise ProfileWorkspaceEvidenceInvalid("workspace persistence token is invalid")
     path = workspace / ".profile-persistence-fixture"
@@ -2779,19 +2859,11 @@ def create_profile_workspace_persistence_marker(
     profile_workspace_exec(
         instance, "python3 -I -c " + shlex.quote(script),
         phase="profile_workspace_persistence_create")
-    host = profile_workspace_host_file_evidence(path)
-    guest = profile_workspace_guest_file_evidence(
-        instance, path.name, phase="profile_workspace_persistence_pre_restart_readback")
-    profile_workspace_require_file_security(
-        "guest-created-workspace-persistence-before-restart", host, guest,
+    host, guest, passed = profile_workspace_fixture_evidence(
+        instance, path, phase="profile_workspace_persistence_pre_restart_readback",
+        operation="guest-created-workspace-persistence-before-restart", expected=payload,
         owner_uid=instance.owner_uid, owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid,
         mode=0o600)
-    passed = (
-        not host["content_truncated"] and not guest["content_truncated"]
-        and host["size"] == guest["size"] == len(payload)
-        and base64.b64decode(host["content_b64"], validate=True) == payload
-        and base64.b64decode(guest["content_b64"], validate=True) == payload
-    )
     print("profile_workspace_persistence_evidence=" + json.dumps({
         "phase": "before-restart", "result": "PASS" if passed else "FAIL",
         "initiator_to_cross_view_observation_ns": max(
@@ -2806,9 +2878,7 @@ def create_profile_workspace_persistence_marker(
 
 def profile_workspace_export_absence_command(filename: str) -> str:
     """Probe one safe leaf under /workspace without allowing path traversal."""
-    if (not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", filename)
-            or filename in (".", "..")):
-        raise RuntimeError("workspace export probe requires one safe leaf name")
+    filename = profile_workspace_fixture_name(filename)
     script = (
         "import os\n"
         f"path='/workspace/{filename}'\n"
@@ -2823,6 +2893,29 @@ def profile_workspace_export_absence_command(filename: str) -> str:
     return "python3 -I -c " + shlex.quote(script)
 
 
+def profile_workspace_directory_identity(path: pathlib.Path, owner_uid: int
+                                         ) -> tuple[int, int, int, int, int]:
+    """Capture the exact private directory identity used by assignment fixtures."""
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ProfileWorkspaceSecurityError(
+            "workspace reassignment fixture directory has unsafe identity or mode")
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+            stat.S_IMODE(info.st_mode))
+
+
+def profile_vm_disk_identity(instance) -> tuple[int, int, int, int, int]:
+    """Return the protected disk identity and ownership that must survive reassignment."""
+    info = SINGLETON_CI.protected_path_lstat(instance.disk)
+    require(info is not None and stat.S_ISREG(info["mode"])
+            and info["uid"] == instance.vm_uid and info["gid"] == instance.vm_gid
+            and stat.S_IMODE(info["mode"]) == 0o600 and info["nlink"] == 1,
+            "profile disk identity is unavailable or unsafe")
+    return (info["device"], info["inode"], info["uid"], info["gid"],
+            stat.S_IMODE(info["mode"]))
+
+
 def qualify_public_workspace_reassignment(
         instance, peer_instance, workspace_a: pathlib.Path, workspace_b: pathlib.Path,
         workspace_denied: pathlib.Path, workspace_a_token: str,
@@ -2831,33 +2924,55 @@ def qualify_public_workspace_reassignment(
     global PROFILE_QUALIFICATION_PHASE
     require(instance.workspace_path == workspace_a,
             "primary profile is not currently assigned to workspace A")
-    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
-            == workspace_a_token,
-            "workspace A fixture changed before public reassignment")
-    require(not (workspace_b / ".profile-host-fixture").exists(),
-            "workspace B is not a fresh export-isolation fixture")
+    owner_gid = pwd.getpwuid(instance.owner_uid).pw_gid
+    sentinel_bytes = workspace_a_token.encode("ascii")
+    # This sentinel is independent of the mutable coherence and restart fixtures.
+    sentinel, sentinel_host, sentinel_guest, sentinel_ok = prepare_profile_workspace_fixture(
+        instance, workspace_a, PROFILE_REASSIGNMENT_SENTINEL, sentinel_bytes,
+        phase="profile_workspace_reassignment_sentinel_initial",
+        operation="reassignment-sentinel-initial-guest-visibility",
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600)
+    require(sentinel_ok and sentinel_guest is not None,
+            "workspace A reassignment sentinel was not initially visible in the guest")
+    sentinel_host_identity = (sentinel_host["device"], sentinel_host["inode"])
+    sentinel_guest_identity = (sentinel_guest["device"], sentinel_guest["inode"])
+    sentinel_check = (workspace_a / PROFILE_REASSIGNMENT_SENTINEL)
+    require(not (workspace_b / PROFILE_REASSIGNMENT_SENTINEL).exists()
+            and not (workspace_b / ".profile-coherence-fixture").exists(),
+            "workspace B is not a fresh independent fixture")
     require(not any(workspace_denied.iterdir()),
             "active-reassignment denial fixture is not empty")
+    denied_identity = profile_workspace_directory_identity(
+        workspace_denied, instance.owner_uid)
+    reassigned_directory_identity = profile_workspace_directory_identity(
+        workspace_b, instance.owner_uid)
+
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
+    mapping_identity = SINGLETON_CI.protected_path_lstat(mapping_path)
+    require(mapping_identity is not None, "primary profile mapping identity is unavailable")
+    mapping_bytes = SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024)
+    disk_identity = profile_vm_disk_identity(instance)
 
     def unit_signature(target):
         result = {}
         for unit in (target.vm_unit, target.proxy_unit,
                      target.workspace_unit, target.metrics_unit):
             state = SINGLETON_CI.service_state(unit)
-            result[unit] = (state.get("ActiveState"), state.get("MainPID"))
+            result[unit] = (state.get("ActiveState"), state.get("MainPID"),
+                            state.get("Result"))
         return result
 
     def require_peer_unchanged(expected, label: str) -> None:
         observed = unit_signature(peer_instance)
         require(observed == expected and all(
             active == "active" and pid is not None and int(pid) > 1
-            for active, pid in observed.values()),
+            for active, pid, _result in observed.values()),
             f"{label} changed or stopped the same-SHA peer profile")
 
     initial_primary = unit_signature(instance)
     initial_peer = unit_signature(peer_instance)
     require(all(active == "active" and pid is not None and int(pid) > 1
-                for active, pid in initial_primary.values()),
+                for active, pid, _result in initial_primary.values()),
             "public workspace reassignment requires an active primary profile")
     require_peer_unchanged(initial_peer, "initial profile state")
 
@@ -2871,13 +2986,29 @@ def qualify_public_workspace_reassignment(
     mapping, unchanged = load_qualification_instance(
         PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
     require(mapping.get("workspace", {}).get("path") == str(workspace_a)
-            and unchanged.workspace_path == workspace_a,
+            and unchanged.workspace_path == workspace_a
+            and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
             "refused active reassignment changed the committed workspace")
+    refused_mapping_identity = SINGLETON_CI.protected_path_lstat(mapping_path)
+    refused_mapping_bytes = SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024)
+    require(refused_mapping_identity == mapping_identity and refused_mapping_bytes == mapping_bytes,
+            "refused active reassignment changed profile mapping bytes or identity")
     require(unit_signature(unchanged) == initial_primary,
             "refused active reassignment changed the primary service lifecycle")
     require_peer_unchanged(initial_peer, "refused active reassignment")
     require(not any(workspace_denied.iterdir()),
             "refused active reassignment modified its candidate workspace")
+    require(profile_workspace_directory_identity(
+        workspace_denied, instance.owner_uid) == denied_identity,
+        "refused active reassignment changed its candidate directory identity")
+    _, _, sentinel_unchanged = profile_workspace_fixture_evidence(
+        unchanged, sentinel_check, phase="profile_workspace_reassignment_sentinel_refusal",
+        operation="reassignment-sentinel-after-active-refusal", expected=sentinel_bytes,
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600,
+        expected_host_identity=sentinel_host_identity,
+        expected_guest_identity=sentinel_guest_identity)
+    require(sentinel_unchanged and profile_vm_disk_identity(unchanged) == disk_identity,
+            "refused active reassignment changed sentinel or disk identity")
 
     PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_down_for_reassignment"
     run([str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
@@ -2885,7 +3016,7 @@ def qualify_public_workspace_reassignment(
         diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
     stopped = unit_signature(unchanged)
     require(all(active in ("inactive", "failed") and pid == "0"
-                for active, pid in stopped.values()),
+                for active, pid, _result in stopped.values()),
             "public profile down did not stop every primary service before reassignment")
     require_peer_unchanged(initial_peer, "primary profile down")
 
@@ -2900,18 +3031,25 @@ def qualify_public_workspace_reassignment(
             and reassigned.workspace_path == workspace_b
             and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
             "public A→B reassignment did not preserve the pinned profile mapping")
+    require(profile_workspace_directory_identity(
+        workspace_b, instance.owner_uid) == reassigned_directory_identity,
+        "public A→B reassignment changed workspace B directory identity")
     verify_profile_workspace_service(
         reassigned, reassigned.owner_uid, workspace_b, allow_proc_inconclusive=True)
     require_peer_unchanged(initial_peer, "public A→B reassignment")
     profile_guest_exec(
-        reassigned, profile_workspace_export_absence_command(".profile-host-fixture"),
+        reassigned, profile_workspace_export_absence_command(PROFILE_REASSIGNMENT_SENTINEL),
         phase="profile_guest_workspace_reassignment_export_absence")
     workspace_b_token = "workspace-b-token"
     workspace_b_guest_file = verify_profile_workspace(
         reassigned, workspace_b, workspace_b_token)
-    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
-            == workspace_a_token,
-            "public A→B reassignment modified the detached workspace A")
+    _, _, sentinel_unchanged = profile_workspace_fixture_evidence(
+        reassigned, sentinel_check, phase="profile_workspace_reassignment_sentinel_detached",
+        operation="reassignment-sentinel-detached-host-readback", expected=sentinel_bytes,
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600, guest=False,
+        expected_host_identity=sentinel_host_identity)
+    require(sentinel_unchanged and profile_vm_disk_identity(reassigned) == disk_identity,
+            "public A→B reassignment modified detached workspace A or profile disk identity")
     require(workspace_b_guest_file.read_text(encoding="ascii")
             == "guest-workspace-" + workspace_b_token,
             "guest write after A→B reassignment did not reach workspace B")
@@ -2927,7 +3065,7 @@ def qualify_public_workspace_reassignment(
         diagnostic_stage=PROFILE_QUALIFICATION_PHASE)
     stopped = unit_signature(reassigned)
     require(all(active in ("inactive", "failed") and pid == "0"
-                for active, pid in stopped.values()),
+                for active, pid, _result in stopped.values()),
             "public profile down did not stop every service before retained-assignment start")
     require_peer_unchanged(initial_peer, "primary profile down after reassignment")
     run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
@@ -2936,10 +3074,18 @@ def qualify_public_workspace_reassignment(
     mapping, retained = load_qualification_instance(
         PROFILE_NAME, instance.owner_uid, instance.runtime_sha)
     require(mapping.get("workspace", {}).get("path") == str(workspace_b)
-            and retained.workspace_path == workspace_b,
+            and retained.workspace_path == workspace_b
+            and mapping.get("runtime", {}).get("sha") == instance.runtime_sha,
             "public up without --dir did not retain workspace B")
+    require(profile_workspace_directory_identity(
+        workspace_b, instance.owner_uid) == reassigned_directory_identity
+        and profile_vm_disk_identity(retained) == disk_identity,
+        "retained workspace-B restart changed directory, disk, or pin identity")
     verify_profile_workspace_service(
         retained, retained.owner_uid, workspace_b, allow_proc_inconclusive=True)
+    profile_guest_exec(
+        retained, profile_workspace_export_absence_command(PROFILE_REASSIGNMENT_SENTINEL),
+        phase="profile_guest_workspace_reassignment_retained_export_absence")
     verify_profile_workspace_readback(
         retained, workspace_b_guest_file, workspace_b_token)
     profile_guest_exec(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
@@ -2948,9 +3094,13 @@ def qualify_public_workspace_reassignment(
     profile_guest_exec(retained, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
         "remove", persistence_marker, persistence_value),
         phase="profile_guest_persistence_retained_remove")
-    require((workspace_a / ".profile-host-fixture").read_text(encoding="ascii")
-            == workspace_a_token,
-            "retained workspace-B start modified detached workspace A")
+    _, _, sentinel_unchanged = profile_workspace_fixture_evidence(
+        retained, sentinel_check, phase="profile_workspace_reassignment_sentinel_retained",
+        operation="reassignment-sentinel-after-retained-restart", expected=sentinel_bytes,
+        owner_uid=instance.owner_uid, owner_gid=owner_gid, mode=0o600, guest=False,
+        expected_host_identity=sentinel_host_identity)
+    require(sentinel_unchanged,
+            "retained workspace-B start modified detached workspace A sentinel")
     require_peer_unchanged(initial_peer, "up without --dir after reassignment")
     print("profile_public_workspace_reassign_retained=PASS workspace=B "
           "up_without_dir=true peer_unchanged=true", flush=True)
@@ -7019,6 +7169,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         (persistence_marker, persistence_value, disk_persistence_created,
          disk_persistence_failure) = qualify_profile_tui_independently(instance, env)
 
+        # Keep named-profile recovery separate from the default fixed-unit
+        # SIGSTOP proof: profile-control has its own QMP/shutdown adapter and
+        # service layout, so that fallback result is not transferable here.
         forced_kill = timed_run(
             Stage.PROFILE_FORCED_PROCESS_STOP,
             ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",

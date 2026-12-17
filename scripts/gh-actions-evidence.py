@@ -48,6 +48,8 @@ MAX_DOWNLOAD_REDIRECTS = 4
 
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+GITHUB_LOG_TIMESTAMP_PREFIX_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z\s+")
 TOKEN_ASSIGNMENT_RE = re.compile(r"^\s*(?:export\s+)?GH_TOKEN\s*=\s*(.*?)\s*$")
 TOKEN_LIKE_RE = re.compile(
     r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
@@ -921,6 +923,7 @@ def provenance_log_values(paths: list[pathlib.Path], root: pathlib.Path,
         text = sanitize_text(text, secrets)
         for line in text.splitlines():
             line = line.strip()
+            line = GITHUB_LOG_TIMESTAMP_PREFIX_RE.sub("", line, count=1)
             for key in keys:
                 match = re.fullmatch(rf"{re.escape(key)}=([^\s]+)", line)
                 if match and "REDACTED" not in match.group(1):
