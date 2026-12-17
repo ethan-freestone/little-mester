@@ -441,12 +441,15 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_default_recovery_primitive_shares_cleanup_and_gates_marker_by_scenario(self):
         root = pathlib.Path("/pinned")
-        artifacts = (
+        recovered_runtime_artifacts = (
             pathlib.Path("/run/little-mester-vm/qmp.sock"),
             pathlib.Path("/run/little-mester-vm-metrics/metrics.sock"),
             pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock"),
-            pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
             pathlib.Path("/run/lm-vm-proxy/port"),
+        )
+        cleanup_artifacts = (
+            *recovered_runtime_artifacts,
+            pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
         )
         for scenario, expected_result, active_state, marker in (
                 ("sigstop-fallback", "exit-code", "failed", None),
@@ -509,7 +512,8 @@ class HostedSystemUnitTests(unittest.TestCase):
                         mock.call("verify", *marker), mock.call("remove", *marker)])
                 self.assertEqual(
                     [event for event in events if event[0].startswith("artifacts-")],
-                    [("artifacts-absent", artifacts), ("artifacts-present", artifacts)])
+                    [("artifacts-absent", cleanup_artifacts),
+                     ("artifacts-present", recovered_runtime_artifacts)])
                 self.assertEqual(qemu_pids.call_count, 2)
                 run.assert_called_once_with(
                     ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed",

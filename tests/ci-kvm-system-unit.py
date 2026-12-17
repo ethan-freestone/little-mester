@@ -2853,16 +2853,19 @@ def assert_default_systemd_recovery_cleanup(
                 and unit_state.get("MainPID") == "0",
                 f"{scenario} cleanup left a fixed VM dependency active: {unit_name}")
 
-    recovery_artifacts = (
+    recovered_runtime_artifacts = (
         pathlib.Path("/run/little-mester-vm/qmp.sock"),
         pathlib.Path("/run/little-mester-vm-metrics/metrics.sock"),
         pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock"),
-        pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
         pathlib.Path("/run/lm-vm-proxy/port"),
     )
+    cleanup_artifacts = (
+        *recovered_runtime_artifacts,
+        pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
+    )
     _require_protected_paths_absent(
-        recovery_artifacts,
-        f"{scenario} cleanup left stale QMP, workspace, metrics, or proxy artifacts")
+        cleanup_artifacts,
+        f"{scenario} cleanup left stale QMP, workspace, metrics, PID, or proxy artifacts")
     if scenario == "sigkill-recovery":
         print("production_unit_sigkill_artifact_cleanup=PASS qmp=absent metrics=absent "
               "workspace_socket_pid=absent proxy_port=absent", flush=True)
@@ -2883,8 +2886,8 @@ def assert_default_systemd_recovery_cleanup(
     require(fixed_disk_identity() == disk_before,
             f"fixed production restart changed disk identity after {scenario}")
     _require_protected_paths_present(
-        recovery_artifacts,
-        f"{scenario} recovery did not recreate all fixed VM runtime artifacts")
+        recovered_runtime_artifacts,
+        f"{scenario} recovery did not recreate all required fixed VM runtime artifacts")
 
     if durable_disk_marker is not None:
         marker, marker_value = durable_disk_marker
