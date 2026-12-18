@@ -41,6 +41,9 @@ TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
+PROFILE_PROBE_PARENT = pathlib.Path("/var/lib/little-mester-vm")
+PROFILE_PROBE_MARKER_ROOT = PROFILE_PROBE_PARENT / "acceptance-probe-accounts"
+PROFILE_PROBE_ACCOUNT_RE = re.compile(r"lm-policy-[0-9a-f]{16}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 PROFILE_STARTED = False
 PROFILE_VERIFIED_SHUTDOWN_DURATION_MS: int | None = None
@@ -1194,6 +1197,197 @@ def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=N
     return pty_ssh(env, command_token=uuid.uuid4().hex, reporter=reporter)
 
 
+def _acceptance_host_sudo(owner_uid: int, arguments: list[str], *,
+                          timeout: int = 15) -> subprocess.CompletedProcess:
+    owner = pwd.getpwuid(owner_uid)
+    clean_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                 "LANG": "C", "LC_ALL": "C", "TERM": "dumb"}
+    return subprocess.run(
+        ["/usr/bin/sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+        check=False, env=clean_env)
+
+
+def _probe_marker_payload(name: str, owner_uid: int, control_gid: int,
+                          expected_uid: int) -> bytes:
+    if not PROFILE_PROBE_ACCOUNT_RE.fullmatch(name):
+        raise RuntimeError("restricted probe account name is outside its fixed namespace")
+    record = {"schema_version": 1, "account": name, "owner_uid": owner_uid,
+              "control_gid": control_gid, "expected_uid": expected_uid}
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _publish_probe_marker(owner_uid: int, name: str, payload: bytes, *,
+                          create_directory: bool = False) -> None:
+    parent = os.lstat(PROFILE_PROBE_PARENT)
+    try:
+        state_group = grp.getgrnam("lm-vm")
+    except KeyError as error:
+        raise RuntimeError("shared profile state group is unavailable") from error
+    if (not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode)
+            or parent.st_uid != 0 or parent.st_gid != state_group.gr_gid
+            or stat.S_IMODE(parent.st_mode) != 0o751):
+        raise RuntimeError("acceptance probe parent has unsafe metadata")
+    try:
+        info = os.lstat(PROFILE_PROBE_MARKER_ROOT)
+    except FileNotFoundError:
+        if not create_directory:
+            raise RuntimeError("acceptance probe marker directory is missing")
+        created = _acceptance_host_sudo(owner_uid, [
+            "/usr/bin/install", "-d", "-o", "root", "-g", "root", "-m", "0755",
+            str(PROFILE_PROBE_MARKER_ROOT)])
+        if created.returncode:
+            raise RuntimeError("could not create the root-owned acceptance marker directory")
+        info = os.lstat(PROFILE_PROBE_MARKER_ROOT)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o755):
+        raise RuntimeError("acceptance probe marker directory has unsafe metadata")
+    marker = PROFILE_PROBE_MARKER_ROOT / f"{name}.json"
+    try:
+        marker_info = os.lstat(marker)
+    except FileNotFoundError:
+        marker_info = None
+    if marker_info is not None:
+        raise RuntimeError("acceptance probe marker already exists; preserving it")
+    with tempfile.TemporaryDirectory(prefix="lm-profile-probe-marker-") as raw:
+        source = pathlib.Path(raw) / "marker.json"
+        source.write_bytes(payload)
+        os.chmod(source, 0o600)
+        installed = _acceptance_host_sudo(owner_uid, [
+            "/usr/bin/install", "-o", "root", "-g", "root", "-m", "0444",
+            str(source), str(marker)])
+    if installed.returncode:
+        raise RuntimeError("could not publish root-owned acceptance probe marker")
+
+
+def _cleanup_probe_marker(owner_uid: int, marker: pathlib.Path,
+                          *, host_sudo=None) -> bool:
+    if host_sudo is None:
+        host_sudo = lambda arguments: _acceptance_host_sudo(owner_uid, arguments)
+    if marker.parent != PROFILE_PROBE_MARKER_ROOT or not PROFILE_PROBE_ACCOUNT_RE.fullmatch(
+            marker.stem.removesuffix(".json")):
+        raise RuntimeError("acceptance probe marker path is outside its fixed namespace")
+    try:
+        parent = os.lstat(PROFILE_PROBE_MARKER_ROOT)
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISDIR(parent.st_mode) or stat.S_ISLNK(parent.st_mode)
+            or parent.st_uid != 0 or parent.st_gid != 0
+            or stat.S_IMODE(parent.st_mode) != 0o755):
+        raise RuntimeError("acceptance probe marker directory has unsafe metadata")
+    try:
+        info = os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o444 or info.st_nlink != 1
+            or info.st_size > 4096):
+        raise RuntimeError("acceptance probe marker has unsafe metadata")
+    raw = marker.read_bytes()
+    try:
+        record = json.loads(raw.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("acceptance probe marker is malformed") from error
+    if (not isinstance(record, dict)
+            or set(record) != {"schema_version", "account", "owner_uid", "control_gid",
+                               "expected_uid"}
+            or type(record.get("schema_version")) is not int
+            or record["schema_version"] != 1
+            or record.get("account") != marker.name.removesuffix(".json")
+            or not PROFILE_PROBE_ACCOUNT_RE.fullmatch(record["account"])
+            or type(record.get("owner_uid")) is not int or record["owner_uid"] != owner_uid
+            or type(record.get("control_gid")) is not int
+            or not 1 <= record["control_gid"] < 1000
+            or type(record.get("expected_uid")) is not int
+            or not 100 <= record["expected_uid"] < 1000
+            or json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+            + b"\n" != raw):
+        raise RuntimeError("acceptance probe marker identity is malformed")
+    account_name = record["account"]
+    try:
+        account = pwd.getpwnam(account_name)
+    except KeyError:
+        account = None
+    if account is not None:
+        try:
+            control_group = grp.getgrnam("lm-vm-control")
+        except KeyError as error:
+            raise RuntimeError("control group disappeared; preserving acceptance account") from error
+        if (account.pw_uid != record["expected_uid"]
+                or account.pw_uid in (0, owner_uid)
+                or account.pw_gid != record["control_gid"]
+                or control_group.gr_gid != record["control_gid"]
+                or account.pw_shell != "/usr/sbin/nologin"
+                or account.pw_dir != "/nonexistent"
+                or set(os.getgrouplist(account_name, account.pw_gid)) != {account.pw_gid}):
+            raise RuntimeError("acceptance account identity changed; preserving it")
+        removed = host_sudo(["/usr/sbin/userdel", account_name])
+        if removed.returncode:
+            raise RuntimeError("could not remove the exact acceptance probe account")
+        try:
+            pwd.getpwnam(account_name)
+        except KeyError:
+            pass
+        else:
+            raise RuntimeError("acceptance probe account remained after userdel")
+    unlinked = host_sudo(["/usr/bin/unlink", "--", str(marker)])
+    if unlinked.returncode:
+        raise RuntimeError("could not remove the verified acceptance probe marker")
+    return True
+
+
+def cleanup_restricted_authorization_probe_accounts(owner_uid: int) -> int:
+    """Remove only system accounts enumerated by exact root-owned local markers."""
+    if os.getuid() != owner_uid or owner_uid == 0:
+        raise RuntimeError("acceptance fixture cleanup requires the recorded non-root owner")
+    try:
+        info = os.lstat(PROFILE_PROBE_MARKER_ROOT)
+    except FileNotFoundError:
+        return 0
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o755):
+        raise RuntimeError("acceptance probe marker directory has unsafe metadata")
+    markers = sorted(PROFILE_PROBE_MARKER_ROOT.iterdir(), key=lambda path: path.name)
+    removed = 0
+    failures = []
+    for marker in markers:
+        if not marker.name.endswith(".json"):
+            failures.append(f"unexpected marker entry: {marker.name}")
+            continue
+        try:
+            if _cleanup_probe_marker(owner_uid, marker):
+                removed += 1
+        except BaseException as error:  # noqa: BLE001 - preserve other marked fixtures
+            failures.append(f"{marker.name}:{type(error).__name__}:{error}")
+    if failures:
+        raise RuntimeError("acceptance probe cleanup refused: " + "; ".join(failures))
+    if not list(PROFILE_PROBE_MARKER_ROOT.iterdir()):
+        result = _acceptance_host_sudo(owner_uid, ["/usr/bin/rmdir", "--",
+                                                   str(PROFILE_PROBE_MARKER_ROOT)])
+        if result.returncode:
+            raise RuntimeError("could not remove the empty acceptance probe marker directory")
+    return removed
+
+
+def _remove_empty_probe_marker_directory(owner_uid: int) -> None:
+    try:
+        info = os.lstat(PROFILE_PROBE_MARKER_ROOT)
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o755):
+        raise RuntimeError("acceptance probe marker directory has unsafe metadata")
+    if not list(PROFILE_PROBE_MARKER_ROOT.iterdir()):
+        result = _acceptance_host_sudo(owner_uid, ["/usr/bin/rmdir", "--",
+                                                   str(PROFILE_PROBE_MARKER_ROOT)])
+        if result.returncode:
+            raise RuntimeError("could not remove the empty acceptance probe marker directory")
+
+
 def verify_restricted_interactive_authorization(instance, owner_uid: int) -> None:
     """Exercise the installed sudo policy as a control-group caller, not the owner."""
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
@@ -1225,15 +1419,8 @@ def verify_restricted_interactive_authorization(instance, owner_uid: int) -> Non
                 for state in units_before.values()),
             "restricted authorization probe requires an installed but stopped profile")
 
-    owner = pwd.getpwuid(owner_uid)
-    clean_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
-                 "LANG": "C", "LC_ALL": "C", "TERM": "dumb"}
-
     def host_sudo(arguments: list[str], *, timeout: int = 15) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["/usr/bin/sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            check=False, env=clean_env)
+        return _acceptance_host_sudo(owner_uid, arguments, timeout=timeout)
 
     def restricted_sudo(arguments: list[str], *, input_data: bytes = b"") -> tuple[int, str]:
         result = subprocess.run(
@@ -1245,10 +1432,19 @@ def verify_restricted_interactive_authorization(instance, owner_uid: int) -> Non
         require(len(output) <= 8192, "restricted sudo-policy probe output exceeded its bound")
         return result.returncode, output.decode("utf-8", "replace")
 
+    used_uids = {account.pw_uid for account in pwd.getpwall()}
+    available_uids = [uid for uid in range(100, 1000) if uid not in used_uids]
+    if not available_uids:
+        raise RuntimeError("no unused system UID is available for the restricted policy probe")
+    probe_uid = available_uids[int.from_bytes(os.urandom(4), "big") % len(available_uids)]
+    marker = PROFILE_PROBE_MARKER_ROOT / f"{caller}.json"
+    marker_payload = _probe_marker_payload(caller, owner_uid, control_gid, probe_uid)
+    _publish_probe_marker(owner_uid, caller, marker_payload, create_directory=True)
     created_uid: int | None = None
     try:
         added = host_sudo([
-            "/usr/sbin/useradd", "--system", "--no-create-home", "--no-user-group",
+            "/usr/sbin/useradd", "--system", "--uid", str(probe_uid),
+            "--no-create-home", "--no-user-group", "--home-dir", "/nonexistent",
             "--gid", "lm-vm-control", "--shell", "/usr/sbin/nologin", caller,
         ])
         require(added.returncode == 0, "could not create the restricted sudo-policy probe account")
@@ -1295,22 +1491,10 @@ def verify_restricted_interactive_authorization(instance, owner_uid: int) -> Non
 
     finally:
         if created_uid is not None:
-            try:
-                account = pwd.getpwnam(caller)
-            except KeyError:
-                account = None
-            if account is not None:
-                require(account.pw_uid == created_uid and account.pw_gid == control_gid
-                        and account.pw_shell == "/usr/sbin/nologin",
-                        "restricted sudo-policy probe account identity changed before cleanup")
-                removed = host_sudo(["/usr/sbin/userdel", caller])
-                require(removed.returncode == 0, "restricted sudo-policy probe account cleanup failed")
-                try:
-                    pwd.getpwnam(caller)
-                except KeyError:
-                    pass
-                else:
-                    raise RuntimeError("restricted sudo-policy probe account remained after cleanup")
+            require(created_uid == probe_uid,
+                    "restricted sudo-policy probe account UID differs from its durable marker")
+        _cleanup_probe_marker(owner_uid, marker, host_sudo=host_sudo)
+        _remove_empty_probe_marker_directory(owner_uid)
 
     require(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024) == mapping_before,
             "restricted authorization probe changed the profile mapping")
@@ -7392,6 +7576,25 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
 def main() -> int:
     global PROFILE_JOB_MODE, PROFILE_STAGE_REPORT_PATH
+    if sys.argv[1:] == ["--cleanup-host-fixtures"]:
+        if os.getuid() == 0:
+            print("host fixture cleanup must run as the enrolled non-root owner",
+                  file=sys.stderr)
+            return 2
+        owner_uid = os.getuid()
+        if os.path.lexists(PROFILE_PROBE_MARKER_ROOT):
+            authorization = subprocess.run(["/usr/bin/sudo", "-v"], check=False)
+            if authorization.returncode:
+                print("host fixture cleanup requires administrator authorization",
+                      file=sys.stderr)
+                return 2
+        try:
+            removed = cleanup_restricted_authorization_probe_accounts(owner_uid)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            print(f"host acceptance fixture cleanup refused: {error}", file=sys.stderr)
+            return 1
+        print(f"host acceptance probe fixtures cleaned: accounts_removed={removed}")
+        return 0
     sha = os.environ.get("GITHUB_SHA", "")
     if not SHA_RE.fullmatch(sha):
         print("profile qualification requires GITHUB_SHA", file=sys.stderr)

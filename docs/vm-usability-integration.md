@@ -345,35 +345,47 @@ code-update lock and releases that lock before installation; moving lock
 acquisition and adding this journal/marker/final-verification boundary are
 implementation requirements.
 
-Removing the common helper/guards is a separate explicit comprehensive-cleanup
-operation owned by #57, executed by the signed bootstrap runner rather than by
-the helper that is being removed. It takes the exclusive maintenance lease,
-code-update lock, catalog lock and host-admission lock in that order, all
-nonblocking. It refuses while any profile mapping (including an incomplete
-transaction) remains, any profile unit/job is active or pending, any
-fixed-singleton component is not inactive/job-free, any lock is busy, or
-explicit owner cleanup authorization is absent. It writes/fsyncs a
-`profile-control`/`remove` journal and typed marker before mutation, removes
-only the exact manifest-owned `95` guards, helper, control manifest, minimal
-virtiofs root, sudoers rule, owner-enrollment record, tmpfiles rule and
-dedicated owner-control group (the group is removed only if it has the recorded
-identity and no unexpected members). It daemon-reloads, then verifies either
-the exact baseline `90` state on all four installed singleton units (workspace
-`20` exactly matches an assignment, or is absent together with the assignment),
-or the
-provably absent/no-state/no-drop-in singleton state accepted by bootstrap. The
-transaction marker is removed only after the final verification and commit. It
-preserves the fixed singleton's `90` code-update guards, base units,
-`/usr/lib` runtime, disk and credentials; the original development VM, all
-workspaces and all installed SHA runtimes are outside the remover's allowlist.
-It also preserves the administrator-enrolled release key. The signed bootstrap
-artifact remains available for recovery if the helper is gone: recovery verifies
-the same transaction and may resume removal or restore the exact signed control
-artifact. No timeout or ordinary helper request clears an interrupted marker.
-After commit, it leaves the root-owned lock files/directory under `/run` until
-reboot rather than unlinking a lock inode while held; it removes the tmpfiles
-rule so the transient lock directory is not recreated. The marker is transaction
-state, not a persistent profile-reference database.
+Host unbootstrap is an explicit owner operation, separate from profile `remove`.
+`./lab vm unbootstrap --preview` is read-only and returns the exact target plan
+and digest. Applying it requires a second command,
+`./lab vm unbootstrap --authorize <plan_sha256>`, a fresh under-lock plan match,
+and the exact digest typed at the terminal. It takes the exclusive maintenance
+lease, code-update lock, catalog lock and host-admission lock nonblocking. It
+refuses while any profile mapping/state, profile service/job, fixed singleton
+service/job, incomplete transaction, ambiguous ownership record, busy lock, or
+drifted managed target exists. No profile data is implicitly deleted to satisfy
+these checks.
+
+The transaction journals exact prior bytes/modes before changing only verified
+profile-control targets. It restores pre-bootstrap files, removes managed
+control assets, and removes bootstrap-created trust enrollment, owner enrollment,
+owner group membership, and workspace helper only when their ownership and
+current identity still match. It always preserves the reusable code-update lock,
+its `/etc/little-mester-vm` parent, and the `lm-vm-control` group as shared host
+substrate; unlinking the lock inode during teardown could split the shared lock
+domain. It also preserves shared `/usr/lib/little-mester-vm` substrate and the
+minimal virtiofs package, unrelated files, all immutable runtime trees,
+profile/workspace data, development signing keys, and the original singleton
+development VM. Pre-existing or subsequently shared state is retained. A legacy
+control installation without one committed pre-bootstrap journal is refused
+and preserved rather than reconstructed from current files. After the control
+manifest is gone, the signed `./lab vm unbootstrap --recover` route can resume
+only the exact journaled transaction after the owner types its transaction ID;
+no ordinary operation or timeout clears a marker. Busy lock inodes under `/run`
+remain until reboot. Missing or ambiguous ownership evidence always refuses
+rather than guessing. After successful unbootstrap, repeat first use with the
+clean committed checkout and `./lab vm bootstrap`; locally available Git
+objects are sufficient, and this does not use hosted CI trust.
+
+Local acceptance also has a narrowly scoped crash-recovery cleanup for the
+temporary `lm-policy-<random>` system account used by the restricted-sudo probe.
+It records the intended UID and owner in a root-owned marker under
+`/var/lib/little-mester-vm/acceptance-probe-accounts` before account creation,
+so the marker survives reboot. Cleanup verifies the exact no-home/no-login
+account before removal and never scans or deletes unmarked accounts. If
+interrupted, the owner may run `python3 tests/ci-kvm-profile.py
+--cleanup-host-fixtures`; it does not require `GITHUB_SHA` and is separate from
+hosted CI profile cleanup.
 Unknown helper API or metadata schemas refuse before profile metadata, accounts,
 units, or VM state are mutated. The legacy `/usr/lib/little-mester-vm` singleton
 is not a bootstrap source and is neither copied nor updated.
@@ -390,6 +402,14 @@ mode and blob object ID, and compares those IDs with the bytes it extracts. The
 helper does not run candidate Git or candidate code as root. A supplied proof
 must validate even when the same SHA already exists; reuse cannot skip proof or
 archive validation.
+
+Bootstrap, control update, and profile runtime install use only the selected
+clean commit and locally available Git objects; they do not fetch source or
+release metadata from GitHub. The owner-side builders use fixed local Git
+object/tree operations, and the protected runtime installer revalidates the
+Git-tree proof. This offline property does not apply to hosted CI orchestration:
+CI signing trust remains separately provisioned and must never be substituted
+for release or host-local development trust.
 
 The fixed helper's runtime allowlist and API constants remain authoritative. Its
 bounded extractor rejects traversal, duplicate/unexpected entries, links,

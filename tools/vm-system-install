@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import fcntl
 import grp
 import hashlib
@@ -212,6 +213,8 @@ CODE_UPDATE_MARKER = pathlib.Path("/etc/little-mester-vm/code-update.in-progress
 CODE_ROLLBACK_ROOT = pathlib.Path("/var/lib/little-mester-vm-code-rollback")
 PROFILE_CONTROL_JOURNAL_ROOT = pathlib.Path(
     "/var/lib/little-mester-vm-control-transactions")
+PROFILE_CONTROL_BOOTSTRAP_RECORD = pathlib.Path(
+    "/var/lib/little-mester-vm-control-bootstrap.json")
 PROFILE_CONTROL_TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -277,6 +280,8 @@ PROFILE_CONTROL_TMPFILES_PAYLOAD = (
     b"d /run/little-mester-vm-control 0755 root root - -\n")
 PROFILE_CONTROL_LOCK_ROOT = pathlib.Path("/run/little-mester-vm-control")
 PROFILE_MAPPING_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
+PROFILE_STATE_ROOT = pathlib.Path("/var/lib/little-mester-vm/profiles")
+PROFILE_RUNTIME_ROOT = pathlib.Path("/run/little-mester-vm-profiles")
 PROFILE_CONTROL_SUDOERS_BYTES = (
     b"# Fixed owner protocol and narrowly scoped interactive profile routes.\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
@@ -875,7 +880,7 @@ def _control_write_json(path: pathlib.Path, payload: dict, *, replace: bool) -> 
                             or staged_record.get("journal") != payload.get("journal")
                             or staged_record.get("schema_version") != 1
                             or staged_record.get("operation") not in
-                            ("install", "update", "rollback", "bootstrap")):
+                            ("install", "update", "rollback", "bootstrap", "unbootstrap")):
                         refuse("profile-control transaction staging record differs from this operation")
                     if staged_record == payload:
                         encoded = staged
@@ -1000,6 +1005,172 @@ def _control_target_state(path: pathlib.Path, *, max_bytes: int = 1024 * 1024) -
             "nlink": info.st_nlink, "size": len(content),
             "sha256": hashlib.sha256(content).hexdigest(),
             "content": base64.b64encode(content).decode("ascii")}
+
+
+def _bootstrap_ownership_body(record: dict) -> dict:
+    body = _control_verify_seal(record)
+    created = body.get("created")
+    expected_created = {"control_group", "control_membership", "config_directory",
+                        "code_update_lock", "workspace_helper", "lib_directory",
+                        "trust_key"}
+    directories = body.get("control_directories")
+    allowed_directories = {
+        "/usr/libexec/little-mester-vm", str(PROFILE_CONTROL_LOCK_ROOT),
+        str(PROFILE_CONTROL_JOURNAL_ROOT), str(PROFILE_CONTROL_TMPFILES.parent),
+        *(str(path.parent) for path in PROFILE_CONTROL_GUARD_TARGETS.values()),
+    }
+    control_gid = body.get("control_gid")
+    trust_digest = body.get("trust_key_sha256")
+    if (set(body) != {"schema_version", "owner", "uid", "control_gid", "legacy_unowned",
+                      "created", "control_directories", "trust_key_sha256"}
+            or body.get("schema_version") != 1
+            or not isinstance(body.get("owner"), str)
+            or re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", body["owner"]) is None
+            or type(body.get("uid")) is not int or body["uid"] <= 0
+            or (control_gid is not None and
+                (type(control_gid) is not int or not 1 <= control_gid < 1000))
+            or (trust_digest is not None and
+                (not isinstance(trust_digest, str)
+                 or re.fullmatch(r"[0-9a-f]{64}", trust_digest) is None))
+            or type(body.get("legacy_unowned")) is not bool
+            or not isinstance(created, dict) or set(created) != expected_created
+            or any(type(value) is not bool for value in created.values())
+            or created.get("trust_key") != (trust_digest is not None)
+            or not isinstance(directories, list)
+            or any(not isinstance(path, str) or not path.startswith("/")
+                   or str(pathlib.Path(path)) != path
+                   or path not in allowed_directories for path in directories)
+            or len(set(directories)) != len(directories)):
+        refuse("profile-control bootstrap ownership record is malformed")
+    return body
+
+
+def _read_bootstrap_ownership_record(*, required: bool = True) -> tuple[dict, dict] | None:
+    try:
+        info = os.lstat(PROFILE_CONTROL_BOOTSTRAP_RECORD)
+    except FileNotFoundError:
+        if required:
+            refuse("profile-control bootstrap ownership evidence is unavailable; preserving host state")
+        return None
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        refuse("profile-control bootstrap ownership record has unsafe metadata")
+    record = _control_read_json(PROFILE_CONTROL_BOOTSTRAP_RECORD, limit=64 * 1024)
+    return record, _bootstrap_ownership_body(record)
+
+
+def _write_bootstrap_ownership_record(record: dict, *, replace: bool) -> dict:
+    _bootstrap_ownership_body(record)
+    sealed = _control_seal({key: value for key, value in record.items() if key != "sha256"})
+    _control_write_json(PROFILE_CONTROL_BOOTSTRAP_RECORD, sealed, replace=replace)
+    return sealed
+
+
+def _create_bootstrap_ownership_record(owner: str, owner_uid: int) -> None:
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is not None:
+        _record, body = loaded
+        if body["owner"] != owner or body["uid"] != owner_uid:
+            refuse("profile-control bootstrap ownership record belongs to another owner")
+        return
+    account = pwd.getpwnam(owner)
+    try:
+        control_group = grp.getgrnam("lm-vm-control")
+    except KeyError:
+        control_group = None
+    member = bool(control_group and (
+        owner in control_group.gr_mem or account.pw_gid == control_group.gr_gid))
+    config_directory = pathlib.Path("/etc/little-mester-vm")
+    workspace_helper = pathlib.Path(FILES["lib/vm/system-vm-workspace.py"][0])
+    created = {
+        "control_group": control_group is None,
+        "control_membership": not member,
+        "config_directory": not os.path.lexists(config_directory),
+        "code_update_lock": not os.path.lexists(CODE_UPDATE_LOCK),
+        "workspace_helper": not os.path.lexists(workspace_helper),
+        "lib_directory": not os.path.lexists(pathlib.Path("/usr/lib/little-mester-vm")),
+        "trust_key": False,
+    }
+    body = {"schema_version": 1, "owner": owner, "uid": owner_uid,
+            "control_gid": control_group.gr_gid if control_group else None,
+            "legacy_unowned": False, "created": created, "control_directories": [],
+            "trust_key_sha256": None}
+    record = _control_seal(body)
+    try:
+        _write_bootstrap_ownership_record(record, replace=False)
+    except FileExistsError as error:
+        raise RuntimeError("profile-control bootstrap ownership record appeared concurrently") from error
+
+
+def _create_legacy_bootstrap_ownership_record(owner: str, owner_uid: int) -> None:
+    if _read_bootstrap_ownership_record(required=False) is not None:
+        return
+    try:
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    except KeyError as error:
+        raise RuntimeError("profile-control group is unavailable for legacy ownership tracking") from error
+    body = {"schema_version": 1, "owner": owner, "uid": owner_uid,
+            "control_gid": control_gid, "legacy_unowned": True,
+            "created": {"control_group": False, "control_membership": False,
+                        "config_directory": False, "code_update_lock": False,
+                        "workspace_helper": False, "lib_directory": False,
+                        "trust_key": False},
+            "control_directories": [], "trust_key_sha256": None}
+    try:
+        _write_bootstrap_ownership_record(_control_seal(body), replace=False)
+    except FileExistsError as error:
+        raise RuntimeError("legacy profile-control ownership record appeared concurrently") from error
+
+
+def _record_profile_control_directories() -> None:
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is None:
+        return
+    record, body = loaded
+    if body["legacy_unowned"]:
+        return
+    candidates = [pathlib.Path("/usr/libexec/little-mester-vm"),
+                  PROFILE_CONTROL_LOCK_ROOT, PROFILE_CONTROL_JOURNAL_ROOT,
+                  PROFILE_CONTROL_TMPFILES.parent]
+    candidates.extend(path.parent for path in PROFILE_CONTROL_GUARD_TARGETS.values())
+    created = set(body["control_directories"])
+    for path in candidates:
+        if not os.path.lexists(path):
+            created.add(str(path))
+    updated = dict(body)
+    updated["control_directories"] = sorted(created)
+    _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
+
+
+def _mark_bootstrap_trust_key_created() -> None:
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is None:
+        return
+    record, body = loaded
+    if body["legacy_unowned"]:
+        return
+    updated = dict(body)
+    updated["created"] = {**body["created"], "trust_key": True}
+    updated["trust_key_sha256"] = hashlib.sha256(
+        PROFILE_CONTROL_TRUST_KEY.read_bytes()).hexdigest()
+    _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
+
+
+def _record_bootstrap_control_gid() -> None:
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is None:
+        return
+    _record, body = loaded
+    try:
+        control_gid = grp.getgrnam("lm-vm-control").gr_gid
+    except KeyError:
+        refuse("profile-control bootstrap group disappeared during preparation")
+    if body["control_gid"] not in (None, control_gid):
+        refuse("profile-control bootstrap group identity changed during preparation")
+    updated = dict(body)
+    updated["control_gid"] = control_gid
+    _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
 
 
 def _control_candidate_record(record: dict | None, payload: bytes, mode: int) -> dict:
@@ -1200,7 +1371,8 @@ def _control_read_marker() -> dict:
         expected_journal = str(_rollback_snapshot_path(marker["candidate_sha"]))
     if (set(marker) != required or marker.get("schema_version") != 1
             or owner not in ("profile-control", "protected-fixed-system")
-            or (owner == "profile-control" and operation not in ("bootstrap", "update"))
+            or (owner == "profile-control"
+                and operation not in ("bootstrap", "update", "unbootstrap"))
             or (owner == "protected-fixed-system" and operation not in ("install", "update", "rollback"))
             or not isinstance(marker.get("transaction_id"), str)
             or re.fullmatch(r"[0-9a-f]{32}", marker["transaction_id"]) is None
@@ -1235,6 +1407,11 @@ def install_profile_control(root: pathlib.Path, owner: str,
         refuse("signed profile-control installation requires root")
     layout = _profile_control_layout(layout)
     _validate_profile_control_layout(layout)
+    if (not _read_bootstrap_ownership_record(required=False)
+            and os.path.lexists(PROFILE_CONTROL_MANIFEST)):
+        owner_info = pwd.getpwnam(owner)
+        _create_legacy_bootstrap_ownership_record(owner, owner_info.pw_uid)
+    _record_profile_control_directories()
     try:
         control_group = grp.getgrnam("lm-vm-control")
     except KeyError as error:
@@ -1248,6 +1425,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
             if not recover:
                 refuse("a maintenance transaction is incomplete; use explicit signed recovery")
             marker_preflight = _control_read_marker()
+            if marker_preflight.get("operation") == "unbootstrap":
+                refuse("profile-control unbootstrap is incomplete; recover it with the explicit unbootstrap command")
             if marker_preflight["owner"] != "profile-control":
                 refuse("common signed recovery cannot adopt a foreign maintenance marker")
             journal_preflight = _control_read_json(pathlib.Path(marker_preflight["journal"]))
@@ -1512,6 +1691,20 @@ def _profile_control_units_and_jobs() -> tuple[list[str], list[str]]:
     return sorted(set(active)), sorted(set(jobs))
 
 
+def _profile_control_unit_files() -> list[str]:
+    pattern = re.compile(
+        r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "list-unit-files", "--type=service",
+         "--no-legend", "--no-pager"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        timeout=15, check=False)
+    if result.returncode:
+        refuse("could not verify installed named-profile service unit files")
+    return sorted({line.split()[0] for line in (result.stdout or "").splitlines()
+                   if line.split() and pattern.fullmatch(line.split()[0])})
+
+
 def _validate_profile_control_candidate(helper: bytes) -> tuple[int, int, int, int]:
     values = {}
     for name in ("PROFILE_CONTROL_API", "PROFILE_CONTROL_API_MIN",
@@ -1595,6 +1788,7 @@ def _validate_existing_profile_control_assets(
     if not manifest_present:
         shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
                   pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
+        shared_code_lock = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
         present = {path for path in shared if path.exists() or path.is_symlink()}
         root_present = PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink()
         if present or root_present:
@@ -1611,6 +1805,21 @@ def _validate_existing_profile_control_assets(
                                         PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
         for path in targets:
             if path in shared:
+                continue
+            if path == OWNER_RECORD:
+                current = _control_target_state(path)
+                payload, mode = targets[path]
+                if current is not None and (current["uid"] != 0 or current["gid"] != 0
+                        or current["mode"] != mode or current["size"] != len(payload)
+                        or current["sha256"] != hashlib.sha256(payload).hexdigest()):
+                    refuse("pre-existing owner enrollment differs from this owner; preserving it")
+                continue
+            if path == shared_code_lock:
+                current = _control_target_state(path)
+                payload, mode = targets[path]
+                if current is not None and (current["mode"] != mode
+                        or current["sha256"] != hashlib.sha256(payload).hexdigest()):
+                    refuse("shared code-update helper drifted; preserving it")
                 continue
             if path.exists() or path.is_symlink():
                 refuse(f"unmanifested profile-control asset exists; preserving it: {path}")
@@ -1877,6 +2086,1053 @@ def _require_no_control_recovery_journal() -> None:
         body = _control_verify_seal(_control_read_json(entry))
         if body.get("phase") != "committed":
             refuse("an incomplete signed control journal requires explicit recovery")
+
+
+def _read_control_journals(*, allow_unbootstrap: bool = False) -> list[tuple[pathlib.Path, dict]]:
+    root = PROFILE_CONTROL_JOURNAL_ROOT
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return []
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        refuse("profile-control transaction journal directory is unsafe")
+    records = []
+    for entry in sorted(root.iterdir(), key=lambda path: path.name):
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+            refuse("profile-control transaction directory contains an unexpected entry")
+        record = _control_read_json(entry)
+        body = _control_verify_seal(record)
+        if (set(body) != {"schema_version", "owner", "operation", "transaction_id",
+                          "candidate_sha", "artifact_sha256", "bootstrap_state", "phase",
+                          "targets"}
+                or body.get("schema_version") != 1 or body.get("owner") != "profile-control"
+                or body.get("operation") not in ("bootstrap", "update", "unbootstrap")
+                or body.get("transaction_id") != entry.stem
+                or not re.fullmatch(r"[0-9a-f]{40}", body.get("candidate_sha", ""))
+                or not re.fullmatch(r"[0-9a-f]{64}", body.get("artifact_sha256", ""))
+                or body.get("bootstrap_state") not in ("all-absent", "installed")
+                or body.get("phase") not in
+                ("prepared", "publishing", "verified", "committed")
+                or not isinstance(body.get("targets"), list)):
+            refuse("profile-control transaction journal has an unsupported schema")
+        if body["phase"] != "committed":
+            marker = _read_maintenance_marker()
+            if not (allow_unbootstrap and body["operation"] == "unbootstrap"
+                    and marker is not None and marker.get("operation") == "unbootstrap"
+                    and marker.get("transaction_id") == body["transaction_id"]):
+                refuse("an incomplete profile-control transaction must be recovered first")
+        records.append((entry, body))
+    return records
+
+
+def _read_profile_control_owner() -> tuple[str, pwd.struct_passwd, dict]:
+    try:
+        state = _control_target_state(OWNER_RECORD)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError("profile-control owner enrollment is unavailable") from error
+    if state is None:
+        refuse("profile-control owner enrollment is absent; preserving host state")
+    if state["mode"] != 0o600:
+        refuse("profile-control owner enrollment has unsafe permissions")
+    try:
+        value = json.loads(base64.b64decode(state["content"], validate=True),
+                           object_pairs_hook=_unique_json_pairs)
+    except (ValueError, UnicodeError, json.JSONDecodeError, RuntimeError) as error:
+        raise RuntimeError("profile-control owner enrollment is malformed") from error
+    if (not isinstance(value, dict) or set(value) != {"schema_version", "uid", "runtime_root"}
+            or value.get("schema_version") != 2 or type(value.get("uid")) is not int
+            or not isinstance(value.get("runtime_root"), str)):
+        refuse("profile-control owner enrollment has an unsupported schema")
+    try:
+        account = pwd.getpwuid(value["uid"])
+    except KeyError as error:
+        raise RuntimeError("profile-control owner account no longer exists") from error
+    return account.pw_name, account, value
+
+
+def _installed_runtime_is_exact(root: pathlib.Path) -> None:
+    helper = root / "lib/vm/profile-control.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "unbootstrap_pinned_profile_control", helper)
+        if spec is None or spec.loader is None:
+            refuse("pinned profile-control runtime verifier is unavailable")
+        module = importlib.util.module_from_spec(spec)
+        old = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = old
+        module._runtime_manifest(root.name, root=root, runtime_root=root.parent)
+    except (OSError, RuntimeError, ValueError, AttributeError) as error:
+        raise RuntimeError("pinned profile-control runtime failed its immutable manifest check") from error
+
+
+def _profile_control_dependency_blockers(layout: ProfileControlLayout) -> list[str]:
+    blockers = []
+    singleton_presence = [os.path.lexists(layout.systemd_unit_directory / unit)
+                         for unit in layout.system_units]
+    if any(singleton_presence) and not all(singleton_presence):
+        blockers.append("fixed singleton unit installation is partial or ambiguous")
+    try:
+        _require_system_units_stopped()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        blockers.append(f"fixed singleton services/jobs are not safely stopped ({type(error).__name__})")
+    try:
+        active, jobs = _profile_control_units_and_jobs()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        blockers.append(f"named-profile service/job state is unavailable ({type(error).__name__})")
+        active, jobs = [], []
+    blockers.extend(f"named-profile service is active or ambiguous: {unit}"
+                    for unit in active)
+    blockers.extend(f"named-profile service has a pending job: {unit}" for unit in jobs)
+    try:
+        installed_units = _profile_control_unit_files()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        blockers.append(f"named-profile service unit files cannot be inspected ({type(error).__name__})")
+        installed_units = []
+    blockers.extend(f"named-profile service unit file remains: {unit}"
+                    for unit in installed_units)
+
+    unit_dir = layout.systemd_unit_directory
+    profile_unit_re = re.compile(
+        r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
+    try:
+        for entry in unit_dir.iterdir():
+            if profile_unit_re.fullmatch(entry.name):
+                blockers.append(f"named-profile service unit remains: {entry}")
+    except OSError:
+        blockers.append("systemd unit directory cannot be inspected")
+
+    mapping_root = PROFILE_MAPPING_ROOT
+    try:
+        info = os.lstat(mapping_root)
+    except FileNotFoundError:
+        info = None
+    except OSError:
+        blockers.append("named-profile catalog cannot be inspected")
+        info = None
+    if info is not None:
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            blockers.append("named-profile catalog has unsafe metadata")
+        else:
+            try:
+                if os.listdir(mapping_root):
+                    blockers.append("named-profile mappings remain")
+            except OSError:
+                blockers.append("named-profile catalog cannot be enumerated")
+    profile_identity = re.compile(r"lm[vpw]-[0-9a-f]{12}")
+    try:
+        profile_accounts = sorted({account.pw_name for account in pwd.getpwall()
+                                   if profile_identity.fullmatch(account.pw_name)} |
+                                  {group.gr_name for group in grp.getgrall()
+                                   if profile_identity.fullmatch(group.gr_name)})
+        blockers.extend(f"named-profile service identity remains: {name}"
+                        for name in profile_accounts)
+    except OSError:
+        blockers.append("named-profile service identities cannot be inspected")
+    profile_state_root = PROFILE_STATE_ROOT
+    try:
+        state_info = os.lstat(profile_state_root)
+    except FileNotFoundError:
+        state_info = None
+    except OSError:
+        blockers.append("named-profile persistent state cannot be inspected")
+        state_info = None
+    if state_info is not None:
+        if (not stat.S_ISDIR(state_info.st_mode) or stat.S_ISLNK(state_info.st_mode)
+                or state_info.st_uid != 0):
+            blockers.append("named-profile persistent state root has unsafe metadata")
+        else:
+            try:
+                if os.listdir(profile_state_root):
+                    blockers.append("named-profile persistent state remains")
+            except OSError:
+                blockers.append("named-profile persistent state cannot be enumerated")
+    profile_runtime_root = PROFILE_RUNTIME_ROOT
+    try:
+        runtime_info = os.lstat(profile_runtime_root)
+    except FileNotFoundError:
+        runtime_info = None
+    except OSError:
+        blockers.append("named-profile runtime state cannot be inspected")
+        runtime_info = None
+    if runtime_info is not None:
+        if (not stat.S_ISDIR(runtime_info.st_mode) or stat.S_ISLNK(runtime_info.st_mode)
+                or runtime_info.st_uid != 0):
+            blockers.append("named-profile runtime state has unsafe metadata")
+        else:
+            try:
+                if os.listdir(profile_runtime_root):
+                    blockers.append("named-profile runtime state remains")
+            except OSError:
+                blockers.append("named-profile runtime state cannot be enumerated")
+    return blockers
+
+
+def _prior_state_for_unbootstrap(prior: dict | None, *, target: pathlib.Path,
+                                 expected_mode: int) -> dict | None:
+    if prior is None:
+        return None
+    keys = {"dev", "ino", "uid", "gid", "mode", "nlink", "size", "sha256", "content"}
+    try:
+        payload = base64.b64decode(prior["content"], validate=True)
+    except (KeyError, ValueError, TypeError) as error:
+        raise RuntimeError("bootstrap journal prior asset is malformed") from error
+    if (not isinstance(prior, dict) or set(prior) != keys
+            or type(prior.get("dev")) is not int or prior["dev"] <= 0
+            or type(prior.get("ino")) is not int or prior["ino"] <= 0
+            or type(prior.get("uid")) is not int or prior["uid"] != 0
+            or type(prior.get("gid")) is not int or prior["gid"] != 0
+            or type(prior.get("mode")) is not int or prior["mode"] != expected_mode
+            or type(prior.get("nlink")) is not int or prior["nlink"] != 1
+            or type(prior.get("size")) is not int or prior["size"] != len(payload)
+            or not isinstance(prior.get("sha256"), str)
+            or not isinstance(prior.get("content"), str)
+            or prior.get("sha256") != hashlib.sha256(payload).hexdigest()):
+        refuse(f"bootstrap journal prior state is unsafe for {target}")
+    return {"uid": 0, "gid": 0, "mode": expected_mode,
+            "size": len(payload), "sha256": prior["sha256"], "content": prior["content"]}
+
+
+def _state_matches_unbootstrap_desired(current: dict | None, desired: dict | None) -> bool:
+    if desired is None:
+        return current is None
+    return (current is not None and all(current.get(key) == desired.get(key)
+            for key in ("uid", "gid", "mode", "size", "sha256")))
+
+
+def _require_bootstrap_ownership_journal(
+        journals: list[tuple[pathlib.Path, dict]]) -> tuple[pathlib.Path, dict]:
+    bootstraps = [(path, body) for path, body in journals
+                  if body.get("operation") == "bootstrap"]
+    if len(bootstraps) != 1:
+        refuse("unbootstrap requires exactly one committed bootstrap ownership journal; "
+               "legacy installs without a pre-bootstrap snapshot are preserved")
+    return bootstraps[0]
+
+
+def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
+                                         ownership: dict, *,
+                                         singleton_present: bool) -> None:
+    if singleton_present:
+        return
+    created = ownership["created"]
+    group = None
+    try:
+        group = grp.getgrnam("lm-vm-control")
+    except KeyError:
+        pass
+    if group is not None and group.gr_gid != ownership["control_gid"]:
+        refuse("profile-control group identity changed; preserving it")
+    if created["control_membership"] and group is not None:
+        account = pwd.getpwnam(owner)
+        if account.pw_gid == group.gr_gid:
+            refuse("owner now uses lm-vm-control as primary group; preserving it")
+        # Unrelated supplementary members are preserved; the owner membership
+        # remains independently attributable to this bootstrap record.
+    if created["workspace_helper"]:
+        workspace = pathlib.Path(FILES["lib/vm/system-vm-workspace.py"][0])
+        if os.path.lexists(workspace):
+            expected = source_payload(root, "lib/vm/system-vm-workspace.py", owner)
+            state = _control_target_state(workspace)
+            if (state is None or state["mode"] != FILES["lib/vm/system-vm-workspace.py"][1]
+                    or state["sha256"] != hashlib.sha256(expected).hexdigest()):
+                refuse("bootstrap-created workspace helper changed; preserving it")
+    if created["code_update_lock"] and os.path.lexists(CODE_UPDATE_LOCK):
+        lock = _control_target_state(CODE_UPDATE_LOCK, max_bytes=1)
+        if (lock is None or lock["size"] != 0 or lock["uid"] != 0
+                or lock["gid"] != ownership["control_gid"]
+                or lock["mode"] != 0o660 or lock["nlink"] != 1):
+            refuse("bootstrap-created code-update lock changed; preserving it")
+    config = pathlib.Path("/etc/little-mester-vm")
+    if created["config_directory"] and os.path.lexists(config):
+        info = os.lstat(config)
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != ownership["control_gid"]
+                or stat.S_IMODE(info.st_mode) != 0o750):
+            refuse("bootstrap-created config directory changed; preserving it")
+
+
+def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
+                                      layout: ProfileControlLayout | None = None) -> dict:
+    layout = _profile_control_layout(layout)
+    if root.parent != pathlib.Path("/opt/little-mester/v3"):
+        refuse("unbootstrap requires an exact installed v3 runtime")
+    _installed_runtime_is_exact(root)
+    enrolled_owner, account, enrollment = _read_profile_control_owner()
+    if owner != enrolled_owner or os.environ.get("SUDO_USER") != enrolled_owner:
+        refuse("unbootstrap must be authorized by the enrolled profile-control owner")
+    if enrollment["runtime_root"] != str(root.parent):
+        refuse("profile-control owner record does not identify the fixed v3 runtime root")
+    ownership_loaded = _read_bootstrap_ownership_record()
+    assert ownership_loaded is not None
+    _ownership_record, ownership = ownership_loaded
+    if ownership["owner"] != owner or ownership["uid"] != account.pw_uid:
+        refuse("profile-control bootstrap ownership evidence belongs to another owner")
+    if ownership["control_gid"] is None and os.path.lexists(PROFILE_CONTROL_MANIFEST):
+        refuse("profile-control bootstrap group identity is unjournaled; preserving it")
+    blockers = _profile_control_dependency_blockers(layout)
+    if blockers:
+        refuse("unbootstrap refused: " + "; ".join(blockers))
+    marker = _read_maintenance_marker()
+    if marker is not None:
+        refuse("a maintenance transaction is present; preserve it and recover it explicitly")
+    journals = _read_control_journals()
+    bootstrap_path, bootstrap = _require_bootstrap_ownership_journal(journals)
+
+    payloads = {}
+    for relative in PROFILE_CONTROL_BUNDLE_FILES:
+        path = root / relative
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse(f"pinned control source is unsafe during unbootstrap: {relative}")
+        payloads[relative] = path.read_bytes()
+    targets = _control_targets(root, owner, account, payloads, root.parent)
+    _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                  PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    expected_paths = sorted(str(path) for path in targets)
+    rows = bootstrap.get("targets")
+    if (not isinstance(rows, list) or len(rows) != len(expected_paths)
+            or any(not isinstance(row, dict) for row in rows)
+            or [row.get("path") if isinstance(row, dict) else None for row in rows]
+            != expected_paths):
+        refuse("bootstrap ownership journal differs from the fixed signed control inventory")
+    prior_by_path = {}
+    for row in rows:
+        target = pathlib.Path(row["path"])
+        candidate = row.get("candidate")
+        expected_payload, expected_mode = targets[target]
+        if (not isinstance(candidate, dict)
+                or candidate.get("mode") != expected_mode
+                or candidate.get("size") != len(expected_payload)
+                or candidate.get("sha256") != hashlib.sha256(expected_payload).hexdigest()
+                or candidate.get("payload") != base64.b64encode(expected_payload).decode("ascii")):
+            refuse("bootstrap ownership journal candidate differs from the pinned runtime")
+        current = _control_target_state(target)
+        if (current is None or current["uid"] != 0 or current["gid"] != 0
+                or current["mode"] != expected_mode or current["size"] != len(expected_payload)
+                or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
+            refuse(f"signed profile-control asset drifted; preserving it: {target}")
+        prior_by_path[target] = _prior_state_for_unbootstrap(
+            row.get("prior"), target=target, expected_mode=expected_mode)
+
+    # These three files and the verified minimal virtiofs root are shared
+    # substrate. They remain available for the legacy VM and repeat bootstrap.
+    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
+              pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
+              pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")}
+    actions = []
+    journal_targets = []
+    for target in sorted(targets, key=str):
+        current = _control_target_state(target)
+        if target in shared:
+            actions.append({"path": str(target), "action": "preserve-shared-control-substrate"})
+            continue
+        desired = prior_by_path[target]
+        action = "remove-managed-file" if desired is None else "restore-pre-bootstrap-file"
+        actions.append({"path": str(target), "action": action,
+                        "prior_mode": desired["mode"] if desired else None,
+                        "prior_sha256": desired["sha256"] if desired else None})
+        journal_targets.append({"path": str(target), "before": current, "desired": desired})
+
+    created = ownership["created"]
+    trust_state = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+    if created["trust_key"]:
+        if (trust_state is None or trust_state["sha256"] != ownership["trust_key_sha256"]
+                or trust_state["mode"] != 0o644):
+            refuse("bootstrap-created trust enrollment changed; preserving it")
+        trust_payload = base64.b64decode(trust_state["content"])
+        _profile_control_key_fingerprint(trust_payload)
+        actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                        "action": "remove-bootstrap-created-trust-enrollment"})
+        journal_targets.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                                "before": trust_state, "desired": None})
+    elif trust_state is not None:
+        actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                        "action": "preserve-pre-existing-trust-enrollment"})
+
+    singleton_present = any(
+        os.path.lexists(layout.systemd_unit_directory / unit) for unit in layout.system_units)
+    _validate_bootstrap_substrate_cleanup(
+        root, owner, ownership, singleton_present=singleton_present)
+    if created["control_membership"] and not singleton_present:
+        try:
+            group = grp.getgrnam("lm-vm-control")
+        except KeyError:
+            group = None
+        if group is not None and group.gr_gid != ownership["control_gid"]:
+            refuse("bootstrap-created control group identity changed; preserving it")
+        if group is None:
+            actions.append({"path": "lm-vm-control membership", "action": "already-absent"})
+        else:
+            account_now = pwd.getpwnam(owner)
+            if account_now.pw_gid == group.gr_gid:
+                refuse("owner now uses the control group as its primary group; preserving membership")
+            actions.append({"path": "lm-vm-control membership",
+                            "action": "remove-bootstrap-added-owner-membership"})
+    if created["control_group"] and not singleton_present:
+        try:
+            group = grp.getgrnam("lm-vm-control")
+        except KeyError:
+            group = None
+        if group is not None and group.gr_gid != ownership["control_gid"]:
+            refuse("bootstrap-created control group identity changed; preserving it")
+        if group is None:
+            actions.append({"path": "lm-vm-control", "action": "already-absent"})
+        else:
+            primary_users = [user.pw_name for user in pwd.getpwall()
+                             if user.pw_gid == group.gr_gid and user.pw_name != owner]
+            if set(group.gr_mem) - {owner} or primary_users:
+                actions.append({"path": "lm-vm-control",
+                                "action": "preserve-group-now-used-by-unrelated-accounts"})
+            else:
+                actions.append({"path": "lm-vm-control",
+                                "action": "remove-bootstrap-created-empty-group"})
+    if singleton_present:
+        actions.append({"path": "lm-vm-control", "action": "preserve-shared-singleton-enrollment"})
+
+    workspace_path = pathlib.Path(FILES["lib/vm/system-vm-workspace.py"][0])
+    if created["workspace_helper"] and not singleton_present:
+        expected_workspace = source_payload(root, "lib/vm/system-vm-workspace.py", owner)
+        state = _control_target_state(workspace_path)
+        if (state is None or state["mode"] != FILES["lib/vm/system-vm-workspace.py"][1]
+                or state["sha256"] != hashlib.sha256(expected_workspace).hexdigest()):
+            refuse("bootstrap-created workspace helper changed; preserving it")
+        actions.append({"path": str(workspace_path), "action": "remove-bootstrap-created-workspace-helper"})
+    if created["workspace_helper"] and singleton_present:
+        actions.append({"path": str(workspace_path), "action": "preserve-singleton-workspace-helper"})
+    if not singleton_present and created["code_update_lock"]:
+        lock_state = _control_target_state(CODE_UPDATE_LOCK, max_bytes=1)
+        if (lock_state is None or lock_state["size"] != 0 or lock_state["uid"] != 0
+                or lock_state["gid"] != ownership["control_gid"]
+                or lock_state["mode"] != 0o660 or lock_state["nlink"] != 1):
+            refuse("bootstrap-created code-update lock changed; preserving it")
+    if not singleton_present and created["config_directory"] \
+            and os.path.lexists(pathlib.Path("/etc/little-mester-vm")):
+        config_info = os.lstat("/etc/little-mester-vm")
+        if (not stat.S_ISDIR(config_info.st_mode) or stat.S_ISLNK(config_info.st_mode)
+                or config_info.st_uid != 0 or config_info.st_gid != ownership["control_gid"]
+                or stat.S_IMODE(config_info.st_mode) != 0o750):
+            refuse("bootstrap-created config directory changed; preserving it")
+
+    # Shared /etc state, the code-update lock, immutable runtimes, minimal-root
+    # package, VM identities/data and all package-manager dependencies are not
+    # removed by this operation.
+    actions.extend([
+        {"path": "/etc/little-mester-vm", "action": (
+            "preserve shared configuration and reusable lock directory")},
+        {"path": str(CODE_UPDATE_LOCK),
+         "action": "preserve reusable code-update lock substrate"},
+        {"path": str(PROFILE_VIRTIOFS_ROOT), "action": "preserve-shared-virtiofs-package"},
+        {"path": str(root), "action": "preserve-immutable-runtime"},
+        {"path": str(pathlib.Path(pwd.getpwuid(account.pw_uid).pw_dir) /
+                      ".config/little-mester-vm/profile-control"),
+         "action": "preserve-development-signing-keys"},
+        {"path": "profile data and assigned workspaces", "action": "preserve"},
+        {"path": "Little Mester host packages and unrelated infrastructure", "action": "preserve"},
+    ])
+    actions.extend(_profile_control_host_cleanup_actions(
+        ownership, singleton_present=singleton_present))
+    stable = {"owner": owner, "runtime_sha": root.name, "actions": actions}
+    digest = hashlib.sha256(_control_canonical(stable)).hexdigest()
+    return {"schema_version": 1, "status": "ready", "owner": owner,
+            "runtime_sha": root.name, "actions": actions, "plan_sha256": digest,
+            "internal_targets": journal_targets, "bootstrap_path": str(bootstrap_path),
+            "bootstrap": bootstrap, "ownership": ownership,
+            "singleton_present": singleton_present}
+
+
+def _profile_control_host_only_unbootstrap_plan(
+        root: pathlib.Path, owner: str,
+        layout: ProfileControlLayout | None = None) -> dict:
+    layout = _profile_control_layout(layout)
+    if root.parent != pathlib.Path("/opt/little-mester/v3"):
+        refuse("unbootstrap requires an exact installed v3 runtime")
+    _installed_runtime_is_exact(root)
+    loaded_owner = _read_bootstrap_ownership_record()
+    assert loaded_owner is not None
+    _ownership_record, ownership = loaded_owner
+    if owner != ownership["owner"] or os.environ.get("SUDO_USER") != owner:
+        refuse("unbootstrap must run through sudo from the recorded non-root owner")
+    blockers = _profile_control_dependency_blockers(layout)
+    if blockers:
+        refuse("unbootstrap refused: " + "; ".join(blockers))
+    if _read_maintenance_marker() is not None:
+        refuse("a maintenance transaction is present; preserve it and recover it explicitly")
+    if os.path.lexists(PROFILE_CONTROL_MANIFEST):
+        refuse("profile-control manifest appeared during host-only unbootstrap planning")
+    singleton_present = any(os.path.lexists(
+        layout.systemd_unit_directory / unit) for unit in layout.system_units)
+    _validate_bootstrap_substrate_cleanup(
+        root, owner, ownership, singleton_present=singleton_present)
+    journals = _read_control_journals()
+    completed = [body for _path, body in journals
+                 if body["operation"] == "unbootstrap" and body["phase"] == "committed"]
+    if completed:
+        if len(completed) != 1:
+            refuse("host cleanup has ambiguous committed unbootstrap history")
+        targets = completed[0]["targets"]
+        for row in targets:
+            current = _control_target_state(pathlib.Path(row["path"]))
+            if not _state_matches_unbootstrap_desired(current, row["desired"]):
+                refuse("a previously unbootstrapped control asset changed; preserving it")
+        actions = _profile_control_host_cleanup_actions(
+            ownership, singleton_present=singleton_present)
+        stable = {"owner": owner, "runtime_sha": root.name, "actions": actions}
+        digest = hashlib.sha256(_control_canonical(stable)).hexdigest()
+        return {"schema_version": 1, "status": "cleanup-pending", "owner": owner,
+                "runtime_sha": root.name, "actions": actions, "plan_sha256": digest,
+                "internal_targets": [], "bootstrap": completed[0],
+                "ownership": ownership,
+                "singleton_present": singleton_present}
+    if any(body["operation"] in ("bootstrap", "update") for _path, body in journals):
+        refuse("profile-control history exists without an installed manifest or completed unbootstrap")
+    if os.path.lexists(OWNER_RECORD):
+        owner_name, account, _enrollment = _read_profile_control_owner()
+        if owner_name != owner:
+            refuse("pre-existing owner enrollment belongs to another owner; preserving it")
+    else:
+        owner_name, account, _enrollment = owner, pwd.getpwnam(owner), {}
+    payloads = {relative: (root / relative).read_bytes()
+                for relative in PROFILE_CONTROL_BUNDLE_FILES}
+    targets = _control_targets(root, owner_name, account, payloads, root.parent)
+    if os.path.lexists(PROFILE_VIRTIOFS_ROOT):
+        _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
+                                      PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
+              pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
+              pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")}
+    preserved_owner_record = False
+    for target, (payload, mode) in targets.items():
+        current = _control_target_state(target)
+        if target in shared:
+            if current is not None and (current["mode"] != mode or current["sha256"]
+                                        != hashlib.sha256(payload).hexdigest()):
+                refuse(f"shared profile-control substrate drifted; preserving it: {target}")
+        elif target == OWNER_RECORD and current is not None:
+            if (current["mode"] != mode or current["sha256"]
+                    != hashlib.sha256(payload).hexdigest()):
+                refuse("pre-existing owner enrollment differs from the enrolled owner; preserving it")
+            preserved_owner_record = True
+        elif current is not None:
+            refuse(f"partial unjournaled profile-control asset exists; preserving it: {target}")
+    actions = []
+    journal_targets = []
+    trust_state = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+    if ownership["created"]["trust_key"]:
+        if trust_state is not None:
+            if (trust_state["sha256"] != ownership["trust_key_sha256"]
+                    or trust_state["mode"] != 0o644):
+                refuse("bootstrap-created trust enrollment changed; preserving it")
+            actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                            "action": "remove-bootstrap-created-trust-enrollment"})
+            journal_targets.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                                    "before": trust_state, "desired": None})
+    elif trust_state is not None:
+        actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                        "action": "preserve-pre-existing-trust-enrollment"})
+    actions.extend(_profile_control_host_cleanup_actions(
+        ownership, singleton_present=singleton_present))
+    actions.extend([
+        *([{"path": str(OWNER_RECORD),
+            "action": "preserve-pre-existing-owner-enrollment"}]
+          if preserved_owner_record else []),
+        {"path": "/etc/little-mester-vm", "action": "preserve shared configuration"},
+        {"path": str(root), "action": "preserve immutable runtime"},
+        {"path": "profile data and workspaces", "action": "preserve"},
+    ])
+    stable = {"owner": owner, "runtime_sha": root.name, "actions": actions}
+    digest = hashlib.sha256(_control_canonical(stable)).hexdigest()
+    return {"schema_version": 1, "status": "ready", "owner": owner,
+            "runtime_sha": root.name, "actions": actions, "plan_sha256": digest,
+            "internal_targets": journal_targets,
+            "bootstrap": {"bootstrap_state": "all-absent"},
+            "ownership": ownership,
+            "singleton_present": singleton_present}
+
+
+def _profile_control_unowned_state_plan(
+        root: pathlib.Path, owner: str,
+        layout: ProfileControlLayout | None = None) -> dict:
+    layout = _profile_control_layout(layout)
+    blockers = _profile_control_dependency_blockers(layout)
+    if blockers:
+        refuse("unbootstrap refused: " + "; ".join(blockers))
+    # Even when ownership evidence is absent, never report a clean no-op over
+    # an incomplete transaction that belongs to this fixed control layer.
+    _read_control_journals()
+    managed_assets = (
+        PROFILE_CONTROL_MANIFEST, PROFILE_CONTROL_HELPER, PROFILE_CONTROL_CORE,
+        PROFILE_INSTANCE_POLICY, PROFILE_CONTROL_SUDOERS, PROFILE_CONTROL_TMPFILES,
+        *PROFILE_CONTROL_GUARD_TARGETS.values())
+    present = [path for path in managed_assets if os.path.lexists(path)]
+    if present:
+        refuse("profile-control assets exist without bootstrap ownership evidence; "
+               "preserve the host for administrator review")
+    actions = []
+    if os.path.lexists(OWNER_RECORD):
+        state = _control_target_state(OWNER_RECORD)
+        if state is None or state["mode"] != 0o600:
+            refuse("unowned profile-control owner enrollment has unsafe metadata")
+        actions.append({"path": str(OWNER_RECORD),
+                        "action": "preserve-unowned-owner-enrollment"})
+    if os.path.lexists(PROFILE_CONTROL_TRUST_KEY):
+        state = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+        if state is None or state["mode"] != 0o644:
+            refuse("unowned profile-control trust enrollment has unsafe metadata")
+        actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
+                        "action": "preserve-unowned-trust-enrollment"})
+    actions.extend([
+        {"path": str(CODE_UPDATE_LOCK), "action": "preserve shared code-update lock"},
+        {"path": "/etc/little-mester-vm", "action": "preserve shared configuration directory"},
+        {"path": "lm-vm-control", "action": "preserve shared control group"},
+        {"path": str(PROFILE_VIRTIOFS_ROOT), "action": "preserve-shared-virtiofs-package"},
+        {"path": str(root), "action": "preserve-immutable-runtime"},
+        {"path": "profile data and assigned workspaces", "action": "preserve"},
+        {"path": "Little Mester host packages and unrelated infrastructure",
+         "action": "preserve"},
+    ])
+    stable = {"owner": owner, "runtime_sha": root.name, "actions": actions}
+    return {"schema_version": 1, "status": "already-unbootstrapped",
+            "owner": owner, "runtime_sha": root.name, "actions": actions,
+            "plan_sha256": hashlib.sha256(_control_canonical(stable)).hexdigest()}
+
+
+def preview_profile_control_unbootstrap(root: pathlib.Path, owner: str) -> dict:
+    """Return a read-only, point-in-time removal plan."""
+    if _read_maintenance_marker() is not None:
+        refuse("a maintenance transaction is present; use its explicit recovery route")
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is None:
+        plan = _profile_control_unowned_state_plan(root, owner)
+        return {key: plan[key] for key in
+                ("schema_version", "status", "owner", "runtime_sha", "actions", "plan_sha256")}
+    if os.path.lexists(PROFILE_CONTROL_MANIFEST):
+        plan = _profile_control_unbootstrap_plan(root, owner)
+    else:
+        plan = _profile_control_host_only_unbootstrap_plan(root, owner)
+    return {key: plan[key] for key in
+            ("schema_version", "status", "owner", "runtime_sha", "actions", "plan_sha256")}
+
+
+def _control_unlink_asset(path: pathlib.Path, expected: dict) -> None:
+    current = _control_target_state(path)
+    if current is None:
+        return
+    if current != expected:
+        refuse(f"profile-control asset changed before safe removal: {path}")
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != (expected["dev"], expected["ino"]):
+            refuse("profile-control asset changed immediately before removal")
+        os.unlink(path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _new_unbootstrap_transaction(root: pathlib.Path, plan: dict) -> tuple[pathlib.Path, dict, dict]:
+    _ensure_control_journal_root()
+    transaction_id = secrets.token_hex(16)
+    targets = plan["internal_targets"]
+    body = _control_seal({
+        "schema_version": 1,
+        "owner": "profile-control",
+        "operation": "unbootstrap",
+        "transaction_id": transaction_id,
+        "candidate_sha": root.name,
+        "artifact_sha256": plan["plan_sha256"],
+        "bootstrap_state": plan["bootstrap"]["bootstrap_state"],
+        "phase": "prepared",
+        "targets": targets,
+    })
+    journal_path = _control_journal_path(transaction_id)
+    _control_write_json(journal_path, body, replace=False)
+    marker = {"schema_version": 1, "owner": "profile-control",
+              "operation": "unbootstrap", "transaction_id": transaction_id,
+              "candidate_sha": root.name, "artifact_sha256": plan["plan_sha256"],
+              "journal": str(journal_path)}
+    _control_publish_marker(marker)
+    return journal_path, body, marker
+
+
+def _validate_unbootstrap_journal(journal_path: pathlib.Path, record: dict,
+                                  marker: dict, root: pathlib.Path) -> dict:
+    body = _control_verify_seal(record)
+    if (body.get("operation") != "unbootstrap" or body.get("owner") != "profile-control"
+            or body.get("transaction_id") != marker.get("transaction_id")
+            or body.get("candidate_sha") != root.name
+            or body.get("artifact_sha256") != marker.get("artifact_sha256")
+            or str(journal_path) != marker.get("journal")
+            or marker != _control_marker_from_journal(journal_path, {
+                "operation": "unbootstrap", "transaction_id": body.get("transaction_id"),
+                "candidate_sha": body.get("candidate_sha"),
+                "artifact_sha256": body.get("artifact_sha256")})):
+        refuse("unbootstrap marker and transaction journal identities differ")
+    if not isinstance(body.get("targets"), list):
+        refuse("unbootstrap transaction target journal is malformed")
+    seen = set()
+    allowed_paths = {str(path) for path in (
+        *[target for target, _mode in PROFILE_CONTROL_BUNDLE_FILES.values()],
+        PROFILE_CONTROL_MANIFEST, OWNER_RECORD, PROFILE_CONTROL_TMPFILES,
+        *PROFILE_CONTROL_GUARD_TARGETS.values(), PROFILE_CONTROL_TRUST_KEY)}
+    for row in body["targets"]:
+        if (not isinstance(row, dict) or set(row) != {"path", "before", "desired"}
+                or row.get("path") not in allowed_paths or row["path"] in seen):
+            refuse("unbootstrap transaction contains an unexpected target")
+        seen.add(row["path"])
+        before = row["before"]
+        desired = row["desired"]
+        if (not isinstance(before, dict)
+                or set(before) != {"dev", "ino", "uid", "gid", "mode", "nlink",
+                                   "size", "sha256", "content"}
+                or type(before.get("dev")) is not int or before["dev"] <= 0
+                or type(before.get("ino")) is not int or before["ino"] <= 0
+                or before.get("uid") != 0 or before.get("gid") != 0
+                or before.get("nlink") != 1):
+            refuse("unbootstrap transaction before-state is malformed")
+        before_payload = base64.b64decode(before["content"], validate=True)
+        if (before.get("size") != len(before_payload)
+                or before.get("sha256") != hashlib.sha256(before_payload).hexdigest()):
+            refuse("unbootstrap transaction before-state is corrupt")
+        if desired is not None:
+            if (not isinstance(desired, dict)
+                    or set(desired) != {"uid", "gid", "mode", "size", "sha256", "content"}
+                    or desired.get("uid") != 0 or desired.get("gid") != 0
+                    or type(desired.get("mode")) is not int
+                    or type(desired.get("size")) is not int
+                    or not isinstance(desired.get("sha256"), str)
+                    or not isinstance(desired.get("content"), str)):
+                refuse("unbootstrap transaction restore-state is malformed")
+            payload = base64.b64decode(desired["content"], validate=True)
+            if (desired.get("size") != len(payload)
+                    or desired.get("sha256") != hashlib.sha256(payload).hexdigest()):
+                refuse("unbootstrap transaction restore payload is corrupt")
+    return body
+
+
+def _resume_unbootstrap_transaction(root: pathlib.Path, journal_path: pathlib.Path,
+                                    journal: dict, marker: dict) -> None:
+    body = _control_verify_seal(journal)
+    if body["phase"] == "prepared":
+        journal = _control_write_journal_phase(journal_path, journal, "publishing")
+        body = _control_verify_seal(journal)
+    for row in body["targets"]:
+        path = pathlib.Path(row["path"])
+        current = _control_target_state(path)
+        desired = row["desired"]
+        if _state_matches_unbootstrap_desired(current, desired):
+            continue
+        if current != row["before"]:
+            refuse(f"unbootstrap target changed outside its journaled transaction: {path}")
+        if desired is None:
+            _control_unlink_asset(path, row["before"])
+        else:
+            payload = base64.b64decode(desired["content"], validate=True)
+            _publish_control_asset(path, payload, desired["mode"], body["transaction_id"])
+    for row in body["targets"]:
+        current = _control_target_state(pathlib.Path(row["path"]))
+        if not _state_matches_unbootstrap_desired(current, row["desired"]):
+            refuse("unbootstrap target did not reach its journaled safe state")
+    if PROFILE_CONTROL_SUDOERS.exists():
+        subprocess.run(["/usr/sbin/visudo", "-cf", str(PROFILE_CONTROL_SUDOERS)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=15, check=True)
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=30, check=True)
+    _require_system_units_stopped()
+    journal = _control_write_journal_phase(journal_path, journal, "verified")
+    journal = _control_write_journal_phase(journal_path, journal, "committed")
+    _control_remove_marker(marker)
+
+
+def _profile_control_host_cleanup_actions(ownership: dict, *, singleton_present: bool) -> list[dict]:
+    created = ownership["created"]
+    actions = []
+    if singleton_present:
+        for name, label in (("control_membership", "preserve singleton owner group membership"),
+                            ("control_group", "preserve shared control group"),
+                            ("workspace_helper", "preserve singleton workspace helper"),
+                            ("code_update_lock", "preserve shared code-update lock"),
+                            ("config_directory", "preserve shared configuration directory")):
+            if created[name]:
+                actions.append({"path": name, "action": label})
+    else:
+        for name, label in (("workspace_helper", "remove bootstrap-created workspace helper"),
+                            ("code_update_lock", "preserve reusable code-update lock"),
+                            ("config_directory", "preserve shared configuration directory"),
+                            ("control_membership", "remove bootstrap-added owner group membership"),
+                            ("control_group", "preserve reusable control group")):
+            if created[name]:
+                actions.append({"path": name, "action": label})
+    for raw in ownership["control_directories"]:
+        actions.append({"path": raw, "action": "remove only if still empty and bootstrap-created"})
+    actions.append({"path": str(PROFILE_CONTROL_LOCK_ROOT),
+                    "action": "preserve shared runtime lock substrate until reboot"})
+    actions.append({"path": str(PROFILE_CONTROL_JOURNAL_ROOT),
+                    "action": "remove committed control journals and the empty dedicated directory"})
+    actions.append({"path": str(PROFILE_CONTROL_BOOTSTRAP_RECORD),
+                    "action": "remove verified ownership record after cleanup"})
+    return actions
+
+
+def _remove_empty_owned_directories(ownership: dict) -> None:
+    for raw in sorted(ownership["control_directories"],
+                      key=lambda value: (-len(pathlib.Path(value).parts), value)):
+        path = pathlib.Path(raw)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) !=
+                (0o700 if path == PROFILE_CONTROL_JOURNAL_ROOT else 0o755)):
+            refuse(f"bootstrap-created control directory changed; preserving it: {path}")
+        try:
+            os.rmdir(path)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                continue
+            raise
+
+
+def _finalize_profile_control_unbootstrap(root: pathlib.Path, owner: str, *,
+                                          singleton_present: bool) -> None:
+    loaded = _read_bootstrap_ownership_record()
+    assert loaded is not None
+    ownership_record, ownership = loaded
+    if ownership["owner"] != owner:
+        refuse("profile-control bootstrap cleanup belongs to another owner")
+    created = ownership["created"]
+    group = None
+    try:
+        group = grp.getgrnam("lm-vm-control")
+    except KeyError:
+        pass
+    if group is not None and group.gr_gid != ownership["control_gid"]:
+        refuse("profile-control group identity changed; preserving it")
+
+    if not singleton_present:
+        if created["workspace_helper"]:
+            workspace = pathlib.Path(FILES["lib/vm/system-vm-workspace.py"][0])
+            if os.path.lexists(workspace):
+                expected = source_payload(root, "lib/vm/system-vm-workspace.py", owner)
+                state = _control_target_state(workspace)
+                if (state is None or state["mode"] != FILES["lib/vm/system-vm-workspace.py"][1]
+                        or state["sha256"] != hashlib.sha256(expected).hexdigest()):
+                    refuse("bootstrap-created workspace helper changed; preserving it")
+                _control_unlink_asset(workspace, state)
+        if created["control_membership"] and group is not None:
+            account = pwd.getpwnam(owner)
+            if account.pw_gid == group.gr_gid:
+                refuse("owner now uses lm-vm-control as primary group; preserving it")
+            if owner in group.gr_mem:
+                result = subprocess.run(["/usr/bin/gpasswd", "-d", owner, "lm-vm-control"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, timeout=15, check=False)
+                if result.returncode:
+                    refuse("could not remove the bootstrap-added owner group membership")
+                group = grp.getgrnam("lm-vm-control")
+                if owner in group.gr_mem:
+                    refuse("bootstrap-added owner group membership did not verify as removed")
+
+        # Keep the control group together with the reusable code-update lock
+        # and config directory. The lock is shared with fixed-system updates;
+        # unlinking its inode during teardown could split that lock domain.
+
+    # Retain the immutable runtime, shared minimal-root package, /usr/lib tree,
+    # and the transaction parent. Only exact committed journal files are pruned.
+    for path, body in _read_control_journals():
+        if body["phase"] != "committed":
+            refuse("incomplete control transaction appeared during unbootstrap cleanup")
+        state = _control_target_state(path, max_bytes=8 * 1024 * 1024)
+        if state is not None:
+            _control_unlink_asset(path, state)
+    _remove_empty_owned_directories(ownership)
+    try:
+        journal_info = os.lstat(PROFILE_CONTROL_JOURNAL_ROOT)
+    except FileNotFoundError:
+        journal_info = None
+    if journal_info is not None:
+        if (not stat.S_ISDIR(journal_info.st_mode) or stat.S_ISLNK(journal_info.st_mode)
+                or journal_info.st_uid != 0 or journal_info.st_gid != 0
+                or stat.S_IMODE(journal_info.st_mode) != 0o700):
+            refuse("empty control transaction directory changed; preserving it")
+        try:
+            os.rmdir(PROFILE_CONTROL_JOURNAL_ROOT)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+    current_record = _control_target_state(PROFILE_CONTROL_BOOTSTRAP_RECORD,
+                                           max_bytes=64 * 1024)
+    if current_record is None:
+        return
+    expected_bytes = _control_canonical(ownership_record)
+    if current_record["sha256"] != hashlib.sha256(expected_bytes).hexdigest():
+        refuse("bootstrap ownership record changed during cleanup")
+    _control_unlink_asset(PROFILE_CONTROL_BOOTSTRAP_RECORD, current_record)
+
+
+def _confirm_unbootstrap(plan_digest: str, *, recover_id: str | None = None) -> None:
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError as error:
+        raise RuntimeError("profile-control unbootstrap requires an interactive controlling terminal") from error
+    try:
+        if not os.isatty(tty_fd):
+            refuse("profile-control unbootstrap requires an interactive controlling terminal")
+        phrase = (f"RECOVER PROFILE CONTROL UNBOOTSTRAP {recover_id}" if recover_id
+                  else f"UNBOOTSTRAP PROFILE CONTROL {plan_digest}")
+        prompt = ("This removes only verified named-profile control assets; profile data, "
+                  "workspaces, the legacy VM, packages, and immutable runtimes are preserved.\n"
+                  f"Type exactly {phrase}: ").encode("ascii")
+        os.write(tty_fd, prompt)
+        answer = bytearray()
+        while len(answer) <= 256:
+            block = os.read(tty_fd, 1)
+            if not block or block == b"\n":
+                break
+            answer.extend(block)
+        if bytes(answer).decode("ascii", "ignore") != phrase:
+            refuse("owner declined profile-control unbootstrap")
+    finally:
+        os.close(tty_fd)
+
+
+def unbootstrap_profile_control(root: pathlib.Path, owner: str, *,
+                                authorized_plan_sha256: str | None = None,
+                                recover: bool = False,
+                                layout: ProfileControlLayout | None = None) -> dict:
+    """Explicitly remove only verified profile-control host assets."""
+    if os.geteuid() != 0:
+        refuse("profile-control unbootstrap requires root")
+    layout = _profile_control_layout(layout)
+    loaded_owner = _read_bootstrap_ownership_record(required=False)
+    if loaded_owner is None:
+        plan = _profile_control_unowned_state_plan(root, owner, layout)
+        if recover or authorized_plan_sha256 != plan["plan_sha256"]:
+            refuse("unbootstrap authorization does not match the empty read-only preview")
+        return {"schema_version": 1, "status": "already-unbootstrapped",
+                "actions": plan["actions"]}
+    _record, ownership = loaded_owner
+    if owner != ownership["owner"] or os.environ.get("SUDO_USER") != owner:
+        refuse("unbootstrap must run through sudo from the recorded non-root owner")
+    maintenance_fd = _take_profile_control_lock("maintenance.lock", mode=0o600,
+                                                 exclusive=True)
+    code_fd = catalog_fd = admission_fd = None
+    singleton_present = any(os.path.lexists(layout.systemd_unit_directory / unit)
+                            for unit in layout.system_units)
+    try:
+        marker = _read_maintenance_marker()
+        if marker is not None:
+            if marker.get("operation") != "unbootstrap" or not recover:
+                refuse("another maintenance transaction is present; preserve it")
+            try:
+                gid = grp.getgrnam("lm-vm-control").gr_gid
+            except KeyError as error:
+                raise RuntimeError("control group is unavailable during unbootstrap recovery") from error
+            if gid != ownership["control_gid"] or not os.path.lexists(CODE_UPDATE_LOCK):
+                refuse("control lock substrate changed during unbootstrap recovery")
+            code_fd = _ensure_code_update_lock(gid)
+            catalog_fd = _take_profile_catalog_control_lock()
+            admission_fd = _take_profile_control_lock(
+                "host-admission.lock", mode=0o600, exclusive=True)
+            journal_path = pathlib.Path(marker["journal"])
+            journal = _control_read_json(journal_path)
+            _validate_unbootstrap_journal(journal_path, journal, marker, root)
+            blockers = _profile_control_dependency_blockers(layout)
+            if blockers:
+                refuse("unbootstrap recovery refused: " + "; ".join(blockers))
+            _confirm_unbootstrap(marker["artifact_sha256"], recover_id=marker["transaction_id"])
+            _resume_unbootstrap_transaction(root, journal_path, journal, marker)
+            singleton_present = any(os.path.lexists(layout.systemd_unit_directory / unit)
+                                    for unit in layout.system_units)
+        elif os.path.lexists(PROFILE_CONTROL_MANIFEST):
+            blockers = _profile_control_dependency_blockers(layout)
+            if blockers:
+                refuse("unbootstrap refused: " + "; ".join(blockers))
+            try:
+                gid = grp.getgrnam("lm-vm-control").gr_gid
+            except KeyError as error:
+                raise RuntimeError("profile-control group is unavailable during unbootstrap") from error
+            if gid != ownership["control_gid"]:
+                refuse("profile-control group identity changed; preserving it")
+            if not os.path.lexists(CODE_UPDATE_LOCK):
+                refuse("shared code-update lock is absent; preserving bootstrap state")
+            code_fd = _ensure_code_update_lock(gid)
+            catalog_fd = _take_profile_catalog_control_lock()
+            admission_fd = _take_profile_control_lock(
+                "host-admission.lock", mode=0o600, exclusive=True)
+            plan = _profile_control_unbootstrap_plan(root, owner, layout=layout)
+            if authorized_plan_sha256 != plan["plan_sha256"]:
+                refuse("host state changed since preview; rerun ./lab vm unbootstrap --preview")
+            singleton_present = plan["singleton_present"]
+            _confirm_unbootstrap(plan["plan_sha256"])
+            journal_path, journal, marker = _new_unbootstrap_transaction(root, plan)
+            _resume_unbootstrap_transaction(root, journal_path, journal, marker)
+        else:
+            try:
+                gid = grp.getgrnam("lm-vm-control").gr_gid
+            except KeyError as error:
+                raise RuntimeError("shared profile-control group is unavailable during host cleanup") from error
+            if gid != ownership["control_gid"] or not os.path.lexists(CODE_UPDATE_LOCK):
+                refuse("shared profile-control lock substrate changed; preserving it")
+            code_fd = _ensure_code_update_lock(gid)
+            catalog_fd = _take_profile_catalog_control_lock()
+            admission_fd = _take_profile_control_lock(
+                "host-admission.lock", mode=0o600, exclusive=True)
+            plan = _profile_control_host_only_unbootstrap_plan(root, owner, layout)
+            singleton_present = plan["singleton_present"]
+            if plan["status"] == "cleanup-pending":
+                # The control transaction committed on an earlier invocation;
+                # only the separately journaled host-preparation cleanup remains.
+                if authorized_plan_sha256 != plan["plan_sha256"]:
+                    refuse("host state changed since preview; rerun ./lab vm unbootstrap --preview")
+                _confirm_unbootstrap(plan["plan_sha256"])
+            else:
+                if authorized_plan_sha256 != plan["plan_sha256"]:
+                    refuse("host state changed since preview; rerun ./lab vm unbootstrap --preview")
+                _confirm_unbootstrap(plan["plan_sha256"])
+                journal_path, journal, marker = _new_unbootstrap_transaction(root, plan)
+                _resume_unbootstrap_transaction(root, journal_path, journal, marker)
+        _finalize_profile_control_unbootstrap(root, owner,
+                                              singleton_present=singleton_present)
+        if admission_fd is not None:
+            _release_profile_control_lock(admission_fd)
+            admission_fd = None
+        if catalog_fd is not None:
+            try:
+                fcntl.flock(catalog_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(catalog_fd)
+            catalog_fd = None
+        if code_fd is not None:
+            _release_code_update_lock(code_fd)
+            code_fd = None
+    finally:
+        if admission_fd is not None:
+            _release_profile_control_lock(admission_fd)
+        if catalog_fd is not None:
+            try:
+                fcntl.flock(catalog_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(catalog_fd)
+        if code_fd is not None:
+            _release_code_update_lock(code_fd)
+        _release_profile_control_lock(maintenance_fd)
+    return {"schema_version": 1, "status": "unbootstrapped",
+            "preserved_singleton": singleton_present}
 
 
 def _control_write_journal_phase(path: pathlib.Path, record: dict, phase: str) -> dict:
@@ -3129,8 +4385,10 @@ def prepare_profile_host(root: pathlib.Path, owner: str, *,
     if state is not None and (state["mode"] != mode or
             base64.b64decode(state["content"]) != source_payload(root, relative, owner)):
         refuse("preserving pre-existing non-matching workspace helper")
+    _create_bootstrap_ownership_record(owner, account.pw_uid)
     _ensure_profile_state_parent(layout)
     ensure_group("lm-vm-control", allowed_members={owner})
+    _record_bootstrap_control_gid()
     ensure_dir(layout.config_directory, group="lm-vm-control", mode=0o750)
     ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)
     install_file(root / relative, pathlib.Path(target), mode,
@@ -3209,6 +4467,8 @@ def enroll_profile_control_key(public_key_path: str, fingerprint: str, owner: st
             or verified["mode"] != 0o644
             or base64.b64decode(verified["content"]) != public_key):
         refuse("profile-control trust enrollment did not verify")
+    if existing is None:
+        _mark_bootstrap_trust_key_created()
 
 
 def main() -> int:
@@ -3224,13 +4484,21 @@ def main() -> int:
         rollback_mode = len(args) == 3 and args[0] == "--rollback-code-only" and args[1] == "--candidate-sha"
         trust_key_mode = (len(args) == 5 and args[0] == "--enroll-profile-control-key"
                           and args[1] == "--public-key" and args[3] == "--fingerprint")
+        unbootstrap_preview_mode = args == ["--preview-profile-control-uninstall"]
+        unbootstrap_mode = (
+            args == ["--uninstall-profile-control", "--recover"]
+            or (len(args) == 3 and args[0] == "--uninstall-profile-control"
+                and args[1] == "--plan-sha256"
+                and re.fullmatch(r"[0-9a-f]{64}", args[2]) is not None))
+        unbootstrap_recover = len(args) == 2 and args[-1] == "--recover"
         profile_control_mode = (
             len(args) in (5, 6) and args[0] == "--install-profile-control"
             and args[1] == "--bundle" and args[3] == "--signature"
             and (len(args) == 5 or args[5] == "--recover"))
         if args and not (update_mode or rollback_mode or profile_control_mode
-                         or trust_key_mode or prepare_mode):
-            refuse("supported operations are fresh install, code-only update/rollback, profile-host preparation, explicit profile-control key enrollment, or signed --install-profile-control")
+                         or trust_key_mode or prepare_mode or unbootstrap_preview_mode
+                         or unbootstrap_mode):
+            refuse("supported operations are fresh install, code-only update/rollback, profile-host preparation, explicit profile-control key enrollment, signed --install-profile-control, or explicit profile-control unbootstrap")
         root = source_root()
         verify_source(root)
         if prepare_mode:
@@ -3241,6 +4509,17 @@ def main() -> int:
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root":
             refuse("run the explicit installer through sudo from the intended owner account")
         pwd.getpwnam(owner)
+        if unbootstrap_preview_mode:
+            preview = preview_profile_control_unbootstrap(root, owner)
+            print(json.dumps(preview, sort_keys=True, indent=2))
+            return 0
+        if unbootstrap_mode:
+            approved_plan = None if unbootstrap_recover else args[2]
+            result = unbootstrap_profile_control(
+                root, owner, authorized_plan_sha256=approved_plan,
+                recover=unbootstrap_recover)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         if update_mode:
             previous_sha = args[2]
             update_code_only(root, owner, previous_sha)

@@ -270,7 +270,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       done
       vm_operation="${1:-}"
       [[ -n "$vm_operation" ]] || {
-        echo "Usage: ./lab vm [--profile NAME] [--sha SHA] {bootstrap|control update|install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
+        echo "Usage: ./lab vm [--profile NAME] [--sha SHA] {bootstrap|unbootstrap|control update|install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
         exit 2
       }
       shift
@@ -278,6 +278,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         cat <<'VM_HELP'
 Usage:
   ./lab vm bootstrap [--recover] [--trust-fingerprint SHA256:...]
+  ./lab vm unbootstrap --preview
+  ./lab vm unbootstrap --authorize PLAN_SHA256
+  ./lab vm unbootstrap --recover   # exact interrupted transaction only
   ./lab vm control update [--recover]
   ./lab vm [--profile NAME] [--sha SHA] {install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove}
   ./lab vm [--profile NAME] up [--dir PATH] [--unsafe-recurse] [--reassign]
@@ -299,6 +302,11 @@ VM_HELP
         [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 ]] || {
           echo "--profile and --sha are not valid with bootstrap" >&2; exit 2; }
         exec "$LAB_DIR/tools/vm-control-bootstrap" bootstrap "$@"
+      fi
+      if [[ "$vm_operation" == "unbootstrap" ]]; then
+        [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 ]] || {
+          echo "--profile and --sha are not valid with unbootstrap" >&2; exit 2; }
+        exec "$LAB_DIR/tools/vm-control-bootstrap" unbootstrap "$@"
       fi
       if [[ "$vm_operation" == "control" ]]; then
         [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 &&

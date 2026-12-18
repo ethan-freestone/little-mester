@@ -35,6 +35,9 @@ FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 CI_PRIVATE_ENV = "LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY"
 CI_PUBLIC_ENV = "LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY"
 CI_FINGERPRINT_ENV = "LM_VM_PROFILE_CI_TRUST_FINGERPRINT"
+# Git stores this protected helper as source data. The signed bundle and deployed
+# copy intentionally promote it to executable mode, which is checked separately.
+PROFILE_CONTROL_SOURCE_GIT_MODES = {"lib/vm/profile-control.py": 0o644}
 
 
 class BootstrapError(RuntimeError):
@@ -264,7 +267,8 @@ def _validate_commit(repo: pathlib.Path) -> str:
     return sha
 
 
-def _git_blob(repo: pathlib.Path, sha: str, relative: str, mode: int) -> bytes:
+def _git_blob(repo: pathlib.Path, sha: str, relative: str, deployed_mode: int, *,
+              source_mode: int | None = None) -> bytes:
     tree = OWNER.git(repo, "ls-tree", "-rz", sha, "--", relative,
                      max_stdout_bytes=16 * 1024)
     if tree.returncode:
@@ -274,7 +278,9 @@ def _git_blob(repo: pathlib.Path, sha: str, relative: str, mode: int) -> bytes:
         refuse(f"signed candidate Git path is not a unique file: {relative}")
     header, separator, raw_path = rows[0].partition(b"\t")
     columns = header.split()
-    expected_mode = b"100755" if mode == 0o755 else b"100644"
+    source_mode = (PROFILE_CONTROL_SOURCE_GIT_MODES.get(relative, deployed_mode)
+                   if source_mode is None else source_mode)
+    expected_mode = b"100755" if source_mode == 0o755 else b"100644"
     if (not separator or len(columns) != 3 or columns[0] != expected_mode
             or columns[1] != b"blob" or raw_path.decode("ascii", "replace") != relative
             or re.fullmatch(rb"[0-9a-f]{40}", columns[2]) is None):
@@ -320,7 +326,9 @@ def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Pat
     trusted_fingerprint = fingerprint(public_key)
     entries = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
     control_files = {
-        relative: (mode, _git_blob(repo, sha, relative, mode))
+        relative: (mode, _git_blob(
+            repo, sha, relative, mode,
+            source_mode=PROFILE_CONTROL_SOURCE_GIT_MODES.get(relative, mode)))
         for relative, (_target, mode) in entries.items()
     }
     control_tar = _tar_bytes(control_files)
@@ -654,6 +662,48 @@ def update_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Pa
     print(f"Profile-control update complete for {sha}; profile data and the legacy VM were not changed.")
 
 
+def unbootstrap_profile_control(repo: pathlib.Path, sha: str, *,
+                                preview: bool, recover: bool = False,
+                                authorized_plan_sha256: str | None = None) -> None:
+    """Preview or explicitly remove the installed profile-control host layer."""
+    if os.getuid() == 0:
+        refuse("profile-control unbootstrap must run as the enrolled non-root owner")
+    owner_name = pwd.getpwuid(os.getuid()).pw_name
+    if owner_name == "root":
+        refuse("profile-control unbootstrap must run as the enrolled non-root owner")
+    installer = pathlib.Path("/opt/little-mester/v3") / sha / "tools/vm-system-install"
+    try:
+        info = os.lstat(installer)
+    except OSError as error:
+        raise BootstrapError(
+            "this committed runtime is not installed for protected unbootstrap; "
+            "run ./lab vm control update from this clean checkout first") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+        refuse("installed unbootstrap runtime has unsafe protected metadata")
+    _run([SUDO, "-v"], timeout=120)
+    if preview:
+        result = _run_privileged(
+            [PYTHON, "-I", str(installer), "--preview-profile-control-uninstall"],
+            interactive=True, capture=True)
+        try:
+            plan = json.loads(result.stdout)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise BootstrapError("protected unbootstrap preview returned malformed output") from error
+        print(json.dumps(plan, sort_keys=True, indent=2))
+        return
+    command = [PYTHON, "-I", str(installer), "--uninstall-profile-control"]
+    if recover:
+        command.append("--recover")
+    else:
+        if (not isinstance(authorized_plan_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", authorized_plan_sha256) is None):
+            refuse("unbootstrap requires the SHA256 from a fresh read-only preview")
+        command.extend(["--plan-sha256", authorized_plan_sha256])
+    _run_privileged(command, interactive=True)
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     subparsers = result.add_subparsers(dest="operation", required=True)
@@ -662,6 +712,14 @@ def parser() -> argparse.ArgumentParser:
     bootstrap.add_argument("--trust-fingerprint")
     update = subparsers.add_parser("update", help="sign and install a profile-control update")
     update.add_argument("--recover", action="store_true")
+    unbootstrap = subparsers.add_parser(
+        "unbootstrap", help="preview or explicitly remove profile-control host preparation")
+    unbootstrap.add_argument("--preview", action="store_true",
+                             help="show a read-only, point-in-time removal plan")
+    unbootstrap.add_argument("--authorize", metavar="PLAN_SHA256",
+                             help="apply only the exact plan digest from a fresh preview")
+    unbootstrap.add_argument("--recover", action="store_true",
+                             help="resume the exact interrupted unbootstrap transaction")
     return result
 
 
@@ -680,6 +738,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Root-only bootstrap staging (cleared at reboot): {stage}")
             print("Log out and back in so lm-vm-control group membership is refreshed; "
                   "then run ./lab vm profiles list before installing a profile.")
+            return 0
+        if args.operation == "unbootstrap":
+            modes = sum((args.preview, args.authorize is not None, args.recover))
+            if modes != 1:
+                refuse("choose exactly one of --preview, --authorize PLAN_SHA256, or --recover")
+            unbootstrap_profile_control(
+                repo, sha, preview=args.preview, recover=args.recover,
+                authorized_plan_sha256=args.authorize)
             return 0
         private_key, public_key, _observed = ensure_development_key(create=False)
         update_profile_control(repo, sha, private_key, public_key, recover=args.recover)

@@ -140,6 +140,69 @@ disk, workspace, settings and authentication state are retained. Incompatible
 candidates refuse without mapping changes. Do not use reset/remove as an update
 workaround.
 
+## Reversible host unbootstrap and repeat first use
+
+Unbootstrap is optional and is deliberately unavailable while any named profile,
+profile service/job, or incomplete control transaction remains. If the preview
+refuses, stop: do not delete profile data or clear a marker to make unbootstrap
+pass. The original `feat/vm-approach` VM is not a cleanup target.
+
+From the same clean committed checkout whose full SHA is installed, first inspect
+the read-only plan:
+
+```text
+./lab vm unbootstrap --preview
+```
+
+Review every action and the listed preserve actions. The plan digest binds the
+authorization to this host snapshot. Only after the plan is understood, pass its
+`plan_sha256` as a separate authorization:
+
+```text
+./lab vm unbootstrap --authorize <plan_sha256>
+```
+
+The protected installer recomputes the plan under its maintenance locks, refuses
+if it changed, and then requires the exact digest typed at the terminal. It
+restores journaled pre-bootstrap files and removes only verified
+profile-control-managed assets. It preserves profile data/workspaces, immutable
+runtime trees, shared VM packages and substrate, unrelated host state, the
+original development VM, and the owner's local development signing keypair.
+Bootstrap-created trust enrollment, owner group membership, and the workspace
+helper are removed only when their ownership evidence and current identity still
+match. The reusable `lm-vm-control` group, `/etc/little-mester-vm` directory,
+and code-update lock remain as shared host substrate; pre-existing or newly
+shared state is preserved. A legacy control install without a committed
+pre-bootstrap journal is not guessed at: preview refuses and preserves it for
+administrator review.
+
+If an unbootstrap transaction is interrupted, retain its marker and journal and
+use only the explicit recovery route after reviewing the same host:
+
+```text
+./lab vm unbootstrap --recover
+```
+
+Recovery requires the exact interrupted transaction ID typed at the terminal.
+If ownership evidence is missing/ambiguous, a target drifted, or profiles remain,
+stop and ask the administrator to inspect it. Never remove transaction files by
+hand. To use profiles again after a successful unbootstrap, repeat the normal
+dependency preview and `./lab vm bootstrap` steps above. The local bootstrap
+uses the committed Git objects in that clean checkout; it does not need to fetch
+from GitHub. The hosted CI signing key remains separate and is not a substitute
+for Ariadne's independently approved host-local trust.
+
+If local acceptance is interrupted during its restricted-sudo probe, the
+owner can clean only the exact root-marked temporary account with:
+
+```text
+python3 tests/ci-kvm-profile.py --cleanup-host-fixtures
+```
+
+Its persistent marker survives reboot; malformed markers or changed account
+identity are preserved for administrator review. This local cleanup does not
+use the hosted CI `GITHUB_SHA` path.
+
 ## Manual acceptance walkthrough and evidence checklist
 
 After command-level acceptance, the owner must separately:
