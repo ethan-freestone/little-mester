@@ -1007,6 +1007,42 @@ def _control_target_state(path: pathlib.Path, *, max_bytes: int = 1024 * 1024) -
             "content": base64.b64encode(content).decode("ascii")}
 
 
+def _code_update_lock_state(control_gid: int) -> dict | None:
+    """Read the shared lock using its distinct root:control-group contract."""
+    parent = CODE_UPDATE_LOCK.parent
+    try:
+        parent_info = os.lstat(parent)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode)
+            or parent_info.st_uid != 0 or parent_info.st_gid != control_gid
+            or stat.S_IMODE(parent_info.st_mode) != 0o750):
+        refuse("code-update lock parent has unsafe metadata; preserving it")
+    try:
+        info = os.lstat(CODE_UPDATE_LOCK)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != control_gid
+            or stat.S_IMODE(info.st_mode) != 0o660 or info.st_nlink != 1
+            or info.st_size != 0):
+        refuse("code-update lock has unsafe identity; preserving it")
+    fd = os.open(CODE_UPDATE_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
+                or opened.st_gid != control_gid or stat.S_IMODE(opened.st_mode) != 0o660
+                or opened.st_nlink != 1 or opened.st_size != 0):
+            refuse("code-update lock changed while being inspected")
+    finally:
+        os.close(fd)
+    return {"dev": info.st_dev, "ino": info.st_ino, "uid": info.st_uid,
+            "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
+            "nlink": info.st_nlink, "size": 0,
+            "sha256": hashlib.sha256(b"").hexdigest(), "content": ""}
+
+
 def _bootstrap_ownership_body(record: dict) -> dict:
     body = _control_verify_seal(record)
     created = body.get("created")
@@ -2088,7 +2124,7 @@ def _require_no_control_recovery_journal() -> None:
             refuse("an incomplete signed control journal requires explicit recovery")
 
 
-def _read_control_journals(*, allow_unbootstrap: bool = False) -> list[tuple[pathlib.Path, dict]]:
+def _read_control_journals(*, allow_orphan_unbootstrap: bool = False) -> list[tuple[pathlib.Path, dict]]:
     root = PROFILE_CONTROL_JOURNAL_ROOT
     try:
         info = os.lstat(root)
@@ -2099,6 +2135,7 @@ def _read_control_journals(*, allow_unbootstrap: bool = False) -> list[tuple[pat
             or stat.S_IMODE(info.st_mode) != 0o700):
         refuse("profile-control transaction journal directory is unsafe")
     records = []
+    orphan_unbootstraps = 0
     for entry in sorted(root.iterdir(), key=lambda path: path.name):
         if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
             refuse("profile-control transaction directory contains an unexpected entry")
@@ -2119,12 +2156,41 @@ def _read_control_journals(*, allow_unbootstrap: bool = False) -> list[tuple[pat
             refuse("profile-control transaction journal has an unsupported schema")
         if body["phase"] != "committed":
             marker = _read_maintenance_marker()
-            if not (allow_unbootstrap and body["operation"] == "unbootstrap"
-                    and marker is not None and marker.get("operation") == "unbootstrap"
-                    and marker.get("transaction_id") == body["transaction_id"]):
+            marked_transaction = (
+                body["operation"] == "unbootstrap" and marker is not None
+                and marker.get("operation") == "unbootstrap"
+                and marker.get("transaction_id") == body["transaction_id"])
+            recoverable_orphan = (
+                allow_orphan_unbootstrap and marker is None
+                and body["operation"] == "unbootstrap" and body["phase"] == "prepared")
+            if recoverable_orphan:
+                orphan_unbootstraps += 1
+                if orphan_unbootstraps > 1:
+                    refuse("multiple journal-only unbootstrap transactions are ambiguous")
+            elif not marked_transaction:
                 refuse("an incomplete profile-control transaction must be recovered first")
         records.append((entry, body))
     return records
+
+
+def _find_orphan_unbootstrap_journal(
+        root: pathlib.Path) -> tuple[pathlib.Path, dict, dict, dict]:
+    pending = [(path, body) for path, body in
+               _read_control_journals(allow_orphan_unbootstrap=True)
+               if body["operation"] == "unbootstrap" and body["phase"] != "committed"]
+    if len(pending) != 1:
+        refuse("explicit recovery found no unique journal-only unbootstrap transaction")
+    path, body = pending[0]
+    if (body["phase"] != "prepared" or body["candidate_sha"] != root.name):
+        refuse("journal-only unbootstrap identity does not match this installed runtime")
+    record = _control_read_json(path)
+    marker = _control_marker_from_journal(path, body)
+    _validate_unbootstrap_journal(path, record, marker, root)
+    for row in body["targets"]:
+        target = pathlib.Path(row["path"])
+        if _control_target_state(target) != row["before"]:
+            refuse("journal-only unbootstrap recovery found a target changed before marker publication")
+    return path, record, marker, body
 
 
 def _read_profile_control_owner() -> tuple[str, pwd.struct_passwd, dict]:
@@ -2300,6 +2366,31 @@ def _prior_state_for_unbootstrap(prior: dict | None, *, target: pathlib.Path,
             "size": len(payload), "sha256": prior["sha256"], "content": prior["content"]}
 
 
+def _bootstrap_journal_prior_state(candidate: dict, prior: dict | None, *,
+                                   target: pathlib.Path) -> dict | None:
+    if (not isinstance(candidate, dict)
+            or set(candidate) != {"mode", "size", "sha256", "payload"}
+            or type(candidate.get("mode")) is not int
+            or not 0 < candidate["mode"] <= 0o777
+            or candidate["mode"] & (stat.S_IWGRP | stat.S_IWOTH | stat.S_ISUID
+                                     | stat.S_ISGID | stat.S_ISVTX)
+            or type(candidate.get("size")) is not int or candidate["size"] < 0
+            or not isinstance(candidate.get("sha256"), str)
+            or not isinstance(candidate.get("payload"), str)):
+        refuse("bootstrap ownership journal candidate is malformed")
+    try:
+        payload = base64.b64decode(candidate["payload"], validate=True)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("bootstrap ownership journal candidate is malformed") from error
+    if (candidate["size"] != len(payload)
+            or candidate["sha256"] != hashlib.sha256(payload).hexdigest()):
+        refuse("bootstrap ownership journal candidate is corrupt")
+    # The bootstrap journal is the historical signed baseline. Later signed
+    # updates may legitimately change both its payload length and deploy mode.
+    return _prior_state_for_unbootstrap(
+        prior, target=target, expected_mode=candidate["mode"])
+
+
 def _state_matches_unbootstrap_desired(current: dict | None, desired: dict | None) -> bool:
     if desired is None:
         return current is None
@@ -2315,6 +2406,42 @@ def _require_bootstrap_ownership_journal(
         refuse("unbootstrap requires exactly one committed bootstrap ownership journal; "
                "legacy installs without a pre-bootstrap snapshot are preserved")
     return bootstraps[0]
+
+
+def _journal_matches_control_targets(body: dict,
+                                     targets: dict[pathlib.Path, tuple[bytes, int]]) -> bool:
+    rows = body.get("targets")
+    expected_paths = sorted(str(path) for path in targets)
+    if (not isinstance(rows, list) or len(rows) != len(expected_paths)
+            or [row.get("path") if isinstance(row, dict) else None for row in rows]
+            != expected_paths):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"path", "prior", "candidate"}:
+            return False
+        payload, mode = targets[pathlib.Path(row["path"])]
+        candidate = row.get("candidate")
+        if (not isinstance(candidate, dict)
+                or set(candidate) != {"mode", "size", "sha256", "payload"}
+                or candidate.get("mode") != mode
+                or candidate.get("size") != len(payload)
+                or candidate.get("sha256") != hashlib.sha256(payload).hexdigest()
+                or candidate.get("payload") != base64.b64encode(payload).decode("ascii")):
+            return False
+    return True
+
+
+def _require_current_control_journal(
+        journals: list[tuple[pathlib.Path, dict]], candidate_sha: str,
+        targets: dict[pathlib.Path, tuple[bytes, int]]) -> dict:
+    matching = [body for _path, body in journals
+                if body.get("operation") in ("bootstrap", "update")
+                and body.get("phase") == "committed"
+                and body.get("candidate_sha") == candidate_sha
+                and _journal_matches_control_targets(body, targets)]
+    if not matching:
+        refuse("current profile-control assets have no matching committed signed transaction")
+    return matching[-1]
 
 
 def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
@@ -2345,7 +2472,7 @@ def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
                     or state["sha256"] != hashlib.sha256(expected).hexdigest()):
                 refuse("bootstrap-created workspace helper changed; preserving it")
     if created["code_update_lock"] and os.path.lexists(CODE_UPDATE_LOCK):
-        lock = _control_target_state(CODE_UPDATE_LOCK, max_bytes=1)
+        lock = _code_update_lock_state(ownership["control_gid"])
         if (lock is None or lock["size"] != 0 or lock["uid"] != 0
                 or lock["gid"] != ownership["control_gid"]
                 or lock["mode"] != 0o660 or lock["nlink"] != 1):
@@ -2396,6 +2523,7 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
             refuse(f"pinned control source is unsafe during unbootstrap: {relative}")
         payloads[relative] = path.read_bytes()
     targets = _control_targets(root, owner, account, payloads, root.parent)
+    _require_current_control_journal(journals, root.name, targets)
     _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
                                   PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
     expected_paths = sorted(str(path) for path in targets)
@@ -2410,19 +2538,13 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
         target = pathlib.Path(row["path"])
         candidate = row.get("candidate")
         expected_payload, expected_mode = targets[target]
-        if (not isinstance(candidate, dict)
-                or candidate.get("mode") != expected_mode
-                or candidate.get("size") != len(expected_payload)
-                or candidate.get("sha256") != hashlib.sha256(expected_payload).hexdigest()
-                or candidate.get("payload") != base64.b64encode(expected_payload).decode("ascii")):
-            refuse("bootstrap ownership journal candidate differs from the pinned runtime")
+        prior_by_path[target] = _bootstrap_journal_prior_state(
+            candidate, row.get("prior"), target=target)
         current = _control_target_state(target)
         if (current is None or current["uid"] != 0 or current["gid"] != 0
                 or current["mode"] != expected_mode or current["size"] != len(expected_payload)
                 or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
             refuse(f"signed profile-control asset drifted; preserving it: {target}")
-        prior_by_path[target] = _prior_state_for_unbootstrap(
-            row.get("prior"), target=target, expected_mode=expected_mode)
 
     # These three files and the verified minimal virtiofs root are shared
     # substrate. They remain available for the legacy VM and repeat bootstrap.
@@ -2510,7 +2632,7 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
     if created["workspace_helper"] and singleton_present:
         actions.append({"path": str(workspace_path), "action": "preserve-singleton-workspace-helper"})
     if not singleton_present and created["code_update_lock"]:
-        lock_state = _control_target_state(CODE_UPDATE_LOCK, max_bytes=1)
+        lock_state = _code_update_lock_state(ownership["control_gid"])
         if (lock_state is None or lock_state["size"] != 0 or lock_state["uid"] != 0
                 or lock_state["gid"] != ownership["control_gid"]
                 or lock_state["mode"] != 0o660 or lock_state["nlink"] != 1):
@@ -2907,6 +3029,20 @@ def _remove_empty_owned_directories(ownership: dict) -> None:
             raise
 
 
+def _remove_committed_control_journals() -> None:
+    journals = _read_control_journals()
+    preceding = [(path, body) for path, body in journals
+                 if body["operation"] != "unbootstrap"]
+    unbootstraps = [(path, body) for path, body in journals
+                    if body["operation"] == "unbootstrap"]
+    for path, body in (*preceding, *unbootstraps):
+        if body["phase"] != "committed":
+            refuse("incomplete control transaction appeared during unbootstrap cleanup")
+        state = _control_target_state(path, max_bytes=8 * 1024 * 1024)
+        if state is not None:
+            _control_unlink_asset(path, state)
+
+
 def _finalize_profile_control_unbootstrap(root: pathlib.Path, owner: str, *,
                                           singleton_present: bool) -> None:
     loaded = _read_bootstrap_ownership_record()
@@ -2953,12 +3089,7 @@ def _finalize_profile_control_unbootstrap(root: pathlib.Path, owner: str, *,
 
     # Retain the immutable runtime, shared minimal-root package, /usr/lib tree,
     # and the transaction parent. Only exact committed journal files are pruned.
-    for path, body in _read_control_journals():
-        if body["phase"] != "committed":
-            refuse("incomplete control transaction appeared during unbootstrap cleanup")
-        state = _control_target_state(path, max_bytes=8 * 1024 * 1024)
-        if state is not None:
-            _control_unlink_asset(path, state)
+    _remove_committed_control_journals()
     _remove_empty_owned_directories(ownership)
     try:
         journal_info = os.lstat(PROFILE_CONTROL_JOURNAL_ROOT)
@@ -3058,6 +3189,25 @@ def unbootstrap_profile_control(root: pathlib.Path, owner: str, *,
             _resume_unbootstrap_transaction(root, journal_path, journal, marker)
             singleton_present = any(os.path.lexists(layout.systemd_unit_directory / unit)
                                     for unit in layout.system_units)
+        elif recover:
+            try:
+                gid = grp.getgrnam("lm-vm-control").gr_gid
+            except KeyError as error:
+                raise RuntimeError("profile-control group is unavailable during unbootstrap recovery") from error
+            if gid != ownership["control_gid"] or not os.path.lexists(CODE_UPDATE_LOCK):
+                refuse("shared control lock substrate changed; preserving it")
+            code_fd = _ensure_code_update_lock(gid)
+            catalog_fd = _take_profile_catalog_control_lock()
+            admission_fd = _take_profile_control_lock(
+                "host-admission.lock", mode=0o600, exclusive=True)
+            blockers = _profile_control_dependency_blockers(layout)
+            if blockers:
+                refuse("unbootstrap recovery refused: " + "; ".join(blockers))
+            journal_path, journal, marker, _body = _find_orphan_unbootstrap_journal(root)
+            _confirm_unbootstrap(marker["artifact_sha256"],
+                                 recover_id=marker["transaction_id"])
+            _control_publish_marker(marker)
+            _resume_unbootstrap_transaction(root, journal_path, journal, marker)
         elif os.path.lexists(PROFILE_CONTROL_MANIFEST):
             blockers = _profile_control_dependency_blockers(layout)
             if blockers:

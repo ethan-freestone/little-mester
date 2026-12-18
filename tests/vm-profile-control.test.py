@@ -3623,6 +3623,192 @@ class HostedProfileTrustBoundaryTests(unittest.TestCase):
 
 
 class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
+    def test_code_update_lock_reader_accepts_its_shared_control_group_contract(self):
+        lock = pathlib.Path("/etc/little-mester-vm/code-update.lock")
+        parent_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o750,
+                                      st_uid=0, st_gid=975)
+        lock_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o660,
+                                    st_uid=0, st_gid=975, st_nlink=1, st_size=0,
+                                    st_dev=1, st_ino=2)
+
+        def fake_lstat(path):
+            return parent_info if pathlib.Path(path) == lock.parent else lock_info
+
+        with (mock.patch.object(INSTALLER, "CODE_UPDATE_LOCK", lock),
+              mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(INSTALLER.os, "open", return_value=41),
+              mock.patch.object(INSTALLER.os, "fstat", return_value=lock_info),
+              mock.patch.object(INSTALLER.os, "close")):
+            state = INSTALLER._code_update_lock_state(975)
+        self.assertEqual((state["uid"], state["gid"], state["mode"], state["size"]),
+                         (0, 975, 0o660, 0))
+
+        with (mock.patch.object(INSTALLER, "CODE_UPDATE_LOCK", lock),
+              mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+              mock.patch.object(INSTALLER.os, "open", return_value=41),
+              mock.patch.object(INSTALLER.os, "fstat",
+                                return_value=SimpleNamespace(**{**vars(lock_info), "st_gid": 0})),
+              mock.patch.object(INSTALLER.os, "close")):
+            with self.assertRaisesRegex(RuntimeError, "changed while being inspected"):
+                INSTALLER._code_update_lock_state(975)
+
+    def test_unbootstrap_current_journal_must_match_the_selected_signed_assets(self):
+        target = pathlib.Path("/usr/libexec/lm-profile-control")
+        payload = b"current signed helper"
+        encoded = base64.b64encode(payload).decode("ascii")
+        row = {"path": str(target), "prior": None,
+               "candidate": {"mode": 0o755, "size": len(payload),
+                             "sha256": hashlib.sha256(payload).hexdigest(),
+                             "payload": encoded}}
+        body = {"targets": [row]}
+        targets = {target: (payload, 0o755)}
+        self.assertTrue(INSTALLER._journal_matches_control_targets(body, targets))
+        altered = {"targets": [{**row, "candidate": {
+            **row["candidate"], "payload": base64.b64encode(b"stale").decode("ascii")}}]}
+        self.assertFalse(INSTALLER._journal_matches_control_targets(altered, targets))
+
+    def test_unbootstrap_restores_bootstrap_snapshot_after_different_length_update(self):
+        target = pathlib.Path("/usr/libexec/lm-profile-control")
+        bootstrap_payload = b"original bootstrap helper"
+        current_payload = b"new signed helper with a different length"
+        prior_payload = b"pre-bootstrap policy"
+        prior = {"dev": 1, "ino": 2, "uid": 0, "gid": 0, "mode": 0o644,
+                 "nlink": 1, "size": len(prior_payload),
+                 "sha256": hashlib.sha256(prior_payload).hexdigest(),
+                 "content": base64.b64encode(prior_payload).decode("ascii")}
+        bootstrap_candidate = {
+            "mode": 0o644, "size": len(bootstrap_payload),
+            "sha256": hashlib.sha256(bootstrap_payload).hexdigest(),
+            "payload": base64.b64encode(bootstrap_payload).decode("ascii"),
+        }
+        current_candidate = {
+            "mode": 0o644, "size": len(current_payload),
+            "sha256": hashlib.sha256(current_payload).hexdigest(),
+            "payload": base64.b64encode(current_payload).decode("ascii"),
+        }
+        update = {"operation": "update", "phase": "committed",
+                  "candidate_sha": "a" * 40,
+                  "targets": [{"path": str(target), "prior": None,
+                               "candidate": current_candidate}]}
+        current = INSTALLER._require_current_control_journal(
+            [(pathlib.Path("/journal/update.json"), update)], "a" * 40,
+            {target: (current_payload, 0o644)})
+        desired = INSTALLER._bootstrap_journal_prior_state(
+            bootstrap_candidate, prior, target=target)
+        self.assertIs(current, update)
+        self.assertNotEqual(len(bootstrap_payload), len(current_payload))
+        self.assertEqual(base64.b64decode(desired["content"]), prior_payload)
+        self.assertEqual(desired["mode"], 0o644)
+
+        stale_size = {**bootstrap_candidate, "size": len(current_payload)}
+        with self.assertRaisesRegex(RuntimeError, "candidate is corrupt"):
+            INSTALLER._bootstrap_journal_prior_state(stale_size, prior, target=target)
+
+    def test_journal_only_unbootstrap_recovery_requires_unchanged_before_states(self):
+        transaction_id = "8" * 32
+        root = pathlib.Path("/opt/little-mester/v3") / ("a" * 40)
+        target = pathlib.Path("/usr/libexec/lm-orphan-unbootstrap")
+        before = {"dev": 1, "ino": 2, "uid": 0, "gid": 0, "mode": 0o755,
+                  "nlink": 1, "size": 4,
+                  "sha256": hashlib.sha256(b"same").hexdigest(),
+                  "content": base64.b64encode(b"same").decode("ascii")}
+        path = INSTALLER._control_journal_path(transaction_id)
+        body = {"operation": "unbootstrap", "phase": "prepared",
+                "candidate_sha": root.name, "transaction_id": transaction_id,
+                "artifact_sha256": "b" * 64, "targets": [
+                    {"path": str(target), "before": before, "desired": None}]}
+        record = INSTALLER._control_seal({"schema_version": 1, "owner": "profile-control",
+                                          "bootstrap_state": "all-absent", **body})
+        marker = INSTALLER._control_marker_from_journal(path, body)
+        with (mock.patch.object(INSTALLER, "_read_control_journals",
+                                return_value=[(path, body)]),
+              mock.patch.object(INSTALLER, "_control_read_json", return_value=record),
+              mock.patch.object(INSTALLER, "_validate_unbootstrap_journal",
+                                return_value=body) as validate,
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=before)):
+            result = INSTALLER._find_orphan_unbootstrap_journal(root)
+        self.assertEqual(result, (path, record, marker, body))
+        validate.assert_called_once_with(path, record, marker, root)
+
+        changed = {**before, "ino": before["ino"] + 1}
+        with (mock.patch.object(INSTALLER, "_read_control_journals",
+                                return_value=[(path, body)]),
+              mock.patch.object(INSTALLER, "_control_read_json", return_value=record),
+              mock.patch.object(INSTALLER, "_validate_unbootstrap_journal",
+                                return_value=body),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=changed)):
+            with self.assertRaisesRegex(RuntimeError, "changed before marker publication"):
+                INSTALLER._find_orphan_unbootstrap_journal(root)
+
+    def test_unbootstrap_explicit_recovery_adopts_host_only_markerless_prepared_journal(self):
+        root = pathlib.Path("/opt/little-mester/v3") / ("a" * 40)
+        ownership = {"owner": "test-owner", "uid": 1234, "control_gid": 975}
+        journal_path = INSTALLER._control_journal_path("9" * 32)
+        journal = {"phase": "prepared"}
+        marker = {"transaction_id": "9" * 32, "artifact_sha256": "b" * 64}
+        body = {"operation": "unbootstrap", "phase": "prepared"}
+        layout = INSTALLER.ProfileControlLayout(
+            state_directory=pathlib.Path("/unused/state"),
+            config_directory=pathlib.Path("/unused/config"),
+            systemd_unit_directory=pathlib.Path("/unused/units"),
+            system_units=(), manifest=pathlib.Path("/unused/manifest"),
+            guard_targets=())
+        with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
+              mock.patch.dict(os.environ, {"SUDO_USER": "test-owner"}),
+              mock.patch.object(INSTALLER, "_read_bootstrap_ownership_record",
+                                return_value=({}, ownership)),
+              mock.patch.object(INSTALLER, "_take_profile_control_lock",
+                                side_effect=[10, 11]),
+              mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=12),
+              mock.patch.object(INSTALLER, "_take_profile_catalog_control_lock", return_value=13),
+              mock.patch.object(INSTALLER, "_profile_control_dependency_blockers",
+                                return_value=[]),
+              mock.patch.object(INSTALLER, "_read_maintenance_marker", return_value=None),
+              mock.patch.object(INSTALLER, "_find_orphan_unbootstrap_journal",
+                                return_value=(journal_path, journal, marker, body)) as find,
+              mock.patch.object(INSTALLER, "_profile_control_unbootstrap_plan") as plan,
+              mock.patch.object(INSTALLER, "_confirm_unbootstrap") as confirm,
+              mock.patch.object(INSTALLER, "_control_publish_marker") as publish,
+              mock.patch.object(INSTALLER, "_resume_unbootstrap_transaction") as resume,
+              mock.patch.object(INSTALLER, "_finalize_profile_control_unbootstrap") as finalize,
+              mock.patch.object(INSTALLER, "_release_code_update_lock"),
+              mock.patch.object(INSTALLER, "_release_profile_control_lock"),
+              mock.patch.object(INSTALLER.grp, "getgrnam",
+                                return_value=SimpleNamespace(gr_gid=975)),
+              mock.patch.object(INSTALLER.os.path, "lexists",
+                                side_effect=lambda path: pathlib.Path(path)
+                                == INSTALLER.CODE_UPDATE_LOCK),
+              mock.patch.object(INSTALLER.fcntl, "flock"),
+              mock.patch.object(INSTALLER.os, "close")):
+            result = INSTALLER.unbootstrap_profile_control(
+                root, "test-owner", recover=True, layout=layout)
+
+        find.assert_called_once_with(root)
+        confirm.assert_called_once_with(marker["artifact_sha256"],
+                                        recover_id=marker["transaction_id"])
+        publish.assert_called_once_with(marker)
+        resume.assert_called_once_with(root, journal_path, journal, marker)
+        plan.assert_not_called()
+        finalize.assert_called_once_with(root, "test-owner", singleton_present=False)
+        self.assertEqual(result["status"], "unbootstrapped")
+
+    def test_unbootstrap_cleanup_removes_the_current_journal_after_prior_history(self):
+        paths = [pathlib.Path("/journal/a-bootstrap.json"),
+                 pathlib.Path("/journal/b-update.json"),
+                 pathlib.Path("/journal/c-unbootstrap.json")]
+        rows = [(paths[0], {"operation": "bootstrap", "phase": "committed"}),
+                (paths[1], {"operation": "update", "phase": "committed"}),
+                (paths[2], {"operation": "unbootstrap", "phase": "committed"})]
+        removed = []
+        state = {"uid": 0, "gid": 0, "mode": 0o600, "size": 1,
+                 "sha256": hashlib.sha256(b"x").hexdigest(), "content": "eA=="}
+        with (mock.patch.object(INSTALLER, "_read_control_journals", return_value=rows),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=state),
+              mock.patch.object(INSTALLER, "_control_unlink_asset",
+                                side_effect=lambda path, _state: removed.append(path))):
+            INSTALLER._remove_committed_control_journals()
+        self.assertEqual(removed, paths)
+
     def test_bootstrap_ownership_record_is_strict_and_explicitly_tracks_created_objects(self):
         body = {
             "schema_version": 1,
@@ -3885,7 +4071,8 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
     def test_unbootstrap_refuses_an_incomplete_control_transaction(self):
         with tempfile.TemporaryDirectory(prefix="profile-unbootstrap-journal-") as raw:
             journal_root = pathlib.Path(raw)
-            (journal_root / ("1" * 32 + ".json")).write_text("placeholder", encoding="ascii")
+            journal_path = journal_root / ("1" * 32 + ".json")
+            journal_path.write_text("placeholder", encoding="ascii")
             record = INSTALLER._control_seal({
                 "schema_version": 1,
                 "owner": "profile-control",
@@ -3905,6 +4092,20 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                   mock.patch.object(INSTALLER, "_read_maintenance_marker", return_value=None)):
                 with self.assertRaisesRegex(RuntimeError, "incomplete profile-control transaction"):
                     INSTALLER._read_control_journals()
+
+                orphan = INSTALLER._control_seal({
+                    "schema_version": 1, "owner": "profile-control",
+                    "operation": "unbootstrap", "transaction_id": "1" * 32,
+                    "candidate_sha": "a" * 40, "artifact_sha256": "b" * 64,
+                    "bootstrap_state": "all-absent", "phase": "prepared", "targets": [],
+                })
+                with mock.patch.object(INSTALLER, "_control_read_json", return_value=orphan):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "incomplete profile-control transaction"):
+                        INSTALLER._read_control_journals()
+                    self.assertEqual(INSTALLER._read_control_journals(
+                        allow_orphan_unbootstrap=True),
+                        [(journal_path, INSTALLER._control_verify_seal(orphan))])
 
     def test_unbootstrap_recovery_resumes_only_journaled_remove_and_restore_actions(self):
         transaction_id = "2" * 32
@@ -3995,6 +4196,48 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(RuntimeError, "fixed namespace"):
             CI_PROFILE._probe_marker_payload("unrelated-account", 1200, 975, 321)
+
+    def test_acceptance_probe_marker_is_published_through_durable_atomic_helper(self):
+        with tempfile.TemporaryDirectory(prefix="acceptance-probe-publisher-") as raw:
+            parent = pathlib.Path(raw) / "host-state"
+            marker_root = parent / "acceptance-probe-accounts"
+            name = "lm-policy-0123456789abcdef"
+            marker = marker_root / f"{name}.json"
+            parent_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o751,
+                                          st_uid=0, st_gid=976)
+            marker_root_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                               st_uid=0, st_gid=0)
+            original_lstat = os.lstat
+
+            def fake_lstat(path, *args, **kwargs):
+                candidate = pathlib.Path(path)
+                if candidate == parent:
+                    return parent_info
+                if candidate == marker_root:
+                    return marker_root_info
+                if candidate == marker:
+                    raise FileNotFoundError
+                return original_lstat(path, *args, **kwargs)
+
+            host_sudo = mock.Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+            payload = CI_PROFILE._probe_marker_payload(name, 1200, 976, 321)
+            with (mock.patch.object(CI_PROFILE, "PROFILE_PROBE_PARENT", parent),
+                  mock.patch.object(CI_PROFILE, "PROFILE_PROBE_MARKER_ROOT", marker_root),
+                  mock.patch.object(CI_PROFILE.os, "lstat", side_effect=fake_lstat),
+                  mock.patch.object(CI_PROFILE.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=976)),
+                  mock.patch.object(CI_PROFILE, "_acceptance_host_sudo", host_sudo)):
+                CI_PROFILE._publish_probe_marker(1200, name, payload)
+
+            self.assertEqual(host_sudo.call_count, 1)
+            command = host_sudo.call_args.args[1]
+            self.assertEqual(command[:5], ["/usr/bin/python3", "-I", "-c",
+                                           CI_PROFILE._PROBE_MARKER_PUBLISHER, name])
+            self.assertEqual(command[5:], [payload.hex(), "0"])
+            self.assertIn("os.O_TMPFILE", command[3])
+            self.assertIn("os.fsync(marker_fd)", command[3])
+            self.assertIn("os.fsync(root_fd)", command[3])
+            self.assertIn("os.fsync(parent_fd)", command[3])
 
     def test_acceptance_probe_cleanup_preserves_changed_account_identity(self):
         with tempfile.TemporaryDirectory(prefix="acceptance-probe-marker-") as raw:

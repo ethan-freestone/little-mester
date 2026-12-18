@@ -1217,6 +1217,79 @@ def _probe_marker_payload(name: str, owner_uid: int, control_gid: int,
     return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
+_PROBE_MARKER_PUBLISHER = r"""
+import grp, json, os, re, stat, sys
+
+name, payload_hex, create_directory = sys.argv[1:]
+if not re.fullmatch(r"lm-policy-[0-9a-f]{16}", name):
+    raise SystemExit("invalid acceptance probe account name")
+payload = bytes.fromhex(payload_hex)
+record = json.loads(payload.decode("ascii"))
+if (len(payload) > 4096 or not isinstance(record, dict)
+        or set(record) != {"schema_version", "account", "owner_uid", "control_gid", "expected_uid"}
+        or type(record.get("schema_version")) is not int or record.get("schema_version") != 1
+        or record.get("account") != name
+        or type(record.get("owner_uid")) is not int or record["owner_uid"] <= 0
+        or type(record.get("control_gid")) is not int or not 1 <= record["control_gid"] < 1000
+        or type(record.get("expected_uid")) is not int or not 100 <= record["expected_uid"] < 1000
+        or json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n" != payload):
+    raise SystemExit("invalid acceptance probe marker payload")
+parent_fd = os.open("/var/lib/little-mester-vm",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+root_fd = marker_fd = -1
+try:
+    parent = os.fstat(parent_fd)
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+            or parent.st_gid != grp.getgrnam("lm-vm").gr_gid
+            or stat.S_IMODE(parent.st_mode) != 0o751):
+        raise SystemExit("unsafe acceptance probe parent")
+    directory = "acceptance-probe-accounts"
+    if create_directory == "1":
+        try:
+            os.mkdir(directory, 0o755, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        else:
+            os.chmod(directory, 0o755, dir_fd=parent_fd, follow_symlinks=False)
+            os.fsync(parent_fd)
+    root_fd = os.open(directory,
+                      os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      dir_fd=parent_fd)
+    root = os.fstat(root_fd)
+    if (not stat.S_ISDIR(root.st_mode) or root.st_uid != 0 or root.st_gid != 0
+            or stat.S_IMODE(root.st_mode) != 0o755):
+        raise SystemExit("unsafe acceptance probe marker directory")
+    filename = name + ".json"
+    try:
+        os.stat(filename, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise SystemExit("acceptance probe marker already exists")
+    marker_fd = os.open(".", os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC,
+                        0o600, dir_fd=root_fd)
+    os.fchown(marker_fd, 0, 0)
+    view = memoryview(payload)
+    while view:
+        written = os.write(marker_fd, view)
+        if written <= 0:
+            raise SystemExit("acceptance probe marker write made no progress")
+        view = view[written:]
+    os.fchmod(marker_fd, 0o444)
+    os.fsync(marker_fd)
+    os.link(f"/proc/self/fd/{marker_fd}", filename,
+            dst_dir_fd=root_fd, follow_symlinks=True)
+    os.fsync(root_fd)
+    os.fsync(parent_fd)
+finally:
+    if marker_fd >= 0:
+        os.close(marker_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
+    os.close(parent_fd)
+"""
+
+
 def _publish_probe_marker(owner_uid: int, name: str, payload: bytes, *,
                           create_directory: bool = False) -> None:
     parent = os.lstat(PROFILE_PROBE_PARENT)
@@ -1250,15 +1323,13 @@ def _publish_probe_marker(owner_uid: int, name: str, payload: bytes, *,
         marker_info = None
     if marker_info is not None:
         raise RuntimeError("acceptance probe marker already exists; preserving it")
-    with tempfile.TemporaryDirectory(prefix="lm-profile-probe-marker-") as raw:
-        source = pathlib.Path(raw) / "marker.json"
-        source.write_bytes(payload)
-        os.chmod(source, 0o600)
-        installed = _acceptance_host_sudo(owner_uid, [
-            "/usr/bin/install", "-o", "root", "-g", "root", "-m", "0444",
-            str(source), str(marker)])
+    # O_TMPFILE plus linkat-style publication avoids exposing a partial marker;
+    # the privileged publisher fsyncs the file and both affected directories.
+    installed = _acceptance_host_sudo(owner_uid, [
+        "/usr/bin/python3", "-I", "-c", _PROBE_MARKER_PUBLISHER,
+        name, payload.hex(), "1" if create_directory else "0"])
     if installed.returncode:
-        raise RuntimeError("could not publish root-owned acceptance probe marker")
+        raise RuntimeError("could not atomically and durably publish acceptance probe marker")
 
 
 def _cleanup_probe_marker(owner_uid: int, marker: pathlib.Path,
