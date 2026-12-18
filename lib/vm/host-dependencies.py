@@ -35,6 +35,12 @@ PRODUCTION_REQUIREMENTS = (
             ("apt", "python3"), ("pacman", "python"))),
         Requirement("Git candidate pinning", "/usr/bin/git", packages=(
             ("apt", "git"), ("pacman", "git"))),
+        Requirement("Ed25519 signature verifier", "/usr/bin/openssl", packages=(
+            ("apt", "openssl"), ("pacman", "openssl"))),
+        Requirement("fixed artifact staging utility", "/usr/bin/install", packages=(
+            ("apt", "coreutils"), ("pacman", "coreutils"))),
+        Requirement("fixed artifact reader", "/usr/bin/tar", packages=(
+            ("apt", "tar"), ("pacman", "tar"))),
         Requirement("curl", "/usr/bin/curl", packages=(
             ("apt", "curl"), ("pacman", "curl"))),
         Requirement("QEMU image utility", "/usr/bin/qemu-img", packages=(

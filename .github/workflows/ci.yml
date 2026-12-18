@@ -264,6 +264,9 @@ jobs:
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LM_CI_GHA_GROUPS: "1"
+      LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY: ${{ secrets.LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY }}
+      LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY: ${{ vars.LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY }}
+      LM_VM_PROFILE_CI_TRUST_FINGERPRINT: ${{ vars.LM_VM_PROFILE_CI_TRUST_FINGERPRINT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -317,6 +320,9 @@ jobs:
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LM_CI_GHA_GROUPS: "1"
+      LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY: ${{ secrets.LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY }}
+      LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY: ${{ vars.LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY }}
+      LM_VM_PROFILE_CI_TRUST_FINGERPRINT: ${{ vars.LM_VM_PROFILE_CI_TRUST_FINGERPRINT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

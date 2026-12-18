@@ -571,10 +571,13 @@ assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
 assert "steps.host_dependencies.outcome == 'success'" in profile_job
 assert 'tools/vm-owner-acceptance' in singleton_harness_text
-assert 'def hosted_trust_block_reason()' in profile_harness_text
-assert 'record_profile_stage("profile_signature", "NOT RUN"' in profile_harness_text
+assert 'PROFILE_BOOTSTRAP.load_ci_trust' in profile_harness_text
+assert 'PROFILE_BOOTSTRAP.bootstrap_profile_control' in profile_harness_text
+assert 'externally-provisioned-disposable-test-key' in profile_harness_text
+assert 'create_test_signed_bundle' not in profile_harness_text
+assert 'hosted_trust_block_reason' not in profile_harness_text
 assert 'SINGLETON_CI.install_pinned_candidate(' not in profile_harness_text
-assert 'profile_host_enrollment=PASS' not in profile_harness_text
+assert 'profile_host_enrollment=PASS installer=production-vm-system-install' in profile_harness_text
 assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")' in lab_text
 assert 'pidfd_send_signal' in pathlib.Path(sys.argv[1]).with_name('ci-process-signal.py').read_text()
 assert 'ci_kvm_qemu_args()' in contract_text and '--ci-argv --mode "$mode"' in contract_text

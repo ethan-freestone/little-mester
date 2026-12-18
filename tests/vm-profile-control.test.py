@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -54,6 +55,9 @@ SYSTEM_WORKSPACE = load(
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
 OWNER_ACCEPTANCE = load("test_vm_owner_acceptance", ROOT / "tools/vm-owner-acceptance")
+PROFILE_BOOTSTRAP = CI_PROFILE.PROFILE_BOOTSTRAP
+PROFILE_BOOTSTRAP_RUNNER = load(
+    "test_vm_profile_bootstrap_runner", ROOT / "tools/vm-profile-bootstrap")
 
 
 def valid_unprovisioned_profile_mapping(name: str, owner_uid: int,
@@ -3520,72 +3524,323 @@ server.close()
 
 
 class HostedProfileTrustBoundaryTests(unittest.TestCase):
-    def test_hosted_profile_qualification_stops_before_runner_key_generation(self):
-        records = {}
-        with (
-            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
-            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
-            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
-            mock.patch.object(CI_PROFILE, "run") as command,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "externally signed control artifact"):
-                CI_PROFILE.qualification()
-        command.assert_not_called()
+    def test_hosted_profile_qualification_uses_only_external_disposable_trust(self):
+        source = inspect.getsource(CI_PROFILE.qualification)
+        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", source)
+        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", source)
+        self.assertIn("interactive=False", source)
+        self.assertNotIn("genpkey", source)
+        self.assertNotIn("create_test_signed_bundle", source)
         self.assertFalse(hasattr(CI_PROFILE, "create_test_signed_bundle"))
-        self.assertEqual(records["preflight"]["status"], "FAIL")
-        self.assertIn("runner-generated signing keys are prohibited",
-                      records["preflight"]["reason"])
 
-    def test_enrolled_hosted_lane_does_not_claim_signature_acceptance(self):
-        records = {}
-        with (
-            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
-            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
-            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
-            mock.patch.object(CI_PROFILE, "run") as command,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "runner-generated signing keys are prohibited"):
-                CI_PROFILE.qualification_enrolled()
-        command.assert_not_called()
+    def test_enrolled_hosted_lane_verifies_production_installed_control(self):
+        source = inspect.getsource(CI_PROFILE.qualification_enrolled)
+        self.assertIn("verify_profile_control_assets", source)
+        self.assertIn("verify_profile_runtime_checkpoint", source)
         self.assertFalse(hasattr(CI_PROFILE, "create_test_signed_bundle"))
-        self.assertEqual(records["profile_signature"]["status"], "NOT RUN")
+        self.assertNotIn("genpkey", source)
 
     def test_trust_preflight_cli_fails_before_any_runner_setup(self):
-        records = {}
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
-            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
-            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
-            mock.patch.object(CI_PROFILE, "PROFILE_STARTED", False),
-            mock.patch.object(CI_PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
-            mock.patch.object(CI_PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
-            mock.patch.object(CI_PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
-            mock.patch.object(CI_PROFILE, "report_profile_startup_diagnostics") as diagnostics,
-            mock.patch.object(CI_PROFILE, "write_profile_step_summary"),
+            mock.patch.object(CI_PROFILE.PROFILE_BOOTSTRAP, "preflight_ci_trust",
+                              side_effect=RuntimeError("externally provisioned CI trust is missing")) as preflight,
             mock.patch.object(CI_PROFILE, "run") as command,
             mock.patch.object(CI_PROFILE.sys, "argv", ["ci-kvm-profile.py", "--trust-preflight"]),
             mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40, "GITHUB_ACTIONS": "false"}),
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
         ):
-            self.assertEqual(CI_PROFILE.main(), 1)
+            self.assertEqual(CI_PROFILE.main(), 2)
+        preflight.assert_called_once_with()
         command.assert_not_called()
-        diagnostics.assert_not_called()
-        self.assertEqual(records["preflight"]["status"], "FAIL")
-        self.assertNotIn("candidate_install", records)
-        self.assertNotIn("host_enrollment", records)
-        self.assertIn("independently authenticated trust-key fingerprint", stderr.getvalue())
+        self.assertIn("profile_trust_preflight=FAIL", stderr.getvalue())
+        self.assertIn("externally provisioned CI trust is missing", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_trust_preflight_reports_disposable_fingerprint_without_mutating_host(self):
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(CI_PROFILE.PROFILE_BOOTSTRAP, "preflight_ci_trust",
+                              return_value="SHA256:" + "A" * 43) as preflight,
+            mock.patch.object(CI_PROFILE, "run") as command,
+            mock.patch.object(CI_PROFILE.sys, "argv", ["ci-kvm-profile.py", "--trust-preflight"]),
+            mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40}),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(CI_PROFILE.main(), 0)
+        preflight.assert_called_once_with()
+        command.assert_not_called()
+        self.assertIn("source=externally-provisioned-disposable-ci-key", stdout.getvalue())
+        self.assertIn("release_trust=false ariadne_trust=false", stdout.getvalue())
+
+    def test_control_update_authenticates_root_installer_and_recovery_skips_owner_install(self):
+        sha = "a" * 40
+        fingerprint = "SHA256:" + "B" * 43
+        private_key = pathlib.Path("/owner/private.pem")
+        public_key = pathlib.Path("/owner/public.pem")
+        stage = pathlib.Path("/run/profile-control-update-test")
+        artifact = {"artifact": pathlib.Path("/owner/bootstrap.tar"),
+                    "signature": pathlib.Path("/owner/bootstrap.tar.sig"),
+                    "public": public_key, "fingerprint": fingerprint}
+        completed = subprocess.CompletedProcess([], 0, b"", b"")
+        with (
+            mock.patch.object(PROFILE_BOOTSTRAP, "fingerprint", return_value=fingerprint),
+            mock.patch.object(PROFILE_BOOTSTRAP, "_trust_matches_installed") as trusted,
+            mock.patch.object(PROFILE_BOOTSTRAP, "_confirm_action"),
+            mock.patch.object(PROFILE_BOOTSTRAP, "_run", return_value=completed),
+            mock.patch("grp.getgrall", return_value=[
+                SimpleNamespace(gr_name="lm-vm-control", gr_gid=778)]),
+            mock.patch.object(PROFILE_BOOTSTRAP.os, "getuid", return_value=1234),
+            mock.patch.object(PROFILE_BOOTSTRAP.os, "getgroups", return_value=[778]),
+            mock.patch.object(PROFILE_BOOTSTRAP.pwd, "getpwuid",
+                              return_value=SimpleNamespace(pw_name="test-owner")),
+            mock.patch.object(PROFILE_BOOTSTRAP, "build_signed_artifact",
+                              return_value=artifact) as build,
+            mock.patch.object(PROFILE_BOOTSTRAP, "_stage_bootstrap", return_value=stage) as staged,
+            mock.patch.object(PROFILE_BOOTSTRAP, "_run_root_verifier") as verify_outer,
+            mock.patch.object(PROFILE_BOOTSTRAP, "_run_privileged",
+                              return_value=completed) as run_installer,
+            mock.patch.object(PROFILE_BOOTSTRAP.OWNER, "install_candidate") as ordinary_install,
+        ):
+            PROFILE_BOOTSTRAP.update_profile_control(
+                ROOT, sha, private_key, public_key, recover=True)
+
+        trusted.assert_called_once_with(public_key, fingerprint)
+        build.assert_called_once()
+        staged.assert_called_once_with(
+            artifact, sha, "test-owner", 1234, interactive=True)
+        verify_outer.assert_called_once_with(
+            stage, sha, "test-owner", 1234, fingerprint, interactive=True)
+        ordinary_install.assert_not_called()
+        command = run_installer.call_args.args[0]
+        self.assertEqual(command[:3], ["/usr/bin/python3", "-I",
+                                       f"/opt/little-mester/v3/{sha}/tools/vm-system-install"])
+        self.assertEqual(command[3:7], ["--install-profile-control", "--bundle",
+                                        str(stage / "profile-control.tar"), "--signature"])
+        self.assertEqual(command[7], str(stage / "profile-control.tar.sig"))
+        self.assertEqual(command[-1], "--recover")
+
+
+@contextlib.contextmanager
+def two_commit_runtime_repository(*, include_bootstrap: bool = False):
+    """Yield a complete two-commit runtime independent of checkout history."""
+    with tempfile.TemporaryDirectory(prefix="profile-runtime-history-") as temporary:
+        repo = pathlib.Path(temporary) / "repo"
+        repo.mkdir()
+        env = OWNER_ACCEPTANCE.clean_env()
+        subprocess.run([OWNER_ACCEPTANCE.GIT, "-C", str(repo), "init", "--quiet"],
+                       check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        fixture_files = dict(OWNER_ACCEPTANCE.INSTALL_FILES)
+        if include_bootstrap:
+            for relative, (_target, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items():
+                if mode == 0o755:
+                    fixture_files[relative] = 0o755
+                else:
+                    fixture_files.setdefault(relative, mode)
+            fixture_files["tools/vm-profile-bootstrap"] = 0o755
+        for relative, mode in fixture_files.items():
+            destination = repo / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((ROOT / relative).read_bytes())
+            destination.chmod(0o755 if mode == 0o755 else 0o644)
+
+        def commit(message: str) -> str:
+            subprocess.run([OWNER_ACCEPTANCE.GIT, "-C", str(repo), "add", "--all"],
+                           check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            subprocess.run([
+                OWNER_ACCEPTANCE.GIT, "-C", str(repo), "-c", "user.name=Profile Fixture",
+                "-c", "user.email=profile-fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message,
+            ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env)
+            return subprocess.run(
+                [OWNER_ACCEPTANCE.GIT, "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
+                check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env).stdout.decode("ascii").strip()
+
+        candidate_sha = commit("complete runtime candidate")
+        runtime_entry = repo / "lab-vm"
+        runtime_entry.write_bytes(runtime_entry.read_bytes() + b"\n# distinct tip commit\n")
+        runtime_entry.chmod(OWNER_ACCEPTANCE.INSTALL_FILES["lab-vm"])
+        head_sha = commit("second history commit")
+        yield repo, candidate_sha, head_sha
+
+
+class SignedBootstrapArtifactTests(unittest.TestCase):
+    def test_builder_signs_exact_commit_inventory_and_root_parser_rechecks_both_signatures(self):
+        with two_commit_runtime_repository(include_bootstrap=True) as (repo, sha, head_sha), \
+                tempfile.TemporaryDirectory(prefix="profile-bootstrap-signing-") as temporary:
+            self.assertNotEqual(sha, head_sha)
+            directory = pathlib.Path(temporary)
+            private_key = directory / "private.pem"
+            public_key = directory / "public.pem"
+            generated = subprocess.run(
+                ["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+                 "-out", str(private_key)], check=False, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(generated.returncode, 0, generated.stderr.decode("utf-8", "replace"))
+            published = subprocess.run(
+                ["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
+                 "-out", str(public_key)], check=False, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(published.returncode, 0, published.stderr.decode("utf-8", "replace"))
+            signing_directory = directory / "signed"
+            signing_directory.mkdir(mode=0o700)
+            artifact = PROFILE_BOOTSTRAP.build_signed_artifact(
+                repo, sha, private_key, public_key, signing_directory)
+            self.assertEqual(artifact["fingerprint"], PROFILE_BOOTSTRAP.fingerprint(public_key))
+
+            payloads = PROFILE_BOOTSTRAP_RUNNER._artifact_members(
+                pathlib.Path(artifact["artifact"]).read_bytes())
+            PROFILE_BOOTSTRAP_RUNNER._validate_metadata(payloads, sha)
+            self.assertEqual(set(payloads), set(PROFILE_BOOTSTRAP_RUNNER.EXPECTED_MODES))
+            self.assertEqual(payloads[PROFILE_BOOTSTRAP_RUNNER.ENTRY_NAME],
+                             (repo / "tools/vm-profile-bootstrap").read_bytes())
+            self.assertEqual(payloads[PROFILE_BOOTSTRAP_RUNNER.CONTROL_KEY_NAME],
+                             public_key.read_bytes())
+
+            staged_key = directory / "staged-trust.pem"
+            staged_artifact = directory / "staged-bootstrap.tar"
+            staged_signature = directory / "staged-bootstrap.tar.sig"
+            staged_key.write_bytes(public_key.read_bytes())
+            staged_artifact.write_bytes(pathlib.Path(artifact["artifact"]).read_bytes())
+            staged_signature.write_bytes(pathlib.Path(artifact["signature"]).read_bytes())
+            PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                staged_key, staged_artifact, staged_signature, artifact["fingerprint"])
+
+            nested_archive = directory / "nested-control.tar"
+            nested_signature = directory / "nested-control.tar.sig"
+            nested_archive.write_bytes(payloads[PROFILE_BOOTSTRAP_RUNNER.INNER_CONTROL_NAME])
+            nested_signature.write_bytes(payloads[PROFILE_BOOTSTRAP_RUNNER.INNER_SIGNATURE_NAME])
+            PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                staged_key, nested_archive, nested_signature, artifact["fingerprint"])
+            with self.assertRaisesRegex(
+                    PROFILE_BOOTSTRAP_RUNNER.BootstrapRefused, "approved Ed25519 trust fingerprint"):
+                PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                    staged_key, staged_artifact, staged_signature,
+                    "SHA256:" + "A" * 43)
+
+            damaged = bytearray(staged_signature.read_bytes())
+            damaged[0] ^= 1
+            staged_signature.write_bytes(damaged)
+            with self.assertRaisesRegex(
+                    PROFILE_BOOTSTRAP_RUNNER.BootstrapRefused, "approved Ed25519 trust fingerprint"):
+                PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                    staged_key, staged_artifact, staged_signature, artifact["fingerprint"])
+
+    def test_modified_root_installer_is_rejected_even_with_valid_inner_control_signature(self):
+        with two_commit_runtime_repository(include_bootstrap=True) as (repo, sha, _head_sha), \
+                tempfile.TemporaryDirectory(prefix="profile-bootstrap-installer-tamper-") as raw:
+            directory = pathlib.Path(raw)
+            private_key = directory / "private.pem"
+            public_key = directory / "public.pem"
+            subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+                            "-out", str(private_key)], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
+                            "-out", str(public_key)], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            signed = PROFILE_BOOTSTRAP.build_signed_artifact(
+                repo, sha, private_key, public_key, directory)
+            public_der_fingerprint = signed["fingerprint"]
+            payloads = PROFILE_BOOTSTRAP_RUNNER._artifact_members(
+                pathlib.Path(signed["artifact"]).read_bytes())
+
+            original_installer = b"PROFILE_CONTROL_API = 3"
+            modified_installer = b"PROFILE_CONTROL_API = 4"
+            runtime_archive = payloads[PROFILE_BOOTSTRAP_RUNNER.RUNTIME_NAME]
+            with tarfile.open(fileobj=io.BytesIO(runtime_archive), mode="r:") as archive:
+                installer_member = archive.getmember("tools/vm-system-install")
+                member_start = installer_member.offset_data
+                member_end = member_start + installer_member.size
+            installer_offset = runtime_archive.find(
+                original_installer, member_start, member_end)
+            self.assertGreaterEqual(installer_offset, member_start)
+            tampered = bytearray(runtime_archive)
+            tampered[installer_offset:installer_offset + len(original_installer)] = modified_installer
+            tampered_runtime = bytes(tampered)
+            with tarfile.open(fileobj=io.BytesIO(tampered_runtime), mode="r:") as archive:
+                self.assertIn(modified_installer,
+                              archive.extractfile("tools/vm-system-install").read())
+            payloads[PROFILE_BOOTSTRAP_RUNNER.RUNTIME_NAME] = tampered_runtime
+            metadata = json.loads(payloads[PROFILE_BOOTSTRAP_RUNNER.METADATA_NAME])
+            metadata["files"][PROFILE_BOOTSTRAP_RUNNER.RUNTIME_NAME] = hashlib.sha256(
+                tampered_runtime).hexdigest()
+            payloads[PROFILE_BOOTSTRAP_RUNNER.METADATA_NAME] = (
+                json.dumps(metadata, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True) + "\n").encode("ascii")
+            tampered_artifact = PROFILE_BOOTSTRAP._tar_bytes({
+                name: (PROFILE_BOOTSTRAP_RUNNER.EXPECTED_MODES[name], payload)
+                for name, payload in payloads.items()
+            })
+            self.assertEqual(
+                set(PROFILE_BOOTSTRAP_RUNNER._artifact_members(tampered_artifact)),
+                set(PROFILE_BOOTSTRAP_RUNNER.EXPECTED_MODES))
+            PROFILE_BOOTSTRAP_RUNNER._validate_metadata(payloads, sha)
+
+            trusted_key = directory / "trusted.pem"
+            trusted_key.write_bytes(public_key.read_bytes())
+            nested = directory / "control.tar"
+            nested_signature = directory / "control.tar.sig"
+            nested.write_bytes(payloads[PROFILE_BOOTSTRAP_RUNNER.INNER_CONTROL_NAME])
+            nested_signature.write_bytes(payloads[PROFILE_BOOTSTRAP_RUNNER.INNER_SIGNATURE_NAME])
+            PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                trusted_key, nested, nested_signature, public_der_fingerprint)
+
+            tampered_path = directory / "tampered-bootstrap.tar"
+            tampered_path.write_bytes(tampered_artifact)
+            with self.assertRaisesRegex(
+                    PROFILE_BOOTSTRAP_RUNNER.BootstrapRefused,
+                    "approved Ed25519 trust fingerprint"):
+                PROFILE_BOOTSTRAP_RUNNER._verify_key_and_signature(
+                    trusted_key, tampered_path, pathlib.Path(signed["signature"]),
+                    public_der_fingerprint)
+
+    def test_ci_trust_loader_requires_matching_external_public_key_and_fingerprint(self):
+        with tempfile.TemporaryDirectory(prefix="profile-ci-trust-source-") as raw:
+            source = pathlib.Path(raw)
+            private_key = source / "private.pem"
+            public_key = source / "public.pem"
+            subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+                            "-out", str(private_key)], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
+                            "-out", str(public_key)], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            expected = PROFILE_BOOTSTRAP.fingerprint(public_key)
+            env = {
+                PROFILE_BOOTSTRAP.CI_PRIVATE_ENV: private_key.read_text(encoding="ascii"),
+                PROFILE_BOOTSTRAP.CI_PUBLIC_ENV: public_key.read_text(encoding="ascii"),
+                PROFILE_BOOTSTRAP.CI_FINGERPRINT_ENV: expected,
+            }
+            with tempfile.TemporaryDirectory(prefix="profile-ci-trust-loaded-") as loaded_raw, \
+                    mock.patch.dict(os.environ, env, clear=False):
+                loaded_private, loaded_public, fingerprint = PROFILE_BOOTSTRAP.load_ci_trust(
+                    pathlib.Path(loaded_raw))
+                self.assertEqual(fingerprint, expected)
+                self.assertEqual(PROFILE_BOOTSTRAP.fingerprint(loaded_public), expected)
+                self.assertEqual(stat.S_IMODE(os.stat(loaded_private).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(loaded_public).st_mode), 0o600)
+            env[PROFILE_BOOTSTRAP.CI_FINGERPRINT_ENV] = "SHA256:" + "A" * 43
+            with tempfile.TemporaryDirectory(prefix="profile-ci-trust-wrong-") as wrong_raw, \
+                    mock.patch.dict(os.environ, env, clear=False), \
+                    self.assertRaisesRegex(PROFILE_BOOTSTRAP.BootstrapError,
+                                           "independently provisioned fingerprint"):
+                PROFILE_BOOTSTRAP.load_ci_trust(pathlib.Path(wrong_raw))
 
 
 class RuntimeArchiveInstallTests(unittest.TestCase):
     def test_git_commit_tree_proof_binds_each_archive_blob_and_rejects_tampering(self):
-        history = OWNER_ACCEPTANCE.git(ROOT, "rev-list", "--max-count=2", "HEAD")
-        self.assertEqual(history.returncode, 0)
-        _head, sha = history.stdout.decode("ascii").splitlines()[:2]
-        files = OWNER_ACCEPTANCE.candidate_runtime_commit(ROOT, sha)
-        archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(ROOT, sha)
-        proof = OWNER_ACCEPTANCE.runtime_git_proof(ROOT, sha, files)
+        with two_commit_runtime_repository() as (repo, sha, head_sha):
+            self.assertNotEqual(sha, head_sha)
+            self.assertEqual(OWNER_ACCEPTANCE.git(repo, "rev-list", "--count", "HEAD").stdout.strip(),
+                             b"2")
+            files = OWNER_ACCEPTANCE.candidate_runtime_commit(repo, sha)
+            archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(repo, sha)
+            proof = OWNER_ACCEPTANCE.runtime_git_proof(repo, sha, files)
         observed = {}
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
             for relative, mode in files.items():
@@ -3608,12 +3863,11 @@ class RuntimeArchiveInstallTests(unittest.TestCase):
             CONTROL._verify_runtime_git_proof(sha, bytes(corrupted_tree), observed)
 
     def test_fixed_helper_extracts_bounded_runtime_data_and_never_replaces_a_pin(self):
-        history = OWNER_ACCEPTANCE.git(ROOT, "rev-list", "--max-count=2", "HEAD")
-        self.assertEqual(history.returncode, 0)
-        sha = history.stdout.decode("ascii").splitlines()[0]
-        files = OWNER_ACCEPTANCE.candidate_runtime_commit(ROOT, sha)
-        archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(ROOT, sha)
-        git_proof = OWNER_ACCEPTANCE.runtime_git_proof(ROOT, sha, files)
+        with two_commit_runtime_repository() as (repo, sha, head_sha):
+            self.assertNotEqual(sha, head_sha)
+            files = OWNER_ACCEPTANCE.candidate_runtime_commit(repo, sha)
+            archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(repo, sha)
+            git_proof = OWNER_ACCEPTANCE.runtime_git_proof(repo, sha, files)
         real_fstat, real_stat = os.fstat, os.stat
 
         def root_metadata(info):

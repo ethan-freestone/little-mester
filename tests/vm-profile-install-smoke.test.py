@@ -270,62 +270,55 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         return helper
 
     def test_production_installer_manifest_passes_owner_and_protected_consumers(self):
-        """Run the real archive/worker/manifest and both independent verifiers together."""
-        archive_result = subprocess.run(
-            self.owner.archive_arguments(ROOT, self.sha), check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**self.owner.clean_env(), "GIT_CONFIG_NOSYSTEM": "1",
-                 "GIT_CONFIG_GLOBAL": "/dev/null"},
-        )
-        worker = self.owner.INSTALL_WORKER
-        substitutions = (
-            ('or os.geteuid() != 0', 'or False'),
-            ('os.open("/run",', 'os.open(os.path.join(sys.argv[4], "run"),'),
-            ('if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
-             'if False:'),
-            ('if (control_info.st_uid != 0 or control_info.st_gid != 0\n'
-             '        or stat.S_IMODE(control_info.st_mode) != 0o755):', 'if False:'),
-            ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
-            ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):',
-             'if False:'),
-            ('if info.st_uid != 0:\n            failures.append("uid-not-root")',
-             'if False:\n            failures.append("uid-not-root")'),
-            ('os.fchown(child, 0, 0)', 'pass'),
-            ('os.fchown(target, 0, 0)', 'pass'),
-            ('os.fchown(lock_fd, 0, 0)', 'pass'),
-            ('os.fchown(manifest_fd, 0, 0)', 'pass'),
-            ('if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0\n'
-             '            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode\n'
-             '            or lock_info.st_nlink != 1 or lock_info.st_size != 0):', 'if False:'),
-            ('if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)\n'
-             '            or stage_info.st_uid != 0 or stage_info.st_gid != 0\n'
-             '            or stat.S_IMODE(stage_info.st_mode) != 0o700):', 'if False:'),
-            ('os.fchown(next_fd, 0, 0)', 'pass'),
-            ('os.fchown(stream.fileno(), 0, 0)', 'pass'),
-        )
-        for original, replacement in substitutions:
-            self.assertIn(original, worker)
-            worker = worker.replace(original, replacement, 1)
+        """Install Git-proof-bound bytes through the production runtime helper."""
+        files = self.owner.candidate_runtime_commit(ROOT, self.sha)
+        archive_bytes = self.owner.runtime_archive_from_git(ROOT, self.sha)
+        proof_bytes = self.owner.runtime_git_proof(ROOT, self.sha, files)
+        prefix = self.root / "candidate-runtime"
+        runtime_parent = prefix / "v3"
+        runtime_parent.mkdir(parents=True)
+        runtime = runtime_parent / self.sha
 
-        install_root = self.root / "worker-root"
-        (install_root / "run").mkdir(parents=True)
-        prefix_text = "/candidate-runtime"
-        prefix = install_root / prefix_text.lstrip("/")
-        installed = subprocess.run(
-            [sys.executable, "-I", "-c", worker, self.sha,
-             self.owner.installer_manifest(), prefix_text, str(install_root)],
-            input=archive_result.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            check=False, preexec_fn=lambda: os.umask(0o002),
-        )
-        self.assertEqual(installed.returncode, 0,
-                         installed.stderr.decode("utf-8", "replace"))
-        self.assertEqual(installed.stdout, b"PINNED_INSTALL_CREATED\n")
-        runtime = prefix / "v3" / self.sha
+        # Simulate only privileged identity checks/ownership changes. The fixed
+        # helper's archive validation, Git proof, extraction and manifest writer
+        # are the same production code used during first-use bootstrap.
+        helper = self.candidate_helper
+
+        def open_directory(path):
+            return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+        real_fstat, real_stat = os.fstat, os.stat
+
+        def root_metadata(info):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_blocks=getattr(info, "st_blocks", 0))
+
+        def fake_fstat(fd):
+            return root_metadata(real_fstat(fd))
+
+        def fake_stat(path, *args, **kwargs):
+            return root_metadata(real_stat(path, *args, **kwargs))
+
+        with (
+            mock.patch.object(helper, "_runtime_root", return_value=runtime_parent),
+            mock.patch.object(helper, "_safe_root_dir"),
+            mock.patch.object(helper, "_check_protected_ancestry"),
+            mock.patch.object(helper, "_open_directory_nofollow", side_effect=open_directory),
+            mock.patch.object(helper, "_take_sha_lock", side_effect=lambda *_a, **_kw:
+                              os.open(os.devnull, os.O_RDONLY)),
+            mock.patch.object(helper, "_runtime_manifest", return_value="e" * 64),
+            mock.patch.object(helper.os, "geteuid", return_value=0),
+            mock.patch.object(helper.os, "fchown"),
+            mock.patch.object(helper.os, "fstat", side_effect=fake_fstat),
+            mock.patch.object(helper.os, "stat", side_effect=fake_stat),
+        ):
+            helper._install_runtime_archive(self.sha, archive_bytes, proof_bytes)
         self.assertTrue(runtime.is_dir())
 
         # The sandbox substitutes only privileged ownership/ancestry metadata;
-        # archive validation, extraction, hashing, manifest generation and both
-        # production verification algorithms remain unchanged.
+        # owner and protected consumers retain their independent verification.
         real_lstat = os.lstat
 
         def owner_lstat(path):
@@ -398,7 +391,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             self.assertEqual(rows[relative]["git_mode"], "100644")
 
         # Reproduce the hosted workspace-only preparation boundary against a
-        # disposable copy of the fully worker-installed runtime. With ordinary
+        # disposable copy of the fully helper-installed runtime. With ordinary
         # -I bytecode settings, its authoritative _prepare_profile_workspace()
         # path imports the pinned workspace policy and creates lib/vm/__pycache__.
         # The corrected -B boundary must run the same preparation without adding
@@ -511,7 +504,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                     corrected_runtime)
 
         # Compose the installed helper's real workspace preflight and its later
-        # pinned system-vm import against the very same worker-installed tree.
+        # pinned system-vm import against the very same helper-installed tree.
         # Host mounts/accounts/systemd are seams here; both production entrypoint
         # dispatch and the strict runtime verifier remain live.
         owner_uid = max(os.getuid(), 1)

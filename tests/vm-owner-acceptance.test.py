@@ -1286,6 +1286,28 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertIn("--parent-accept", source)
         self.assertIn("--milestone M2", source)
 
+    def test_lab_vm_routes_bootstrap_and_control_update_without_profile_or_sha_selectors(self):
+        command = ROOT / "lab"
+        bootstrap = subprocess.run(
+            [str(command), "vm", "bootstrap", "--help"], check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=acceptance.clean_env())
+        self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--trust-fingerprint", bootstrap.stdout)
+        update = subprocess.run(
+            [str(command), "vm", "control", "update", "--help"], check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=acceptance.clean_env())
+        self.assertEqual(update.returncode, 0, update.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--recover", update.stdout)
+        for selector in (("--profile", "dev"), ("--sha", "a" * 40)):
+            result = subprocess.run(
+                [str(command), "vm", *selector, "bootstrap", "--help"], check=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=acceptance.clean_env())
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"not valid with bootstrap", result.stderr)
+
     def test_runtime_inventory_includes_generated_manifest_but_archive_does_not(self):
         generated = acceptance.GENERATED_INSTALL_FILES
         self.assertEqual(generated, {"manifest.json": 0o444})
@@ -2358,28 +2380,60 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertNotIn("untracked.cpython-314.pyc", diagnostic)
 
     def test_runtime_archive_is_exact_for_an_available_non_head_commit(self):
-        history = subprocess.run(
-            [acceptance.GIT, "-C", str(ROOT), "rev-list", "--max-count=2", "HEAD"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=acceptance.clean_env(),
-        ).stdout.decode("ascii").splitlines()
-        self.assertEqual(len(history), 2)
-        head, candidate_sha = history
-        self.assertNotEqual(candidate_sha, head)
-        files = acceptance.candidate_runtime_commit(ROOT, candidate_sha)
-        payload = acceptance.runtime_archive_from_git(ROOT, candidate_sha)
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
-            members = {member.name.rstrip("/"): member for member in archive.getmembers()}
-            expected = set(files) | acceptance._runtime_directories(acceptance.INSTALL_FILES)
-            self.assertEqual(set(members), expected)
-            for relative in files:
-                extracted = archive.extractfile(members[relative])
-                self.assertIsNotNone(extracted)
-                committed = acceptance.git(ROOT, "show", f"{candidate_sha}:{relative}")
-                self.assertEqual(committed.returncode, 0, relative)
-                self.assertEqual(extracted.read(), committed.stdout, relative)
-        self.assertNotIn(".github", members)
-        self.assertNotIn("tests", members)
+        # Keep this regression independent of the checkout's own history (and
+        # in particular of a shallow clone's parent availability). Commit a
+        # complete representative runtime, then a distinct tip commit.
+        with tempfile.TemporaryDirectory(prefix="owner-runtime-archive-history-") as temporary:
+            repo = pathlib.Path(temporary) / "repo"
+            repo.mkdir()
+            env = acceptance.clean_env()
+            subprocess.run([acceptance.GIT, "-C", str(repo), "init", "--quiet"],
+                           check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            for relative, mode in acceptance.INSTALL_FILES.items():
+                destination = repo / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes((ROOT / relative).read_bytes())
+                destination.chmod(mode)
+
+            def commit(message: str) -> str:
+                subprocess.run([acceptance.GIT, "-C", str(repo), "add", "--all"],
+                               check=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                subprocess.run([
+                    acceptance.GIT, "-C", str(repo), "-c", "user.name=Archive Fixture",
+                    "-c", "user.email=archive-fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message,
+                ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=env)
+                return subprocess.run(
+                    [acceptance.GIT, "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
+                    check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=env).stdout.decode("ascii").strip()
+
+            candidate_sha = commit("first complete runtime")
+            tip_file = repo / "lab-vm"
+            tip_file.write_bytes(tip_file.read_bytes() + b"\n# second history fixture commit\n")
+            tip_file.chmod(acceptance.INSTALL_FILES["lab-vm"])
+            head_sha = commit("second history fixture commit")
+            self.assertNotEqual(candidate_sha, head_sha)
+            self.assertEqual(acceptance.git(repo, "rev-list", "--count", "HEAD").stdout.strip(),
+                             b"2")
+
+            files = acceptance.candidate_runtime_commit(repo, candidate_sha)
+            payload = acceptance.runtime_archive_from_git(repo, candidate_sha)
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+                members = {member.name.rstrip("/"): member for member in archive.getmembers()}
+                expected = set(files) | acceptance._runtime_directories(files)
+                self.assertEqual(set(members), expected)
+                for relative in files:
+                    extracted = archive.extractfile(members[relative])
+                    self.assertIsNotNone(extracted)
+                    committed = acceptance.git(repo, "show", f"{candidate_sha}:{relative}")
+                    self.assertEqual(committed.returncode, 0, relative)
+                    self.assertEqual(extracted.read(), committed.stdout, relative)
+            self.assertNotIn(".github", members)
+            self.assertNotIn("tests", members)
 
     def test_default_operation_is_read_only_preflight_and_reports_blocked_install(self):
         with tempfile.TemporaryDirectory() as temporary:

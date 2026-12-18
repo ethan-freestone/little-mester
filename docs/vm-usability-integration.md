@@ -66,37 +66,60 @@ singleton runtime/units. A new runtime must declare a compatible helper API;
 mismatch refuses with a safe diagnostic. Updating the helper itself is a
 separate explicit owner operation, not an effect of `install`.
 
-> **Availability boundary (2026-12-18):** the signed common-bootstrap and
-> control-update protocol below is the intended trust contract, not a wired
-> public workflow in this checkout. `./lab vm bootstrap` and
-> `./lab vm control update` are not recognized commands here. No authenticated
-> release bootstrap artifact and independent administrator-key enrollment
-> source are available. Do not use a low-level installer, checkout code as
-> root, or another trust source as a substitute. See
-> [the Ariadne runbook](vm-profile-ariadne-runbook.md) before host operations.
+The distribution-independent first-use route is `./lab vm bootstrap`; helper
+updates use the distinct `./lab vm control update` route. These commands require
+a clean committed checkout, so the candidate SHA is an exact Git commit rather
+than mutable working-tree bytes. The owner first runs
+`./lab vm prepare-dependencies production`; the declared prerequisites include
+fixed OpenSSL, `install`, and `tar` utilities as well as the existing VM tools.
+Native package managers install declared host dependencies only.
 
-The intended host control plane uses one distribution-independent signed control
-artifact and installer, not a native OS package. Native package managers are
-used only by the small platform adapter to install required system dependencies.
-The common artifact contains the fixed helper, minimal virtiofs root, exact
-systemd guard files, the `systemd-tmpfiles` rule for its root-owned runtime-lock
-directory, API/schema versions and a root-owned manifest. A host
-administrator explicitly enrolls the project's release-signing key in a
-root-owned trust store. The intended first-bootstrap workflow would place the
-portable bootstrap executable and detached signature in a root-owned mode-`0700`
-staging directory using fixed system utilities, verifies those staged bytes
-with the host's `gpgv` and enrolled key, then requires explicit administrator
-authorization before executing the signed bootstrap. The same flow works on
-every supported host. It does not execute repository checkout code or trust a
-key/executable supplied by the checkout.
-It installs the fixed helper, exact sudoers rule, root-owned enrollment record,
-and singleton guard files. Later helper updates use the same signed common
-artifact and fixed-helper transaction; they are explicit and separate from
-profile/runtime `install`. The owner-facing commands and artifact format are
-identical on Ubuntu, Debian, Arch and CachyOS; the prerequisite adapter maps
-only those four validated distribution IDs. Missing trust enrollment or a
-missing/incompatible helper is reported as a bootstrap prerequisite, not a
-checkout-based `sudo` fallback.
+First use creates one encrypted local Ed25519 development keypair under
+`~/.config/little-mester-vm/profile-control/`. OpenSSL prompts for a passphrase;
+Little Mester does not store it. The command displays the public-key SHA256
+fingerprint and requires the owner to compare and enter the same fingerprint
+approved by an administrator through a separate authenticated channel. The
+owner then types the candidate-bound `BOOTSTRAP PROFILE CONTROL <SHA>` phrase
+and authorizes the fixed `sudo -v` prompt. Never approve the fingerprint by
+copying only the value displayed in the same session. If the administrator has
+not yet approved it, stop after key creation; rerun with
+`--trust-fingerprint SHA256:...` only after independent confirmation.
+
+The owner tool stages only the signed artifact, detached signature, and public
+key into a root-owned mode-`0700` transaction directory under
+`/run/little-mester-vm-bootstrap`. Fixed system OpenSSL verifies the Ed25519
+key type, the independently approved fingerprint, and the outer signature
+before the signed bootstrap runner is started. The runner rechecks the complete
+exact artifact inventory, canonical metadata, candidate SHA, and nested control
+signature. It installs the runtime through the production Git-tree-proof
+installer, prepares only the profile host substrate, enrolls the public key
+without replacing existing trust, and invokes the production journaled signed
+control installer. It does not execute mutable checkout files as root, change
+the legacy singleton VM, or loosen sudoers. Root-only staging is intentionally
+retained until reboot for interrupted-transaction diagnosis and recovery.
+
+This local encrypted development key is not a project release key and must not
+be used for releases or Ariadne unless its owner/admin explicitly chooses and
+approves that host-local trust. Hosted qualification uses a separate externally
+provisioned disposable CI key: the private key is a GitHub Actions secret, while
+the matching public key and independently provisioned fingerprint are GitHub
+variables. CI refuses before host setup if any input is missing or mismatched;
+it never generates a signing key. CI trust is not release or Ariadne trust.
+
+The signed control artifact contains the fixed helper, minimal virtiofs root,
+exact systemd guard files, runtime-lock tmpfiles rule, API/schema versions and
+root-owned manifest. Later helper updates use the existing enrolled key to sign
+both that nested control bundle and the outer bootstrap artifact. The outer
+signature authenticates the complete candidate runtime—including
+`vm-system-install`—before the root runner installs its Git-proof-bound bytes
+and invokes the candidate installer. Git identity alone is not authorization to
+execute candidate code as root. Recovery follows this same signed path and does
+not issue the ordinary owner runtime-install request that is blocked by an
+incomplete maintenance marker. The owner must type
+`UPDATE PROFILE CONTROL <SHA>`; profile/runtime `install` and `update` do not
+implicitly change the host helper. The public workflow is the same on Ubuntu,
+Debian, Arch and CachyOS; distribution-specific package mapping remains limited
+to the validated prerequisite adapter.
 The signed sudoers policy authorizes only the fixed owner protocol and the two
 operation-specific interactive routes (`interactive ssh *` and
 `interactive tui *`). These rules use ordinary sudoers argument matching; no
@@ -104,17 +127,17 @@ sudo version or regular-expression feature is required. The helper strictly
 validates the route, profile name, and request before dispatch, and refuses
 anything outside those operations.
 
-The planned `./lab vm bootstrap [--recover]` and
-`./lab vm control update [--recover]` commands are respectively the
-administrator-authorized first-time/recovery setup and owner-authorized
-update/recovery entrypoint; neither is wired in this checkout. Neither
-uses apt, pacman, ALPM hooks or distribution-specific package scriptlets to
-install Little Mester. The platform adapter may use apt or pacman for declared
-host dependencies only, with the existing preview/approval guarantees.
+`./lab vm bootstrap [--recover]` and
+`./lab vm control update [--recover]` are respectively the explicit
+first-time/recovery setup and owner-authorized update/recovery entrypoint.
+Neither uses apt, pacman, ALPM hooks or distribution-specific package
+scriptlets to install Little Mester. The platform adapter may use apt or pacman
+for declared host dependencies only, with the existing preview/approval
+guarantees.
 That adapter is the only distro-specific branch: it requires supported Linux,
 a responsive systemd manager, accessible `/dev/kvm`, and the fixed host tools
-needed by QEMU, virtiofsd, networking and the signed bootstrap verifier (including
-`gpgv`). It previews and interactively installs only declared missing system
+needed by QEMU, virtiofsd, networking and the signed bootstrap verifier
+(`openssl`, `tar`, and `install`). It previews and interactively installs only declared missing system
 dependencies; it performs no system upgrade and makes no lifecycle or control-
 artifact decisions. After this prerequisite gate, helper, runtime, profile and
 systemd behavior is distribution-independent.
@@ -186,15 +209,18 @@ exact baseline or manifest-bound guard set and command order. Its code-only
 update and rollback paths remain supported; they may not overwrite profile
 guards or accept extra drop-ins. This compatibility is also owned by #70.
 
-The intended common control-artifact bootstrap/update is one journaled
-transaction on all supported distributions. The one-time signed bootstrap artifact is explicitly
-authorized by the host administrator and verified against the administrator-
-enrolled release key before it publishes the helper. It does not use apt/pacman
-hooks or execute checkout code. When implemented, `./lab vm control update`
-requests will pass the candidate signed control bundle as bounded data on stdin to the
-installed helper; no owner-controlled path or environment selects the root
-artifact. The helper verifies the artifact signature and descriptor against the
-enrolled key before mutation.
+The common control-artifact publication/update is one journaled transaction on
+all supported distributions. First use explicitly authorizes the local
+development key by its independently approved fingerprint; the fixed OS
+OpenSSL verifier checks that fingerprint and the signed outer artifact before
+the candidate runner starts. The runner installs exact committed runtime bytes
+from the production Git-tree proof, then the authenticated candidate installer
+verifies and publishes the nested signed control bundle. Later
+`./lab vm control update` operations use the already-enrolled key and repeat the
+outer-signature verification before any candidate installer runs as root. The
+owner wrapper supplies only bounded root-staged signed artifacts, not arbitrary
+privileged checkout paths. Package hooks do not install Little Mester and
+mutable checkout source is not run as root.
 
 The planned control bootstrap/update transaction acquires the exclusive
 `/run/little-mester-vm-control/maintenance.lock` lease and
@@ -281,13 +307,14 @@ exact marker owner/transaction ID, journal identity and effective systemd
 configuration; the common control installer also verifies the installed signed
 manifest. A committed journal with a leftover marker is reverified before
 clearing. A crash releases the lock but leaves the marker and journal; no timeout or ordinary owner request
-clears them. Once wired, `./lab vm control update --recover` may resume or roll back only the
-matching signed transaction after revalidating every journaled object. If that
-proof fails, retain the marker for administrator inspection; there is no
+clears them. `./lab vm control update --recover` may resume or roll back only
+the matching signed transaction after revalidating every journaled object. If
+that proof fails, retain the marker for administrator inspection; there is no
 unverified recovery bypass. If the installed helper itself cannot execute,
-the planned `./lab vm bootstrap --recover` uses the administrator-authorized signed
-bootstrap artifact to recover only a matching `profile-control` bootstrap/update
-journal; it cannot clear or adopt a fixed-system code-update marker.
+`./lab vm bootstrap --recover` reconstructs the same deterministic signed
+artifact from the same clean commit and key, then recovers only a matching
+`profile-control` bootstrap/update journal; it cannot clear or adopt a
+fixed-system code-update marker.
 
 Fresh fixed-system installation is also part of the protected transaction
 contract. `tools/vm-system-install` acquires the exclusive maintenance lease
@@ -416,12 +443,14 @@ confirmation names the complete sorted set; any change on locked rescan aborts
 and requires a fresh preview.
 
 Ordinary helper requests refuse while a control-transaction marker exists. The
-signed common bootstrap/control-update protocol remains a design boundary, not
-a wired public workflow in this checkout; the fixed helper has no
-`control.update --recover` owner operation. If control enrollment or recovery is
-needed, stop for the administrator-authorized signed process. Do not execute
-checkout code as root or clear an unverified marker. No marker is auto-cleared
-by timeout.
+fixed helper intentionally has no `control.update --recover` operation: use the
+public `./lab vm control update [--recover]` owner route, which stages and signs
+the exact outer bootstrap and nested control artifacts, authenticates the
+candidate installer before root execution, and skips the ordinary runtime
+install request that the marker blocks. If control
+enrollment or recovery refuses, preserve the marker and journal for administrator
+inspection. Do not execute mutable checkout code as root or clear an unverified
+marker. No marker is auto-cleared by timeout.
 
 The owner request arrives on stdin, then interactive operations reopen the
 controlling terminal through `/dev/tty` for confirmation or terminal I/O; they
@@ -1238,15 +1267,16 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm prepare-dependencies [production|acceptance|system-install] # existing global host prerequisite
 ```
 
-The public bootstrap and control-update commands are not available in this
-checkout; their signed trust workflow remains a prerequisite blocker. Do not
-run the low-level installer directly or treat checkout-controlled files as a
-root bootstrap source.
+Bootstrap and helper update are explicit trust transitions, not profile
+operations. The root bootstrap runner is taken from the exact signed artifact
+only after fixed-utility signature and fingerprint verification; the candidate
+runtime is then installed from Git-proof-bound bytes. Do not invoke the
+low-level installer directly or treat mutable checkout files as a root
+bootstrap source.
 
-The fixed `system` route, `profiles`, `installations`, `prune` and
-`prepare-dependencies` are separate supported routes and reject `--profile`;
-only named-profile commands accept that selector. Bootstrap and control-update
-are not wired public routes in this checkout.
+The fixed `system` route, `profiles`, `installations`, `prune`, `bootstrap`,
+`control`, and `prepare-dependencies` are separate supported routes and reject
+`--profile`; only named-profile commands accept that selector.
 
 `exec` is the bounded noninteractive guest-command operation for the selected
 profile (including the default `default` profile). It requires the explicit
@@ -1529,13 +1559,12 @@ candidate behavior against each contract and preserve meaningful negative tests.
   reprovisions at that SHA regardless of checkout branch. It never overwrites
   an existing runtime or silently retargets a profile. Separate `update --sha`
   requires a stopped profile and the fixed API compatibility contract, performs
-  no guest/disk migration, and retains profile state; incompatible candidates
-  refuse without changing the mapping. No `/opt` path is required in ordinary
-  use. The flow requires the common compatible helper installed
-  through the planned signed bootstrap workflow; that public workflow is not
-  wired in this checkout. Missing helper/enrollment names that prerequisite,
-  not a checkout sudo fallback. Legacy/unknown trees are preserved and not
-  auto-adopted.
+   no guest/disk migration, and retains profile state; incompatible candidates
+   refuse without changing the mapping. No `/opt` path is required in ordinary
+   use. The flow requires the common compatible helper installed through
+   `./lab vm bootstrap`; missing helper/enrollment names that prerequisite, not
+   a checkout sudo fallback. Legacy/unknown trees are preserved and not
+   auto-adopted.
 - Runtime-executing profile operations use that profile's validated recorded
   SHA. Fixed-helper safety operations (`status`, `down`, `reset`, `remove`, and
   profile display) may operate from valid protected metadata if the runtime is

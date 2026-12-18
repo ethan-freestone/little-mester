@@ -1,7 +1,8 @@
 # Ariadne named-profile runbook
 
-**Current disposition: STOP before bootstrap, profile installation or lifecycle
-operations.** This is an owner handoff, not evidence that Ariadne was inspected
+**Current disposition: STOP on Ariadne until the candidate is reviewed and
+committed and the host administrator independently approves the development-key
+fingerprint.** This is an owner handoff, not evidence that Ariadne was inspected
 or accepted by this agent.
 
 ## Evidence and limits
@@ -16,36 +17,80 @@ or accepted by this agent.
 - Hosted Run #410 is a hosted KVM qualification baseline only. It is not
   physical-host acceptance, owner authorization, real provider/model evidence,
   or Ariadne evidence.
-- The signed release bootstrap artifact and an independently authenticated
-  administrator key-enrollment source are unavailable in this checkout; the
-  queried latest-release endpoint returned 404. The public bootstrap/update
-  command is also not wired in this checkout. Do not invent a trust source or
-  substitute the low-level installer, mutable checkout code, or a root shell.
-- The hosted named-profile KVM lane now stops before candidate/host installation
-  unless externally signed control-artifact trust is provisioned. It must not
-  generate or enroll a runner-only signing key. No hosted requalification of
-  this candidate has occurred.
+- The public `./lab vm bootstrap` and `./lab vm control update` routes now
+  implement local development-key bootstrap and signed helper updates. They
+  are not release bootstrap mechanisms. First-use trust is a host-local
+  encrypted Ed25519 key whose fingerprint must be approved by an administrator
+  through a separate authenticated channel. Do not use release or Ariadne trust
+  as hosted test trust, or substitute the low-level installer, mutable checkout
+  code, or a root shell.
+- Hosted named-profile qualification now requires separately provisioned
+  disposable CI signing trust before candidate/host installation. That key is
+  neither the release key nor Ariadne's host-local development trust; the lane
+  must not generate or self-enroll its own key. Availability and qualification
+  remain unconfirmed.
 - The current implementation changes are local and uncommitted. They are not an
-  approved Ariadne candidate and must not be installed there.
+  approved Ariadne candidate and must not be installed there. Hosted trust
+  availability and hosted qualification remain unconfirmed; no hosted rerun
+  has occurred.
 
 ## Safe next action
 
-Obtain the owner-approved signed bootstrap executable and detached signature,
-plus the administrator public-key fingerprint through a separate authenticated
-channel. Have an administrator verify the signature and key enrollment against
-that independent source. Continue only after a reviewed, committed candidate
-provides the documented public bootstrap workflow. Until then, do not run
-bootstrap commands, `sudo` against checkout code, package-manager installation
-of the helper, or profile lifecycle commands on Ariadne. The separate host
-dependency command is not bootstrap: `./lab vm prepare-dependencies production`
-previews declared prerequisites and asks before package changes; it does not
-enroll trust or install the helper.
+After a reviewed candidate is committed, record its full SHA and ensure the
+checkout is clean. Do not run the current uncommitted worktree on Ariadne. First
+review and authorize only the declared host dependencies:
 
-The prior `sudo: a password is required` message is not proof that bootstrap is
-missing. If the exact helper is already installed, an administrator should
-diagnose its narrow noninteractive authorization and owner enrollment without
-loosening the policy or exposing credentials. Stop if the protected catalog
-cannot be read noninteractively.
+```text
+./lab vm prepare-dependencies production
+git status --short
+git rev-parse --verify 'HEAD^{commit}'
+```
+
+The dependency command previews missing packages and waits for explicit owner
+approval; it does not enroll trust or install the helper. Then start bootstrap:
+
+```text
+./lab vm bootstrap
+```
+
+On first use, OpenSSL asks for a passphrase twice while it creates the encrypted
+local key. The command displays `SHA256:...` and asks for the independently
+approved fingerprint. If the administrator has not yet verified that value,
+cancel now; after out-of-band approval, rerun with the literal
+`--trust-fingerprint SHA256:...`. Do not approve by copying the displayed value
+without the separate administrator confirmation. Next type the exact
+`BOOTSTRAP PROFILE CONTROL <40-character-SHA>` phrase. `sudo -v` then requests
+the administrator password if needed; the command uses fixed noninteractive
+root operations after this authorization. OpenSSL may prompt for the key
+passphrase when signing the control bundle.
+
+The command verifies and stages the signed artifact before running its signed
+bootstrap runner, installs the runtime from the exact Git tree proof, prepares
+only profile host prerequisites, enrolls the approved key without replacing
+existing trust, and runs the production control installer. It does not touch the
+legacy `feat/vm-approach` development VM. It retains root-only staging under
+`/run/little-mester-vm-bootstrap` until reboot. Save the candidate SHA and any
+diagnostics; do not manually remove staging, control markers, journals, or
+unknown files.
+
+The earlier `sudo: a password is required` during profile catalog lookup did
+not prove bootstrap was absent. Bootstrap is a separate explicit sudo-authorized
+operation; after successful setup, log out and back in so `lm-vm-control` group
+membership is refreshed, then run `./lab vm profiles list`. If it still reports
+`sudo: a password is required`, stop and have the administrator diagnose the
+fixed helper's narrow authorization and owner enrollment. Do not loosen
+sudoers, expose credentials, or bypass the helper.
+
+For an interrupted bootstrap, preserve the exact error and root staging path.
+Only use `./lab vm bootstrap --recover` after confirming that the same clean
+candidate SHA and same approved key are still selected; recovery accepts only a
+matching signed transaction. For later explicit control-plane updates, use
+`./lab vm control update` from a clean reviewed checkout, type
+`UPDATE PROFILE CONTROL <SHA>`, and provide the existing key passphrase. A trust
+fingerprint mismatch, foreign marker, journal mismatch, or refusal is a stop
+condition: do not rotate trust, clear transaction state, or invoke the installer
+directly. The separate profile `update --sha` changes a stopped profile's
+compatible runtime only; it does not update profile control.
 
 ## Profile workflow after the trust and candidate blockers are resolved
 
@@ -68,10 +113,10 @@ git rev-parse --verify 'HEAD^{commit}'
 ```
 
 Replace the SHA placeholder with the literal full lowercase SHA; do not paste
-the angle-bracket placeholder. Run the sequence only after signed bootstrap is
-available and administrator-verified, helper authorization succeeds
-noninteractively, the candidate is committed/reviewed, and the owner approves the
-workspace and lifecycle. The dependency command previews declared prerequisites
+the angle-bracket placeholder. Run the sequence only after the reviewed
+candidate is committed, host-local bootstrap has completed with the fingerprint
+independently approved by the administrator, helper authorization succeeds
+noninteractively, and the owner approves the workspace and lifecycle. The dependency command previews declared prerequisites
 and waits for explicit approval before package changes. If `profiles list`
 reports `sudo: a password is required`, stop and have the administrator
 diagnose narrow helper authorization and owner enrollment; do not infer that

@@ -6151,11 +6151,14 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                          [str(root / "lab"), "vm", "profile", "tui", PROFILE.PROFILE_NAME])
         self.assertEqual(profile_check.call_args.kwargs["readiness_timeout"], 17)
 
-    def test_hosted_profile_lane_stops_before_public_profile_verify(self):
+    def test_hosted_profile_lane_qualifies_the_public_read_only_verification_route(self):
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        self.assertIn("hosted_trust_block_reason()", source)
-        self.assertNotIn("public_profile_verify", source)
-        self.assertNotIn("candidate_install", source)
+        qualification = inspect.getsource(PROFILE.qualification)
+        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification)
+        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification)
+        self.assertIn("public_profile_verify", source)
+        self.assertIn("profile_signature", qualification)
+        self.assertNotIn("create_test_signed_bundle", qualification)
         self.assertIn("public_profile_verify", PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
         self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
             "public_profile_verify"], ("profile_vm_start",))
@@ -6172,11 +6175,11 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
         self.assertIn("| Public read-only profile verification | functional | PASS | 0.005s |",
                       rendered)
 
-    def test_forced_stop_restart_uses_supported_shared_timed_run_reporting_without_vm(self):
+    def test_forced_stop_restart_uses_supported_shared_timed_run_reporting(self):
         restart = PROFILE.Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        self.assertIn("hosted_trust_block_reason()", source)
-        self.assertNotIn("restart_result = timed_run(", source)
+        self.assertIn("restart_result = timed_run(", source)
+        self.assertIn("PROFILE_FORCED_STOP_RECOVERY_RESTART", source)
 
         with mock.patch.object(PROFILE, "run", wraps=PROFILE.run) as shared_run:
             result = PROFILE.timed_run(restart, ["/usr/bin/true"], timeout=5)
@@ -6201,12 +6204,11 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             PROFILE.qualify_profile_interactive_ssh))
         self.assertNotIn(".bashrc", inspect.getsource(PROFILE.pty_ssh))
 
-    def test_unrun_functional_stages_keep_diagnostic_summary_semantics(self):
+    def test_functional_stage_summary_keeps_reached_and_unreached_semantics(self):
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        self.assertIn("hosted_trust_block_reason()", source)
-        self.assertNotIn("qualify_profile_noninteractive_guest_exec(", source)
-        self.assertNotIn("qualify_profile_interactive_ssh(", source)
-        self.assertNotIn("qualify_profile_tui_independently(", source)
+        self.assertIn("qualify_profile_noninteractive_guest_exec(", source)
+        self.assertIn("qualify_profile_interactive_ssh(", source)
+        self.assertIn("qualify_profile_tui_independently(", source)
 
         with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
               mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):

@@ -158,13 +158,16 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo",
                       control_tests)
         self.assertIn("run: python3 tests/ci-kvm-profile.py", profile)
-        enrolled_source = profile_source[
-            profile_source.index("def qualification_enrolled("):
-            profile_source.index("def main() -> int:")]
-        self.assertIn("hosted_trust_block_reason()", enrolled_source)
-        self.assertIn('record_profile_stage("profile_signature", "NOT RUN"', enrolled_source)
-        self.assertNotIn("verify_restricted_interactive_authorization", enrolled_source)
-        self.assertNotIn('"vm", "profile", "up"', enrolled_source)
+        qualification_source = profile_source[
+            profile_source.index("def qualification(*,"):
+            profile_source.index("def _enrolled_qualification_mode(")]
+        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification_source)
+        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification_source)
+        self.assertIn("verify_restricted_interactive_authorization", profile_source)
+        self.assertIn('"vm", "profile", "up"', profile_source)
+        self.assertIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
+        self.assertIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
+        self.assertIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
 
 
 if __name__ == "__main__":

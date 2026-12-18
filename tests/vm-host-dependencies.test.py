@@ -26,6 +26,20 @@ OWNER_SPEC.loader.exec_module(owner_cli)
 
 
 class HostDependencyTests(unittest.TestCase):
+    def test_production_scope_declares_fixed_profile_bootstrap_utilities(self):
+        by_path = {item.executable: item for item in dependencies.REQUIREMENTS["production"]
+                   if item.executable is not None}
+        self.assertIn("/usr/bin/openssl", by_path)
+        self.assertIn("/usr/bin/install", by_path)
+        self.assertIn("/usr/bin/tar", by_path)
+        self.assertIn(("apt", "openssl"), by_path["/usr/bin/openssl"].packages)
+        self.assertIn(("apt", "coreutils"), by_path["/usr/bin/install"].packages)
+        self.assertIn(("apt", "tar"), by_path["/usr/bin/tar"].packages)
+        for scope in ("acceptance", "system-install", "ci"):
+            scoped = {item.executable for item in dependencies.REQUIREMENTS[scope]}
+            self.assertTrue({"/usr/bin/openssl", "/usr/bin/install", "/usr/bin/tar"}
+                            <= scoped)
+
     def test_production_workspace_path_has_no_host_mapping_helper_dependency(self):
         for profile, requirements in dependencies.REQUIREMENTS.items():
             with self.subTest(profile=profile):

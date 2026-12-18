@@ -820,10 +820,11 @@ def _take_readonly_maintenance_lock() -> int:
         create=False, create_root=False, read_only=True)
 
 
-def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> str:
+def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
+                      runtime_root: pathlib.Path | None = None) -> str:
     if not isinstance(runtime_sha, str) or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
         raise Refused("profile runtime pin must be a complete lowercase commit SHA")
-    runtime_root = _runtime_root()
+    runtime_root = _runtime_root() if runtime_root is None else runtime_root
     root = runtime_root / runtime_sha if root is None else root
     if root.parent != runtime_root or (root.name != runtime_sha
                                        and re.fullmatch(
@@ -1171,8 +1172,49 @@ def _verify_runtime_git_proof(
         raise Refused("profile runtime Git proof contains unused or unrelated tree objects")
 
 
+def _ensure_initial_runtime_root(owner_uid: int) -> pathlib.Path:
+    """Create only the fixed protected runtime parent for authenticated bootstrap."""
+    if os.geteuid() != 0:
+        raise Refused("initial profile runtime installation requires root")
+    expected = pathlib.Path("/opt/little-mester/v3")
+    if OWNER_RECORD.exists() or OWNER_RECORD.is_symlink():
+        record = _read_owner_record()
+        if record["uid"] != owner_uid or record["runtime_root"] != str(expected):
+            raise Refused("preserving profile-control enrollment for a different owner or runtime root")
+    _check_protected_ancestry(pathlib.Path("/opt"))
+    current = pathlib.Path("/opt")
+    for component in ("little-mester", "v3"):
+        current /= component
+        created = False
+        try:
+            os.mkdir(current, 0o755)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise Refused("fixed profile runtime parent could not be created") from error
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise Refused("fixed profile runtime parent is unavailable") from error
+        if created:
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise Refused("new fixed profile runtime parent is not a directory")
+            os.chown(current, 0, 0, follow_symlinks=False)
+            os.chmod(current, 0o755, follow_symlinks=False)
+            info = os.lstat(current)
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o755):
+            raise Refused("fixed profile runtime parent has unsafe identity or mode")
+    _check_protected_ancestry(expected)
+    return expected
+
+
 def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
-                             git_proof_bytes: bytes) -> None:
+                             git_proof_bytes: bytes, *,
+                             bootstrap_runtime_root: pathlib.Path | None = None,
+                             bootstrap_owner_uid: int | None = None) -> None:
     """Install committed runtime bytes as data; never execute candidate code as root."""
     if (not isinstance(runtime_sha, str)
             or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None):
@@ -1183,7 +1225,13 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
     if (not isinstance(git_proof_bytes, bytes) or not git_proof_bytes
             or len(git_proof_bytes) > MAX_RUNTIME_GIT_PROOF_BYTES):
         raise Refused("profile runtime Git proof is empty or exceeds its fixed bound")
-    runtime_root = _runtime_root()
+    if bootstrap_runtime_root is None:
+        runtime_root = _runtime_root()
+    else:
+        if (bootstrap_runtime_root != pathlib.Path("/opt/little-mester/v3")
+                or type(bootstrap_owner_uid) is not int or bootstrap_owner_uid <= 0):
+            raise Refused("initial profile runtime installation selected an unsupported parent")
+        runtime_root = _ensure_initial_runtime_root(bootstrap_owner_uid)
     _safe_root_dir(runtime_root, mode=0o755)
     root_fd = _open_directory_nofollow(runtime_root)
     sha_fd = None
@@ -1370,7 +1418,7 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
             raise Refused("candidate profile runtime does not support this fixed helper API")
 
         if current is not None:
-            _runtime_manifest(runtime_sha)
+            _runtime_manifest(runtime_sha, runtime_root=runtime_root)
             print(f"Immutable runtime {runtime_sha} is already installed and verified.")
             return
 
@@ -1410,7 +1458,7 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
         stage_name = None
         os.fsync(stage_root_fd)
         os.fsync(root_fd)
-        _runtime_manifest(runtime_sha)
+        _runtime_manifest(runtime_sha, runtime_root=runtime_root)
         print(f"Installed and verified immutable runtime {runtime_sha}.")
     finally:
         if stage_fd is not None:

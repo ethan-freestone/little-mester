@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from typing import NamedTuple
 
 FILES = {
@@ -3148,6 +3149,68 @@ def prepare_profile_host(root: pathlib.Path, owner: str, *,
     # not create a partial/unmanifested signed-control installation.
 
 
+def _profile_control_key_fingerprint(public_key: bytes) -> str:
+    if not public_key or len(public_key) > 4096:
+        refuse("profile-control public key is empty or exceeds its fixed size bound")
+    try:
+        with tempfile.TemporaryFile() as stream:
+            stream.write(public_key)
+            stream.flush()
+            stream.seek(0)
+            key_type = subprocess.run(
+                ["/usr/bin/openssl", "pkey", "-pubin", "-in", f"/proc/self/fd/{stream.fileno()}",
+                 "-text", "-noout"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=15, check=False,
+                pass_fds=(stream.fileno(),))
+            stream.seek(0)
+            der = subprocess.run(
+                ["/usr/bin/openssl", "pkey", "-pubin", "-in", f"/proc/self/fd/{stream.fileno()}",
+                 "-outform", "DER"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=15, check=False,
+                pass_fds=(stream.fileno(),))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("profile-control public key could not be inspected") from error
+    if (key_type.returncode or not key_type.stdout.startswith(b"ED25519 Public-Key:")
+            or der.returncode or not der.stdout):
+        refuse("profile-control trust key must be a valid Ed25519 public key")
+    fingerprint = base64.b64encode(hashlib.sha256(der.stdout).digest()).decode("ascii").rstrip("=")
+    return "SHA256:" + fingerprint
+
+
+def enroll_profile_control_key(public_key_path: str, fingerprint: str, owner: str) -> None:
+    """Enroll one explicitly approved Ed25519 key; never replace existing trust."""
+    if os.geteuid() != 0:
+        refuse("profile-control trust enrollment requires root")
+    if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root"
+            or os.environ.get("SUDO_USER") != owner):
+        refuse("profile-control trust enrollment requires the exact sudo-invoking owner")
+    account = pwd.getpwnam(owner)
+    if account.pw_uid == 0:
+        refuse("root cannot be enrolled as the profile-control owner")
+    group = validate_group("lm-vm-control", allowed_members={owner})
+    if group is None or (owner not in group.gr_mem and account.pw_gid != group.gr_gid):
+        refuse("profile-control owner must be enrolled in lm-vm-control before trust enrollment")
+    if re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint) is None:
+        refuse("profile-control trust fingerprint has an invalid format")
+    public_key = _read_bundle_input(public_key_path, limit=4096)
+    if _profile_control_key_fingerprint(public_key) != fingerprint:
+        refuse("profile-control public key does not match the independently approved fingerprint")
+    existing = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+    if existing is not None:
+        if (existing["uid"] != 0 or existing["gid"] != 0
+                or existing["mode"] != 0o644
+                or base64.b64decode(existing["content"]) != public_key):
+            refuse("preserving pre-existing profile-control trust enrollment")
+        return
+    install_file(PROFILE_CONTROL_TRUST_KEY, PROFILE_CONTROL_TRUST_KEY, 0o644,
+                 payload=public_key)
+    verified = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+    if (verified is None or verified["uid"] != 0 or verified["gid"] != 0
+            or verified["mode"] != 0o644
+            or base64.b64decode(verified["content"]) != public_key):
+        refuse("profile-control trust enrollment did not verify")
+
+
 def main() -> int:
     # Signed update/bootstrap paths dynamically load Python from the pinned
     # source tree.  Isolated mode does not suppress .pyc writes.
@@ -3159,12 +3222,15 @@ def main() -> int:
         prepare_mode = len(args) == 3 and args[:2] == ["--prepare-profile-host", "--owner"]
         update_mode = len(args) == 3 and args[0] == "--update-code-only" and args[1] == "--previous-sha"
         rollback_mode = len(args) == 3 and args[0] == "--rollback-code-only" and args[1] == "--candidate-sha"
+        trust_key_mode = (len(args) == 5 and args[0] == "--enroll-profile-control-key"
+                          and args[1] == "--public-key" and args[3] == "--fingerprint")
         profile_control_mode = (
             len(args) in (5, 6) and args[0] == "--install-profile-control"
             and args[1] == "--bundle" and args[3] == "--signature"
             and (len(args) == 5 or args[5] == "--recover"))
-        if args and not (update_mode or rollback_mode or profile_control_mode or prepare_mode):
-            refuse("supported operations are fresh install, code-only update/rollback, or signed --install-profile-control --bundle PATH --signature PATH [--recover]")
+        if args and not (update_mode or rollback_mode or profile_control_mode
+                         or trust_key_mode or prepare_mode):
+            refuse("supported operations are fresh install, code-only update/rollback, profile-host preparation, explicit profile-control key enrollment, or signed --install-profile-control")
         root = source_root()
         verify_source(root)
         if prepare_mode:
@@ -3183,6 +3249,10 @@ def main() -> int:
         if rollback_mode:
             rollback_code_only(root, owner, args[2])
             print("Code-only rollback complete. VM state was preserved; services remain stopped.")
+            return 0
+        if trust_key_mode:
+            enroll_profile_control_key(args[2], args[4], owner)
+            print("Profile-control Ed25519 trust key enrolled; existing trust was not replaced.")
             return 0
         if profile_control_mode:
             install_profile_control(root, owner, args[2], args[4],

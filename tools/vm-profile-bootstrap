@@ -1,0 +1,312 @@
+#!/usr/bin/python3
+"""Root-side first-use bootstrap for an externally approved signed artifact.
+
+The owner stages an exact signed artifact using fixed OS utilities. OpenSSL
+verification must happen before this file is invoked; this runner repeats the
+verification, validates the complete artifact inventory, and delegates runtime
+installation to the candidate's production Git-proof installer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+import pathlib
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import types
+
+MAX_ARTIFACT = 40 * 1024 * 1024
+MAX_RUNTIME = 32 * 1024 * 1024
+MAX_PROOF = 2 * 1024 * 1024
+MAX_CONTROL = 2 * 1024 * 1024
+ROOT = pathlib.Path("/run/little-mester-vm-bootstrap")
+ARTIFACT_NAME = "bootstrap.tar"
+SIGNATURE_NAME = "bootstrap.tar.sig"
+TRUST_NAME = "trust.pem"
+INNER_CONTROL_NAME = "profile-control.tar"
+INNER_SIGNATURE_NAME = "profile-control.tar.sig"
+CONTROL_KEY_NAME = "profile-control-trust.pem"
+RUNTIME_NAME = "runtime.tar"
+PROOF_NAME = "runtime.git-proof"
+METADATA_NAME = "bootstrap.json"
+ENTRY_NAME = "tools/vm-profile-bootstrap"
+EXPECTED_MODES = {
+    METADATA_NAME: 0o644,
+    ENTRY_NAME: 0o755,
+    RUNTIME_NAME: 0o644,
+    PROOF_NAME: 0o644,
+    INNER_CONTROL_NAME: 0o644,
+    INNER_SIGNATURE_NAME: 0o644,
+    CONTROL_KEY_NAME: 0o644,
+}
+FIXED_FILES = {ARTIFACT_NAME, SIGNATURE_NAME, TRUST_NAME}
+
+
+class BootstrapRefused(RuntimeError):
+    pass
+
+
+def refuse(message: str) -> None:
+    raise BootstrapRefused(message)
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            refuse("signed bootstrap metadata contains a duplicate field")
+        result[key] = value
+    return result
+
+
+def _read_fixed(path: pathlib.Path, *, limit: int, mode: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise BootstrapRefused("root-staged signed bootstrap input is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                or info.st_size > limit):
+            refuse("root-staged signed bootstrap input has unsafe metadata")
+        output = bytearray()
+        while block := os.read(fd, min(65536, limit + 1 - len(output))):
+            output.extend(block)
+            if len(output) > limit:
+                refuse("root-staged signed bootstrap input exceeds its fixed bound")
+        return bytes(output)
+    finally:
+        os.close(fd)
+
+
+def _verify_key_and_signature(key_path: pathlib.Path, artifact_path: pathlib.Path,
+                              signature_path: pathlib.Path, fingerprint: str) -> None:
+    current = pathlib.Path("/")
+    for component in ("usr", "bin", "openssl"):
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise BootstrapRefused("fixed OpenSSL verifier is unavailable") from error
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("fixed OpenSSL verifier path is not root-controlled")
+    if not stat.S_ISREG(info.st_mode) or not os.access(current, os.X_OK):
+        refuse("fixed OpenSSL verifier is not an executable regular file")
+    try:
+        key_type = subprocess.run(
+            ["/usr/bin/openssl", "pkey", "-pubin", "-in", str(key_path), "-text", "-noout"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=15, check=False)
+        der = subprocess.run(
+            ["/usr/bin/openssl", "pkey", "-pubin", "-in", str(key_path), "-outform", "DER"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=15, check=False)
+        verified = subprocess.run(
+            ["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(key_path),
+             "-sigfile", str(signature_path), "-rawin", "-in", str(artifact_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise BootstrapRefused("fixed OpenSSL bootstrap verification could not run") from error
+    actual = ("SHA256:" + base64.b64encode(hashlib.sha256(der.stdout).digest())
+              .decode("ascii").rstrip("=")) if der.returncode == 0 and der.stdout else ""
+    if (key_type.returncode or not key_type.stdout.startswith(b"ED25519 Public-Key:")
+            or actual != fingerprint or verified.returncode):
+        refuse("signed bootstrap artifact does not match the approved Ed25519 trust fingerprint")
+
+
+def _artifact_members(artifact: bytes) -> dict[str, bytes]:
+    if not artifact or len(artifact) > MAX_ARTIFACT:
+        refuse("signed bootstrap artifact is empty or exceeds its fixed bound")
+    stream = io.BytesIO(artifact)
+    try:
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            members = archive.getmembers()
+            if len(members) != len(EXPECTED_MODES):
+                refuse("signed bootstrap artifact has an unexpected member count")
+            result = {}
+            for member in members:
+                if (member.name not in EXPECTED_MODES or not member.isfile()
+                        or member.issym() or member.islnk()
+                        or stat.S_IMODE(member.mode) != EXPECTED_MODES[member.name]
+                        or member.size < 0 or member.size > MAX_RUNTIME
+                        or member.name in result or member.pax_headers):
+                    refuse("signed bootstrap artifact contains an unsafe or unexpected member")
+                source = archive.extractfile(member)
+                if source is None:
+                    refuse("signed bootstrap artifact member could not be read")
+                payload = source.read(member.size + 1)
+                if len(payload) != member.size:
+                    refuse("signed bootstrap artifact member has a malformed length")
+                result[member.name] = payload
+            trailing = artifact[stream.tell():]
+            if any(trailing):
+                refuse("signed bootstrap artifact has nonzero trailing data")
+    except (OSError, tarfile.TarError) as error:
+        raise BootstrapRefused("signed bootstrap artifact is not a readable tar archive") from error
+    if set(result) != set(EXPECTED_MODES):
+        refuse("signed bootstrap artifact does not contain the exact fixed inventory")
+    if len(result[RUNTIME_NAME]) > MAX_RUNTIME or len(result[PROOF_NAME]) > MAX_PROOF:
+        refuse("signed bootstrap runtime or Git proof exceeds its fixed size bound")
+    if (len(result[INNER_CONTROL_NAME]) > MAX_CONTROL
+            or len(result[INNER_SIGNATURE_NAME]) != 64):
+        refuse("signed profile-control bundle has an invalid size")
+    return result
+
+
+def _validate_metadata(payloads: dict[str, bytes], sha: str) -> None:
+    try:
+        metadata = json.loads(payloads[METADATA_NAME].decode("ascii"),
+                              object_pairs_hook=_unique_pairs)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise BootstrapRefused("signed bootstrap metadata is malformed") from error
+    expected_files = {name: hashlib.sha256(payloads[name]).hexdigest()
+                      for name in EXPECTED_MODES if name != METADATA_NAME}
+    if (not isinstance(metadata, dict)
+            or set(metadata) != {"schema_version", "candidate_sha", "files"}
+            or type(metadata.get("schema_version")) is not int
+            or metadata.get("schema_version") != 1
+            or metadata.get("candidate_sha") != sha
+            or metadata.get("files") != expected_files
+            or re.fullmatch(r"[0-9a-f]{40}", sha) is None):
+        refuse("signed bootstrap metadata does not match the requested candidate inventory")
+    canonical = (json.dumps(metadata, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True) + "\n").encode("ascii")
+    if payloads[METADATA_NAME] != canonical:
+        refuse("signed bootstrap metadata is not canonically encoded")
+
+
+def _profile_control_module(runtime_archive: bytes):
+    try:
+        with tarfile.open(fileobj=io.BytesIO(runtime_archive), mode="r:") as archive:
+            member = archive.getmember("lib/vm/profile-control.py")
+            if not member.isfile() or member.size > 4 * 1024 * 1024:
+                refuse("signed candidate runtime has an invalid profile-control source")
+            source = archive.extractfile(member)
+            if source is None:
+                refuse("signed candidate profile-control source could not be read")
+            payload = source.read(member.size + 1)
+            if len(payload) != member.size:
+                refuse("signed candidate profile-control source is truncated")
+    except (KeyError, OSError, tarfile.TarError) as error:
+        raise BootstrapRefused("signed candidate runtime omits its fixed profile helper") from error
+    module = types.ModuleType("lm_signed_bootstrap_profile_control")
+    module.__file__ = "/opt/little-mester/v3/bootstrap-source/lib/vm/profile-control.py"
+    try:
+        # This is an authenticated Git-proof-bound blob, never mutable checkout code.
+        exec(compile(payload, module.__file__, "exec"), module.__dict__)  # noqa: S102
+    except (SyntaxError, UnicodeError) as error:
+        raise BootstrapRefused("signed candidate profile-control source could not be loaded") from error
+    return module
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--stage", required=True)
+    result.add_argument("--sha", required=True)
+    result.add_argument("--owner", required=True)
+    result.add_argument("--owner-uid", required=True, type=int)
+    result.add_argument("--fingerprint", required=True)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.dont_write_bytecode = True
+    args = parser().parse_args(argv)
+    try:
+        if os.geteuid() != 0:
+            refuse("signed profile bootstrap runner requires the root-owned staged invocation")
+        if (re.fullmatch(r"[0-9a-f]{40}", args.sha) is None
+                or type(args.owner_uid) is not int or args.owner_uid <= 0
+                or re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", args.owner) is None
+                or args.owner == "root"):
+            refuse("bootstrap candidate or owner selector is malformed")
+        stage = pathlib.Path(args.stage)
+        if (not stage.is_absolute() or stage.parent != ROOT
+                or re.fullmatch(rf"uid-{args.owner_uid}-sha-{args.sha}-[0-9a-f]{{32}}",
+                                stage.name) is None):
+            refuse("bootstrap staging path is outside its fixed transaction namespace")
+        root_info = os.lstat(ROOT)
+        if (not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)
+                or root_info.st_uid != 0 or root_info.st_gid != 0
+                or stat.S_IMODE(root_info.st_mode) != 0o755):
+            refuse("bootstrap staging root has unsafe metadata")
+        stage_info = os.lstat(stage)
+        if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
+                or stage_info.st_uid != 0 or stage_info.st_gid != 0
+                or stat.S_IMODE(stage_info.st_mode) != 0o700):
+            refuse("bootstrap staging directory has unsafe metadata")
+        entries = set(os.listdir(stage))
+        if entries != FIXED_FILES:
+            refuse("bootstrap staging directory does not contain the exact signed inputs")
+        account = pwd.getpwnam(args.owner)
+        if account.pw_uid == 0 or account.pw_uid != args.owner_uid or args.owner == "root":
+            refuse("profile bootstrap requires an exact non-root owner")
+        key_path = stage / TRUST_NAME
+        artifact_path = stage / ARTIFACT_NAME
+        signature_path = stage / SIGNATURE_NAME
+        trust = _read_fixed(key_path, limit=4096, mode=0o600)
+        artifact = _read_fixed(artifact_path, limit=MAX_ARTIFACT, mode=0o600)
+        signature = _read_fixed(signature_path, limit=64, mode=0o600)
+        if len(signature) != 64:
+            refuse("signed bootstrap detached signature has an invalid size")
+        if re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", args.fingerprint) is None:
+            refuse("approved profile-control fingerprint has an invalid format")
+        _verify_key_and_signature(key_path, artifact_path, signature_path, args.fingerprint)
+        payloads = _artifact_members(artifact)
+        if payloads[CONTROL_KEY_NAME] != trust:
+            refuse("signed bootstrap artifact and staged trust key differ")
+        _validate_metadata(payloads, args.sha)
+
+        # Materialize only the exact authenticated control inputs for the
+        # production installer; the signed outer archive itself is never
+        # extracted by a generic privileged tar command.
+        nested_archive = stage / INNER_CONTROL_NAME
+        nested_signature = stage / INNER_SIGNATURE_NAME
+        for path, payload in ((nested_archive, payloads[INNER_CONTROL_NAME]),
+                              (nested_signature, payloads[INNER_SIGNATURE_NAME])):
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except OSError as error:
+                raise BootstrapRefused("signed control inputs could not be staged safely") from error
+            try:
+                os.fchown(fd, 0, 0)
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    count = os.write(fd, view)
+                    if count <= 0:
+                        refuse("signed control input staging made no progress")
+                    view = view[count:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        _verify_key_and_signature(key_path, nested_archive, nested_signature,
+                                  args.fingerprint)
+
+        control = _profile_control_module(payloads[RUNTIME_NAME])
+        control._install_runtime_archive(
+            args.sha, payloads[RUNTIME_NAME], payloads[PROOF_NAME],
+            bootstrap_runtime_root=pathlib.Path("/opt/little-mester/v3"),
+            bootstrap_owner_uid=account.pw_uid)
+        print(f"profile_runtime_bootstrap=PASS sha={args.sha}", flush=True)
+        return 0
+    except Exception as error:
+        print(f"REFUSED: signed profile bootstrap failed: {error}", file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

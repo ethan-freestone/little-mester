@@ -81,6 +81,33 @@ class HostedSystemUnitTests(unittest.TestCase):
     GROUPADD_ARGV = ["/usr/bin/sudo", "-n", "/usr/sbin/groupadd",
                      "--system", DIAGNOSTIC_GROUP]
 
+    def test_profile_control_install_stage_ends_after_its_own_checkpoint(self):
+        source = (ROOT / "tests/ci-kvm-profile.py").read_text(encoding="utf-8")
+        module = ast.parse(source)
+        qualification = next(
+            node for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "qualification_enrolled")
+        control_stage = next(
+            node for node in qualification.body
+            if isinstance(node, (ast.With, ast.AsyncWith))
+            and any(isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Name)
+                    and item.context_expr.func.id == "profile_acceptance_stage"
+                    and item.context_expr.args
+                    and isinstance(item.context_expr.args[0], ast.Constant)
+                    and item.context_expr.args[0].value == "profile_control_install"
+                    for item in node.items))
+        final_statement = control_stage.body[-1]
+        self.assertIsInstance(final_statement, ast.Expr)
+        self.assertIsInstance(final_statement.value, ast.Call)
+        self.assertIsInstance(final_statement.value.func, ast.Name)
+        self.assertEqual(final_statement.value.func.id, "verify_profile_runtime_checkpoint")
+        stage_index = qualification.body.index(control_stage)
+        following_statement = qualification.body[stage_index + 1]
+        self.assertIsInstance(following_statement, ast.Assign)
+        self.assertTrue(any(isinstance(target, ast.Name) and target.id == "env"
+                            for target in following_statement.targets))
+
     def test_private_metrics_failure_metadata_script_is_bounded_path_only_evidence(self):
         with tempfile.TemporaryDirectory(prefix="metrics-path-diagnostic-") as temporary:
             path = pathlib.Path(temporary) / "metrics.sock"
@@ -383,14 +410,21 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertLess(profile.index("Report ordinary runner user-namespace policy"),
                         profile.index("run: python3 tests/ci-kvm-profile.py\n"))
         profile_harness = (ROOT / "tests/ci-kvm-profile.py").read_text()
+        qualification_source = profile_harness[
+            profile_harness.index("def qualification(*,"):
+            profile_harness.index("def _enrolled_qualification_mode(")]
         enrolled_source = profile_harness[
             profile_harness.index("def qualification_enrolled("):
             profile_harness.index("def main() -> int:")]
-        self.assertIn("hosted_trust_block_reason()", enrolled_source)
-        self.assertIn('record_profile_stage("profile_signature", "NOT RUN"', enrolled_source)
+        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification_source)
+        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification_source)
+        self.assertIn("externally-provisioned-disposable-test-key", profile_harness)
         self.assertNotIn("install_pinned_candidate", enrolled_source)
-        self.assertNotIn("profile_control_signature=PASS", profile_harness)
+        self.assertIn("profile_control_signature=PASS", profile_harness)
         self.assertNotIn("create_test_signed_bundle", profile_harness)
+        self.assertIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
+        self.assertIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
+        self.assertIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
         self.assertEqual(transient.count("if: always()"), 1)
         self.assertNotIn("needs:", transient + diagnostics + production)
         self.assertNotIn("steps.smoke_cleanup", production)

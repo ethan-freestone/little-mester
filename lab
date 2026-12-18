@@ -270,13 +270,15 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       done
       vm_operation="${1:-}"
       [[ -n "$vm_operation" ]] || {
-        echo "Usage: ./lab vm [--profile NAME] [--sha SHA] {install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
+        echo "Usage: ./lab vm [--profile NAME] [--sha SHA] {bootstrap|control update|install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
         exit 2
       }
       shift
       if [[ "$vm_operation" == "-h" || "$vm_operation" == "--help" ]]; then
         cat <<'VM_HELP'
 Usage:
+  ./lab vm bootstrap [--recover] [--trust-fingerprint SHA256:...]
+  ./lab vm control update [--recover]
   ./lab vm [--profile NAME] [--sha SHA] {install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove}
   ./lab vm [--profile NAME] up [--dir PATH] [--unsafe-recurse] [--reassign]
   ./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
@@ -292,6 +294,18 @@ requires an interactive typed owner confirmation and may start/stop/restart
 the selected profile. Successful acceptance leaves it running.
 VM_HELP
         exit 0
+      fi
+      if [[ "$vm_operation" == "bootstrap" ]]; then
+        [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 ]] || {
+          echo "--profile and --sha are not valid with bootstrap" >&2; exit 2; }
+        exec "$LAB_DIR/tools/vm-control-bootstrap" bootstrap "$@"
+      fi
+      if [[ "$vm_operation" == "control" ]]; then
+        [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 &&
+           $# -ge 1 && "$1" == "update" ]] || {
+          echo "Usage: ./lab vm control update [--recover]" >&2; exit 2; }
+        shift
+        exec "$LAB_DIR/tools/vm-control-bootstrap" update "$@"
       fi
       if [[ "$vm_operation" == "prepare-dependencies" ]]; then
         [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 ]] || { echo "--profile and --sha are not valid with prepare-dependencies" >&2; exit 2; }

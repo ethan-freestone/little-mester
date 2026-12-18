@@ -255,6 +255,8 @@ WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = WORKSPACE_POLICY.WORKSPACE_DIAGNOSTIC_ERROR_
 PROFILE_INSTALLER = load_module("ci_profile_installer", REPO / "tools/vm-system-install")
 OWNER_ACCEPTANCE = load_module(
     "ci_profile_owner_acceptance", REPO / "tools/vm-owner-acceptance")
+PROFILE_BOOTSTRAP = load_module(
+    "ci_profile_bootstrap", REPO / "tools/vm-control-bootstrap")
 SINGLETON_CI = load_module("ci_kvm_system_unit", REPO / "tests/ci-kvm-system-unit.py")
 PROFILE_OBSERVER = load_module("ci_kvm_profile_observer", PROFILE_OBSERVER_SOURCE)
 SYSTEM_ACCEPTANCE = load_module("ci_system_acceptance", REPO / "lib/vm/system-acceptance.py")
@@ -262,16 +264,18 @@ TUI_ACCEPTANCE = load_module("ci_tui_acceptance", REPO / "lib/vm/tui-acceptance.
 GNU_TIMEOUT = load_module("ci_gnu_timeout_contract", REPO / "lib/vm/gnu-timeout-contract.py")
 STAGE_REPORTING = SINGLETON_CI.STAGE_REPORTING
 Stage = STAGE_REPORTING.Stage
-CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX
-CI_INSTALL_PARENT = SINGLETON_CI.CI_INSTALL_PARENT
+# The production profile-control owner record fixes the shared runtime root;
+# hosted qualification uses the same /opt/little-mester/v3 path as Ariadne.
+CI_INSTALL_PREFIX = pathlib.Path("/opt/little-mester")
+CI_INSTALL_PARENT = CI_INSTALL_PREFIX / "v3"
 
 PROFILE_SUMMARY_STAGE_SPECS = {
     "preflight": ("Hosted profile preflight", "prerequisite", Stage.PROFILE_PREFLIGHT),
+    "profile_signature": ("Profile-control signature", "prerequisite", Stage.PROFILE_SIGNATURE),
     "candidate_install": ("Candidate install", "prerequisite", Stage.PROFILE_CANDIDATE_INSTALL),
     "host_enrollment": ("Host enrollment", "prerequisite", Stage.PROFILE_HOST_ENROLLMENT),
-    "profile_signature": ("Profile-control signature", "prerequisite", Stage.PROFILE_SIGNATURE),
     "profile_control_install": ("Profile-control install", "prerequisite",
-                                Stage.PROFILE_CONTROL_INSTALL),
+                                 Stage.PROFILE_CONTROL_INSTALL),
     "profile_install": ("Primary profile install", "prerequisite", Stage.PROFILE_INSTALL),
     "workspace_unit": ("Workspace unit and socket checks", "functional",
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
@@ -303,10 +307,10 @@ PROFILE_SUMMARY_STAGE_SPECS = {
 }
 PROFILE_SUMMARY_STAGE_ORDER = tuple(PROFILE_SUMMARY_STAGE_SPECS)
 PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
-    "candidate_install": ("preflight",),
+    "profile_signature": ("preflight",),
+    "candidate_install": ("profile_signature",),
     "host_enrollment": ("candidate_install",),
-    "profile_signature": ("host_enrollment",),
-    "profile_control_install": ("profile_signature",),
+    "profile_control_install": ("host_enrollment",),
     "profile_install": ("profile_control_install",),
     "workspace_unit": ("profile_install",),
     "profile_vm_start": ("workspace_unit",),
@@ -576,10 +580,10 @@ def _summary_status(stage: str) -> tuple[str, str, int | None]:
 
 def _mandatory_functional_failure() -> tuple[str, str, int | None] | None:
     """Return the earliest reached mandatory functional failure, if any."""
-    reached = (("preflight", "candidate_install", "host_enrollment", "profile_signature",
+    reached = (("preflight", "profile_signature", "candidate_install", "host_enrollment",
                 "profile_control_install", "profile_install", "workspace_unit", "workspace_services")
                if PROFILE_JOB_MODE == "workspace-services-only" else
-               ("preflight", "candidate_install", "host_enrollment", "profile_signature",
+               ("preflight", "profile_signature", "candidate_install", "host_enrollment",
                 "profile_control_install", "profile_install", "workspace_unit",
                 "profile_vm_start", "noninteractive_guest_exec",
                 "guest_timeout", "interactive_ssh", "interactive_tui",
@@ -6504,8 +6508,8 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
     owner_uid = os.getuid()
     PROFILE_QUALIFICATION_PHASE = "profile_workspace_services_peer_install"
     with profile_acceptance_stage("peer_profile_install", report_timing=False):
-        run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME,
-             "--prefix", str(CI_INSTALL_PREFIX)], timeout=600, env=env,
+        run([str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
+            timeout=600, env=env,
             capture_diagnostics=True)
         _mapping, peer = load_qualification_instance(PROFILE_PEER_NAME, owner_uid, sha)
     peer_workspace = pathlib.Path(tempfile.mkdtemp(
@@ -6593,19 +6597,171 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
           "failed_restart=true reassignment=true cleanup=true", flush=True)
 
 
-def hosted_trust_block_reason() -> str:
-    return ("BLOCKED: hosted profile qualification requires an externally signed "
-            "control artifact and an independently authenticated trust-key "
-            "fingerprint; runner-generated signing keys are prohibited")
-
-
 def qualification(*, service_only: bool = False) -> None:
-    global PROFILE_QUALIFICATION_PHASE, PROFILE_JOB_MODE
+    global PROFILE_JOURNAL_CURSOR, PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    global PROFILE_JOB_MODE
     PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
+    preflight_started = time.monotonic()
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_PREFLIGHT.value
-    reason = hosted_trust_block_reason()
-    record_profile_stage("preflight", "FAIL", reason=reason, emit=True)
-    raise RuntimeError(reason)
+    if not service_only:
+        assert_kvm()
+    sha = os.environ.get("GITHUB_SHA", "")
+    require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA must be a complete lowercase commit SHA")
+    source_sha = os.environ.get("LM_CI_SOURCE_HEAD_SHA", sha)
+    require(SHA_RE.fullmatch(source_sha) is not None,
+            "source-head SHA must be a complete lowercase commit SHA")
+    os.environ.setdefault("LM_CI_SOURCE_HEAD_SHA", source_sha)
+    print(f"profile_candidate_provenance=candidate_sha:{sha} source_head_sha:{source_sha}",
+          flush=True)
+    owner_uid = os.getuid()
+    owner = pwd.getpwuid(owner_uid)
+    candidate = CI_INSTALL_PARENT / sha
+    instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
+    peer_instance = CONTROL._instance(PROFILE_PEER_NAME, owner_uid, sha)
+
+    paths = (
+        TRUST_KEY, OWNER_RECORD, CONTROL_HELPER, CONTROL_SUDOERS,
+        CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE, CONTROL.PROFILE_VIRTIOFS_ROOT,
+        pathlib.Path("/etc/little-mester-vm/profiles"),
+        pathlib.Path("/var/lib/little-mester-vm/profiles"),
+        pathlib.Path("/run/little-mester-vm-profiles"),
+        pathlib.Path("/etc/systemd/system") / instance.vm_unit,
+        pathlib.Path("/etc/systemd/system") / instance.proxy_unit,
+        pathlib.Path("/etc/systemd/system") / instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / instance.metrics_unit,
+        instance.workspace_dropin,
+        pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_PEER_NAME,
+        pathlib.Path("/var/lib/little-mester-vm/profiles") / PROFILE_PEER_NAME,
+        pathlib.Path("/etc/systemd/system") / peer_instance.vm_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.proxy_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.workspace_unit,
+        pathlib.Path("/etc/systemd/system") / peer_instance.metrics_unit,
+        peer_instance.workspace_dropin,
+        pathlib.Path("/var/lib/little-mester-vm/bases") / "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d",
+    )
+    for path in paths:
+        assert_absent(path)
+    assert_absent(candidate)
+    for username in (instance.vm_user, instance.proxy_user, instance.workspace_user,
+                      peer_instance.vm_user, peer_instance.proxy_user, peer_instance.workspace_user):
+        try:
+            pwd.getpwnam(username)
+        except KeyError:
+            pass
+        else:
+            raise RuntimeError(f"preserving pre-existing disposable service account: {username}")
+        try:
+            __import__("grp").getgrnam(username)
+        except KeyError:
+            pass
+        else:
+            raise RuntimeError(f"preserving pre-existing disposable service group: {username}")
+
+    record_profile_stage(
+        "preflight", "PASS", reason="hosted runner, candidate identity, and disposable targets verified",
+        duration_ms=max(0, round((time.monotonic() - preflight_started) * 1000)))
+    capture_profile_journal_cursor()
+    stage_clock: dict[str, tuple[float, object]] = {}
+    stage_refs = {
+        "profile_signature": Stage.PROFILE_SIGNATURE,
+        "candidate_install": Stage.PROFILE_CANDIDATE_INSTALL,
+        "host_enrollment": Stage.PROFILE_HOST_ENROLLMENT,
+        "profile_control_install": Stage.PROFILE_CONTROL_INSTALL,
+    }
+    stage_phases = {
+        "profile_signature": Stage.PROFILE_SIGNATURE.value,
+        "candidate_install": Stage.PROFILE_CANDIDATE_INSTALL.value,
+        "host_enrollment": Stage.PROFILE_HOST_ENROLLMENT.value,
+        "profile_control_install": Stage.PROFILE_CONTROL_INSTALL.value,
+    }
+
+    def bootstrap_stage(name: str, status: str) -> None:
+        global PROFILE_QUALIFICATION_PHASE
+        if status == "START":
+            PROFILE_QUALIFICATION_PHASE = stage_phases[name]
+            timer = STAGE_REPORTING.StageTimer()
+            started = time.monotonic()
+            try:
+                timer.start_stage(stage_refs[name])
+            except BaseException:
+                timer = None
+            stage_clock[name] = (started, timer)
+            return
+        started, timer = stage_clock.pop(name, (time.monotonic(), None))
+        duration = max(0, round((time.monotonic() - started) * 1000))
+        if timer is not None:
+            try:
+                timer.end_stage(stage_refs[name], started, status)
+            except BaseException:
+                pass
+        record_profile_stage(
+            name, status,
+            reason=("signed bootstrap stage completed" if status == "PASS"
+                    else "signed bootstrap stage failed; preserve root staging and diagnostics"),
+            duration_ms=duration)
+
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_SIGNATURE.value
+    with tempfile.TemporaryDirectory(
+            prefix="lm-profile-ci-trust-", dir=os.environ.get("RUNNER_TEMP")) as raw_trust:
+        trust_dir = pathlib.Path(raw_trust)
+        os.chmod(trust_dir, 0o700)
+        try:
+            private_key, public_key, trusted_fingerprint = PROFILE_BOOTSTRAP.load_ci_trust(trust_dir)
+        except BaseException as error:
+            record_profile_stage(
+                "profile_signature", "FAIL",
+                reason=f"external disposable trust was unavailable ({type(error).__name__})")
+            raise
+        require(trusted_fingerprint == os.environ.get("LM_VM_PROFILE_CI_TRUST_FINGERPRINT"),
+                "disposable hosted trust did not match its external fingerprint")
+        PROFILE_BOOTSTRAP.bootstrap_profile_control(
+            REPO, sha, private_key, public_key, trusted_fingerprint,
+            interactive=False, stage_callback=bootstrap_stage)
+    candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
+    require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
+            and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
+            and stat.S_IMODE(candidate_info["mode"]) == 0o755,
+            "signed production bootstrap did not publish the protected pinned runtime")
+    verify_profile_host_preparation()
+    assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+    print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}", flush=True)
+    print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
+    print("profile_control_signature=PASS signer=externally-provisioned-disposable-test-key",
+          flush=True)
+    print("profile_control_install=PASS installer=production-signed-control-transaction", flush=True)
+    # sudo initializes supplementary groups from the newly enrolled account.
+    # Run the entire remaining qualification (including Python GID fixtures) in
+    # that real owner credential context, not just individual owner commands.
+    preserve_environment = "GITHUB_SHA,RUNNER_TEMP,LM_CI_SOURCE_HEAD_SHA"
+    with tempfile.TemporaryDirectory(
+            prefix="lm-profile-stage-report-", dir=os.environ.get("RUNNER_TEMP")) as raw_report_dir:
+        stage_report_path = pathlib.Path(raw_report_dir) / "profile-stage-report.json"
+        enrolled_mode = _enrolled_qualification_mode(
+            service_only=service_only, stage_report_path=stage_report_path)
+        with gha_group("Enrolled workspace/profile qualification"):
+            result = run(["/usr/bin/sudo", "-n", "-u", owner.pw_name,
+                          f"--preserve-env={preserve_environment}",
+                          "/usr/bin/python3", str(pathlib.Path(__file__).resolve()),
+                          *enrolled_mode], timeout=1800, check=False,
+                         capture_diagnostics=True)
+        try:
+            _merge_stage_report(stage_report_path)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            record_profile_stage(
+                "workspace_services" if service_only else "profile_functional",
+                "PASS" if result.returncode == 0 else "FAIL",
+                reason=(f"qualification returned {result.returncode}; stage details unavailable "
+                        f"({type(error).__name__})"),
+                duration_ms=None)
+            if "proc_security" not in PROFILE_SUMMARY_STAGES:
+                record_profile_stage(
+                    "proc_security", "NOT RUN",
+                    reason="proc security outcome unavailable because the enrolled stage report could not be read",
+                    duration_ms=None)
+            print(f"profile_stage_report=unavailable ({type(error).__name__})",
+                  file=sys.stderr, flush=True)
+        require(result.returncode == 0,
+                f"enrolled profile qualification returned {result.returncode}")
 
 
 def _enrolled_qualification_mode(
@@ -6705,17 +6861,533 @@ def finish_profile_functional_acceptance(profile_functional_started: float) -> N
               "functional_acceptance=PASS security_acceptance=FAIL",
               file=sys.stderr, flush=True)
         raise RuntimeError("required workspace proc security observer did not pass")
-    print("named_profile_functional_acceptance=PASS hosted_kvm_qualification=NOT_RUN "
-          "external_control_trust=unavailable")
+    print("named_profile_kvm_qualification=PASS path=signed-install/workspace/network/metrics/"
+          "ssh/tui/forced-stop-restart/down kvm=real")
 
 
 def qualification_enrolled(*, service_only: bool = False) -> None:
-    global PROFILE_QUALIFICATION_PHASE, PROFILE_JOB_MODE
-    PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
-    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_SIGNATURE.value
-    reason = hosted_trust_block_reason()
-    record_profile_stage("profile_signature", "NOT RUN", reason=reason, emit=True)
-    raise RuntimeError(reason)
+    global PROFILE_QUALIFICATION_PHASE, PROFILE_STARTED
+    global PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
+    sha = os.environ["GITHUB_SHA"]
+    owner_uid = os.getuid()
+    owner = pwd.getpwuid(owner_uid)
+    candidate = CI_INSTALL_PARENT / sha
+    instance = CONTROL._instance(PROFILE_NAME, owner_uid, sha)
+    peer_instance = CONTROL._instance(PROFILE_PEER_NAME, owner_uid, sha)
+    control_gid = __import__("grp").getgrnam("lm-vm-control").gr_gid
+    require(control_gid in os.getgroups(), "owner process must refresh enrolled supplementary groups")
+    capture_profile_journal_cursor()
+
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_CONTROL_INSTALL.value
+    with profile_acceptance_stage("profile_control_install", report_timing=False):
+        SINGLETON_CI.verify_profile_control_assets(sha)
+        assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+        print("profile_control_singleton_provisioner=ABSENT selected_runtime_only=true", flush=True)
+        root_manifest = CONTROL.PROFILE_VIRTIOFS_ROOT / "manifest.json"
+        root_info = SINGLETON_CI.protected_path_lstat(CONTROL.PROFILE_VIRTIOFS_ROOT)
+        require(root_info is not None and stat.S_ISDIR(root_info["mode"])
+                and root_info["uid"] == 0 and root_info["gid"] == 0
+                and stat.S_IMODE(root_info["mode"]) == 0o555
+                and SINGLETON_CI.protected_path_lstat(root_manifest) is not None,
+                "signed common install did not publish the protected minimal virtiofs root")
+        CONTROL._verify_profile_virtiofs_root()
+        print("profile_workspace_root=PASS signed_recipe=true root_read_only=true", flush=True)
+        verify_profile_runtime_checkpoint("after-control-install", sha)
+
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+           "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
+    workspace = pathlib.Path(tempfile.mkdtemp(prefix="lm-profile-workspace-", dir="/tmp"))
+    os.chmod(workspace, 0o700)
+    workspace_info = os.lstat(workspace)
+    require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
+            "hosted workspace fixture has unsafe ownership or mode")
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_INSTALL.value
+    with profile_acceptance_stage("profile_install", report_timing=False):
+        timed_run(Stage.PROFILE_INSTALL,
+                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_NAME],
+                  timeout=600, env=env,
+                  capture_diagnostics=True)
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / PROFILE_NAME / "profile.json"
+    mapping = json.loads(SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+    require(mapping.get("state") == "ready" and mapping.get("transaction") is None
+            and mapping.get("runtime", {}).get("sha") == sha
+            and mapping.get("base", {}).get("source_sha256")
+            == CONTROL._core().APPROVED_BASE_IMAGE_SHA256
+            and mapping.get("base", {}).get("manifest_sha256")
+            == CONTROL.PROFILE_BASE_MANIFEST
+            and mapping.get("provisioning", {}).get("artifacts", {}).get("disk", {}).get("virtual_size")
+            == 64 * 1024**3,
+            "named profile did not publish a ready mapping pinned to the exact candidate")
+    disk_record = mapping["provisioning"]["artifacts"]["disk"]
+    base_path = instance.base_path
+    base_info = SINGLETON_CI.protected_path_lstat(base_path)
+    require(base_info is not None and stat.S_ISREG(base_info["mode"])
+            and base_info["uid"] == 0 and base_info["gid"] == 0
+            and stat.S_IMODE(base_info["mode"]) == 0o444
+            and base_info["nlink"] == 1,
+            "production profile install did not retain the protected approved base")
+    overlay_info = SINGLETON_CI.protected_path_lstat(instance.disk)
+    require(overlay_info is not None and stat.S_ISREG(overlay_info["mode"])
+            and overlay_info["uid"] == mapping["accounts"]["vm"]["uid"]
+            and overlay_info["gid"] == mapping["accounts"]["vm"]["gid"]
+            and stat.S_IMODE(overlay_info["mode"]) == 0o600
+            and overlay_info["nlink"] == 1
+            and (overlay_info["device"], overlay_info["inode"])
+            == (disk_record["device"], disk_record["inode"])
+            and overlay_info["size"] >= 65536
+            and 0 < disk_record["allocated_bytes"] < 64 * 1024**3,
+            "ready profile mapping does not identify its protected sparse overlay")
+    qemu_info_result = run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/qemu-img", "info", "--output=json",
+         "-f", "qcow2", str(instance.disk)], timeout=30, capture_diagnostics=True)
+    try:
+        qemu_info = json.loads(qemu_info_result.stdout)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("qemu-img returned malformed installed-overlay metadata") from error
+    require(qemu_info.get("format") == "qcow2"
+            and qemu_info.get("virtual-size") == 64 * 1024**3
+            and qemu_info.get("backing-filename") == str(base_path)
+            and qemu_info.get("full-backing-filename") == str(base_path)
+            and qemu_info.get("backing-filename-format") == "qcow2"
+            and qemu_info.get("data-file") in (None, "")
+            and qemu_info.get("data-file-raw") in (None, False)
+            and qemu_info.get("actual-size") == disk_record["allocated_bytes"],
+            "public profile install did not create the expected overlay-to-base qcow2")
+    assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
+    print("profile_install=PASS production_cli=true mapping=v2 state=ready "
+          "approved_base=true sparse_overlay=64GiB", flush=True)
+    verify_profile_runtime_checkpoint("after-profile-provisioning", sha)
+    _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+    verify_restricted_interactive_authorization(instance, owner_uid)
+
+    # Independently start the installed workspace unit first. The protected
+    # installer has created the real unit; only its fixed assignment helper
+    # is used here so the virtiofsd service can be qualified with QEMU off.
+    PROFILE_STARTED = True
+    PROFILE_QUALIFICATION_PHASE = "profile_workspace_unit_only_prepare"
+    prepare_profile_workspace_for_unit_only(instance, workspace, REPO)
+    _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+    verify_profile_runtime_checkpoint("before-workspace-unit-start", sha)
+    qemu_before = SINGLETON_CI.service_state(instance.vm_unit)
+    require(qemu_before.get("ActiveState") in ("inactive", "failed")
+            and qemu_before.get("MainPID") == "0",
+            "named profile QEMU was active before workspace-only qualification")
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value
+    def production_workspace_attempt() -> None:
+        nonlocal standalone_evidence
+        begin_profile_qualification_attempt(
+            instance.workspace_unit, Stage.PROFILE_WORKSPACE_UNIT_ONLY_START.value)
+        timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_START,
+                  ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start",
+                   instance.workspace_unit], timeout=60, capture_diagnostics=True)
+        standalone_evidence = verify_profile_workspace_service(
+            instance, owner_uid, workspace,
+            allow_proc_inconclusive=not service_only)
+        print("profile_workspace_unit_only_process=" + json.dumps(
+            standalone_evidence["process"], sort_keys=True,
+            separators=(",", ":")), flush=True)
+        print("profile_workspace_unit_only_socket=" + json.dumps(
+            standalone_evidence["socket_metadata"], sort_keys=True,
+            separators=(",", ":")), flush=True)
+
+    standalone_evidence = None
+    with profile_acceptance_stage("workspace_unit", report_timing=False):
+        production_workspace_attempt()
+    if service_only:
+        with profile_acceptance_stage("workspace_services"):
+            qualify_workspace_services_only(instance, workspace, sha, env)
+        PROFILE_STARTED = False
+        record_profile_stage(
+            "cleanup", "PASS", reason="workspace-service fixtures stopped and verified",
+            duration_ms=PROFILE_VERIFIED_SHUTDOWN_DURATION_MS)
+        return
+    qemu_still_stopped = SINGLETON_CI.service_state(instance.vm_unit)
+    require(qemu_still_stopped.get("ActiveState") in ("inactive", "failed")
+            and qemu_still_stopped.get("MainPID") == "0",
+            "workspace-only qualification unexpectedly started named profile QEMU")
+    timed_run(Stage.PROFILE_WORKSPACE_UNIT_ONLY_DOWN,
+              [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+              timeout=90, env=env, capture_diagnostics=True)
+    require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState")
+            in ("inactive", "failed")
+            and SINGLETON_CI.protected_path_lstat(instance.workspace_socket) is None
+            and SINGLETON_CI.protected_path_lstat(
+                pathlib.Path(str(instance.workspace_socket) + ".pid")) is None,
+            "workspace-only qualification did not stop and clean its socket")
+    print("profile_workspace_unit_only=PASS installed_unit=true qemu_started=false "
+          "namespace=true nr_open=true descriptor_limit=true", flush=True)
+
+    # Now exercise the normal owner command, which starts workspace first,
+    # verifies the live daemon, and only then starts QEMU.
+    profile_functional_started = time.monotonic()
+    PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_VM_START_READINESS.value
+    startup_timer = STAGE_REPORTING.StageTimer()
+    with profile_acceptance_stage("profile_vm_start", report_timing=False):
+        with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
+            run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,
+                 "--dir", str(workspace)],
+                 timeout=1050, env=env, reporter=startup_timer,
+                 stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
+                 capture_diagnostics=True,
+                 progress=_profile_startup_progress(instance))
+        public_verify_timer = STAGE_REPORTING.StageTimer()
+        with profile_acceptance_stage("public_profile_verify"):
+            run([str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"],
+                timeout=60, env=env, reporter=public_verify_timer,
+                stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
+                capture_diagnostics=True)
+        mapping = json.loads(
+            SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+        require(mapping.get("workspace", {}).get("path") == str(workspace),
+                "profile did not commit its exact requested workspace assignment")
+        _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+        timed_run(Stage.PROFILE_STATUS,
+                  [str(REPO / "lab"), "vm", "profile", "status", PROFILE_NAME],
+                  timeout=30, env=env)
+
+    # Keep interactive SSH mandatory but independent from production VM
+    # readiness timing and from the later safe lifecycle/concurrency checks.
+    try:
+        with profile_acceptance_stage(
+                "noninteractive_guest_exec",
+                reason="public bounded guest command preserved exact stdout"):
+            qualify_profile_noninteractive_guest_exec(instance)
+    except Exception as error:  # noqa: BLE001 - preserve the failed independent exec stage
+        print(f"profile_guest_exec=FAIL error={type(error).__name__}",
+              file=sys.stderr, flush=True)
+    else:
+        print("profile_guest_exec=PASS public_route=true exact_stdout=true", flush=True)
+
+    try:
+        with profile_acceptance_stage(
+                "guest_timeout",
+                reason="managed GNU identity and remote same-process-group cleanup passed"):
+            qualify_profile_guest_timeout(instance)
+    except Exception as error:  # noqa: BLE001 - keep timeout qualification distinct
+        print(f"profile_guest_timeout=FAIL error={type(error).__name__}",
+              file=sys.stderr, flush=True)
+
+    interactive_started = time.monotonic()
+    PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+    ssh_timer = STAGE_REPORTING.StageTimer()
+    try:
+        with ssh_timer.timed_stage(Stage.PROFILE_INTERACTIVE_SSH):
+            interactive_evidence = qualify_profile_interactive_ssh(
+                instance, env, reporter=ssh_timer)
+    except Exception as error:  # noqa: BLE001 - continue lifecycle after interactive SSH failure
+        PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+        record_profile_stage(
+            "interactive_ssh", "FAIL",
+            reason=f"{type(error).__name__}: {error}",
+            duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+        print("profile_ssh=FAIL session_established=not-qualified "
+              "input_delivered=not-qualified command_executed=not-qualified "
+              "completion=not-qualified", file=sys.stderr, flush=True)
+    else:
+        PROFILE_QUALIFICATION_PHASE = "profile_interactive_ssh"
+        record_profile_stage(
+            "interactive_ssh", "PASS",
+            reason="public interactive route executed its command and exited cleanly",
+            duration_ms=max(0, round((time.monotonic() - interactive_started) * 1000)))
+        print("profile_ssh=PASS "
+              f"session_established={'command_executed' if interactive_evidence['session_established'] else 'failed'} "
+              f"input_delivered={'local_pty_write_complete' if interactive_evidence['input_delivered'] else 'failed'} "
+              f"command_executed={'guest_marker_observed' if interactive_evidence['command_executed'] else 'failed'} "
+              f"completion={'pty_eof_and_ssh_exit_0' if interactive_evidence['completed'] else 'failed'} "
+              "startup_file_mutation=false", flush=True)
+
+    workspace_service_evidence = verify_profile_workspace_service(
+        instance, owner_uid, workspace, allow_proc_inconclusive=True)
+    print("profile_workspace_process=" + json.dumps(
+        workspace_service_evidence["process"], sort_keys=True,
+        separators=(",", ":")), flush=True)
+    print("profile_workspace_socket=" + json.dumps(
+        workspace_service_evidence["socket_metadata"], sort_keys=True,
+        separators=(",", ":")), flush=True)
+    proc_view = workspace_service_evidence["proc_exposure"]
+    if proc_view["status"] == "accepted":
+        read_only = ("unobserved" if proc_view["descriptor_views"][0]["read_only"] is None
+                     else "true" if proc_view["descriptor_views"][0]["read_only"]
+                     else "false")
+        print("profile_workspace_proc_exposure=PASS native_fd_directory=true "
+              "descriptor_identity=true bounded_numeric_fd_entries=true detached_mount=true "
+              f"mount_read_only={read_only} namespace_bound=true", flush=True)
+    print("profile_workspace_service=PASS effective_unit=true process_identity=true "
+          "unit_minimal_root=true daemon_workspace_root=true namespace=true",
+          flush=True)
+    verify_profile_network(instance)
+    metrics_before = profile_metrics_identity(instance)
+    profile_guest_exec(
+        instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
+        phase="profile_guest_metrics_contract")
+    profile_guest_exec(
+        instance, SYSTEM_ACCEPTANCE.direct_egress_blocked_command(),
+        phase="profile_guest_direct_egress")
+    workspace_token = uuid.uuid4().hex
+    workspace_coherence_failure = None
+    workspace_secondary_gid_qualified = False
+    coherence_started = time.monotonic()
+    try:
+        workspace_marker = verify_profile_workspace(instance, workspace, workspace_token)
+    except ProfileWorkspaceCoherenceError as error:
+        workspace_coherence_failure = error
+        record_profile_stage(
+            "workspace_coherence", "FAIL", reason=str(error),
+            duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+    else:
+        record_profile_stage(
+            "workspace_coherence", "PASS",
+            reason="immediate bidirectional data, metadata, and directory visibility passed",
+            duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+
+    # The secondary-GID path is an independent ownership/mapping contract.
+    # Run it even if ordinary live coherence failed; its security assertions
+    # remain fail-closed rather than being folded into a coherence result.
+    if not workspace_secondary_gid_qualified:
+        try:
+            verify_profile_workspace_secondary_gid(instance, workspace, workspace_token)
+        except ProfileWorkspaceCoherenceError as error:
+            if workspace_coherence_failure is None:
+                workspace_coherence_failure = error
+            record_profile_stage(
+                "workspace_coherence", "FAIL", reason=str(error),
+                duration_ms=max(0, round((time.monotonic() - coherence_started) * 1000)))
+        else:
+            workspace_secondary_gid_qualified = True
+
+    workspace_persistence_failure = None
+    workspace_marker = workspace / ".profile-persistence-fixture"
+    persistence_started = time.monotonic()
+    try:
+        workspace_marker = create_profile_workspace_persistence_marker(
+            instance, workspace, workspace_token)
+    except ProfileWorkspaceCoherenceError as error:
+        workspace_persistence_failure = str(error)
+    except OSError as error:
+        workspace_persistence_failure = (
+            f"host fixture operation failed ({type(error).__name__})")
+    print("profile_workspace_network_metrics=PASS guest_write=true direct_egress=blocked",
+          flush=True)
+    (persistence_marker, persistence_value, disk_persistence_created,
+     disk_persistence_failure) = qualify_profile_tui_independently(instance, env)
+
+    # Keep named-profile recovery separate from the default fixed-unit
+    # SIGSTOP proof: profile-control has its own QMP/shutdown adapter and
+    # service layout, so that fallback result is not transferable here.
+    forced_kill = timed_run(
+        Stage.PROFILE_FORCED_PROCESS_STOP,
+        ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "kill",
+         "--signal=KILL", "--kill-who=main", instance.vm_unit],
+        timeout=30, env=env)
+    print(f"profile_forced_stop_signal=PASS signal=KILL status={forced_kill.returncode}",
+          flush=True)
+    forced_deadline = time.monotonic() + 30
+    forced_state = None
+    while time.monotonic() < forced_deadline:
+        forced_state = SINGLETON_CI.service_state(instance.vm_unit)
+        if (forced_state.get("ActiveState") in ("inactive", "failed")
+                and forced_state.get("MainPID") == "0"):
+            break
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("forced profile QEMU stop did not reach a dead systemd state")
+    print("profile_forced_stop_death=PASS active_state="
+          f"{forced_state.get('ActiveState')} main_pid=0", flush=True)
+    down_result = timed_run(
+        Stage.PROFILE_FORCED_STOP_RECOVERY_CLEANUP,
+        [str(REPO / "lab"), "vm", "profile", "down", PROFILE_NAME],
+        timeout=90, env=env, progress=_profile_shutdown_progress(instance))
+    print(f"profile_forced_stop_down=PASS status={down_result.returncode}", flush=True)
+    stale_artifacts = {
+        "qmp_socket": instance.qmp_socket,
+        "metrics_socket": instance.metrics_socket,
+        "workspace_socket": instance.workspace_socket,
+        "workspace_pid": pathlib.Path(str(instance.workspace_socket) + ".pid"),
+        "proxy_port": instance.proxy_port_file,
+    }
+    retained_artifacts = [
+        label for label, path in stale_artifacts.items()
+        if SINGLETON_CI.protected_path_lstat(path) is not None]
+    require(not retained_artifacts,
+            "forced-stop cleanup left stale QMP, workspace socket/pid, or proxy evidence")
+    print("profile_forced_stop_artifact_cleanup=PASS "
+          "qmp_socket=absent metrics_socket=absent workspace_socket=absent "
+          "workspace_pid=absent proxy_port=absent", flush=True)
+    restart_result = timed_run(
+        Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART,
+        [str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME],
+        timeout=1050, env=env, progress=_profile_startup_progress(instance))
+    print(f"profile_forced_stop_restart=PASS status={restart_result.returncode}", flush=True)
+    _mapping, instance = load_qualification_instance(PROFILE_NAME, owner_uid, sha)
+    verify_profile_network(instance)
+    metrics_after = profile_metrics_identity(instance)
+    require(metrics_after[0] != metrics_before[0],
+            "profile metrics process identity did not rotate after forced-stop recovery")
+    profile_guest_exec(
+        instance, SYSTEM_ACCEPTANCE.host_metrics_contract_command(),
+        phase="profile_guest_metrics_after_recovery")
+    workspace_persistence_post_failure = disk_persistence_failure
+    disk_marker_retained = False
+    if disk_persistence_created:
+        try:
+            profile_guest_exec(instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                "verify", persistence_marker, persistence_value),
+                phase="profile_guest_persistence_after_recovery")
+            disk_marker_retained = True
+        except Exception as error:  # noqa: BLE001 - retain independent workspace readback
+            workspace_persistence_post_failure = (
+                f"guest disk-persistence verification failed ({type(error).__name__})")
+    try:
+        verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
+    except (ProfileWorkspaceCoherenceError, OSError) as error:
+        workspace_persistence_post_failure = (
+            str(error) if isinstance(error, ProfileWorkspaceCoherenceError)
+            else f"workspace guest readback failed ({type(error).__name__})")
+
+    try:
+        marker_evidence = profile_workspace_host_file_evidence(workspace_marker)
+        profile_workspace_require_file_security(
+            "workspace-marker-after-forced-stop-recovery", marker_evidence, None,
+            owner_uid=instance.owner_uid,
+            owner_gid=pwd.getpwuid(instance.owner_uid).pw_gid, mode=0o600)
+        workspace_marker_retained = (
+            not marker_evidence["content_truncated"]
+            and base64.b64decode(marker_evidence["content_b64"], validate=True)
+            == ("guest-workspace-" + workspace_token).encode("ascii"))
+    except ProfileWorkspaceCoherenceError:
+        workspace_marker_retained = False
+    if not workspace_marker_retained and workspace_persistence_post_failure is None:
+        workspace_persistence_post_failure = (
+            "host workspace marker was not retained unchanged after forced stop")
+
+    # Secondary-GID identity is a security/authorization gate, independent
+    # from the ordinary workspace content-persistence result.
+    try:
+        verify_profile_workspace_secondary_gid_readback(
+            instance, workspace, workspace_token)
+    except ProfileWorkspaceCoherenceError as error:
+        if workspace_persistence_post_failure is None:
+            workspace_persistence_post_failure = str(error)
+    if (workspace_persistence_failure is None
+            and workspace_persistence_post_failure is None):
+        record_profile_stage(
+            "workspace_persistence", "PASS",
+            reason="guest-originated workspace marker was verified before and after VM restart",
+            duration_ms=max(0, round((time.monotonic() - persistence_started) * 1000)))
+    else:
+        failure = workspace_persistence_failure or workspace_persistence_post_failure
+        record_profile_stage(
+            "workspace_persistence", "FAIL", reason=str(failure),
+            duration_ms=max(0, round((time.monotonic() - persistence_started) * 1000)))
+        if workspace_coherence_failure is None:
+            workspace_coherence_failure = ProfileWorkspaceCoherenceError(str(failure))
+    persistence_status = (
+        "PASS" if disk_marker_retained and workspace_marker_retained
+        and workspace_persistence_failure is None
+        and workspace_persistence_post_failure is None else "FAIL")
+    print(f"profile_forced_stop_persistence={persistence_status} "
+          f"disk_marker={str(disk_marker_retained).lower()} "
+          f"workspace_marker={str(workspace_marker_retained).lower()} "
+          "metrics_run_id_rotated=true",
+          flush=True)
+
+    # Keep the first real VM up while a second profile with the same
+    # immutable runtime starts. Every role probes the other profile's
+    # installed private artifacts through the live process root, after
+    # dropping to that unit's actual UID, GID, and supplementary groups.
+    peer_workspace = pathlib.Path(tempfile.mkdtemp(
+        prefix="lm-profile-peer-workspace-", dir="/tmp"))
+    os.chmod(peer_workspace, 0o700)
+    peer_workspace_info = os.lstat(peer_workspace)
+    require(peer_workspace_info.st_uid == owner_uid
+            and stat.S_IMODE(peer_workspace_info.st_mode) == 0o700,
+            "peer workspace fixture has unsafe ownership or mode")
+    PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_install"
+    with profile_acceptance_stage("peer_profile_install", report_timing=False):
+        timed_run(Stage.PROFILE_INSTALL,
+                  [str(REPO / "lab"), "vm", "profile", "install", PROFILE_PEER_NAME],
+                  timeout=600, env=env,
+                  capture_diagnostics=True)
+        _peer_mapping, peer_instance = load_qualification_instance(
+            PROFILE_PEER_NAME, owner_uid, sha)
+        require(_peer_mapping.get("state") == "ready"
+                and _peer_mapping.get("transaction") is None,
+                "peer profile install did not publish a ready pinned mapping")
+    PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_start"
+    peer_startup_timer = STAGE_REPORTING.StageTimer()
+    with peer_startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS):
+        run([str(REPO / "lab"), "vm", "profile", "up", PROFILE_PEER_NAME,
+             "--dir", str(peer_workspace)], timeout=1050, env=env,
+             reporter=peer_startup_timer, stage=Stage.PROFILE_VM_START_READINESS,
+             progress_interval=15, capture_diagnostics=True,
+             progress=_profile_startup_progress(peer_instance))
+    peer_mapping, peer_instance = load_qualification_instance(
+        PROFILE_PEER_NAME, owner_uid, sha)
+    require(peer_mapping.get("workspace", {}).get("path") == str(peer_workspace),
+            "peer profile did not commit its exact workspace assignment")
+    verify_profile_network(peer_instance)
+    peer_workspace_evidence = verify_profile_workspace_service(
+        peer_instance, owner_uid, peer_workspace, allow_proc_inconclusive=True)
+    require(peer_workspace_evidence["unit"].get("ActiveState") == "active",
+            "peer profile workspace process did not reach its active installed unit")
+
+    reassigned_workspace = pathlib.Path(tempfile.mkdtemp(
+        prefix="lm-profile-public-reassigned-workspace-", dir="/tmp"))
+    os.chmod(reassigned_workspace, 0o700)
+    reassigned_info = os.lstat(reassigned_workspace)
+    require(reassigned_info.st_uid == owner_uid
+            and stat.S_IMODE(reassigned_info.st_mode) == 0o700,
+            "public reassignment workspace fixture has unsafe ownership or mode")
+    denied_workspace = pathlib.Path(tempfile.mkdtemp(
+        prefix="lm-profile-public-denied-workspace-", dir="/tmp"))
+    os.chmod(denied_workspace, 0o700)
+    denied_info = os.lstat(denied_workspace)
+    require(denied_info.st_uid == owner_uid
+            and stat.S_IMODE(denied_info.st_mode) == 0o700
+            and not any(denied_workspace.iterdir()),
+            "active-reassignment refusal fixture has unsafe identity or contents")
+    PROFILE_QUALIFICATION_PHASE = "profile_public_workspace_reassignment"
+    if workspace_coherence_failure is None:
+        instance = qualify_public_workspace_reassignment(
+            instance, peer_instance, workspace, reassigned_workspace, denied_workspace,
+            workspace_token, persistence_marker, persistence_value, env)
+        workspace = reassigned_workspace
+        workspace_marker = workspace / ".profile-guest-fixture"
+        workspace_token = "workspace-b-token"
+    else:
+        print("profile_public_workspace_reassign=NOT_RUN "
+              "prerequisite=workspace-coherence-or-persistence-failed", flush=True)
+    denied_workspace.rmdir()
+
+    first_marker = create_workspace_marker(
+        workspace, name=PROFILE_NAME, owner_uid=owner_uid)
+    peer_marker = None
+    try:
+        peer_marker = create_workspace_marker(
+            peer_workspace, name=PROFILE_PEER_NAME, owner_uid=owner_uid)
+        PROFILE_QUALIFICATION_PHASE = "profile_cross_isolation_probes"
+        qualify_cross_profile_isolation(
+            instance, peer_instance, workspace, peer_workspace,
+            first_marker, peer_marker)
+    finally:
+        marker_cleanup_errors = []
+        for marker_workspace, marker in (
+                (workspace, first_marker), (peer_workspace, peer_marker)):
+            if marker is None:
+                continue
+            try:
+                remove_workspace_marker(marker_workspace, marker, owner_uid)
+            except BaseException as error:  # noqa: BLE001 - attempt both exact fixture cleanups
+                marker_cleanup_errors.append(error)
+        if marker_cleanup_errors:
+            raise RuntimeError(
+                f"workspace isolation marker cleanup failed for "
+                f"{len(marker_cleanup_errors)} exact fixture(s)") from marker_cleanup_errors[0]
+
+    shutdown_profile_qualification(
+        instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
+
+    finish_profile_functional_acceptance(profile_functional_started)
 
 
 def main() -> int:
@@ -6761,6 +7433,17 @@ def main() -> int:
 
     args = sys.argv[1:]
     trust_preflight = args == ["--trust-preflight"]
+    if trust_preflight:
+        try:
+            trusted_fingerprint = PROFILE_BOOTSTRAP.preflight_ci_trust()
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            print(f"profile_trust_preflight=FAIL reason={type(error).__name__}: {error}",
+                  file=sys.stderr, flush=True)
+            return 2
+        print("profile_trust_preflight=PASS "
+              f"source=externally-provisioned-disposable-ci-key fingerprint={trusted_fingerprint} "
+              "release_trust=false ariadne_trust=false", flush=True)
+        return 0
     enrolled_modes = ("--enrolled-profile", "--enrolled-workspace-services")
     enrolled = bool(args and args[0] in enrolled_modes)
     service_only = args in (["--workspace-services-only"],) or (
@@ -6777,16 +7460,14 @@ def main() -> int:
             print(f"invalid enrolled stage-report path ({type(error).__name__})",
                   file=sys.stderr)
             return 2
-    elif args not in ([], ["--workspace-services-only"], ["--trust-preflight"]):
+    elif args not in ([], ["--workspace-services-only"]):
         print("unsupported hosted profile qualification argument", file=sys.stderr)
         return 2
 
     PROFILE_JOB_MODE = "workspace-services-only" if service_only else "named-profile"
     exit_status = 0
     try:
-        if trust_preflight:
-            qualification()
-        elif enrolled:
+        if enrolled:
             qualification_enrolled(service_only=service_only)
         elif service_only:
             qualification(service_only=True)
