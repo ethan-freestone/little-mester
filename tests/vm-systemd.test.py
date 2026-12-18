@@ -938,6 +938,10 @@ class SystemdPolicyTests(unittest.TestCase):
             self.assertEqual(sum(path == base_path for path, _policy in opened_policy), 2)
             self.assertEqual(len(set(profile_disk_inodes)), 2,
                              "separate profiles must retain distinct overlay files")
+            for instance, _pins in profiles:
+                self.assertTrue(any(path == instance.disk and policy[3] == os.O_RDWR
+                                    for path, policy in opened_policy),
+                                "QEMU must keep opening writable profile disk descriptors")
             self.assertEqual(len(proxy_listeners), 3)
             for listener in proxy_listeners:
                 listener.close()

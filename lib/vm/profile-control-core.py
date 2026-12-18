@@ -282,8 +282,10 @@ def inspect_profile_overlay_fd(fd: int, *, expected_base: str,
     """Inspect the approved profile qcow2 v3 overlay using only an open FD.
 
     This fixed-helper copy intentionally has no provisioning/runtime dependency:
-    it never launches a tool or opens/resolves the backing path. Callers retain
-    their operation lock and perform the path/inode checks before opening it.
+    it never launches a tool or opens/resolves the backing path. Read-only
+    callers may supply O_RDONLY; QEMU callers retain their O_RDWR descriptor.
+    Callers retain their operation lock and perform the path/inode checks before
+    opening it.
     """
     if type(fd) is not int or fd < 0:
         raise Refused("profile overlay descriptor is invalid")
@@ -296,12 +298,14 @@ def inspect_profile_overlay_fd(fd: int, *, expected_base: str,
         raise Refused("approved profile base path exceeds its fixed bound")
     try:
         info = os.fstat(fd)
-        access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+        descriptor_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        access_mode = descriptor_flags & os.O_ACCMODE
     except OSError as error:
         raise Refused("profile overlay descriptor is unavailable") from error
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) != 0o600
-            or access_mode != os.O_RDWR
+            or access_mode not in (os.O_RDONLY, os.O_RDWR)
+            or descriptor_flags & getattr(os, "O_PATH", 0)
             or (expected_uid is not None and info.st_uid != expected_uid)
             or (expected_identity is not None
                 and (info.st_dev, info.st_ino) != expected_identity)

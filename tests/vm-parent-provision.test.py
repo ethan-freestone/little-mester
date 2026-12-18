@@ -233,6 +233,28 @@ class ParentProvisionTests(unittest.TestCase):
                 self.assertEqual(inspected["virtual_size"], parent_provision.PROFILE_OVERLAY_SIZE)
                 self.assertEqual(inspected["backing_file"], str(base))
 
+                read_only_fd = os.open(overlay, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with mock.patch.object(parent_provision.os, "open",
+                                           side_effect=AssertionError("inspector opened a path")), \
+                            mock.patch.object(parent_provision.subprocess, "run",
+                                              side_effect=AssertionError("inspector launched a tool")):
+                        readonly_inspected = parent_provision.inspect_profile_overlay_fd(
+                            read_only_fd, expected_base=str(base), expected_uid=os.getuid())
+                    self.assertEqual(readonly_inspected["virtual_size"],
+                                     parent_provision.PROFILE_OVERLAY_SIZE)
+                    self.assertEqual(readonly_inspected["backing_file"], str(base))
+                finally:
+                    os.close(read_only_fd)
+
+                write_only_fd = os.open(overlay, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with self.assertRaisesRegex(parent_provision.Refused, "descriptor identity"):
+                        parent_provision.inspect_profile_overlay_fd(
+                            write_only_fd, expected_base=str(base))
+                finally:
+                    os.close(write_only_fd)
+
                 mutations = (
                     (112, (0x44415441).to_bytes(4, "big"), "unsupported qcow2 extension"),
                     (72, (1 << 2).to_bytes(8, "big"), "unsupported geometry or features"),
@@ -325,9 +347,11 @@ class ParentProvisionTests(unittest.TestCase):
                     read_only_fd = os.open("disk.qcow2", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                                            dir_fd=fds[0])
                     try:
-                        with self.assertRaisesRegex(parent_provision.Refused, "descriptor identity"):
-                            parent_provision.inspect_profile_overlay_fd(
-                                read_only_fd, expected_base=str(base))
+                        readonly_info = parent_provision.inspect_profile_overlay_fd(
+                            read_only_fd, expected_base=str(base),
+                            expected_identity=(results[0]["device"], results[0]["inode"]),
+                            expected_uid=os.getuid())
+                        self.assertEqual(readonly_info["virtual_size"], 64 * 1024**3)
                     finally:
                         os.close(read_only_fd)
                 finally:
@@ -348,6 +372,17 @@ class ParentProvisionTests(unittest.TestCase):
                 [qemu_io, "-f", "qcow2", "-c", "write -P 0x5a 0 4096",
                  str(vm_a / "disk.qcow2")], capture_output=True, timeout=20, check=False)
             self.assertEqual(write.returncode, 0, write.stderr.decode(errors="replace"))
+            grown_fd = os.open(vm_a / "disk.qcow2",
+                               os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                grown = parent_provision.inspect_profile_overlay_fd(
+                    grown_fd, expected_base=str(base),
+                    expected_identity=(results[0]["device"], results[0]["inode"]),
+                    expected_uid=os.getuid())
+            finally:
+                os.close(grown_fd)
+            self.assertGreater(grown["allocated_bytes"], results[0]["allocated_bytes"],
+                               "guest writes may grow current allocation without changing the overlay pin")
             read_a = subprocess.run(
                 [qemu_io, "-f", "qcow2", "-r", "-c", "read -P 0x5a 0 4096",
                  str(vm_a / "disk.qcow2")], capture_output=True, timeout=20, check=False)

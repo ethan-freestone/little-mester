@@ -4248,8 +4248,12 @@ def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_resu
                     expected_uid=spec["uid"])
             except core.Refused as error:
                 raise Refused("profile reset disk overlay is malformed or unsafe") from error
+            # The mapping records allocation at install time; guest writes and
+            # discard can change current allocation without changing disk
+            # identity. Keep the pinned capacity and the launch path's sparse
+            # allocation bounds, rather than requiring allocation equality.
             if (observed["virtual_size"] != record["virtual_size"]
-                    or observed["allocated_bytes"] != record["allocated_bytes"]):
+                    or not 0 < observed["allocated_bytes"] < record["virtual_size"]):
                 raise Refused("profile reset disk geometry/allocation differs from its protected mapping")
         elif "sha256" in record and _sha256_fd(fd) != record["sha256"]:
             raise Refused(f"profile reset artifact digest changed: {spec['key']}")

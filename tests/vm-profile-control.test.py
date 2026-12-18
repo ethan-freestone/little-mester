@@ -1074,25 +1074,6 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
                 self.read_request(payload)
 
-    def test_profile_verification_artifact_probe_opens_disk_read_only(self):
-        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=12, st_gid=13,
-                               st_nlink=1, st_dev=4, st_ino=99)
-        core = SimpleNamespace(
-            inspect_profile_overlay_fd=mock.Mock(return_value={
-                "virtual_size": 64 * 1024**3, "allocated_bytes": 4096}))
-        spec = {"key": "disk", "uid": 12, "gid": 13, "mode": 0o600,
-                "record": {"device": 4, "inode": 99,
-                           "virtual_size": 64 * 1024**3, "allocated_bytes": 4096},
-                "disk": True, "read_only": True, "base_path": "/base.qcow2"}
-        with (mock.patch.object(CONTROL.os, "open", return_value=77) as open_file,
-              mock.patch.object(CONTROL.os, "fstat", return_value=info),
-              mock.patch.object(CONTROL.os, "close")):
-            observed = CONTROL._verify_reset_artifact(
-                pathlib.Path("/profile/disk.qcow2"), spec, core)
-        self.assertIs(observed, info)
-        self.assertEqual(open_file.call_args.args[0], pathlib.Path("/profile/disk.qcow2"))
-        self.assertEqual(open_file.call_args.args[1] & os.O_ACCMODE, os.O_RDONLY)
-        core.inspect_profile_overlay_fd.assert_called_once()
     def test_profile_list_operation_emits_sorted_secret_free_catalog(self):
         owner_uid = os.getuid()
         instance = SimpleNamespace(
@@ -4352,21 +4333,148 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                         fd, expected_base=str(base), expected_uid=os.getuid() + 1)
                 read_only = os.open(overlay, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                 try:
-                    with self.assertRaisesRegex(core.Refused, "descriptor identity"):
+                    before = os.pread(read_only, os.fstat(read_only).st_size, 0)
+                    with mock.patch.object(
+                            core.os, "open",
+                            side_effect=AssertionError("fixed inspector opened a path")):
+                        readonly_observed = core.inspect_profile_overlay_fd(
+                            read_only, expected_base=str(base),
+                            expected_identity=(info.st_dev, info.st_ino),
+                            expected_uid=os.getuid())
+                    after = os.pread(read_only, os.fstat(read_only).st_size, 0)
+                    self.assertEqual(readonly_observed["virtual_size"],
+                                     core.PROFILE_OVERLAY_SIZE)
+                    self.assertEqual(readonly_observed["allocated_bytes"],
+                                     info.st_blocks * 512)
+                    self.assertEqual(after, before, "read-only inspection must not modify the disk")
+
+                    os.pwrite(fd, b"/" + b"x" * (backing_length - 1), backing_offset)
+                    with self.assertRaisesRegex(core.Refused, "backing reference"):
                         core.inspect_profile_overlay_fd(read_only, expected_base=str(base))
+                    os.pwrite(fd, backing, backing_offset)
                 finally:
                     os.close(read_only)
 
-                wrong_allocation = {"key": "disk", "path": overlay, "uid": os.getuid(),
-                                    "gid": os.getgid(), "mode": 0o600,
-                                    "record": {"device": info.st_dev, "inode": info.st_ino,
-                                               "virtual_size": core.PROFILE_OVERLAY_SIZE,
-                                               "allocated_bytes": info.st_blocks * 512 + 512},
-                                    "disk": True, "base_path": str(base)}
-                with self.assertRaisesRegex(CONTROL.Refused, "geometry/allocation"):
-                    CONTROL._verify_reset_artifact(overlay, wrong_allocation, core)
+                write_only = os.open(overlay, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    with self.assertRaisesRegex(core.Refused, "descriptor identity"):
+                        core.inspect_profile_overlay_fd(write_only, expected_base=str(base))
+                finally:
+                    os.close(write_only)
+                if hasattr(os, "O_PATH"):
+                    path_only = os.open(overlay, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        with self.assertRaisesRegex(core.Refused, "descriptor identity"):
+                            core.inspect_profile_overlay_fd(path_only, expected_base=str(base))
+                    finally:
+                        os.close(path_only)
+
             finally:
                 os.close(fd)
+
+    def test_readonly_profile_verification_uses_real_inspector_and_accepts_disk_growth(self):
+        core = CONTROL._core()
+        owner_uid = os.getuid()
+        with tempfile.TemporaryDirectory(prefix="profile-readonly-verify-") as temporary:
+            root = pathlib.Path(temporary)
+            base = root / "approved-base.qcow2"
+            base.write_bytes(b"the inspector must not open this path")
+            disk = root / "disk.qcow2"
+            disk_fd = self.make_overlay(disk, base)
+            try:
+                initial_info = os.fstat(disk_fd)
+                initial_allocation = initial_info.st_blocks * 512
+                os.pwrite(disk_fd, b"g" * 4096, 258048)
+                grown_info = os.fstat(disk_fd)
+                self.assertGreater(grown_info.st_blocks * 512, initial_allocation)
+                disk_bytes_before = os.pread(disk_fd, grown_info.st_size, 0)
+            finally:
+                os.close(disk_fd)
+
+            record = {
+                "device": grown_info.st_dev,
+                "inode": grown_info.st_ino,
+                "virtual_size": core.PROFILE_OVERLAY_SIZE,
+                "allocated_bytes": initial_allocation,
+            }
+            spec = {
+                "key": "disk", "path": disk, "uid": owner_uid, "gid": os.getgid(),
+                "mode": 0o600, "record": record, "disk": True,
+                "base_path": str(base),
+            }
+            mapping = {
+                "owner_uid": owner_uid,
+                "runtime": {"sha": "a" * 40, "manifest_sha256": "b" * 64},
+                "workspace": None,
+            }
+            instance = SimpleNamespace(
+                vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
+                workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service",
+                base_path=base, vm_user="lmv-test", ssh_port=22223,
+                proxy_port=22224, metrics_port=22225,
+                metrics_socket=root / "metrics.sock")
+            real_inspect = core.inspect_profile_overlay_fd
+            inspected_modes = []
+
+            def open_sha_lock(*_args, **_kwargs):
+                return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+
+            def inspect_readonly_fd(fd, **kwargs):
+                inspected_modes.append(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+                return real_inspect(fd, **kwargs)
+
+            service_evidence = {
+                "LoadState": "loaded", "ActiveState": "active", "MainPID": "1234",
+                "Result": "success", "FragmentPath": "/etc/systemd/system/profile.service",
+                "DropInPaths": "", "NeedDaemonReload": "no", "ControlGroup": "/system.slice/profile",
+            }
+            with (
+                mock.patch.object(CONTROL, "_load_profile",
+                                  return_value=(core, mapping, instance)),
+                mock.patch.object(CONTROL, "_take_sha_lock", side_effect=open_sha_lock),
+                mock.patch.object(CONTROL, "_runtime_manifest", return_value="b" * 64),
+                mock.patch.object(CONTROL, "_verify_profile_virtiofs_root"),
+                mock.patch.object(CONTROL, "_verify_profile_accounts"),
+                mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts"),
+                mock.patch.object(CONTROL, "_verify_unit_bytes"),
+                mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
+                mock.patch.object(CONTROL, "_verify_workspace_dropin"),
+                mock.patch.object(CONTROL, "_reset_artifact_specs", return_value=[spec]),
+                mock.patch.object(CONTROL, "_profile_verification_unit",
+                                  return_value=service_evidence),
+                mock.patch.object(CONTROL, "_check_unit_jobs"),
+                mock.patch.object(core, "inspect_profile_overlay_fd",
+                                  side_effect=inspect_readonly_fd),
+            ):
+                observed = CONTROL._verify_profile_readonly("docs", owner_uid)
+                self.assertEqual(inspected_modes, [os.O_RDONLY])
+                spec["record"] = {
+                    **record,
+                    "allocated_bytes": grown_info.st_blocks * 512 + 512,
+                }
+                inspected_modes.clear()
+                CONTROL._verify_profile_readonly("docs", owner_uid)
+
+            self.assertEqual(inspected_modes, [os.O_RDONLY])
+            self.assertEqual(observed["disk"], {
+                "device": grown_info.st_dev, "inode": grown_info.st_ino})
+            self.assertEqual(record["allocated_bytes"], initial_allocation,
+                             "verification must preserve install-time allocation evidence")
+            self.assertGreater(grown_info.st_blocks * 512, record["allocated_bytes"])
+            self.assertEqual(disk.read_bytes(), disk_bytes_before,
+                             "read-only verification must not modify the overlay")
+
+            for current_allocation in (0, core.PROFILE_OVERLAY_SIZE):
+                refusing_core = SimpleNamespace(
+                    Refused=core.Refused,
+                    inspect_profile_overlay_fd=mock.Mock(return_value={
+                        "virtual_size": core.PROFILE_OVERLAY_SIZE,
+                        "allocated_bytes": current_allocation,
+                    }))
+                with self.subTest(current_allocation=current_allocation), \
+                        self.assertRaisesRegex(CONTROL.Refused, "geometry/allocation"):
+                    CONTROL._verify_reset_artifact(
+                        disk, {**spec, "read_only": True}, refusing_core)
 
     def test_malformed_overlay_reaches_ordinary_cli_refusal_translation(self):
         core = CONTROL._core()
