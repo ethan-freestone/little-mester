@@ -37,6 +37,137 @@ class TTYBuffer(io.StringIO):
 
 
 class OwnerAcceptanceTests(unittest.TestCase):
+    @staticmethod
+    def verified_profile_target(name="docs", *, workspace=None, active=False):
+        prefix = "little-mester-vm-profile-" + "a" * 12
+        roles = ("vm", "proxy", "workspace", "metrics")
+        units = {
+            "vm": prefix + ".service",
+            "proxy": prefix + "-proxy.service",
+            "workspace": prefix + "-workspace.service",
+            "metrics": prefix + "-metrics.service",
+        }
+        services = {}
+        for role in roles:
+            unit = units[role]
+            services[role] = {
+                "LoadState": "loaded", "ActiveState": "active" if active else "inactive",
+                "MainPID": "1234" if active else "0", "Result": "success",
+                "FragmentPath": "/etc/systemd/system/" + unit, "DropInPaths": "",
+                "NeedDaemonReload": "no", "ControlGroup": "/system.slice/" + unit,
+            }
+        return {
+            "schema_version": 1, "name": name, "owner_uid": os.getuid(),
+            "runtime": {"sha": "1" * 40, "manifest_sha256": "2" * 64},
+            "units": units, "services": services,
+            "ports": {"ssh": 22223, "proxy": 22224, "metrics": 22225},
+            "metrics_socket": f"/run/little-mester-vm-profiles/{name}/vm/metrics.sock",
+            "metrics_user": "lmv-" + "a" * 12,
+            "disk": {"device": 1, "inode": 99}, "workspace": workspace,
+        }
+
+    def test_profile_verify_uses_fixed_sudo_protocol_and_prints_target_runtime(self):
+        target = self.verified_profile_target()
+        result = subprocess.CompletedProcess(
+            [], 0, json.dumps(target).encode("ascii"), b"")
+        output = io.StringIO()
+        with (mock.patch.object(acceptance.subprocess, "run", return_value=result) as run,
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(acceptance.owner_profile("verify", "docs"), 0)
+        self.assertEqual(run.call_args.args[0], [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY)])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "verify", "name": "docs"})
+        self.assertIn("Profile docs verification: PASS", output.getvalue())
+        self.assertIn("Runtime: " + "1" * 40, output.getvalue())
+
+    def test_profile_verify_rejects_helper_response_for_another_profile_or_unit_graph(self):
+        target = self.verified_profile_target()
+        target["name"] = "other"
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(acceptance.GateError, "identity is invalid"):
+                acceptance.profile_verification_target("docs")
+
+        target = self.verified_profile_target()
+        target["units"]["metrics"] = target["units"]["proxy"]
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(acceptance.GateError, "unit names are invalid"):
+                acceptance.profile_verification_target("docs")
+
+        result = subprocess.CompletedProcess(
+            [], 2, b"", b"REFUSED: profile unit is failed or transitioning (unit: failed)\n")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance.profile_verification_target("docs")
+        self.assertEqual(raised.exception.category, "profile_state_unavailable")
+
+    def test_profile_accept_requires_interactive_explicit_approval(self):
+        target = self.verified_profile_target(workspace={
+            "path": "/mnt/workspace", "device": 2, "inode": 3, "mount_id": 4,
+            "owner_uid": os.getuid(), "owner_gid": os.getgid(),
+        })
+        with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+              mock.patch.object(acceptance.sys.stdin, "isatty", return_value=False)):
+            with self.assertRaisesRegex(acceptance.GateError, "interactive typed approval"):
+                acceptance.owner_profile_accept("docs")
+
+    def test_profile_acceptance_requires_runtime_bound_typed_approval_and_records_target(self):
+        target = self.verified_profile_target(workspace={
+            "path": "/mnt/workspace", "device": 2, "inode": 3, "mount_id": 4,
+            "owner_uid": os.getuid(), "owner_gid": os.getgid(),
+        })
+        with tempfile.TemporaryDirectory(prefix="profile-owner-acceptance-report-") as temporary:
+            report_dir = pathlib.Path(temporary)
+            observed = {}
+
+            def accept_profile(received, **kwargs):
+                observed["target"] = received
+                observed["kwargs"] = kwargs
+                for gate in (
+                        "profile_verification", "preflight", "proxy_private_target_policy",
+                        "guest_readiness_ssh",
+                        "network_boundaries", "host_metrics_transport",
+                        "workspace_immediate_coherence", "persistence_fixture",
+                        "direct_egress_blocked", "opencode_tui", "same_disk_persistence",
+                        "final_profile_state"):
+                    kwargs["progress"](gate, evidence_marker="synthetic-test")
+                return {"final_state": "RUNNING"}
+
+            engine = SimpleNamespace(accept_profile=accept_profile)
+            host_dependencies = SimpleNamespace(ensure=mock.Mock())
+            output = io.StringIO()
+            phrase = f"ACCEPT PROFILE docs {'1' * 40}"
+            with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+                  mock.patch.object(acceptance.sys.stdin, "isatty", return_value=True),
+                  mock.patch("builtins.input", return_value=phrase) as typed,
+                  mock.patch.object(acceptance, "load_host_dependencies",
+                                    return_value=host_dependencies),
+                  mock.patch.object(acceptance.subprocess, "run",
+                                    return_value=subprocess.CompletedProcess([], 0)),
+                  mock.patch.object(acceptance, "load_profile_acceptance_module",
+                                    return_value=engine) as load_engine,
+                  mock.patch.object(acceptance, "new_report_dir", return_value=report_dir),
+                  contextlib.redirect_stdout(output)):
+                status = acceptance.owner_profile_accept("docs")
+
+            self.assertEqual(status, 0)
+            typed.assert_called_once_with(f"Type ACCEPT PROFILE docs {'1' * 40}: ")
+            load_engine.assert_called_once_with(target)
+            self.assertIs(observed["target"], target)
+            self.assertEqual(observed["kwargs"]["tui_argv"], [
+                str(acceptance.ROOT / "lab"), "vm", "--profile", "docs", "tui"])
+            self.assertEqual(observed["kwargs"]["tui_env"]["TERM"], "xterm-256color")
+            self.assertEqual(observed["kwargs"]["tui_env"]["HOME"], "/nonexistent")
+            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["mode"], "profile_owner_accept")
+            self.assertEqual(report["profile"]["runtime_sha"], "1" * 40)
+            self.assertEqual(report["profile"]["disk_identity"], target["disk"])
+            self.assertTrue(all(value == "PASS" for value in report["gates"].values()))
+            self.assertIn("OVERALL: PASS", output.getvalue())
+
     def test_interactive_profile_uses_static_sudo_arguments_and_inherits_terminal(self):
         results = [
             subprocess.CompletedProcess([], 0, b"", b""),
@@ -1351,6 +1482,28 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 subprocess.CompletedProcess([], 2, b"", oversized))):
             with self.assertRaises(acceptance.GateError) as raised:
                 acceptance._installed_profile_pin("ci-profile")
+        self.assertLessEqual(len(str(raised.exception)), 600)
+
+    def test_profiles_list_preserves_bounded_authorization_diagnostic(self):
+        stderr = b"sudo: a password is required\n\x1b[31mignored-control\x1b[0m"
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 1, b"", stderr))) as run:
+            with self.assertRaisesRegex(
+                    acceptance.GateError,
+                    r"helper refusal: sudo: a password is required \[31mignored-control \[0m") as raised:
+                acceptance.owner_profiles("list")
+        self.assertNotIn("\x1b", str(raised.exception))
+        command = run.call_args.args[0]
+        self.assertEqual(command, [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY)])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "profiles-list",
+        })
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", b"x" * 2048))):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance.owner_profiles("list")
         self.assertLessEqual(len(str(raised.exception)), 600)
 
     def test_new_profile_install_still_validates_and_installs_checkout_candidate(self):

@@ -58,14 +58,23 @@ singleton runtime/units. A new runtime must declare a compatible helper API;
 mismatch refuses with a safe diagnostic. Updating the helper itself is a
 separate explicit owner operation, not an effect of `install`.
 
-The host control plane uses one distribution-independent signed control
+> **Availability boundary (2026-12-18):** the signed common-bootstrap and
+> control-update protocol below is the intended trust contract, not a wired
+> public workflow in this checkout. `./lab vm bootstrap` and
+> `./lab vm control update` are not recognized commands here. No authenticated
+> release bootstrap artifact and independent administrator-key enrollment
+> source are available. Do not use a low-level installer, checkout code as
+> root, or another trust source as a substitute. See
+> [the Ariadne runbook](vm-profile-ariadne-runbook.md) before host operations.
+
+The intended host control plane uses one distribution-independent signed control
 artifact and installer, not a native OS package. Native package managers are
 used only by the small platform adapter to install required system dependencies.
 The common artifact contains the fixed helper, minimal virtiofs root, exact
 systemd guard files, the `systemd-tmpfiles` rule for its root-owned runtime-lock
 directory, API/schema versions and a root-owned manifest. A host
 administrator explicitly enrolls the project's release-signing key in a
-root-owned trust store. For first bootstrap, `./lab vm bootstrap` places the
+root-owned trust store. The intended first-bootstrap workflow would place the
 portable bootstrap executable and detached signature in a root-owned mode-`0700`
 staging directory using fixed system utilities, verifies those staged bytes
 with the host's `gpgv` and enrolled key, then requires explicit administrator
@@ -87,9 +96,10 @@ sudo version or regular-expression feature is required. The helper strictly
 validates the route, profile name, and request before dispatch, and refuses
 anything outside those operations.
 
-`./lab vm bootstrap [--recover]` is the explicit administrator-authorized
-first-time/recovery setup; `./lab vm control update [--recover]` is the
-owner-authorized update/recovery entrypoint. Neither
+The planned `./lab vm bootstrap [--recover]` and
+`./lab vm control update [--recover]` commands are respectively the
+administrator-authorized first-time/recovery setup and owner-authorized
+update/recovery entrypoint; neither is wired in this checkout. Neither
 uses apt, pacman, ALPM hooks or distribution-specific package scriptlets to
 install Little Mester. The platform adapter may use apt or pacman for declared
 host dependencies only, with the existing preview/approval guarantees.
@@ -168,17 +178,17 @@ exact baseline or manifest-bound guard set and command order. Its code-only
 update and rollback paths remain supported; they may not overwrite profile
 guards or accept extra drop-ins. This compatibility is also owned by #70.
 
-The common control-artifact bootstrap/update is one journaled transaction on all
-supported distributions. The one-time signed bootstrap artifact is explicitly
+The intended common control-artifact bootstrap/update is one journaled
+transaction on all supported distributions. The one-time signed bootstrap artifact is explicitly
 authorized by the host administrator and verified against the administrator-
 enrolled release key before it publishes the helper. It does not use apt/pacman
-hooks or execute checkout code. Subsequent `./lab vm control update` requests
-pass the candidate signed control bundle as bounded data on stdin to the
+hooks or execute checkout code. When implemented, `./lab vm control update`
+requests will pass the candidate signed control bundle as bounded data on stdin to the
 installed helper; no owner-controlled path or environment selects the root
 artifact. The helper verifies the artifact signature and descriptor against the
 enrolled key before mutation.
 
-Control bootstrap/update acquires the exclusive
+The planned control bootstrap/update transaction acquires the exclusive
 `/run/little-mester-vm-control/maintenance.lock` lease and
 the fixed-system code-update lock, both nonblocking and in that order, then
 takes the catalog and host-admission locks exclusively. When all four fixed
@@ -263,11 +273,11 @@ exact marker owner/transaction ID, journal identity and effective systemd
 configuration; the common control installer also verifies the installed signed
 manifest. A committed journal with a leftover marker is reverified before
 clearing. A crash releases the lock but leaves the marker and journal; no timeout or ordinary owner request
-clears them. `./lab vm control update --recover` may resume or roll back only the
+clears them. Once wired, `./lab vm control update --recover` may resume or roll back only the
 matching signed transaction after revalidating every journaled object. If that
 proof fails, retain the marker for administrator inspection; there is no
 unverified recovery bypass. If the installed helper itself cannot execute,
-`./lab vm bootstrap --recover` uses the administrator-authorized signed
+the planned `./lab vm bootstrap --recover` uses the administrator-authorized signed
 bootstrap artifact to recover only a matching `profile-control` bootstrap/update
 journal; it cannot clear or adopt a fixed-system code-update marker.
 
@@ -1221,11 +1231,9 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 
 ```text
 ./lab vm [--profile NAME] install
-./lab vm [--profile NAME] up [WORKSPACE] [--dir WORKSPACE] [--unsafe-recurse] [--reassign]
-./lab vm [--profile NAME] status|ssh|auth|tui|down|verify|accept
+./lab vm [--profile NAME] up [--dir WORKSPACE] [--unsafe-recurse] [--reassign]
+./lab vm [--profile NAME] status|down|verify|accept|ssh|tui
 ./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
-./lab vm [--profile NAME] settings show
-./lab vm [--profile NAME] settings set [--model openai/<id>] [--theme <name>]
 ./lab vm profiles list
 ./lab vm profiles show NAME
 ./lab vm [--profile NAME] reset       # explicit confirmation; destructive
@@ -1233,16 +1241,19 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm installations
 ./lab vm prune --dry-run
 ./lab vm prune
-./lab vm bootstrap [--recover]             # common signed bootstrap/recovery
-./lab vm control update [--recover]        # common signed helper update/recovery
 ./lab vm system up|down|status|ssh|auth|tui|verify|accept  # existing singleton
 ./lab vm prepare-dependencies [production|acceptance|system-install] # existing global host prerequisite
 ```
 
-The fixed `system` route, `profiles`, `installations`, `prune`, `bootstrap`,
-`control` and
-`prepare-dependencies` are separate top-level routes and reject `--profile`;
-only named-profile commands accept that selector.
+The public bootstrap and control-update commands are not available in this
+checkout; their signed trust workflow remains a prerequisite blocker. Do not
+run the low-level installer directly or treat checkout-controlled files as a
+root bootstrap source.
+
+The fixed `system` route, `profiles`, `installations`, `prune` and
+`prepare-dependencies` are separate supported routes and reject `--profile`;
+only named-profile commands accept that selector. Bootstrap and control-update
+are not wired public routes in this checkout.
 
 `exec` is the bounded noninteractive guest-command operation for the selected
 profile (including the default `default` profile). It requires the explicit
@@ -1299,20 +1310,42 @@ create, or require `.bashrc` or any other guest startup file.
 
 ### Acceptance qualification boundary
 
-The named-profile CLI implements `install`, `up`, `down`, `status`, `ssh`, `tui`
-and bounded noninteractive `exec`; it does not yet provide the full owner-side `verify`/`accept`
-workflow described by the broader command grammar above. Hosted named-profile
-KVM qualification exercises its real signed install, systemd workspace/VM
-startup, guest network/workspace/metrics, SSH/TUI, persistence and cleanup paths,
-but reuses only shared acceptance checks where their production contracts match.
-It is not equivalent to the singleton's complete owner-acceptance harness.
-Named-profile owner acceptance, including acceptance on a physical host, remains
-an explicit outstanding qualification item; passing hosted KVM must not be
-reported as closing that gap.
-Before named profiles receive final owner acceptance, extend the existing owner
-acceptance workflow to exercise the equivalent production-installed profile
-paths and shared acceptance contracts; a separate profile-only probe is not a
-substitute for that workflow.
+The public profile CLI provides `verify` and `accept` in addition to lifecycle,
+SSH/TUI and bounded guest-exec operations. `./lab vm --profile NAME verify`
+uses the fixed helper to check the selected protected profile mapping, recorded
+runtime manifest, unit/drop-in bytes and loaded systemd state, assigned workspace
+identity (if present), SSH artifacts and persistent disk identity. It does not
+start, stop, repair, install or re-pin the profile; missing protected state is a
+refusal, not an invitation to create it. A successful verification is a
+read-only result and never grants acceptance.
+
+`./lab vm --profile NAME accept` requires an interactive typed confirmation
+bound to the selected profile and immutable runtime SHA. It loads the shared
+acceptance engine only from that installed runtime and calls the public profile
+commands for lifecycle and strict host-key-pinned guest execution. With an
+assigned workspace it checks readiness, the selected runtime's private-target
+proxy policy, network restrictions, metrics transport, immediate workspace
+coherence, guest-disk persistence across a same-disk
+restart, direct-egress refusal and the shared bounded TUI exit path. It restores
+the initial running/stopped state after a failed attempt where possible; a
+successful attempt leaves the profile running. Its TUI probe does not submit a
+prompt or make a provider/model call. Reports are private and identify the
+selected profile, runtime, workspace and disk.
+
+Hosted named-profile KVM qualification continues to exercise real signed install,
+systemd workspace/VM startup, guest network/workspace/metrics, SSH/TUI,
+persistence and cleanup paths. It now also calls the public read-only `verify`
+command and reports that as hosted functional evidence. Hosted CI is not owner
+authorization, physical-host acceptance, real provider authentication/model
+evidence, or an Ariadne result. The public lifecycle acceptance path is
+implemented. The focused profile-control, owner-acceptance, systemd and hosted-
+diagnostics unit suites pass locally; full serial validation and exact-candidate
+security review remain outstanding before it can be treated as an accepted
+implementation.
+
+See [the Ariadne profile runbook](vm-profile-ariadne-runbook.md) for the current
+host-specific stop condition and owner handoff. Do not use the fixed singleton's
+`system verify|accept` commands as substitutes for a named profile.
 
 The singleton/default and named-profile TUI checks share
 `lib/vm/tui-acceptance.py`: both wait for the rendered `Ask anything` prompt,
@@ -1493,7 +1526,8 @@ candidate behavior against each contract and preserve meaningful negative tests.
   reprovisions at that SHA regardless of checkout branch. It never overwrites
   an existing runtime or retargets a profile. No `--sha` or `/opt` path is
   required in ordinary use. It requires the common compatible helper installed
-  by `./lab vm bootstrap`; missing helper/enrollment names that prerequisite,
+  through the planned signed bootstrap workflow; that public workflow is not
+  wired in this checkout. Missing helper/enrollment names that prerequisite,
   not a checkout sudo fallback. Legacy/unknown trees are preserved and not
   auto-adopted.
 - Runtime-executing profile operations use that profile's validated recorded
@@ -1718,8 +1752,9 @@ change a profile's runtime pin.
   and malformed lock files refuse; only the non-writable root-owned SHA lock
   permits profile services to take shared locks, and only root can take an
   exclusive prune lock.
-- Run the same `./lab vm bootstrap`, `control update`, profile `install`, and
-  lifecycle request schemas on supported Ubuntu, Debian, Arch and CachyOS hosts.
+- When the authenticated public workflow is implemented, run the same bootstrap,
+  control-update, profile `install`, and lifecycle request schemas on supported
+  Ubuntu, Debian, Arch and CachyOS hosts.
   Verify the signed control artifact, helper/runtime manifests, generated units and
   lifecycle results are distribution-independent; only the explicit
   `prepare-dependencies` adapter may differ (apt versus pacman). Neither native

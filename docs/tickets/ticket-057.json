@@ -8,7 +8,7 @@
   "title": "P1-05 — Final Phase 1 acceptance and merge readiness",
   "objective": "P1-05 final Phase 1 acceptance, cleanup and merge readiness. Successor to #49/#51 and dependent on P1-01 #53, P1-02 #54, P1-03 #55, and P1-04 #56. Complete and accept the current usability integration PR #21 and its child work (the M1–M3 gates), then merge #21 into feat/vm-approach-3. Only after that acceptance, the owner creates a separate comprehensive cleanup PR from feat/vm-approach-3 and develops it inside the genuinely usable new VM. This M4 cleanup is the Phase 1 in-VM development-workflow acid test and is not part of #21; retain cleanup acceptance criteria A7–A11. After cleanup, sustained development inside the new VM, exact-SHA final acceptance and independent review, obtain explicit owner approval to merge PR #17 (feat/vm-approach-3) into main. #21 alone does not complete Phase 1 and no merge is authorized by this ticket. Continue the approved Phase 1 workflow: runtime gates block only dependent work; continue independent authorized work and report concise blockers/handoffs.",
   "created_at": "2026-11-10T21:46:28.245Z",
-  "updated_at": "2026-12-16T15:54:33.268Z",
+  "updated_at": "2026-12-17T22:43:23.032Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -148,6 +148,11 @@
       "timestamp": "2026-12-12T14:47:22.575Z",
       "author": "cli",
       "body": "Provisional M4 source-comparison supplement (2026-12-12): `system-vm.py::qmp_powerdown_and_wait` and `profile-control.py::_fixed_profile_qmp_powerdown_and_wait` duplicate the bounded QMP framing/shutdown exchange; retain their per-instance unit, runtime, socket and identity checks, but consider whether the protocol body can safely use the pinned shared lifecycle implementation during explicitly authorized cleanup. No consolidation is authorized by this note. See docs/vm-usability-integration.md."
+    },
+    {
+      "timestamp": "2026-12-17T22:43:23.032Z",
+      "author": "cli",
+      "body": "PR #25 Run #410 is a strong hosted-KVM milestone on source f72cb0e538136831006f8b227c8a1b076a3aee40, not final Phase 1 acceptance or merge authorization. No owner Ariadne run, final integrated source/ticket-evidence SHA, full M1-M3 acceptance, final holistic review, or explicit merge approval is established here. Preserve the original development VM; fixed-singleton guard retirement and M4 cleanup remain deferred until their existing gates and explicit owner authorization. Keep all #57 criteria unchanged."
     }
   ]
 }

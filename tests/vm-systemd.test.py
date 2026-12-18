@@ -3388,7 +3388,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         persistence_commands = tuple(
             acceptance._guest_persistence_marker_command(
                 action, ".lm-system-accept-testnonce", "systemd-owner-testnonce")
-            for action in ("create", "verify", "remove"))
+            for action in ("create", "verify", "remove", "remove-if-present"))
         workspace_commands = (
             acceptance.guest_workspace_write_close_command(
                 ".lm-workspace-guest-testnonce", "guest-no-sync-testnonce"),
@@ -3459,6 +3459,14 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                     ["python3", "-c", script, action, marker, expected],
                     text=True, capture_output=True, check=False)
 
+            absent_cleanup = invoke("remove-if-present")
+            self.assertEqual(absent_cleanup.returncode, 0, absent_cleanup.stderr)
+            marker_path = guest_root / "home/mester/.local/state" / marker
+            marker_path.write_bytes(expected.encode("ascii")[:9])
+            marker_path.chmod(0o600)
+            partial_cleanup = invoke("remove-if-present")
+            self.assertEqual(partial_cleanup.returncode, 0, partial_cleanup.stderr)
+            self.assertFalse(marker_path.exists())
             created = invoke("create")
             self.assertEqual(created.returncode, 0, created.stderr)
             marker_path = guest_root / "home/mester/.local/state" / marker
@@ -3473,6 +3481,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             removed = invoke("remove")
             self.assertEqual(removed.returncode, 0, removed.stderr)
             self.assertFalse(marker_path.exists())
+            absent_cleanup = invoke("remove-if-present")
+            self.assertEqual(absent_cleanup.returncode, 0, absent_cleanup.stderr)
             missing = invoke("verify")
             self.assertNotEqual(missing.returncode, 0)
 
@@ -5821,6 +5831,234 @@ class HostMetricsAcceptanceTests(unittest.TestCase):
 
 
 class SharedInstanceNetworkAcceptanceTests(unittest.TestCase):
+    def test_profile_proxy_policy_checks_the_selected_runtime_module_without_bytecode(self):
+        path = pathlib.Path("/opt/little-mester/v3/" + "a" * 40 + "/lib/vm/proxy.py")
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_nlink=1)
+        module = SimpleNamespace()
+
+        class Loader:
+            def exec_module(self, loaded):
+                loaded.host_networks = lambda: {"blocked": True}
+                loaded._is_allowed_public_destination = lambda address, _blocked: address.is_global
+
+        spec = SimpleNamespace(loader=Loader())
+        previous = sys.dont_write_bytecode
+        with (mock.patch.object(acceptance.os, "lstat", return_value=info),
+              mock.patch.object(acceptance.importlib.util, "spec_from_file_location",
+                                return_value=spec) as load_spec,
+              mock.patch.object(acceptance.importlib.util, "module_from_spec", return_value=module)):
+            acceptance._proxy_policy_checks(path)
+        self.assertEqual(load_spec.call_args.args[1], path)
+        self.assertIs(sys.dont_write_bytecode, previous)
+
+        class UnsafeLoader:
+            def exec_module(self, loaded):
+                loaded.host_networks = lambda: set()
+                loaded._is_allowed_public_destination = lambda address, _blocked: str(address) == "127.0.0.1"
+
+        with (mock.patch.object(acceptance.os, "lstat", return_value=info),
+              mock.patch.object(acceptance.importlib.util, "spec_from_file_location",
+                                return_value=SimpleNamespace(loader=UnsafeLoader())),
+              mock.patch.object(acceptance.importlib.util, "module_from_spec", return_value=module),
+              self.assertRaisesRegex(acceptance.AcceptanceError, "private or link-local")):
+            acceptance._proxy_policy_checks(path)
+
+    def profile_target(self, workspace_path: pathlib.Path, *, active: bool) -> dict:
+        prefix = "little-mester-vm-profile-" + "a" * 12
+        units = {
+            "vm": prefix + ".service",
+            "proxy": prefix + "-proxy.service",
+            "workspace": prefix + "-workspace.service",
+            "metrics": prefix + "-metrics.service",
+        }
+        services = {}
+        for role, unit in units.items():
+            services[role] = {
+                "LoadState": "loaded", "ActiveState": "active" if active else "inactive",
+                "MainPID": "4242" if active else "0",
+                "Result": "success", "FragmentPath": "/etc/systemd/system/" + unit,
+                "DropInPaths": "", "NeedDaemonReload": "no",
+                "ControlGroup": "/system.slice/" + unit,
+            }
+        return {
+            "schema_version": 1, "name": "docs", "owner_uid": os.getuid(),
+            "runtime": {"sha": "1" * 40, "manifest_sha256": "2" * 64},
+            "units": units, "services": services,
+            "ports": {"ssh": 22223, "proxy": 22224, "metrics": 22225},
+            "metrics_socket": "/run/little-mester-vm-profiles/docs/vm/metrics.sock",
+            "metrics_user": "lmv-" + "a" * 12,
+            "disk": {"device": 9, "inode": 99},
+            "workspace": {"path": str(workspace_path), "device": 10, "inode": 100,
+                          "mount_id": 101, "owner_uid": os.getuid(),
+                          "owner_gid": os.getgid()},
+        }
+
+    def test_profile_acceptance_reuses_shared_checks_and_tracks_explicit_target_context(self):
+        with tempfile.TemporaryDirectory(prefix="profile-acceptance-workspace-") as temporary:
+            state = {"target": self.profile_target(pathlib.Path(temporary), active=False)}
+            lifecycle_calls = []
+            guest_calls = []
+            stages = []
+
+            def verify_target():
+                return json.loads(json.dumps(state["target"]))
+
+            def lifecycle(operation):
+                lifecycle_calls.append(operation)
+                active = operation == "up"
+                state["target"] = self.profile_target(pathlib.Path(temporary), active=active)
+
+            def guest_exec(command, *, timeout, operation):
+                guest_calls.append((command, timeout, operation))
+                return 0
+
+            with (mock.patch.object(acceptance, "_proxy_policy_checks") as proxy_policy,
+                  mock.patch.object(acceptance, "_network_checks") as network_checks,
+                  mock.patch.object(acceptance, "workspace_immediate_no_sync_probe") as workspace_probe,
+                  mock.patch.object(acceptance, "host_metrics_contract_command",
+                                    return_value="metrics-contract"),
+                  mock.patch.object(acceptance, "direct_egress_blocked_command",
+                                    return_value="egress-blocked"),
+                  mock.patch.object(acceptance, "_guest_persistence_marker_command",
+                                    side_effect=lambda action, marker, value:
+                                    f"persistence-{action}-{marker}-{value}"),
+                  mock.patch.object(acceptance._TUI_ACCEPTANCE, "qualify_tui",
+                                    return_value={"elapsed_ms": 1, "bytes_received": 1}) as tui):
+                result = acceptance.accept_profile(
+                    state["target"], verify_target=verify_target, lifecycle=lifecycle,
+                    guest_exec=guest_exec, tui_argv=["/repo/lab", "vm", "--profile", "docs", "tui"],
+                    tui_env={"PATH": "/usr/bin", "TERM": "xterm-256color"},
+                    progress=lambda stage, **_evidence: stages.append(stage))
+
+        self.assertEqual(lifecycle_calls, ["up", "down", "up"])
+        proxy_policy.assert_called_once_with(
+            pathlib.Path(acceptance.__file__).with_name("proxy.py"))
+        self.assertEqual(result["runtime_sha"], "1" * 40)
+        self.assertEqual(result["disk_identity"], {"device": 9, "inode": 99})
+        self.assertEqual(result["final_state"], "RUNNING")
+        self.assertEqual(state["target"]["services"]["vm"]["ActiveState"], "active")
+        self.assertEqual(network_checks.call_count, 2)
+        self.assertEqual(network_checks.call_args.kwargs["ssh_port"], 22223)
+        self.assertEqual(network_checks.call_args.kwargs["proxy_port"], 22224)
+        self.assertEqual(network_checks.call_args.kwargs["metrics_port"], 22225)
+        self.assertEqual(network_checks.call_args.kwargs["metrics_socket"],
+                         "/run/little-mester-vm-profiles/docs/vm/metrics.sock")
+        workspace_probe.assert_called_once()
+        self.assertEqual(workspace_probe.call_args.kwargs["owner_uid"], os.getuid())
+        self.assertEqual(workspace_probe.call_args.kwargs["owner_gid"], os.getgid())
+        self.assertEqual(tui.call_args.args[0],
+                         ["/repo/lab", "vm", "--profile", "docs", "tui"])
+        self.assertIn("opencode_tui", stages)
+        self.assertIn("same_disk_persistence", stages)
+        self.assertEqual([item[2] for item in guest_calls], [
+            "verify_strict_host_key_pinned_ssh", "verify_guest_host_metrics_contract",
+            "create_guest_persistence_marker", "verify_direct_guest_egress_is_blocked",
+            "verify_persistence_marker_after_restart", "remove_persistence_marker",
+        ])
+
+    def test_profile_acceptance_failure_restores_initial_stopped_state(self):
+        with tempfile.TemporaryDirectory(prefix="profile-acceptance-workspace-") as temporary:
+            state = {"target": self.profile_target(pathlib.Path(temporary), active=False)}
+            lifecycle_calls = []
+            stages = []
+
+            def verify_target():
+                return json.loads(json.dumps(state["target"]))
+
+            def lifecycle(operation):
+                lifecycle_calls.append(operation)
+                state["target"] = self.profile_target(
+                    pathlib.Path(temporary), active=operation == "up")
+
+            def fail_guest_after_partial_start(*_args, **_kwargs):
+                state["target"]["services"]["proxy"]["ActiveState"] = "inactive"
+                state["target"]["services"]["proxy"]["MainPID"] = "0"
+                return 23
+
+            with (mock.patch.object(acceptance, "_proxy_policy_checks"),
+                  self.assertRaisesRegex(acceptance.AcceptanceError, "guest operation failed")):
+                acceptance.accept_profile(
+                    state["target"], verify_target=verify_target, lifecycle=lifecycle,
+                    guest_exec=fail_guest_after_partial_start,
+                    tui_argv=["/repo/lab", "vm", "--profile", "docs", "tui"],
+                    tui_env={"PATH": "/usr/bin", "TERM": "xterm-256color"},
+                    progress=lambda stage, **_evidence: stages.append(stage))
+        self.assertEqual(lifecycle_calls, ["up", "down"])
+        self.assertEqual(state["target"]["services"]["vm"]["ActiveState"], "inactive")
+        self.assertIn("restoration", stages)
+
+    def test_profile_acceptance_stops_transitional_units_before_restoring_initial_state(self):
+        with tempfile.TemporaryDirectory(prefix="profile-acceptance-workspace-") as temporary:
+            state = {"target": self.profile_target(pathlib.Path(temporary), active=False)}
+            lifecycle_calls = []
+
+            def verify_target():
+                states = [state["target"]["services"][role]["ActiveState"]
+                          for role in ("vm", "proxy", "workspace", "metrics")]
+                if "activating" in states or "deactivating" in states:
+                    raise acceptance.ProfileStateUnavailable(
+                        "fixed verifier refused failed/transitional profile units")
+                return json.loads(json.dumps(state["target"]))
+
+            def lifecycle(operation):
+                lifecycle_calls.append(operation)
+                state["target"] = self.profile_target(
+                    pathlib.Path(temporary), active=operation == "up")
+
+            def fail_during_guest_readiness(*_args, **_kwargs):
+                state["target"]["services"]["proxy"]["ActiveState"] = "activating"
+                state["target"]["services"]["proxy"]["MainPID"] = "4243"
+                return 23
+
+            with (mock.patch.object(acceptance, "_proxy_policy_checks"),
+                  self.assertRaisesRegex(acceptance.AcceptanceError,
+                                         "guest operation failed: verify_strict")):
+                acceptance.accept_profile(
+                    state["target"], verify_target=verify_target, lifecycle=lifecycle,
+                    guest_exec=fail_during_guest_readiness,
+                    tui_argv=["/repo/lab", "vm", "--profile", "docs", "tui"],
+                    tui_env={"PATH": "/usr/bin", "TERM": "xterm-256color"})
+
+        self.assertEqual(lifecycle_calls, ["up", "down"])
+        self.assertEqual(state["target"]["services"]["vm"]["ActiveState"], "inactive")
+
+    def test_profile_acceptance_attempts_lifecycle_restore_after_partial_marker_failure(self):
+        with tempfile.TemporaryDirectory(prefix="profile-acceptance-workspace-") as temporary:
+            state = {"target": self.profile_target(pathlib.Path(temporary), active=False)}
+            lifecycle_calls = []
+            guest_operations = []
+
+            def verify_target():
+                return json.loads(json.dumps(state["target"]))
+
+            def lifecycle(operation):
+                lifecycle_calls.append(operation)
+                state["target"] = self.profile_target(
+                    pathlib.Path(temporary), active=operation == "up")
+
+            def guest_exec(command, *, timeout, operation):
+                guest_operations.append(operation)
+                return 1 if operation == "create_guest_persistence_marker" else 0
+
+            with (mock.patch.object(acceptance, "_proxy_policy_checks"),
+                  mock.patch.object(acceptance, "_network_checks"),
+                  mock.patch.object(acceptance, "workspace_immediate_no_sync_probe"),
+                  mock.patch.object(acceptance, "host_metrics_contract_command",
+                                    return_value="metrics-contract"),
+                  mock.patch.object(acceptance, "_guest_persistence_marker_command",
+                                    side_effect=lambda action, marker, value:
+                                    f"persistence-{action}-{marker}-{value}")):
+                with self.assertRaisesRegex(
+                        acceptance.AcceptanceError, "guest operation failed"):
+                    acceptance.accept_profile(
+                        state["target"], verify_target=verify_target, lifecycle=lifecycle,
+                        guest_exec=guest_exec,
+                        tui_argv=["/repo/lab", "vm", "--profile", "docs", "tui"],
+                        tui_env={"PATH": "/usr/bin", "TERM": "xterm-256color"})
+        self.assertEqual(lifecycle_calls, ["up", "down"])
+        self.assertIn("remove_persistence_marker_after_failure", guest_operations)
+        self.assertEqual(state["target"]["services"]["vm"]["ActiveState"], "inactive")
+
     def test_profile_network_check_uses_private_metrics_socket_and_loopback_ports(self):
         ports = {"ssh": 24321, "proxy": 34321, "metrics": 44321}
         metrics_socket = "/run/little-mester-vm-profiles/dev/vm/metrics.sock"

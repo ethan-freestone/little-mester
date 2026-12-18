@@ -718,11 +718,16 @@ def _take_code_lock(*, exclusive: bool = False) -> int:
 
 
 def _take_control_lock(path: pathlib.Path, *, exclusive: bool, mode: int,
-                       create: bool = False) -> int:
+                       create: bool = False, create_root: bool = True,
+                       read_only: bool = False) -> int:
     if os.geteuid() != 0 or path.parent != CONTROL_LOCK_ROOT:
         raise Refused("profile coordination lock requires a fixed root-owned path")
-    _ensure_control_lock_root()
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if create_root:
+        _ensure_control_lock_root()
+    else:
+        _check_protected_ancestry(CONTROL_LOCK_ROOT.parent)
+        _safe_root_dir(CONTROL_LOCK_ROOT, mode=0o755)
+    flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_NOFOLLOW | os.O_CLOEXEC
     directory_fd = _open_directory_nofollow(CONTROL_LOCK_ROOT)
     try:
         created = False
@@ -798,7 +803,15 @@ def _take_sha_lock(runtime_sha: str, *, exclusive: bool, create: bool = True) ->
         raise Refused("runtime SHA lock selector is malformed")
     return _take_control_lock(
         CONTROL_LOCK_ROOT / f"{SHA_LOCK_PREFIX}{runtime_sha}.lock",
-        exclusive=exclusive, mode=0o644, create=create)
+        exclusive=exclusive, mode=0o644, create=create, create_root=create,
+        read_only=not create)
+
+
+def _take_readonly_maintenance_lock() -> int:
+    """Acquire existing coordination state only; profile verification must not create it."""
+    return _take_control_lock(
+        CONTROL_LOCK_ROOT / "maintenance.lock", exclusive=False, mode=0o600,
+        create=False, create_root=False, read_only=True)
 
 
 def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> str:
@@ -1771,6 +1784,34 @@ def _take_profile_operation_lock(name: str) -> int:
         raise
 
 
+def _take_existing_profile_operation_lock(name: str) -> int:
+    """Lock an existing profile directory without creating or repairing it."""
+    policy = _core()._instance_policy()
+    if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+            or name in policy.RESERVED_NAMES):
+        raise Refused("profile selector is outside its allowed grammar")
+    path = MAPPING_ROOT / name
+    _check_protected_ancestry(path.parent)
+    _safe_root_dir(path, mode=0o700)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("existing profile verification lock directory is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise Refused("existing profile verification directory has unsafe metadata")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Refused("named profile is busy with another lifecycle operation") from error
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _take_profile_catalog_lock(*, exclusive: bool, operation: str) -> int:
     _ensure_profile_catalog()
     try:
@@ -1793,8 +1834,8 @@ def _take_profile_catalog_lock(*, exclusive: bool, operation: str) -> int:
 
 def _take_existing_profile_catalog_lock() -> int | None:
     """Take a read lock without creating catalog state during a systemd guard."""
+    _check_protected_ancestry(MAPPING_ROOT.parent)
     if not MAPPING_ROOT.exists() and not MAPPING_ROOT.is_symlink():
-        _check_protected_ancestry(MAPPING_ROOT.parent)
         return None
     _safe_root_dir(MAPPING_ROOT, mode=0o700)
     try:
@@ -4186,7 +4227,7 @@ def _reset_artifact_specs(mapping: dict, instance) -> list[dict]:
 
 
 def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_result:
-    flags = os.O_RDWR if spec.get("disk") else os.O_RDONLY
+    flags = os.O_RDWR if spec.get("disk") and not spec.get("read_only") else os.O_RDONLY
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
@@ -4215,6 +4256,118 @@ def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_resu
         return info
     finally:
         os.close(fd)
+
+
+def _profile_verification_unit(unit: str, *, expected_dropins: set[str]) -> dict[str, str]:
+    """Verify a generated profile unit is loaded from only its protected inputs."""
+    properties = ("LoadState", "ActiveState", "MainPID", "Result", "FragmentPath",
+                  "DropInPaths", "NeedDaemonReload", "ControlGroup")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager",
+         *[f"--property={name}" for name in properties], unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        raise Refused(f"could not verify the loaded profile unit ({unit})")
+    observed: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in observed:
+            raise Refused(f"loaded profile unit evidence is malformed ({unit})")
+        observed[key] = value
+    if set(observed) != set(properties):
+        raise Refused(f"loaded profile unit evidence is incomplete ({unit})")
+    dropins = set(observed["DropInPaths"].split())
+    expected_fragment = str(PROFILE_UNIT_DIRECTORY / unit)
+    if (observed["LoadState"] != "loaded"
+            or observed["FragmentPath"] != expected_fragment
+            or dropins != expected_dropins
+            or observed["NeedDaemonReload"] != "no"):
+        raise Refused(f"loaded profile unit differs from its protected configuration ({unit})")
+    state = observed["ActiveState"]
+    try:
+        main_pid = int(observed["MainPID"])
+    except ValueError as error:
+        raise Refused(f"loaded profile unit has an invalid MainPID ({unit})") from error
+    if state == "active":
+        if main_pid <= 1 or observed["Result"] != "success":
+            raise Refused(f"active profile unit has not passed readiness ({unit})")
+    elif state == "inactive":
+        if main_pid != 0:
+            raise Refused(f"inactive profile unit has an unexpected MainPID ({unit})")
+        if observed["ControlGroup"]:
+            _require_empty_cgroup_tree(observed["ControlGroup"], unit=unit)
+    else:
+        raise Refused(f"profile unit is failed or transitioning ({unit}: {state})")
+    return observed
+
+
+def _verify_profile_readonly(name: str, caller_uid: int) -> dict[str, Any]:
+    """Verify one selected installed profile without starting or repairing it."""
+    core, mapping, instance = _load_profile(
+        name, owner_uid=caller_uid, verify_runtime=True, require_ready=True)
+    sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+    try:
+        runtime_manifest = _runtime_manifest(mapping["runtime"]["sha"])
+        if runtime_manifest != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("pinned profile runtime no longer matches its recorded manifest")
+        _verify_profile_virtiofs_root()
+        _verify_profile_accounts(mapping)
+        _verify_owner_ssh_artifacts(mapping, instance)
+        for role in PROFILE_UNIT_ROLES:
+            unit = getattr(instance, f"{role}_unit")
+            _verify_unit_bytes(unit, _expected_unit_text(instance, role=role))
+        expected_dropin = (
+            _expected_workspace_dropin(instance) if mapping["workspace"] is not None else None)
+        _verify_workspace_dropin(instance, expected_dropin)
+        if mapping["workspace"] is not None:
+            _require_recorded_workspace_account(mapping)
+            _verify_profile_workspace_record(instance, mapping["workspace"])
+            _check_profile_workspace_overlap(core, instance, mapping["workspace"])
+
+        disk_identity = None
+        for spec in _reset_artifact_specs(mapping, instance):
+            spec["read_only"] = True
+            info = _verify_reset_artifact(spec["path"], spec, core)
+            if spec["disk"]:
+                disk_identity = {"device": info.st_dev, "inode": info.st_ino}
+        if disk_identity is None:
+            raise Refused("ready profile mapping has no verified persistent disk")
+
+        expected_workspace_dropins = (
+            {str(instance.workspace_dropin)} if expected_dropin is not None else set())
+        unit_states = {}
+        for role in PROFILE_UNIT_ROLES:
+            unit = getattr(instance, f"{role}_unit")
+            unit_states[role] = _profile_verification_unit(
+                unit,
+                expected_dropins=(expected_workspace_dropins if role == "workspace" else set()))
+        _check_unit_jobs(_profile_unit_names(instance), action="profile verification")
+        return {
+            "schema_version": 1,
+            "name": name,
+            "owner_uid": caller_uid,
+            "runtime": {"sha": mapping["runtime"]["sha"],
+                        "manifest_sha256": runtime_manifest},
+            "units": {role: getattr(instance, f"{role}_unit")
+                      for role in PROFILE_UNIT_ROLES},
+            "services": unit_states,
+            "ports": {"ssh": instance.ssh_port, "proxy": instance.proxy_port,
+                      "metrics": instance.metrics_port},
+            "metrics_socket": str(instance.metrics_socket),
+            "metrics_user": instance.vm_user,
+            "disk": disk_identity,
+            "workspace": (None if mapping["workspace"] is None else {
+                "path": mapping["workspace"]["path"],
+                "device": mapping["workspace"]["device"],
+                "inode": mapping["workspace"]["inode"],
+                "mount_id": mapping["workspace"]["mount_id"],
+                "owner_uid": mapping["owner_uid"],
+                "owner_gid": pwd.getpwuid(mapping["owner_uid"]).pw_gid,
+            }),
+        }
+    finally:
+        os.close(sha_fd)
 
 
 def _profile_mapping_update(core, mapping: dict) -> dict:
@@ -6229,6 +6382,10 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     if operation == "remove":
         _remove_profile(name, caller_uid)
         return 0
+    if operation == "verify":
+        print(json.dumps(_verify_profile_readonly(name, caller_uid),
+                         sort_keys=True, separators=(",", ":")))
+        return 0
     if operation == "down":
         core, mapping, instance = _load_profile(
             name, owner_uid=caller_uid, verify_runtime=False,
@@ -6481,6 +6638,24 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             if profile_fd is not None:
                 os.close(profile_fd)
             os.close(catalog_fd)
+    if operation == "verify":
+        readonly_catalog_fd = _take_existing_profile_catalog_lock()
+        if readonly_catalog_fd is None:
+            raise Refused("profile catalog is absent; verification made no changes")
+        profile_fd = None
+        try:
+            profile_fd = _take_existing_profile_operation_lock(name)
+            return _owner_operation_unlocked(
+                operation, name, runtime_sha, caller_uid, workspace_path,
+                repository, unsafe_recurse, reassign,
+                catalog_lock_fd=readonly_catalog_fd,
+                maintenance_lock_fd=maintenance_lock_fd,
+                guest_command=guest_command,
+                command_timeout_seconds=command_timeout_seconds)
+        finally:
+            if profile_fd is not None:
+                os.close(profile_fd)
+            os.close(readonly_catalog_fd)
     # First install is serialized by its catalog reservation and install.lock.
     # Other profile operations share the directory-inode lifecycle lock.
     if operation in ("ssh", "tui"):
@@ -6530,7 +6705,7 @@ def _read_request(input_fd: int = 0) -> dict:
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
-            "install", "up", "down", "status", "ssh", "tui", "exec", "reset",
+            "install", "up", "down", "status", "verify", "ssh", "tui", "exec", "reset",
             "profiles-list", "profiles-show", "remove", "runtime-inventory",
             "runtime-prune-dry-run", "runtime-prune"):
         raise Refused("profile control operation is not allowlisted")
@@ -6732,7 +6907,9 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused("profile control request has an out-of-range sudo invoking UID")
         if request["operation"] in ("ssh", "tui"):
             _profile_route_event(request["operation"], "maintenance_lock_wait")
-        maintenance_fd = _take_maintenance_lock(exclusive=False)
+        maintenance_fd = (_take_readonly_maintenance_lock()
+                          if request["operation"] == "verify"
+                          else _take_maintenance_lock(exclusive=False))
         if request["operation"] in ("ssh", "tui"):
             _profile_route_event(request["operation"], "maintenance_lock_acquired")
         try:

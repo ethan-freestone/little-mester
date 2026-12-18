@@ -6151,6 +6151,26 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                          [str(root / "lab"), "vm", "profile", "tui", PROFILE.PROFILE_NAME])
         self.assertEqual(profile_check.call_args.kwargs["readiness_timeout"], 17)
 
+    def test_hosted_profile_lane_runs_and_reports_public_readonly_verify(self):
+        source = inspect.getsource(PROFILE.qualification_enrolled)
+        self.assertIn('with profile_acceptance_stage("public_profile_verify")', source)
+        self.assertIn('[str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"]', source)
+        self.assertIn("public_profile_verify", PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
+        self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
+            "public_profile_verify"], ("profile_vm_start",))
+        self.assertIn("public_profile_verify",
+                      PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES["profile_functional"])
+
+        with mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True):
+            PROFILE.record_profile_stage(
+                "profile_vm_start", "PASS", reason="VM readiness passed", duration_ms=10)
+            PROFILE.record_profile_stage(
+                "public_profile_verify", "PASS",
+                reason="public read-only verification passed", duration_ms=5)
+            rendered = PROFILE.render_profile_step_summary()
+        self.assertIn("| Public read-only profile verification | functional | PASS | 0.005s |",
+                      rendered)
+
     def test_forced_stop_restart_uses_supported_shared_timed_run_reporting_without_vm(self):
         restart = PROFILE.Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART
         source = inspect.getsource(PROFILE.qualification_enrolled)

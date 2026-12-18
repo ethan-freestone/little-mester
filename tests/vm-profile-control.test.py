@@ -1058,6 +1058,41 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         with self.assertRaisesRegex(CONTROL.Refused, "different owner"):
             CONTROL._profile_public_record(core, mapping, owner_uid + 1)
 
+    def test_verify_protocol_is_profile_bound_and_has_no_lifecycle_options(self):
+        request = self.read_request(
+            b'{"schema_version":1,"operation":"verify","name":"docs"}\n')
+        self.assertEqual(request, {
+            "operation": "verify", "name": "docs", "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False})
+        for payload in (
+                b'{"schema_version":1,"operation":"verify","name":"docs",'
+                b'"runtime_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n',
+                b'{"schema_version":1,"operation":"verify","name":"system"}\n',
+                b'{"schema_version":1,"operation":"verify","name":"docs",'
+                b'"workspace_path":"/tmp"}\n'):
+            with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
+                self.read_request(payload)
+
+    def test_profile_verification_artifact_probe_opens_disk_read_only(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=12, st_gid=13,
+                               st_nlink=1, st_dev=4, st_ino=99)
+        core = SimpleNamespace(
+            inspect_profile_overlay_fd=mock.Mock(return_value={
+                "virtual_size": 64 * 1024**3, "allocated_bytes": 4096}))
+        spec = {"key": "disk", "uid": 12, "gid": 13, "mode": 0o600,
+                "record": {"device": 4, "inode": 99,
+                           "virtual_size": 64 * 1024**3, "allocated_bytes": 4096},
+                "disk": True, "read_only": True, "base_path": "/base.qcow2"}
+        with (mock.patch.object(CONTROL.os, "open", return_value=77) as open_file,
+              mock.patch.object(CONTROL.os, "fstat", return_value=info),
+              mock.patch.object(CONTROL.os, "close")):
+            observed = CONTROL._verify_reset_artifact(
+                pathlib.Path("/profile/disk.qcow2"), spec, core)
+        self.assertIs(observed, info)
+        self.assertEqual(open_file.call_args.args[0], pathlib.Path("/profile/disk.qcow2"))
+        self.assertEqual(open_file.call_args.args[1] & os.O_ACCMODE, os.O_RDONLY)
+        core.inspect_profile_overlay_fd.assert_called_once()
     def test_profile_list_operation_emits_sorted_secret_free_catalog(self):
         owner_uid = os.getuid()
         instance = SimpleNamespace(

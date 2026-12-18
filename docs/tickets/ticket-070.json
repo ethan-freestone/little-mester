@@ -8,11 +8,11 @@
   "title": "Repository-first VM CLI, pinned profile dispatch, and safe settings UX",
   "objective": "Part of integration ticket #66 and shares a contract with #67. Provide a simple public ./lab vm interface while preserving the separation between source checkout, immutable installed runtime SHA and persistent profile. Also fix the observed installer bytecode defect and make ordinary supported OpenCode settings usable without weakening enforced policy. The shared design baseline is docs/vm-usability-integration.md; profile CLI dispatch uses the fixed helper and pinned runtime while preserving the singleton and global preparation compatibility paths. The fixed #20 singleton is transitional and mutually exclusive with profiles; the original feat/vm-approach development VM remains concurrent and untouched.",
   "created_at": "2026-11-23T23:21:29.454Z",
-  "updated_at": "2026-11-24T13:04:53.097Z",
+  "updated_at": "2026-12-18T00:56:07.229Z",
   "acceptance_criteria": [
     {
       "id": "A1",
-      "text": "A documented `./lab vm [--profile NAME]` grammar covers common bootstrap/control update, install, up, status, ssh, auth, tui, down, list/show, confirmed reset/removal and public acceptance; default profile is predictable, profile option placement is consistent, and global commands reject --profile.",
+      "text": "A documented `./lab vm [--profile NAME]` grammar covers common bootstrap/control update, install, up, status, ssh, auth, tui, down, list/show, confirmed reset/removal and public acceptance; default profile is predictable, profile option placement is consistent, and global commands reject --profile. The named/default-profile `verify` command is read-only; `accept` is separately and explicitly lifecycle-authorized, evaluates the selected profile's recorded runtime, and hosted qualification is not physical owner acceptance.",
       "status": "pending"
     },
     {
@@ -47,7 +47,7 @@
     },
     {
       "id": "A8",
-      "text": "Profile requests use only the fixed helper’s bounded versioned schema; the common signed bootstrap/control artifact is verified against the administrator-enrolled key and absent/incompatible helper diagnostics name the common bootstrap prerequisite. All post-install commands use the profile-pinned runtime, not checkout code. The helper request/TTY contract keeps interactive stdin intact and rejects arbitrary argv/path/environment, incompatible APIs and confirmation bypasses.",
+      "text": "Profile requests use only the fixed helper’s bounded versioned schema; the common signed bootstrap/control artifact is verified against the administrator-enrolled key and absent/incompatible helper diagnostics name the common bootstrap prerequisite. All post-install commands use the profile-pinned runtime, not checkout code. The helper request/TTY contract keeps interactive stdin intact and rejects arbitrary argv/path/environment, incompatible APIs and confirmation bypasses. Bootstrap diagnostics distinguish an absent common helper (directing to the public bootstrap) from noninteractive sudo authorization, helper integrity, and API incompatibility failures.",
       "status": "pending"
     }
   ],
@@ -78,12 +78,21 @@
       "Debian prerequisite adapter regression: current host-dependencies.py rejects ID=debian, so implementation must add and test explicit Debian→apt mapping with package availability/version previews, no upgrade/removal, and all existing KVM/systemd/tool capability checks. Run identical CLI/control-artifact tests on Ubuntu, Debian, Arch and CachyOS; unknown distro IDs fail closed.",
       "Common bootstrap safe-substrate regression covers missing /etc config directory/group/code-update lock: create only the exact validated group, directory and lock while holding the root-only maintenance lease, then acquire code lock before transaction marker/helper/guard installation. Retry after interruptions before the journal is idempotent; foreign/extra state refuses. Test both all-absent bootstrap and installed-unit fail-closed cases.",
       "Workspace verifier state matrix: both system-acceptance static layout verification and vm-system-install update/rollback accept a stopped unassigned singleton only with no assignment record and no workspace 20 drop-in; if assignment exists, require exact 20 bytes/path identity. Assignment/drop-in mismatch, running unassigned state for live acceptance, or partial guard sets fail. Full live owner acceptance still requires assigned workspace.",
-      "Distribution matrix supersession: all earlier two-host Ubuntu/CachyOS-only test wording is incomplete; test all four required IDs—Ubuntu, Debian, Arch and CachyOS—with common control/runtime behavior and apt/pacman limited to prerequisites."
+      "Distribution matrix supersession: all earlier two-host Ubuntu/CachyOS-only test wording is incomplete; test all four required IDs—Ubuntu, Debian, Arch and CachyOS—with common control/runtime behavior and apt/pacman limited to prerequisites.",
+      "Public bootstrap/recovery must use the authenticated release bootstrap artifact and administrator-enrolled trust source; prove repeat safety, exact transaction recovery, and noninteractive narrow owner helper authorization after bootstrap.",
+      "Public profile verify/accept integration must resolve the protected profile record, recorded runtime SHA, and workspace; verify is read-only, accept requires explicit owner/CI lifecycle authorization, evidence is private and target-bound, and hosted qualification invokes the same public commands without counting CI as physical acceptance."
     ],
     "created": [
       "tests/vm-profile-cli.test.py",
       "tests/vm-systemd.test.py",
-      "tests/vm-host-dependencies.test.py"
+      "tests/vm-host-dependencies.test.py",
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profiles_list_preserves_bounded_authorization_diagnostic",
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_verify_uses_fixed_sudo_protocol_and_prints_target_runtime",
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_accept_requires_interactive_explicit_approval",
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_acceptance_requires_runtime_bound_typed_approval_and_records_target",
+      "tests/ci-kvm-profile-diagnostics.test.py::ProfileGuestExecOpenSshTests.test_hosted_profile_lane_runs_and_reports_public_readonly_verify",
+      "tests/vm-systemd.test.py::SharedInstanceNetworkAcceptanceTests profile lifecycle, TUI, persistence and restoration checks",
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_verify_rejects_helper_response_for_another_profile_or_unit_graph (state-unavailable refusal category)"
     ],
     "cases": [
       "Owner reports install generated lib/vm/__pycache__/code-update-transaction.cpython-314.pyc inside the pinned SHA tree; immutable verification refused the tree. Owner manually removed the generated file and startup succeeded. This is a known defect to fix at source, not a supported workaround.",
@@ -106,8 +115,30 @@
       "tests/vm-systemd.test.py::SystemdPolicyTests.test_fixed_installer_requires_exact_guard_dropin_sets",
       "tests/vm-systemd.test.py::SystemdPolicyTests.test_unassigned_workspace_installer_layout_requires_no_bind_dropin",
       "tests/vm-systemd.test.py::SystemdPolicyTests.test_assigned_workspace_installer_requires_exact_dropin_bytes_and_metadata",
-      "tests/vm-systemd.test.py::SystemdPolicyTests.test_installer_verifies_unassigned_workspace_unit_is_stopped_and_unbound"
+      "tests/vm-systemd.test.py::SystemdPolicyTests.test_installer_verifies_unassigned_workspace_unit_is_stopped_and_unbound",
+      "OWNER-REPORTED Ariadne physical-host attempt (after Run #410 baseline): `./lab vm profiles list` returned `BLOCKED: profile catalog request was refused (could not read the protected profile catalog)`; `./lab vm --profile ariadne-test-1 install` reported `Host prerequisites (production): PASS`, then `BLOCKED: named profile owner command refused (could not read the protected profile catalog before install (helper refusal: sudo: a password is required))`. This establishes that the protected helper request was not authorized noninteractively at install's catalog lookup; it does not establish whether bootstrap/helper installation is absent, whether owner group membership is stale, or whether other host prerequisites are missing. No profile install/start or physical acceptance is evidenced. Keep #70 A1/A4 and #66 A4 pending.",
+      "2026-12-18 local CLI/acceptance validation: owner-acceptance 90 tests passed; vm-systemd 181 passed (1 skipped); CI profile diagnostics 161 passed (1 skipped). py_compile, bash -n lab, and ./lab vm --help passed. Full serial and hosted validation were not run/dispatched.",
+      "CLI and docs now expose profile verify/accept; verify is read-only, while accept requires an exact typed profile+runtime-SHA confirmation and reports target-bound private evidence. Hosted qualification registers public verify separately. Owner/Ariadne use remains pending and blocked by unavailable authenticated bootstrap/key-enrollment material; existing sudo password-required evidence does not prove bootstrap absence.",
+      "2026-12-18 final validation: ./scripts/validate --serial PASS on the modified working tree (source_head f72cb0e538136831006f8b227c8a1b076a3aee40); Python tests, Node/ticket tests, canonical ticket-store validation (867 audit entries, index synced, no orphans, 70 ticket ledgers), ShellCheck, Python compile/Ruff/mypy, extensionless checks, and GitHub Actions workflow validation all passed. No commit or hosted dispatch was part of this validation.",
+      "The installed mester_tickets_validate MCP tool still reports the pre-existing audit #417 privacy-redaction operation warning; the checked-in serial validator accepted all 867 entries. No historical audit entry was rewritten.",
+      "2026-12-18 final serial validation: ./scripts/validate --serial PASS on the modified working tree at source_head f72cb0e538136831006f8b227c8a1b076a3aee40 (230.558s, workers=1). All locally runnable Python suites, Node/TypeScript and ticket-engine tests, checked-in ticket-store validation, ShellCheck, Python compile/Ruff/mypy, extensionless checks, and GitHub Actions workflow validation passed. No CI was dispatched and no commit was made during validation.",
+      "The separate installed mester_tickets_validate MCP tool continues to flag historical audit #417 privacy-redaction; checked-in ticket-engine validation passed and the historical audit was not rewritten.",
+      "2026-12-18 final serial validation after transitional-state restoration regression: ./scripts/validate --serial PASS on modified working tree at source_head f72cb0e538136831006f8b227c8a1b076a3aee40 (230.552s, workers=1). All Python suites, Node/TypeScript and ticket-engine tests, canonical ticket-store validation, ShellCheck, Python compile/Ruff/mypy, extensionless checks, and GitHub Actions workflow validation passed. No CI dispatch or commit was part of validation.",
+      "Profile acceptance restoration now distinguishes the fixed helper's specific failed/transitional-unit refusal from target identity/integrity errors, settles only through the public bounded down operation, and re-verifies the selected target where possible. Regression: tests/vm-systemd.test.py::SharedInstanceNetworkAcceptanceTests.test_profile_acceptance_stops_transitional_units_before_restoring_initial_state; tests/vm-owner-acceptance.test.py verifies the helper-refusal category.",
+      "The installed mester_tickets_validate MCP tool still flags historical audit #417 privacy-redaction; the checked-in canonical ticket engine passed and historical audit was not rewritten."
     ]
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-17T22:43:14.707Z",
+      "author": "cli",
+      "body": "Run #410 adds hosted KVM evidence but does not close the named-profile owner-acceptance workflow. Source check: lab supports named-profile install/up/down/status/ssh/tui/exec/reset/remove plus profiles list/show; it has no named-profile verify/accept or auth operation. The separate ./lab vm system verify|accept and tools/vm-owner-acceptance --system-vm verify|accept commands target only the fixed singleton. Do not direct a named-profile owner to system accept or an invented --profile accept route. Track the missing supported profile owner verification/acceptance path under #70 A1/A4; preserve AC statuses. Manual smoke can use the currently supported CLI, but is not full automated/security acceptance."
+    },
+    {
+      "timestamp": "2026-12-17T22:49:54.272Z",
+      "author": "cli",
+      "body": "Additional runbook check: the source docs claim ./lab vm bootstrap [--recover] and ./lab vm control update [--recover], but the actual lab dispatcher usage and branches do not include bootstrap or control; it returns Unknown VM operation. tools/vm-owner-acceptance exposes no bootstrap mode (bootstrap/control are reserved names), and no public owner bootstrap wrapper was found. tools/vm-system-install contains a privileged low-level signed --install-profile-control --bundle ... --signature ... path, not a supported owner workflow. Do not tell the owner to run the documented but unwired commands or bypass signing. If Ariadne is already bootstrapped with the enrolled release key, the profile smoke may proceed; otherwise stop until #70 supplies/tests the signed owner-facing bootstrap/update route and syncs docs."
+    }
+  ]
 }

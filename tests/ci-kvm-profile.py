@@ -277,6 +277,8 @@ PROFILE_SUMMARY_STAGE_SPECS = {
                         Stage.PROFILE_WORKSPACE_UNIT_ONLY_START),
     "profile_vm_start": ("Production VM readiness", "functional",
                          Stage.PROFILE_VM_START_READINESS),
+    "public_profile_verify": ("Public read-only profile verification", "functional",
+                               Stage.PROFILE_VM_START_READINESS),
     "noninteractive_guest_exec": ("Noninteractive guest execution", "functional",
                                    Stage.PROFILE_FUNCTIONAL_ACCEPTANCE),
     "guest_timeout": ("Guest GNU timeout qualification", "functional",
@@ -308,6 +310,7 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "profile_install": ("profile_control_install",),
     "workspace_unit": ("profile_install",),
     "profile_vm_start": ("workspace_unit",),
+    "public_profile_verify": ("profile_vm_start",),
     "noninteractive_guest_exec": ("profile_vm_start",),
     "guest_timeout": ("profile_vm_start", "noninteractive_guest_exec"),
     "interactive_ssh": ("profile_vm_start",),
@@ -319,7 +322,8 @@ PROFILE_SUMMARY_STAGE_DEPENDENCIES = {
     "workspace_services": ("workspace_unit",),
     "proc_security": ("workspace_unit",),
     "profile_functional": (
-        "profile_vm_start", "noninteractive_guest_exec", "guest_timeout", "interactive_ssh",
+        "profile_vm_start", "public_profile_verify", "noninteractive_guest_exec",
+        "guest_timeout", "interactive_ssh",
         "interactive_tui", "workspace_coherence", "workspace_persistence",
         "peer_resource_check",
     ),
@@ -7034,6 +7038,12 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
                      stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
                      capture_diagnostics=True,
                      progress=_profile_startup_progress(instance))
+            public_verify_timer = STAGE_REPORTING.StageTimer()
+            with profile_acceptance_stage("public_profile_verify"):
+                run([str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"],
+                    timeout=60, env=env, reporter=public_verify_timer,
+                    stage=Stage.PROFILE_VM_START_READINESS, progress_interval=15,
+                    capture_diagnostics=True)
             mapping = json.loads(
                 SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
             require(mapping.get("workspace", {}).get("path") == str(workspace),

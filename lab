@@ -255,10 +255,27 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       fi
       vm_operation="${1:-}"
       [[ -n "$vm_operation" ]] || {
-        echo "Usage: ./lab vm [--profile NAME] {install|up|down|status|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
+        echo "Usage: ./lab vm [--profile NAME] {install|up|down|status|verify|accept|ssh|tui|exec|reset|remove|profiles|installations|prune|system|prepare-dependencies} [OPTIONS]" >&2
         exit 2
       }
       shift
+      if [[ "$vm_operation" == "-h" || "$vm_operation" == "--help" ]]; then
+        cat <<'VM_HELP'
+Usage:
+  ./lab vm [--profile NAME] {install|up|down|status|verify|accept|ssh|tui|exec|reset|remove}
+  ./lab vm [--profile NAME] up [--dir PATH] [--unsafe-recurse] [--reassign]
+  ./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
+  ./lab vm profiles {list|show NAME}
+  ./lab vm installations | prune [--dry-run]
+  ./lab vm system {up|down|status|ssh|auth|tui|verify|accept}
+  ./lab vm prepare-dependencies [production|acceptance|system-install]
+
+The profile selector defaults to "default". verify is read-only; accept
+requires an interactive typed owner confirmation and may start/stop/restart
+the selected profile. Successful acceptance leaves it running.
+VM_HELP
+        exit 0
+      fi
       if [[ "$vm_operation" == "prepare-dependencies" ]]; then
         [[ "$vm_profile_explicit" == 0 ]] || { echo "--profile is not valid with prepare-dependencies" >&2; exit 2; }
         scope="${1:-production}"
@@ -317,12 +334,12 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         elif [[ "$profile_operation" == exec ]]; then
           parse_vm_guest_exec "${@:3}" || exit 2
         elif [[ $# -ne 2 ]]; then
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|verify|accept|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
           exit 2
         fi
-        [[ "$profile_operation" =~ ^(install|up|down|status|ssh|tui|exec|reset|remove)$ && \
+        [[ "$profile_operation" =~ ^(install|up|down|status|verify|accept|ssh|tui|exec|reset|remove)$ && \
            "$profile_name" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
-          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
+          echo "Usage: ./lab vm profile install NAME [--prefix PATH] | {up|down|status|verify|accept|ssh|tui|reset|remove} NAME | exec NAME [--timeout SECONDS] -- COMMAND [ARG ...]" >&2
           exit 2
         }
         if [[ "$profile_operation" == install || "$profile_operation" == up || \
@@ -381,7 +398,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm "$vm_operation" \
           --sha "$vm_sha" --repo "$LAB_DIR" "$@"
       fi
-      if [[ "$vm_operation" =~ ^(install|up|down|status|ssh|tui|exec|reset|remove)$ ]]; then
+      if [[ "$vm_operation" =~ ^(install|up|down|status|verify|accept|ssh|tui|exec|reset|remove)$ ]]; then
         profile_dir=""
         profile_unsafe_recurse=0
         profile_reassign=0
@@ -665,7 +682,11 @@ HELPTEXT
       echo "  ./lab [flags] shell <path-to-workspace>"
       echo "  ./lab exec <path-to-workspace> '<command>'"
       echo "  ./lab setup | build | pull | stop | bench [--json] [-n N]"
-      echo "  ./lab vm {up|down|status|ssh|auth|tui|verify|accept|prepare-dependencies}"
+      echo "  ./lab vm --help"
+      echo "  ./lab vm [--profile NAME] {install|up|down|status|verify|accept|ssh|tui|exec|reset|remove}"
+      echo "  ./lab vm profiles {list|show NAME} | installations | prune [--dry-run]"
+      echo "  ./lab vm system {up|down|status|ssh|auth|tui|verify|accept}"
+      echo "  ./lab vm prepare-dependencies [production|acceptance|system-install]"
       echo "  ./lab restart-llama [--cache] | tune [--analyse] | ai-analyze [OPTIONS]"
       echo
       echo "Flags (before path):"

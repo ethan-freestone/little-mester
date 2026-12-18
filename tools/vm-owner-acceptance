@@ -249,6 +249,14 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
 PROFILE_CONTROL_ENTRY = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 
 
+def bounded_helper_diagnostic(stderr: bytes) -> str:
+    """Keep fixed-helper refusal output readable and bounded for owner diagnostics."""
+    detail = stderr.decode("utf-8", errors="replace")
+    detail = "".join(character if 0x20 <= ord(character) < 0x7f else " "
+                      for character in detail)
+    return " ".join(detail.split())[:512]
+
+
 def _installed_profile_pin(name: str) -> str | None:
     """Resolve an existing profile's SHA from the fixed helper, never checkout state."""
     request = {"schema_version": 1, "operation": "profiles-list"}
@@ -257,10 +265,7 @@ def _installed_profile_pin(name: str) -> str | None:
         [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), check=False)
     if result.returncode:
-        detail = result.stderr.decode("utf-8", errors="replace")
-        detail = "".join(character if 0x20 <= ord(character) < 0x7f else " "
-                          for character in detail)
-        detail = " ".join(detail.split())[:512]
+        detail = bounded_helper_diagnostic(result.stderr)
         message = "could not read the protected profile catalog before install"
         if detail:
             message += f" (helper refusal: {detail})"
@@ -432,6 +437,113 @@ def _relay_profile_exec_stdin(process: subprocess.Popen, input_fd: int, *,
         _close_profile_exec_stdin(process)
 
 
+def profile_verification_target(name: str) -> dict:
+    """Obtain and validate the selected profile's read-only fixed-helper evidence."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+        raise GateError("BLOCKED", "profile name is outside the fixed grammar")
+    payload = (json.dumps({"schema_version": 1, "operation": "verify", "name": name},
+                          sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    try:
+        result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=payload,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=clean_env(), timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GateError("BLOCKED", "protected profile verification could not be completed") from error
+    if result.returncode:
+        detail = bounded_helper_diagnostic(result.stderr)
+        message = "protected profile verification was refused"
+        if detail:
+            message += f" (helper refusal: {detail})"
+        category = ("profile_state_unavailable"
+                    if detail.startswith("REFUSED: profile unit is failed or transitioning (")
+                    else None)
+        raise GateError("BLOCKED", message, category=category)
+    try:
+        target = json.loads(result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "protected profile verification response is malformed") from error
+    if (not isinstance(target, dict)
+            or set(target) != {"schema_version", "name", "owner_uid", "runtime", "units",
+                               "services", "ports", "metrics_socket", "metrics_user",
+                               "disk", "workspace"}
+            or type(target.get("schema_version")) is not int
+            or target["schema_version"] != 1
+            or target.get("name") != name
+            or type(target.get("owner_uid")) is not int
+            or target["owner_uid"] != os.getuid()):
+        raise GateError("BLOCKED", "protected profile verification identity is invalid")
+    runtime = target["runtime"]
+    if (not isinstance(runtime, dict)
+            or set(runtime) != {"sha", "manifest_sha256"}
+            or not SHA_RE.fullmatch(runtime.get("sha", ""))
+            or not re.fullmatch(r"[0-9a-f]{64}", runtime.get("manifest_sha256", ""))):
+        raise GateError("BLOCKED", "protected profile runtime identity is invalid")
+    roles = ("vm", "proxy", "workspace", "metrics")
+    units = target["units"]
+    services = target["services"]
+    if not isinstance(units, dict) or set(units) != set(roles):
+        raise GateError("BLOCKED", "protected profile unit identity is invalid")
+    expected_service_fields = {
+        "LoadState", "ActiveState", "MainPID", "Result", "FragmentPath",
+        "DropInPaths", "NeedDaemonReload", "ControlGroup",
+    }
+    if not isinstance(services, dict) or set(services) != set(roles):
+        raise GateError("BLOCKED", "protected profile service evidence is invalid")
+    vm_unit = units["vm"]
+    base_match = (re.fullmatch(r"(little-mester-vm-profile-[0-9a-f]{12})\.service", vm_unit)
+                  if isinstance(vm_unit, str) else None)
+    if (base_match is None or units != {
+            "vm": base_match.group(1) + ".service",
+            "proxy": base_match.group(1) + "-proxy.service",
+            "workspace": base_match.group(1) + "-workspace.service",
+            "metrics": base_match.group(1) + "-metrics.service"}):
+        raise GateError("BLOCKED", "protected profile unit names are invalid")
+    for role in roles:
+        service = services[role]
+        if (not isinstance(service, dict) or set(service) != expected_service_fields
+                or service.get("LoadState") != "loaded"
+                or service.get("ActiveState") not in ("active", "inactive")
+                or not isinstance(service.get("MainPID"), str)
+                or not service["MainPID"].isdigit()
+                or not isinstance(service.get("Result"), str)
+                or not isinstance(service.get("FragmentPath"), str)
+                or not isinstance(service.get("DropInPaths"), str)
+                or service.get("NeedDaemonReload") != "no"
+                or not isinstance(service.get("ControlGroup"), str)):
+            raise GateError("BLOCKED", "protected profile service state is invalid")
+    if len(set(units.values())) != len(roles):
+        raise GateError("BLOCKED", "protected profile unit identities collide")
+    ports = target["ports"]
+    if (not isinstance(ports, dict) or set(ports) != {"ssh", "proxy", "metrics"}
+            or any(type(ports[key]) is not int for key in ports)
+            or not 22223 <= ports["ssh"] <= 23220
+            or (ports["ssh"] - 22223) % 3
+            or ports["proxy"] != ports["ssh"] + 1
+            or ports["metrics"] != ports["ssh"] + 2):
+        raise GateError("BLOCKED", "protected profile port identity is invalid")
+    if (target["metrics_socket"] !=
+            f"/run/little-mester-vm-profiles/{name}/vm/metrics.sock"
+            or not isinstance(target["metrics_user"], str)
+            or re.fullmatch(r"lmv-[0-9a-f]{12}", target["metrics_user"]) is None):
+        raise GateError("BLOCKED", "protected profile metrics identity is invalid")
+    disk = target["disk"]
+    if (not isinstance(disk, dict) or set(disk) != {"device", "inode"}
+            or any(type(disk[key]) is not int or disk[key] <= 0 for key in disk)):
+        raise GateError("BLOCKED", "protected profile disk identity is invalid")
+    workspace = target["workspace"]
+    if workspace is not None:
+        if (not isinstance(workspace, dict)
+                or set(workspace) != {"path", "device", "inode", "mount_id",
+                                      "owner_uid", "owner_gid"}
+                or not isinstance(workspace.get("path"), str)
+                or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
+                or any(type(workspace[key]) is not int or workspace[key] <= 0
+                       for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
+                or workspace["owner_uid"] != target["owner_uid"]):
+            raise GateError("BLOCKED", "protected profile workspace identity is invalid")
+    return target
+
+
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
@@ -445,6 +557,19 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                 "prepare-dependencies"}
     if name in reserved:
         raise GateError("BLOCKED", "profile name is reserved")
+    if operation == "verify":
+        target = profile_verification_target(name)
+        services = target["services"]
+        print(f"Profile {name} verification: PASS")
+        print(f"Runtime: {target['runtime']['sha']}")
+        print(f"VM: {services['vm']['ActiveState']}; proxy: {services['proxy']['ActiveState']}; "
+              f"workspace: {services['workspace']['ActiveState']}; "
+              f"metrics: {services['metrics']['ActiveState']}")
+        print("Workspace assignment: "
+              + ("verified" if target["workspace"] is not None else "unassigned"))
+        return 0
+    if operation == "accept":
+        return owner_profile_accept(name)
     if operation == "install":
         if repository is None or sha is None:
             raise GateError("BLOCKED", "profile install requires a pinned candidate repository and SHA")
@@ -587,6 +712,188 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
     return result.returncode
 
 
+def load_profile_acceptance_module(target: dict):
+    """Load the acceptance engine only from the verified selected runtime SHA."""
+    sha = target["runtime"]["sha"]
+    root = INSTALL_PARENT / sha
+    try:
+        check_directory_chain(root, final_uid=0, final_mode=0o755)
+        manifest_path = root / "manifest.json"
+        manifest_info = os.lstat(manifest_path)
+        manifest_bytes = manifest_path.read_bytes()
+        if (not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_uid != 0
+                or manifest_info.st_gid != 0 or stat.S_IMODE(manifest_info.st_mode) != 0o444
+                or manifest_info.st_nlink != 1
+                or hashlib.sha256(manifest_bytes).hexdigest()
+                != target["runtime"]["manifest_sha256"]):
+            raise GateError("BLOCKED", "selected profile runtime manifest changed after verification")
+        manifest = json.loads(manifest_bytes)
+        if (not isinstance(manifest, dict) or manifest.get("commit_sha") != sha
+                or not isinstance(manifest.get("files"), list)):
+            raise GateError("BLOCKED", "selected profile runtime manifest is malformed")
+        row = next((item for item in manifest["files"]
+                    if isinstance(item, dict)
+                    and item.get("path") == "lib/vm/system-acceptance.py"), None)
+        if (not isinstance(row, dict) or set(row) != {"path", "git_mode", "sha256"}
+                or row.get("git_mode") != "100644"
+                or not re.fullmatch(r"[0-9a-f]{64}", row.get("sha256", ""))):
+            raise GateError("BLOCKED", "selected profile runtime lacks the shared acceptance engine")
+        module_path = root / "lib/vm/system-acceptance.py"
+        info = os.lstat(module_path)
+        source = module_path.read_bytes()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                or hashlib.sha256(source).hexdigest() != row["sha256"]):
+            raise GateError("BLOCKED", "selected profile acceptance engine failed its manifest check")
+    except GateError:
+        raise
+    except (OSError, ValueError, UnicodeDecodeError) as error:
+        raise GateError("BLOCKED", "selected profile acceptance runtime is unavailable") from error
+    spec = importlib.util.spec_from_file_location(
+        f"profile_system_acceptance_{sha}", module_path)
+    if spec is None or spec.loader is None:
+        raise GateError("BLOCKED", "selected profile acceptance engine could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
+    finally:
+        sys.dont_write_bytecode = previous
+    if not callable(getattr(module, "accept_profile", None)):
+        raise GateError("BLOCKED", "selected profile runtime does not support owner acceptance")
+    return module
+
+
+def owner_profile_accept(name: str) -> int:
+    """Run target-bound, explicitly authorized acceptance through shared primitives."""
+    target = profile_verification_target(name)
+    if target["workspace"] is None:
+        raise GateError("BLOCKED", "profile acceptance requires an assigned workspace; use --dir with up")
+    runtime_sha = target["runtime"]["sha"]
+    if not sys.stdin.isatty():
+        raise GateError("BLOCKED", "profile lifecycle acceptance requires an interactive typed approval")
+    print(f"Acceptance may start, stop, and restart profile {name}; success leaves it running.")
+    print(f"Selected immutable runtime: {runtime_sha}")
+    try:
+        confirmation = input(f"Type ACCEPT PROFILE {name} {runtime_sha}: ")
+    except EOFError as error:
+        raise GateError("BLOCKED", "owner approval input ended before confirmation") from error
+    if confirmation != f"ACCEPT PROFILE {name} {runtime_sha}":
+        raise GateError("BLOCKED", "owner declined named-profile lifecycle acceptance")
+
+    try:
+        load_host_dependencies().ensure("acceptance")
+        tui_env = clean_env()
+        if subprocess.run(["/usr/bin/infocmp", "-1", "xterm-256color"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env=tui_env, check=False).returncode:
+            raise GateError("BLOCKED", "xterm-256color terminal capability is unavailable")
+        tui_env.update({"TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"})
+        acceptance = load_profile_acceptance_module(target)
+        report_dir = new_report_dir()
+        report = {
+            "version": 1,
+            "candidate_sha": runtime_sha,
+            "mode": "profile_owner_accept",
+            "attempt_id": report_dir.name,
+            "status": "IN_PROGRESS",
+            "profile": {"name": name, "runtime_sha": runtime_sha,
+                        "runtime_manifest_sha256": target["runtime"]["manifest_sha256"],
+                        "owner_uid": target["owner_uid"],
+                        "disk_identity": target["disk"],
+                        "workspace_identity": {
+                            key: target["workspace"][key]
+                            for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid")}},
+            "authorization": {"owner_typed_confirmation": True},
+            "gates": {gate: "NOT_RUN" for gate in (
+                "profile_verification", "preflight", "proxy_private_target_policy",
+                "guest_readiness_ssh",
+                "network_boundaries", "host_metrics_transport",
+                "workspace_immediate_coherence", "persistence_fixture",
+                "direct_egress_blocked", "opencode_tui", "same_disk_persistence",
+                "final_profile_state")},
+            "evidence": {"report": str(report_dir / "report.json")},
+            "notes": [],
+        }
+        save_report(report_dir, report)
+    except Exception as error:
+        print(f"BLOCKED: profile acceptance preflight failed ({type(error).__name__})",
+              file=sys.stderr)
+        return 3
+
+    current_gate = "profile_verification"
+
+    def record_gate(gate: str, **evidence) -> None:
+        nonlocal current_gate
+        if gate in report["gates"]:
+            report["gates"][gate] = "PASS"
+            names = list(report["gates"])
+            index = names.index(gate)
+            current_gate = names[index + 1] if index + 1 < len(names) else gate
+        report["evidence"].update(evidence)
+        _checkpoint(report_dir, report)
+
+    def lifecycle(operation: str) -> None:
+        status = owner_profile(operation, name)
+        if status:
+            raise GateError("FAIL", f"public profile {operation} returned nonzero")
+
+    def guest_exec(command: str, *, timeout: int, operation: str) -> int:
+        return owner_profile(
+            "exec", name, guest_command=["/bin/bash", "-lc", command],
+            command_timeout_seconds=timeout)
+
+    def verify_target() -> dict:
+        try:
+            return profile_verification_target(name)
+        except GateError as error:
+            if error.category == "profile_state_unavailable":
+                raise acceptance.ProfileStateUnavailable(error.message) from error
+            raise
+
+    try:
+        acceptance.accept_profile(
+            target, verify_target=verify_target, lifecycle=lifecycle,
+            guest_exec=guest_exec,
+            tui_argv=[str(ROOT / "lab"), "vm", "--profile", name, "tui"],
+            tui_env=tui_env,
+            progress=record_gate)
+        if not all(value == "PASS" for value in report["gates"].values()):
+            raise GateError("FAIL", "profile acceptance completed without every evidence gate")
+        report["status"] = "PASS"
+        _checkpoint(report_dir, report)
+        print_report(report)
+        return 0
+    except KeyboardInterrupt:
+        status, message = "BLOCKED", "interrupted; initial profile lifecycle state was restored when possible"
+    except GateError as error:
+        status, message = error.status, error.message
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        status = "FAIL"
+        message = (str(error) if getattr(error, "safe_report_message", False)
+                   else f"profile acceptance failed ({type(error).__name__})")
+    except Exception as error:
+        status, message = "FAIL", f"profile acceptance failed ({type(error).__name__})"
+    report["status"] = status
+    if report["gates"].get(current_gate) == "NOT_RUN":
+        report["gates"][current_gate] = status
+    report["notes"].append(message[:1600])
+    try:
+        _checkpoint(report_dir, report)
+    except OSError as error:
+        print(f"FAIL: profile acceptance report persistence failed ({type(error).__name__})",
+              file=sys.stderr)
+        return 3 if status == "BLOCKED" else 1
+    print_report(report)
+    print(f"{status}: {message}", file=sys.stderr)
+    return 3 if status == "BLOCKED" else 1
+
+
 def owner_profiles(operation: str, name: str | None = None) -> int:
     if operation not in ("list", "show") or (operation == "show") != (name is not None):
         raise GateError("BLOCKED", "invalid named-profile catalog operation")
@@ -601,7 +908,11 @@ def owner_profiles(operation: str, name: str | None = None) -> int:
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=clean_env(), check=False)
     if result.returncode:
-        raise GateError("BLOCKED", "could not read the protected profile catalog")
+        detail = bounded_helper_diagnostic(result.stderr)
+        message = "could not read the protected profile catalog"
+        if detail:
+            message += f" (helper refusal: {detail})"
+        raise GateError("BLOCKED", message)
     try:
         response = json.loads(result.stdout)
     except (ValueError, UnicodeDecodeError) as error:
@@ -2956,7 +3267,11 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
 
 
 def print_report(data: dict) -> None:
-    print(f"Candidate: {data['candidate_sha']}")
+    if data["mode"] == "profile_owner_accept":
+        print(f"Profile runtime: {data['candidate_sha']}")
+        print(f"Profile: {data['profile']['name']}")
+    else:
+        print(f"Candidate: {data['candidate_sha']}")
     print(f"Report: {data['evidence']['report']}")
     for name, status in data["gates"].items():
         print(f"{name}: {status}")
@@ -3018,7 +3333,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
                                                 "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "ssh", "tui", "exec", "reset", "remove"),
+    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "verify", "accept", "ssh", "tui", "exec", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profiles-operation", choices=("list", "show"),
