@@ -4200,34 +4200,108 @@ def _require_profile_units_stopped(instance) -> None:
     _assert_profile_ports_unbound(instance)
 
 
+PROFILE_RESET_ARTIFACT_MODES = {
+    "disk": 0o600,
+    "seed": 0o600,
+    "host-private": 0o600,
+    "host-public": 0o644,
+    "client-private": 0o600,
+    "client-public": 0o644,
+    "known-hosts": 0o600,
+}
+PROFILE_RESET_DIGEST_ARTIFACTS = frozenset(
+    ("seed", "host-public", "client-public", "known-hosts"))
+
+
+def _validate_reset_artifact_spec(spec: dict) -> None:
+    if type(spec) is not dict:
+        raise Refused("profile reset artifact specification is malformed")
+    key = spec.get("key")
+    if not isinstance(key, str) or key not in PROFILE_RESET_ARTIFACT_MODES:
+        raise Refused("profile reset artifact specification has an unknown key")
+    if (type(spec.get("disk")) is not bool or spec["disk"] != (key == "disk")
+            or not isinstance(spec.get("path"), pathlib.Path)
+            or type(spec.get("uid")) is not int or spec["uid"] < 0
+            or type(spec.get("gid")) is not int or spec["gid"] < 0
+            or type(spec.get("mode")) is not int
+            or spec["mode"] != PROFILE_RESET_ARTIFACT_MODES[key]):
+        raise Refused(f"profile reset artifact specification is invalid: {key}")
+    record = spec.get("record")
+    if type(record) is not dict:
+        raise Refused(f"profile reset artifact record is malformed: {key}")
+    if key == "disk":
+        expected_fields = {"device", "inode", "virtual_size", "allocated_bytes"}
+        if ("base_path" not in spec
+                or not isinstance(spec["base_path"], (str, pathlib.Path))
+                or not pathlib.Path(spec["base_path"]).is_absolute()):
+            raise Refused("profile reset disk base specification is malformed")
+    elif key in PROFILE_RESET_DIGEST_ARTIFACTS:
+        expected_fields = {"device", "inode", "sha256"}
+    else:
+        expected_fields = {"device", "inode"}
+    if set(record) != expected_fields:
+        raise Refused(f"profile reset artifact record has an invalid shape: {key}")
+    if (type(record.get("device")) is not int or record["device"] < 0
+            or type(record.get("inode")) is not int or record["inode"] <= 0):
+        raise Refused(f"profile reset artifact identity is malformed: {key}")
+    if key == "disk":
+        overlay_size = _core().PROFILE_OVERLAY_SIZE
+        if (type(record.get("virtual_size")) is not int
+                or record["virtual_size"] != overlay_size
+                or type(record.get("allocated_bytes")) is not int
+                or not 1 <= record["allocated_bytes"] < overlay_size):
+            raise Refused("profile reset disk geometry record is malformed")
+    elif key in PROFILE_RESET_DIGEST_ARTIFACTS:
+        if (not isinstance(record.get("sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None):
+            raise Refused(f"profile reset artifact digest is malformed: {key}")
+    if ("read_only" in spec and type(spec["read_only"]) is not bool):
+        raise Refused(f"profile reset artifact access mode is malformed: {key}")
+
+
+def _validate_reset_artifact_specs(specs: list[dict]) -> list[dict]:
+    if type(specs) is not list or len(specs) != len(PROFILE_RESET_ARTIFACT_MODES):
+        raise Refused("profile reset artifact inventory is incomplete")
+    keys = []
+    for spec in specs:
+        _validate_reset_artifact_spec(spec)
+        keys.append(spec["key"])
+    if len(set(keys)) != len(keys) or set(keys) != set(PROFILE_RESET_ARTIFACT_MODES):
+        raise Refused("profile reset artifact inventory is duplicated or incomplete")
+    return specs
+
+
 def _reset_artifact_specs(mapping: dict, instance) -> list[dict]:
     artifacts = mapping["provisioning"]["artifacts"]
     owner = pwd.getpwuid(mapping["owner_uid"])
     vm_uid, vm_gid = instance.vm_uid, instance.vm_gid
-    return [
+    specs = [
         {"key": "disk", "path": instance.disk, "uid": vm_uid, "gid": vm_gid,
          "mode": 0o600, "record": artifacts["disk"], "disk": True,
          "base_path": str(instance.base_path)},
         {"key": "seed", "path": instance.seed, "uid": vm_uid, "gid": vm_gid,
-         "mode": 0o600, "record": artifacts["seed"]},
+         "mode": 0o600, "record": artifacts["seed"], "disk": False},
         {"key": "host-private", "path": instance.host_key, "uid": vm_uid, "gid": vm_gid,
-         "mode": 0o600, "record": artifacts["host_private"]},
+         "mode": 0o600, "record": artifacts["host_private"], "disk": False},
         {"key": "host-public", "path": pathlib.Path(str(instance.host_key) + ".pub"),
-         "uid": vm_uid, "gid": vm_gid, "mode": 0o644, "record": artifacts["host_public"]},
+         "uid": vm_uid, "gid": vm_gid, "mode": 0o644, "record": artifacts["host_public"],
+         "disk": False},
         {"key": "client-private", "path": instance.control_key,
          "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
-         "record": artifacts["client_private"]},
+         "record": artifacts["client_private"], "disk": False},
         {"key": "client-public", "path": pathlib.Path(str(instance.control_key) + ".pub"),
          "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o644,
-         "record": artifacts["client_public"]},
+         "record": artifacts["client_public"], "disk": False},
         {"key": "known-hosts", "path": instance.known_hosts,
          "uid": mapping["owner_uid"], "gid": owner.pw_gid, "mode": 0o600,
-         "record": artifacts["known_hosts"]},
+         "record": artifacts["known_hosts"], "disk": False},
     ]
+    return _validate_reset_artifact_specs(specs)
 
 
 def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_result:
-    flags = os.O_RDWR if spec.get("disk") and not spec.get("read_only") else os.O_RDONLY
+    _validate_reset_artifact_spec(spec)
+    flags = os.O_RDWR if spec["disk"] and not spec.get("read_only", False) else os.O_RDONLY
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
@@ -4240,7 +4314,7 @@ def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_resu
                 or info.st_nlink != 1 or (info.st_dev, info.st_ino)
                 != (record["device"], record["inode"])):
             raise Refused(f"profile reset artifact identity changed: {spec['key']}")
-        if spec.get("disk"):
+        if spec["disk"]:
             try:
                 observed = core.inspect_profile_overlay_fd(
                     fd, expected_base=str(spec["base_path"]),

@@ -53,6 +53,7 @@ SYSTEM_WORKSPACE = load(
     "test_profile_control_system_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
 CI_PROFILE = load("test_ci_kvm_profile", ROOT / "tests/ci-kvm-profile.py")
+OWNER_ACCEPTANCE = load("test_vm_owner_acceptance", ROOT / "tools/vm-owner-acceptance")
 
 
 def valid_unprovisioned_profile_mapping(name: str, owner_uid: int,
@@ -3574,10 +3575,12 @@ class ProfileResetTests(unittest.TestCase):
                 path.write_bytes(content)
                 path.chmod(0o600)
                 info = path.stat()
+                record = {"device": info.st_dev, "inode": info.st_ino}
+                if key != "client-private":
+                    record["sha256"] = hashlib.sha256(content).hexdigest()
                 specs.append({
                     "key": key, "path": path, "uid": uid, "gid": gid, "mode": 0o600,
-                    "record": {"device": info.st_dev, "inode": info.st_ino,
-                               "sha256": hashlib.sha256(content).hexdigest()},
+                    "record": record, "disk": False,
                 })
             # Simulate power loss after the first rename but before its `moved-*` journal write.
             (vm_dir / "seed.iso").rename(stage / "seed")
@@ -3625,6 +3628,7 @@ class ProfileResetTests(unittest.TestCase):
             generation = "22222222-2222-4222-8222-222222222222"
             spec = {
                 "key": "seed", "path": vm_dir / "seed.iso", "uid": uid, "gid": gid,
+                "disk": False,
                 "mode": 0o600,
                 "record": {"device": info.st_dev, "inode": info.st_ino,
                            "sha256": hashlib.sha256(b"new-seed").hexdigest()},
@@ -3670,6 +3674,7 @@ class ProfileResetTests(unittest.TestCase):
             info = source.stat()
             spec = {
                 "key": "seed", "path": source, "uid": uid, "gid": gid, "mode": 0o600,
+                "disk": False,
                 "record": {"device": info.st_dev, "inode": info.st_ino,
                            "sha256": hashlib.sha256(b"approved").hexdigest()},
             }
@@ -4025,7 +4030,7 @@ class ProfileRemovalTests(unittest.TestCase):
             source.write_bytes(b"seed")
             source.chmod(0o600)
             info = source.stat()
-            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid, "disk": False,
                     "mode": 0o600, "record": {
                         "device": info.st_dev, "inode": info.st_ino,
                         "sha256": hashlib.sha256(b"seed").hexdigest()}}
@@ -4068,7 +4073,7 @@ class ProfileRemovalTests(unittest.TestCase):
             staged.write_bytes(b"foreign")
             staged.chmod(0o600)
             info = source.stat()
-            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid,
+            spec = {"key": "seed", "path": source, "uid": uid, "gid": gid, "disk": False,
                     "mode": 0o600, "record": {
                         "device": info.st_dev, "inode": info.st_ino,
                         "sha256": hashlib.sha256(b"approved").hexdigest()}}
@@ -4375,6 +4380,7 @@ class FixedOverlayInspectorTests(unittest.TestCase):
     def test_readonly_profile_verification_uses_real_inspector_and_accepts_disk_growth(self):
         core = CONTROL._core()
         owner_uid = os.getuid()
+        owner_gid = pwd.getpwuid(owner_uid).pw_gid
         with tempfile.TemporaryDirectory(prefix="profile-readonly-verify-") as temporary:
             root = pathlib.Path(temporary)
             base = root / "approved-base.qcow2"
@@ -4391,30 +4397,95 @@ class FixedOverlayInspectorTests(unittest.TestCase):
             finally:
                 os.close(disk_fd)
 
-            record = {
+            disk_record = {
                 "device": grown_info.st_dev,
                 "inode": grown_info.st_ino,
                 "virtual_size": core.PROFILE_OVERLAY_SIZE,
                 "allocated_bytes": initial_allocation,
             }
-            spec = {
-                "key": "disk", "path": disk, "uid": owner_uid, "gid": os.getgid(),
-                "mode": 0o600, "record": record, "disk": True,
-                "base_path": str(base),
+            artifact_paths = {
+                "seed": root / "seed.img",
+                "host_private": root / "host_key",
+                "host_public": root / "host_key.pub",
+                "client_private": root / "control_key",
+                "client_public": root / "control_key.pub",
+                "known_hosts": root / "known_hosts",
             }
+            artifact_contents = {
+                "seed": b"seed artifact fixture\n",
+                "host_private": b"host private key fixture\n",
+                "host_public": b"ssh-ed25519 AAAAhost fixture\n",
+                "client_private": b"client private key fixture\n",
+                "client_public": b"ssh-ed25519 AAAAclient fixture\n",
+                "known_hosts": b"[127.0.0.1]:22223 ssh-ed25519 AAAAhost fixture\n",
+            }
+            artifact_modes = {
+                "seed": 0o600, "host_private": 0o600, "host_public": 0o644,
+                "client_private": 0o600, "client_public": 0o644, "known_hosts": 0o600,
+            }
+            artifacts = {"disk": disk_record}
+            for key, path in artifact_paths.items():
+                path.write_bytes(artifact_contents[key])
+                path.chmod(artifact_modes[key])
+                artifacts[key] = CONTROL._file_record(
+                    path, uid=owner_uid, gid=owner_gid, mode=artifact_modes[key],
+                    digest=key not in ("host_private", "client_private"))
+
             mapping = {
                 "owner_uid": owner_uid,
                 "runtime": {"sha": "a" * 40, "manifest_sha256": "b" * 64},
                 "workspace": None,
+                "provisioning": {"artifacts": artifacts},
             }
+            profile_prefix = "little-mester-vm-profile-" + "a" * 12
             instance = SimpleNamespace(
-                vm_unit="profile-vm.service", proxy_unit="profile-proxy.service",
-                workspace_unit="profile-workspace.service", metrics_unit="profile-metrics.service",
-                base_path=base, vm_user="lmv-test", ssh_port=22223,
+                vm_unit=profile_prefix + ".service",
+                proxy_unit=profile_prefix + "-proxy.service",
+                workspace_unit=profile_prefix + "-workspace.service",
+                metrics_unit=profile_prefix + "-metrics.service",
+                disk=disk, seed=artifact_paths["seed"],
+                host_key=artifact_paths["host_private"],
+                control_key=artifact_paths["client_private"],
+                known_hosts=artifact_paths["known_hosts"],
+                vm_uid=owner_uid, vm_gid=owner_gid,
+                base_path=base, vm_user="lmv-" + "a" * 12, ssh_port=22223,
                 proxy_port=22224, metrics_port=22225,
-                metrics_socket=root / "metrics.sock")
+                metrics_socket=pathlib.Path(
+                    "/run/little-mester-vm-profiles/docs/vm/metrics.sock"))
+            generated_specs = CONTROL._reset_artifact_specs(mapping, instance)
+            self.assertEqual({spec["key"] for spec in generated_specs},
+                             set(CONTROL.PROFILE_RESET_ARTIFACT_MODES))
+            self.assertEqual([spec["disk"] for spec in generated_specs],
+                             [True, False, False, False, False, False, False])
+
+            with self.assertRaisesRegex(CONTROL.Refused, "incomplete"):
+                CONTROL._validate_reset_artifact_specs(generated_specs[:-1])
+            with self.assertRaisesRegex(CONTROL.Refused, "duplicated or incomplete"):
+                CONTROL._validate_reset_artifact_specs(
+                    [*generated_specs[:-1], generated_specs[0]])
+            malformed_disk = {key: value for key, value in generated_specs[0].items()
+                              if key != "disk"}
+            with self.assertRaisesRegex(CONTROL.Refused, "specification is invalid"):
+                CONTROL._verify_reset_artifact(disk, malformed_disk, core)
+            inconsistent_disk = {**generated_specs[0], "disk": False}
+            with self.assertRaisesRegex(CONTROL.Refused, "specification is invalid"):
+                CONTROL._verify_reset_artifact(disk, inconsistent_disk, core)
+            for field, value in (
+                    ("virtual_size", core.PROFILE_OVERLAY_SIZE - 1),
+                    ("allocated_bytes", 0),
+                    ("allocated_bytes", core.PROFILE_OVERLAY_SIZE)):
+                malformed_geometry = {
+                    **generated_specs[0],
+                    "record": {**generated_specs[0]["record"], field: value},
+                }
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                        CONTROL.Refused, "disk geometry record is malformed"):
+                    CONTROL._validate_reset_artifact_spec(malformed_geometry)
+
             real_inspect = core.inspect_profile_overlay_fd
             inspected_modes = []
+            verified_artifacts = []
+            real_verify_artifact = CONTROL._verify_reset_artifact
 
             def open_sha_lock(*_args, **_kwargs):
                 return os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
@@ -4423,11 +4494,26 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 inspected_modes.append(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
                 return real_inspect(fd, **kwargs)
 
+            def verify_artifact(path, spec, core_module):
+                verified_artifacts.append(spec["key"])
+                return real_verify_artifact(path, spec, core_module)
+
             service_evidence = {
                 "LoadState": "loaded", "ActiveState": "active", "MainPID": "1234",
                 "Result": "success", "FragmentPath": "/etc/systemd/system/profile.service",
                 "DropInPaths": "", "NeedDaemonReload": "no", "ControlGroup": "/system.slice/profile",
             }
+
+            def helper_run(argv, **kwargs):
+                self.assertEqual(argv, [OWNER_ACCEPTANCE.SUDO, "-n",
+                                        str(OWNER_ACCEPTANCE.PROFILE_CONTROL_ENTRY)])
+                self.assertEqual(json.loads(kwargs["input"]), {
+                    "schema_version": 1, "operation": "verify", "name": "docs"})
+                response = CONTROL._verify_profile_readonly("docs", owner_uid)
+                return subprocess.CompletedProcess(argv, 0,
+                                                   json.dumps(response).encode("ascii"), b"")
+
+            output = io.StringIO()
             with (
                 mock.patch.object(CONTROL, "_load_profile",
                                   return_value=(core, mapping, instance)),
@@ -4439,30 +4525,34 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 mock.patch.object(CONTROL, "_verify_unit_bytes"),
                 mock.patch.object(CONTROL, "_expected_unit_text", return_value=b"unit"),
                 mock.patch.object(CONTROL, "_verify_workspace_dropin"),
-                mock.patch.object(CONTROL, "_reset_artifact_specs", return_value=[spec]),
+                mock.patch.object(CONTROL, "_verify_reset_artifact", side_effect=verify_artifact),
                 mock.patch.object(CONTROL, "_profile_verification_unit",
                                   return_value=service_evidence),
                 mock.patch.object(CONTROL, "_check_unit_jobs"),
                 mock.patch.object(core, "inspect_profile_overlay_fd",
                                   side_effect=inspect_readonly_fd),
+                mock.patch.object(OWNER_ACCEPTANCE.subprocess, "run", side_effect=helper_run),
+                contextlib.redirect_stdout(output),
             ):
-                observed = CONTROL._verify_profile_readonly("docs", owner_uid)
+                self.assertEqual(OWNER_ACCEPTANCE.owner_profile("verify", "docs"), 0)
+                self.assertIn("Profile docs verification: PASS", output.getvalue())
                 self.assertEqual(inspected_modes, [os.O_RDONLY])
-                spec["record"] = {
-                    **record,
-                    "allocated_bytes": grown_info.st_blocks * 512 + 512,
-                }
-                inspected_modes.clear()
                 CONTROL._verify_profile_readonly("docs", owner_uid)
-
-            self.assertEqual(inspected_modes, [os.O_RDONLY])
-            self.assertEqual(observed["disk"], {
-                "device": grown_info.st_dev, "inode": grown_info.st_ino})
-            self.assertEqual(record["allocated_bytes"], initial_allocation,
+                self.assertEqual(verified_artifacts,
+                                 [spec["key"] for spec in generated_specs] * 2)
+                self.assertEqual(inspected_modes, [os.O_RDONLY, os.O_RDONLY])
+            self.assertEqual(disk_record["allocated_bytes"], initial_allocation,
                              "verification must preserve install-time allocation evidence")
-            self.assertGreater(grown_info.st_blocks * 512, record["allocated_bytes"])
+            self.assertGreater(grown_info.st_blocks * 512, disk_record["allocated_bytes"])
             self.assertEqual(disk.read_bytes(), disk_bytes_before,
                              "read-only verification must not modify the overlay")
+            for key, path in artifact_paths.items():
+                self.assertEqual(path.read_bytes(), artifact_contents[key])
+
+            # Re-running the complete verifier accepts legitimate allocation growth
+            # beyond the install-time record while retaining disk identity and bounds.
+            self.assertEqual((grown_info.st_dev, grown_info.st_ino),
+                             (disk_record["device"], disk_record["inode"]))
 
             for current_allocation in (0, core.PROFILE_OVERLAY_SIZE):
                 refusing_core = SimpleNamespace(
@@ -4474,7 +4564,7 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 with self.subTest(current_allocation=current_allocation), \
                         self.assertRaisesRegex(CONTROL.Refused, "geometry/allocation"):
                     CONTROL._verify_reset_artifact(
-                        disk, {**spec, "read_only": True}, refusing_core)
+                        disk, {**generated_specs[0], "read_only": True}, refusing_core)
 
     def test_malformed_overlay_reaches_ordinary_cli_refusal_translation(self):
         core = CONTROL._core()

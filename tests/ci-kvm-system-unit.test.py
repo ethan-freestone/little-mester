@@ -451,15 +451,28 @@ class HostedSystemUnitTests(unittest.TestCase):
             *recovered_runtime_artifacts,
             pathlib.Path("/run/little-mester-vm-workspace/virtiofs.sock.pid"),
         )
-        for scenario, expected_result, active_state, marker in (
-                ("sigstop-fallback", "exit-code", "failed", None),
-                ("sigkill-recovery", "signal", "inactive",
-                 (".lm-system-accept-sigkill-" + "a" * 32,
-                  "sigkill-recovery-" + "b" * 64))):
+        scenarios = [
+            ("sigstop-fallback", "exit-code", "failed", "exit-code", None),
+            ("sigkill-recovery", None, "inactive", "signal",
+             (".lm-system-accept-sigkill-" + "a" * 32,
+              "sigkill-recovery-" + "b" * 64)),
+            ("sigkill-recovery", None, "inactive", "exit-code",
+             (".lm-system-accept-sigkill-" + "c" * 32,
+              "sigkill-recovery-" + "d" * 64)),
+        ]
+        for scenario, expected_result, active_state, result, marker in scenarios:
             with self.subTest(scenario=scenario):
                 events = []
+                qmp_stop = (
+                    "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+                    "/usr/lib/little-mester-vm/system-vm.py qmp-stop $MAINPID ; "
+                    "ignore_errors=no ; code=exited ; status=2 }")
                 stopped = {"ActiveState": active_state, "MainPID": "0",
-                           "Result": expected_result}
+                           "Result": result}
+                if scenario == "sigkill-recovery":
+                    stopped.update({"ExecMainCode": "2", "ExecMainStatus": "9",
+                                    "ControlPID": "0",
+                                    "ExecStop": qmp_stop})
                 recovered = {"ActiveState": "active", "MainPID": "222"}
                 unit_states = [stopped, stopped, recovered]
 
@@ -545,6 +558,35 @@ class HostedSystemUnitTests(unittest.TestCase):
                     pid=111, pidfd=91, disk_before=(7, 11))
             poll.assert_not_called()
 
+    def test_sigkill_result_accepts_only_signal_or_explained_qmp_exit_code(self):
+        command = (
+            "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+            "/usr/lib/little-mester-vm/system-vm.py qmp-stop $MAINPID ; "
+            "ignore_errors=no ; code=exited ; status=2 }")
+        base = {"ExecMainCode": "2", "ExecMainStatus": "9", "ControlPID": "0",
+                "ExecStop": command}
+        unit._require_default_sigkill_systemd_evidence({**base, "Result": "signal"})
+        unit._require_default_sigkill_systemd_evidence({**base, "Result": "exit-code"})
+        successful_qmp = command.replace("status=2", "status=0")
+        unit._require_default_sigkill_systemd_evidence(
+            {**base, "ExecStop": successful_qmp, "Result": "signal"})
+
+        for invalid in (
+                {**base, "Result": "signal", "ControlPID": "112"},
+                {**base, "Result": "signal", "ControlPID": ""},
+                {**base, "Result": "signal", "ExecStop": command.replace(
+                    " ; code=exited ; status=2", "")},
+                {**base, "Result": "exit-code", "ExecStop": command.replace("status=2", "status=1")},
+                {**base, "Result": "exit-code", "ExecMainStatus": "15"},
+                {**base, "Result": "exit-code", "ExecMainCode": "1"},
+                {**base, "Result": "timeout"},
+                {**base, "Result": "signal", "ExecStop": command.replace("status=2", "status=7")},
+                {**base, "Result": "signal", "ExecStop": command.replace(
+                    "qmp-stop $MAINPID", "unexpected $MAINPID")},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                unit._require_default_sigkill_systemd_evidence(invalid)
+
     def test_fault_injection_wrappers_keep_signal_and_result_contracts_separate(self):
         root = pathlib.Path("/pinned")
         opened = ({"TimeoutStopUSec": "25s"}, 111, (7, 11), 91)
@@ -586,7 +628,7 @@ class HostedSystemUnitTests(unittest.TestCase):
             marker_create = next(event for event in events if event[0] == "marker")
             self.assertIn("--signal=SIGKILL", sigkill_signal)
             self.assertEqual(sigkill_recovery["scenario"], "sigkill-recovery")
-            self.assertEqual(sigkill_recovery["expected_result"], "signal")
+            self.assertIsNone(sigkill_recovery.get("expected_result"))
             self.assertEqual(sigkill_recovery["durable_disk_marker"],
                              (marker_create[2], marker_create[3]))
             self.assertEqual([event[1] for event in events if event[0] == "marker"],

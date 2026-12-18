@@ -590,7 +590,9 @@ def service_state(unit: str, *, timeout: int = 30) -> dict[str, str]:
     result = run(["/usr/bin/systemctl", "show", "--no-pager",
                   "--property=LoadState", "--property=ActiveState",
                   "--property=SubState", "--property=MainPID",
-                  "--property=Result", "--property=TimeoutStopUSec", unit], timeout=timeout)
+                  "--property=Result", "--property=TimeoutStopUSec",
+                  "--property=ExecMainCode", "--property=ExecMainStatus",
+                  "--property=ControlPID", "--property=ExecStop", unit], timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
@@ -2776,15 +2778,17 @@ def _open_fixed_qemu_target() -> tuple[dict[str, str], int, tuple[int, int], int
 
 
 def assert_default_systemd_recovery_cleanup(
-        root: pathlib.Path, *, scenario: str, expected_result: str,
+        root: pathlib.Path, *, scenario: str, expected_result: str | None = None,
         pid: int, pidfd: int, disk_before: tuple[int, int],
         durable_disk_marker: tuple[str, str] | None = None, reporter=None) -> None:
     """Prove default fixed-unit death, cleanup, and restart for one explicit fault case.
 
     The SIGSTOP lane invokes orderly ``down`` first so the frozen QMP ExecStop
-    fails and systemd exercises its configured fallback. SIGKILL is observed
-    dead with Result=signal before ``down`` cleans the already-dead service.
-    This is specific to the default fixed-unit layout, not named profiles.
+    fails and systemd exercises its configured fallback. SIGKILL can be recorded
+    as either ``signal`` or ``exit-code`` depending on whether the fixed QMP
+    ExecStop refusal races with systemd's MainPID result aggregation. In either
+    case, ExecMainCode/status must prove SIGKILL. This is specific to the default
+    fixed-unit layout, not named profiles.
     """
     marker_valid = (durable_disk_marker is None
                     or (type(durable_disk_marker) is tuple
@@ -2796,8 +2800,8 @@ def assert_default_systemd_recovery_cleanup(
                 "SIGSTOP fallback requires Result=exit-code and no disk marker")
         stopped_states = ("failed",)
     elif scenario == "sigkill-recovery":
-        require(expected_result == "signal" and durable_disk_marker is not None,
-                "SIGKILL recovery requires Result=signal and durable disk marker data")
+        require(expected_result is None and durable_disk_marker is not None,
+                "SIGKILL recovery requires unpinned Result and durable disk marker data")
         stopped_states = ("inactive", "failed")
     else:
         raise RuntimeError("unsupported default systemd recovery scenario")
@@ -2821,8 +2825,12 @@ def assert_default_systemd_recovery_cleanup(
             time.sleep(0.25)
         else:
             raise RuntimeError("SIGKILL did not leave the fixed systemd unit dead")
-    require(stopped.get("Result") == expected_result,
-            f"{scenario} systemd result differs from {expected_result}: {stopped}")
+    if scenario == "sigstop-fallback":
+        require(stopped.get("Result") == expected_result,
+                f"{scenario} systemd result differs from {expected_result}: {stopped}")
+        sigkill_qmp_outcome = None
+    else:
+        sigkill_qmp_outcome = _require_default_sigkill_systemd_evidence(stopped)
 
     poller = select.poll()
     poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
@@ -2835,7 +2843,11 @@ def assert_default_systemd_recovery_cleanup(
 
     if scenario == "sigkill-recovery":
         print("production_unit_sigkill_death=PASS active_state="
-              f"{stopped.get('ActiveState')} main_pid=0 pidfd_exit=true same_disk=true",
+              f"{stopped.get('ActiveState')} result={stopped.get('Result')} "
+              f"exec_main_code={stopped.get('ExecMainCode')} "
+              f"exec_main_status={stopped.get('ExecMainStatus')} "
+              f"qmp_execstop={sigkill_qmp_outcome} "
+              "pidfd_exit=true same_disk=true",
               flush=True)
         down_result = invoke_lab(
             root, "down", 60, check=False, reporter=reporter,
@@ -2901,6 +2913,41 @@ def assert_default_systemd_recovery_cleanup(
         print("production_unit_forced_stop_recovery=PASS same_disk=true")
 
 
+def _require_default_sigkill_systemd_evidence(state: dict[str, str]) -> str:
+    require(state.get("Result") in ("signal", "exit-code"),
+            f"SIGKILL recovery has an unsupported systemd result: {state}")
+    require(state.get("ExecMainCode") == "2" and state.get("ExecMainStatus") == "9",
+            f"SIGKILL recovery lacks systemd MainPID signal-9 evidence: {state}")
+    require(state.get("ControlPID") == "0",
+            f"SIGKILL recovery has not completed its systemd control process: {state}")
+
+    unit_text = (REPO / "systemd/little-mester-vm.service").read_text(encoding="utf-8")
+    configured = re.findall(r"^ExecStop=(.*)$", unit_text, flags=re.MULTILINE)
+    require(len(configured) == 1, "fixed production unit has no unique QMP ExecStop")
+    expected_argv = shlex.split(configured[0])
+    try:
+        observed_path, observed_argv = SYSTEM_ACCEPTANCE._effective_argv(
+            state.get("ExecStop", ""))
+    except SYSTEM_ACCEPTANCE.AcceptanceError as error:
+        raise RuntimeError("SIGKILL recovery has malformed QMP ExecStop evidence") from error
+    require(bool(expected_argv) and observed_path == expected_argv[0]
+            and observed_argv == " ".join(expected_argv),
+            "SIGKILL recovery QMP ExecStop differs from the fixed production command")
+
+    raw_exec_stop = state["ExecStop"]
+    code_values = re.findall(r"(?:^|;\s*)code=([^ ;}]+)", raw_exec_stop)
+    status_values = re.findall(r"(?:^|;\s*)status=([^ ;}]+)", raw_exec_stop)
+    require(len(code_values) == len(status_values) == 1
+            and code_values[0] == "exited"
+            and status_values[0].split("/", 1)[0] in ("0", "2"),
+            "SIGKILL recovery lacks a completed successful-or-QMP-refused ExecStop outcome")
+    if state["Result"] == "exit-code":
+        require(status_values[0].split("/", 1)[0] == "2",
+                "SIGKILL Result=exit-code is not explained by the fixed QMP refusal (exit 2)")
+        return "exited:2"
+    return f"exited:{status_values[0].split('/', 1)[0]}"
+
+
 def force_systemd_fallback(root: pathlib.Path, *, reporter=None) -> None:
     """Freeze only this unit's verified QEMU MainPID and prove systemd kills it."""
     unit_text = pathlib.Path("/etc/systemd/system/little-mester-vm.service").read_text()
@@ -2937,7 +2984,7 @@ def force_systemd_sigkill_recovery(root: pathlib.Path, *, reporter=None) -> None
         print(f"production_unit_sigkill_started=pidfd_bound_mainpid={pid} signal=SIGKILL",
               flush=True)
         assert_default_systemd_recovery_cleanup(
-            root, scenario="sigkill-recovery", expected_result="signal",
+            root, scenario="sigkill-recovery",
             pid=pid, pidfd=pidfd, disk_before=disk_before,
             durable_disk_marker=(marker, marker_value), reporter=reporter)
     finally:
