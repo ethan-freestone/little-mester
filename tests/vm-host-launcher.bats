@@ -340,7 +340,7 @@ PY
   [[ "$output" != *"nested"* ]]
 }
 
-@test "M2 hosted KVM integration is automatic, staged, identity guarded, and credential free" {
+@test "hosted VM qualification requires control-artifact trust before runner mutation" {
   run python3 - "$TEST_ROOT/tests/ci-kvm-stage.sh" <<'PY'
 import pathlib, sys
 stage = pathlib.Path(sys.argv[1])
@@ -359,6 +359,7 @@ job = workflow_job('transient-qemu-integration')
 vm_unit_job = workflow_job('vm-unit-contract')
 diagnostics_job = workflow_job('systemd-namespace-diagnostics')
 production_job = workflow_job('production-systemd-vm-acceptance')
+workspace_job = workflow_job('vm-workspace-services')
 profile_job = workflow_job('vm-profile-integration')
 session_contract = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/parent-session-contract.py'
 session_contract_text = session_contract.read_text()
@@ -555,7 +556,13 @@ assert 'concurrency:' not in job and 'concurrency:' not in production_job and 'c
 assert 'Prove final identity-safe cleanup' not in production_job
 assert 'tests/ci-kvm-profile.py' not in production_job
 assert 'tests/ci-kvm-profile.py' in profile_job
-assert 'Qualify signed named-profile install, KVM boot, SSH, and shutdown' in profile_job
+assert 'Require authenticated profile-control trust before host setup' in workspace_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in workspace_job
+assert workspace_job.index('--trust-preflight') < workspace_job.index('ci-kvm-host-dependencies.sh update')
+assert 'Require authenticated profile-control trust before host setup' in profile_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in profile_job
+assert profile_job.index('--trust-preflight') < profile_job.index('Apply GitHub-documented KVM udev permissions')
+assert 'Run named-profile qualification after authenticated trust preflight' in profile_job
 assert 'Require named profile stopped' in profile_job
 assert 'tests/ci-kvm-profile.py --cleanup' in profile_job
 assert 'tests/ci-kvm-system-unit.py' not in profile_job
@@ -564,13 +571,11 @@ assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
 assert "steps.host_dependencies.outcome == 'success'" in profile_job
 assert 'tools/vm-owner-acceptance' in singleton_harness_text
-assert 'SINGLETON_CI.install_pinned_candidate(' in profile_harness_text
-assert 'command_runner=lambda argv, **options: run(' in profile_harness_text
-assert 'CI_INSTALL_PREFIX = SINGLETON_CI.CI_INSTALL_PREFIX' in profile_harness_text
-assert '"--prefix", str(CI_INSTALL_PREFIX)' in profile_harness_text
-assert 'str(candidate / "tools/vm-system-install")' in profile_harness_text
-assert 'profile_host_enrollment=PASS installer=production-vm-system-install' in profile_harness_text
-assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR" "${profile_prefix[@]}")' in lab_text
+assert 'def hosted_trust_block_reason()' in profile_harness_text
+assert 'record_profile_stage("profile_signature", "NOT RUN"' in profile_harness_text
+assert 'SINGLETON_CI.install_pinned_candidate(' not in profile_harness_text
+assert 'profile_host_enrollment=PASS' not in profile_harness_text
+assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")' in lab_text
 assert 'pidfd_send_signal' in pathlib.Path(sys.argv[1]).with_name('ci-process-signal.py').read_text()
 assert 'ci_kvm_qemu_args()' in contract_text and '--ci-argv --mode "$mode"' in contract_text
 assert 'build_ci_qemu_argv' in pathlib.Path(sys.argv[1]).parents[1].joinpath('lib/vm/parent-qemu.py').read_text()

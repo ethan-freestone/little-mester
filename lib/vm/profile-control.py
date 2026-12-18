@@ -19,19 +19,23 @@ import hashlib
 import importlib.abc
 import importlib.util
 import inspect
+import io
 import json
 import os
 import pathlib
 import pwd
 import re
 import select
+import secrets
 import shlex
+import shutil
 import socket
 import stat
 import struct
 import subprocess
 import sys
 import syslog
+import tarfile
 import time
 import uuid
 from typing import Any, TypedDict
@@ -54,6 +58,8 @@ MAX_REQUEST = 12 * 1024
 MAX_GUEST_COMMAND_ARGUMENTS = 64
 MAX_GUEST_COMMAND_BYTES = 4 * 1024
 MAX_GUEST_COMMAND_TIMEOUT = 3600
+MAX_RUNTIME_ARCHIVE_BYTES = 32 * 1024 * 1024
+MAX_RUNTIME_GIT_PROOF_BYTES = 2 * 1024 * 1024
 PROFILE_ROUTE_TRACE_TAG = "little-mester-profile-control"
 PROFILE_ROUTE_TRACE_OPERATIONS = frozenset({"ssh", "tui"})
 PROFILE_ROUTE_TRACE_PHASES = frozenset({
@@ -1010,6 +1016,417 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None) -> 
         return manifest_digest
     finally:
         os.close(root_fd)
+
+
+def _runtime_install_inventory() -> dict[str, dict[str, int]]:
+    """Return only complete runtime inventories accepted by this fixed helper."""
+    current = dict(PROFILE_RUNTIME_FILES)
+    paths = set(current)
+    legacy_sets = (
+        paths - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"},
+        paths - {"lib/vm/vm-code-lock.py"},
+        paths - {"lib/vm/tui-acceptance.py"},
+        paths - {"lib/vm/tui-acceptance.py", "lib/vm/runtime-root.py",
+                 "lib/vm/vm-code-lock.py"},
+        paths - {"lib/vm/tui-acceptance.py", "lib/vm/vm-code-lock.py"},
+    )
+    inventories = {"current": current}
+    for index, selected in enumerate(legacy_sets):
+        inventories[f"legacy-{index}"] = {path: current[path] for path in selected}
+    return inventories
+
+
+def _runtime_source_constant(source: bytes, name: str) -> int:
+    """Read one integer policy literal from candidate source without executing it."""
+    try:
+        tree = ast.parse(source.decode("utf-8", errors="strict"))
+    except (UnicodeError, SyntaxError) as error:
+        raise Refused("candidate profile runtime policy source is malformed") from error
+    matches: list[ast.expr] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in statement.targets):
+            matches.append(statement.value)
+        elif (isinstance(statement, ast.AnnAssign)
+              and isinstance(statement.target, ast.Name)
+              and statement.target.id == name):
+            if statement.value is None:
+                raise Refused("candidate profile runtime policy literal has no value")
+            matches.append(statement.value)
+    if len(matches) != 1:
+        raise Refused("candidate profile runtime policy literal is not unique")
+    try:
+        value = ast.literal_eval(matches[0])
+    except (ValueError, TypeError, SyntaxError) as error:
+        raise Refused("candidate profile runtime policy is not a literal") from error
+    if type(value) is not int or value < 1:
+        raise Refused("candidate profile runtime policy has an invalid value")
+    return value
+
+
+def _git_object_sha1(kind: bytes, payload: bytes) -> str:
+    digest = hashlib.sha1(usedforsecurity=False)
+    digest.update(kind + b" " + str(len(payload)).encode("ascii") + b"\0")
+    digest.update(payload)
+    return digest.hexdigest()
+
+
+def _verify_runtime_git_proof(
+        runtime_sha: str, proof_bytes: bytes,
+        observed_files: dict[str, tuple[int, str, str]]) -> None:
+    """Bind extracted archive file bytes to the exact requested Git commit tree."""
+    if (not isinstance(proof_bytes, bytes) or not proof_bytes
+            or len(proof_bytes) > MAX_RUNTIME_GIT_PROOF_BYTES
+            or not proof_bytes.startswith(b"LMGITP1\0")):
+        raise Refused("profile runtime Git proof is missing or outside its fixed bound")
+    cursor = 8
+
+    def take_u32() -> int:
+        nonlocal cursor
+        if cursor + 4 > len(proof_bytes):
+            raise Refused("profile runtime Git proof is truncated")
+        value = struct.unpack_from(">I", proof_bytes, cursor)[0]
+        cursor += 4
+        return value
+
+    commit_size = take_u32()
+    if not 1 <= commit_size <= 1024 * 1024 or cursor + commit_size > len(proof_bytes):
+        raise Refused("profile runtime Git commit object has an invalid size")
+    commit = proof_bytes[cursor:cursor + commit_size]
+    cursor += commit_size
+    if _git_object_sha1(b"commit", commit) != runtime_sha:
+        raise Refused("profile runtime Git commit proof does not match the requested SHA")
+    first_line = commit.split(b"\n", 1)[0]
+    match = re.fullmatch(rb"tree ([0-9a-f]{40})", first_line)
+    if match is None:
+        raise Refused("profile runtime Git commit has no canonical root tree header")
+    root_tree = match.group(1).decode("ascii")
+
+    tree_count = take_u32()
+    if not 1 <= tree_count <= len(PROFILE_RUNTIME_DIRECTORIES) + 1:
+        raise Refused("profile runtime Git proof has an invalid tree count")
+    trees: dict[str, bytes] = {}
+    for _ in range(tree_count):
+        if cursor + 20 > len(proof_bytes):
+            raise Refused("profile runtime Git tree proof is truncated")
+        oid = proof_bytes[cursor:cursor + 20].hex()
+        cursor += 20
+        tree_size = take_u32()
+        if not 1 <= tree_size <= 1024 * 1024 or cursor + tree_size > len(proof_bytes):
+            raise Refused("profile runtime Git tree object has an invalid size")
+        payload = proof_bytes[cursor:cursor + tree_size]
+        cursor += tree_size
+        if oid in trees or _git_object_sha1(b"tree", payload) != oid:
+            raise Refused("profile runtime Git tree object identity is invalid")
+        trees[oid] = payload
+    if cursor != len(proof_bytes) or root_tree not in trees:
+        raise Refused("profile runtime Git proof has trailing data or omits its root tree")
+
+    parsed_trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
+
+    def parse_tree(oid: str) -> dict[bytes, tuple[bytes, str]]:
+        cached = parsed_trees.get(oid)
+        if cached is not None:
+            return cached
+        payload = trees.get(oid)
+        if payload is None:
+            raise Refused("profile runtime Git proof omits a required ancestor tree")
+        entries: dict[bytes, tuple[bytes, str]] = {}
+        position = 0
+        while position < len(payload):
+            mode_end = payload.find(b" ", position)
+            name_end = payload.find(b"\0", mode_end + 1 if mode_end >= 0 else position)
+            if (mode_end <= position or name_end <= mode_end + 1
+                    or name_end + 21 > len(payload)):
+                raise Refused("profile runtime Git tree encoding is malformed")
+            mode = payload[position:mode_end]
+            name = payload[mode_end + 1:name_end]
+            raw_oid = payload[name_end + 1:name_end + 21]
+            if (mode not in (b"100644", b"100755", b"40000", b"120000", b"160000")
+                    or b"/" in name or name in (b"", b".", b"..") or name in entries):
+                raise Refused("profile runtime Git tree contains a malformed entry")
+            entries[name] = (mode, raw_oid.hex())
+            position = name_end + 21
+        parsed_trees[oid] = entries
+        return entries
+
+    used_trees: set[str] = set()
+    for relative, (mode, _sha256, blob_oid) in observed_files.items():
+        components = pathlib.PurePosixPath(relative).parts
+        tree_oid = root_tree
+        for component in components[:-1]:
+            used_trees.add(tree_oid)
+            entry = parse_tree(tree_oid).get(component.encode("ascii"))
+            if entry is None or entry[0] != b"40000":
+                raise Refused("profile runtime Git tree path does not contain a required directory")
+            tree_oid = entry[1]
+        used_trees.add(tree_oid)
+        entry = parse_tree(tree_oid).get(components[-1].encode("ascii"))
+        allowed_git_modes = ((b"100755",) if mode == 0o755
+                             else (b"100644", b"100755"))
+        if entry is None or entry[0] not in allowed_git_modes or entry[1] != blob_oid:
+            raise Refused("profile runtime archive bytes do not match the requested Git commit")
+    if used_trees != set(trees):
+        raise Refused("profile runtime Git proof contains unused or unrelated tree objects")
+
+
+def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
+                             git_proof_bytes: bytes) -> None:
+    """Install committed runtime bytes as data; never execute candidate code as root."""
+    if (not isinstance(runtime_sha, str)
+            or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None):
+        raise Refused("profile runtime installer requires a full lowercase commit SHA")
+    if (not isinstance(archive_bytes, bytes) or not archive_bytes
+            or len(archive_bytes) > MAX_RUNTIME_ARCHIVE_BYTES):
+        raise Refused("profile runtime archive is empty or exceeds its fixed bound")
+    if (not isinstance(git_proof_bytes, bytes) or not git_proof_bytes
+            or len(git_proof_bytes) > MAX_RUNTIME_GIT_PROOF_BYTES):
+        raise Refused("profile runtime Git proof is empty or exceeds its fixed bound")
+    runtime_root = _runtime_root()
+    _safe_root_dir(runtime_root, mode=0o755)
+    root_fd = _open_directory_nofollow(runtime_root)
+    sha_fd = None
+    stage_root_fd = None
+    stage_fd = None
+    stage_name = None
+    stage_identity = None
+    staging_info = None
+    try:
+        sha_fd = _take_sha_lock(runtime_sha, exclusive=True, create=True)
+        try:
+            current = os.stat(runtime_sha, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            current = None
+        if current is not None:
+            if not stat.S_ISDIR(current.st_mode):
+                raise Refused("preserving an existing non-directory runtime path")
+
+        try:
+            staging_info = os.stat(".staging", dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.mkdir(".staging", 0o700, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            os.fsync(root_fd)
+            staging_info = os.stat(".staging", dir_fd=root_fd, follow_symlinks=False)
+        if (not stat.S_ISDIR(staging_info.st_mode) or stat.S_ISLNK(staging_info.st_mode)
+                or staging_info.st_uid != 0 or staging_info.st_gid != 0
+                or stat.S_IMODE(staging_info.st_mode) != 0o700):
+            raise Refused("profile runtime staging directory has unsafe metadata")
+        stage_root_fd = os.open(".staging", os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+        opened_staging = os.fstat(stage_root_fd)
+        if (opened_staging.st_dev, opened_staging.st_ino) != (
+                staging_info.st_dev, staging_info.st_ino):
+            raise Refused("profile runtime staging directory changed while opening")
+        stage_name = runtime_sha + "-" + secrets.token_hex(16)
+        os.mkdir(stage_name, 0o755, dir_fd=stage_root_fd)
+        stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                           | os.O_CLOEXEC, dir_fd=stage_root_fd)
+        stage_info = os.fstat(stage_fd)
+        stage_identity = (stage_info.st_dev, stage_info.st_ino)
+        os.fchown(stage_fd, 0, 0)
+        os.fchmod(stage_fd, 0o755)
+
+        inventories = _runtime_install_inventory()
+        allowed_paths = set(PROFILE_RUNTIME_FILES)
+        observed_files: dict[str, tuple[int, str, str]] = {}
+        observed_directories: set[str] = set()
+        total_size = 0
+        archive_stream = io.BytesIO(archive_bytes)
+        try:
+            archive = tarfile.open(fileobj=archive_stream, mode="r:")
+            members = archive.getmembers()
+        except (tarfile.TarError, OSError) as error:
+            raise Refused("profile runtime archive is malformed") from error
+        if any(archive_bytes[archive_stream.tell():]):
+            raise Refused("profile runtime archive has nonzero trailing data")
+        if not members or len(members) > len(PROFILE_RUNTIME_FILES) * 2:
+            raise Refused("profile runtime archive has an invalid member count")
+        for member in members:
+            raw_name = member.name
+            is_directory = member.isdir()
+            # tarfile normalizes the single USTAR directory terminator before
+            # exposing TarInfo.name; all other path normalization is rejected.
+            name = raw_name
+            path = pathlib.PurePosixPath(name)
+            if (not name or not name.isascii() or "\\" in name or "\0" in name
+                    or name.startswith("/") or str(path) != name or ".." in path.parts
+                    or member.pax_headers
+                    or (not is_directory and raw_name != name)):
+                raise Refused("profile runtime archive contains a non-canonical path")
+            if is_directory:
+                if (name not in PROFILE_RUNTIME_DIRECTORIES
+                        or stat.S_IMODE(member.mode) != 0o755
+                        or name in observed_directories or name in observed_files):
+                    raise Refused("profile runtime archive contains an unexpected directory")
+                observed_directories.add(name)
+                continue
+            expected_mode = PROFILE_RUNTIME_FILES.get(name)
+            expected_git_mode = 0o755 if expected_mode == 0o755 else 0o644
+            if (name not in allowed_paths or not member.isfile()
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                    or expected_mode is None or stat.S_IMODE(member.mode) != expected_git_mode
+                    or member.size < 0 or member.size > 4 * 1024 * 1024
+                    or name in observed_files or name in observed_directories):
+                raise Refused("profile runtime archive contains an unexpected path, type, mode, or size")
+            total_size += member.size
+            if total_size > 16 * 1024 * 1024:
+                raise Refused("profile runtime archive exceeds its fixed total-size bound")
+            source = archive.extractfile(member)
+            if source is None:
+                raise Refused("profile runtime archive member could not be read")
+            parent_fd = os.dup(stage_fd)
+            try:
+                for component in path.parts[:-1]:
+                    try:
+                        os.mkdir(component, 0o755, dir_fd=parent_fd)
+                    except FileExistsError:
+                        pass
+                    child_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                       | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+                    os.fchown(child_fd, 0, 0)
+                    os.fchmod(child_fd, 0o755)
+                    os.close(parent_fd)
+                    parent_fd = child_fd
+                output_fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                                    dir_fd=parent_fd)
+                digest = hashlib.sha256()
+                git_digest = hashlib.sha1(usedforsecurity=False)
+                git_digest.update(b"blob " + str(member.size).encode("ascii") + b"\0")
+                try:
+                    remaining = member.size
+                    while remaining:
+                        block = source.read(min(65536, remaining))
+                        if not block:
+                            raise Refused("profile runtime archive member is truncated")
+                        view = memoryview(block)
+                        while view:
+                            written = os.write(output_fd, view)
+                            if written <= 0:
+                                raise Refused("profile runtime archive extraction made no progress")
+                            view = view[written:]
+                        digest.update(block)
+                        git_digest.update(block)
+                        remaining -= len(block)
+                    if source.read(1):
+                        raise Refused("profile runtime archive member exceeds its declared size")
+                    os.fchown(output_fd, 0, 0)
+                    os.fchmod(output_fd, expected_mode)
+                    os.fsync(output_fd)
+                finally:
+                    os.close(output_fd)
+                observed_files[name] = (expected_mode, digest.hexdigest(),
+                                        git_digest.hexdigest())
+                os.fsync(parent_fd)
+            finally:
+                source.close()
+                os.close(parent_fd)
+
+        selected_inventory = None
+        for inventory in inventories.values():
+            if set(observed_files) == set(inventory):
+                if observed_directories == set(PROFILE_RUNTIME_DIRECTORIES):
+                    selected_inventory = inventory
+                    break
+        if selected_inventory is None:
+            raise Refused("profile runtime archive does not contain one complete supported inventory")
+        _verify_runtime_git_proof(runtime_sha, git_proof_bytes, observed_files)
+
+        control_source = (stage_fd, "lib/vm/profile-control.py")
+        source_fd = os.dup(stage_fd)
+        try:
+            for component in pathlib.PurePosixPath(control_source[1]).parts:
+                child_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY
+                                   | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                   dir_fd=source_fd) if component != "profile-control.py" else -1
+                if child_fd >= 0:
+                    os.close(source_fd)
+                    source_fd = child_fd
+            policy_fd = os.open("profile-control.py", os.O_RDONLY | os.O_NOFOLLOW
+                                | os.O_CLOEXEC, dir_fd=source_fd)
+            try:
+                policy_info = os.fstat(policy_fd)
+                if (not stat.S_ISREG(policy_info.st_mode) or policy_info.st_uid != 0
+                        or stat.S_IMODE(policy_info.st_mode) != PROFILE_RUNTIME_FILES[
+                            "lib/vm/profile-control.py"] or policy_info.st_size > 4 * 1024 * 1024):
+                    raise Refused("candidate profile runtime policy file has unsafe metadata")
+                chunks = bytearray()
+                while block := os.read(policy_fd, min(65536, 4 * 1024 * 1024 + 1 - len(chunks))):
+                    chunks.extend(block)
+                source_bytes = bytes(chunks)
+            finally:
+                os.close(policy_fd)
+        finally:
+            os.close(source_fd)
+        runtime_api = _runtime_source_constant(source_bytes, "PROFILE_RUNTIME_API")
+        helper_min = _runtime_source_constant(source_bytes, "PROFILE_CONTROL_API_MIN")
+        helper_max = _runtime_source_constant(source_bytes, "PROFILE_CONTROL_API_MAX")
+        if (runtime_api != PROFILE_RUNTIME_API or helper_min > helper_max
+                or not helper_min <= PROFILE_CONTROL_API <= helper_max):
+            raise Refused("candidate profile runtime does not support this fixed helper API")
+
+        if current is not None:
+            _runtime_manifest(runtime_sha)
+            print(f"Immutable runtime {runtime_sha} is already installed and verified.")
+            return
+
+        manifest = {
+            "schema_version": 1,
+            "commit_sha": runtime_sha,
+            "profile_runtime_api": runtime_api,
+            "control_helper_api_min": helper_min,
+            "control_helper_api_max": helper_max,
+            "files": sorted(({
+                "path": name,
+                "git_mode": "100755" if mode == 0o755 else "100644",
+                "sha256": digest,
+            } for name, (mode, digest, _git_oid) in observed_files.items()),
+                key=lambda row: row["path"]),
+        }
+        manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True) + "\n").encode("ascii")
+        manifest_fd = os.open("manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                              | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444, dir_fd=stage_fd)
+        try:
+            os.fchown(manifest_fd, 0, 0)
+            os.fchmod(manifest_fd, 0o444)
+            view = memoryview(manifest_bytes)
+            while view:
+                written = os.write(manifest_fd, view)
+                if written <= 0:
+                    raise Refused("profile runtime manifest write made no progress")
+                view = view[written:]
+            os.fsync(manifest_fd)
+        finally:
+            os.close(manifest_fd)
+        os.fsync(stage_fd)
+        os.close(stage_fd)
+        stage_fd = None
+        _rename_noreplace(stage_root_fd, stage_name, root_fd, runtime_sha)
+        stage_name = None
+        os.fsync(stage_root_fd)
+        os.fsync(root_fd)
+        _runtime_manifest(runtime_sha)
+        print(f"Installed and verified immutable runtime {runtime_sha}.")
+    finally:
+        if stage_fd is not None:
+            os.close(stage_fd)
+            stage_fd = None
+        if stage_name is not None and stage_root_fd is not None:
+            try:
+                staged = os.stat(stage_name, dir_fd=stage_root_fd, follow_symlinks=False)
+                if (stat.S_ISDIR(staged.st_mode)
+                        and (staged.st_dev, staged.st_ino) == stage_identity):
+                    shutil.rmtree(runtime_root / ".staging" / stage_name)
+            except FileNotFoundError:
+                pass
+        for fd in (stage_fd, stage_root_fd, sha_fd, root_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def _runtime_allocated_bytes(runtime_sha: str) -> int:
@@ -6406,16 +6823,28 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                               repository: str | None = None, unsafe_recurse: bool = False,
                               reassign: bool = False,
                               catalog_lock_fd: int | None = None,
-                              maintenance_lock_fd: int | None = None,
-                              guest_command: list[str] | None = None,
+                               maintenance_lock_fd: int | None = None,
+                               runtime_archive: bytes | None = None,
+                               runtime_git_proof: bytes | None = None,
+                               guest_command: list[str] | None = None,
                               command_timeout_seconds: int = 300) -> int:
     _require_owner(caller_uid)
+    if operation == "runtime-install":
+        if runtime_sha is None or runtime_archive is None or runtime_git_proof is None:
+            raise Refused("runtime installation request is incomplete")
+        _install_runtime_archive(runtime_sha, runtime_archive, runtime_git_proof)
+        return 0
     if operation == "install":
         if name is None:
             raise Refused("named profile install requires a profile name")
         if runtime_sha is None:
             raise Refused("named profile install requires a pinned runtime SHA")
         _install_profile(name, runtime_sha, caller_uid)
+        return 0
+    if operation == "update":
+        if name is None or runtime_sha is None:
+            raise Refused("profile runtime update requires a profile name and target SHA")
+        _update_profile_runtime(name, runtime_sha, caller_uid)
         return 0
     if operation == "profiles-list":
         core = _core()
@@ -6659,11 +7088,65 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     raise Refused("unsupported named profile owner operation")
 
 
+def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> None:
+    """Atomically retarget a stopped profile when both runtimes share its API contract."""
+    if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
+        raise Refused("profile runtime update requires a complete lowercase commit SHA")
+    core = _core()
+    try:
+        mapping, instance = core.load_mapping(
+            name, expected_owner_uid=caller_uid, require_ready=False)
+    except (core.Refused, OSError) as error:
+        raise Refused("profile metadata is unavailable or invalid before runtime update") from error
+    if mapping["state"] not in ("ready", "unprovisioned"):
+        raise Refused("profile runtime update refuses an incomplete lifecycle transaction")
+    if mapping["runtime"]["sha"] == runtime_sha:
+        _runtime_manifest(runtime_sha)
+        print(f"Profile {name} already uses runtime {runtime_sha}; no profile state changed.")
+        return
+
+    # The signed helper accepts only runtime API 2 and profile mapping schema 2.
+    # A candidate outside this exact compatibility contract is rejected by the
+    # runtime manifest verifier before the mapping is touched. There are no
+    # implicit disk/configuration migrations in a runtime update.
+    old_manifest = _runtime_manifest(mapping["runtime"]["sha"])
+    if old_manifest != mapping["runtime"]["manifest_sha256"]:
+        raise Refused("profile's currently pinned runtime manifest changed; refusing update")
+    new_manifest = _runtime_manifest(runtime_sha)
+    if (mapping["runtime"]["runtime_api"] != PROFILE_RUNTIME_API
+            or mapping["runtime"]["helper_api"] != PROFILE_CONTROL_API):
+        raise Refused("profile metadata does not match the fixed runtime compatibility contract")
+
+    _require_profile_units_stopped(instance)
+    mapping_path = MAPPING_ROOT / name / "profile.json"
+    try:
+        info = os.lstat(mapping_path)
+    except OSError as error:
+        raise Refused("profile mapping disappeared before runtime update") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise Refused("profile mapping has unsafe identity before runtime update")
+
+    updated = json.loads(json.dumps(mapping))
+    updated["runtime"]["sha"] = runtime_sha
+    updated["runtime"]["manifest_sha256"] = new_manifest
+    try:
+        core.atomic_write_mapping(
+            mapping_path, updated, expected_existing=(info.st_dev, info.st_ino))
+    except (core.Refused, OSError) as error:
+        raise Refused("profile runtime update could not be atomically committed") from error
+    print(f"Updated profile {name} runtime {mapping['runtime']['sha']} -> {runtime_sha}; "
+          "disk, workspace, configuration, and authentication state were retained.")
+
+
 def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                      caller_uid: int, workspace_path: str | None = None,
                      repository: str | None = None, unsafe_recurse: bool = False,
                      reassign: bool = False,
                      maintenance_lock_fd: int | None = None,
+                     runtime_archive: bytes | None = None,
+                     runtime_git_proof: bytes | None = None,
                      guest_command: list[str] | None = None,
                      command_timeout_seconds: int = 300) -> int:
     if operation in ("profiles-list", "profiles-show") or name is None:
@@ -6671,6 +7154,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
             maintenance_lock_fd=maintenance_lock_fd,
+            runtime_archive=runtime_archive,
+            runtime_git_proof=runtime_git_proof,
             guest_command=guest_command,
             command_timeout_seconds=command_timeout_seconds)
     _require_owner(caller_uid)
@@ -6687,10 +7172,26 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                 operation, name, runtime_sha, caller_uid, workspace_path,
                 repository, unsafe_recurse, reassign,
                 maintenance_lock_fd=maintenance_lock_fd,
+                runtime_archive=runtime_archive,
                 guest_command=guest_command,
                 command_timeout_seconds=command_timeout_seconds)
         finally:
             os.close(code_lock_fd)
+    if operation == "update":
+        catalog_fd = _take_profile_catalog_lock(
+            exclusive=True, operation="profile runtime update")
+        profile_fd = None
+        try:
+            profile_fd = _take_profile_operation_lock(name)
+            return _owner_operation_unlocked(
+                operation, name, runtime_sha, caller_uid,
+                maintenance_lock_fd=maintenance_lock_fd,
+                catalog_lock_fd=catalog_fd,
+                runtime_archive=runtime_archive)
+        finally:
+            if profile_fd is not None:
+                os.close(profile_fd)
+            os.close(catalog_fd)
     if operation == "install":
         # Install owns its catalog reservation and takes the profile lock only
         # after the catalog snapshot, preserving the global lock order.
@@ -6698,6 +7199,7 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
             maintenance_lock_fd=maintenance_lock_fd,
+            runtime_archive=runtime_archive,
             guest_command=guest_command,
             command_timeout_seconds=command_timeout_seconds)
     if operation == "up":
@@ -6710,6 +7212,7 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                 operation, name, runtime_sha, caller_uid, workspace_path,
                 repository, unsafe_recurse, reassign, catalog_lock_fd=catalog_fd,
                 maintenance_lock_fd=maintenance_lock_fd,
+                runtime_archive=runtime_archive,
                 guest_command=guest_command,
                 command_timeout_seconds=command_timeout_seconds)
         finally:
@@ -6746,6 +7249,7 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
             unsafe_recurse, reassign,
             maintenance_lock_fd=maintenance_lock_fd,
+            runtime_archive=runtime_archive,
             guest_command=guest_command,
             command_timeout_seconds=command_timeout_seconds)
     finally:
@@ -6775,7 +7279,7 @@ def _read_request(input_fd: int = 0) -> dict:
         request = json.loads(data[:-1], object_pairs_hook=_reject_duplicate_pairs)
     except (UnicodeError, json.JSONDecodeError) as error:
         raise Refused("profile control request is malformed JSON") from error
-    fields = {"schema_version", "operation", "name", "runtime_sha",
+    fields = {"schema_version", "operation", "name", "runtime_sha", "proof_bytes", "payload_bytes",
               "workspace_path", "repository", "unsafe_recurse", "reassign",
               "guest_command", "command_timeout_seconds"}
     if not isinstance(request, dict) or set(request) - fields:
@@ -6783,10 +7287,53 @@ def _read_request(input_fd: int = 0) -> dict:
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
-            "install", "up", "down", "status", "verify", "ssh", "tui", "exec", "reset",
+            "install", "update", "up", "down", "status", "verify", "ssh", "tui", "exec", "reset",
             "profiles-list", "profiles-show", "remove", "runtime-inventory",
-            "runtime-prune-dry-run", "runtime-prune"):
+            "runtime-prune-dry-run", "runtime-prune", "runtime-install"):
         raise Refused("profile control operation is not allowlisted")
+    if request["operation"] == "runtime-install":
+        if set(request) != {"schema_version", "operation", "runtime_sha",
+                            "proof_bytes", "payload_bytes"}:
+            raise Refused("runtime installation request has an incomplete schema")
+        runtime_sha = request["runtime_sha"]
+        proof_size = request["proof_bytes"]
+        payload_bytes = request["payload_bytes"]
+        if (not isinstance(runtime_sha, str)
+                or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None
+                or type(proof_size) is not int
+                or not 1 <= proof_size <= MAX_RUNTIME_GIT_PROOF_BYTES
+                or type(payload_bytes) is not int
+                or not 1 <= payload_bytes <= MAX_RUNTIME_ARCHIVE_BYTES):
+            raise Refused("runtime installation request has an invalid SHA or payload bound")
+
+        def read_payload(size: int, description: str) -> bytes:
+            payload = bytearray()
+            while len(payload) < size:
+                try:
+                    block = os.read(input_fd, min(65536, size - len(payload)))
+                except InterruptedError:
+                    continue
+                if not block:
+                    raise Refused(f"profile runtime {description} stream is truncated")
+                payload.extend(block)
+            return bytes(payload)
+
+        proof = read_payload(proof_size, "Git proof")
+        archive = read_payload(payload_bytes, "archive")
+        trailing_byte = b""
+        while True:
+            try:
+                trailing_byte = os.read(input_fd, 1)
+            except InterruptedError:
+                continue
+            break
+        if trailing_byte:
+            raise Refused("profile runtime stream contains trailing bytes")
+        return {"operation": "runtime-install", "name": None,
+                "runtime_sha": runtime_sha, "runtime_archive": archive,
+                "runtime_git_proof": proof,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False}
     if request["operation"] == "exec":
         if set(request) != {"schema_version", "operation", "name",
                             "guest_command", "command_timeout_seconds"}:
@@ -6825,16 +7372,16 @@ def _read_request(input_fd: int = 0) -> dict:
 
     # Lifecycle/catalog helpers have no second input channel. Preserve their
     # original closed request contract by rejecting trailing bytes to EOF.
-    trailing = bytearray()
-    while len(trailing) <= MAX_REQUEST:
+    trailing_data = bytearray()
+    while len(trailing_data) <= MAX_REQUEST:
         try:
-            block = os.read(input_fd, min(1024, MAX_REQUEST + 1 - len(trailing)))
+            block = os.read(input_fd, min(1024, MAX_REQUEST + 1 - len(trailing_data)))
         except InterruptedError:
             continue
         if not block:
             break
-        trailing.extend(block)
-    if trailing:
+        trailing_data.extend(block)
+    if trailing_data:
         raise Refused("profile control request has trailing bytes")
     if request["operation"] == "profiles-list":
         if set(request) != {"schema_version", "operation"}:
@@ -6843,7 +7390,7 @@ def _read_request(input_fd: int = 0) -> dict:
                 "workspace_path": None, "repository": None,
                 "unsafe_recurse": False, "reassign": False}
     if request["operation"] in ("runtime-inventory", "runtime-prune-dry-run",
-                                 "runtime-prune"):
+                                  "runtime-prune"):
         if set(request) != {"schema_version", "operation"}:
             raise Refused("runtime inventory/prune request has an incomplete schema")
         return {"operation": request["operation"], "name": None, "runtime_sha": None,
@@ -6862,9 +7409,9 @@ def _read_request(input_fd: int = 0) -> dict:
                 "unsafe_recurse": False, "reassign": False}
     workspace_path = repository = None
     unsafe_recurse = reassign = False
-    if request["operation"] == "install":
+    if request["operation"] in ("install", "update"):
         if set(request) != {"schema_version", "operation", "name", "runtime_sha"}:
-            raise Refused("profile install request has an incomplete schema")
+            raise Refused("profile runtime selection request has an incomplete schema")
         runtime_sha = request["runtime_sha"]
         if not isinstance(runtime_sha, str) or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
             raise Refused("profile runtime pin must be a complete lowercase commit SHA")
@@ -6991,13 +7538,18 @@ def main(argv: list[str] | None = None) -> int:
         if request["operation"] in ("ssh", "tui"):
             _profile_route_event(request["operation"], "maintenance_lock_acquired")
         try:
+            runtime_options = {}
+            if request.get("runtime_archive") is not None:
+                runtime_options["runtime_archive"] = request["runtime_archive"]
+                runtime_options["runtime_git_proof"] = request["runtime_git_proof"]
             return _owner_operation(
                 request["operation"], request["name"], request["runtime_sha"], caller_uid,
                 request["workspace_path"], request["repository"],
                 request["unsafe_recurse"], request["reassign"],
                 maintenance_lock_fd=maintenance_fd,
                 guest_command=request.get("guest_command"),
-                command_timeout_seconds=request.get("command_timeout_seconds", 300))
+                command_timeout_seconds=request.get("command_timeout_seconds", 300),
+                **runtime_options)
         finally:
             os.close(maintenance_fd)
     except (OSError, KeyError, Refused, ValueError, subprocess.SubprocessError) as error:

@@ -961,6 +961,40 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(CONTROL.Refused):
                 self.read_request(payload)
 
+    def test_runtime_install_request_uses_bounded_binary_payload_without_json_coercion(self):
+        sha = "a" * 40
+        proof = b"git tree proof\x00not interpreted as JSON"
+        archive = b"tar payload\x00not interpreted as JSON"
+        request = {
+            "schema_version": 1, "operation": "runtime-install",
+            "runtime_sha": sha, "proof_bytes": len(proof),
+            "payload_bytes": len(archive),
+        }
+        header = (json.dumps(request, sort_keys=True, separators=(",", ":"))
+                  + "\n").encode("ascii")
+        parsed = self.read_request(header + proof + archive)
+        self.assertEqual(parsed, {
+            "operation": "runtime-install", "name": None, "runtime_sha": sha,
+            "runtime_archive": archive, "runtime_git_proof": proof,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False,
+        })
+        for invalid in (
+                {**request, "payload_bytes": 0},
+                {**request, "payload_bytes": len(archive) + 1},
+                {**request, "proof_bytes": 0},
+                {**request, "proof_bytes": len(proof) + 1},
+                {**request, "extra": False},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(CONTROL.Refused):
+                bad_header = (json.dumps(invalid, sort_keys=True, separators=(",", ":"))
+                              + "\n").encode("ascii")
+                self.read_request(bad_header + proof + archive)
+        with self.assertRaisesRegex(CONTROL.Refused, "trailing bytes"):
+            self.read_request(header + proof + archive + b"x")
+        with self.assertRaisesRegex(CONTROL.Refused, "Git proof stream is truncated"):
+            self.read_request(header + proof[:-1])
+
     def test_installed_helper_lists_an_absent_first_install_catalog(self):
         stdout = io.StringIO()
         with tempfile.TemporaryDirectory(prefix="profile-empty-catalog-") as temporary:
@@ -1031,6 +1065,7 @@ class ProfileCatalogRequestTests(unittest.TestCase):
             "exec", "dev", None, owner_uid, None, None, False, False,
             maintenance_lock_fd=maintenance_fd, guest_command=command,
             command_timeout_seconds=45)
+
 
     def test_profile_public_record_contains_only_owner_safe_fields(self):
         owner_uid = os.getuid()
@@ -3482,6 +3517,237 @@ server.close()
         remove.assert_called_once_with(
             readiness, expected_uid=owner.pw_uid, expected_gid=owner.pw_gid)
         close.assert_called_once_with(73)
+
+
+class HostedProfileTrustBoundaryTests(unittest.TestCase):
+    def test_hosted_profile_qualification_stops_before_runner_key_generation(self):
+        records = {}
+        with (
+            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
+            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
+            mock.patch.object(CI_PROFILE, "run") as command,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "externally signed control artifact"):
+                CI_PROFILE.qualification()
+        command.assert_not_called()
+        self.assertFalse(hasattr(CI_PROFILE, "create_test_signed_bundle"))
+        self.assertEqual(records["preflight"]["status"], "FAIL")
+        self.assertIn("runner-generated signing keys are prohibited",
+                      records["preflight"]["reason"])
+
+    def test_enrolled_hosted_lane_does_not_claim_signature_acceptance(self):
+        records = {}
+        with (
+            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
+            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
+            mock.patch.object(CI_PROFILE, "run") as command,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "runner-generated signing keys are prohibited"):
+                CI_PROFILE.qualification_enrolled()
+        command.assert_not_called()
+        self.assertFalse(hasattr(CI_PROFILE, "create_test_signed_bundle"))
+        self.assertEqual(records["profile_signature"]["status"], "NOT RUN")
+
+    def test_trust_preflight_cli_fails_before_any_runner_setup(self):
+        records = {}
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(CI_PROFILE, "PROFILE_SUMMARY_STAGES", records),
+            mock.patch.object(CI_PROFILE, "PROFILE_JOB_MODE", "named-profile"),
+            mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", ""),
+            mock.patch.object(CI_PROFILE, "PROFILE_STARTED", False),
+            mock.patch.object(CI_PROFILE, "PROFILE_VERIFIED_SHUTDOWN_DURATION_MS", None),
+            mock.patch.object(CI_PROFILE, "PROFILE_STAGE_REPORT_PATH", None),
+            mock.patch.object(CI_PROFILE, "PROFILE_PROC_SECURITY_FAILED", False),
+            mock.patch.object(CI_PROFILE, "report_profile_startup_diagnostics") as diagnostics,
+            mock.patch.object(CI_PROFILE, "write_profile_step_summary"),
+            mock.patch.object(CI_PROFILE, "run") as command,
+            mock.patch.object(CI_PROFILE.sys, "argv", ["ci-kvm-profile.py", "--trust-preflight"]),
+            mock.patch.dict(os.environ, {"GITHUB_SHA": "a" * 40, "GITHUB_ACTIONS": "false"}),
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(CI_PROFILE.main(), 1)
+        command.assert_not_called()
+        diagnostics.assert_not_called()
+        self.assertEqual(records["preflight"]["status"], "FAIL")
+        self.assertNotIn("candidate_install", records)
+        self.assertNotIn("host_enrollment", records)
+        self.assertIn("independently authenticated trust-key fingerprint", stderr.getvalue())
+
+
+class RuntimeArchiveInstallTests(unittest.TestCase):
+    def test_git_commit_tree_proof_binds_each_archive_blob_and_rejects_tampering(self):
+        history = OWNER_ACCEPTANCE.git(ROOT, "rev-list", "--max-count=2", "HEAD")
+        self.assertEqual(history.returncode, 0)
+        _head, sha = history.stdout.decode("ascii").splitlines()[:2]
+        files = OWNER_ACCEPTANCE.candidate_runtime_commit(ROOT, sha)
+        archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(ROOT, sha)
+        proof = OWNER_ACCEPTANCE.runtime_git_proof(ROOT, sha, files)
+        observed = {}
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+            for relative, mode in files.items():
+                payload = archive.extractfile(relative).read()
+                observed[relative] = (
+                    mode, hashlib.sha256(payload).hexdigest(),
+                    CONTROL._git_object_sha1(b"blob", payload))
+        CONTROL._verify_runtime_git_proof(sha, proof, observed)
+        with self.assertRaisesRegex(CONTROL.Refused, "requested SHA"):
+            CONTROL._verify_runtime_git_proof("b" * 40, proof, observed)
+        changed_blob = dict(observed)
+        first_path = sorted(changed_blob)[0]
+        mode, digest, _blob_oid = changed_blob[first_path]
+        changed_blob[first_path] = (mode, digest, "0" * 40)
+        with self.assertRaisesRegex(CONTROL.Refused, "archive bytes"):
+            CONTROL._verify_runtime_git_proof(sha, proof, changed_blob)
+        corrupted_tree = bytearray(proof)
+        corrupted_tree[-1] ^= 1
+        with self.assertRaisesRegex(CONTROL.Refused, "tree object identity"):
+            CONTROL._verify_runtime_git_proof(sha, bytes(corrupted_tree), observed)
+
+    def test_fixed_helper_extracts_bounded_runtime_data_and_never_replaces_a_pin(self):
+        history = OWNER_ACCEPTANCE.git(ROOT, "rev-list", "--max-count=2", "HEAD")
+        self.assertEqual(history.returncode, 0)
+        sha = history.stdout.decode("ascii").splitlines()[0]
+        files = OWNER_ACCEPTANCE.candidate_runtime_commit(ROOT, sha)
+        archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(ROOT, sha)
+        git_proof = OWNER_ACCEPTANCE.runtime_git_proof(ROOT, sha, files)
+        real_fstat, real_stat = os.fstat, os.stat
+
+        def root_metadata(info):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_blocks=getattr(info, "st_blocks", 0))
+
+        def fake_fstat(fd):
+            return root_metadata(real_fstat(fd))
+
+        def fake_stat(path, *args, **kwargs):
+            return root_metadata(real_stat(path, *args, **kwargs))
+
+        with tempfile.TemporaryDirectory(prefix="runtime-archive-helper-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "v3"
+            runtime_root.mkdir(mode=0o755)
+
+            def open_directory(path):
+                return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+            with (
+                mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                mock.patch.object(CONTROL, "_safe_root_dir"),
+                mock.patch.object(CONTROL, "_open_directory_nofollow",
+                                  side_effect=open_directory),
+                mock.patch.object(CONTROL, "_take_sha_lock", side_effect=lambda *_a, **_kw:
+                                  os.open(os.devnull, os.O_RDONLY)),
+                mock.patch.object(CONTROL, "_runtime_manifest", return_value="e" * 64),
+                mock.patch.object(CONTROL.os, "fchown"),
+                mock.patch.object(CONTROL.os, "fstat", side_effect=fake_fstat),
+                mock.patch.object(CONTROL.os, "stat", side_effect=fake_stat),
+            ):
+                CONTROL._install_runtime_archive(sha, archive_bytes, git_proof)
+                installed = runtime_root / sha
+                before = (installed / "lab-vm").read_bytes()
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._install_runtime_archive(sha, archive_bytes, b"bad proof")
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._install_runtime_archive(sha, b"not a tar archive", git_proof)
+                self.assertEqual((installed / "lab-vm").read_bytes(), before)
+                with self.assertRaises(CONTROL.Refused):
+                    CONTROL._install_runtime_archive("b" * 40, archive_bytes, git_proof)
+
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as source:
+                for relative, mode in files.items():
+                    self.assertEqual((installed / relative).read_bytes(),
+                                     source.extractfile(relative).read(), relative)
+                    self.assertEqual(stat.S_IMODE(os.lstat(installed / relative).st_mode),
+                                     mode, relative)
+            manifest = json.loads((installed / "manifest.json").read_bytes())
+            self.assertEqual(manifest["commit_sha"], sha)
+            self.assertEqual(set(row["path"] for row in manifest["files"]), set(files))
+            self.assertEqual(list((runtime_root / ".staging").iterdir()), [])
+
+
+class ProfileRuntimeUpdateTests(unittest.TestCase):
+    def update_fixture(self, *, runtime_api: int = CONTROL.PROFILE_RUNTIME_API):
+        owner_uid = os.getuid()
+        old_sha, new_sha = "a" * 40, "b" * 40
+        mapping = {
+            "schema_version": 2, "name": "dev", "owner_uid": owner_uid,
+            "state": "ready", "transaction": None,
+            "runtime": {
+                "sha": old_sha, "manifest_sha256": "c" * 64,
+                "helper_api": CONTROL.PROFILE_CONTROL_API,
+                "runtime_api": runtime_api,
+            },
+            "base": {"source_sha256": "d" * 64, "manifest_sha256": "e" * 64},
+            "resources": {"cpus": 2, "memory_mib": 2048, "ssh_port": 22223},
+            "accounts": {"vm": {"uid": 900}, "proxy": {"uid": 899}},
+            "units": {"vm": "dev.service"},
+            "workspace": {"path": "/workspace/retained", "device": 10, "inode": 11},
+            "provisioning": {"generation": "unchanged"},
+        }
+        core = SimpleNamespace(
+            Refused=CONTROL.Refused,
+            load_mapping=mock.Mock(return_value=(mapping, object())),
+            atomic_write_mapping=mock.Mock(),
+        )
+        info = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0,
+            st_nlink=1, st_dev=12, st_ino=13)
+        return owner_uid, old_sha, new_sha, mapping, core, info
+
+    def test_compatible_update_changes_only_the_runtime_pin_atomically(self):
+        owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
+        original = json.loads(json.dumps(mapping))
+        old_manifest, new_manifest = "c" * 64, "f" * 64
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-update-") as temporary:
+            with (
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_runtime_manifest",
+                                  side_effect=[old_manifest, new_manifest]) as manifest,
+                mock.patch.object(CONTROL, "_require_profile_units_stopped") as stopped,
+                mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
+                mock.patch.object(CONTROL.os, "lstat", return_value=info),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                CONTROL._update_profile_runtime("dev", new_sha, owner_uid)
+        core.load_mapping.assert_called_once_with(
+            "dev", expected_owner_uid=owner_uid, require_ready=False)
+        stopped.assert_called_once()
+        self.assertEqual(manifest.call_args_list[0].args, (old_sha,))
+        self.assertEqual(manifest.call_args_list[1].args, (new_sha,))
+        expected = json.loads(json.dumps(original))
+        expected["runtime"]["sha"] = new_sha
+        expected["runtime"]["manifest_sha256"] = new_manifest
+        core.atomic_write_mapping.assert_called_once_with(
+            pathlib.Path(temporary) / "dev" / "profile.json", expected,
+            expected_existing=(info.st_dev, info.st_ino))
+        self.assertEqual(mapping, original)
+
+    def test_runtime_update_refuses_incompatible_or_active_profile_without_writes(self):
+        for reason in ("api", "active", "candidate"):
+            with self.subTest(reason=reason):
+                owner_uid, _old_sha, new_sha, _mapping, core, info = self.update_fixture(
+                    runtime_api=(CONTROL.PROFILE_RUNTIME_API - 1 if reason == "api"
+                                 else CONTROL.PROFILE_RUNTIME_API))
+                stopped = mock.Mock()
+                if reason == "active":
+                    stopped.side_effect = CONTROL.Refused("profile units are active")
+                manifests = (["c" * 64, CONTROL.Refused("candidate helper API mismatch")]
+                             if reason == "candidate" else ["c" * 64, "f" * 64])
+                with (
+                    mock.patch.object(CONTROL, "_core", return_value=core),
+                    mock.patch.object(CONTROL, "_runtime_manifest", side_effect=manifests),
+                    mock.patch.object(CONTROL, "_require_profile_units_stopped", stopped),
+                    mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path("/not-used")),
+                    mock.patch.object(CONTROL.os, "lstat", return_value=info),
+                ):
+                    with self.assertRaises(CONTROL.Refused):
+                        CONTROL._update_profile_runtime("dev", new_sha, owner_uid)
+                core.atomic_write_mapping.assert_not_called()
 
 
 class ProfileResetTests(unittest.TestCase):
@@ -6828,11 +7094,11 @@ class SignedBundleTests(unittest.TestCase):
             for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
         }
         if committed_payloads == self.payloads:
-            _private_key, public_key, bundle_path, signature_path = CI_PROFILE.create_signed_bundle(
-                candidate_sha, self.directory)
-            bundle = bundle_path.read_bytes()
-            signature = signature_path.read_bytes()
-            payloads = self.verify(bundle, signature, trust_key=public_key)
+            # The temporary signer is confined to this local unit-test fixture;
+            # the hosted qualification program has no key-generation path.
+            bundle = self.bundle()
+            signature = self.sign(bundle)
+            payloads = self.verify(bundle, signature)
         else:
             # Local review commonly has uncommitted helper changes. Exercise
             # the same production verifier against the working-tree bundle

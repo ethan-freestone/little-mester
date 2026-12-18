@@ -15,6 +15,7 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -48,6 +49,9 @@ WORKSPACE_PROOF_BYTES = 64 * 1024 * 1024
 WORKSPACE_MAX_BYTES = WORKSPACE_PROOF_BYTES
 MAX_ARCHIVE_FILE = 4 * 1024 * 1024
 MAX_ARCHIVE_TOTAL = 16 * 1024 * 1024
+MAX_GIT_COMMIT_BYTES = 512 * 1024
+MAX_GIT_TREE_PROOF_BYTES = 1024 * 1024
+MAX_GIT_TREE_LIST_BYTES = 2 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-(?:[A-Za-z0-9]{8}|[0-9a-f]{32})$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 def _profile_runtime_files_from_source(source_bytes: bytes | None = None) -> dict[str, int]:
@@ -546,6 +550,7 @@ def profile_verification_target(name: str) -> dict:
 
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
+                  sha_explicit: bool = False,
                   workspace_dir: str | None = None, unsafe_recurse: bool = False,
                   reassign: bool = False,
                   guest_command: list[str] | None = None,
@@ -573,20 +578,35 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
     if operation == "install":
         if repository is None or sha is None:
             raise GateError("BLOCKED", "profile install requires a pinned candidate repository and SHA")
+        if prefix is not None:
+            raise GateError("BLOCKED", "profile runtime location is controlled by the enrolled fixed helper")
         existing_sha = _installed_profile_pin(name)
         if existing_sha is not None:
-            if prefix is not None:
-                raise GateError("BLOCKED", "--prefix applies only to a new profile runtime install")
+            if sha_explicit and sha != existing_sha:
+                raise GateError(
+                    "BLOCKED", f"profile {name} is already pinned to {existing_sha}; "
+                    "use the explicit update operation to change its runtime")
             # Reset/reprovision and idempotent install always dispatch the SHA
             # already recorded by the fixed helper, regardless of checkout HEAD.
             sha = existing_sha
-        else:
-            candidate_commit(repository, sha)
-            target = install_path(sha, prefix)
-            if target.exists() or target.is_symlink():
-                verify_install(repository, sha, prefix)
-            else:
-                install_candidate(repository, sha, prefix)
+        # Always send the exact archive and Git proof through the fixed helper,
+        # including when the immutable SHA directory already exists. The helper
+        # verifies proof before accepting immutable-runtime reuse.
+        install_candidate(repository, sha)
+        request = {"schema_version": 1, "operation": operation,
+                   "name": name, "runtime_sha": sha}
+    elif operation == "update":
+        if repository is None or sha is None or not sha_explicit:
+            raise GateError("BLOCKED", "profile runtime update requires an explicit --sha")
+        if prefix is not None:
+            raise GateError("BLOCKED", "--prefix is not supported for profile runtime updates")
+        existing_sha = _installed_profile_pin(name)
+        if existing_sha is None:
+            raise GateError("BLOCKED", f"profile {name} is not installed; use install first")
+        # Do not let checkout-side inventory verification authorize reuse.
+        # The fixed helper validates the exact proof/archive for both fresh and
+        # existing immutable runtime paths; this also covers a same-SHA update.
+        install_candidate(repository, sha)
         request = {"schema_version": 1, "operation": operation,
                    "name": name, "runtime_sha": sha}
     elif operation == "exec":
@@ -988,23 +1008,56 @@ def protected_executable(repo: pathlib.Path, path: str) -> str:
     return str(candidate)
 
 
-def git(repo: pathlib.Path, *args: str, capture: bool = True) -> subprocess.CompletedProcess:
+def git(repo: pathlib.Path, *args: str, capture: bool = True,
+        max_stdout_bytes: int | None = None) -> subprocess.CompletedProcess:
     executable = protected_executable(repo, GIT)
-    return subprocess.run(
-        [executable, "-C", str(repo), *args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        env={**clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-        check=False,
-    )
+    argv = [executable, "-C", str(repo), *args]
+    environment = {
+        **clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+    if max_stdout_bytes is None:
+        return subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None, env=environment, check=False)
+    if type(max_stdout_bytes) is not int or max_stdout_bytes < 0:
+        raise ValueError("bounded Git output requires a nonnegative byte limit")
+    process = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=environment, close_fds=True)
+    assert process.stdout is not None
+    output = bytearray()
+    try:
+        while len(output) <= max_stdout_bytes:
+            block = process.stdout.read(min(65536, max_stdout_bytes + 1 - len(output)))
+            if not block:
+                break
+            output.extend(block)
+        if len(output) > max_stdout_bytes:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise GateError("BLOCKED", "candidate Git object exceeds its fixed output bound")
+        returncode = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        process.stdout.close()
+    return subprocess.CompletedProcess(argv, returncode, bytes(output), b"")
 
 
 def _profile_runtime_files_from_git(repo: pathlib.Path, sha: str) -> dict[str, int]:
     """Read the selected commit's protected-consumer policy as Git blob data."""
     if not SHA_RE.fullmatch(sha):
         raise GateError("BLOCKED", "runtime inventory requires a full commit SHA")
-    result = git(repo, "show", f"{sha}:lib/vm/profile-control.py")
+    result = git(repo, "show", f"{sha}:lib/vm/profile-control.py",
+                 max_stdout_bytes=MAX_ARCHIVE_FILE)
     if result.returncode:
         raise GateError("BLOCKED", "pinned profile runtime inventory source is unavailable")
     try:
@@ -1016,10 +1069,12 @@ def _profile_runtime_files_from_git(repo: pathlib.Path, sha: str) -> dict[str, i
 def candidate_commit(repo: pathlib.Path, sha: str) -> None:
     if not SHA_RE.fullmatch(sha):
         raise GateError("BLOCKED", "candidate must be a full lowercase 40-character commit SHA")
-    resolved = git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}")
+    resolved = git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}",
+                   max_stdout_bytes=128)
     if resolved.returncode or resolved.stdout.decode("ascii", "replace").strip() != sha:
         raise GateError("BLOCKED", "candidate SHA is not an available exact commit")
-    runner_blob = git(repo, "show", f"{sha}:tools/vm-owner-acceptance")
+    runner_blob = git(repo, "show", f"{sha}:tools/vm-owner-acceptance",
+                      max_stdout_bytes=MAX_ARCHIVE_FILE)
     try:
         current = ENTRY.read_bytes()
     except OSError as error:
@@ -1028,11 +1083,148 @@ def candidate_commit(repo: pathlib.Path, sha: str) -> None:
         raise GateError("BLOCKED", "running acceptance runner does not match the pinned candidate")
 
 
+def candidate_runtime_commit(repo: pathlib.Path, sha: str) -> dict[str, int]:
+    """Resolve any locally available exact commit without requiring it to be HEAD."""
+    if not SHA_RE.fullmatch(sha):
+        raise GateError("BLOCKED", "runtime candidate must be a full lowercase commit SHA")
+    resolved = git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}",
+                   max_stdout_bytes=128)
+    if resolved.returncode or resolved.stdout.decode("ascii", "replace").strip() != sha:
+        raise GateError("BLOCKED", "runtime candidate SHA is not an available exact commit")
+    return _profile_runtime_files_from_git(repo, sha)
+
+
+def runtime_archive_from_git(repo: pathlib.Path, sha: str) -> bytes:
+    """Build a bounded archive from exact Git tree blobs, not checkout files or git-archive filters."""
+    files = candidate_runtime_commit(repo, sha)
+    tree = git(repo, "ls-tree", "-rz", "-r", sha, "--", *sorted(files),
+               max_stdout_bytes=MAX_GIT_TREE_LIST_BYTES)
+    if tree.returncode:
+        raise GateError("BLOCKED", "candidate Git tree is unavailable for exact runtime packaging")
+    objects = {}
+    for row in tree.stdout.split(b"\0"):
+        if not row:
+            continue
+        metadata, separator, raw_path = row.partition(b"\t")
+        columns = metadata.split()
+        if not separator or len(columns) != 3:
+            raise GateError("BLOCKED", "candidate Git tree entry is malformed")
+        try:
+            mode, object_type, object_id = (item.decode("ascii") for item in columns)
+            path = raw_path.decode("utf-8", errors="strict")
+        except UnicodeError as error:
+            raise GateError("BLOCKED", "candidate Git tree contains a non-text runtime path") from error
+        if path in objects:
+            raise GateError("BLOCKED", "candidate Git tree contains duplicate paths")
+        objects[path] = (mode, object_type, object_id)
+
+    payloads = {}
+    total_bytes = 0
+    for path, deployed_mode in sorted(files.items()):
+        entry = objects.get(path)
+        if (entry is None or entry[0] not in ("100644", "100755")
+                or (deployed_mode == 0o755 and entry[0] != "100755")
+                or entry[1] != "blob"
+                or re.fullmatch(r"[0-9a-f]{40}", entry[2]) is None):
+            raise GateError("BLOCKED", f"candidate Git object differs from the runtime allowlist: {path}")
+        remaining_bytes = min(MAX_ARCHIVE_FILE, MAX_ARCHIVE_TOTAL - total_bytes)
+        blob = git(repo, "cat-file", "blob", entry[2],
+                   max_stdout_bytes=remaining_bytes)
+        if blob.returncode:
+            raise GateError("BLOCKED", f"candidate Git blob is unavailable or oversized: {path}")
+        total_bytes += len(blob.stdout)
+        if total_bytes > MAX_ARCHIVE_TOTAL:
+            raise GateError("BLOCKED", "candidate runtime exceeds its fixed total-size bound")
+        payloads[path] = (deployed_mode, blob.stdout)
+
+    stream = io.BytesIO()
+    # The fixed helper's immutable tree verifier requires the full protected
+    # directory inventory even when an older supported runtime lacks a file in
+    # one of those directories. Empty directories are therefore explicit data.
+    directories = sorted(_runtime_directories(INSTALL_FILES),
+                         key=lambda value: (len(pathlib.PurePosixPath(value).parts), value))
+    try:
+        with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for path in directories:
+                item = tarfile.TarInfo(path + "/")
+                item.type = tarfile.DIRTYPE
+                item.mode = 0o755
+                item.uid = item.gid = 0
+                item.uname = item.gname = "root"
+                item.mtime = 0
+                archive.addfile(item)
+            for path, (mode, payload) in sorted(payloads.items()):
+                item = tarfile.TarInfo(path)
+                item.mode = 0o755 if mode == 0o755 else 0o644
+                item.uid = item.gid = 0
+                item.uname = item.gname = "root"
+                item.mtime = 0
+                item.size = len(payload)
+                archive.addfile(item, io.BytesIO(payload))
+    except (OSError, tarfile.TarError) as error:
+        raise GateError("BLOCKED", "candidate runtime data could not be safely packaged") from error
+    result = stream.getvalue()
+    if not result or len(result) > 32 * 1024 * 1024:
+        raise GateError("BLOCKED", "candidate runtime archive exceeds its fixed transfer bound")
+    return result
+
+
+def runtime_git_proof(repo: pathlib.Path, sha: str,
+                      files: dict[str, int] | None = None) -> bytes:
+    """Encode the commit and ancestor trees needed to bind runtime blobs to SHA."""
+    files = candidate_runtime_commit(repo, sha) if files is None else files
+    commit = git(repo, "cat-file", "commit", sha,
+                 max_stdout_bytes=MAX_GIT_COMMIT_BYTES)
+    if commit.returncode:
+        raise GateError("BLOCKED", "candidate Git commit object is unavailable")
+    headers, separator, _message = commit.stdout.partition(b"\n\n")
+    tree_headers = [line[5:] for line in headers.splitlines() if line.startswith(b"tree ")]
+    if not separator or len(tree_headers) != 1 or re.fullmatch(
+            rb"[0-9a-f]{40}", tree_headers[0]) is None:
+        raise GateError("BLOCKED", "candidate Git commit tree header is malformed")
+    tree_oids = {tree_headers[0].decode("ascii")}
+    for directory in _runtime_directories(files):
+        result = git(repo, "rev-parse", "--verify", f"{sha}:{directory}",
+                     max_stdout_bytes=128)
+        if result.returncode:
+            raise GateError("BLOCKED", f"candidate Git tree is unavailable: {directory}")
+        oid = result.stdout.decode("ascii", "replace").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", oid):
+            raise GateError("BLOCKED", f"candidate Git tree identity is malformed: {directory}")
+        tree_oids.add(oid)
+    trees: dict[str, bytes] = {}
+    total = 0
+    for oid in sorted(tree_oids):
+        remaining_tree_bytes = MAX_GIT_TREE_PROOF_BYTES - total
+        if remaining_tree_bytes <= 0:
+            raise GateError("BLOCKED", "candidate Git tree proof exceeds its fixed bound")
+        result = git(repo, "cat-file", "tree", oid,
+                     max_stdout_bytes=remaining_tree_bytes)
+        if result.returncode:
+            raise GateError("BLOCKED", "candidate Git tree object is unavailable")
+        total += len(result.stdout)
+        if total > 1024 * 1024:
+            raise GateError("BLOCKED", "candidate Git tree proof exceeds its fixed bound")
+        trees[oid] = result.stdout
+    encoded = bytearray(b"LMGITP1\0")
+    encoded.extend(struct.pack(">I", len(commit.stdout)))
+    encoded.extend(commit.stdout)
+    encoded.extend(struct.pack(">I", len(trees)))
+    for oid, payload in sorted(trees.items()):
+        encoded.extend(bytes.fromhex(oid))
+        encoded.extend(struct.pack(">I", len(payload)))
+        encoded.extend(payload)
+    if len(encoded) > 2 * 1024 * 1024:
+        raise GateError("BLOCKED", "candidate Git commit proof exceeds its fixed transfer bound")
+    return bytes(encoded)
+
+
 def changed_parent_guest_assets(repo: pathlib.Path, sha: str) -> list[str]:
     """Conservatively detect protected guest assets changed since accepted M1."""
     if not SHA_RE.fullmatch(sha):
         raise GateError("BLOCKED", "candidate SHA is not a full lowercase 40-character commit SHA")
-    result = git(repo, "diff", "--name-only", M1_ACCEPTED_SHA, sha, "--", *PARENT_GUEST_ASSETS)
+    result = git(repo, "diff", "--name-only", M1_ACCEPTED_SHA, sha, "--",
+                 *PARENT_GUEST_ASSETS, max_stdout_bytes=64 * 1024)
     if result.returncode:
         raise GateError("BLOCKED", "could not compare protected guest assets with accepted M1 source")
     changed = result.stdout.decode("utf-8", "strict").splitlines()
@@ -1279,7 +1471,7 @@ def verify_install(repo: pathlib.Path, sha: str,
                    prefix: pathlib.Path | None = None, *,
                    files: dict[str, int] | None = None) -> pathlib.Path:
     runtime_files = _profile_runtime_files_from_git(repo, sha) if files is None else files
-    directories = _runtime_directories(runtime_files)
+    directories = _runtime_directories(INSTALL_FILES) | _runtime_directories(runtime_files)
     root = install_path(sha, prefix)
     check_directory_chain(root, 0, 0o755)
     expected = set(runtime_files) | set(GENERATED_INSTALL_FILES) | directories
@@ -1343,7 +1535,8 @@ def verify_install(repo: pathlib.Path, sha: str,
                     f"relative={relative!r} "
                     f"observed[{_install_metadata(info)}] "
                     f"expected[type=regular uid=0 gid=0 mode={expected_mode_text} nlink=1]")
-            source = git(repo, "show", f"{sha}:{relative}")
+            source = git(repo, "show", f"{sha}:{relative}",
+                         max_stdout_bytes=MAX_ARCHIVE_FILE)
             installed = _read_install_bytes(repo, path, relative)
             if source.returncode or installed != source.stdout:
                 raise GateError("BLOCKED", "installed bytes do not match the pinned commit")
@@ -1412,295 +1605,28 @@ def _read_install_bytes(repo: pathlib.Path, path: pathlib.Path, relative: str) -
         return result.stdout
 
 
-INSTALL_WORKER = r'''import ctypes, fcntl, hashlib, json, os, pathlib, re, stat, sys, tarfile
-
-sha = sys.argv[1]
-prefix_text = sys.argv[3]
-prefix = pathlib.PurePosixPath(prefix_text)
-if (not re.fullmatch(r"[0-9a-f]{40}", sha) or os.geteuid() != 0
-        or not prefix.is_absolute() or str(prefix) != prefix_text
-        or prefix == pathlib.PurePosixPath("/") or ".." in prefix.parts):
-    raise SystemExit("REFUSED: invalid pinned install request")
-run_fd = os.open("/run", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-run_info = os.fstat(run_fd)
-if run_info.st_uid != 0 or run_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-    raise SystemExit("REFUSED: profile control runtime root is unsafe")
-try:
-    os.mkdir("little-mester-vm-control", 0o755, dir_fd=run_fd)
-    os.fsync(run_fd)
-except FileExistsError:
-    pass
-control_fd = os.open("little-mester-vm-control",
-                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     dir_fd=run_fd)
-control_info = os.fstat(control_fd)
-if (control_info.st_uid != 0 or control_info.st_gid != 0
-        or stat.S_IMODE(control_info.st_mode) != 0o755):
-    raise SystemExit("REFUSED: profile control lock directory is unsafe")
-
-def take_lock(name, mode, exclusive):
-    created = False
-    try:
-        lock_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                          | os.O_CLOEXEC, mode, dir_fd=control_fd)
-        created = True
-    except FileExistsError:
-        lock_fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                          dir_fd=control_fd)
-    lock_info = os.fstat(lock_fd)
-    if created:
-        os.fchown(lock_fd, 0, 0)
-        os.fchmod(lock_fd, mode)
-        os.fsync(lock_fd)
-        os.fsync(control_fd)
-        lock_info = os.fstat(lock_fd)
-    if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != 0
-            or lock_info.st_gid != 0 or stat.S_IMODE(lock_info.st_mode) != mode
-            or lock_info.st_nlink != 1 or lock_info.st_size != 0):
-        raise SystemExit("REFUSED: profile runtime coordination lock is unsafe")
-    try:
-        fcntl.flock(lock_fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-                    | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit("REFUSED: profile runtime coordination lock is busy")
-    return lock_fd
-
-maintenance_fd = take_lock("maintenance.lock", 0o600, False)
-sha_lock_fd = take_lock("sha-" + sha + ".lock", 0o644, True)
-parts = prefix.parts[1:] + ("v3",)
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-fd = os.open("/", flags)
-staging_fd = None
-target = None
-try:
-    root = os.fstat(fd)
-    if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise SystemExit("REFUSED: filesystem root is not protected")
-
-    def require_protected_ancestry(path, info, created):
-        failures = []
-        if not stat.S_ISDIR(info.st_mode):
-            failures.append("not-directory")
-        if stat.S_ISLNK(info.st_mode):
-            failures.append("symlink")
-        if info.st_uid != 0:
-            failures.append("uid-not-root")
-        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            failures.append("group-or-world-writable")
-        if not created and not info.st_mode & stat.S_IXOTH:
-            failures.append("missing-other-execute")
-        if failures:
-            raise SystemExit(
-                "REFUSED: installation ancestry is not root-owned and protected "
-                f"component={path!r} type={stat.filemode(info.st_mode)} "
-                f"uid={info.st_uid} gid={info.st_gid} "
-                f"mode={stat.S_IMODE(info.st_mode):04o} "
-                f"dev={info.st_dev} ino={info.st_ino} "
-                f"checks={','.join(failures)}"
-            )
-
-    walked = []
-    for component in parts:
-        walked.append(component)
-        created = False
-        try:
-            info = os.stat(component, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            os.mkdir(component, 0o755, dir_fd=fd)
-            created = True
-            info = os.stat(component, dir_fd=fd, follow_symlinks=False)
-        path = "/" + "/".join(walked)
-        if not created:
-            require_protected_ancestry(path, info, created)
-        child = os.open(component, flags, dir_fd=fd)
-        opened = os.fstat(child)
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            os.close(child)
-            raise SystemExit("REFUSED: installation ancestry changed while opening")
-        if created:
-            os.fchown(child, 0, 0)
-            os.fchmod(child, 0o755)
-            info = os.fstat(child)
-        require_protected_ancestry(path, info, created)
-        os.close(fd)
-        fd = child
-    try:
-        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        os.mkdir(".staging", 0o700, dir_fd=fd)
-        stage_info = os.stat(".staging", dir_fd=fd, follow_symlinks=False)
-    if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
-            or stage_info.st_uid != 0 or stage_info.st_gid != 0
-            or stat.S_IMODE(stage_info.st_mode) != 0o700):
-        raise SystemExit("REFUSED: runtime staging directory is unsafe")
-    staging_fd = os.open(".staging", flags, dir_fd=fd)
-    if (os.fstat(staging_fd).st_dev, os.fstat(staging_fd).st_ino) != (
-            stage_info.st_dev, stage_info.st_ino):
-        raise SystemExit("REFUSED: runtime staging directory changed while opening")
-    stage_name = sha + "-" + os.urandom(16).hex()
-    os.mkdir(stage_name, 0o755, dir_fd=staging_fd)
-    target = os.open(stage_name, flags, dir_fd=staging_fd)
-    os.fchmod(target, 0o755)
-    os.fchown(target, 0, 0)
-    manifest = json.loads(sys.argv[2])
-    expected = manifest["files"]
-    directories = set(manifest["directories"])
-    required_directories = set()
-    for name in expected:
-        required_directories.update(str(parent) for parent in pathlib.PurePosixPath(name).parents
-                                    if str(parent) != ".")
-    if directories != required_directories:
-        raise SystemExit("REFUSED: installer directory manifest does not match runtime files")
-    observed = set()
-    file_rows = []
-    total = 0
-    archive = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
-    for item in archive:
-        name = item.name.removeprefix("./").rstrip("/")
-        if name in directories:
-            if not item.isdir():
-                raise SystemExit("REFUSED: archive directory entry has an unsafe type")
-            observed.add(name)
-            continue
-        if name not in expected or not item.isreg() or item.size > 4 * 1024 * 1024:
-            raise SystemExit("REFUSED: archive has an unexpected path, link, type, or size")
-        total += item.size
-        if total > 16 * 1024 * 1024 or name in observed:
-            raise SystemExit("REFUSED: archive exceeds bounds or duplicates a member")
-        parent_fd = os.dup(target)
-        parent_parts = pathlib.PurePosixPath(name).parts[:-1]
-        for component in parent_parts:
-            try:
-                os.mkdir(component, 0o755, dir_fd=parent_fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(component, flags, dir_fd=parent_fd)
-            os.fchown(next_fd, 0, 0)
-            os.fchmod(next_fd, 0o755)
-            os.close(parent_fd)
-            parent_fd = next_fd
-        output = os.open(pathlib.PurePosixPath(name).name,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                         0o600, dir_fd=parent_fd)
-        source = archive.extractfile(item)
-        if source is None:
-            raise SystemExit("REFUSED: archive member could not be read")
-        digest = hashlib.sha256()
-        with source, os.fdopen(output, "wb") as stream:
-            remaining = item.size
-            while remaining:
-                chunk = source.read(min(65536, remaining))
-                if not chunk:
-                    raise SystemExit("REFUSED: archive member was truncated")
-                stream.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchown(stream.fileno(), 0, 0)
-            os.fchmod(stream.fileno(), expected[name])
-        file_rows.append({"path": name, "mode": expected[name], "size": item.size,
-                          "sha256": digest.hexdigest()})
-        os.close(parent_fd)
-        observed.add(name)
-    if observed != set(expected) | directories:
-        raise SystemExit("REFUSED: archive does not contain the exact runtime inventory")
-    manifest = {
-        "schema_version": 1,
-        "commit_sha": sha,
-        "profile_runtime_api": 2,
-        "control_helper_api_min": 3,
-        "control_helper_api_max": 3,
-        "files": sorted(({"path": row["path"],
-                           "git_mode": "100755" if row["mode"] == 0o755 else "100644",
-                           "sha256": row["sha256"]} for row in file_rows),
-                         key=lambda row: row["path"]),
-    }
-    manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":"),
-                                 ensure_ascii=True) + "\n").encode("ascii")
-    manifest_fd = os.open("manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                          | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444, dir_fd=target)
-    try:
-        os.fchown(manifest_fd, 0, 0)
-        os.fchmod(manifest_fd, 0o444)
-        view = memoryview(manifest_bytes)
-        while view:
-            count = os.write(manifest_fd, view)
-            if count <= 0:
-                raise SystemExit("REFUSED: runtime manifest write made no progress")
-            view = view[count:]
-        os.fsync(manifest_fd)
-    finally:
-        os.close(manifest_fd)
-    os.fsync(target)
-    os.close(target)
-    target = None
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
-        raise SystemExit("REFUSED: atomic no-replace runtime publication is unavailable")
-    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p,
-                          ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    renameat2.restype = ctypes.c_int
-    if renameat2(staging_fd, os.fsencode(stage_name), fd, os.fsencode(sha), 1) != 0:
-        raise SystemExit("REFUSED: runtime publication refused or raced")
-    os.fsync(staging_fd)
-    os.fsync(fd)
-    print("PINNED_INSTALL_CREATED")
-finally:
-    if target is not None:
-        os.close(target)
-    if staging_fd is not None:
-        os.close(staging_fd)
-    os.close(fd)
-    os.close(sha_lock_fd)
-    os.close(maintenance_fd)
-    os.close(control_fd)
-    os.close(run_fd)
-'''
-
-
 def install_candidate(repo: pathlib.Path, sha: str,
-                     prefix: pathlib.Path | None = None) -> pathlib.Path:
-    target = install_path(sha, prefix)
-    if target.exists() or target.is_symlink():
-        raise GateError("BLOCKED", "candidate installation path already exists; preserving it")
-    files = _profile_runtime_files_from_git(repo, sha)
-    sudo = protected_executable(repo, SUDO)
-    # Let sudo authenticate on the controlling terminal before its stdin is
-    # occupied by the immutable archive stream. The privileged worker itself
-    # runs non-interactively after this explicit authorization step.
-    authorization = subprocess.run(
-        [sudo, "-v"], stdin=None, stdout=None, stderr=None, env=clean_env(), check=False
-    )
-    if authorization.returncode:
-        raise GateError("BLOCKED", "privileged installation authorization was not granted")
-    archive = subprocess.Popen(
-        archive_arguments(repo, sha, protected_executable(repo, GIT), files=files),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=None,
-        env={**clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-    )
-    assert archive.stdout is not None
-    try:
-        worker = subprocess.run(
-            [sudo, "-n", PYTHON, "-I", "-c", INSTALL_WORKER, sha,
-             installer_manifest(files),
-             str(prefix if prefix is not None else INSTALL_PARENT.parent)],
-            stdin=archive.stdout,
-            env=clean_env(),
-            check=False,
-        )
-    except KeyboardInterrupt:
-        archive.terminate()
-        archive.wait()
-        raise
-    finally:
-        archive.stdout.close()
-    archive_status = archive.wait()
-    if worker.returncode or archive_status:
-        raise GateError("FAIL", "protected installation failed; any partial target is preserved")
+                      prefix: pathlib.Path | None = None) -> pathlib.Path:
+    files = candidate_runtime_commit(repo, sha)
+    archive = runtime_archive_from_git(repo, sha)
+    proof = runtime_git_proof(repo, sha, files)
+    request = {
+        "schema_version": 1,
+        "operation": "runtime-install",
+        "runtime_sha": sha,
+        "proof_bytes": len(proof),
+        "payload_bytes": len(archive),
+    }
+    envelope = (json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    result = subprocess.run(
+        [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], input=envelope + proof + archive,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), check=False)
+    if result.returncode:
+        detail = bounded_helper_diagnostic(result.stderr)
+        message = "fixed helper refused immutable runtime installation"
+        if detail:
+            message += f" ({detail})"
+        raise GateError("BLOCKED", message)
     return verify_install(repo, sha, prefix, files=files)
 
 
@@ -3333,7 +3259,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
                                                 "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "up", "down", "status", "verify", "accept", "ssh", "tui", "exec", "reset", "remove"),
+    p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "tui", "exec", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profiles-operation", choices=("list", "show"),
@@ -3362,6 +3288,7 @@ def parser() -> argparse.ArgumentParser:
                    help="explicitly replace the stopped fixed VM workspace assignment")
     p.add_argument("--milestone", choices=("M2",), help="owner acceptance milestone")
     p.add_argument("--sha", type=full_sha, help="full lowercase 40-character candidate commit SHA")
+    p.add_argument("--sha-explicit", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--prefix", type=install_prefix,
                    help="protected root-owned install prefix (default: /opt/little-mester)")
     p.add_argument("--repo", help="repository containing the exact candidate commit")
@@ -3402,7 +3329,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.system_vm or args.approve_system_vm_lifecycle
                 or args.workspace_dir or args.unsafe_recurse or args.reassign
                 or args.milestone or args.workspace or args.model or args.run_id or args.debug
-                or args.sha or args.repo or args.prefix is not None
+                or args.sha or args.sha_explicit or args.repo or args.prefix is not None
                 or args.prepare_dependencies or any(getattr(args, name) for name in workflow_modes)):
             parser().error("profile catalog/runtime operation cannot be combined with another mode")
         if args.profiles_operation:
@@ -3436,12 +3363,16 @@ def main(argv: list[str] | None = None) -> int:
                 or any(getattr(args, name) for name in workflow_modes)
                 or args.prepare_dependencies):
             parser().error("--profile-operation and --profile-name must be used together without another mode")
-        if args.profile_operation == "install":
+        if args.profile_operation in ("install", "update"):
             if (not args.sha or not args.repo or args.profile_dir
                     or args.profile_unsafe_recurse or args.profile_reassign):
-                parser().error("--profile-operation install requires --sha and --repo")
+                parser().error("profile runtime selection requires --sha and --repo")
+            if args.profile_operation == "update" and not args.sha_explicit:
+                parser().error("profile runtime update requires an explicit --sha")
+            if args.prefix is not None:
+                parser().error("profile runtime location is controlled by the enrolled fixed helper")
         elif args.profile_operation == "up":
-            if args.sha or args.prefix is not None:
+            if args.sha or args.sha_explicit or args.prefix is not None:
                 parser().error("profile up does not accept --sha or --prefix")
             if ((args.profile_unsafe_recurse or args.profile_reassign)
                     and not args.profile_dir):
@@ -3451,7 +3382,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.repo and not args.profile_dir:
                 parser().error("profile up --repo is valid only with --profile-dir")
         elif args.profile_operation == "exec":
-            if (args.sha or args.repo or args.prefix is not None or args.profile_dir
+            if (args.sha or args.sha_explicit or args.repo or args.prefix is not None or args.profile_dir
                     or args.profile_unsafe_recurse or args.profile_reassign
                     or not args.profile_command):
                 parser().error("profile exec requires a guest command and accepts no runtime/path options")
@@ -3459,7 +3390,7 @@ def main(argv: list[str] | None = None) -> int:
                                else args.profile_command_timeout)
             if not 1 <= timeout_seconds <= 3600:
                 parser().error("profile exec timeout must be between 1 and 3600 seconds")
-        elif (args.sha or args.repo or args.prefix is not None or args.profile_dir
+        elif (args.sha or args.sha_explicit or args.repo or args.prefix is not None or args.profile_dir
               or args.profile_unsafe_recurse or args.profile_reassign
               or args.profile_command is not None or args.profile_command_timeout is not None):
             parser().error("profile lifecycle operations other than install/up do not accept path or SHA options")
@@ -3471,6 +3402,8 @@ def main(argv: list[str] | None = None) -> int:
                 "unsafe_recurse": args.profile_unsafe_recurse,
                 "reassign": args.profile_reassign,
             }
+            if args.sha_explicit:
+                profile_options["sha_explicit"] = True
             if args.profile_operation == "exec":
                 profile_options.update({
                     "guest_command": args.profile_command,

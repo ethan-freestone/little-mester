@@ -342,6 +342,7 @@ class HostDependencyTests(unittest.TestCase):
     def test_vm_dispatcher_is_thin_and_preserves_docker_commands(self):
         source = (ROOT / "lab").read_text()
         self.assertIn('vm)', source)
+        self.assertIn('GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1', source)
         self.assertIn('dependency_scope=production', source)
         self.assertIn('dependency_scope=acceptance', source)
         self.assertIn('exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm', source)

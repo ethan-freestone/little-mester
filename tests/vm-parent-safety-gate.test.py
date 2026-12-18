@@ -1046,11 +1046,13 @@ class InstallFixtureCleanupTests(unittest.TestCase):
                          pathlib.Path("/run/little-mester-vm-control/maintenance.lock"))
         self.assertEqual(owner_acceptance.install_sha_lock(sha),
                          pathlib.Path(f"/run/little-mester-vm-control/sha-{sha}.lock"))
-        self.assertIn('take_lock("maintenance.lock", 0o600, False)',
-                      owner_acceptance.INSTALL_WORKER)
-        self.assertIn('take_lock("sha-" + sha + ".lock", 0o644, True)',
-                      owner_acceptance.INSTALL_WORKER)
-        self.assertIn('os.open(".staging", flags', owner_acceptance.INSTALL_WORKER)
+        self.assertFalse(hasattr(owner_acceptance, "INSTALL_WORKER"),
+                         "runtime extraction must stay in the fixed installed helper")
+        helper_source = (ROOT / "lib/vm/profile-control.py").read_text(encoding="utf-8")
+        self.assertIn('CONTROL_LOCK_ROOT / "maintenance.lock"', helper_source)
+        self.assertIn('CONTROL_LOCK_ROOT / f"{SHA_LOCK_PREFIX}{runtime_sha}.lock"',
+                      helper_source)
+        self.assertIn('os.open(".staging", os.O_RDONLY | os.O_DIRECTORY', helper_source)
 
 
 class SafetyGateCliIntegrationTests(unittest.TestCase):

@@ -158,12 +158,13 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo",
                       control_tests)
         self.assertIn("run: python3 tests/ci-kvm-profile.py", profile)
-        enrolled_source = profile_source[profile_source.index("def qualification_enrolled("):]
-        policy_check = enrolled_source.index(
-            "verify_restricted_interactive_authorization(instance, owner_uid)")
-        profile_vm_start = enrolled_source.index(
-            '[str(REPO / "lab"), "vm", "profile", "up", PROFILE_NAME,')
-        self.assertLess(policy_check, profile_vm_start)
+        enrolled_source = profile_source[
+            profile_source.index("def qualification_enrolled("):
+            profile_source.index("def main() -> int:")]
+        self.assertIn("hosted_trust_block_reason()", enrolled_source)
+        self.assertIn('record_profile_stage("profile_signature", "NOT RUN"', enrolled_source)
+        self.assertNotIn("verify_restricted_interactive_authorization", enrolled_source)
+        self.assertNotIn('"vm", "profile", "up"', enrolled_source)
 
 
 if __name__ == "__main__":

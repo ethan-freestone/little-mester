@@ -10,8 +10,9 @@ divergence requires an explicit reviewed change to the contract. The integration
 ## Three distinct identities and a narrow host control plane
 
 1. **Repository checkout** is development source and the public `./lab` CLI.
-   For named profiles, only an explicit `install` reads its committed full
-   `HEAD` SHA as a candidate.
+   A new named-profile `install` defaults to the committed full `HEAD` SHA;
+   explicit `--sha` selects any exact locally available commit. An explicit
+   runtime `update` also requires `--sha`.
 2. **Installed runtime** is protected, immutable code at
    `/opt/little-mester/v3/<full-commit-sha>`. An install is verified against
    that commit and may be shared by profiles that pin the same SHA.
@@ -21,7 +22,9 @@ divergence requires an explicit reviewed change to the contract. The integration
    metrics state, service identities and configuration.
 
 Changing branches or files in a checkout must not rebuild, invalidate, or
-retarget any installed profile. Commands that execute or start profile runtime
+retarget any installed profile. Only an explicit install/update selection can
+read another commit, and that selection never implicitly retargets an existing
+profile. Commands that execute or start profile runtime
 code resolve the profile's recorded SHA, validate that exact protected
 installation, and dispatch through it; they must not derive the runtime from the
 caller's current `HEAD`. Fixed-helper safety operations (`status`, `down`,
@@ -32,12 +35,17 @@ different SHAs. Identical immutable runtime bytes may be shared, but mutable VM
 state and host resources may not. Metadata is protected from the guest and
 workspace, validated fail-closed, and changed atomically.
 
-An explicit future `update` may change a profile's SHA reference after separate
-compatibility/preservation design. **No profile update, upgrade, or migration
-command is part of this integration PR.** Re-installing an existing profile at a
-different SHA must refuse without changing its state; it must not act as an
-implicit update. Missing, unsafe, or incomplete runtime references fail closed
-for operations that execute runtime code. Fixed-helper safety operations
+An explicit `update --sha <SHA>` is implemented separately from profile install
+and control-artifact update. It accepts only a stopped profile and a candidate
+runtime whose manifest declares the fixed helper/runtime API contract; it
+atomically changes only the runtime SHA and manifest digest in protected profile
+metadata. Disk, workspace, configuration, authentication and other profile
+state are retained. There is no disk/configuration migration; API-incompatible
+candidates refuse without changing the mapping. This compatibility rule has
+focused local contract tests but still needs technical/host validation. Repeating
+`install` on a profile already pinned to another SHA refuses rather than acting
+as an implicit update. Missing, unsafe, or incomplete runtime references fail
+closed for operations that execute runtime code. Fixed-helper safety operations
 (`status`, `down`, `reset`, `remove`, and profile display) may still operate from
 valid protected profile metadata when the pinned runtime is damaged or missing.
 
@@ -50,9 +58,9 @@ bounded versioned record containing only an allowlisted operation, profile name
 and operation-specific validated data; it accepts no arbitrary executable,
 unit, QEMU option or privileged path. It never executes code from the mutable
 checkout or guest workspace. It resolves and verifies the profile's manifest,
-then launches the profile runtime from that exact immutable `/opt/.../<SHA>`
-tree as the fixed owner; generated profile systemd units likewise execute the
-exact SHA-addressed runtime. Profile installation cannot replace this helper,
+then loads only the runtime modules from that exact immutable `/opt/.../<SHA>`
+tree and drops to the fixed service identity before lifecycle execution;
+generated profile systemd units invoke the fixed helper. Profile installation cannot replace this helper,
 upgrade another profile, or alter the existing `/usr/lib/little-mester-vm`
 singleton runtime/units. A new runtime must declare a compatible helper API;
 mismatch refuses with a safe diagnostic. Updating the helper itself is a
@@ -343,40 +351,31 @@ Unknown helper API or metadata schemas refuse before profile metadata, accounts,
 units, or VM state are mutated. The legacy `/usr/lib/little-mester-vm` singleton
 is not a bootstrap source and is neither copied nor updated.
 
-For profile `install`, the checkout-side CLI selects only its full committed
-`HEAD` and supplies the repository path as data to the authorized helper. The
-helper validates the request and owner, then obtains the commit/tree/blob bytes
-using fixed `/usr/bin/git` operations run with the invoking owner's UID and a
-sanitized environment (`GIT_NO_REPLACE_OBJECTS=1`, `GIT_NO_LAZY_FETCH=1`,
-`GIT_CONFIG_NOSYSTEM=1`, isolated empty global config/home, and system/global
-config, hooks, filters, pagers and fsmonitor disabled). It verifies `HEAD`
-equals the requested full SHA, reads the
-committed `profile-runtime.json` as data, and validates its exact schema:
-`schema_version`, `profile_runtime_api`, `control_helper_api_min`,
-`control_helper_api_max`, the fixed `entrypoint` `lib/vm/profile-runtime.py`,
-and a unique list of `{path, git_mode}` runtime files. Every listed path must
-exist in the committed tree as a regular blob with mode `100644` or `100755`;
-links/gitlinks and paths outside the exact ASCII relative-path grammar are
-rejected: a path must begin `lib/vm/` or `agent/opencode/plugins/`, contain only
-`[A-Za-z0-9._/-]`, have no empty, `.` or `..` component, no backslash, and no
-leading/trailing slash. Only this declared runtime inventory plus the descriptor
-is installed;
-other checkout files are ignored. The helper reads each named blob directly; it
-does not use checkout/archive hooks, filters, or execute candidate code. The
-root-owned extractor rejects traversal, duplicates, undeclared archive entries
-and unsafe modes, and writes a temporary root-owned tree using dirfd/no-follow
-operations. The fixed bounds are 4,096 entries, 256 MiB total, 16 MiB per blob,
-and 240 bytes per path; exceeding any bound refuses before publication. It
-compares every blob digest and inventory entry with the Git tree, fsyncs, then
-atomically publishes `/opt/little-mester/v3/<SHA>` and a root-owned manifest.
-Directories are root-owned mode `0555`; Git `100644` files become `0444`, Git
-`100755` files become `0555`; the manifest is root-owned mode `0444`. No hard
-links, writable bits, special files or extra paths are accepted. The descriptor
-`profile-runtime.json` is one additional manifest inventory entry with its own
-digest; it does not need to self-list, avoiding recursive hashing.
-Candidate code remains data throughout installation;
-later lifecycle execution is only from the verified pinned tree under its
-profile service identity.
+For profile `install` and `update`, the owner-side CLI resolves the requested
+commit and reads only Git objects using fixed `/usr/bin/git` operations with a
+sanitized environment; it does not use working-tree bytes, checkout hooks,
+filters, pagers or fsmonitor. The owner packages the allowlisted runtime blobs
+and a bounded proof containing the exact commit object and the ancestor tree
+objects needed for those paths. The fixed root helper receives only framed
+binary proof/archive data, recomputes the Git SHA-1 object identities, verifies
+that the commit names the supplied root tree, verifies each path's tree entries,
+mode and blob object ID, and compares those IDs with the bytes it extracts. The
+helper does not run candidate Git or candidate code as root. A supplied proof
+must validate even when the same SHA already exists; reuse cannot skip proof or
+archive validation.
+
+The fixed helper's runtime allowlist and API constants remain authoritative. Its
+bounded extractor rejects traversal, duplicate/unexpected entries, links,
+special files, unsafe modes, malformed tar framing and trailing data. Limits are
+32 MiB for the archive, 2 MiB for the Git proof, 4 MiB per file and 16 MiB total
+runtime file contents. Extraction occurs in a root-owned staging directory with
+descriptor-relative/no-follow operations; files and directories are normalized
+to the fixed runtime modes. The helper validates the candidate's declared API,
+creates a root-owned manifest with commit SHA and per-file SHA-256, fsyncs, then
+publishes `/opt/little-mester/v3/<SHA>` atomically. Existing installations are
+never overwritten. Candidate code remains data throughout installation; later
+lifecycle execution is only from the verified pinned tree under its profile
+service identity.
 
 The fixed owner protocol invokes
 `/usr/libexec/little-mester-vm/profile-control` with **no arguments** by members
@@ -391,46 +390,38 @@ neither is available through the sudoers rule or owner request schema.
 Both systemd-only modes take a shared maintenance lease and fail closed on the
 maintenance marker. `profile-unit-stop` does not reacquire a catalog/profile
 lock already held by the initiating `down` operation.
-The owner-facing helper reads one size-bounded JSON request from stdin
-and validates an explicit `protocol: 1`, exact keys, enum operations and
+The owner-facing helper reads one size-bounded JSON request from stdin and
+validates `schema_version: 1`, exact keys, allowlisted operations and the
 profile-name grammar. It derives the authorized owner UID only from sudo's
-reset `SUDO_UID`/`SUDO_USER` invocation context, requires that UID to equal the
-root-owned enrolled owner and be in the dedicated control group, and rejects
-direct/root or mismatched invocations; a request cannot supply or override
-caller identity. Owner-facing control operations reject a direct/root invocation.
-The only privileged operations are the explicit signed common bootstrap, the
-fixed owner-request protocol, and literal systemd singleton/profile-stop modes;
-each accepts only its exact typed operation and is not a general root shell or
-package-manager hook. The VM, proxy and
-workspace service identities are never members of the owner group. Protocol v1, profile metadata
-schema v1, install manifest schema v1 and profile-runtime API v1 are separate,
-explicit version fields. Unknown or incompatible versions fail before effects;
-ordinary operations never migrate metadata or update the helper.
+`SUDO_UID` invocation context, requires that UID to equal the root-owned enrolled
+owner and be in the dedicated control group, and rejects direct/root or
+mismatched invocations; a request cannot supply or override caller identity.
+The VM, proxy and workspace service identities are never members of the owner
+group. Protocol v1, mapping schema v2, runtime-manifest schema v1, helper API 3
+and profile-runtime API 2 are separate explicit versions. Unknown or
+incompatible versions fail before effects; ordinary operations do not migrate
+metadata or update the control helper.
 
-Protocol v1 has operation-specific exact schemas: `install` accepts only the
-profile name, repository path and candidate full SHA; `control.update` accepts
-only a transaction operation and a bounded signed artifact payload framed after
-the JSON header (the declared length and digest must match); recovery accepts
-only the matching transaction ID and signed artifact. Ordinary lifecycle
-operations accept a profile name plus only their documented typed fields;
-`settings.set` accepts only model ID/theme; inventory/prune accept only
-`dry_run`; reset/remove accept only the profile name. No operation accepts
-arbitrary argv, executable, unit name, environment, `cwd`, SSH command, or
-privileged path. The helper canonicalizes workspace/repository paths as data and
-validates ownership, mount identity and overlap before use. Destructive
-confirmation happens inside the fixed helper through `/dev/tty`; it prints the
-effect summary and requires the exact operation/profile or candidate-SHA
-confirmation. `--yes` and noninteractive stdin cannot bypass it. Prune's
-confirmation string names the complete sorted set; any change on locked rescan
-aborts and requires a fresh preview.
-No ordinary owner operation is accepted while a control-transaction marker
-exists. The fixed `control.update --recover` path is the sole helper exception:
-it requires the exact journaled transaction ID and signed artifact, verifies the
-marker owner/inode and every old/new object identity, then resumes or rolls back
-only that transaction. It cannot clear a fixed-system code-update marker. If
-the helper cannot run, the administrator repeats the signed common bootstrap in
-recovery mode; unverified state is retained for inspection. No marker is
-auto-cleared by timeout.
+The protocol has operation-specific exact schemas: named `install` and `update`
+carry only a profile name and full SHA; the separate `runtime-install` request
+has exact proof/archive lengths followed by their binary payloads. Lifecycle,
+inventory, prune, reset and remove accept only their documented typed fields. No
+request accepts arbitrary argv, executable, unit name, environment, `cwd`, SSH
+command or privileged path. The helper canonicalizes workspace/repository paths
+as data and validates ownership, mount identity and overlap before use.
+Destructive confirmation happens inside the fixed helper through `/dev/tty`; it
+prints the effect summary and requires the exact operation/profile or candidate
+SHA confirmation. `--yes` and noninteractive stdin cannot bypass it. Prune's
+confirmation names the complete sorted set; any change on locked rescan aborts
+and requires a fresh preview.
+
+Ordinary helper requests refuse while a control-transaction marker exists. The
+signed common bootstrap/control-update protocol remains a design boundary, not
+a wired public workflow in this checkout; the fixed helper has no
+`control.update --recover` owner operation. If control enrollment or recovery is
+needed, stop for the administrator-authorized signed process. Do not execute
+checkout code as root or clear an unverified marker. No marker is auto-cleared
+by timeout.
 
 The owner request arrives on stdin, then interactive operations reopen the
 controlling terminal through `/dev/tty` for confirmation or terminal I/O; they
@@ -1060,12 +1051,11 @@ later step needs catalog access it releases lower-ranked locks and reacquires
 in order. Thus slow Git reads, VM startup, stop, TUI sessions and tree deletion
 do not hold the catalog lock.
 
-Profile services and public dispatch hold a shared SHA lock using fixed
-`/usr/bin/flock` wrappers. A generated service unit runs only
-`/usr/bin/flock --no-fork --shared <root-owned-lock> /usr/bin/python3 -B -I
-/opt/little-mester/v3/<SHA>/lib/vm/profile-runtime.py ...`; `--no-fork` keeps
-QEMU as systemd's MainPID, and the lock descriptor is non-CLOEXEC through the
-runtime's final `exec` into QEMU. Lock files are root-owned and non-replaceable
+Profile services and public dispatch hold a shared SHA lock through the fixed
+helper and its verified runtime-module loading. Generated profile units invoke
+only the fixed root helper; it validates the recorded manifest, loads the
+selected immutable runtime modules, drops to the fixed service identity, and
+executes the selected lifecycle operation. Lock files are root-owned and non-replaceable
 under `/run/little-mester-vm-control`, and their stable parent is created by the
 common bootstrap and recreated by `systemd-tmpfiles`. The runtime is opened and
 manifest-verified before dispatch. The pruner takes a nonblocking exclusive SHA
@@ -1224,13 +1214,16 @@ the removal allowlist.
 ## Public command grammar
 
 The profile option appears before the operation and defaults predictably to
-`default`; profile names match `[a-z][a-z0-9-]{0,31}` and the reserved names
+`default`; optional full `--sha` appears in the same leading-option area and is
+valid only for install/update. Install defaults to committed `HEAD`; update
+requires an explicit SHA. Profile names match `[a-z][a-z0-9-]{0,31}` and the reserved names
 `system`, `profiles`, `installations`, `prune`, `bootstrap`, `control`, and
 `prepare-dependencies` are
 rejected; there is no hidden current-profile selection. The shared baseline is:
 
 ```text
-./lab vm [--profile NAME] install
+./lab vm [--profile NAME] [--sha SHA] install
+./lab vm [--profile NAME] --sha SHA update  # fixed API-compatible, stopped profile only
 ./lab vm [--profile NAME] up [--dir WORKSPACE] [--unsafe-recurse] [--reassign]
 ./lab vm [--profile NAME] status|down|verify|accept|ssh|tui
 ./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
@@ -1332,16 +1325,26 @@ successful attempt leaves the profile running. Its TUI probe does not submit a
 prompt or make a provider/model call. Reports are private and identify the
 selected profile, runtime, workspace and disk.
 
-Hosted named-profile KVM qualification continues to exercise real signed install,
-systemd workspace/VM startup, guest network/workspace/metrics, SSH/TUI,
-persistence and cleanup paths. It now also calls the public read-only `verify`
-command and reports that as hosted functional evidence. Hosted CI is not owner
-authorization, physical-host acceptance, real provider authentication/model
-evidence, or an Ariadne result. The public lifecycle acceptance path is
-implemented. The focused profile-control, owner-acceptance, systemd and hosted-
-diagnostics unit suites pass locally; full serial validation and exact-candidate
-security review remain outstanding before it can be treated as an accepted
-implementation.
+Hosted named-profile KVM qualification is currently blocked at a fail-closed
+trust preflight before candidate installation or runner host mutation. This
+checkout has no external signer, authenticated release-key fingerprint, or
+integrated source for those trust inputs; hosted code must not create or enroll a
+runner-only signing key. Consequently, no install, systemd workspace/VM startup,
+guest network/workspace/metrics, SSH/TUI, persistence, or cleanup result is claimed
+for this candidate. Hosted Run #410 is historical baseline evidence only, not a
+requalification of these changes. Hosted CI is not owner authorization,
+physical-host acceptance, real provider authentication/model evidence, or an
+Ariadne result.
+
+The public read-only `verify` and explicitly authorized lifecycle `accept` paths
+remain implemented, but the current hosted lane cannot reach them before the
+independent trust prerequisite is supplied and integrated. Local profile-control,
+owner-acceptance, systemd, hosted-diagnostics and full serial validation passed on
+the uncommitted code/workflow tree (baseline HEAD
+`9f0381f6de5e6825560a407148b897d42bb8ecda`). Ticket and documentation updates
+were made afterward; the ticket store passed its canonical validator separately.
+This establishes local regressions and hygiene only; exact-candidate security
+review, hosted qualification, and owner acceptance remain outstanding.
 
 See [the Ariadne profile runbook](vm-profile-ariadne-runbook.md) for the current
 host-specific stop condition and owner handoff. Do not use the fixed singleton's
@@ -1517,15 +1520,18 @@ and named-profile acceptance to parity merely to reduce workflow count. No
 consolidation or acceptance expansion is authorized by this note; confirm
 candidate behavior against each contract and preserve meaningful negative tests.
 
-- A first `install` is the only profile operation dependent on checkout `HEAD`:
-  it uses only the committed tree at the full `HEAD` SHA (uncommitted
-  working-tree changes are not installed), creates or verifies/reuses the
-  immutable install, then creates the selected profile. For an existing profile
+- A first `install` defaults to the committed tree at full `HEAD`; explicit
+  `--sha` selects any exact locally available commit (uncommitted working-tree
+  changes are never installed). It creates or verifies/reuses the immutable
+  install, then creates the selected profile. For an existing profile
   the owner runner obtains the SHA from the fixed helper's protected catalog;
   repeating `install` is idempotent at that SHA, and after reset it explicitly
   reprovisions at that SHA regardless of checkout branch. It never overwrites
-  an existing runtime or retargets a profile. No `--sha` or `/opt` path is
-  required in ordinary use. It requires the common compatible helper installed
+  an existing runtime or silently retargets a profile. Separate `update --sha`
+  requires a stopped profile and the fixed API compatibility contract, performs
+  no guest/disk migration, and retains profile state; incompatible candidates
+  refuse without changing the mapping. No `/opt` path is required in ordinary
+  use. The flow requires the common compatible helper installed
   through the planned signed bootstrap workflow; that public workflow is not
   wired in this checkout. Missing helper/enrollment names that prerequisite,
   not a checkout sudo fallback. Legacy/unknown trees are preserved and not
@@ -1580,9 +1586,9 @@ candidate behavior against each contract and preserve meaningful negative tests.
   `reset`, `remove`, and profile display) do not need a valid runtime tree and
   never execute candidate code; this permits safe stop/removal of a damaged
   install. `profiles list`, global inventory and prune are helper-only queries.
-  Guest/user actions are delegated only to the exact
-  `/opt/little-mester/v3/<SHA>/lib/vm/profile-runtime.py` entrypoint. No public
-  profile operation imports executable modules from the checkout.
+  Guest/user actions are delegated only to files in the exact verified
+  `/opt/little-mester/v3/<SHA>` runtime. No public profile operation imports
+  executable modules from the checkout.
 - Pre-workspace-account schema-v2 mappings remain readable and manageable
   (`list`, `show`, `status`, `down`, and confirmed `remove`) without rewriting
   the mapping, changing its runtime pin, or resetting its guest state. Because

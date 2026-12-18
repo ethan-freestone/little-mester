@@ -6151,10 +6151,11 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
                          [str(root / "lab"), "vm", "profile", "tui", PROFILE.PROFILE_NAME])
         self.assertEqual(profile_check.call_args.kwargs["readiness_timeout"], 17)
 
-    def test_hosted_profile_lane_runs_and_reports_public_readonly_verify(self):
+    def test_hosted_profile_lane_stops_before_public_profile_verify(self):
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        self.assertIn('with profile_acceptance_stage("public_profile_verify")', source)
-        self.assertIn('[str(REPO / "lab"), "vm", "--profile", PROFILE_NAME, "verify"]', source)
+        self.assertIn("hosted_trust_block_reason()", source)
+        self.assertNotIn("public_profile_verify", source)
+        self.assertNotIn("candidate_install", source)
         self.assertIn("public_profile_verify", PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
         self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
             "public_profile_verify"], ("profile_vm_start",))
@@ -6174,13 +6175,8 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
     def test_forced_stop_restart_uses_supported_shared_timed_run_reporting_without_vm(self):
         restart = PROFILE.Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        start = source.index("restart_result = timed_run(")
-        end = source.index('print(f"profile_forced_stop_restart=PASS', start)
-        restart_invocation = source[start:end]
-        self.assertIn("progress=_profile_startup_progress(instance)", restart_invocation)
-        self.assertNotIn("reporter=", restart_invocation)
-        self.assertNotIn("stage=", restart_invocation)
-        self.assertNotIn("progress_interval=", restart_invocation)
+        self.assertIn("hosted_trust_block_reason()", source)
+        self.assertNotIn("restart_result = timed_run(", source)
 
         with mock.patch.object(PROFILE, "run", wraps=PROFILE.run) as shared_run:
             result = PROFILE.timed_run(restart, ["/usr/bin/true"], timeout=5)
@@ -6205,33 +6201,12 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             PROFILE.qualify_profile_interactive_ssh))
         self.assertNotIn(".bashrc", inspect.getsource(PROFILE.pty_ssh))
 
-    def test_interactive_failure_is_mandatory_but_vm_start_duration_is_independent(self):
+    def test_unrun_functional_stages_keep_diagnostic_summary_semantics(self):
         source = inspect.getsource(PROFILE.qualification_enrolled)
-        start = source.index('with profile_acceptance_stage("profile_vm_start"')
-        noninteractive = source.index("qualify_profile_noninteractive_guest_exec(")
-        timeout = source.index("qualify_profile_guest_timeout(instance)")
-        interactive = source.index("qualify_profile_interactive_ssh(")
-        tui = source.index("qualify_profile_tui_independently(instance, env)")
-        forced_stop = source.index("Stage.PROFILE_FORCED_PROCESS_STOP", tui)
-        end = source.index('workspace_service_evidence =', interactive)
-        self.assertIn("pty_tui(env, reporter=tui_timer)",
-                      inspect.getsource(PROFILE.qualify_profile_tui_independently))
-        self.assertLess(start, interactive)
-        self.assertLess(noninteractive, interactive)
-        self.assertLess(noninteractive, timeout)
-        self.assertLess(timeout, interactive)
-        self.assertLess(tui, forced_stop)
-        for result_label in (
-                "profile_forced_stop_signal=PASS", "profile_forced_stop_death=PASS",
-                "profile_forced_stop_down=PASS", "profile_forced_stop_artifact_cleanup=PASS",
-                "profile_forced_stop_restart=PASS", "profile_forced_stop_persistence="):
-            self.assertIn(result_label, source)
-        self.assertIn("disk_marker_retained and workspace_marker_retained", source)
-        self.assertNotIn('profile_forced_stop_recovery=PASS disk_marker=true', source)
-        self.assertIn('record_profile_stage(\n                "interactive_ssh", "FAIL"',
-                      source[interactive:end])
-        self.assertIn("with startup_timer.timed_stage(Stage.PROFILE_VM_START_READINESS)",
-                      source[start:interactive])
+        self.assertIn("hosted_trust_block_reason()", source)
+        self.assertNotIn("qualify_profile_noninteractive_guest_exec(", source)
+        self.assertNotIn("qualify_profile_interactive_ssh(", source)
+        self.assertNotIn("qualify_profile_tui_independently(", source)
 
         with (mock.patch.dict(PROFILE.PROFILE_SUMMARY_STAGES, {}, clear=True),
               mock.patch.object(PROFILE, "PROFILE_JOB_MODE", "named-profile")):
