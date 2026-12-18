@@ -4197,6 +4197,14 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "fixed namespace"):
             CI_PROFILE._probe_marker_payload("unrelated-account", 1200, 975, 321)
 
+    def test_acceptance_sudo_uses_the_recorded_owners_clean_environment(self):
+        with mock.patch.object(CI_PROFILE.pwd, "getpwuid",
+                               return_value=SimpleNamespace(pw_dir="/home/test-owner")):
+            self.assertEqual(CI_PROFILE._acceptance_clean_environment(1200), {
+                "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME": "/home/test-owner", "LANG": "C", "LC_ALL": "C", "TERM": "dumb",
+            })
+
     def test_acceptance_probe_marker_is_published_through_durable_atomic_helper(self):
         with tempfile.TemporaryDirectory(prefix="acceptance-probe-publisher-") as raw:
             parent = pathlib.Path(raw) / "host-state"

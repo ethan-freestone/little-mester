@@ -1197,15 +1197,18 @@ def qualify_profile_interactive_ssh(instance, env: dict[str, str], *, reporter=N
     return pty_ssh(env, command_token=uuid.uuid4().hex, reporter=reporter)
 
 
+def _acceptance_clean_environment(owner_uid: int) -> dict[str, str]:
+    owner = pwd.getpwuid(owner_uid)
+    return {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+            "LANG": "C", "LC_ALL": "C", "TERM": "dumb"}
+
+
 def _acceptance_host_sudo(owner_uid: int, arguments: list[str], *,
                           timeout: int = 15) -> subprocess.CompletedProcess:
-    owner = pwd.getpwuid(owner_uid)
-    clean_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
-                 "LANG": "C", "LC_ALL": "C", "TERM": "dumb"}
     return subprocess.run(
         ["/usr/bin/sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-        check=False, env=clean_env)
+        check=False, env=_acceptance_clean_environment(owner_uid))
 
 
 def _probe_marker_payload(name: str, owner_uid: int, control_gid: int,
@@ -1461,6 +1464,7 @@ def _remove_empty_probe_marker_directory(owner_uid: int) -> None:
 
 def verify_restricted_interactive_authorization(instance, owner_uid: int) -> None:
     """Exercise the installed sudo policy as a control-group caller, not the owner."""
+    clean_env = _acceptance_clean_environment(owner_uid)
     control_gid = grp.getgrnam("lm-vm-control").gr_gid
     caller = "lm-policy-" + uuid.uuid4().hex[:16]
     try:
