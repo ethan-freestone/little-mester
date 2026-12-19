@@ -304,10 +304,12 @@ workspace is shared live rather than checked out inside the VM.
   still works with the same flow.
 - **Host metrics routing:** Docker-mode TUI uses the internal Compose service name
   `metrics:19532`; direct-VM TUI uses the fixed guest endpoint `10.0.2.100:19532`, forwarded
-  by QEMU to the host-loopback metrics listener. The launcher selects a fixed `METRICS_MODE`
-  (`docker` or `vm`); the plugin maps only those modes and does not accept workspace-selected
-  URLs. Keep the VM route behind the existing `guestfwd` with `restrict=on`; do not publish a
-  metrics host port or add a direct host/LAN route.
+  by QEMU `guestfwd` to a mode-0600 host Unix socket private to that VM's service identity.
+  Named profiles have distinct sockets and metrics histories, and QEMU startup waits for its
+  own socket to be ready. The launcher selects a fixed `METRICS_MODE` (`docker` or `vm`); the
+  plugin maps only those modes and does not accept workspace-selected URLs. Keep the VM route
+  behind `guestfwd` with `restrict=on`; do not create a host TCP listener or add a direct
+  host/LAN route.
 - **Egress:** QEMU user networking runs with `restrict=on`; the only way out is a host-side
   allowlisting HTTP(S) proxy exposed through `guestfwd` (`10.0.2.100:3128`). Docker, apt,
   npm and pip are configured to use it. This is where `.mester-egress` `allowed_domains`

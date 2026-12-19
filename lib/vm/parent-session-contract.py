@@ -11,6 +11,8 @@ import stat
 
 
 GUEST_HELPER = pathlib.Path(__file__).with_name("guest-user-dirs.py").read_bytes()
+CLOUD_INIT_STATUS_HELPER = pathlib.Path(__file__).with_name("cloud-init-status.py").read_bytes()
+PARENT_GUEST_PROBES_HELPER = pathlib.Path(__file__).with_name("parent-guest-probes.py").read_bytes()
 
 TUI_LAUNCHER_TEMPLATE = b"""#!/bin/sh
 set -eu
@@ -82,6 +84,10 @@ ASSETS = {
     "/usr/local/libexec/lm-opencode": (OPENCODE_RUNNER, "0755"),
     "/usr/local/libexec/lm-opencode-auth": (AUTH_LAUNCHER, "0755"),
     "/usr/local/libexec/lm-guest-user-dirs.py": (GUEST_HELPER, "0644"),
+    "/usr/local/libexec/mester-vm-cloud-init-status.py":
+        (CLOUD_INIT_STATUS_HELPER, "0644"),
+    "/usr/local/libexec/lm-parent-guest-probes.py":
+        (PARENT_GUEST_PROBES_HELPER, "0644"),
     "/usr/local/libexec/lm-guest-opencode-preferences.py":
         (pathlib.Path(__file__).with_name("guest-opencode-preferences.py").read_bytes(), "0644"),
 }

@@ -1,6 +1,6 @@
 import argparse
-import hashlib
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -23,6 +23,12 @@ loader = importlib.machinery.SourceFileLoader("vm_owner_acceptance", str(ENTRY))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 acceptance = importlib.util.module_from_spec(spec)
 loader.exec_module(acceptance)
+policy_path = ROOT / "lib/vm/executable-policy.py"
+policy_loader = importlib.machinery.SourceFileLoader(
+    "vm_owner_executable_policy", str(policy_path))
+policy_spec = importlib.util.spec_from_loader(policy_loader.name, policy_loader)
+executable_policy = importlib.util.module_from_spec(policy_spec)
+policy_loader.exec_module(executable_policy)
 
 
 class TTYBuffer(io.StringIO):
@@ -31,6 +37,189 @@ class TTYBuffer(io.StringIO):
 
 
 class OwnerAcceptanceTests(unittest.TestCase):
+    def test_bounded_git_object_reader_stops_at_limit_plus_one(self):
+        class TrackedOutput(io.BytesIO):
+            def __init__(self, payload):
+                super().__init__(payload)
+                self.requested = []
+
+            def read(self, size=-1):
+                self.requested.append(size)
+                return super().read(size)
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdout = TrackedOutput(b"too much output")
+                self.terminated = False
+                self.terminate = mock.Mock(side_effect=self.stop)
+                self.wait = mock.Mock(return_value=0)
+
+            def stop(self):
+                self.terminated = True
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+        process = FakeProcess()
+        with (mock.patch.object(acceptance, "protected_executable", return_value=acceptance.GIT),
+              mock.patch.object(acceptance.subprocess, "Popen", return_value=process) as popen):
+            with self.assertRaisesRegex(acceptance.GateError, "fixed output bound"):
+                acceptance.git(ROOT, "cat-file", "blob", "a" * 40,
+                               max_stdout_bytes=4)
+        self.assertEqual(process.stdout.requested, [5])
+        process.terminate.assert_called_once_with()
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    @staticmethod
+    def verified_profile_target(name="docs", *, workspace=None, active=False):
+        prefix = "little-mester-vm-profile-" + "a" * 12
+        roles = ("vm", "proxy", "workspace", "metrics")
+        units = {
+            "vm": prefix + ".service",
+            "proxy": prefix + "-proxy.service",
+            "workspace": prefix + "-workspace.service",
+            "metrics": prefix + "-metrics.service",
+        }
+        services = {}
+        for role in roles:
+            unit = units[role]
+            services[role] = {
+                "LoadState": "loaded", "ActiveState": "active" if active else "inactive",
+                "MainPID": "1234" if active else "0", "Result": "success",
+                "FragmentPath": "/etc/systemd/system/" + unit, "DropInPaths": "",
+                "NeedDaemonReload": "no", "ControlGroup": "/system.slice/" + unit,
+            }
+        return {
+            "schema_version": 1, "name": name, "owner_uid": os.getuid(),
+            "runtime": {"sha": "1" * 40, "manifest_sha256": "2" * 64},
+            "units": units, "services": services,
+            "ports": {"ssh": 22223, "proxy": 22224, "metrics": 22225},
+            "metrics_socket": f"/run/little-mester-vm-profiles/{name}/vm/metrics.sock",
+            "metrics_user": "lmv-" + "a" * 12,
+            "disk": {"device": 1, "inode": 99}, "workspace": workspace,
+        }
+
+    def test_profile_verify_uses_fixed_sudo_protocol_and_prints_target_runtime(self):
+        target = self.verified_profile_target()
+        result = subprocess.CompletedProcess(
+            [], 0, json.dumps(target).encode("ascii"), b"")
+        output = io.StringIO()
+        with (mock.patch.object(acceptance.subprocess, "run", return_value=result) as run,
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(acceptance.owner_profile("verify", "docs"), 0)
+        self.assertEqual(run.call_args.args[0], [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY)])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "verify", "name": "docs"})
+        self.assertIn("Profile docs verification: PASS", output.getvalue())
+        self.assertIn("Runtime: " + "1" * 40, output.getvalue())
+
+    def test_profile_verify_rejects_helper_response_for_another_profile_or_unit_graph(self):
+        target = self.verified_profile_target()
+        target["name"] = "other"
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(acceptance.GateError, "identity is invalid"):
+                acceptance.profile_verification_target("docs")
+
+        target = self.verified_profile_target()
+        target["units"]["metrics"] = target["units"]["proxy"]
+        result = subprocess.CompletedProcess([], 0, json.dumps(target).encode(), b"")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(acceptance.GateError, "unit names are invalid"):
+                acceptance.profile_verification_target("docs")
+
+        result = subprocess.CompletedProcess(
+            [], 2, b"", b"REFUSED: profile unit is failed or transitioning (unit: failed)\n")
+        with mock.patch.object(acceptance.subprocess, "run", return_value=result):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance.profile_verification_target("docs")
+        self.assertEqual(raised.exception.category, "profile_state_unavailable")
+
+    def test_profile_accept_requires_interactive_explicit_approval(self):
+        target = self.verified_profile_target(workspace={
+            "path": "/mnt/workspace", "device": 2, "inode": 3, "mount_id": 4,
+            "owner_uid": os.getuid(), "owner_gid": os.getgid(),
+        })
+        with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+              mock.patch.object(acceptance.sys.stdin, "isatty", return_value=False)):
+            with self.assertRaisesRegex(acceptance.GateError, "interactive typed approval"):
+                acceptance.owner_profile_accept("docs")
+
+    def test_profile_acceptance_requires_runtime_bound_typed_approval_and_records_target(self):
+        target = self.verified_profile_target(workspace={
+            "path": "/mnt/workspace", "device": 2, "inode": 3, "mount_id": 4,
+            "owner_uid": os.getuid(), "owner_gid": os.getgid(),
+        })
+        with tempfile.TemporaryDirectory(prefix="profile-owner-acceptance-report-") as temporary:
+            report_dir = pathlib.Path(temporary)
+            observed = {}
+
+            def accept_profile(received, **kwargs):
+                observed["target"] = received
+                observed["kwargs"] = kwargs
+                for gate in (
+                        "profile_verification", "preflight", "proxy_private_target_policy",
+                        "guest_readiness_ssh",
+                        "network_boundaries", "host_metrics_transport",
+                        "workspace_immediate_coherence", "persistence_fixture",
+                        "direct_egress_blocked", "opencode_tui", "same_disk_persistence",
+                        "final_profile_state"):
+                    kwargs["progress"](gate, evidence_marker="synthetic-test")
+                return {"final_state": "RUNNING"}
+
+            engine = SimpleNamespace(accept_profile=accept_profile)
+            host_dependencies = SimpleNamespace(ensure=mock.Mock())
+            output = io.StringIO()
+            phrase = f"ACCEPT PROFILE docs {'1' * 40}"
+            with (mock.patch.object(acceptance, "profile_verification_target", return_value=target),
+                  mock.patch.object(acceptance.sys.stdin, "isatty", return_value=True),
+                  mock.patch("builtins.input", return_value=phrase) as typed,
+                  mock.patch.object(acceptance, "load_host_dependencies",
+                                    return_value=host_dependencies),
+                  mock.patch.object(acceptance.subprocess, "run",
+                                    return_value=subprocess.CompletedProcess([], 0)),
+                  mock.patch.object(acceptance, "load_profile_acceptance_module",
+                                    return_value=engine) as load_engine,
+                  mock.patch.object(acceptance, "new_report_dir", return_value=report_dir),
+                  contextlib.redirect_stdout(output)):
+                status = acceptance.owner_profile_accept("docs")
+
+            self.assertEqual(status, 0)
+            typed.assert_called_once_with(f"Type ACCEPT PROFILE docs {'1' * 40}: ")
+            load_engine.assert_called_once_with(target)
+            self.assertIs(observed["target"], target)
+            self.assertEqual(observed["kwargs"]["tui_argv"], [
+                str(acceptance.ROOT / "lab"), "vm", "--profile", "docs", "tui"])
+            self.assertEqual(observed["kwargs"]["tui_env"]["TERM"], "xterm-256color")
+            self.assertEqual(observed["kwargs"]["tui_env"]["HOME"], "/nonexistent")
+            report = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["mode"], "profile_owner_accept")
+            self.assertEqual(report["profile"]["runtime_sha"], "1" * 40)
+            self.assertEqual(report["profile"]["disk_identity"], target["disk"])
+            self.assertTrue(all(value == "PASS" for value in report["gates"].values()))
+            self.assertIn("OVERALL: PASS", output.getvalue())
+
+    def test_interactive_profile_uses_static_sudo_arguments_and_inherits_terminal(self):
+        results = [
+            subprocess.CompletedProcess([], 0, b"", b""),
+            subprocess.CompletedProcess([], 130, b"", b""),
+        ]
+        with (mock.patch.dict(acceptance.os.environ, {"TERM": "xterm-256color"}),
+              mock.patch.object(acceptance.subprocess, "run", side_effect=results) as run):
+            self.assertEqual(acceptance.owner_profile("ssh", "dev"), 130)
+
+        self.assertEqual(run.call_count, 2)  # fixed terminfo check, then sudo
+        command, options = run.call_args_list[-1].args[0], run.call_args_list[-1].kwargs
+        self.assertEqual(command, [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY),
+            "interactive", "ssh", "dev"])
+        self.assertNotIn("input", options)
+        self.assertNotIn("stdin", options)
+        self.assertEqual(options["env"]["TERM"], "xterm-256color")
+        self.assertNotIn("SUDO_UID", options["env"])
+
     def test_protected_sudoers_bytes_are_read_only_and_still_available_for_integrity_check(self):
         expected = b"%lm-vm-control ALL=(root) NOPASSWD: fixed-command\n"
         path = pathlib.Path("/protected/install/sudoers/little-mester-vm")
@@ -1089,14 +1278,52 @@ class OwnerAcceptanceTests(unittest.TestCase):
 
     def test_installer_manifest_and_lab_vm_bootstrap_dependencies_stay_in_sync(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")
-        for relative in acceptance.INSTALL_FILES:
-            if relative == "lab-vm":
-                continue
-            self.assertIn(f'root / "{relative}"', source,
-                          f"installed runtime dependency missing from lab-vm bootstrap: {relative}")
+        self.assertEqual(
+            set(acceptance.INSTALL_FILES) - {"lab-vm"},
+            set(executable_policy.HOST_INSTALLATION_DEPENDENCIES))
+        self.assertIn("validate-host-installation", source)
         self.assertIn("accept)", source)
         self.assertIn("--parent-accept", source)
         self.assertIn("--milestone M2", source)
+
+    def test_lab_vm_routes_bootstrap_and_control_update_without_profile_or_sha_selectors(self):
+        command = ROOT / "lab"
+        bootstrap = subprocess.run(
+            [str(command), "vm", "bootstrap", "--help"], check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=acceptance.clean_env())
+        self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--migrate-trust", bootstrap.stdout)
+        update = subprocess.run(
+            [str(command), "vm", "control", "update", "--help"], check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=acceptance.clean_env())
+        self.assertEqual(update.returncode, 0, update.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--recover", update.stdout)
+        unbootstrap = subprocess.run(
+            [str(command), "vm", "unbootstrap", "--help"], check=False,
+            stdin=subprocess.DEVNULL, capture_output=True,
+            env=acceptance.clean_env())
+        self.assertEqual(unbootstrap.returncode, 0,
+                         unbootstrap.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--apply", unbootstrap.stdout)
+        self.assertNotIn(b"--authorize", unbootstrap.stdout)
+        for selector in (("--profile", "dev"), ("--sha", "a" * 40)):
+            result = subprocess.run(
+                [str(command), "vm", *selector, "bootstrap", "--help"], check=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=acceptance.clean_env())
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"not valid with bootstrap", result.stderr)
+
+    def test_runtime_inventory_includes_generated_manifest_but_archive_does_not(self):
+        generated = acceptance.GENERATED_INSTALL_FILES
+        self.assertEqual(generated, {"manifest.json": 0o444})
+        self.assertEqual(acceptance.INSTALL_RUNTIME_FILES,
+                         {**acceptance.INSTALL_FILES, **generated})
+        archive_manifest = json.loads(acceptance.installer_manifest())
+        self.assertNotIn("manifest.json", archive_manifest["files"])
+        self.assertNotIn("manifest.json", archive_manifest["directories"])
 
     @staticmethod
     def runtime_fixture(temporary, *, system_mode=0o755, system_uid=0):
@@ -1231,6 +1458,203 @@ class OwnerAcceptanceTests(unittest.TestCase):
                     "--install", "--sha", sha, "--prefix", str(prefix), "--repo", str(ROOT)])
             self.assertEqual(result, 0)
             install.assert_called_once_with(ROOT, sha, prefix)
+
+    def test_workspace_services_install_requests_scoped_preflight(self):
+        sha = "b" * 40
+        root = pathlib.Path("/srv/little-mester-ci/v3") / sha
+        with tempfile.TemporaryDirectory() as temporary:
+            report_dir = pathlib.Path(temporary) / "attempt"
+            report_dir.mkdir(mode=0o700)
+            with (
+                mock.patch.object(acceptance, "new_report_dir", return_value=report_dir),
+                mock.patch.object(acceptance, "candidate_commit"),
+                mock.patch.object(acceptance, "install_candidate", return_value=root),
+                mock.patch.object(acceptance, "installed_preflight") as preflight,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                result = acceptance.main([
+                    "--install", "--workspace-services-only", "--sha", sha,
+                    "--repo", str(ROOT)])
+        self.assertEqual(result, 0)
+        preflight.assert_called_once_with(root, None, workspace_services_only=True)
+
+    def test_workspace_services_preflight_scope_is_only_valid_for_install(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            acceptance.main(["--preflight", "--workspace-services-only", "--sha", "c" * 40,
+                             "--repo", str(ROOT)])
+
+    def test_profile_install_cli_rejects_per_operation_prefix(self):
+        sha = "a" * 40
+        prefix = pathlib.Path("/srv/little-mester-ci")
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                acceptance.main([
+                    "--profile-operation", "install", "--profile-name", "ci-profile",
+                    "--sha", sha, "--repo", str(ROOT), "--prefix", str(prefix)])
+        profile.assert_not_called()
+
+    def test_profile_update_cli_requires_and_forwards_explicit_sha(self):
+        sha = "b" * 40
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "update", "--profile-name", "ci-profile",
+                "--sha", sha, "--sha-explicit", "--repo", str(ROOT)])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "update", "ci-profile", repository=ROOT, sha=sha, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            sha_explicit=True)
+
+    def test_profile_exec_cli_passes_the_bounded_guest_argv_and_timeout(self):
+        command = ["/usr/bin/printf", "-n", "literal-guest-argument"]
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "exec", "--profile-name", "ci-profile",
+                "--profile-command-timeout", "29", "--profile-command", *command])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "exec", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False,
+            guest_command=command, command_timeout_seconds=29)
+
+    def test_existing_profile_install_reproves_its_recorded_sha_after_checkout_switch(self):
+        pinned, checkout = "a" * 40, "b" * 40
+        catalog = json.dumps({"profiles": [{
+            "name": "ci-profile", "state": "unprovisioned", "runtime_sha": pinned,
+            "workspace": "assigned", "services": None,
+        }]}).encode()
+        results = [
+            subprocess.CompletedProcess([], 0, catalog, b""),
+            subprocess.CompletedProcess([], 0, b"", b""),
+        ]
+        with (mock.patch.object(acceptance.subprocess, "run", side_effect=results) as run,
+              mock.patch.object(acceptance, "candidate_commit") as candidate,
+              mock.patch.object(acceptance, "install_candidate") as install,
+              mock.patch.object(acceptance, "verify_install") as verify):
+            self.assertEqual(acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha=checkout), 0)
+        candidate.assert_not_called()
+        install.assert_called_once_with(ROOT, pinned)
+        verify.assert_not_called()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(json.loads(run.call_args_list[0].kwargs["input"]), {
+            "schema_version": 1, "operation": "profiles-list",
+        })
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["runtime_sha"], pinned)
+
+    def test_protected_catalog_refusal_includes_bounded_helper_stderr(self):
+        stderr = b"REFUSED: could not safely inspect the named profile catalog\n"
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", stderr))):
+            with self.assertRaisesRegex(
+                    acceptance.GateError,
+                    "helper refusal: REFUSED: could not safely inspect the named profile catalog"):
+                acceptance._installed_profile_pin("ci-profile")
+
+        oversized = b"x" * 1024
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", oversized))):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance._installed_profile_pin("ci-profile")
+        self.assertLessEqual(len(str(raised.exception)), 600)
+
+    def test_profiles_list_preserves_bounded_authorization_diagnostic(self):
+        stderr = b"sudo: a password is required\n\x1b[31mignored-control\x1b[0m"
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 1, b"", stderr))) as run:
+            with self.assertRaisesRegex(
+                    acceptance.GateError,
+                    r"helper refusal: sudo: a password is required \[31mignored-control \[0m") as raised:
+                acceptance.owner_profiles("list")
+        self.assertNotIn("\x1b", str(raised.exception))
+        command = run.call_args.args[0]
+        self.assertEqual(command, [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY)])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
+            "schema_version": 1, "operation": "profiles-list",
+        })
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 2, b"", b"x" * 2048))):
+            with self.assertRaises(acceptance.GateError) as raised:
+                acceptance.owner_profiles("list")
+        self.assertLessEqual(len(str(raised.exception)), 600)
+
+    def test_new_profile_install_routes_candidate_through_fixed_helper(self):
+        with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=None),
+              mock.patch.object(acceptance, "candidate_runtime_commit") as candidate,
+              mock.patch.object(acceptance, "install_candidate") as install,
+              mock.patch.object(acceptance.subprocess, "run", return_value=(
+                  subprocess.CompletedProcess([], 0, b"", b"")))):
+            self.assertEqual(acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha="c" * 40), 0)
+        candidate.assert_not_called()
+        install.assert_called_once_with(ROOT, "c" * 40)
+
+    def test_existing_runtime_update_routes_proof_through_fixed_helper(self):
+        pinned, target_sha = "a" * 40, "b" * 40
+        with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=pinned),
+              mock.patch.object(acceptance, "install_candidate") as install,
+              mock.patch.object(acceptance, "verify_install") as verify,
+              mock.patch.object(acceptance.subprocess, "run", return_value=(
+                  subprocess.CompletedProcess([], 0, b"", b"")))):
+            self.assertEqual(acceptance.owner_profile(
+                "update", "ci-profile", repository=ROOT, sha=target_sha,
+                sha_explicit=True), 0)
+        install.assert_called_once_with(ROOT, target_sha)
+        verify.assert_not_called()
+
+    def test_profile_install_refuses_custom_runtime_prefix(self):
+        sha = "d" * 40
+        prefix = pathlib.Path("/srv/little-mester-ci")
+        with self.assertRaisesRegex(acceptance.GateError, "location is controlled"):
+            acceptance.owner_profile(
+                "install", "ci-profile", repository=ROOT, sha=sha, prefix=prefix)
+
+    def test_profile_up_cli_forwards_workspace_boundary_and_explicit_reassignment(self):
+        with tempfile.TemporaryDirectory(prefix="profile-workspace-") as temporary:
+            workspace = pathlib.Path(temporary)
+            with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+                result = acceptance.main([
+                    "--profile-operation", "up", "--profile-name", "ci-profile",
+                    "--profile-dir", str(workspace), "--profile-unsafe-recurse",
+                    "--profile-reassign", "--repo", str(ROOT)])
+            self.assertEqual(result, 0)
+            profile.assert_called_once_with(
+                "up", "ci-profile", repository=ROOT, sha=None, prefix=None,
+                workspace_dir=str(workspace), unsafe_recurse=True, reassign=True)
+
+    def test_profile_reset_cli_dispatches_without_checkout_or_runtime_options(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "reset", "--profile-name", "ci-profile"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "reset", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False)
+
+    def test_profile_remove_cli_and_owner_dispatch_do_not_resolve_checkout_sha(self):
+        with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
+            result = acceptance.main([
+                "--profile-operation", "remove", "--profile-name", "ci-profile"])
+        self.assertEqual(result, 0)
+        profile.assert_called_once_with(
+            "remove", "ci-profile", repository=None, sha=None, prefix=None,
+            workspace_dir=None, unsafe_recurse=False, reassign=False)
+
+        with mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 0, b"", b""))) as run:
+            self.assertEqual(acceptance.owner_profile("remove", "ci-profile"), 0)
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request, {
+            "schema_version": 1, "operation": "remove", "name": "ci-profile"})
+
+    def test_profile_up_cli_rejects_workspace_flags_without_workspace(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            acceptance.main([
+                "--profile-operation", "up", "--profile-name", "ci-profile",
+                "--profile-reassign"])
 
     def test_runtime_validator_accepts_protected_prefix_and_private_descendants(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1766,6 +2190,19 @@ class OwnerAcceptanceTests(unittest.TestCase):
             acceptance.candidate_commit(ROOT, sha)
             self.assertEqual(git.call_count, 2)
 
+    def test_git_object_reads_disable_replacements_and_lazy_fetch(self):
+        completed = subprocess.CompletedProcess([], 0, b"object\n", b"")
+        with (
+            mock.patch.object(acceptance, "protected_executable", return_value=acceptance.GIT),
+            mock.patch.object(acceptance.subprocess, "run", return_value=completed) as run,
+        ):
+            self.assertIs(acceptance.git(ROOT, "cat-file", "blob", "a" * 40), completed)
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(environment["GIT_NO_REPLACE_OBJECTS"], "1")
+        self.assertEqual(environment["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(environment["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(environment["GIT_CONFIG_GLOBAL"], "/dev/null")
+
     def test_candidate_commit_ignores_repository_replace_refs(self):
         with tempfile.TemporaryDirectory(prefix="owner-acceptance-replace-ref-") as temporary:
             repo = pathlib.Path(temporary)
@@ -1784,7 +2221,16 @@ class OwnerAcceptanceTests(unittest.TestCase):
             for name in acceptance.INSTALL_FILES:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(ENTRY.read_bytes() if name == "tools/vm-owner-acceptance" else f"pinned:{name}\n".encode())
+                if name == "tools/vm-owner-acceptance":
+                    payload = ENTRY.read_bytes()
+                elif name == "lib/vm/profile-control.py":
+                    payload = (ROOT / name).read_bytes()
+                elif name == "lib/vm/executable-policy.py":
+                    payload = (ROOT / name).read_bytes()
+                else:
+                    payload = f"pinned:{name}\n".encode()
+                path.write_bytes(payload)
+                path.chmod(acceptance.INSTALL_FILES[name])
             runner_path = repo / "tools/vm-owner-acceptance"
             runner_path.parent.mkdir(parents=True, exist_ok=True)
             runner_path.write_bytes(ENTRY.read_bytes())
@@ -1806,14 +2252,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 with self.assertRaises(acceptance.GateError):
                     acceptance.candidate_commit(repo, pinned_sha)
 
-            archive = subprocess.run(
-                acceptance.archive_arguments(repo, pinned_sha), env={
-                    **acceptance.clean_env(),
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_GLOBAL": "/dev/null",
-                }, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, check=True,
-            ).stdout
+            archive = acceptance.runtime_archive_from_git(repo, pinned_sha)
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as pinned_archive:
                 self.assertEqual(pinned_archive.extractfile("lab-vm").read(), pinned_launcher)
 
@@ -1829,193 +2268,180 @@ class OwnerAcceptanceTests(unittest.TestCase):
                     acceptance.install_candidate(ROOT, sha)
             self.assertEqual(marker.read_text(encoding="utf-8"), "historical")
 
-    def test_install_worker_reports_exact_unsafe_ancestry_metadata_without_following_links(self):
-        worker = acceptance.INSTALL_WORKER
-        substitutions = (
-            ('or os.geteuid() != 0', 'or False'),
-            ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
-            ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):', 'if False:'),
-            ('os.fchown(child, 0, 0)', 'pass'),
-            (
-                'if info.st_uid != 0:\n            failures.append("uid-not-root")',
-                'if False:\n            failures.append("uid-not-root")',
-            ),
-        )
-        for original, replacement in substitutions:
-            self.assertIn(original, worker)
-            worker = worker.replace(original, replacement, 1)
+    def test_candidate_install_uses_only_the_fixed_helper_and_transfers_runtime_data(self):
+        sha = "a" * 40
+        archive = b"opaque immutable runtime archive bytes"
+        proof = b"exact Git commit proof"
+        target = pathlib.Path("/opt/little-mester/v3") / sha
+        with (
+            mock.patch.object(acceptance, "candidate_runtime_commit",
+                              return_value=acceptance.INSTALL_FILES),
+            mock.patch.object(acceptance, "runtime_archive_from_git", return_value=archive),
+            mock.patch.object(acceptance, "runtime_git_proof", return_value=proof),
+            mock.patch.object(acceptance.subprocess, "run", return_value=(
+                subprocess.CompletedProcess([], 0, b"installed\n", b""))) as run,
+            mock.patch.object(acceptance, "verify_install", return_value=target) as verify,
+        ):
+            self.assertEqual(acceptance.install_candidate(ROOT, sha), target)
+        command = run.call_args.args[0]
+        self.assertEqual(command, [acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY)])
+        payload = run.call_args.kwargs["input"]
+        header, stream = payload.split(b"\n", 1)
+        self.assertEqual(json.loads(header), {
+            "schema_version": 1, "operation": "runtime-install",
+            "runtime_sha": sha, "proof_bytes": len(proof), "payload_bytes": len(archive),
+        })
+        self.assertEqual(stream, proof + archive)
+        self.assertEqual(run.call_args.kwargs["env"], acceptance.clean_env())
+        verify.assert_called_once_with(ROOT, sha, None, files=acceptance.INSTALL_FILES)
 
-        with tempfile.TemporaryDirectory(prefix="lm-install-worker-") as temporary:
-            root = pathlib.Path(temporary)
-            protected = root / "opt/little-mester/v3"
-            protected.mkdir(parents=True)
-            (root / "opt").chmod(0o755)
-            (root / "opt/little-mester").chmod(0o755)
-            protected.chmod(0o700)
-            result = subprocess.run(
-                [sys.executable, "-I", "-c", worker, "a" * 40,
-                 acceptance.installer_manifest(), "/opt/little-mester", str(root)],
-                input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-            )
-            diagnostic = result.stderr.decode("utf-8", "replace")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("component='/opt/little-mester/v3'", diagnostic)
-            self.assertIn("type=drwx------", diagnostic)
-            self.assertIn("mode=0700", diagnostic)
-            self.assertIn("checks=missing-other-execute", diagnostic)
-            self.assertNotIn("PINNED_INSTALL_CREATED", result.stdout.decode())
+    def test_install_verifier_reports_exact_file_metadata_without_reading_contents(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="install-metadata-diagnostic-") as temporary:
+            root = pathlib.Path(temporary) / sha
+            root.mkdir()
+            (root / "lab-vm").write_bytes(b"candidate bytes are not included in diagnostics")
+            info = SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o640, st_uid=1234, st_gid=2345, st_nlink=2)
+            with (mock.patch.object(acceptance, "install_path", return_value=root),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance.os, "lstat", return_value=info)):
+                with self.assertRaises(acceptance.GateError) as refused:
+                    acceptance.verify_install(ROOT, sha, files=acceptance.INSTALL_FILES)
+        diagnostic = str(refused.exception)
+        self.assertIn(f"path='{root / 'lab-vm'}'", diagnostic)
+        self.assertIn("relative='lab-vm'", diagnostic)
+        self.assertIn("observed[type=-rw-r----- uid=1234 gid=2345 mode=0640 nlink=2]", diagnostic)
+        self.assertIn("expected[type=regular uid=0 gid=0 mode=0755 nlink=1]", diagnostic)
+        self.assertNotIn("candidate bytes", diagnostic)
 
-        with tempfile.TemporaryDirectory(prefix="lm-install-worker-link-") as temporary:
-            root = pathlib.Path(temporary)
-            (root / "opt").mkdir()
-            (root / "opt").chmod(0o755)
-            (root / "opt/little-mester").symlink_to(root / "elsewhere")
-            result = subprocess.run(
-                [sys.executable, "-I", "-c", worker, "a" * 40,
-                 acceptance.installer_manifest(), "/opt/little-mester", str(root)],
-                input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-            )
-            diagnostic = result.stderr.decode("utf-8", "replace")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("component='/opt/little-mester'", diagnostic)
-            self.assertIn("type=lrwxrwxrwx", diagnostic)
-            self.assertIn("checks=not-directory,symlink", diagnostic)
+    def test_install_verifier_reports_exact_unexpected_directory_metadata(self):
+        sha = "b" * 40
+        payloads = {
+            "lab-vm": b"pinned candidate bytes",
+            "lib/vm/approved.py": b"approved installed helper",
+        }
+        files = {"lab-vm": 0o755, "lib/vm/approved.py": 0o644}
+        with tempfile.TemporaryDirectory(prefix="install-directory-diagnostic-") as temporary:
+            root = pathlib.Path(temporary) / sha
+            root.mkdir()
+            for relative, payload in payloads.items():
+                installed_file = root / relative
+                installed_file.parent.mkdir(parents=True, exist_ok=True)
+                installed_file.parent.chmod(0o755)
+                installed_file.write_bytes(payload)
+                installed_file.chmod(files[relative])
+            for directory in (root, root / "lib", root / "lib/vm"):
+                directory.chmod(0o755)
+            rows = [
+                {"path": relative,
+                 "git_mode": "100755" if files[relative] == 0o755 else "100644",
+                 "sha256": hashlib.sha256(payload).hexdigest()}
+                for relative, payload in sorted(payloads.items())
+            ]
+            manifest = {
+                "schema_version": 1, "commit_sha": sha, "profile_runtime_api": 2,
+                "control_helper_api_min": 3, "control_helper_api_max": 3, "files": rows,
+            }
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="ascii")
+            manifest_path.chmod(0o444)
+            real_lstat = os.lstat
 
-    def test_install_archive_contains_exactly_the_worker_allowlisted_runtime(self):
-        head = subprocess.run(
-            [acceptance.GIT, "-C", str(ROOT), "rev-parse", "HEAD"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=acceptance.clean_env(),
-        ).stdout.decode("ascii").strip()
-        not_yet_committed = []
-        for relative in acceptance.INSTALL_FILES:
-            present = subprocess.run(
-                [acceptance.GIT, "-C", str(ROOT), "cat-file", "-e", f"{head}:{relative}"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=acceptance.clean_env(), check=False)
-            if present.returncode:
-                not_yet_committed.append(relative)
-        if not_yet_committed:
-            self.skipTest("archive exactness requires the new manifest paths to be committed; "
-                          "uncommitted paths: " + ", ".join(sorted(not_yet_committed)))
-        result = subprocess.run(
-            acceptance.archive_arguments(ROOT, head), check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**acceptance.clean_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-        )
-        with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
-            names = {member.name.rstrip("/") for member in archive.getmembers()}
-        manifest = json.loads(acceptance.installer_manifest())
-        expected = set(manifest["files"]) | set(manifest["directories"])
-        self.assertEqual(names, expected)
-        self.assertTrue({
-            "lib/vm/parent-state.py", "lib/vm/parent-launcher.py",
-            "lib/vm/parent-gate.py", "lib/vm/parent-supervisor.py",
-            "lib/vm/parent-qemu.py", "lib/vm/parent-provision.py",
-            "lib/vm/parent-session-contract.py",
-            "scripts/parent-readonly-safety-gate.py",
-            "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-            "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-        }.issubset(manifest["files"]))
-        self.assertEqual(set(acceptance.archive_arguments(ROOT, head)[6:]), set(manifest["files"]))
-        self.assertNotIn(".github", names)
-        self.assertIn('json.loads(sys.argv[2])', acceptance.INSTALL_WORKER)
-        worker = acceptance.INSTALL_WORKER
-        substitutions = (
-            ('or os.geteuid() != 0', 'or False'),
-            ('fd = os.open("/", flags)', 'fd = os.open(sys.argv[4], flags)'),
-            ('if root.st_uid != 0 or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH):', 'if False:'),
-            (
-                'if info.st_uid != 0:\n            failures.append("uid-not-root")',
-                'if False:\n            failures.append("uid-not-root")',
-            ),
-            ('os.fchown(child, 0, 0)', 'pass'),
-            ('os.fchown(target, 0, 0)', 'pass'),
-            ('os.fchown(next_fd, 0, 0)', 'pass'),
-            ('os.fchown(stream.fileno(), 0, 0)', 'pass'),
-        )
-        for original, replacement in substitutions:
-            self.assertIn(original, worker)
-            worker = worker.replace(original, replacement, 1)
-        with tempfile.TemporaryDirectory() as temporary:
-            for prefix in ("/prefix-one", "/prefix-two"):
-                with self.subTest(prefix=prefix):
-                    installed = subprocess.run(
-                        [sys.executable, "-I", "-c", worker, head,
-                         acceptance.installer_manifest(), prefix, temporary],
-                        input=result.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-                        preexec_fn=lambda: os.umask(0o002),
-                    )
-                    self.assertEqual(installed.returncode, 0,
-                                     installed.stderr.decode("utf-8", "replace"))
-                    self.assertEqual(installed.stdout, b"PINNED_INSTALL_CREATED\n")
-                    target = pathlib.Path(temporary) / prefix.lstrip("/") / "v3" / head
-                    observed = {path.relative_to(target).as_posix() for path in target.rglob("*")}
-                    self.assertEqual(observed, expected)
-                    for name, mode in manifest["files"].items():
-                        self.assertEqual(stat.S_IMODE(os.lstat(target / name).st_mode), mode)
-                    if prefix == "/prefix-one":
-                        helper = target / "scripts/parent-readonly-safety-gate.py"
-                        self.assertTrue(helper.is_file())
-                        installed_state_spec = importlib.util.spec_from_file_location(
-                            "installed_parent_state", target / "lib/vm/parent-state.py")
-                        installed_state = importlib.util.module_from_spec(installed_state_spec)
-                        installed_state_spec.loader.exec_module(installed_state)
-                        scanner_calls = []
+            def root_owned_lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                path = pathlib.Path(path)
+                if path == root or root in path.parents:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink)
+                return info
 
-                        real_lstat = pathlib.Path.lstat
+            lib_directory = root / "lib"
+            lib_directory.chmod(0o755)
+            vm_directory = lib_directory / "vm"
+            vm_directory.chmod(0o755)
+            extra = vm_directory / "__pycache__"
+            extra.mkdir(mode=0o755)
+            extra.chmod(0o755)
+            cache_file = extra / "untracked.cpython-314.pyc"
+            cache_file.write_bytes(b"generated bytecode fixture")
+            cache_file.chmod(0o644)
 
-                        def protected_lstat(path):
-                            path = pathlib.Path(path)
-                            if path == helper:
-                                return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
-                            if path == target or target in path.parents:
-                                return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
-                            return real_lstat(path)
+            def git_bytes(_repo, *args, max_stdout_bytes=None):
+                relative = args[-1].split(":", 1)[1]
+                return SimpleNamespace(returncode=0, stdout=payloads[relative])
 
-                        def scanner_run(argv, **_kwargs):
-                            scanner_calls.append(argv)
-                            if argv[1:2] == ["-v"]:
-                                return subprocess.CompletedProcess(argv, 0)
-                            owner_pid = int(argv[-2])
-                            holders = [[os.getpid(), "fd", 1]] if owner_pid == 0 else []
-                            return subprocess.CompletedProcess(
-                                argv, 0, json.dumps({"complete": True, "processes_scanned": 2,
-                                                     "coverage": {"procfs": True,
-                                                                  "pid_namespace": "init-shared",
-                                                                  "user_namespace": "init-shared",
-                                                                  "descriptors": True,
-                                                                  "file_mappings": True},
-                                                     "holders": holders}).encode(), b"")
+            with (mock.patch.object(acceptance, "install_path", return_value=root),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance, "git", side_effect=git_bytes),
+                  mock.patch.object(acceptance.os, "lstat", side_effect=root_owned_lstat)):
+                with self.assertRaises(acceptance.GateError) as refused:
+                    acceptance.verify_install(ROOT, sha, files=files)
 
-                        with (tempfile.TemporaryFile() as disk,
-                              mock.patch.object(pathlib.Path, "lstat", protected_lstat),
-                              mock.patch.object(installed_state.subprocess, "run",
-                                                side_effect=scanner_run)):
-                            identity = os.fstat(disk.fileno())
-                            installed_state._scan_stale_disk_holders(
-                                disk.fileno(), (identity.st_dev, identity.st_ino))
-                        self.assertEqual(len(scanner_calls), 3)
-                        self.assertEqual(pathlib.Path(scanner_calls[1][5]), helper)
-                        self.assertEqual(scanner_calls[-1][-4:-2],
-                                         [str(identity.st_dev), str(identity.st_ino)])
-                        helper.unlink()
+        diagnostic = str(refused.exception)
+        self.assertIn("path='" + str(root / "lib/vm/__pycache__") + "'", diagnostic)
+        self.assertIn("relative='lib/vm/__pycache__'", diagnostic)
+        self.assertIn("observed[type=drwxr-xr-x uid=0 gid=0 mode=0755 nlink=2]", diagnostic)
+        self.assertIn("expected[absent from exact directory inventory]", diagnostic)
+        self.assertNotIn("untracked.cpython-314.pyc", diagnostic)
 
-                        def missing_helper_lstat(path):
-                            path = pathlib.Path(path)
-                            if path == helper:
-                                return real_lstat(path)
-                            if path == target or target in path.parents:
-                                return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
-                            return real_lstat(path)
+    def test_runtime_archive_is_exact_for_an_available_non_head_commit(self):
+        # Keep this regression independent of the checkout's own history (and
+        # in particular of a shallow clone's parent availability). Commit a
+        # complete representative runtime, then a distinct tip commit.
+        with tempfile.TemporaryDirectory(prefix="owner-runtime-archive-history-") as temporary:
+            repo = pathlib.Path(temporary) / "repo"
+            repo.mkdir()
+            env = acceptance.clean_env()
+            subprocess.run([acceptance.GIT, "-C", str(repo), "init", "--quiet"],
+                           check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            for relative, mode in acceptance.INSTALL_FILES.items():
+                destination = repo / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes((ROOT / relative).read_bytes())
+                destination.chmod(mode)
 
-                        with mock.patch.object(pathlib.Path, "lstat", missing_helper_lstat):
-                            with tempfile.TemporaryFile() as disk:
-                                info = os.fstat(disk.fileno())
-                                with self.assertRaisesRegex(
-                                        installed_state.Refused, "privileged disk-holder verification failed"):
-                                    installed_state._scan_stale_disk_holders(
-                                        disk.fileno(), (info.st_dev, info.st_ino))
+            def commit(message: str) -> str:
+                subprocess.run([acceptance.GIT, "-C", str(repo), "add", "--all"],
+                               check=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                subprocess.run([
+                    acceptance.GIT, "-C", str(repo), "-c", "user.name=Archive Fixture",
+                    "-c", "user.email=archive-fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message,
+                ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=env)
+                return subprocess.run(
+                    [acceptance.GIT, "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
+                    check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=env).stdout.decode("ascii").strip()
+
+            candidate_sha = commit("first complete runtime")
+            tip_file = repo / "lab-vm"
+            tip_file.write_bytes(tip_file.read_bytes() + b"\n# second history fixture commit\n")
+            tip_file.chmod(acceptance.INSTALL_FILES["lab-vm"])
+            head_sha = commit("second history fixture commit")
+            self.assertNotEqual(candidate_sha, head_sha)
+            self.assertEqual(acceptance.git(repo, "rev-list", "--count", "HEAD").stdout.strip(),
+                             b"2")
+
+            files = acceptance.candidate_runtime_commit(repo, candidate_sha)
+            payload = acceptance.runtime_archive_from_git(repo, candidate_sha)
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
+                members = {member.name.rstrip("/"): member for member in archive.getmembers()}
+                expected = set(files) | acceptance._runtime_directories(files)
+                self.assertEqual(set(members), expected)
+                for relative in files:
+                    extracted = archive.extractfile(members[relative])
+                    self.assertIsNotNone(extracted)
+                    committed = acceptance.git(repo, "show", f"{candidate_sha}:{relative}")
+                    self.assertEqual(committed.returncode, 0, relative)
+                    self.assertEqual(extracted.read(), committed.stdout, relative)
+            self.assertNotIn(".github", members)
+            self.assertNotIn("tests", members)
 
     def test_default_operation_is_read_only_preflight_and_reports_blocked_install(self):
         with tempfile.TemporaryDirectory() as temporary:

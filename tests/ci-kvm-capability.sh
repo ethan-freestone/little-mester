@@ -38,6 +38,6 @@ run_stage() {
 run_stage prepare
 run_stage boot
 run_stage config-tmux
-run_stage restricted-reboot-egress-persistence
+run_stage restricted-reboot-persistence
 run_stage synthetic-oauth
 python3 "$repo_root/tests/vm-browser-auth.test.py"

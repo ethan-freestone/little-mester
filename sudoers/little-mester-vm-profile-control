@@ -1,0 +1,4 @@
+# Fixed owner protocol and narrowly scoped interactive profile routes.
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control ""
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive ssh *
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive tui *

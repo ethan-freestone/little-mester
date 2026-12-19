@@ -132,9 +132,9 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
     def test_both_workflow_jobs_have_separately_bounded_update_and_install_steps(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         transient = workflow.split("  transient-qemu-integration:", 1)[1].split(
-            "  # ── 5. Exact installed production", 1)[0]
+            "  # ── 5. Exploratory systemd namespace", 1)[0]
         production = workflow.split("  production-systemd-vm-acceptance:", 1)[1].split(
-            "  # ── 6.", 1)[0]
+            "  # Actual workspace services", 1)[0]
         for job in (transient, production):
             self.assertIn("run: bash tests/ci-kvm-host-dependencies.sh update", job)
             self.assertIn("bash tests/ci-kvm-host-dependencies.sh install", job)
@@ -144,7 +144,31 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
                             job.index("ci-kvm-host-dependencies.sh install"))
         self.assertIn("id: host_dependencies", production)
         self.assertIn("steps.host_dependencies.outcome == 'success'", production)
-        self.assertNotIn("needs:", transient + production)
+        self.assertNotIn("needs:", transient)
+        self.assertNotIn("needs:", production)
+
+    def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        profile = workflow.split("  vm-profile-integration:", 1)[1].split(
+            "  # ── 8.", 1)[0]
+        control_tests = (ROOT / "tests/vm-profile-control.test.py").read_text(encoding="utf-8")
+        profile_source = (ROOT / "tests/ci-kvm-profile.py").read_text(encoding="utf-8")
+        self.assertNotIn("profile-sudo-policy", workflow)
+        self.assertIn("scripts/validate python-tests", workflow)
+        self.assertIn("test_operation_scoped_sudoers_rules_parse_with_native_visudo",
+                      control_tests)
+        self.assertIn("run: python3 tests/ci-kvm-profile.py", profile)
+        qualification_source = profile_source[
+            profile_source.index("def qualification(*,"):
+            profile_source.index("def _enrolled_qualification_mode(")]
+        self.assertIn("run_public_cli_approved", qualification_source)
+        self.assertIn('["bootstrap"]', qualification_source)
+        self.assertIn("qualify_public_profile_control_teardown", profile_source)
+        self.assertIn("verify_restricted_interactive_authorization", profile_source)
+        self.assertIn('"vm", "profile", "up"', profile_source)
+        self.assertNotIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
 
 
 if __name__ == "__main__":

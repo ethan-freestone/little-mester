@@ -54,6 +54,16 @@ set -e
 duration_seconds=$((SECONDS - started))
 
 if (( exit_status == 0 )); then
+  if [[ "$phase" == install ]]; then
+    qemu_version="$(/usr/bin/qemu-system-x86_64 --version | sed -n '1p')"
+    libslirp_version="$(/usr/bin/dpkg-query -W -f='${Version}' libslirp0)"
+    [[ -n "$qemu_version" && -n "$libslirp_version" ]] || {
+      printf 'HOST_APT_SETUP_FAIL phase=install exit_status=2 reason=runtime_version_unavailable\n' >&2
+      exit 2
+    }
+    printf 'HOST_VM_RUNTIME_VERSIONS qemu=%s libslirp0=%s\n' \
+      "$qemu_version" "$libslirp_version"
+  fi
   printf 'HOST_APT_SETUP_PASS phase=%s duration_seconds=%s exit_status=0\n' \
     "$phase" "$duration_seconds"
   exit 0

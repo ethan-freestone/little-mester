@@ -45,12 +45,12 @@ class OwnerTests(unittest.TestCase):
             "deadline_monotonic": time.monotonic() + 120,
             "qemu_generation": 0,
         }
-        for name in ("noble.img", "seed.iso", "guest.qcow2", "serial.log", "id_ed25519", "known_hosts"):
+        for name in ("resolute.img", "seed.iso", "guest.qcow2", "serial.log", "id_ed25519", "known_hosts"):
             path = self.work / name
             path.write_text("offline fixture\n", encoding="utf-8")
             path.chmod(0o600)
             self.state[{
-                "noble.img": "image", "seed.iso": "seed", "guest.qcow2": "overlay",
+                "resolute.img": "image", "seed.iso": "seed", "guest.qcow2": "overlay",
                 "serial.log": "serial_log", "id_ed25519": "private_key", "known_hosts": "known_hosts",
             }[name]] = str(path)
         overlay_info = os.stat(self.state["overlay"])

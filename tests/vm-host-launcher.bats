@@ -340,7 +340,7 @@ PY
   [[ "$output" != *"nested"* ]]
 }
 
-@test "M2 hosted KVM integration is automatic, staged, identity guarded, and credential free" {
+@test "hosted VM qualification requires control-artifact trust before runner mutation" {
   run python3 - "$TEST_ROOT/tests/ci-kvm-stage.sh" <<'PY'
 import pathlib, sys
 stage = pathlib.Path(sys.argv[1])
@@ -356,10 +356,18 @@ def workflow_job(name):
             return workflow_text[match.end():end]
     raise AssertionError(f'missing workflow job: {name}')
 job = workflow_job('transient-qemu-integration')
+vm_unit_job = workflow_job('vm-unit-contract')
 diagnostics_job = workflow_job('systemd-namespace-diagnostics')
 production_job = workflow_job('production-systemd-vm-acceptance')
+workspace_job = workflow_job('vm-workspace-services')
+profile_job = workflow_job('vm-profile-integration')
 session_contract = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/parent-session-contract.py'
 session_contract_text = session_contract.read_text()
+profile_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-profile.py'
+profile_harness_text = profile_harness.read_text()
+singleton_harness = pathlib.Path(sys.argv[1]).parents[1] / 'tests/ci-kvm-system-unit.py'
+singleton_harness_text = singleton_harness.read_text()
+lab_text = pathlib.Path(sys.argv[1]).parents[1].joinpath('lab').read_text()
 opencode_readiness_text = pathlib.Path(sys.argv[1]).parents[1] / 'lib/vm/opencode-readiness.sh'
 opencode_readiness_text = opencode_readiness_text.read_text()
 contract_text = pathlib.Path(sys.argv[1]).with_name('ci-kvm-contract.sh').read_text()
@@ -375,10 +383,11 @@ state = pathlib.Path(sys.argv[1]).with_name('ci-kvm-stage-state.py').read_text()
 state_tests = pathlib.Path(sys.argv[1]).with_name('ci-kvm-stage-state.test.py').read_text()
 wrapper = pathlib.Path(sys.argv[1]).with_name('ci-kvm-capability.sh').read_text()
 assert 'pull_request:' in workflow_text and 'types: [opened, synchronize, reopened]' in workflow_text
-assert 'name: Transient QEMU guest integration' in job
-assert 'name: Production systemd VM acceptance' in production_job
+assert 'name: VM guest integration tests' in job
+assert 'name: VM default instance integration tests' in production_job
+assert 'name: VM profile integration tests' in profile_job
 assert job.count('if:') == 1 and job.count('if: always()') == 1
-assert 'needs:' not in job and 'needs:' not in production_job
+assert 'needs:' not in job and 'needs:' not in production_job and 'needs:' not in profile_job
 assert 'tests/ci-kvm-system-unit.py' not in job
 assert 'steps.smoke_cleanup.outcome' not in production_job
 assert "if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}" in production_job
@@ -390,6 +399,7 @@ assert 'github.event.pull_request.head.sha || github.sha' in production_job
 assert 'pr_merge_commit_second_parent' in production_job and 'source_head_sha=' in production_job
 assert 'timeout-minutes: 90' in job
 assert 'timeout-minutes: 90' in production_job
+assert 'timeout-minutes: 90' in profile_job
 assert 'timeout-minutes: 15' in diagnostics_job
 assert 'python3 tests/ci-kvm-system-unit.py --namespace-diagnostics' in diagnostics_job
 assert 'needs:' not in diagnostics_job
@@ -405,15 +415,15 @@ staged_invocations = [
     'bash tests/ci-kvm-stage.sh --stage prepare --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"',
-    'bash tests/ci-kvm-stage.sh --stage restricted-reboot-egress-persistence --run-dir "$LM_CI_STATE_DIR"',
+    'bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage synthetic-oauth --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage cleanup --run-dir "$LM_CI_STATE_DIR"',
 ]
 positions = [job.index(invocation) for invocation in staged_invocations]
 assert positions == sorted(positions)
 assert 'if: always()' in job
-assert job.index('Exercise live OAuth harness cancellation cleanup') < job.index('Prove final identity-safe cleanup')
-assert 'python3 tests/ci-kvm-oauth-cleanup.test.py' in job
+assert 'scripts/validate python-tests' in vm_unit_job
+assert 'ci-kvm-oauth-cleanup.test.py' not in job
 assert job.count('ci-kvm-stage.sh --stage') == 6
 assert 'LM_CI_STATE_DIR' in job and 'GITHUB_RUN_ATTEMPT' in job
 assert 'little-mester-transient-kvm-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' in job
@@ -436,7 +446,7 @@ assert 'stage_results' in state and 'deadline_monotonic' in state
 assert 'primary_status=$?' in text and 'cleanup_failed=0' in text
 assert 'status=$primary_status' in text and 'elif (( cleanup_failed )); then' in text
 assert '::group::KVM_STAGE_START' in text
-for stage in ('prepare', 'boot', 'config-tmux', 'restricted-reboot-egress-persistence', 'synthetic-oauth'):
+for stage in ('prepare', 'boot', 'config-tmux', 'restricted-reboot-persistence', 'synthetic-oauth'):
     assert f'stage_start {stage} ' in text
 assert 'qemu_identity_matches || fail' in text
 assert 'verify_overlay_identity || fail' in text
@@ -530,17 +540,45 @@ assert 'stop_oauth_harness' in text and 'ci_launch_tracked oauth_pid' in text
 assert 'terminate_oauth_bridge_groups' in text and 'bridge-process.json' in pathlib.Path(sys.argv[1]).with_name('ci-qemu-oauth-bridge.py').read_text()
 assert 'oauth_cleanup_unproved' in text and 'oauth_evidence_is_clear' in text
 assert 'process_state' in text and "printf '?'" in text
-assert 'runs-on: ubuntu-24.04' in job
-assert 'runs-on: ubuntu-24.04' in production_job
+assert 'runs-on: ubuntu-26.04' in job
+assert 'runs-on: ubuntu-26.04' in production_job
+assert 'runs-on: ubuntu-26.04' in profile_job
 assert 'contents: read' in workflow_text
 assert 'cancel-in-progress: true' in workflow_text
 assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in job
 assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in production_job
+assert 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683' in profile_job
 assert 'cache:' not in job
 assert 'cache:' not in production_job
+assert 'cache:' not in profile_job
 assert 'cancel-in-progress: true' in workflow_text
-assert 'concurrency:' not in job and 'concurrency:' not in production_job
+assert 'concurrency:' not in job and 'concurrency:' not in production_job and 'concurrency:' not in profile_job
 assert 'Prove final identity-safe cleanup' not in production_job
+assert 'tests/ci-kvm-profile.py' not in production_job
+assert 'tests/ci-kvm-profile.py' in profile_job
+assert 'Require authenticated profile-control trust before host setup' in workspace_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in workspace_job
+assert workspace_job.index('--trust-preflight') < workspace_job.index('ci-kvm-host-dependencies.sh update')
+assert 'Require authenticated profile-control trust before host setup' in profile_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in profile_job
+assert profile_job.index('--trust-preflight') < profile_job.index('Apply GitHub-documented KVM udev permissions')
+assert 'Run named-profile qualification after authenticated trust preflight' in profile_job
+assert 'Require named profile stopped' in profile_job
+assert 'tests/ci-kvm-profile.py --cleanup' in profile_job
+assert 'tests/ci-kvm-system-unit.py' not in profile_job
+assert 'run: python3 tests/ci-kvm-profile.py' in profile_job
+assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
+assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
+assert "steps.host_dependencies.outcome == 'success'" in profile_job
+assert 'tools/vm-owner-acceptance' in singleton_harness_text
+assert 'PROFILE_BOOTSTRAP.load_ci_trust' in profile_harness_text
+assert 'PROFILE_BOOTSTRAP.bootstrap_profile_control' in profile_harness_text
+assert 'externally-provisioned-disposable-test-key' in profile_harness_text
+assert 'create_test_signed_bundle' not in profile_harness_text
+assert 'hosted_trust_block_reason' not in profile_harness_text
+assert 'SINGLETON_CI.install_pinned_candidate(' not in profile_harness_text
+assert 'profile_host_enrollment=PASS installer=production-vm-system-install' in profile_harness_text
+assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")' in lab_text
 assert 'pidfd_send_signal' in pathlib.Path(sys.argv[1]).with_name('ci-process-signal.py').read_text()
 assert 'ci_kvm_qemu_args()' in contract_text and '--ci-argv --mode "$mode"' in contract_text
 assert 'build_ci_qemu_argv' in pathlib.Path(sys.argv[1]).parents[1].joinpath('lib/vm/parent-qemu.py').read_text()
@@ -1641,7 +1679,7 @@ SH
     "$TEST_ROOT/lab-vm" smoke --workspace "$TEST_TMP" --model openai/test-model
 
   [ "$status" -ne 0 ]
-  [[ "$output" == *"must be root-owned"* ]]
+  [[ "$output" == *"policy path is not trusted before execution"* ]]
   [ ! -e "$marker" ]
 }
 
@@ -1654,11 +1692,10 @@ SH
   run "$fixture/lab-vm" smoke --workspace "$TEST_TMP" --model openai/test-model
 
   [ "$status" -ne 0 ]
-  [[ "$output" == *"symlinked path component"* ]]
-  [[ "$output" != *"must be root-owned"* ]]
+  [[ "$output" == *"policy path is not trusted before execution"* ]]
 }
 
-@test "mutable virtiofs socket helper is rejected by launcher installation validation" {
+@test "mutable checkout containing virtiofs helper is refused before policy loading" {
   local fixture="$TEST_TMP/protected-helper-shape"
   mkdir -p "$fixture/lib/vm"
   cp "$TEST_ROOT/lab-vm" "$fixture/lab-vm"
@@ -1670,8 +1707,7 @@ SH
   run "$fixture/lab-vm" smoke --workspace "$TEST_TMP" --model openai/test-model
 
   [ "$status" -ne 0 ]
-  [[ "$output" == *"symlinked path component"* ]]
-  [[ "$output" != *"must be root-owned"* ]]
+  [[ "$output" == *"policy path is not trusted before execution"* ]]
 }
 
 @test "provisioning gets its separate deadline and timeout is reported distinctly" {
@@ -1694,7 +1730,7 @@ SH
     export VM_TEST_FAILURE_MODE="$failure_mode"
     vm_host_ssh() {
       case "$2" in
-        'cloud-init status --wait --long >/dev/null 2>&1')
+        *mester-vm-cloud-init-status.py*)
           [ "$VM_TEST_FAILURE_MODE" != cloud-init ] || return 73
           ;;
         'test -f /var/lib/mester-v3-provisioned')
@@ -1831,7 +1867,9 @@ SH
     done
     return 89
   }
-  sha256sum() { return 0; }
+  # Consume the checksum pipeline input; an immediate exit can SIGPIPE printf
+  # under pipefail and make this fixture reject nondeterministically.
+  sha256sum() { cat >/dev/null; }
   qemu-img() {
     printf '%s\n' "$*" >>"$invocations"
     if [[ "$1" == convert ]]; then printf 'fresh run disk\n' >"${@: -1}"; fi
