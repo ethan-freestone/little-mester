@@ -161,13 +161,14 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         qualification_source = profile_source[
             profile_source.index("def qualification(*,"):
             profile_source.index("def _enrolled_qualification_mode(")]
-        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification_source)
-        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification_source)
+        self.assertIn("run_public_cli_approved", qualification_source)
+        self.assertIn('["bootstrap"]', qualification_source)
+        self.assertIn("qualify_public_profile_control_teardown", profile_source)
         self.assertIn("verify_restricted_interactive_authorization", profile_source)
         self.assertIn('"vm", "profile", "up"', profile_source)
-        self.assertIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
-        self.assertIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
-        self.assertIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
 
 
 if __name__ == "__main__":

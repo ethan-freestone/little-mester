@@ -264,9 +264,6 @@ jobs:
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LM_CI_GHA_GROUPS: "1"
-      LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY: ${{ secrets.LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY }}
-      LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY: ${{ vars.LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY }}
-      LM_VM_PROFILE_CI_TRUST_FINGERPRINT: ${{ vars.LM_VM_PROFILE_CI_TRUST_FINGERPRINT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -287,9 +284,6 @@ jobs:
           if [[ -r "$knob" ]]; then
             printf 'apparmor_restrict_unprivileged_userns=%s (unchanged)\n' "$(<"$knob")"
           fi
-      - name: Require authenticated profile-control trust before host setup
-        timeout-minutes: 2
-        run: python3 tests/ci-kvm-profile.py --trust-preflight
       - name: Update host package indexes
         timeout-minutes: 4
         run: bash tests/ci-kvm-host-dependencies.sh update
@@ -320,9 +314,6 @@ jobs:
     env:
       LM_CI_SOURCE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       LM_CI_GHA_GROUPS: "1"
-      LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY: ${{ secrets.LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY }}
-      LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY: ${{ vars.LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY }}
-      LM_VM_PROFILE_CI_TRUST_FINGERPRINT: ${{ vars.LM_VM_PROFILE_CI_TRUST_FINGERPRINT }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -346,9 +337,6 @@ jobs:
           else
             test "$SOURCE_HEAD_SHA" = "$actual_sha"
           fi
-      - name: Require authenticated profile-control trust before host setup
-        timeout-minutes: 2
-        run: python3 tests/ci-kvm-profile.py --trust-preflight
       - name: Report runner architecture, identity, and initial KVM device state
         run: |
           printf 'runner_label=ubuntu-26.04\narchitecture=%s\n' "$(uname -m)"
@@ -391,7 +379,7 @@ jobs:
           else
             printf 'apparmor_restrict_unprivileged_userns=not-exposed\n'
           fi
-      - name: Run named-profile qualification after authenticated trust preflight
+      - name: Run named-profile qualification with disposable host-local development trust
         if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
         timeout-minutes: 40
         run: python3 tests/ci-kvm-profile.py

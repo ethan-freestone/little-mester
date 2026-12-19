@@ -398,11 +398,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("tests/ci-kvm-profile.py --cleanup", profile)
         self.assertNotIn("needs: profile-sudo-policy", profile)
         self.assertNotIn("profile-sudo-policy:", workflow)
-        self.assertIn("Require authenticated profile-control trust before host setup", profile)
-        self.assertIn("python3 tests/ci-kvm-profile.py --trust-preflight", profile)
-        self.assertLess(profile.index("--trust-preflight"),
-                        profile.index("Apply GitHub-documented KVM udev permissions"))
-        self.assertIn("Run named-profile qualification after authenticated trust preflight", profile)
+        self.assertNotIn("--trust-preflight", profile)
+        self.assertNotIn("Require authenticated profile-control trust before host setup", profile)
+        self.assertIn("Run named-profile qualification with disposable host-local development trust",
+                      profile)
         self.assertIn("Report ordinary runner user-namespace policy without changing it", profile)
         self.assertNotIn("kernel.apparmor_restrict_unprivileged_userns=0", profile)
         self.assertNotIn("sysctl -w", profile)
@@ -416,15 +415,16 @@ class HostedSystemUnitTests(unittest.TestCase):
         enrolled_source = profile_harness[
             profile_harness.index("def qualification_enrolled("):
             profile_harness.index("def main() -> int:")]
-        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification_source)
-        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification_source)
-        self.assertIn("externally-provisioned-disposable-test-key", profile_harness)
+        self.assertIn("run_public_cli_approved", qualification_source)
+        self.assertIn('["bootstrap"]', qualification_source)
+        self.assertIn("qualify_public_profile_control_teardown", profile_harness)
+        self.assertNotIn("load_ci_trust", profile_harness)
         self.assertNotIn("install_pinned_candidate", enrolled_source)
         self.assertIn("profile_control_signature=PASS", profile_harness)
         self.assertNotIn("create_test_signed_bundle", profile_harness)
-        self.assertIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
-        self.assertIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
-        self.assertIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY", profile)
+        self.assertNotIn("LM_VM_PROFILE_CI_TRUST_FINGERPRINT", profile)
         self.assertEqual(transient.count("if: always()"), 1)
         self.assertNotIn("needs:", transient + diagnostics + production)
         self.assertNotIn("steps.smoke_cleanup", production)

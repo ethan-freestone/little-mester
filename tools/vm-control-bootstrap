@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import getpass
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -25,6 +24,9 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SUDO = "/usr/bin/sudo"
 OPENSSL = "/usr/bin/openssl"
+CAT = "/usr/bin/cat"
+MV = "/usr/bin/mv"
+RM = "/usr/bin/rm"
 TAR = "/usr/bin/tar"
 PYTHON = "/usr/bin/python3"
 INSTALL = "/usr/bin/install"
@@ -33,9 +35,8 @@ TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 MAX_SIGNED_ARTIFACT = 40 * 1024 * 1024
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
-CI_PRIVATE_ENV = "LM_VM_PROFILE_CI_SIGNING_PRIVATE_KEY"
-CI_PUBLIC_ENV = "LM_VM_PROFILE_CI_TRUST_PUBLIC_KEY"
-CI_FINGERPRINT_ENV = "LM_VM_PROFILE_CI_TRUST_FINGERPRINT"
+DEVELOPMENT_IDENTITY_DIRECTORY = pathlib.Path("/etc/little-mester-vm-development")
+DEVELOPMENT_PRIVATE_KEY = DEVELOPMENT_IDENTITY_DIRECTORY / "profile-control-ed25519.pem"
 # Git stores this protected helper as source data. The signed bundle and deployed
 # copy intentionally promote it to executable mode, which is checked separately.
 PROFILE_CONTROL_SOURCE_GIT_MODES = {"lib/vm/profile-control.py": 0o644}
@@ -62,58 +63,15 @@ def load_module(name: str, path: pathlib.Path):
 
 OWNER = load_module("vm_control_bootstrap_owner", ROOT / "tools/vm-owner-acceptance")
 INSTALLER = load_module("vm_control_bootstrap_installer", ROOT / "tools/vm-system-install")
-
-
-def _secure_directory(path: pathlib.Path, *, create: bool) -> None:
-    if create:
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-    try:
-        info = os.lstat(path)
-    except OSError as error:
-        raise BootstrapError("private development trust directory is unavailable") from error
-    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
-            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-        refuse("private development trust directory has unsafe ownership or permissions")
-
-
-def development_key_directory(*, create: bool) -> pathlib.Path:
-    home = pathlib.Path.home()
-    try:
-        home_info = os.lstat(home)
-    except OSError as error:
-        raise BootstrapError("owner home directory is unavailable") from error
-    if (not stat.S_ISDIR(home_info.st_mode) or stat.S_ISLNK(home_info.st_mode)
-            or home_info.st_uid != os.getuid()
-            or home_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-        refuse("owner home directory has unsafe ownership or permissions")
-    config = home / ".config"
-    try:
-        config_info = os.lstat(config)
-    except FileNotFoundError:
-        if not create:
-            refuse("development signing key is not initialized; run ./lab vm bootstrap first")
-        config.mkdir(mode=0o700)
-        config_info = os.lstat(config)
-    if (not stat.S_ISDIR(config_info.st_mode) or stat.S_ISLNK(config_info.st_mode)
-            or config_info.st_uid != os.getuid()
-            or config_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-        refuse("owner configuration directory has unsafe ownership or permissions")
-    app = config / "little-mester-vm"
-    _secure_directory(app, create=create)
-    key_dir = app / "profile-control"
-    _secure_directory(key_dir, create=create)
-    return key_dir
+BOOTSTRAP_RUNNER = load_module("vm_control_bootstrap_runner", ROOT / "tools/vm-profile-bootstrap")
 
 
 def _run(argv: list[str], *, check: bool = True, capture: bool = False,
-         timeout: int = 60, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
+         timeout: int = 60, pass_fds: tuple[int, ...] = (),
+         stdin=None) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
-            argv, stdin=None, stdout=subprocess.PIPE if capture else None,
+            argv, stdin=stdin, stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None, timeout=timeout,
             check=False, pass_fds=pass_fds)
     except (OSError, subprocess.SubprocessError) as error:
@@ -124,94 +82,6 @@ def _run(argv: list[str], *, check: bool = True, capture: bool = False,
             detail = " " + " ".join(result.stderr.decode("utf-8", "replace").split())[:240]
         raise BootstrapError(f"fixed signing or bootstrap utility returned {result.returncode}.{detail}")
     return result
-
-
-def _encode_signing_passphrase(value: str) -> bytes:
-    try:
-        encoded = value.encode("utf-8", errors="strict")
-    except UnicodeError as error:
-        raise BootstrapError("development signing passphrase is not valid UTF-8") from error
-    if (not encoded or len(encoded) > 1024 or b"\0" in encoded
-            or b"\n" in encoded or b"\r" in encoded):
-        refuse("development signing passphrase is empty or outside its fixed input bound")
-    return encoded
-
-
-def _prompt_signing_passphrase(*, confirm: bool = False) -> bytes:
-    if not sys.stdin.isatty():
-        refuse("encrypted development signing requires an interactive passphrase")
-    prompt = ("Set passphrase for the local profile-control signing key: "
-              if confirm else "Passphrase for the local profile-control signing key: ")
-    encoded = _encode_signing_passphrase(getpass.getpass(prompt))
-    if confirm:
-        confirmation = _encode_signing_passphrase(
-            getpass.getpass("Confirm passphrase for the local profile-control signing key: "))
-        if not secrets.compare_digest(encoded, confirmation):
-            refuse("development signing passphrase confirmation did not match")
-    return encoded
-
-
-def _run_with_passphrase(argv: list[str], passphrase: bytes, *,
-                         check: bool = True, capture: bool = False,
-                         timeout: int = 60,
-                         passphrase_option: str = "-passin") -> subprocess.CompletedProcess:
-    """Pass one invocation-local secret to OpenSSL through an inherited pipe FD."""
-    if (not isinstance(passphrase, bytes) or not passphrase or len(passphrase) > 1024
-            or b"\0" in passphrase or b"\n" in passphrase or b"\r" in passphrase):
-        refuse("development signing passphrase is outside its fixed input bound")
-    if passphrase_option not in {"-pass", "-passin"}:
-        raise BootstrapError("unsupported OpenSSL passphrase option")
-    read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
-    try:
-        payload = passphrase + b"\n"
-        offset = 0
-        while offset < len(payload):
-            count = os.write(write_fd, payload[offset:])
-            if count <= 0:
-                refuse("could not stage the invocation-local OpenSSL passphrase")
-            offset += count
-        os.close(write_fd)
-        write_fd = -1
-        return _run([*argv, passphrase_option, f"fd:{read_fd}"], check=check,
-                    capture=capture, timeout=timeout, pass_fds=(read_fd,))
-    finally:
-        if write_fd >= 0:
-            os.close(write_fd)
-        os.close(read_fd)
-
-
-def _publish_link(source: pathlib.Path, destination: pathlib.Path, mode: int) -> None:
-    info = os.lstat(source)
-    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode
-            or info.st_nlink != 1):
-        refuse("new development signing material has unsafe metadata")
-    try:
-        os.link(source, destination, follow_symlinks=False)
-    except FileExistsError as error:
-        raise BootstrapError("development signing material already exists; preserving it") from error
-    source.unlink()
-
-
-def _validate_owner_file(path: pathlib.Path, mode: int, limit: int) -> bytes:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as error:
-        raise BootstrapError("development signing key material is unavailable") from error
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
-                or info.st_size > limit):
-            refuse("development signing key material has unsafe metadata")
-        output = bytearray()
-        while block := os.read(fd, min(65536, limit + 1 - len(output))):
-            output.extend(block)
-            if len(output) > limit:
-                refuse("development signing key material exceeds its fixed bound")
-        return bytes(output)
-    finally:
-        os.close(fd)
 
 
 def _public_der(public_key_path: pathlib.Path) -> bytes:
@@ -231,89 +101,76 @@ def fingerprint(public_key_path: pathlib.Path) -> str:
         hashlib.sha256(_public_der(public_key_path)).digest()).decode("ascii").rstrip("=")
 
 
-def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path, str, bytes]:
-    directory = development_key_directory(create=create)
-    private_key = directory / "profile-control-ed25519-private.pem"
-    public_key = directory / "profile-control-ed25519-public.pem"
-    private_exists = os.path.lexists(private_key)
-    public_exists = os.path.lexists(public_key)
-    passphrase = None
-    if not private_exists and not public_exists:
-        if not create:
-            refuse("development signing key is not initialized; run ./lab vm bootstrap first")
-        print("Creating an encrypted local Ed25519 development signing key. Set and confirm "
-              "its passphrase when prompted; it is not stored by Little Mester.", flush=True)
-        passphrase = _prompt_signing_passphrase(confirm=True)
-        private_temp_fd, private_temp_name = tempfile.mkstemp(prefix=".profile-control-key-",
-                                                               dir=directory)
-        os.close(private_temp_fd)
-        private_temp = pathlib.Path(private_temp_name)
-        public_temp_fd, public_temp_name = tempfile.mkstemp(prefix=".profile-control-public-",
-                                                             dir=directory)
-        os.close(public_temp_fd)
-        public_temp = pathlib.Path(public_temp_name)
-        old_umask = os.umask(0o077)
-        try:
-            _run_with_passphrase(
-                [OPENSSL, "genpkey", "-algorithm", "ED25519", "-aes-256-cbc",
-                 "-out", str(private_temp)], passphrase,
-                passphrase_option="-pass", timeout=120)
-            os.chmod(private_temp, 0o600)
-            _run_with_passphrase(
-                [OPENSSL, "pkey", "-in", str(private_temp), "-pubout",
-                 "-out", str(public_temp)], passphrase, timeout=120)
-        finally:
-            os.umask(old_umask)
-        os.chmod(private_temp, 0o600)
-        os.chmod(public_temp, 0o644)
-        _publish_link(private_temp, private_key, 0o600)
-        _publish_link(public_temp, public_key, 0o644)
-    elif not private_exists:
-        refuse("public development key exists without its private key; preserving both")
-    else:
-        _validate_owner_file(private_key, 0o600, 16 * 1024)
-        passphrase = _prompt_signing_passphrase()
-        if not public_exists:
-            if not create:
-                refuse("development public key is missing; rerun ./lab vm bootstrap")
-            public_temp_fd, public_temp_name = tempfile.mkstemp(
-                prefix=".profile-control-public-", dir=directory)
-            os.close(public_temp_fd)
-            public_temp = pathlib.Path(public_temp_name)
-            try:
-                _run_with_passphrase(
-                    [OPENSSL, "pkey", "-in", str(private_key), "-pubout",
-                     "-out", str(public_temp)], passphrase, timeout=120)
-                os.chmod(public_temp, 0o644)
-                _publish_link(public_temp, public_key, 0o644)
-            except BaseException:
-                try:
-                    public_temp.unlink()
-                except OSError:
-                    pass
-                raise
+def _root_stat(path: pathlib.Path) -> tuple[int, int, int, int, int, str] | None:
+    result = _run_privileged(
+        ["/usr/bin/stat", "--format=%u:%g:%a:%h:%s:%F", "--", str(path)],
+        check=False, capture=True, timeout=30)
+    if result.returncode:
+        return None
+    try:
+        uid, gid, mode, links, size, kind = result.stdout.decode("ascii").strip().split(":")
+        return int(uid), int(gid), int(mode, 8), int(links), int(size), kind
+    except (UnicodeError, ValueError) as error:
+        raise BootstrapError("protected development identity metadata is malformed") from error
+
+
+def ensure_development_identity(directory: pathlib.Path, *, create: bool,
+                                interactive: bool = True,
+                                sudo_authorized: bool = False) -> tuple[pathlib.Path, str]:
+    """Use a host-local root-only Ed25519 identity; never expose its private bytes."""
+    if not sudo_authorized:
+        if interactive:
+            _run([SUDO, "-v"], timeout=120)
         else:
-            _validate_owner_file(public_key, 0o644, 4096)
-            public_temp_fd, public_temp_name = tempfile.mkstemp(
-                prefix=".profile-control-public-check-", dir=directory)
-            os.close(public_temp_fd)
-            public_temp = pathlib.Path(public_temp_name)
-            try:
-                _run_with_passphrase(
-                    [OPENSSL, "pkey", "-in", str(private_key), "-pubout",
-                     "-out", str(public_temp)], passphrase, timeout=120)
-                if public_temp.read_bytes() != public_key.read_bytes():
-                    refuse("private and public development key files do not match")
-            finally:
-                try:
-                    public_temp.unlink()
-                except FileNotFoundError:
-                    pass
-    _validate_owner_file(private_key, 0o600, 16 * 1024)
-    _validate_owner_file(public_key, 0o644, 4096)
-    if passphrase is None:
-        refuse("development signing passphrase was not initialized")
-    return private_key, public_key, fingerprint(public_key), passphrase
+            _run([SUDO, "-n", "-v"], timeout=15)
+
+    identity = _root_stat(DEVELOPMENT_IDENTITY_DIRECTORY)
+    if identity is None:
+        if not create:
+            refuse("host-local development signing identity is not initialized; run ./lab vm bootstrap")
+        _run_privileged([INSTALL, "-d", "-o", "root", "-g", "root", "-m", "0700",
+                         "--", str(DEVELOPMENT_IDENTITY_DIRECTORY)])
+        identity = _root_stat(DEVELOPMENT_IDENTITY_DIRECTORY)
+    if identity is None or identity[0:3] != (0, 0, 0o700) or identity[5] != "directory":
+        refuse("host-local development identity directory is not root-only; preserving it")
+
+    private = _root_stat(DEVELOPMENT_PRIVATE_KEY)
+    if private is None:
+        if not create:
+            refuse("host-local development signing key is unavailable; preserving enrolled trust")
+        temporary_key = DEVELOPMENT_IDENTITY_DIRECTORY / (
+            f".profile-control-ed25519.pem.{secrets.token_hex(16)}.tmp")
+        _run_privileged([INSTALL, "-o", "root", "-g", "root", "-m", "0600",
+                         "/dev/null", str(temporary_key)])
+        try:
+            _run_privileged([OPENSSL, "genpkey", "-algorithm", "ED25519",
+                             "-out", str(temporary_key)])
+            temporary_info = _root_stat(temporary_key)
+            if (temporary_info is None or temporary_info[0:4] != (0, 0, 0o600, 1)
+                    or temporary_info[4] <= 0 or temporary_info[5] != "regular file"):
+                refuse("new host-local development key has unsafe temporary metadata")
+            # GNU mv's no-clobber rename publishes one complete key and cannot
+            # replace another concurrently created signer.
+            _run_privileged([MV, "--no-clobber", "--no-target-directory", "--",
+                             str(temporary_key), str(DEVELOPMENT_PRIVATE_KEY)], check=False)
+        finally:
+            _run_privileged([RM, "-f", "--", str(temporary_key)], check=False)
+        private = _root_stat(DEVELOPMENT_PRIVATE_KEY)
+    if (private is None or private[0:4] != (0, 0, 0o600, 1)
+            or private[4] <= 0 or private[5] != "regular file"):
+        refuse("host-local development signing key has unsafe metadata; preserving it")
+
+    public = _run_privileged(
+        [OPENSSL, "pkey", "-in", str(DEVELOPMENT_PRIVATE_KEY), "-pubout", "-out", "/dev/stdout"],
+        capture=True)
+    public_path = directory / "profile-control-trust.pem"
+    fd = os.open(public_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, public.stdout)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return public_path, fingerprint(public_path)
 
 
 def _validate_commit(repo: pathlib.Path) -> str:
@@ -374,24 +231,32 @@ def _tar_bytes(files: dict[str, tuple[int, bytes]]) -> bytes:
     return stream.getvalue()
 
 
-def _sign_file(private_key: pathlib.Path, source: pathlib.Path,
-               destination: pathlib.Path, *, passphrase: bytes | None = None) -> bytes:
-    command = [OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key),
-               "-in", str(source), "-out", str(destination)]
-    if passphrase is None:
-        _run(command, timeout=120)
-    else:
-        _run_with_passphrase(command, passphrase, timeout=120)
-    os.chmod(destination, 0o600)
-    signature = destination.read_bytes()
+def _sign_file(source: pathlib.Path, destination: pathlib.Path) -> bytes:
+    """Sign one candidate artifact through sudo without exposing the root key."""
+    result = _run_privileged(
+        [OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey",
+         str(DEVELOPMENT_PRIVATE_KEY), "-in", str(source), "-out", "/dev/stdout"],
+        capture=True, timeout=120)
+    signature = result.stdout
     if len(signature) != 64:
         refuse("Ed25519 signature has an invalid length")
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(signature)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                refuse("signature staging made no progress")
+            view = view[count:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(destination, 0o600)
     return signature
 
 
-def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
-                          public_key: pathlib.Path, directory: pathlib.Path, *,
-                          passphrase: bytes | None = None) -> dict[str, pathlib.Path | str]:
+def build_signed_artifact(repo: pathlib.Path, sha: str, public_key: pathlib.Path,
+                          directory: pathlib.Path) -> dict[str, pathlib.Path | str]:
     """Build exact Git-derived production runtime/control inputs and sign them."""
     trusted_fingerprint = fingerprint(public_key)
     entries = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
@@ -406,12 +271,14 @@ def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Pat
     control_path.write_bytes(control_tar)
     os.chmod(control_path, 0o600)
     control_signature_path = directory / "profile-control.tar.sig"
-    control_signature = _sign_file(
-        private_key, control_path, control_signature_path, passphrase=passphrase)
+    control_signature = _sign_file(control_path, control_signature_path)
 
     runtime_tar = OWNER.runtime_archive_from_git(repo, sha)
     proof = OWNER.runtime_git_proof(repo, sha)
     bootstrap_source = _git_blob(repo, sha, "tools/vm-profile-bootstrap", 0o755)
+    runner_path = directory / "bootstrap-runner.py"
+    runner_path.write_bytes(bootstrap_source)
+    os.chmod(runner_path, 0o600)
     public_bytes = public_key.read_bytes()
     payloads = {
         "tools/vm-profile-bootstrap": bootstrap_source,
@@ -444,62 +311,37 @@ def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Pat
     artifact_path.write_bytes(artifact)
     os.chmod(artifact_path, 0o600)
     signature_path = directory / "bootstrap.tar.sig"
-    _sign_file(private_key, artifact_path, signature_path, passphrase=passphrase)
+    _sign_file(artifact_path, signature_path)
     return {"artifact": artifact_path, "signature": signature_path,
             "control": control_path, "control_signature": control_signature_path,
-            "public": public_key, "fingerprint": trusted_fingerprint}
+            "runner": runner_path, "public": public_key, "fingerprint": trusted_fingerprint}
 
 
-def load_ci_trust(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, str]:
-    """Load independently configured disposable CI trust; never generate a key."""
-    private_text = os.environ.get(CI_PRIVATE_ENV, "")
-    public_text = os.environ.get(CI_PUBLIC_ENV, "")
-    expected = os.environ.get(CI_FINGERPRINT_ENV, "")
-    if not private_text or not public_text or not FINGERPRINT_RE.fullmatch(expected):
-        refuse("hosted profile qualification requires externally provisioned disposable "
-               "Ed25519 private/public trust and its independent SHA256 fingerprint")
-    private = directory / "ci-profile-control-private.pem"
-    public = directory / "ci-profile-control-trust.pem"
-    for path, value, mode in ((private, private_text, 0o600), (public, public_text, 0o600)):
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        with os.fdopen(fd, "w", encoding="ascii") as stream:
-            stream.write(value)
-            if not value.endswith("\n"):
-                stream.write("\n")
-        os.chmod(path, mode)
-    derived = directory / "ci-derived-public.pem"
-    _run([OPENSSL, "pkey", "-in", str(private), "-pubout", "-out", str(derived)],
-         timeout=120)
-    os.chmod(derived, 0o600)
-    if _public_der(derived) != _public_der(public):
-        refuse("hosted profile signing key does not match the independently provisioned public trust")
-    if fingerprint(public) != expected:
-        refuse("hosted profile public trust does not match its independently provisioned fingerprint")
-    os.unlink(derived)
-    return private, public, expected
+def _run_privileged(argv: list[str], *, interactive: bool = True,
+                    capture: bool = False, check: bool = True,
+                    timeout: int = 1800) -> subprocess.CompletedProcess:
+    # The public command obtains native sudo authentication once, after approval.
+    # Subsequent fixed-utility calls are noninteractive and cannot re-prompt.
+    return _run([SUDO, "-n"] + argv, check=check, capture=capture, timeout=timeout,
+                 stdin=subprocess.DEVNULL)
 
 
-def preflight_ci_trust() -> str:
-    with tempfile.TemporaryDirectory(prefix="lm-profile-ci-trust-") as raw:
-        directory = pathlib.Path(raw)
-        os.chmod(directory, 0o700)
-        _private, _public, trusted_fingerprint = load_ci_trust(directory)
-        return trusted_fingerprint
-
-
-def _run_privileged(argv: list[str], *, interactive: bool,
-                    capture: bool = False) -> subprocess.CompletedProcess:
-    # Every mutating command follows one explicit sudo authorization prompt (or
-    # a noninteractive hosted authorization); never prompt again mid-transaction.
-    return _run([SUDO, "-n"] + argv, check=True, capture=capture, timeout=1800)
+def _read_enrolled_trust() -> bytes | None:
+    """Read the public key through sudo because its parent need not be searchable by this session."""
+    info = _root_stat(TRUST_KEY)
+    if info is None:
+        return None
+    if (info[0:4] != (0, 0, 0o644, 1) or info[5] != "regular file"
+            or not 1 <= info[4] <= 4096):
+        refuse("enrolled profile-control trust has unsafe metadata; preserving it")
+    payload = _run_privileged([CAT, str(TRUST_KEY)], capture=True, timeout=30).stdout
+    if len(payload) != info[4]:
+        refuse("enrolled profile-control trust changed while being read; preserving it")
+    return payload
 
 
 def _stage_bootstrap(artifact: dict[str, pathlib.Path | str], sha: str,
                      owner_name: str, owner_uid: int, *, interactive: bool) -> pathlib.Path:
-    if interactive:
-        _run([SUDO, "-v"], timeout=120)
-    else:
-        _run([SUDO, "-n", "-v"], timeout=15)
     root_info = None
     try:
         root_info = os.lstat(BOOTSTRAP_STAGE_ROOT)
@@ -526,7 +368,8 @@ def _stage_bootstrap(artifact: dict[str, pathlib.Path | str], sha: str,
         refuse("could not allocate a private root-owned bootstrap staging directory")
     for key, filename in (("artifact", "bootstrap.tar"),
                           ("signature", "bootstrap.tar.sig"),
-                          ("public", "trust.pem")):
+                          ("public", "trust.pem"),
+                          ("runner", "bootstrap-runner.py")):
         _run_privileged([INSTALL, "-o", "root", "-g", "root", "-m", "0600",
                          "--", str(artifact[key]), str(stage / filename)],
                         interactive=interactive)
@@ -535,7 +378,8 @@ def _stage_bootstrap(artifact: dict[str, pathlib.Path | str], sha: str,
 
 def _run_root_verifier(stage: pathlib.Path, sha: str, owner_name: str,
                        owner_uid: int, approved_fingerprint: str, *,
-                       interactive: bool) -> None:
+                       interactive: bool, execute_runner: bool = True,
+                       verification_key_path: pathlib.Path | None = None) -> bytes | None:
     prefix = [SUDO, "-n"]
     fixed_openssl = pathlib.Path(OPENSSL)
     try:
@@ -553,175 +397,217 @@ def _run_root_verifier(stage: pathlib.Path, sha: str, owner_name: str,
             or usr_info.st_uid != 0 or usr_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
         refuse("fixed system OpenSSL verifier is not root-controlled")
     key = stage / "trust.pem"
+    verification_key = verification_key_path or key
     artifact_path = stage / "bootstrap.tar"
     signature_path = stage / "bootstrap.tar.sig"
-    key_type = _run(prefix + [OPENSSL, "pkey", "-pubin", "-in", str(key),
+    for path, maximum, exact in (
+            (key, 4096, None), (artifact_path, MAX_SIGNED_ARTIFACT, None),
+            (signature_path, 64, 64)):
+        info = _root_stat(path)
+        if (info is None or info[0:4] != (0, 0, 0o600, 1)
+                or info[5] != "regular file" or not 1 <= info[4] <= maximum
+                or (exact is not None and info[4] != exact)):
+            refuse("root-staged signed bootstrap input has unsafe metadata")
+    if verification_key != key:
+        info = _root_stat(verification_key)
+        if (info is None or info[0:2] != (0, 0) or info[2] != 0o644
+                or info[3] != 1 or info[5] != "regular file"
+                or not 1 <= info[4] <= 4096):
+            refuse("currently enrolled profile-control trust has unsafe metadata")
+    key_type = _run(prefix + [OPENSSL, "pkey", "-pubin", "-in", str(verification_key),
                               "-text", "-noout"], capture=True)
     if not key_type.stdout.startswith(b"ED25519 Public-Key:"):
-        refuse("staged bootstrap trust is not an Ed25519 public key")
-    key_der = _run(prefix + [OPENSSL, "pkey", "-pubin", "-in", str(key),
+        refuse("profile-control trust is not an Ed25519 public key")
+    key_der = _run(prefix + [OPENSSL, "pkey", "-pubin", "-in", str(verification_key),
                              "-outform", "DER"], capture=True).stdout
+    staged_key_der = _run(prefix + [OPENSSL, "pkey", "-pubin", "-in", str(key),
+                                    "-outform", "DER"], capture=True).stdout
     staged_fingerprint = ("SHA256:" + base64.b64encode(hashlib.sha256(key_der).digest())
                           .decode("ascii").rstrip("=")) if key_der else ""
-    if staged_fingerprint != approved_fingerprint:
-        refuse("root-staged bootstrap trust does not match the independently approved fingerprint")
-    _run(prefix + [OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", str(key),
+    if (staged_fingerprint != approved_fingerprint or not staged_key_der
+            or staged_key_der != key_der):
+        refuse("root-staged bootstrap trust does not match currently enrolled trust")
+    _run(prefix + [OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey",
+                   str(verification_key),
                    "-sigfile", str(signature_path), "-rawin", "-in", str(artifact_path)],
          capture=True)
-    # Extract only the signed bootstrap program to a pipe. The outer archive is
-    # not unpacked by root; the runner validates its complete exact inventory.
-    tar = subprocess.Popen(
-        prefix + [TAR, "-xOf", str(artifact_path), "tools/vm-profile-bootstrap"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert tar.stdout is not None
-    command = prefix + [PYTHON, "-I", "-", "--stage", str(stage), "--sha", sha,
+    signed_artifact = _run(prefix + ["/usr/bin/cat", str(artifact_path)],
+                           capture=True).stdout
+    runner_path = stage / "bootstrap-runner.py"
+    runner_info = _root_stat(runner_path)
+    if runner_info is None:
+        if execute_runner:
+            refuse("root-staged bootstrap entry point has unsafe metadata")
+        # Pre-runner staging transactions contain only the signed artifact,
+        # signature, and trust key. Recovery never executes this path; the
+        # signed runner is still inspected below, and the installed candidate
+        # installer is checked against the signed runtime before invocation.
+        staged_runner = None
+    else:
+        if (runner_info[0:4] != (0, 0, 0o600, 1)
+                or not 1 <= runner_info[4] <= 4 * 1024 * 1024
+                or runner_info[5] != "regular file"):
+            refuse("root-staged bootstrap entry point has unsafe metadata")
+        staged_runner = _run(prefix + ["/usr/bin/cat", str(runner_path)],
+                             capture=True).stdout
+    try:
+        with tarfile.open(fileobj=io.BytesIO(signed_artifact), mode="r:") as archive:
+            matches = [member for member in archive.getmembers()
+                       if member.name == "tools/vm-profile-bootstrap"]
+            if (len(matches) != 1 or not matches[0].isfile()
+                    or stat.S_IMODE(matches[0].mode) != 0o755):
+                refuse("signed bootstrap artifact has no unique fixed entry point")
+            source = archive.extractfile(matches[0])
+            if source is None:
+                refuse("signed bootstrap entry point could not be read")
+            signed_runner = source.read(4 * 1024 * 1024 + 1)
+            if len(signed_runner) != matches[0].size:
+                refuse("signed bootstrap entry point exceeds its fixed bound")
+    except (OSError, tarfile.TarError) as error:
+        raise BootstrapError("signed bootstrap artifact cannot be inspected") from error
+    if staged_runner is not None and staged_runner != signed_runner:
+        refuse("root-staged bootstrap entry point differs from the signed artifact")
+    if not execute_runner:
+        return signed_artifact
+    # The fixed entry point is a root-owned file staged as data. It independently
+    # verifies the outer signature and byte equality before doing any work.
+    command = prefix + [PYTHON, "-I", str(stage / "bootstrap-runner.py"),
+                        "--stage", str(stage), "--sha", sha,
                         "--owner", owner_name, "--owner-uid", str(owner_uid),
                         "--fingerprint", approved_fingerprint]
-    try:
-        result = subprocess.run(command, stdin=tar.stdout, check=False)
-    except OSError as error:
-        tar.kill()
-        tar.wait()
-        raise BootstrapError("verified profile bootstrap runner could not start") from error
-    finally:
-        tar.stdout.close()
-    tar_error = tar.stderr.read() if tar.stderr is not None else b""
-    tar_status = tar.wait()
-    if result.returncode or tar_status:
-        detail = " ".join(tar_error.decode("utf-8", "replace").split())[:240]
-        raise BootstrapError(f"verified profile bootstrap failed ({result.returncode or tar_status})"
-                             + (f": {detail}" if detail else ""))
+    result = _run(command, check=False, timeout=1800, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise BootstrapError(f"verified profile bootstrap failed ({result.returncode})")
+    return None
 
 
-def bootstrap_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
-                              public_key: pathlib.Path, approved_fingerprint: str, *,
+def bootstrap_profile_control(repo: pathlib.Path, sha: str, *,
                               recover: bool = False, interactive: bool = True,
-                              passphrase: bytes | None = None,
-                              stage_callback=None) -> pathlib.Path:
-    if not FINGERPRINT_RE.fullmatch(approved_fingerprint):
-        refuse("approved profile-control fingerprint has an invalid format")
-    actual_fingerprint = fingerprint(public_key)
-    if actual_fingerprint != approved_fingerprint:
-        refuse("development public key differs from the approved trust fingerprint")
+                              migrate_trust: bool = False) -> pathlib.Path:
     owner_name = pwd.getpwuid(os.getuid()).pw_name
     if os.getuid() == 0 or owner_name == "root":
         refuse("profile bootstrap must run as the intended non-root owner")
-
-    def stage(name: str, operation):
-        if stage_callback is not None:
-            stage_callback(name, "START")
-        try:
-            result = operation()
-        except BaseException:
-            if stage_callback is not None:
-                stage_callback(name, "FAIL")
-            raise
-        if stage_callback is not None:
-            stage_callback(name, "PASS")
-        return result
-
     with tempfile.TemporaryDirectory(prefix="lm-profile-bootstrap-") as raw:
         work = pathlib.Path(raw)
         os.chmod(work, 0o700)
-        artifact = stage("profile_signature", lambda: build_signed_artifact(
-            repo, sha, private_key, public_key, work, passphrase=passphrase))
+        print("profile_bootstrap_stage=profile_signature:START", flush=True)
+        if interactive:
+            _run([SUDO, "-v"], timeout=120)
+        else:
+            _run([SUDO, "-n", "-v"], timeout=15)
+        installed_trust = _read_enrolled_trust()
+        old_fingerprint = None
+        if installed_trust is not None:
+            with tempfile.NamedTemporaryFile(prefix="lm-profile-trust-check-") as raw_trust:
+                raw_trust.write(installed_trust)
+                raw_trust.flush()
+                old_fingerprint = fingerprint(pathlib.Path(raw_trust.name))
+        if migrate_trust:
+            if installed_trust is None or old_fingerprint is None:
+                refuse("--migrate-trust requires an existing enrolled development key")
+            print(f"Existing enrolled development trust: {old_fingerprint}", flush=True)
+            print("The root-local signer will be enrolled for this candidate; existing key files "
+                  "will be preserved.", flush=True)
+            _confirm_action(f"Confirm development-trust migration from {old_fingerprint} "
+                            f"for {sha}?")
+        public_key, trusted_fingerprint = ensure_development_identity(
+            work, create=installed_trust is None or migrate_trust,
+            interactive=interactive, sudo_authorized=True)
+        if not FINGERPRINT_RE.fullmatch(trusted_fingerprint):
+            refuse("host-local development identity returned an invalid public fingerprint")
+        if (installed_trust is not None and old_fingerprint != trusted_fingerprint
+                and (not migrate_trust or recover)):
+            refuse("enrolled development trust differs; use explicit --migrate-trust "
+                   "after resolving any interrupted transaction")
 
-        def install_candidate_runtime() -> pathlib.Path:
-            stage_path = _stage_bootstrap(artifact, sha, owner_name, os.getuid(),
-                                          interactive=interactive)
-            _run_root_verifier(stage_path, sha, owner_name, os.getuid(),
-                               approved_fingerprint, interactive=interactive)
-            return stage_path
-
-        stage_path = stage("candidate_install", install_candidate_runtime)
+        artifact = build_signed_artifact(repo, sha, public_key, work)
+        print("profile_bootstrap_stage=profile_signature:PASS", flush=True)
+        print("profile_bootstrap_stage=candidate_install:START", flush=True)
+        stage_path = _stage_bootstrap(artifact, sha, owner_name, os.getuid(),
+                                      interactive=interactive)
+        _run_root_verifier(stage_path, sha, owner_name, os.getuid(),
+                           trusted_fingerprint, interactive=interactive)
+        print("profile_bootstrap_stage=candidate_install:PASS", flush=True)
         installer = pathlib.Path("/opt/little-mester/v3") / sha / "tools/vm-system-install"
-        stage("host_enrollment", lambda: _run_privileged(
-            [PYTHON, "-I", str(installer), "--prepare-profile-host",
-             "--owner", owner_name], interactive=interactive))
+        print("profile_bootstrap_stage=host_enrollment:START", flush=True)
+        _run_privileged([PYTHON, "-I", str(installer), "--prepare-profile-host",
+                         "--owner", owner_name], interactive=interactive)
+        print("profile_bootstrap_stage=host_enrollment:PASS", flush=True)
 
-        def install_control() -> None:
+        print("profile_bootstrap_stage=profile_control_install:START", flush=True)
+        if migrate_trust:
+            _run_privileged([PYTHON, "-I", str(installer), "--replace-profile-control-key",
+                             "--public-key", str(stage_path / "trust.pem"),
+                             "--old-fingerprint", old_fingerprint,
+                             "--fingerprint", trusted_fingerprint], interactive=interactive)
+        else:
             _run_privileged([PYTHON, "-I", str(installer), "--enroll-profile-control-key",
                              "--public-key", str(stage_path / "trust.pem"), "--fingerprint",
-                             approved_fingerprint], interactive=interactive)
-            install_command = [PYTHON, "-I", str(installer), "--install-profile-control",
-                               "--bundle", str(stage_path / "profile-control.tar"),
-                               "--signature", str(stage_path / "profile-control.tar.sig")]
-            if recover:
-                install_command.append("--recover")
-            _run_privileged(install_command, interactive=interactive)
-
-        stage("profile_control_install", install_control)
+                             trusted_fingerprint], interactive=interactive)
+        install_command = [PYTHON, "-I", str(installer), "--install-profile-control",
+                           "--bundle", str(stage_path / "profile-control.tar"),
+                           "--signature", str(stage_path / "profile-control.tar.sig")]
+        if recover:
+            install_command.append("--recover")
+        _run_privileged(install_command, interactive=interactive)
+        print("profile_bootstrap_stage=profile_control_install:PASS", flush=True)
         return stage_path
 
 
-def _confirm_fingerprint(observed: str, supplied: str | None) -> str:
-    print(f"Development profile-control key fingerprint: {observed}", flush=True)
-    print("Compare it with the value approved by your administrator over a separate "
-          "authenticated channel. This is a local development trust key, not a release key.",
-          flush=True)
-    approved = supplied
-    if approved is None:
-        if not sys.stdin.isatty():
-            refuse("bootstrap requires an interactive admin-approved fingerprint; "
-                   "use --trust-fingerprint after independent confirmation")
-        approved = input("Type the independently approved SHA256 fingerprint: ").strip()
-    if approved != observed:
-        refuse("entered trust fingerprint does not match the local development public key")
-    return approved
-
-
-def _confirm_action(phrase: str) -> None:
+def _confirm_action(prompt: str) -> None:
     if not sys.stdin.isatty():
         refuse("host modification requires an interactive owner authorization")
-    if input(f"Type {phrase} to authorize: ").strip() != phrase:
+    if input(f"{prompt} [y/N] ").strip().casefold() not in {"y", "yes"}:
         refuse("owner declined the requested profile-control operation")
 
 
-def _authorize_bootstrap_candidate(sha: str) -> None:
+def _authorize_bootstrap_candidate(sha: str, *, old_fingerprint: str | None = None,
+                                   migrating: bool = False) -> None:
     if not SHA_RE.fullmatch(sha):
         refuse("bootstrap candidate must be an exact full commit SHA")
     print(f"Candidate commit SHA: {sha}", flush=True)
-    _confirm_action(f"BOOTSTRAP PROFILE CONTROL {sha[:12]}")
+    print("This installs administrator-controlled local development trust; it is "
+          "not official release-signature verification.", flush=True)
+    if migrating:
+        if old_fingerprint is not None:
+            print(f"Existing enrolled development trust: {old_fingerprint}", flush=True)
+        print("--migrate-trust explicitly requests replacing existing local development "
+              "trust; existing private-key files will be preserved.", flush=True)
+    _confirm_action(f"Approve profile-control bootstrap for {sha}?")
 
 
 def _trust_matches_installed(public_key: pathlib.Path, trusted_fingerprint: str) -> None:
-    try:
-        installed = TRUST_KEY.read_bytes()
-    except OSError as error:
+    installed = _read_enrolled_trust()
+    if installed is None:
         raise BootstrapError("administrator-enrolled profile-control trust is unavailable; "
-                             "run ./lab vm bootstrap first") from error
+                             "run ./lab vm bootstrap first")
     if installed != public_key.read_bytes() or fingerprint(public_key) != trusted_fingerprint:
         refuse("local development key does not match the host's enrolled trust; preserving both")
 
 
-def update_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
-                           public_key: pathlib.Path, *, recover: bool = False,
-                           interactive: bool = True,
-                           passphrase: bytes | None = None) -> None:
+def update_profile_control(repo: pathlib.Path, sha: str, *, recover: bool = False,
+                           interactive: bool = True) -> None:
     if os.getuid() == 0:
         refuse("profile-control update must run as the enrolled non-root owner")
-    trusted_fingerprint = fingerprint(public_key)
-    _trust_matches_installed(public_key, trusted_fingerprint)
     if not any(group.gr_name == "lm-vm-control"
                and group.gr_gid in (*os.getgroups(), os.getgid())
                for group in __import__("grp").getgrall()):
         refuse("owner session lacks lm-vm-control supplementary membership; log out and back in")
-    if interactive:
-        _confirm_action(f"UPDATE PROFILE CONTROL {sha}")
-        _run([SUDO, "-v"], timeout=120)
-    else:
-        _run([SUDO, "-n", "-v"], timeout=15)
+    print(f"Candidate commit SHA: {sha}", flush=True)
+    _confirm_action(f"Approve profile-control update for {sha}?")
     owner_name = pwd.getpwuid(os.getuid()).pw_name
     if owner_name == "root":
         refuse("profile-control update must run as the enrolled non-root owner")
     with tempfile.TemporaryDirectory(prefix="lm-profile-control-update-") as raw:
         work = pathlib.Path(raw)
         os.chmod(work, 0o700)
+        public_key, trusted_fingerprint = ensure_development_identity(
+            work, create=False, interactive=interactive)
+        _trust_matches_installed(public_key, trusted_fingerprint)
         # The outer signature covers every candidate program that may execute
         # with root privilege, including vm-system-install. Installing it as
         # runtime data via Git proof alone is not authorization to execute it.
-        artifact = build_signed_artifact(
-            repo, sha, private_key, public_key, work, passphrase=passphrase)
+        artifact = build_signed_artifact(repo, sha, public_key, work)
         stage_path = _stage_bootstrap(
             artifact, sha, owner_name, os.getuid(), interactive=interactive)
         _run_root_verifier(stage_path, sha, owner_name, os.getuid(),
@@ -742,9 +628,200 @@ def update_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Pa
     print(f"Profile-control update complete for {sha}; profile data and the legacy VM were not changed.")
 
 
+def _ensure_legacy_recovery_parent() -> None:
+    """Repair only the optional parent needed by the already-installed runner."""
+    parent = pathlib.Path("/usr")
+    try:
+        parent_info = os.lstat(parent)
+    except OSError as error:
+        raise BootstrapError("fixed /usr parent is unavailable; preserving host state") from error
+    if (not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode)
+            or parent_info.st_uid != 0
+            or parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse("fixed /usr parent is not root-controlled; preserving host state")
+    optional = parent / "libexec"
+    try:
+        info = os.lstat(optional)
+    except FileNotFoundError:
+        _run_privileged([INSTALL, "-d", "-o", "root", "-g", "root", "-m", "0755",
+                         "--", str(optional)])
+        info = os.lstat(optional)
+    except OSError as error:
+        raise BootstrapError("optional /usr/libexec parent cannot be inspected") from error
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse("existing /usr/libexec parent is unsafe; preserving it")
+
+
+def _read_root_staged_file(stage: pathlib.Path, name: str, *, limit: int,
+                           exact_size: int | None = None) -> bytes:
+    path = stage / name
+    info = _root_stat(path)
+    if (info is None or info[0:4] != (0, 0, 0o600, 1)
+            or info[5] != "regular file" or not 1 <= info[4] <= limit
+            or (exact_size is not None and info[4] != exact_size)):
+        refuse(f"root-staged recovery input has unsafe metadata: {name}")
+    payload = _run_privileged(["/usr/bin/cat", str(path)], capture=True,
+                              timeout=30).stdout
+    if len(payload) != info[4]:
+        refuse(f"root-staged recovery input changed while being read: {name}")
+    return payload
+
+
+def _signed_candidate_installer(runtime_archive: bytes, sha: str) -> bytes:
+    expected_name = "tools/vm-system-install"
+    try:
+        with tarfile.open(fileobj=io.BytesIO(runtime_archive), mode="r:") as archive:
+            matches = [member for member in archive.getmembers()
+                       if member.name == expected_name]
+            if (len(matches) != 1 or not matches[0].isfile()
+                    or stat.S_IMODE(matches[0].mode) != 0o755
+                    or not 1 <= matches[0].size <= 4 * 1024 * 1024
+                    or matches[0].pax_headers):
+                refuse("signed candidate runtime has no unique fixed installer source")
+            source = archive.extractfile(matches[0])
+            if source is None:
+                refuse("signed candidate runtime installer source could not be read")
+            payload = source.read(matches[0].size + 1)
+            if len(payload) != matches[0].size:
+                refuse("signed candidate runtime installer source is truncated")
+    except (OSError, tarfile.TarError) as error:
+        raise BootstrapError("signed candidate runtime archive cannot be inspected") from error
+    if not payload.startswith(b"#!/usr/bin/env python3\n"):
+        refuse(f"signed candidate {sha} installer has an unexpected fixed entry point")
+    return payload
+
+
+def _verify_staged_recovery_candidate(stage: pathlib.Path, sha: str,
+                                      control_digest: str, owner_name: str,
+                                      owner_uid: int) -> None:
+    trust_info = _root_stat(TRUST_KEY)
+    if (trust_info is None or trust_info[0:4] != (0, 0, 0o644, 1)
+            or trust_info[5] != "regular file" or not 1 <= trust_info[4] <= 4096):
+        refuse("currently enrolled profile-control trust is unavailable or unsafe; preserving it")
+    enrolled_trust = _run_privileged(["/usr/bin/cat", str(TRUST_KEY)],
+                                     capture=True, timeout=30).stdout
+    if len(enrolled_trust) != trust_info[4]:
+        refuse("currently enrolled profile-control trust changed while being read")
+    staged_trust = _read_root_staged_file(stage, "trust.pem", limit=4096)
+    if staged_trust != enrolled_trust:
+        refuse("staged recovery trust differs from existing enrolled trust; preserving both")
+    with tempfile.NamedTemporaryFile(prefix="lm-profile-recovery-trust-") as trust_file:
+        trust_file.write(enrolled_trust)
+        trust_file.flush()
+        trusted_fingerprint = fingerprint(pathlib.Path(trust_file.name))
+
+    signed_artifact = _run_root_verifier(
+        stage, sha, owner_name, owner_uid, trusted_fingerprint,
+        interactive=True, execute_runner=False, verification_key_path=TRUST_KEY)
+    if not isinstance(signed_artifact, bytes):
+        refuse("root verifier did not return the verified staged artifact")
+    try:
+        payloads = BOOTSTRAP_RUNNER._artifact_members(signed_artifact)
+        BOOTSTRAP_RUNNER._validate_metadata(payloads, sha)
+    except (BOOTSTRAP_RUNNER.BootstrapRefused, KeyError, TypeError, ValueError) as error:
+        raise BootstrapError("existing signed bootstrap artifact does not match its candidate") from error
+    if payloads[BOOTSTRAP_RUNNER.CONTROL_KEY_NAME] != enrolled_trust:
+        refuse("signed control bundle does not retain currently enrolled trust")
+    if hashlib.sha256(payloads[BOOTSTRAP_RUNNER.INNER_CONTROL_NAME]).hexdigest() != control_digest:
+        refuse("signed bootstrap artifact does not match the interrupted transaction marker")
+
+    staged_control = _read_root_staged_file(
+        stage, "profile-control.tar", limit=BOOTSTRAP_RUNNER.MAX_CONTROL)
+    staged_signature = _read_root_staged_file(
+        stage, "profile-control.tar.sig", limit=64, exact_size=64)
+    if (staged_control != payloads[BOOTSTRAP_RUNNER.INNER_CONTROL_NAME]
+            or staged_signature != payloads[BOOTSTRAP_RUNNER.INNER_SIGNATURE_NAME]):
+        refuse("staged profile-control bundle differs from the outer signed artifact")
+    _run([SUDO, "-n", OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey",
+          str(TRUST_KEY), "-sigfile", str(stage / "profile-control.tar.sig"),
+          "-rawin", "-in", str(stage / "profile-control.tar")],
+         capture=True, timeout=30)
+
+    runtime_installer = _signed_candidate_installer(
+        payloads[BOOTSTRAP_RUNNER.RUNTIME_NAME], sha)
+    runtime_root = pathlib.Path("/opt/little-mester/v3")
+    candidate = runtime_root / sha
+    for directory in (pathlib.Path("/opt"), pathlib.Path("/opt/little-mester"),
+                      runtime_root, candidate, candidate / "tools"):
+        info = _root_stat(directory)
+        if (info is None or info[0:2] != (0, 0) or info[5] != "directory"
+                or info[2] & 0o022):
+            refuse("installed candidate runtime ancestry is not root-controlled")
+    installer = candidate / "tools/vm-system-install"
+    installer_info = _root_stat(installer)
+    if (installer_info is None or installer_info[0:4] != (0, 0, 0o755, 1)
+            or installer_info[5] != "regular file"
+            or installer_info[4] != len(runtime_installer)):
+        refuse("matching protected candidate installer has unsafe metadata")
+    installed_installer = _run_privileged(["/usr/bin/cat", str(installer)],
+                                          capture=True, timeout=30).stdout
+    if installed_installer != runtime_installer:
+        refuse("installed candidate installer differs from the currently trusted signed runtime")
+
+
+def recover_staged_legacy_transaction() -> None:
+    """Resume only the exact root-staged transaction under its existing trust."""
+    if os.getuid() == 0:
+        refuse("profile-control recovery must run as the enrolled non-root owner")
+    _run([SUDO, "-v"], timeout=120)
+    marker_result = _run_privileged(
+        ["/usr/bin/cat", str(INSTALLER.CODE_UPDATE_MARKER)],
+        check=False, capture=True, timeout=30)
+    if marker_result.returncode:
+        refuse("no readable interrupted profile-control transaction was found; preserving trust")
+    try:
+        marker = json.loads(marker_result.stdout)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise BootstrapError("existing maintenance marker is malformed; preserving it") from error
+    if (type(marker) is not dict or marker.get("owner") != "profile-control"
+            or marker.get("operation") not in ("bootstrap", "update")
+            or not isinstance(marker.get("candidate_sha"), str)
+            or not SHA_RE.fullmatch(marker["candidate_sha"])
+            or not isinstance(marker.get("artifact_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", marker["artifact_sha256"]) is None):
+        refuse("existing maintenance marker is foreign or has no exact recovery identity")
+    sha = marker["candidate_sha"]
+    owner_uid = os.getuid()
+    owner_name = pwd.getpwuid(owner_uid).pw_name
+    print(f"Interrupted profile-control candidate: {sha}", flush=True)
+    print(f"Signed control artifact SHA256: {marker['artifact_sha256']}", flush=True)
+    _confirm_action(f"Resume this exact transaction for {sha}?")
+
+    stage_root_info = _root_stat(BOOTSTRAP_STAGE_ROOT)
+    if (stage_root_info is None or stage_root_info[0:3] != (0, 0, 0o755)
+            or stage_root_info[5] != "directory"):
+        refuse("root-only bootstrap staging root is unavailable or unsafe; preserving it")
+    stage_pattern = f"uid-{owner_uid}-sha-{sha}-*"
+    stage_result = _run_privileged(
+        ["/usr/bin/find", str(BOOTSTRAP_STAGE_ROOT), "-mindepth", "1", "-maxdepth", "1",
+         "-type", "d", "-name", stage_pattern, "-print"],
+        check=False, capture=True, timeout=30)
+    if stage_result.returncode:
+        refuse("root-only staging for the interrupted candidate is unavailable; preserving it")
+    stages = [pathlib.Path(line) for line in stage_result.stdout.decode("utf-8", "replace").splitlines()]
+    expected_name = re.compile(rf"uid-{owner_uid}-sha-{sha}-[0-9a-f]{{32}}\Z")
+    if (len(stages) != 1 or stages[0].parent != BOOTSTRAP_STAGE_ROOT
+            or not expected_name.fullmatch(stages[0].name)):
+        refuse("interrupted candidate has missing or ambiguous root-only staging; preserving it")
+    stage = stages[0]
+    stage_info = _root_stat(stage)
+    if stage_info is None or stage_info[0:3] != (0, 0, 0o700) or stage_info[5] != "directory":
+        refuse("interrupted root-only staging has unsafe metadata; preserving it")
+    _verify_staged_recovery_candidate(stage, sha, marker["artifact_sha256"],
+                                      owner_name, owner_uid)
+    installer = pathlib.Path("/opt/little-mester/v3") / sha / "tools/vm-system-install"
+    _ensure_legacy_recovery_parent()
+    _run_privileged([PYTHON, "-I", str(installer), "--install-profile-control",
+                     "--bundle", str(stage / "profile-control.tar"),
+                     "--signature", str(stage / "profile-control.tar.sig"), "--recover"],
+                    timeout=1800)
+    print(f"Recovered the exact interrupted profile-control transaction for {sha}.", flush=True)
+
+
 def unbootstrap_profile_control(repo: pathlib.Path, sha: str, *,
-                                preview: bool, recover: bool = False,
-                                authorized_plan_sha256: str | None = None) -> None:
+                                preview: bool, apply: bool = False,
+                                recover: bool = False) -> None:
     """Preview or explicitly remove the installed profile-control host layer."""
     if os.getuid() == 0:
         refuse("profile-control unbootstrap must run as the enrolled non-root owner")
@@ -760,7 +837,7 @@ def unbootstrap_profile_control(repo: pathlib.Path, sha: str, *,
             "run ./lab vm control update from this clean checkout first") from error
     if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             or info.st_uid != 0 or info.st_gid != 0
-            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+            or stat.S_IMODE(info.st_mode) != 0o755 or info.st_nlink != 1):
         refuse("installed unbootstrap runtime has unsafe protected metadata")
     _run([SUDO, "-v"], timeout=120)
     if preview:
@@ -773,14 +850,25 @@ def unbootstrap_profile_control(repo: pathlib.Path, sha: str, *,
             raise BootstrapError("protected unbootstrap preview returned malformed output") from error
         print(json.dumps(plan, sort_keys=True, indent=2))
         return
+    if apply:
+        preview_result = _run_privileged(
+            [PYTHON, "-I", str(installer), "--preview-profile-control-uninstall"],
+            interactive=True, capture=True)
+        try:
+            plan = json.loads(preview_result.stdout)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise BootstrapError("protected unbootstrap preview returned malformed output") from error
+        digest = plan.get("plan_sha256") if isinstance(plan, dict) else None
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            refuse("protected unbootstrap preview did not return a valid plan digest")
+        print(json.dumps(plan, sort_keys=True, indent=2), flush=True)
+        _run_privileged(
+            [PYTHON, "-I", str(installer), "--uninstall-profile-control",
+             "--plan-sha256", digest], interactive=True)
+        return
     command = [PYTHON, "-I", str(installer), "--uninstall-profile-control"]
     if recover:
         command.append("--recover")
-    else:
-        if (not isinstance(authorized_plan_sha256, str)
-                or re.fullmatch(r"[0-9a-f]{64}", authorized_plan_sha256) is None):
-            refuse("unbootstrap requires the SHA256 from a fresh read-only preview")
-        command.extend(["--plan-sha256", authorized_plan_sha256])
     _run_privileged(command, interactive=True)
 
 
@@ -789,17 +877,19 @@ def parser() -> argparse.ArgumentParser:
     subparsers = result.add_subparsers(dest="operation", required=True)
     bootstrap = subparsers.add_parser("bootstrap", help="initialize local development trust and install profile control")
     bootstrap.add_argument("--recover", action="store_true")
-    bootstrap.add_argument("--trust-fingerprint")
+    bootstrap.add_argument("--migrate-trust", action="store_true",
+                           help="explicitly replace an existing owner-managed development trust key")
     update = subparsers.add_parser("update", help="sign and install a profile-control update")
     update.add_argument("--recover", action="store_true")
     unbootstrap = subparsers.add_parser(
         "unbootstrap", help="preview or explicitly remove profile-control host preparation")
-    unbootstrap.add_argument("--preview", action="store_true",
-                             help="show a read-only, point-in-time removal plan")
-    unbootstrap.add_argument("--authorize", metavar="PLAN_SHA256",
-                             help="apply only the exact plan digest from a fresh preview")
-    unbootstrap.add_argument("--recover", action="store_true",
-                             help="resume the exact interrupted unbootstrap transaction")
+    modes = unbootstrap.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--preview", action="store_true",
+                       help="show a read-only, point-in-time removal plan")
+    modes.add_argument("--apply", action="store_true",
+                       help="show the current plan and approve cleanup with a yes/no prompt")
+    modes.add_argument("--recover", action="store_true",
+                       help="resume the exact interrupted unbootstrap transaction")
     return result
 
 
@@ -809,28 +899,26 @@ def main(argv: list[str] | None = None) -> int:
         repo = ROOT
         sha = _validate_commit(repo)
         if args.operation == "bootstrap":
-            private_key, public_key, observed, passphrase = ensure_development_key(create=True)
-            approved = _confirm_fingerprint(observed, args.trust_fingerprint)
-            _authorize_bootstrap_candidate(sha)
+            if args.migrate_trust and args.recover:
+                refuse("trust migration cannot be combined with transaction recovery")
+            if args.recover:
+                recover_staged_legacy_transaction()
+                print("Profile-control recovery completed from the exact root-only signed staging.")
+                return 0
+            _authorize_bootstrap_candidate(
+                sha, migrating=args.migrate_trust)
             stage = bootstrap_profile_control(
-                repo, sha, private_key, public_key, approved, recover=args.recover,
-                passphrase=passphrase)
+                repo, sha, recover=args.recover, migrate_trust=args.migrate_trust)
             print(f"Profile-control bootstrap complete for {sha}.")
             print(f"Root-only bootstrap staging (cleared at reboot): {stage}")
             print("Log out and back in so lm-vm-control group membership is refreshed; "
                   "then run ./lab vm profiles list before installing a profile.")
             return 0
         if args.operation == "unbootstrap":
-            modes = sum((args.preview, args.authorize is not None, args.recover))
-            if modes != 1:
-                refuse("choose exactly one of --preview, --authorize PLAN_SHA256, or --recover")
             unbootstrap_profile_control(
-                repo, sha, preview=args.preview, recover=args.recover,
-                authorized_plan_sha256=args.authorize)
+                repo, sha, preview=args.preview, apply=args.apply, recover=args.recover)
             return 0
-        private_key, public_key, _observed, passphrase = ensure_development_key(create=False)
-        update_profile_control(repo, sha, private_key, public_key, recover=args.recover,
-                               passphrase=passphrase)
+        update_profile_control(repo, sha, recover=args.recover)
         return 0
     except KeyboardInterrupt:
         print("BLOCKED: operation interrupted; retain diagnostics and inspect the exact "

@@ -1196,6 +1196,19 @@ def _mark_bootstrap_trust_key_created() -> None:
     _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
 
 
+def _refresh_bootstrap_trust_key_digest() -> None:
+    loaded = _read_bootstrap_ownership_record(required=False)
+    if loaded is None:
+        return
+    _record, body = loaded
+    if body["legacy_unowned"] or not body["created"]["trust_key"]:
+        return
+    updated = dict(body)
+    updated["trust_key_sha256"] = hashlib.sha256(
+        PROFILE_CONTROL_TRUST_KEY.read_bytes()).hexdigest()
+    _write_bootstrap_ownership_record(_control_seal(updated), replace=True)
+
+
 def _record_bootstrap_control_gid() -> None:
     loaded = _read_bootstrap_ownership_record(required=False)
     if loaded is None:
@@ -2577,9 +2590,7 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
         trust_payload = base64.b64decode(trust_state["content"])
         _profile_control_key_fingerprint(trust_payload)
         actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
-                        "action": "remove-bootstrap-created-trust-enrollment"})
-        journal_targets.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
-                                "before": trust_state, "desired": None})
+                        "action": "preserve-bootstrap-created-trust-enrollment"})
     elif trust_state is not None:
         actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
                         "action": "preserve-pre-existing-trust-enrollment"})
@@ -2658,9 +2669,8 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
          "action": "preserve reusable code-update lock substrate"},
         {"path": str(PROFILE_VIRTIOFS_ROOT), "action": "preserve-shared-virtiofs-package"},
         {"path": str(root), "action": "preserve-immutable-runtime"},
-        {"path": str(pathlib.Path(pwd.getpwuid(account.pw_uid).pw_dir) /
-                      ".config/little-mester-vm/profile-control"),
-         "action": "preserve-development-signing-keys"},
+        {"path": str(pathlib.Path("/etc/little-mester-vm-development")),
+         "action": "preserve-root-only-development-signing-identity"},
         {"path": "profile data and assigned workspaces", "action": "preserve"},
         {"path": "Little Mester host packages and unrelated infrastructure", "action": "preserve"},
     ])
@@ -2758,9 +2768,7 @@ def _profile_control_host_only_unbootstrap_plan(
                     or trust_state["mode"] != 0o644):
                 refuse("bootstrap-created trust enrollment changed; preserving it")
             actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
-                            "action": "remove-bootstrap-created-trust-enrollment"})
-            journal_targets.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
-                                    "before": trust_state, "desired": None})
+                            "action": "preserve-bootstrap-created-trust-enrollment"})
     elif trust_state is not None:
         actions.append({"path": str(PROFILE_CONTROL_TRUST_KEY),
                         "action": "preserve-pre-existing-trust-enrollment"})
@@ -2772,6 +2780,8 @@ def _profile_control_host_only_unbootstrap_plan(
           if preserved_owner_record else []),
         {"path": "/etc/little-mester-vm", "action": "preserve shared configuration"},
         {"path": str(root), "action": "preserve immutable runtime"},
+        {"path": str(pathlib.Path("/etc/little-mester-vm-development")),
+         "action": "preserve root-only development signing identity"},
         {"path": "profile data and workspaces", "action": "preserve"},
     ])
     stable = {"owner": owner, "runtime_sha": root.name, "actions": actions}
@@ -2905,6 +2915,7 @@ def _validate_unbootstrap_journal(journal_path: pathlib.Path, record: dict,
         refuse("unbootstrap marker and transaction journal identities differ")
     if not isinstance(body.get("targets"), list):
         refuse("unbootstrap transaction target journal is malformed")
+    _refuse_unbootstrap_trust_mutation(body)
     seen = set()
     allowed_paths = {str(path) for path in (
         *[target for target, _mode in PROFILE_CONTROL_BUNDLE_FILES.values()],
@@ -2945,9 +2956,21 @@ def _validate_unbootstrap_journal(journal_path: pathlib.Path, record: dict,
     return body
 
 
+def _refuse_unbootstrap_trust_mutation(body: dict) -> None:
+    targets = body.get("targets")
+    if not isinstance(targets, list):
+        refuse("unbootstrap transaction target journal is malformed")
+    for row in targets:
+        if not isinstance(row, dict):
+            refuse("unbootstrap transaction target journal is malformed")
+        if row.get("path") == str(PROFILE_CONTROL_TRUST_KEY):
+            refuse("legacy unbootstrap journal targets enrolled trust; preserving it")
+
+
 def _resume_unbootstrap_transaction(root: pathlib.Path, journal_path: pathlib.Path,
                                     journal: dict, marker: dict) -> None:
     body = _control_verify_seal(journal)
+    _refuse_unbootstrap_trust_mutation(body)
     if body["phase"] == "prepared":
         journal = _control_write_journal_phase(journal_path, journal, "publishing")
         body = _control_verify_seal(journal)
@@ -3126,11 +3149,12 @@ def _confirm_unbootstrap(plan_digest: str, *, recover_id: str | None = None) -> 
     try:
         if not os.isatty(tty_fd):
             refuse("profile-control unbootstrap requires an interactive controlling terminal")
-        phrase = (f"RECOVER PROFILE CONTROL UNBOOTSTRAP {recover_id}" if recover_id
-                  else f"UNBOOTSTRAP PROFILE CONTROL {plan_digest}")
-        prompt = ("This removes only verified named-profile control assets; profile data, "
-                  "workspaces, the legacy VM, packages, and immutable runtimes are preserved.\n"
-                  f"Type exactly {phrase}: ").encode("ascii")
+        action = (f"resume interrupted cleanup transaction {recover_id}"
+                  if recover_id else "remove the reviewed profile-control host assets")
+        prompt = ("This preserves profile data, workspaces, the legacy VM, packages, "
+                  "unrelated host resources, and immutable runtimes.\n"
+                  f"Plan SHA256: {plan_digest}\n"
+                  f"Proceed to {action}? [y/N] ").encode("ascii")
         os.write(tty_fd, prompt)
         answer = bytearray()
         while len(answer) <= 256:
@@ -3138,7 +3162,7 @@ def _confirm_unbootstrap(plan_digest: str, *, recover_id: str | None = None) -> 
             if not block or block == b"\n":
                 break
             answer.extend(block)
-        if bytes(answer).decode("ascii", "ignore") != phrase:
+        if bytes(answer).decode("ascii", "ignore").strip().casefold() not in {"y", "yes"}:
             refuse("owner declined profile-control unbootstrap")
     finally:
         os.close(tty_fd)
@@ -3299,11 +3323,45 @@ def _control_write_journal_phase(path: pathlib.Path, record: dict, phase: str) -
 
 
 def _ensure_profile_control_directories() -> None:
+    # /usr/libexec is optional on several supported distributions.  It is a
+    # shared system parent, not a profile-control asset: create it when absent,
+    # but never include it in bootstrap ownership or unbootstrap cleanup.
+    _ensure_optional_root_directory(pathlib.Path("/usr/libexec"))
     ensure_dir(pathlib.Path("/usr/libexec/little-mester-vm"), group="root", mode=0o755)
     ensure_dir(PROFILE_VIRTIOFS_ROOT.parent, group="root", mode=0o755)
     for target in PROFILE_CONTROL_GUARD_TARGETS.values():
         ensure_dir(target.parent, group="root", mode=0o755)
     ensure_dir(PROFILE_CONTROL_TMPFILES.parent, group="root", mode=0o755)
+
+
+def _ensure_optional_root_directory(path: pathlib.Path) -> None:
+    """Create one fixed optional system parent without adopting unsafe state."""
+    if path != pathlib.Path("/usr/libexec"):
+        refuse("profile-control optional parent is outside the fixed system path")
+    validate_root_directory(path.parent)
+    created = False
+    try:
+        os.mkdir(path, 0o755)
+        created = True
+    except FileExistsError:
+        pass
+    except OSError as error:
+        raise RuntimeError("optional profile-control system parent could not be created") from error
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise RuntimeError("optional profile-control system parent is unavailable") from error
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        refuse("optional profile-control system parent is not root-controlled")
+    if created:
+        os.chown(path, 0, 0, follow_symlinks=False)
+        os.chmod(path, 0o755, follow_symlinks=False)
+        verified = os.lstat(path)
+        if (not stat.S_ISDIR(verified.st_mode) or stat.S_ISLNK(verified.st_mode)
+                or verified.st_uid != 0 or verified.st_gid != 0
+                or stat.S_IMODE(verified.st_mode) != 0o755):
+            refuse("new optional profile-control system parent did not verify")
 
 
 def _verify_profile_control_transaction(root: pathlib.Path, owner: str,
@@ -4615,6 +4673,86 @@ def enroll_profile_control_key(public_key_path: str, fingerprint: str, owner: st
         _mark_bootstrap_trust_key_created()
 
 
+def replace_profile_control_key(public_key_path: str, old_fingerprint: str,
+                                new_fingerprint: str, owner: str) -> None:
+    """Explicitly migrate legacy development trust without touching its old key."""
+    if os.geteuid() != 0:
+        refuse("profile-control trust migration requires root")
+    if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", owner) or owner == "root"
+            or os.environ.get("SUDO_USER") != owner):
+        refuse("profile-control trust migration requires the exact sudo-invoking owner")
+    account = pwd.getpwnam(owner)
+    if account.pw_uid == 0:
+        refuse("root cannot be enrolled as the profile-control owner")
+    if (not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", old_fingerprint)
+            or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", new_fingerprint)):
+        refuse("profile-control trust migration fingerprint is malformed")
+    public_key = _read_bundle_input(public_key_path, limit=4096)
+    if _profile_control_key_fingerprint(public_key) != new_fingerprint:
+        refuse("replacement development key does not match its public fingerprint")
+    group = validate_group("lm-vm-control", allowed_members={owner})
+    if group is None or (owner not in group.gr_mem and account.pw_gid != group.gr_gid):
+        refuse("profile-control owner must be enrolled in lm-vm-control before trust migration")
+
+    maintenance_fd = _take_profile_control_lock(
+        "maintenance.lock", mode=0o600, exclusive=True)
+    code_fd = catalog_fd = admission_fd = None
+    try:
+        if os.path.lexists(CODE_UPDATE_MARKER):
+            refuse("an interrupted transaction exists; recover it before migrating development trust")
+        try:
+            control_gid = grp.getgrnam("lm-vm-control").gr_gid
+        except KeyError as error:
+            raise RuntimeError("profile-control group disappeared during trust migration") from error
+        code_fd = _ensure_code_update_lock(control_gid)
+        catalog_fd = _take_profile_catalog_control_lock()
+        admission_fd = _take_profile_control_lock(
+            "host-admission.lock", mode=0o600, exclusive=True)
+        _require_system_units_stopped()
+        active, jobs = _profile_control_units_and_jobs()
+        if active or jobs:
+            refuse("stop all named-profile services and jobs before migrating development trust")
+        _require_no_control_recovery_journal()
+
+        existing = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+        if existing is None:
+            refuse("existing development trust is absent; preserving host state")
+        if (existing["uid"] != 0 or existing["gid"] != 0
+                or existing["mode"] != 0o644):
+            refuse("existing development trust has unsafe metadata; preserving it")
+        current_key = base64.b64decode(existing["content"])
+        current_fingerprint = _profile_control_key_fingerprint(current_key)
+        if current_fingerprint == new_fingerprint and current_key == public_key:
+            _refresh_bootstrap_trust_key_digest()
+            print("Profile-control development trust migration already completed.")
+            return
+        if current_fingerprint != old_fingerprint:
+            refuse("existing development trust no longer matches the explicitly approved key")
+
+        migration_id = hashlib.sha256(
+            ("little-mester-development-trust\0" + old_fingerprint + "\0"
+             + new_fingerprint).encode("ascii")).hexdigest()[:32]
+        _publish_control_asset(PROFILE_CONTROL_TRUST_KEY, public_key, 0o644, migration_id)
+        verified = _control_target_state(PROFILE_CONTROL_TRUST_KEY)
+        if (verified is None or verified["uid"] != 0 or verified["gid"] != 0
+                or verified["mode"] != 0o644
+                or base64.b64decode(verified["content"]) != public_key):
+            refuse("replacement development trust did not verify")
+        _refresh_bootstrap_trust_key_digest()
+        print(f"Profile-control trust migrated: {old_fingerprint} -> {new_fingerprint}.")
+    finally:
+        if admission_fd is not None:
+            _release_profile_control_lock(admission_fd)
+        if catalog_fd is not None:
+            try:
+                fcntl.flock(catalog_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(catalog_fd)
+        if code_fd is not None:
+            _release_code_update_lock(code_fd)
+        _release_profile_control_lock(maintenance_fd)
+
+
 def main() -> int:
     # Signed update/bootstrap paths dynamically load Python from the pinned
     # source tree.  Isolated mode does not suppress .pyc writes.
@@ -4628,6 +4766,10 @@ def main() -> int:
         rollback_mode = len(args) == 3 and args[0] == "--rollback-code-only" and args[1] == "--candidate-sha"
         trust_key_mode = (len(args) == 5 and args[0] == "--enroll-profile-control-key"
                           and args[1] == "--public-key" and args[3] == "--fingerprint")
+        trust_migrate_mode = (
+            len(args) == 7 and args[0] == "--replace-profile-control-key"
+            and args[1] == "--public-key" and args[3] == "--old-fingerprint"
+            and args[5] == "--fingerprint")
         unbootstrap_preview_mode = args == ["--preview-profile-control-uninstall"]
         unbootstrap_mode = (
             args == ["--uninstall-profile-control", "--recover"]
@@ -4640,9 +4782,9 @@ def main() -> int:
             and args[1] == "--bundle" and args[3] == "--signature"
             and (len(args) == 5 or args[5] == "--recover"))
         if args and not (update_mode or rollback_mode or profile_control_mode
-                         or trust_key_mode or prepare_mode or unbootstrap_preview_mode
+                         or trust_key_mode or trust_migrate_mode or prepare_mode or unbootstrap_preview_mode
                          or unbootstrap_mode):
-            refuse("supported operations are fresh install, code-only update/rollback, profile-host preparation, explicit profile-control key enrollment, signed --install-profile-control, or explicit profile-control unbootstrap")
+            refuse("supported operations are fresh install, code-only update/rollback, profile-host preparation, explicit development-trust enrollment/migration, signed --install-profile-control, or explicit profile-control unbootstrap")
         root = source_root()
         verify_source(root)
         if prepare_mode:
@@ -4676,6 +4818,9 @@ def main() -> int:
         if trust_key_mode:
             enroll_profile_control_key(args[2], args[4], owner)
             print("Profile-control Ed25519 trust key enrolled; existing trust was not replaced.")
+            return 0
+        if trust_migrate_mode:
+            replace_profile_control_key(args[2], args[4], args[6], owner)
             return 0
         if profile_control_mode:
             install_profile_control(root, owner, args[2], args[4],

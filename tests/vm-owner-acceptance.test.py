@@ -1293,13 +1293,21 @@ class OwnerAcceptanceTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=acceptance.clean_env())
         self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr.decode("utf-8", "replace"))
-        self.assertIn(b"--trust-fingerprint", bootstrap.stdout)
+        self.assertIn(b"--migrate-trust", bootstrap.stdout)
         update = subprocess.run(
             [str(command), "vm", "control", "update", "--help"], check=False,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=acceptance.clean_env())
         self.assertEqual(update.returncode, 0, update.stderr.decode("utf-8", "replace"))
         self.assertIn(b"--recover", update.stdout)
+        unbootstrap = subprocess.run(
+            [str(command), "vm", "unbootstrap", "--help"], check=False,
+            stdin=subprocess.DEVNULL, capture_output=True,
+            env=acceptance.clean_env())
+        self.assertEqual(unbootstrap.returncode, 0,
+                         unbootstrap.stderr.decode("utf-8", "replace"))
+        self.assertIn(b"--apply", unbootstrap.stdout)
+        self.assertNotIn(b"--authorize", unbootstrap.stdout)
         for selector in (("--profile", "dev"), ("--sha", "a" * 40)):
             result = subprocess.run(
                 [str(command), "vm", *selector, "bootstrap", "--help"], check=False,

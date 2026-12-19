@@ -7500,6 +7500,29 @@ def _reject_duplicate_pairs(pairs):
     return record
 
 
+def _read_bootstrap_file(path: pathlib.Path, *, limit: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("authenticated bootstrap runtime input is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size < 1 or info.st_size > limit):
+            raise Refused("authenticated bootstrap runtime input has unsafe metadata")
+        payload = bytearray()
+        while block := os.read(fd, min(65536, limit + 1 - len(payload))):
+            payload.extend(block)
+            if len(payload) > limit:
+                raise Refused("authenticated bootstrap runtime input exceeds its bound")
+        if len(payload) != info.st_size:
+            raise Refused("authenticated bootstrap runtime input changed while reading")
+        return bytes(payload)
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     # This root-owned entrypoint loads modules from immutable pinned runtimes.
     # -I isolates imports/environment but still permits bytecode-cache writes.
@@ -7510,6 +7533,28 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if os.geteuid() != 0:
             raise Refused("profile control requires its fixed root-owned sudo entrypoint")
+        if (len(argv) == 9 and argv[0] == "--install-bootstrap-runtime"
+                and argv[1] == "--sha" and argv[3] == "--archive"
+                and argv[5] == "--proof" and argv[7] == "--owner-uid"):
+            runtime_sha = argv[2]
+            if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
+                raise Refused("authenticated bootstrap runtime SHA is malformed")
+            try:
+                owner_uid = int(argv[8])
+            except ValueError as error:
+                raise Refused("authenticated bootstrap owner UID is malformed") from error
+            if not 1 <= owner_uid < 2**32 - 1:
+                raise Refused("authenticated bootstrap owner UID is out of range")
+            archive = _read_bootstrap_file(
+                pathlib.Path(argv[4]), limit=MAX_RUNTIME_ARCHIVE_BYTES)
+            proof = _read_bootstrap_file(
+                pathlib.Path(argv[6]), limit=MAX_RUNTIME_GIT_PROOF_BYTES)
+            _install_runtime_archive(
+                runtime_sha, archive, proof,
+                bootstrap_runtime_root=pathlib.Path("/opt/little-mester/v3"),
+                bootstrap_owner_uid=owner_uid)
+            print(f"profile_runtime_bootstrap=PASS sha={runtime_sha}", flush=True)
+            return 0
         if argv:
             if argv == ["singleton-start-guard"]:
                 _singleton_start_guard()

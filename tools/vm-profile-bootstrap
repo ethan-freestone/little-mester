@@ -22,12 +22,14 @@ import stat
 import subprocess
 import sys
 import tarfile
-import types
+import tempfile
 
 MAX_ARTIFACT = 40 * 1024 * 1024
 MAX_RUNTIME = 32 * 1024 * 1024
 MAX_PROOF = 2 * 1024 * 1024
 MAX_CONTROL = 2 * 1024 * 1024
+MAX_RUNTIME_ARCHIVE = 32 * 1024 * 1024
+MAX_RUNTIME_PROOF = 2 * 1024 * 1024
 ROOT = pathlib.Path("/run/little-mester-vm-bootstrap")
 ARTIFACT_NAME = "bootstrap.tar"
 SIGNATURE_NAME = "bootstrap.tar.sig"
@@ -39,6 +41,7 @@ RUNTIME_NAME = "runtime.tar"
 PROOF_NAME = "runtime.git-proof"
 METADATA_NAME = "bootstrap.json"
 ENTRY_NAME = "tools/vm-profile-bootstrap"
+RUNNER_NAME = "bootstrap-runner.py"
 EXPECTED_MODES = {
     METADATA_NAME: 0o644,
     ENTRY_NAME: 0o755,
@@ -48,7 +51,7 @@ EXPECTED_MODES = {
     INNER_SIGNATURE_NAME: 0o644,
     CONTROL_KEY_NAME: 0o644,
 }
-FIXED_FILES = {ARTIFACT_NAME, SIGNATURE_NAME, TRUST_NAME}
+FIXED_FILES = {ARTIFACT_NAME, SIGNATURE_NAME, TRUST_NAME, RUNNER_NAME}
 
 
 class BootstrapRefused(RuntimeError):
@@ -187,11 +190,12 @@ def _validate_metadata(payloads: dict[str, bytes], sha: str) -> None:
         refuse("signed bootstrap metadata is not canonically encoded")
 
 
-def _profile_control_module(runtime_archive: bytes):
+def _runtime_profile_control_source(runtime_archive: bytes) -> bytes:
     try:
         with tarfile.open(fileobj=io.BytesIO(runtime_archive), mode="r:") as archive:
             member = archive.getmember("lib/vm/profile-control.py")
-            if not member.isfile() or member.size > 4 * 1024 * 1024:
+            if (not member.isfile() or stat.S_IMODE(member.mode) != 0o644
+                    or member.size > 4 * 1024 * 1024):
                 refuse("signed candidate runtime has an invalid profile-control source")
             source = archive.extractfile(member)
             if source is None:
@@ -201,14 +205,29 @@ def _profile_control_module(runtime_archive: bytes):
                 refuse("signed candidate profile-control source is truncated")
     except (KeyError, OSError, tarfile.TarError) as error:
         raise BootstrapRefused("signed candidate runtime omits its fixed profile helper") from error
-    module = types.ModuleType("lm_signed_bootstrap_profile_control")
-    module.__file__ = "/opt/little-mester/v3/bootstrap-source/lib/vm/profile-control.py"
+    return payload
+
+
+def _write_root_file(directory: pathlib.Path, name: str, payload: bytes) -> pathlib.Path:
+    path = directory / name
     try:
-        # This is an authenticated Git-proof-bound blob, never mutable checkout code.
-        exec(compile(payload, module.__file__, "exec"), module.__dict__)  # noqa: S102
-    except (SyntaxError, UnicodeError) as error:
-        raise BootstrapRefused("signed candidate profile-control source could not be loaded") from error
-    return module
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise BootstrapRefused("authenticated bootstrap data could not be staged") from error
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                refuse("authenticated bootstrap data staging made no progress")
+            view = view[count:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return path
 
 
 def parser() -> argparse.ArgumentParser:
@@ -256,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
         key_path = stage / TRUST_NAME
         artifact_path = stage / ARTIFACT_NAME
         signature_path = stage / SIGNATURE_NAME
+        runner_bytes = _read_fixed(stage / RUNNER_NAME, limit=4 * 1024 * 1024, mode=0o600)
         trust = _read_fixed(key_path, limit=4096, mode=0o600)
         artifact = _read_fixed(artifact_path, limit=MAX_ARTIFACT, mode=0o600)
         signature = _read_fixed(signature_path, limit=64, mode=0o600)
@@ -265,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
             refuse("approved profile-control fingerprint has an invalid format")
         _verify_key_and_signature(key_path, artifact_path, signature_path, args.fingerprint)
         payloads = _artifact_members(artifact)
+        if payloads[ENTRY_NAME] != runner_bytes:
+            refuse("root-staged bootstrap runner differs from the signed entry point")
         if payloads[CONTROL_KEY_NAME] != trust:
             refuse("signed bootstrap artifact and staged trust key differ")
         _validate_metadata(payloads, args.sha)
@@ -296,12 +318,27 @@ def main(argv: list[str] | None = None) -> int:
         _verify_key_and_signature(key_path, nested_archive, nested_signature,
                                   args.fingerprint)
 
-        control = _profile_control_module(payloads[RUNTIME_NAME])
-        control._install_runtime_archive(
-            args.sha, payloads[RUNTIME_NAME], payloads[PROOF_NAME],
-            bootstrap_runtime_root=pathlib.Path("/opt/little-mester/v3"),
-            bootstrap_owner_uid=account.pw_uid)
-        print(f"profile_runtime_bootstrap=PASS sha={args.sha}", flush=True)
+        installer_source = _runtime_profile_control_source(payloads[RUNTIME_NAME])
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-", dir=ROOT) as raw:
+            work = pathlib.Path(raw)
+            os.chown(work, 0, 0)
+            os.chmod(work, 0o700)
+            installer = _write_root_file(work, "profile-control.py", installer_source)
+            archive = _write_root_file(work, "runtime.tar", payloads[RUNTIME_NAME])
+            proof = _write_root_file(work, "runtime.git-proof", payloads[PROOF_NAME])
+            try:
+                result = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(installer),
+                     "--install-bootstrap-runtime", "--sha", args.sha,
+                     "--archive", str(archive), "--proof", str(proof),
+                     "--owner-uid", str(account.pw_uid)],
+                    stdin=subprocess.DEVNULL,
+                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"},
+                    timeout=300, check=False)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise BootstrapRefused("authenticated profile runtime installer could not run") from error
+            if result.returncode:
+                refuse(f"authenticated profile runtime installer failed ({result.returncode})")
         return 0
     except Exception as error:
         print(f"REFUSED: signed profile bootstrap failed: {error}", file=sys.stderr, flush=True)

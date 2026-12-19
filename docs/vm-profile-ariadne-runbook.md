@@ -1,14 +1,14 @@
 # Ariadne named-profile runbook
 
-**Current disposition: STOP on Ariadne until a new candidate is reviewed and
-committed and the host administrator confirms the already-approved development-key
-fingerprint.** The owner-reported attempt installed candidate
-`3e36eea18d40d1c7e9f4e08c186583ab630f0b0b` as an immutable runtime, then refused
-at profile-host preparation because the singleton workspace helper differed from
-the candidate. Bootstrap did not reach the signed profile-control transaction.
-The runtime and any root-only bootstrap staging may remain on Ariadne; preserve
-both. This is an owner handoff, not evidence that Ariadne was inspected or
-accepted by this agent.
+**Current disposition: STOP on Ariadne.** The owner-reported attempt installed
+candidate `3e36eea18d40d1c7e9f4e08c186583ab630f0b0b` as an immutable runtime and
+then refused during profile-host preparation because the singleton workspace
+helper differed from the candidate. The exact marker, journal, staged artifact,
+and transaction phase are unknown: Ariadne has not been inspected and no host
+command has been run here. A missing `/usr/libexec` parent can also be discovered
+after a signed transaction has entered `publishing`, so do not infer that no
+transaction began. Preserve the runtime, trust, journals, markers, and all
+root-only staging. This runbook is guidance, not recovery or acceptance evidence.
 
 ## Evidence and limits
 
@@ -19,39 +19,41 @@ accepted by this agent.
   establish whether bootstrap is absent, whether group membership is stale, or
   whether other prerequisites are missing.
 - No profile install/start or profile acceptance is evidenced on Ariadne.
+- The last observed transaction phase and exact failure are unverified. Do not
+  delete a marker/journal, replace trust, unbootstrap, or retry ordinary bootstrap
+  until the owner/admin has reviewed the protected transaction state.
 - Hosted Run #410 is a hosted KVM qualification baseline only. It is not
   physical-host acceptance, owner authorization, real provider/model evidence,
   or Ariadne evidence.
-- The public `./lab vm bootstrap` and `./lab vm control update` routes now
-  implement local development-key bootstrap and signed helper updates. They
-  are not release bootstrap mechanisms. First-use trust is a host-local
-  encrypted Ed25519 key whose fingerprint must be approved by an administrator
-  through a separate authenticated channel. Do not use release or Ariadne trust
-  as hosted test trust, or substitute the low-level installer, mutable checkout
-  code, or a root shell.
-- Hosted named-profile qualification now requires separately provisioned
-  disposable CI signing trust before candidate/host installation. That key is
-  neither the release key nor Ariadne's host-local development trust; the lane
-  must not generate or self-enroll its own key. Availability and qualification
-  remain unconfirmed.
-- The correction has passed independent code review and local validation, but it
-  is not yet an approved Ariadne candidate and must not be installed there. The
-  preparation refusal is not a completed bootstrap and does not authorize
-  clearing staging, replacing the singleton helper, or removing the
-  already-installed runtime. Hosted trust availability and hosted qualification
-  remain unconfirmed; no hosted rerun has occurred.
+- The public bootstrap/update routes manage local development trust; they are
+  not release-signature verification. The new signer is a root-only,
+  host-local Ed25519 identity. Existing enrolled trust is preserved and a
+  mismatch refuses unless the owner explicitly requests `--migrate-trust` after
+  resolving any interrupted transaction. Migration does not delete the old key
+  files. Do not substitute the low-level installer, mutable checkout code, or a
+  root shell.
+- Exact transaction recovery, when applicable, uses the existing root-staged
+  signed artifact and its candidate installer under the currently enrolled
+  trust; it does not sign again or require the legacy encrypted key's passphrase.
+  Missing, ambiguous, or mismatched marker/journal/staging is a stop condition.
+- Hosted named-profile qualification uses the public CLI and creates disposable
+  host-local development trust on each ephemeral runner. It needs no external
+  signing secret and is not Ariadne or release trust. The current working diff
+  has passed local validation and independent Sol review. Hosted qualification
+  has not been run, and there is no physical-host or Ariadne acceptance evidence.
 
 ## Safe next action
 
 After a new candidate is independently reviewed and committed, record its full
 SHA and ensure the checkout is clean. Do not run an uncommitted or otherwise
-unreviewed checkout on Ariadne. The failed attempt stopped before the signed
-control transaction, so continue through the normal public route with the new
-candidate and the existing owner key and administrator-approved fingerprint.
-Do **not** use `--recover`: it is only for a matching interrupted signed control
-transaction, not this pre-transaction preparation refusal. Do not manually remove
-the prior runtime or staging and do not clear state. First review and authorize
-only the declared host dependencies:
+unreviewed checkout on Ariadne. First have the host administrator inspect the
+exact marker, transaction journal, stage directory, and installed candidate
+installer without modifying them. If they prove one matching signed transaction,
+use the explicit recovery route below; do not rebuild it using a new signer.
+If no transaction exists, preserve that finding and use the ordinary bootstrap
+route only after an explicit trust decision. Do not manually remove the prior
+runtime or staging and do not clear state. First review and authorize only the
+declared host dependencies:
 
 ```text
 ./lab vm prepare-dependencies production
@@ -60,37 +62,33 @@ git rev-parse --verify 'HEAD^{commit}'
 ```
 
 The dependency command previews missing packages and waits for explicit owner
-approval; it does not enroll trust or install the helper. Then start bootstrap:
+approval; it does not enroll trust or install the helper. If the administrator
+confirms there is no interrupted transaction and the owner explicitly chooses
+to migrate legacy development trust, use:
 
 ```text
-./lab vm bootstrap --trust-fingerprint SHA256:<same-independently-approved-fingerprint>
+./lab vm bootstrap --migrate-trust
 ```
 
-Replace the explanatory fingerprint placeholder with the exact value the
-administrator approved; do not type the angle brackets. Use the exact same
-keypair and fingerprint that the administrator approved
-through the separate authenticated channel; do not generate or enroll a
-replacement key. The route checks that this exact fingerprint matches the local
-public key and the root-staged key. It displays the full candidate SHA, then
-requires the explicit candidate-bound phrase
-`BOOTSTRAP PROFILE CONTROL <first-12-characters-of-SHA>`; this avoids retyping
-the full SHA without weakening owner authorization. On first key creation, the
-command asks twice to set and confirm the encrypted key's passphrase; it then
-reuses that confirmed value for the key check and both signatures. With an
-existing key, enter the passphrase once per invocation. It is passed to OpenSSL
-through an inherited descriptor, not argv, environment, or a file. `sudo -v`
-then requests the administrator password if needed; fixed noninteractive root
-operations follow that authorization.
+The route displays the full candidate SHA and explains that this is local
+development trust, then asks for an explicit yes/no approval before native sudo
+authentication. When `--migrate-trust` is selected, after sudo authentication the
+route displays the exact currently enrolled fingerprint and asks for a second
+yes/no confirmation before generating or signing with the replacement identity.
+The new private key is generated and retained root-only at
+`/etc/little-mester-vm-development/profile-control-ed25519.pem`; it is not
+copied into the owner home. Migration checks the old enrolled fingerprint under
+maintenance locks, refuses active profile services/jobs or transaction
+journals, and preserves existing private-key files. This is not a release key or
+an independently verified release signature. If the owner/admin does not
+approve replacing local development trust, stop; do not use the migration flag.
 
-The retry signs the new exact Git candidate and installs that new immutable
-runtime. It leaves the previously installed `3e36eea18d40d1c7e9f4e08c186583ab630f0b0b`
-runtime and any existing `/run/little-mester-vm-bootstrap` staging untouched.
-If preparation refuses again, stop and preserve diagnostics; do not switch to
-`--recover`, manually clean staging, or bypass the public bootstrap route.
+If this fresh bootstrap refuses, stop and preserve diagnostics; do not manually
+clean staging or bypass the public bootstrap route.
 
 The command verifies and stages the signed artifact before running its signed
 bootstrap runner, installs the runtime from the exact Git tree proof, prepares
-only profile host prerequisites, enrolls the approved key without replacing
+only profile host prerequisites, enrolls the local public key without replacing
 existing trust, and runs the production control installer. Named workspace
 startup/readiness use the selected immutable runtime's signed helper; profile
 bootstrap neither installs nor claims ownership of the singleton's global
@@ -110,16 +108,24 @@ fixed helper's narrow authorization and owner enrollment. Do not loosen
 sudoers, expose credentials, or bypass the helper.
 
 For an interruption after a signed profile-control transaction has begun,
-preserve the exact error and root staging path. Only use
-`./lab vm bootstrap --recover` after confirming that the same clean candidate
-SHA and same approved key are selected and a matching signed transaction exists.
-The reported preparation refusal occurred before that transaction, so recovery
-is not applicable. For later explicit control-plane updates, use
-`./lab vm control update` from a clean reviewed checkout, type
-`UPDATE PROFILE CONTROL <SHA>`, and provide the existing key passphrase. A trust
-fingerprint mismatch, foreign marker, journal mismatch, or refusal is a stop
-condition: do not rotate trust, clear transaction state, or invoke the installer
-directly. The separate profile `update --sha` changes a stopped profile's
+preserve the exact error and root staging path. Once the host admin has reviewed
+the matching marker, journal, stage, and installed candidate installer, use only
+the recovery route from a clean, reviewed committed checkout:
+
+```text
+./lab vm bootstrap --recover
+```
+
+It displays the transaction identity, requires an explicit yes/no approval and
+native sudo authentication, safely creates `/usr/libexec` only if that optional
+shared parent is absent, then resumes the exact root-staged signed bundle under
+the existing enrolled trust. It does not sign again or require the legacy
+private-key passphrase. If any identity is missing, ambiguous, or mismatched,
+stop. For later explicit control-plane updates, use
+`./lab vm control update` from a clean reviewed checkout and approve the exact
+candidate with the yes/no prompt before native sudo authentication. A trust
+mismatch, foreign marker, journal mismatch, or refusal is a stop condition: do
+not rotate trust, clear transaction state, or invoke the installer directly. The separate profile `update --sha` changes a stopped profile's
 compatible runtime only; it does not update profile control.
 
 ## Profile workflow after the trust and candidate blockers are resolved
@@ -144,9 +150,10 @@ git rev-parse --verify 'HEAD^{commit}'
 
 Replace the SHA placeholder with the literal full lowercase SHA; do not paste
 the angle-bracket placeholder. Run the sequence only after the reviewed
-candidate is committed, host-local bootstrap has completed with the fingerprint
-independently approved by the administrator, helper authorization succeeds
-noninteractively, and the owner approves the workspace and lifecycle. The dependency command previews declared prerequisites
+candidate is committed, the owner/admin explicitly approve the selected local
+development-trust route, bootstrap completes, helper authorization succeeds
+noninteractively, and the owner approves the workspace and lifecycle. The
+dependency command previews declared prerequisites
 and waits for explicit approval before package changes. If `profiles list`
 reports `sudo: a password is required`, stop and have the administrator
 diagnose narrow helper authorization and owner enrollment; do not infer that
@@ -184,23 +191,22 @@ the read-only plan:
 ./lab vm unbootstrap --preview
 ```
 
-Review every action and the listed preserve actions. The plan digest binds the
-authorization to this host snapshot. Only after the plan is understood, pass its
-`plan_sha256` as a separate authorization:
+Review every action and the listed preserve actions. Applying recomputes the plan
+under the protected installer locks and asks for explicit yes/no approval after
+showing the current plan:
 
 ```text
-./lab vm unbootstrap --authorize <plan_sha256>
+./lab vm unbootstrap --apply
 ```
 
-The protected installer recomputes the plan under its maintenance locks, refuses
-if it changed, and then requires the exact digest typed at the terminal. It
-restores journaled pre-bootstrap files and removes only verified
+The protected installer refuses if the plan changed. It restores journaled
+pre-bootstrap files and removes only verified
 profile-control-managed assets. It preserves profile data/workspaces, immutable
 runtime trees, shared VM packages and substrate, unrelated host state, the
-original development VM, and the owner's local development signing keypair.
-Bootstrap-created trust enrollment, owner group membership, and the workspace
-helper are removed only when their ownership evidence and current identity still
-match. The reusable `lm-vm-control` group, `/etc/little-mester-vm` directory,
+original development VM, enrolled trust, and the root-only local development
+signing identity. Owner group membership and the workspace helper are removed
+only when their ownership evidence and current identity still match. The
+reusable `lm-vm-control` group, `/etc/little-mester-vm` directory,
 and code-update lock remain as shared host substrate; pre-existing or newly
 shared state is preserved. A legacy control install without a committed
 pre-bootstrap journal is not guessed at: preview refuses and preserves it for
@@ -213,14 +219,15 @@ use only the explicit recovery route after reviewing the same host:
 ./lab vm unbootstrap --recover
 ```
 
-Recovery requires the exact interrupted transaction ID typed at the terminal.
+Recovery displays the exact interrupted transaction ID and requires a yes/no
+approval at the terminal.
 If ownership evidence is missing/ambiguous, a target drifted, or profiles remain,
 stop and ask the administrator to inspect it. Never remove transaction files by
 hand. To use profiles again after a successful unbootstrap, repeat the normal
 dependency preview and `./lab vm bootstrap` steps above. The local bootstrap
 uses the committed Git objects in that clean checkout; it does not need to fetch
-from GitHub. The hosted CI signing key remains separate and is not a substitute
-for Ariadne's independently approved host-local trust.
+from GitHub. Hosted CI creates disposable host-local trust on ephemeral runners
+and does not use Ariadne's trust.
 
 If local acceptance is interrupted during its restricted-sudo probe, the
 owner can clean only the exact root-marked temporary account with:

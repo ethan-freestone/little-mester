@@ -886,6 +886,263 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
     return result
 
 
+def run_public_cli_approved(arguments: list[str], *, env: dict[str, str] | None = None,
+                            timeout: int = 1800, check: bool = True,
+                            required_confirmation: str | None = None,
+                            stage_callback=None) -> subprocess.CompletedProcess:
+    """Drive only the public CLI's visible yes/no or exact profile-removal prompt."""
+    global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
+    argv = [str(REPO / "lab"), "vm", *arguments]
+    child_env = os.environ.copy()
+    if env is not None:
+        child_env.update(env)
+    child_env.setdefault("TERM", "xterm-256color")
+    started = time.monotonic()
+    PROFILE_LAST_COMMAND = argv
+    PROFILE_LAST_COMMAND_STAGE = PROFILE_QUALIFICATION_PHASE
+    PROFILE_LAST_COMMAND_RESULT = None
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execve(argv[0], argv, child_env)
+    output = bytearray()
+    answers: set[str] = set()
+    reported_stages: set[tuple[str, str]] = set()
+    status = None
+    master_eof = False
+    try:
+        while time.monotonic() - started < timeout:
+            ready, _, _ = select.select([] if master_eof else [master], [], [], 0.1)
+            if ready:
+                try:
+                    block = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        block = b""
+                    else:
+                        raise
+                if block:
+                    output.extend(block)
+                    if len(output) > 2 * 1024 * 1024:
+                        raise RuntimeError("public VM CLI produced oversized terminal output")
+                    os.write(sys.stdout.fileno(), block)
+                    text = output.decode("utf-8", "replace")
+                    confirmation_patterns = (
+                        ("bootstrap", r"Approve profile-control bootstrap for ([0-9a-f]{40})\? \[y/N\] "),
+                        ("update", r"Approve profile-control update for ([0-9a-f]{40})\? \[y/N\] "),
+                        ("unbootstrap:remove", r"Proceed to remove the reviewed profile-control host assets\? \[y/N\] "),
+                        ("unbootstrap:recover", r"Proceed to resume interrupted cleanup transaction ([0-9a-f]{32})\? \[y/N\] "),
+                    )
+                    for label, pattern in confirmation_patterns:
+                        match = re.search(pattern, text)
+                        if match:
+                            confirmation = label + (":" + match.group(1) if match.lastindex else "")
+                            if confirmation not in answers:
+                                answers.add(confirmation)
+                                os.write(master, b"y\n")
+                    for name, stage_status in re.findall(
+                            r"profile_bootstrap_stage=([a-z_]+):(START|PASS|FAIL)", text):
+                        event = (name, stage_status)
+                        if event not in reported_stages:
+                            reported_stages.add(event)
+                            if stage_callback is not None:
+                                stage_callback(name, stage_status)
+                    match = re.search(r"Type remove ([a-z][a-z0-9-]{0,31}) to confirm: ", text)
+                    if match and "profile-remove:" + match.group(1) not in answers:
+                        confirmation = "profile-remove:" + match.group(1)
+                        answers.add(confirmation)
+                        os.write(master, f"remove {match.group(1)}\n".encode("ascii"))
+                    if "password for " in text.casefold() or "password:" in text.casefold():
+                        os.kill(pid, signal.SIGTERM)
+                        raise RuntimeError("hosted public CLI unexpectedly requested a sudo password")
+                else:
+                    # Linux reports PTY closure as EIO, which is normal after
+                    # the child exits. Keep polling its status rather than
+                    # mistaking EOF for a timeout.
+                    master_eof = True
+            if status is None:
+                waited, child_status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    status = child_status
+            if status is not None and master_eof:
+                break
+        if status is None or not master_eof:
+            if status is None:
+                os.kill(pid, signal.SIGTERM)
+                _, status = os.waitpid(pid, 0)
+            raise subprocess.TimeoutExpired(argv, timeout, output=bytes(output))
+    finally:
+        os.close(master)
+    returncode = os.waitstatus_to_exitcode(status)
+    result = subprocess.CompletedProcess(argv, returncode, bytes(output), b"")
+    PROFILE_LAST_COMMAND_RESULT = {
+        "returncode": returncode,
+        "stdout": SINGLETON_CI.sanitize_diagnostic_output(
+            bytes(output).decode("utf-8", "replace"))[:PROFILE_DIAGNOSTIC_LIMIT],
+        "stderr": "",
+        "truncated": False,
+    }
+    if returncode and stage_callback is not None:
+        active_stages = [name for name, stage_status in reported_stages
+                         if stage_status == "START"
+                         and (name, "PASS") not in reported_stages
+                         and (name, "FAIL") not in reported_stages]
+        if active_stages:
+            stage_callback(active_stages[-1], "FAIL")
+    if required_confirmation is not None and not any(
+            answer == required_confirmation or answer.startswith(required_confirmation + ":")
+            for answer in answers):
+        raise RuntimeError(f"public VM CLI did not request required {required_confirmation} approval")
+    if check and returncode:
+        detail = SINGLETON_CI.sanitize_diagnostic_output(
+            bytes(output).decode("utf-8", "replace"))[:500]
+        raise RuntimeError(f"public VM CLI returned {returncode}: {detail}")
+    return result
+
+
+def require_public_unbootstrap_refusal_while_active(instances) -> None:
+    """Prove the public teardown route refuses without disturbing active fixtures."""
+    before = {}
+    for instance in instances:
+        mapping = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+        before[instance.name] = SINGLETON_CI.protected_file_bytes(mapping, limit=1024 * 1024)
+    result = run_public_cli_approved(["unbootstrap", "--apply"],
+                                     timeout=60, check=False)
+    output = result.stdout.decode("utf-8", "replace")
+    require(result.returncode != 0 and "unbootstrap refused" in output,
+            "public unbootstrap did not refuse while named-profile services remained")
+    for instance in instances:
+        require(SINGLETON_CI.service_state(instance.workspace_unit).get("ActiveState") == "active",
+                f"refused unbootstrap disturbed active fixture {instance.name}")
+        mapping = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+        require(SINGLETON_CI.protected_file_bytes(mapping, limit=1024 * 1024)
+                == before[instance.name],
+                f"refused unbootstrap changed {instance.name} profile metadata")
+    print("profile_unbootstrap_active_refusal=PASS profiles_and_services_preserved=true",
+          flush=True)
+
+
+def _protected_snapshot(paths) -> dict[pathlib.Path, tuple[dict[str, int] | None, str | None]]:
+    snapshot = {}
+    for raw_path in paths:
+        path = pathlib.Path(raw_path)
+        info = SINGLETON_CI.protected_path_lstat(path)
+        digest = None
+        if info is not None:
+            if stat.S_ISREG(info["mode"]):
+                payload = SINGLETON_CI.protected_file_bytes(path, limit=2 * 1024 * 1024)
+                digest = hashlib.sha256(payload).hexdigest()
+            elif stat.S_ISDIR(info["mode"]):
+                # Child creation/removal legitimately changes directory nlink
+                # and size during teardown/rebootstrap; preserve its identity,
+                # ownership, and permissions instead.
+                info = {key: info[key] for key in (
+                    "device", "inode", "uid", "gid", "mode")}
+        snapshot[path] = (info, digest)
+    return snapshot
+
+
+def qualify_public_profile_control_teardown(
+        *, sha: str, profile_names: tuple[str, ...], workspace_paths: list[pathlib.Path]) -> None:
+    """Remove exact disposable profiles, unbootstrap, then publicly rebootstrap."""
+    trust_before = SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096)
+    private_identity = pathlib.Path(
+        "/etc/little-mester-vm-development/profile-control-ed25519.pem")
+    shared_paths = (
+        CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE,
+        CONTROL.PROFILE_VIRTIOFS_ROOT,
+        pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
+        pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"),
+        CI_INSTALL_PARENT / sha,
+        pathlib.Path("/usr/libexec"),
+        *(
+            pathlib.Path("/etc/systemd/system") / unit
+            for unit in PROFILE_INSTALLER.SYSTEM_UNITS
+        ),
+        PROFILE_PROBE_PARENT,
+    )
+    preserved = _protected_snapshot(shared_paths)
+    sentinels: dict[pathlib.Path, bytes] = {}
+    for index, workspace in enumerate(dict.fromkeys(workspace_paths)):
+        require(workspace.is_dir(), f"profile workspace disappeared before removal: {workspace}")
+        marker = workspace / ".profile-unbootstrap-preservation"
+        payload = f"preserve:{sha}:{index}\n".encode("ascii")
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sentinels[marker] = payload
+
+    for name in profile_names:
+        run_public_cli_approved(
+            ["profile", "remove", name], timeout=180, required_confirmation=f"profile-remove:{name}")
+        mapping_dir = pathlib.Path("/etc/little-mester-vm/profiles") / name
+        require(SINGLETON_CI.protected_path_lstat(mapping_dir) is None,
+                f"public profile removal retained the protected mapping for {name}")
+        instance = CONTROL._instance(name, os.getuid(), sha)
+        for unit in (instance.vm_unit, instance.proxy_unit,
+                     instance.workspace_unit, instance.metrics_unit):
+            require(SINGLETON_CI.protected_path_lstat(
+                pathlib.Path("/etc/systemd/system") / unit) is None,
+                f"public profile removal retained a disposable service unit: {unit}")
+    for marker, payload in sentinels.items():
+        require(marker.read_bytes() == payload,
+                f"public profile removal changed assigned workspace data: {marker.parent}")
+    empty_profiles = run([str(REPO / "lab"), "vm", "profiles", "list"],
+                         timeout=30, capture_diagnostics=True)
+    require(all(name not in empty_profiles.stdout for name in profile_names),
+            "public profile list retained a removed disposable profile")
+
+    preview = run_public_cli_approved(["unbootstrap", "--preview"], timeout=60)
+    try:
+        text = preview.stdout.decode("utf-8", "replace")
+        start = text.index("{")
+        plan, _end = json.JSONDecoder().raw_decode(text[start:])
+    except (UnicodeError, ValueError) as error:
+        raise RuntimeError("public unbootstrap preview did not return a JSON plan") from error
+    require(plan.get("status") == "ready"
+            and re.fullmatch(r"[0-9a-f]{64}", plan.get("plan_sha256", "")) is not None,
+            "public unbootstrap preview did not report a fresh authorized plan")
+    require(any(action.get("path") == str(TRUST_KEY)
+                and action.get("action", "").startswith("preserve-")
+                for action in plan.get("actions", [])),
+            "unbootstrap preview does not promise to preserve enrolled development trust")
+    run_public_cli_approved(
+        ["unbootstrap", "--apply"], timeout=180,
+        required_confirmation="unbootstrap:remove")
+
+    for path in (CONTROL_HELPER, CONTROL_SUDOERS, OWNER_RECORD):
+        require(SINGLETON_CI.protected_path_lstat(path) is None,
+                f"public unbootstrap retained owned profile-control host asset: {path}")
+    require(SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096) == trust_before,
+            "public unbootstrap changed or removed enrolled development trust")
+    require(all(marker.read_bytes() == payload for marker, payload in sentinels.items()),
+            "unbootstrap changed retained assigned workspace data")
+    require(_protected_snapshot(shared_paths) == preserved,
+            "public unbootstrap changed shared infrastructure, the legacy VM, or its runtime")
+    identity_metadata = run([
+        "/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%F", "--",
+        "/etc/little-mester-vm-development", str(private_identity)],
+        timeout=15, capture_diagnostics=True).stdout.splitlines()
+    require(identity_metadata == ["0:0:700:directory", "0:0:600:regular file"],
+            "public unbootstrap removed or weakened the root-only development signer")
+    print("profile_unbootstrap=PASS profiles_removed=true trust_preserved=true "
+          "workspace_and_shared_infrastructure_preserved=true", flush=True)
+
+    run_public_cli_approved(
+        ["bootstrap"], timeout=1800, required_confirmation="bootstrap")
+    require(SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096) == trust_before,
+            "public rebootstrap silently rotated enrolled development trust")
+    restored = run([str(REPO / "lab"), "vm", "profiles", "list"],
+                   timeout=30, capture_diagnostics=True)
+    require(all(name not in restored.stdout for name in profile_names),
+            "public profile catalog is not empty after rebootstrap")
+    verify_profile_host_preparation()
+    print("profile_rebootstrap=PASS trust_identity_retained=true "
+          "subsequent_public_profile_operation=profiles-list", flush=True)
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
@@ -6761,7 +7018,8 @@ def report_profile_startup_diagnostics(failure: BaseException | None = None) -> 
         print(f"profile_diagnostics_artifact=unavailable ({type(error).__name__})", flush=True)
 
 
-def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, env: dict[str, str]) -> None:
+def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str,
+                                    env: dict[str, str]) -> list[pathlib.Path]:
     """Two generated production services, no QEMU and no substitute FUSE backend."""
     global PROFILE_QUALIFICATION_PHASE, PROFILE_VERIFIED_SHUTDOWN_DURATION_MS
     owner_uid = os.getuid()
@@ -6802,6 +7060,7 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
             peer_pid=daemons[1-index]["pid"], workspace_only=True)
         require(proc_status == "accepted",
                 "workspace-services-only process security probes must complete without uncertainty")
+    require_public_unbootstrap_refusal_while_active((first, peer))
 
     # Exercise the unchanged-assignment failed-start barrier, not a synthetic
     # supervisor. The next preparation must prove the old cgroup empty before
@@ -6854,6 +7113,7 @@ def qualify_workspace_services_only(first, workspace: pathlib.Path, sha: str, en
           "qemu_started=false guest_requests=false peer_denial=true proc_parent_escape=blocked "
           "proc_magic_links=confined proc_write_open=blocked "
           "failed_restart=true reassignment=true cleanup=true", flush=True)
+    return [workspace, peer_workspace, replacement]
 
 
 def qualification(*, service_only: bool = False) -> None:
@@ -6880,6 +7140,7 @@ def qualification(*, service_only: bool = False) -> None:
 
     paths = (
         TRUST_KEY, OWNER_RECORD, CONTROL_HELPER, CONTROL_SUDOERS,
+        pathlib.Path("/etc/little-mester-vm-development"),
         CONTROL.PROFILE_VIRTIOFS_ROOT_RECIPE, CONTROL.PROFILE_VIRTIOFS_ROOT,
         pathlib.Path("/etc/little-mester-vm/profiles"),
         pathlib.Path("/var/lib/little-mester-vm/profiles"),
@@ -6960,22 +7221,34 @@ def qualification(*, service_only: bool = False) -> None:
             duration_ms=duration)
 
     PROFILE_QUALIFICATION_PHASE = Stage.PROFILE_SIGNATURE.value
-    with tempfile.TemporaryDirectory(
-            prefix="lm-profile-ci-trust-", dir=os.environ.get("RUNNER_TEMP")) as raw_trust:
-        trust_dir = pathlib.Path(raw_trust)
-        os.chmod(trust_dir, 0o700)
-        try:
-            private_key, public_key, trusted_fingerprint = PROFILE_BOOTSTRAP.load_ci_trust(trust_dir)
-        except BaseException as error:
+    require(PROFILE_BOOTSTRAP._validate_commit(REPO) == sha,
+            "public bootstrap candidate differs from the hosted qualification SHA")
+    try:
+        run_public_cli_approved(
+            ["bootstrap"], timeout=1800, required_confirmation="bootstrap",
+            stage_callback=bootstrap_stage)
+    except BaseException as error:
+        if not PROFILE_SUMMARY_STAGES.get("profile_signature"):
             record_profile_stage(
                 "profile_signature", "FAIL",
-                reason=f"external disposable trust was unavailable ({type(error).__name__})")
-            raise
-        require(trusted_fingerprint == os.environ.get("LM_VM_PROFILE_CI_TRUST_FINGERPRINT"),
-                "disposable hosted trust did not match its external fingerprint")
-        PROFILE_BOOTSTRAP.bootstrap_profile_control(
-            REPO, sha, private_key, public_key, trusted_fingerprint,
-            interactive=False, stage_callback=bootstrap_stage)
+                reason=f"public bootstrap failed ({type(error).__name__})")
+        raise
+    local_trust = SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096)
+    with tempfile.NamedTemporaryFile(prefix="lm-profile-public-trust-") as trust_file:
+        trust_file.write(local_trust)
+        trust_file.flush()
+        trusted_fingerprint = PROFILE_BOOTSTRAP.fingerprint(pathlib.Path(trust_file.name))
+    identity_metadata = run([
+        "/usr/bin/sudo", "-n", "/usr/bin/stat", "--format=%u:%g:%a:%F", "--",
+        "/etc/little-mester-vm-development",
+        "/etc/little-mester-vm-development/profile-control-ed25519.pem"],
+        timeout=15, capture_diagnostics=True).stdout.splitlines()
+    require(identity_metadata == ["0:0:700:directory", "0:0:600:regular file"],
+            "host-local signing identity is not protected by root-only ownership and modes")
+    run_public_cli_approved(
+        ["bootstrap"], timeout=1800, required_confirmation="bootstrap")
+    require(SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096) == local_trust,
+            "idempotent public bootstrap changed enrolled local development trust")
     candidate_info = SINGLETON_CI.protected_path_lstat(candidate)
     require(candidate_info is not None and stat.S_ISDIR(candidate_info["mode"])
             and candidate_info["uid"] == 0 and candidate_info["gid"] == 0
@@ -6985,7 +7258,8 @@ def qualification(*, service_only: bool = False) -> None:
     assert_absent(pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"))
     print(f"profile_candidate_install=PASS sha={sha} owner={owner.pw_name}", flush=True)
     print("profile_host_enrollment=PASS installer=production-vm-system-install", flush=True)
-    print("profile_control_signature=PASS signer=externally-provisioned-disposable-test-key",
+    print("profile_control_signature=PASS signer=root-only-host-local-development-identity "
+          f"fingerprint={trusted_fingerprint}",
           flush=True)
     print("profile_control_install=PASS installer=production-signed-control-transaction", flush=True)
     # sudo initializes supplementary groups from the newly enrolled account.
@@ -7156,6 +7430,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
            "LANG": "C", "LC_ALL": "C", "TERM": "xterm-256color"}
     workspace = pathlib.Path(tempfile.mkdtemp(prefix="lm-profile-workspace-", dir="/tmp"))
+    original_workspace = workspace
     os.chmod(workspace, 0o700)
     workspace_info = os.lstat(workspace)
     require(workspace_info.st_uid == owner_uid and stat.S_IMODE(workspace_info.st_mode) == 0o700,
@@ -7254,10 +7529,13 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         production_workspace_attempt()
     if service_only:
         with profile_acceptance_stage("workspace_services"):
-            qualify_workspace_services_only(instance, workspace, sha, env)
+            retained_workspaces = qualify_workspace_services_only(instance, workspace, sha, env)
         PROFILE_STARTED = False
+        qualify_public_profile_control_teardown(
+            sha=sha, profile_names=(PROFILE_NAME, PROFILE_PEER_NAME),
+            workspace_paths=retained_workspaces)
         record_profile_stage(
-            "cleanup", "PASS", reason="workspace-service fixtures stopped and verified",
+            "cleanup", "PASS", reason="workspace services and profile-control fixtures removed safely",
             duration_ms=PROFILE_VERIFIED_SHUTDOWN_DURATION_MS)
         return
     qemu_still_stopped = SINGLETON_CI.service_state(instance.vm_unit)
@@ -7589,6 +7867,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         peer_instance, owner_uid, peer_workspace, allow_proc_inconclusive=True)
     require(peer_workspace_evidence["unit"].get("ActiveState") == "active",
             "peer profile workspace process did not reach its active installed unit")
+    require_public_unbootstrap_refusal_while_active((instance, peer_instance))
 
     reassigned_workspace = pathlib.Path(tempfile.mkdtemp(
         prefix="lm-profile-public-reassigned-workspace-", dir="/tmp"))
@@ -7647,6 +7926,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
 
     finish_profile_functional_acceptance(profile_functional_started)
+    qualify_public_profile_control_teardown(
+        sha=sha, profile_names=(PROFILE_NAME, PROFILE_PEER_NAME),
+        workspace_paths=[original_workspace, workspace, peer_workspace, reassigned_workspace])
 
 
 def main() -> int:
@@ -7710,18 +7992,6 @@ def main() -> int:
             return 1
 
     args = sys.argv[1:]
-    trust_preflight = args == ["--trust-preflight"]
-    if trust_preflight:
-        try:
-            trusted_fingerprint = PROFILE_BOOTSTRAP.preflight_ci_trust()
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
-            print(f"profile_trust_preflight=FAIL reason={type(error).__name__}: {error}",
-                  file=sys.stderr, flush=True)
-            return 2
-        print("profile_trust_preflight=PASS "
-              f"source=externally-provisioned-disposable-ci-key fingerprint={trusted_fingerprint} "
-              "release_trust=false ariadne_trust=false", flush=True)
-        return 0
     enrolled_modes = ("--enrolled-profile", "--enrolled-workspace-services")
     enrolled = bool(args and args[0] in enrolled_modes)
     service_only = args in (["--workspace-services-only"],) or (
@@ -7766,12 +8036,11 @@ def main() -> int:
             record_profile_stage(
                 "profile_functional", "FAIL",
                 reason=f"{type(error).__name__} during {PROFILE_QUALIFICATION_PHASE}")
-        if not trust_preflight:
-            try:
-                report_profile_startup_diagnostics(error)
-            except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
-                print(f"profile_diagnostics=FAIL error={type(diagnostic_error).__name__}",
-                      file=sys.stderr, flush=True)
+        try:
+            report_profile_startup_diagnostics(error)
+        except BaseException as diagnostic_error:  # noqa: BLE001 - never mask the startup failure
+            print(f"profile_diagnostics=FAIL error={type(diagnostic_error).__name__}",
+                  file=sys.stderr, flush=True)
         detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
         print(f"named_profile_kvm_qualification=FAIL error={type(error).__name__}: {detail}",
               file=sys.stderr, flush=True)

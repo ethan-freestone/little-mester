@@ -74,21 +74,32 @@ than mutable working-tree bytes. The owner first runs
 fixed OpenSSL, `install`, and `tar` utilities as well as the existing VM tools.
 Native package managers install declared host dependencies only.
 
-First use creates one encrypted local Ed25519 development keypair under
-`~/.config/little-mester-vm/profile-control/`. OpenSSL prompts for a passphrase;
-Little Mester does not store it. The command displays the public-key SHA256
-fingerprint and requires the owner to compare and enter the same fingerprint
-approved by an administrator through a separate authenticated channel. The
-owner then types the candidate-bound `BOOTSTRAP PROFILE CONTROL <SHA>` phrase
-and authorizes the fixed `sudo -v` prompt. Never approve the fingerprint by
-copying only the value displayed in the same session. If the administrator has
-not yet approved it, stop after key creation; rerun with
-`--trust-fingerprint SHA256:...` only after independent confirmation.
+First use creates a host-local Ed25519 development identity in
+`/etc/little-mester-vm-development/`, with a root-owned `0700` directory and a
+root-owned `0600` private key. The private key is never copied to the checkout,
+owner home, guest, workspace, or signing process arguments. The owner reviews the
+full candidate SHA and explicitly answers yes/no before native `sudo` authentication;
+the fixed signer accepts only the two artifacts built from that exact committed
+candidate. This is local development trust, not official release-signature
+verification or a substitute for independently reviewed source.
 
-The owner tool stages only the signed artifact, detached signature, and public
-key into a root-owned mode-`0700` transaction directory under
+An existing enrollment is never silently replaced. A mismatch between the
+root-local development identity and enrolled trust refuses. `--migrate-trust` is
+an explicit owner-approved transition for an existing legacy development key;
+the candidate-bound yes/no approval occurs before native sudo authentication,
+then the exact enrolled fingerprint is read through the privileged path and a
+second yes/no confirmation is required before the new signer is generated or
+used. It refuses while a maintenance transaction, recovery journal, profile
+service, or job remains, verifies the old enrolled fingerprint under the
+installer lock, and preserves the old key files. Concurrent first-use key
+creation publishes a complete key with a no-clobber rename, so an invocation
+cannot replace a signer created by another. Recover an interrupted transaction
+with its existing staged artifact and existing trust before considering migration.
+
+The owner tool stages the signed artifact, detached signature, public key, and
+byte-identical signed runner entry point into a root-owned mode-`0700` transaction directory under
 `/run/little-mester-vm-bootstrap`. Fixed system OpenSSL verifies the Ed25519
-key type, the independently approved fingerprint, and the outer signature
+key type, the local trust identity, and the outer signature
 before the signed bootstrap runner is started. The runner rechecks the complete
 exact artifact inventory, canonical metadata, candidate SHA, and nested control
 signature. It installs the runtime through the production Git-tree-proof
@@ -98,13 +109,11 @@ control installer. It does not execute mutable checkout files as root, change
 the legacy singleton VM, or loosen sudoers. Root-only staging is intentionally
 retained until reboot for interrupted-transaction diagnosis and recovery.
 
-This local encrypted development key is not a project release key and must not
-be used for releases or Ariadne unless its owner/admin explicitly chooses and
-approves that host-local trust. Hosted qualification uses a separate externally
-provisioned disposable CI key: the private key is a GitHub Actions secret, while
-the matching public key and independently provisioned fingerprint are GitHub
-variables. CI refuses before host setup if any input is missing or mismatched;
-it never generates a signing key. CI trust is not release or Ariadne trust.
+The local development identity is not a project release key. Hosted qualification
+uses the same public CLI and production signing/installer primitives on disposable
+hosted runners; each runner generates its own host-local identity after the
+explicit candidate approval. No external signing secret or public-trust variable
+is required, and hosted trust is never Ariadne or release trust.
 
 The signed control artifact contains the fixed helper, minimal virtiofs root,
 exact systemd guard files, runtime-lock tmpfiles rule, API/schema versions and
@@ -210,12 +219,16 @@ update and rollback paths remain supported; they may not overwrite profile
 guards or accept extra drop-ins. This compatibility is also owned by #70.
 
 The common control-artifact publication/update is one journaled transaction on
-all supported distributions. First use explicitly authorizes the local
-development key by its independently approved fingerprint; the fixed OS
-OpenSSL verifier checks that fingerprint and the signed outer artifact before
-the candidate runner starts. The runner installs exact committed runtime bytes
-from the production Git-tree proof, then the authenticated candidate installer
-verifies and publishes the nested signed control bundle. Later
+all supported distributions. First use displays the exact candidate and requires
+an explicit yes/no owner approval before native sudo authentication. A
+root-only host-local development identity signs only the bounded artifacts
+built from that committed candidate; the fixed OS OpenSSL verifier checks the
+enrolled public key and signed outer artifact before the candidate runner
+starts. Replacing pre-existing development trust requires the distinct explicit
+`--migrate-trust` route and refuses while a transaction or profile service/job
+remains. The runner installs exact committed runtime bytes from the production
+Git-tree proof, then the authenticated candidate installer verifies and
+publishes the nested signed control bundle. Later
 `./lab vm control update` operations use the already-enrolled key and repeat the
 outer-signature verification before any candidate installer runs as root. The
 owner wrapper supplies only bounded root-staged signed artifacts, not arbitrary
@@ -348,8 +361,10 @@ implementation requirements.
 Host unbootstrap is an explicit owner operation, separate from profile `remove`.
 `./lab vm unbootstrap --preview` is read-only and returns the exact target plan
 and digest. Applying it requires a second command,
-`./lab vm unbootstrap --authorize <plan_sha256>`, a fresh under-lock plan match,
-and the exact digest typed at the terminal. It takes the exclusive maintenance
+`./lab vm unbootstrap --apply`, a fresh under-lock plan match,
+and a fresh yes/no approval after the current plan is shown. The protected
+installer internally binds the approval to that plan digest; the owner does not
+copy or type a digest. It takes the exclusive maintenance
 lease, code-update lock, catalog lock and host-admission lock nonblocking. It
 refuses while any profile mapping/state, profile service/job, fixed singleton
 service/job, incomplete transaction, ambiguous ownership record, busy lock, or
@@ -358,19 +373,22 @@ these checks.
 
 The transaction journals exact prior bytes/modes before changing only verified
 profile-control targets. It restores pre-bootstrap files, removes managed
-control assets, and removes bootstrap-created trust enrollment, owner enrollment,
-owner group membership, and workspace helper only when their ownership and
-current identity still match. It always preserves the reusable code-update lock,
+control assets, and removes bootstrap-created owner enrollment, owner group
+membership, and workspace helper only when their ownership and current identity
+still match. Enrolled development trust is always preserved, including trust
+created by bootstrap, and is never silently rotated or removed. It always preserves the reusable code-update lock,
 its `/etc/little-mester-vm` parent, and the `lm-vm-control` group as shared host
 substrate; unlinking the lock inode during teardown could split the shared lock
 domain. It also preserves shared `/usr/lib/little-mester-vm` substrate and the
-minimal virtiofs package, unrelated files, all immutable runtime trees,
-profile/workspace data, development signing keys, and the original singleton
+minimal virtiofs package, the shared `/usr/libexec` parent, unrelated files, all
+immutable runtime trees, profile/workspace data, the root-only development
+signing identity in `/etc/little-mester-vm-development`, and the original singleton
 development VM. Pre-existing or subsequently shared state is retained. A legacy
 control installation without one committed pre-bootstrap journal is refused
 and preserved rather than reconstructed from current files. After the control
 manifest is gone, the signed `./lab vm unbootstrap --recover` route can resume
-only the exact journaled transaction after the owner types its transaction ID;
+only the exact journaled transaction after displaying its transaction ID and
+receiving explicit yes/no approval;
 no ordinary operation or timeout clears a marker. Busy lock inodes under `/run`
 remain until reboot. Missing or ambiguous ownership evidence always refuses
 rather than guessing. After successful unbootstrap, repeat first use with the
@@ -1375,26 +1393,22 @@ successful attempt leaves the profile running. Its TUI probe does not submit a
 prompt or make a provider/model call. Reports are private and identify the
 selected profile, runtime, workspace and disk.
 
-Hosted named-profile KVM qualification is currently blocked at a fail-closed
-trust preflight before candidate installation or runner host mutation. This
-checkout has no external signer, authenticated release-key fingerprint, or
-integrated source for those trust inputs; hosted code must not create or enroll a
-runner-only signing key. Consequently, no install, systemd workspace/VM startup,
-guest network/workspace/metrics, SSH/TUI, persistence, or cleanup result is claimed
-for this candidate. Hosted Run #410 is historical baseline evidence only, not a
-requalification of these changes. Hosted CI is not owner authorization,
+The hosted named-profile and workspace-service jobs now exercise the public CLI
+with a disposable root-only host-local development identity; they do not require
+external signer secrets or public-trust variables and do not create a separate
+installer path. They cover repeated bootstrap, refusal while fixtures remain,
+profile removal, preview/authorized unbootstrap, preservation of trust/workspaces/
+shared infrastructure, rebootstrap, and a subsequent public profile operation.
+This change has not been dispatched to hosted CI, so none of those hosted
+outcomes are claimed. Hosted Run #410 is historical baseline evidence only, not
+a requalification of these changes. Hosted CI is not owner authorization,
 physical-host acceptance, real provider authentication/model evidence, or an
 Ariadne result.
 
-The public read-only `verify` and explicitly authorized lifecycle `accept` paths
-remain implemented, but the current hosted lane cannot reach them before the
-independent trust prerequisite is supplied and integrated. Local profile-control,
-owner-acceptance, systemd, hosted-diagnostics and full serial validation passed on
-the uncommitted code/workflow tree (baseline HEAD
-`9f0381f6de5e6825560a407148b897d42bb8ecda`). Ticket and documentation updates
-were made afterward; the ticket store passed its canonical validator separately.
-This establishes local regressions and hygiene only; exact-candidate security
-review, hosted qualification, and owner acceptance remain outstanding.
+Local syntax, contract, and relevant unit validation are tracked separately from
+hosted qualification. No Ariadne host inspection or acceptance is claimed; exact
+candidate review, hosted qualification, and owner acceptance remain distinct
+gates.
 
 See [the Ariadne profile runbook](vm-profile-ariadne-runbook.md) for the current
 host-specific stop condition and owner handoff. Do not use the fixed singleton's

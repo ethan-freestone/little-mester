@@ -277,9 +277,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
       if [[ "$vm_operation" == "-h" || "$vm_operation" == "--help" ]]; then
         cat <<'VM_HELP'
 Usage:
-  ./lab vm bootstrap [--recover] [--trust-fingerprint SHA256:...]
+  ./lab vm bootstrap [--recover] [--migrate-trust]
   ./lab vm unbootstrap --preview
-  ./lab vm unbootstrap --authorize PLAN_SHA256
+  ./lab vm unbootstrap --apply
   ./lab vm unbootstrap --recover   # exact interrupted transaction only
   ./lab vm control update [--recover]
   ./lab vm [--profile NAME] [--sha SHA] {install|update|up|down|status|verify|accept|ssh|tui|exec|reset|remove}

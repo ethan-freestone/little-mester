@@ -5965,6 +5965,62 @@ class FixedGuestCommandSourceTests(unittest.TestCase):
 
 
 class ProfileGuestExecOpenSshTests(unittest.TestCase):
+    def test_unbootstrap_shared_directory_snapshot_ignores_child_count_only(self):
+        parent = pathlib.Path("/usr/libexec")
+        before = {"device": 1, "inode": 2, "uid": 0, "gid": 0,
+                  "mode": stat.S_IFDIR | 0o755, "nlink": 5, "size": 160}
+        after = {**before, "nlink": 4, "size": 128}
+        with mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                               side_effect=(before, after)):
+            self.assertEqual(PROFILE._protected_snapshot([parent]),
+                             PROFILE._protected_snapshot([parent]))
+
+        changed_identity = {**after, "inode": 3}
+        with mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                               return_value=changed_identity):
+            changed_snapshot = PROFILE._protected_snapshot([parent])
+        self.assertNotEqual(changed_snapshot, {parent: (
+            {key: before[key] for key in ("device", "inode", "uid", "gid", "mode")}, None)})
+
+    def test_public_cli_reaps_successful_child_after_pty_eof(self):
+        with tempfile.TemporaryDirectory(prefix="public-cli-pty-eof-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            fake_lab.write_text(
+                "#!/bin/sh\nprintf 'public-cli-complete\\n'\nexit 0\n",
+                encoding="ascii")
+            fake_lab.chmod(0o755)
+            with (mock.patch.object(PROFILE, "REPO", root),
+                  mock.patch.object(PROFILE.os, "write",
+                                    side_effect=lambda _fd, payload: len(payload))):
+                result = PROFILE.run_public_cli_approved(["status"], timeout=5)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"public-cli-complete", result.stdout)
+        self.assertEqual(PROFILE.PROFILE_LAST_COMMAND_RESULT["returncode"], 0)
+
+    def test_public_cli_drains_all_output_after_child_exit(self):
+        with tempfile.TemporaryDirectory(prefix="public-cli-pty-drain-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            fake_lab.write_text(
+                "#!/usr/bin/python3\n"
+                "import os\n"
+                "payload = b'x' * 10000 + b'final-output-marker\\n'\n"
+                "view = memoryview(payload)\n"
+                "while view:\n"
+                "    view = view[os.write(1, view):]\n",
+                encoding="ascii")
+            fake_lab.chmod(0o755)
+            with (mock.patch.object(PROFILE, "REPO", root),
+                  mock.patch.object(PROFILE.os, "write",
+                                    side_effect=lambda _fd, payload: len(payload))):
+                result = PROFILE.run_public_cli_approved(["status"], timeout=5)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.count(b"x"), 10000)
+        self.assertTrue(result.stdout.endswith(b"final-output-marker\r\n"))
+
     def test_profile_tui_waits_for_prompt_then_uses_unique_dialog_q_confirmation(self):
         with tempfile.TemporaryDirectory(prefix="profile-tui-state-") as temporary:
             root = pathlib.Path(temporary)
@@ -6154,10 +6210,16 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
     def test_hosted_profile_lane_qualifies_the_public_read_only_verification_route(self):
         source = inspect.getsource(PROFILE.qualification_enrolled)
         qualification = inspect.getsource(PROFILE.qualification)
-        self.assertIn("PROFILE_BOOTSTRAP.load_ci_trust", qualification)
-        self.assertIn("PROFILE_BOOTSTRAP.bootstrap_profile_control", qualification)
+        teardown = inspect.getsource(PROFILE.qualify_public_profile_control_teardown)
+        self.assertIn("run_public_cli_approved", qualification)
+        self.assertIn('["bootstrap"]', qualification)
+        self.assertIn("qualify_public_profile_control_teardown", source)
         self.assertIn("public_profile_verify", source)
         self.assertIn("profile_signature", qualification)
+        self.assertIn("capture_diagnostics=True).stdout.splitlines()", qualification)
+        self.assertIn("protected_file_bytes(TRUST_KEY, limit=4096)", qualification)
+        self.assertIn("protected_file_bytes(TRUST_KEY, limit=4096)", teardown)
+        self.assertNotIn("TRUST_KEY.read_bytes()", qualification + teardown)
         self.assertNotIn("create_test_signed_bundle", qualification)
         self.assertIn("public_profile_verify", PROFILE.PROFILE_SUMMARY_STAGE_SPECS)
         self.assertEqual(PROFILE.PROFILE_SUMMARY_STAGE_DEPENDENCIES[
@@ -6174,6 +6236,16 @@ class ProfileGuestExecOpenSshTests(unittest.TestCase):
             rendered = PROFILE.render_profile_step_summary()
         self.assertIn("| Public read-only profile verification | functional | PASS | 0.005s |",
                       rendered)
+
+    def test_profile_run_capture_diagnostics_returns_text(self):
+        completed = subprocess.CompletedProcess(
+            ["/usr/bin/true"], 0, b"0:0:700:directory\n", b"")
+        with mock.patch.object(PROFILE.STAGE_REPORTING, "run_process",
+                               return_value=completed):
+            result = PROFILE.run(["/usr/bin/true"], capture_diagnostics=True)
+
+        self.assertEqual(result.stdout, "0:0:700:directory\n")
+        self.assertIsInstance(result.stdout, str)
 
     def test_forced_stop_restart_uses_supported_shared_timed_run_reporting(self):
         restart = PROFILE.Stage.PROFILE_FORCED_STOP_RECOVERY_RESTART
