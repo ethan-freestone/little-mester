@@ -1,9 +1,14 @@
 # Ariadne named-profile runbook
 
-**Current disposition: STOP on Ariadne until the candidate is reviewed and
-committed and the host administrator independently approves the development-key
-fingerprint.** This is an owner handoff, not evidence that Ariadne was inspected
-or accepted by this agent.
+**Current disposition: STOP on Ariadne until a new candidate is reviewed and
+committed and the host administrator confirms the already-approved development-key
+fingerprint.** The owner-reported attempt installed candidate
+`3e36eea18d40d1c7e9f4e08c186583ab630f0b0b` as an immutable runtime, then refused
+at profile-host preparation because the singleton workspace helper differed from
+the candidate. Bootstrap did not reach the signed profile-control transaction.
+The runtime and any root-only bootstrap staging may remain on Ariadne; preserve
+both. This is an owner handoff, not evidence that Ariadne was inspected or
+accepted by this agent.
 
 ## Evidence and limits
 
@@ -29,16 +34,24 @@ or accepted by this agent.
   neither the release key nor Ariadne's host-local development trust; the lane
   must not generate or self-enroll its own key. Availability and qualification
   remain unconfirmed.
-- The current implementation changes are local and uncommitted. They are not an
-  approved Ariadne candidate and must not be installed there. Hosted trust
-  availability and hosted qualification remain unconfirmed; no hosted rerun
-  has occurred.
+- The correction has passed independent code review and local validation, but it
+  is not yet an approved Ariadne candidate and must not be installed there. The
+  preparation refusal is not a completed bootstrap and does not authorize
+  clearing staging, replacing the singleton helper, or removing the
+  already-installed runtime. Hosted trust availability and hosted qualification
+  remain unconfirmed; no hosted rerun has occurred.
 
 ## Safe next action
 
-After a reviewed candidate is committed, record its full SHA and ensure the
-checkout is clean. Do not run the current uncommitted worktree on Ariadne. First
-review and authorize only the declared host dependencies:
+After a new candidate is independently reviewed and committed, record its full
+SHA and ensure the checkout is clean. Do not run an uncommitted or otherwise
+unreviewed checkout on Ariadne. The failed attempt stopped before the signed
+control transaction, so continue through the normal public route with the new
+candidate and the existing owner key and administrator-approved fingerprint.
+Do **not** use `--recover`: it is only for a matching interrupted signed control
+transaction, not this pre-transaction preparation refusal. Do not manually remove
+the prior runtime or staging and do not clear state. First review and authorize
+only the declared host dependencies:
 
 ```text
 ./lab vm prepare-dependencies production
@@ -50,25 +63,40 @@ The dependency command previews missing packages and waits for explicit owner
 approval; it does not enroll trust or install the helper. Then start bootstrap:
 
 ```text
-./lab vm bootstrap
+./lab vm bootstrap --trust-fingerprint SHA256:<same-independently-approved-fingerprint>
 ```
 
-On first use, OpenSSL asks for a passphrase twice while it creates the encrypted
-local key. The command displays `SHA256:...` and asks for the independently
-approved fingerprint. If the administrator has not yet verified that value,
-cancel now; after out-of-band approval, rerun with the literal
-`--trust-fingerprint SHA256:...`. Do not approve by copying the displayed value
-without the separate administrator confirmation. Next type the exact
-`BOOTSTRAP PROFILE CONTROL <40-character-SHA>` phrase. `sudo -v` then requests
-the administrator password if needed; the command uses fixed noninteractive
-root operations after this authorization. OpenSSL may prompt for the key
-passphrase when signing the control bundle.
+Replace the explanatory fingerprint placeholder with the exact value the
+administrator approved; do not type the angle brackets. Use the exact same
+keypair and fingerprint that the administrator approved
+through the separate authenticated channel; do not generate or enroll a
+replacement key. The route checks that this exact fingerprint matches the local
+public key and the root-staged key. It displays the full candidate SHA, then
+requires the explicit candidate-bound phrase
+`BOOTSTRAP PROFILE CONTROL <first-12-characters-of-SHA>`; this avoids retyping
+the full SHA without weakening owner authorization. On first key creation, the
+command asks twice to set and confirm the encrypted key's passphrase; it then
+reuses that confirmed value for the key check and both signatures. With an
+existing key, enter the passphrase once per invocation. It is passed to OpenSSL
+through an inherited descriptor, not argv, environment, or a file. `sudo -v`
+then requests the administrator password if needed; fixed noninteractive root
+operations follow that authorization.
+
+The retry signs the new exact Git candidate and installs that new immutable
+runtime. It leaves the previously installed `3e36eea18d40d1c7e9f4e08c186583ab630f0b0b`
+runtime and any existing `/run/little-mester-vm-bootstrap` staging untouched.
+If preparation refuses again, stop and preserve diagnostics; do not switch to
+`--recover`, manually clean staging, or bypass the public bootstrap route.
 
 The command verifies and stages the signed artifact before running its signed
 bootstrap runner, installs the runtime from the exact Git tree proof, prepares
 only profile host prerequisites, enrolls the approved key without replacing
-existing trust, and runs the production control installer. It does not touch the
-legacy `feat/vm-approach` development VM. It retains root-only staging under
+existing trust, and runs the production control installer. Named workspace
+startup/readiness use the selected immutable runtime's signed helper; profile
+bootstrap neither installs nor claims ownership of the singleton's global
+`system-vm-workspace.py`. The fixed singleton service, global helper and its
+sudoers configure route remain unchanged. It does not touch the legacy
+`feat/vm-approach` development VM. It retains root-only staging under
 `/run/little-mester-vm-bootstrap` until reboot. Save the candidate SHA and any
 diagnostics; do not manually remove staging, control markers, journals, or
 unknown files.
@@ -81,10 +109,12 @@ membership is refreshed, then run `./lab vm profiles list`. If it still reports
 fixed helper's narrow authorization and owner enrollment. Do not loosen
 sudoers, expose credentials, or bypass the helper.
 
-For an interrupted bootstrap, preserve the exact error and root staging path.
-Only use `./lab vm bootstrap --recover` after confirming that the same clean
-candidate SHA and same approved key are still selected; recovery accepts only a
-matching signed transaction. For later explicit control-plane updates, use
+For an interruption after a signed profile-control transaction has begun,
+preserve the exact error and root staging path. Only use
+`./lab vm bootstrap --recover` after confirming that the same clean candidate
+SHA and same approved key are selected and a matching signed transaction exists.
+The reported preparation refusal occurred before that transaction, so recovery
+is not applicable. For later explicit control-plane updates, use
 `./lab vm control update` from a clean reviewed checkout, type
 `UPDATE PROFILE CONTROL <SHA>`, and provide the existing key passphrase. A trust
 fingerprint mismatch, foreign marker, journal mismatch, or refusal is a stop

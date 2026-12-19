@@ -1118,13 +1118,16 @@ def _create_bootstrap_ownership_record(owner: str, owner_uid: int) -> None:
     member = bool(control_group and (
         owner in control_group.gr_mem or account.pw_gid == control_group.gr_gid))
     config_directory = pathlib.Path("/etc/little-mester-vm")
-    workspace_helper = pathlib.Path(FILES["lib/vm/system-vm-workspace.py"][0])
     created = {
         "control_group": control_group is None,
         "control_membership": not member,
         "config_directory": not os.path.lexists(config_directory),
         "code_update_lock": not os.path.lexists(CODE_UPDATE_LOCK),
-        "workspace_helper": not os.path.lexists(workspace_helper),
+        # The fixed workspace helper belongs to the singleton VM. Named
+        # profiles load their policy from the selected immutable runtime.
+        # Keep this legacy field for old ownership records, but never claim
+        # ownership of the singleton helper during a new profile bootstrap.
+        "workspace_helper": False,
         "lib_directory": not os.path.lexists(pathlib.Path("/usr/lib/little-mester-vm")),
         "trust_key": False,
     }
@@ -4528,21 +4531,12 @@ def prepare_profile_host(root: pathlib.Path, owner: str, *,
     for raw in ("/usr/lib", "/var/lib"):
         validate_root_directory(pathlib.Path(raw))
     validate_root_directory(layout.config_directory.parent)
-    # Workspace units use this fixed readiness helper even for named profiles.
-    relative = "lib/vm/system-vm-workspace.py"
-    target, mode = FILES[relative]
-    state = _control_target_state(pathlib.Path(target))
-    if state is not None and (state["mode"] != mode or
-            base64.b64decode(state["content"]) != source_payload(root, relative, owner)):
-        refuse("preserving pre-existing non-matching workspace helper")
     _create_bootstrap_ownership_record(owner, account.pw_uid)
     _ensure_profile_state_parent(layout)
     ensure_group("lm-vm-control", allowed_members={owner})
     _record_bootstrap_control_gid()
     ensure_dir(layout.config_directory, group="lm-vm-control", mode=0o750)
     ensure_dir(pathlib.Path("/usr/lib/little-mester-vm"), group="root", mode=0o755)
-    install_file(root / relative, pathlib.Path(target), mode,
-                 payload=source_payload(root, relative, owner))
     lock_fd = _ensure_code_update_lock(grp.getgrnam("lm-vm-control").gr_gid)
     _release_code_update_lock(lock_fd)
     group = validate_group("lm-vm-control", allowed_members={owner})

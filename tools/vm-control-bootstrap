@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -109,12 +110,12 @@ def development_key_directory(*, create: bool) -> pathlib.Path:
 
 
 def _run(argv: list[str], *, check: bool = True, capture: bool = False,
-         timeout: int = 60) -> subprocess.CompletedProcess:
+         timeout: int = 60, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
             argv, stdin=None, stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None, timeout=timeout,
-            check=False)
+            check=False, pass_fds=pass_fds)
     except (OSError, subprocess.SubprocessError) as error:
         raise BootstrapError(f"fixed signing or bootstrap utility failed ({type(error).__name__})") from error
     if check and result.returncode:
@@ -123,6 +124,60 @@ def _run(argv: list[str], *, check: bool = True, capture: bool = False,
             detail = " " + " ".join(result.stderr.decode("utf-8", "replace").split())[:240]
         raise BootstrapError(f"fixed signing or bootstrap utility returned {result.returncode}.{detail}")
     return result
+
+
+def _encode_signing_passphrase(value: str) -> bytes:
+    try:
+        encoded = value.encode("utf-8", errors="strict")
+    except UnicodeError as error:
+        raise BootstrapError("development signing passphrase is not valid UTF-8") from error
+    if (not encoded or len(encoded) > 1024 or b"\0" in encoded
+            or b"\n" in encoded or b"\r" in encoded):
+        refuse("development signing passphrase is empty or outside its fixed input bound")
+    return encoded
+
+
+def _prompt_signing_passphrase(*, confirm: bool = False) -> bytes:
+    if not sys.stdin.isatty():
+        refuse("encrypted development signing requires an interactive passphrase")
+    prompt = ("Set passphrase for the local profile-control signing key: "
+              if confirm else "Passphrase for the local profile-control signing key: ")
+    encoded = _encode_signing_passphrase(getpass.getpass(prompt))
+    if confirm:
+        confirmation = _encode_signing_passphrase(
+            getpass.getpass("Confirm passphrase for the local profile-control signing key: "))
+        if not secrets.compare_digest(encoded, confirmation):
+            refuse("development signing passphrase confirmation did not match")
+    return encoded
+
+
+def _run_with_passphrase(argv: list[str], passphrase: bytes, *,
+                         check: bool = True, capture: bool = False,
+                         timeout: int = 60,
+                         passphrase_option: str = "-passin") -> subprocess.CompletedProcess:
+    """Pass one invocation-local secret to OpenSSL through an inherited pipe FD."""
+    if (not isinstance(passphrase, bytes) or not passphrase or len(passphrase) > 1024
+            or b"\0" in passphrase or b"\n" in passphrase or b"\r" in passphrase):
+        refuse("development signing passphrase is outside its fixed input bound")
+    if passphrase_option not in {"-pass", "-passin"}:
+        raise BootstrapError("unsupported OpenSSL passphrase option")
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+    try:
+        payload = passphrase + b"\n"
+        offset = 0
+        while offset < len(payload):
+            count = os.write(write_fd, payload[offset:])
+            if count <= 0:
+                refuse("could not stage the invocation-local OpenSSL passphrase")
+            offset += count
+        os.close(write_fd)
+        write_fd = -1
+        return _run([*argv, passphrase_option, f"fd:{read_fd}"], check=check,
+                    capture=capture, timeout=timeout, pass_fds=(read_fd,))
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)
 
 
 def _publish_link(source: pathlib.Path, destination: pathlib.Path, mode: int) -> None:
@@ -176,17 +231,19 @@ def fingerprint(public_key_path: pathlib.Path) -> str:
         hashlib.sha256(_public_der(public_key_path)).digest()).decode("ascii").rstrip("=")
 
 
-def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path, str]:
+def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path, str, bytes]:
     directory = development_key_directory(create=create)
     private_key = directory / "profile-control-ed25519-private.pem"
     public_key = directory / "profile-control-ed25519-public.pem"
     private_exists = os.path.lexists(private_key)
     public_exists = os.path.lexists(public_key)
+    passphrase = None
     if not private_exists and not public_exists:
         if not create:
             refuse("development signing key is not initialized; run ./lab vm bootstrap first")
-        print("Creating an encrypted local Ed25519 development signing key. OpenSSL will ask "
-              "for a passphrase twice; it is not stored by Little Mester.", flush=True)
+        print("Creating an encrypted local Ed25519 development signing key. Set and confirm "
+              "its passphrase when prompted; it is not stored by Little Mester.", flush=True)
+        passphrase = _prompt_signing_passphrase(confirm=True)
         private_temp_fd, private_temp_name = tempfile.mkstemp(prefix=".profile-control-key-",
                                                                dir=directory)
         os.close(private_temp_fd)
@@ -197,11 +254,14 @@ def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path,
         public_temp = pathlib.Path(public_temp_name)
         old_umask = os.umask(0o077)
         try:
-            _run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-aes-256-cbc",
-                  "-out", str(private_temp)], timeout=120)
+            _run_with_passphrase(
+                [OPENSSL, "genpkey", "-algorithm", "ED25519", "-aes-256-cbc",
+                 "-out", str(private_temp)], passphrase,
+                passphrase_option="-pass", timeout=120)
             os.chmod(private_temp, 0o600)
-            _run([OPENSSL, "pkey", "-in", str(private_temp), "-pubout",
-                  "-out", str(public_temp)], timeout=120)
+            _run_with_passphrase(
+                [OPENSSL, "pkey", "-in", str(private_temp), "-pubout",
+                 "-out", str(public_temp)], passphrase, timeout=120)
         finally:
             os.umask(old_umask)
         os.chmod(private_temp, 0o600)
@@ -212,6 +272,7 @@ def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path,
         refuse("public development key exists without its private key; preserving both")
     else:
         _validate_owner_file(private_key, 0o600, 16 * 1024)
+        passphrase = _prompt_signing_passphrase()
         if not public_exists:
             if not create:
                 refuse("development public key is missing; rerun ./lab vm bootstrap")
@@ -220,8 +281,9 @@ def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path,
             os.close(public_temp_fd)
             public_temp = pathlib.Path(public_temp_name)
             try:
-                _run([OPENSSL, "pkey", "-in", str(private_key), "-pubout",
-                      "-out", str(public_temp)], timeout=120)
+                _run_with_passphrase(
+                    [OPENSSL, "pkey", "-in", str(private_key), "-pubout",
+                     "-out", str(public_temp)], passphrase, timeout=120)
                 os.chmod(public_temp, 0o644)
                 _publish_link(public_temp, public_key, 0o644)
             except BaseException:
@@ -237,8 +299,9 @@ def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path,
             os.close(public_temp_fd)
             public_temp = pathlib.Path(public_temp_name)
             try:
-                _run([OPENSSL, "pkey", "-in", str(private_key), "-pubout",
-                      "-out", str(public_temp)], timeout=120)
+                _run_with_passphrase(
+                    [OPENSSL, "pkey", "-in", str(private_key), "-pubout",
+                     "-out", str(public_temp)], passphrase, timeout=120)
                 if public_temp.read_bytes() != public_key.read_bytes():
                     refuse("private and public development key files do not match")
             finally:
@@ -248,7 +311,9 @@ def ensure_development_key(*, create: bool) -> tuple[pathlib.Path, pathlib.Path,
                     pass
     _validate_owner_file(private_key, 0o600, 16 * 1024)
     _validate_owner_file(public_key, 0o644, 4096)
-    return private_key, public_key, fingerprint(public_key)
+    if passphrase is None:
+        refuse("development signing passphrase was not initialized")
+    return private_key, public_key, fingerprint(public_key), passphrase
 
 
 def _validate_commit(repo: pathlib.Path) -> str:
@@ -310,9 +375,13 @@ def _tar_bytes(files: dict[str, tuple[int, bytes]]) -> bytes:
 
 
 def _sign_file(private_key: pathlib.Path, source: pathlib.Path,
-               destination: pathlib.Path) -> bytes:
-    _run([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key),
-          "-in", str(source), "-out", str(destination)], timeout=120)
+               destination: pathlib.Path, *, passphrase: bytes | None = None) -> bytes:
+    command = [OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", str(private_key),
+               "-in", str(source), "-out", str(destination)]
+    if passphrase is None:
+        _run(command, timeout=120)
+    else:
+        _run_with_passphrase(command, passphrase, timeout=120)
     os.chmod(destination, 0o600)
     signature = destination.read_bytes()
     if len(signature) != 64:
@@ -321,7 +390,8 @@ def _sign_file(private_key: pathlib.Path, source: pathlib.Path,
 
 
 def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
-                          public_key: pathlib.Path, directory: pathlib.Path) -> dict[str, pathlib.Path | str]:
+                          public_key: pathlib.Path, directory: pathlib.Path, *,
+                          passphrase: bytes | None = None) -> dict[str, pathlib.Path | str]:
     """Build exact Git-derived production runtime/control inputs and sign them."""
     trusted_fingerprint = fingerprint(public_key)
     entries = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
@@ -336,7 +406,8 @@ def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Pat
     control_path.write_bytes(control_tar)
     os.chmod(control_path, 0o600)
     control_signature_path = directory / "profile-control.tar.sig"
-    control_signature = _sign_file(private_key, control_path, control_signature_path)
+    control_signature = _sign_file(
+        private_key, control_path, control_signature_path, passphrase=passphrase)
 
     runtime_tar = OWNER.runtime_archive_from_git(repo, sha)
     proof = OWNER.runtime_git_proof(repo, sha)
@@ -373,7 +444,7 @@ def build_signed_artifact(repo: pathlib.Path, sha: str, private_key: pathlib.Pat
     artifact_path.write_bytes(artifact)
     os.chmod(artifact_path, 0o600)
     signature_path = directory / "bootstrap.tar.sig"
-    signature = _sign_file(private_key, artifact_path, signature_path)
+    _sign_file(private_key, artifact_path, signature_path, passphrase=passphrase)
     return {"artifact": artifact_path, "signature": signature_path,
             "control": control_path, "control_signature": control_signature_path,
             "public": public_key, "fingerprint": trusted_fingerprint}
@@ -525,6 +596,7 @@ def _run_root_verifier(stage: pathlib.Path, sha: str, owner_name: str,
 def bootstrap_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
                               public_key: pathlib.Path, approved_fingerprint: str, *,
                               recover: bool = False, interactive: bool = True,
+                              passphrase: bytes | None = None,
                               stage_callback=None) -> pathlib.Path:
     if not FINGERPRINT_RE.fullmatch(approved_fingerprint):
         refuse("approved profile-control fingerprint has an invalid format")
@@ -552,7 +624,7 @@ def bootstrap_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib
         work = pathlib.Path(raw)
         os.chmod(work, 0o700)
         artifact = stage("profile_signature", lambda: build_signed_artifact(
-            repo, sha, private_key, public_key, work))
+            repo, sha, private_key, public_key, work, passphrase=passphrase))
 
         def install_candidate_runtime() -> pathlib.Path:
             stage_path = _stage_bootstrap(artifact, sha, owner_name, os.getuid(),
@@ -605,6 +677,13 @@ def _confirm_action(phrase: str) -> None:
         refuse("owner declined the requested profile-control operation")
 
 
+def _authorize_bootstrap_candidate(sha: str) -> None:
+    if not SHA_RE.fullmatch(sha):
+        refuse("bootstrap candidate must be an exact full commit SHA")
+    print(f"Candidate commit SHA: {sha}", flush=True)
+    _confirm_action(f"BOOTSTRAP PROFILE CONTROL {sha[:12]}")
+
+
 def _trust_matches_installed(public_key: pathlib.Path, trusted_fingerprint: str) -> None:
     try:
         installed = TRUST_KEY.read_bytes()
@@ -617,7 +696,8 @@ def _trust_matches_installed(public_key: pathlib.Path, trusted_fingerprint: str)
 
 def update_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Path,
                            public_key: pathlib.Path, *, recover: bool = False,
-                           interactive: bool = True) -> None:
+                           interactive: bool = True,
+                           passphrase: bytes | None = None) -> None:
     if os.getuid() == 0:
         refuse("profile-control update must run as the enrolled non-root owner")
     trusted_fingerprint = fingerprint(public_key)
@@ -641,7 +721,7 @@ def update_profile_control(repo: pathlib.Path, sha: str, private_key: pathlib.Pa
         # with root privilege, including vm-system-install. Installing it as
         # runtime data via Git proof alone is not authorization to execute it.
         artifact = build_signed_artifact(
-            repo, sha, private_key, public_key, work)
+            repo, sha, private_key, public_key, work, passphrase=passphrase)
         stage_path = _stage_bootstrap(
             artifact, sha, owner_name, os.getuid(), interactive=interactive)
         _run_root_verifier(stage_path, sha, owner_name, os.getuid(),
@@ -729,11 +809,12 @@ def main(argv: list[str] | None = None) -> int:
         repo = ROOT
         sha = _validate_commit(repo)
         if args.operation == "bootstrap":
-            private_key, public_key, observed = ensure_development_key(create=True)
+            private_key, public_key, observed, passphrase = ensure_development_key(create=True)
             approved = _confirm_fingerprint(observed, args.trust_fingerprint)
-            _confirm_action(f"BOOTSTRAP PROFILE CONTROL {sha}")
+            _authorize_bootstrap_candidate(sha)
             stage = bootstrap_profile_control(
-                repo, sha, private_key, public_key, approved, recover=args.recover)
+                repo, sha, private_key, public_key, approved, recover=args.recover,
+                passphrase=passphrase)
             print(f"Profile-control bootstrap complete for {sha}.")
             print(f"Root-only bootstrap staging (cleared at reboot): {stage}")
             print("Log out and back in so lm-vm-control group membership is refreshed; "
@@ -747,8 +828,9 @@ def main(argv: list[str] | None = None) -> int:
                 repo, sha, preview=args.preview, recover=args.recover,
                 authorized_plan_sha256=args.authorize)
             return 0
-        private_key, public_key, _observed = ensure_development_key(create=False)
-        update_profile_control(repo, sha, private_key, public_key, recover=args.recover)
+        private_key, public_key, _observed, passphrase = ensure_development_key(create=False)
+        update_profile_control(repo, sha, private_key, public_key, recover=args.recover,
+                               passphrase=passphrase)
         return 0
     except KeyboardInterrupt:
         print("BLOCKED: operation interrupted; retain diagnostics and inspect the exact "

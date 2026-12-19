@@ -740,6 +740,99 @@ class RuntimeInventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
                     CONTROL._runtime_manifest(sha)
 
+    def test_named_workspace_policy_uses_the_selected_manifest_runtime_not_singleton(self):
+        sha = "f" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-workspace-policy-") as temporary:
+            directory = pathlib.Path(temporary)
+            runtime_parent = directory / "v3"
+            runtime_parent.mkdir()
+            runtime, _ = self.make_runtime(runtime_parent, sha)
+            selected_workspace = runtime / "lib/vm/system-vm-workspace.py"
+            selected_workspace.write_bytes(
+                (ROOT / "lib/vm/system-vm-workspace.py").read_bytes())
+            selected_workspace.chmod(0o644)
+            selected_lifecycle = runtime / "lib/vm/system-vm.py"
+            selected_lifecycle.write_bytes(b"\n")
+            selected_lifecycle.chmod(0o644)
+
+            manifest_path = runtime / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            replacements = {
+                "lib/vm/system-vm-workspace.py": selected_workspace,
+                "lib/vm/system-vm.py": selected_lifecycle,
+            }
+            for row in manifest["files"]:
+                if row["path"] in replacements:
+                    row["sha256"] = hashlib.sha256(
+                        replacements[row["path"]].read_bytes()).hexdigest()
+            encoded_manifest = (json.dumps(
+                manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                + "\n").encode("ascii")
+            manifest_path.chmod(0o644)
+            manifest_path.write_bytes(encoded_manifest)
+            manifest_path.chmod(0o444)
+            manifest_sha = hashlib.sha256(encoded_manifest).hexdigest()
+
+            singleton = directory / "singleton-lib"
+            singleton.mkdir()
+            (singleton / "system-vm-workspace.py").write_bytes(
+                b"not the selected runtime workspace module\n")
+            control_entrypoint = directory / "control" / "profile-control.py"
+            control_entrypoint.parent.mkdir()
+            instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+            mapping = {"runtime": {"sha": sha, "manifest_sha256": manifest_sha}}
+            lock_fds = []
+
+            def take_sha_lock(runtime_sha, *, exclusive, create):
+                self.assertEqual(runtime_sha, sha)
+                self.assertFalse(exclusive)
+                self.assertFalse(create)
+                fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+                lock_fds.append(fd)
+                return fd
+
+            system_vm_name = "profile_control_system_vm_lifecycle_" + sha
+            workspace_name = "profile_control_workspace_policy_" + sha
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "_runtime_root", return_value=runtime_parent))
+                stack.enter_context(mock.patch.object(CONTROL, "_check_protected_ancestry"))
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "_take_sha_lock", side_effect=take_sha_lock))
+                stack.enter_context(mock.patch.object(CONTROL, "FIXED_LIB", singleton))
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "__file__", str(control_entrypoint)))
+                for patcher in self.root_owned_stats(runtime_parent):
+                    stack.enter_context(patcher)
+                try:
+                    with CONTROL._system_vm_lease(instance, mapping) as _lifecycle:
+                        policy = CONTROL._workspace_policy(instance)
+                        self.assertEqual(pathlib.Path(policy.__file__), selected_workspace)
+                        self.assertEqual(
+                            policy._systemd_bind_path(pathlib.Path("/owner/workspace")),
+                            "[Service]\nBindPaths=/owner/workspace:"
+                            "/run/little-mester-vm-workspace-share\n")
+                        os.fstat(lock_fds[0])
+
+                    with self.assertRaises(OSError):
+                        os.fstat(lock_fds[0])
+
+                    # A helper changed after its immutable manifest was made
+                    # cannot be loaded through the same named-profile route.
+                    selected_workspace.write_bytes(
+                        selected_workspace.read_bytes() + b"# post-manifest change\n")
+                    with (self.assertRaisesRegex(CONTROL.Refused, "digest or identity changed"),
+                          CONTROL._system_vm_lease(instance, mapping)):
+                        self.fail("tampered named workspace policy reached the lease")
+                finally:
+                    for fd in lock_fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    sys.modules.pop(system_vm_name, None)
+                    sys.modules.pop(workspace_name, None)
+
     def test_pre_shared_verifier_runtime_keeps_its_exact_manifest_and_sha(self):
         sha = "b" * 40
         with tempfile.TemporaryDirectory(prefix="lm-legacy-runtime-") as temporary:
@@ -4338,6 +4431,260 @@ def two_commit_runtime_repository(*, include_bootstrap: bool = False):
 
 
 class SignedBootstrapArtifactTests(unittest.TestCase):
+    def test_first_use_passphrase_is_confirmed_once(self):
+        secret = "one confirmed invocation-local passphrase"
+        with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                SimpleNamespace(isatty=lambda: True)),
+              mock.patch.object(PROFILE_BOOTSTRAP.getpass, "getpass",
+                                side_effect=(secret, secret)) as prompt):
+            self.assertEqual(
+                PROFILE_BOOTSTRAP._prompt_signing_passphrase(confirm=True),
+                secret.encode("utf-8"))
+
+        self.assertEqual(prompt.call_count, 2)
+        self.assertIn("Set passphrase", prompt.call_args_list[0].args[0])
+        self.assertIn("Confirm passphrase", prompt.call_args_list[1].args[0])
+
+        with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                SimpleNamespace(isatty=lambda: True)),
+              mock.patch.object(PROFILE_BOOTSTRAP.getpass, "getpass",
+                                side_effect=(secret, "different passphrase")),
+              self.assertRaisesRegex(PROFILE_BOOTSTRAP.BootstrapError,
+                                     "confirmation did not match")):
+            PROFILE_BOOTSTRAP._prompt_signing_passphrase(confirm=True)
+
+    def test_passphrase_is_sent_only_through_an_inherited_descriptor(self):
+        secret = b"one invocation-local passphrase"
+        captured = {}
+
+        def capture(argv, **kwargs):
+            fd = int(argv[-1].removeprefix("fd:"))
+            captured["argv"] = argv
+            captured["pass_fds"] = kwargs["pass_fds"]
+            captured["value"] = os.read(fd, 1024)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(PROFILE_BOOTSTRAP, "_run", side_effect=capture):
+            result = PROFILE_BOOTSTRAP._run_with_passphrase(
+                ["/usr/bin/openssl", "pkey", "-in", "/owner/private.pem"], secret)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(int(captured["argv"][-1].removeprefix("fd:")), captured["pass_fds"])
+        self.assertEqual(captured["argv"][-2], "-passin")
+        self.assertEqual(captured["value"], secret + b"\n")
+        self.assertNotIn(secret.decode(), repr(captured["argv"]))
+
+    def test_first_use_key_creation_and_signing_reuse_confirmed_passphrase(self):
+        with two_commit_runtime_repository(include_bootstrap=True) as (repo, sha, _head_sha), \
+                tempfile.TemporaryDirectory(prefix="profile-bootstrap-new-key-") as temporary:
+            directory = pathlib.Path(temporary)
+            private_key = directory / "profile-control-ed25519-private.pem"
+            public_key = directory / "profile-control-ed25519-public.pem"
+            secret = b"one invocation-local passphrase"
+            signing_directory = directory / "signed"
+            signing_directory.mkdir(mode=0o700)
+
+            with (mock.patch.object(PROFILE_BOOTSTRAP, "development_key_directory",
+                                    return_value=directory),
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_prompt_signing_passphrase",
+                                    return_value=secret) as prompt):
+                private, public, _fingerprint, passphrase = (
+                    PROFILE_BOOTSTRAP.ensure_development_key(create=True))
+                artifact = PROFILE_BOOTSTRAP.build_signed_artifact(
+                    repo, sha, private, public, signing_directory, passphrase=passphrase)
+
+            prompt.assert_called_once_with(confirm=True)
+            self.assertEqual(passphrase, secret)
+            self.assertEqual(private, private_key)
+            self.assertEqual(public, public_key)
+            self.assertIn(b"ENCRYPTED PRIVATE KEY", private.read_bytes())
+            self.assertEqual(len(pathlib.Path(artifact["control_signature"]).read_bytes()), 64)
+            self.assertEqual(len(pathlib.Path(artifact["signature"]).read_bytes()), 64)
+
+    def test_one_prompt_is_reused_for_key_check_and_both_signatures(self):
+        with two_commit_runtime_repository(include_bootstrap=True) as (repo, sha, _head_sha), \
+                tempfile.TemporaryDirectory(prefix="profile-bootstrap-passphrase-") as temporary:
+            directory = pathlib.Path(temporary)
+            private_key = directory / "profile-control-ed25519-private.pem"
+            public_key = directory / "profile-control-ed25519-public.pem"
+            secret = b"one invocation-local passphrase"
+            read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+            os.write(write_fd, secret + b"\n")
+            os.close(write_fd)
+            generated = subprocess.run(
+                ["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519",
+                 "-aes-256-cbc", "-pass", f"fd:{read_fd}",
+                 "-out", str(private_key)], check=False, stdin=subprocess.DEVNULL,
+                capture_output=True, pass_fds=(read_fd,))
+            os.close(read_fd)
+            self.assertEqual(generated.returncode, 0, generated.stderr.decode("utf-8", "replace"))
+            public = PROFILE_BOOTSTRAP._run_with_passphrase(
+                ["/usr/bin/openssl", "pkey", "-in", str(private_key), "-pubout",
+                 "-out", str(public_key)], secret, capture=True)
+            self.assertEqual(public.returncode, 0, public.stderr.decode("utf-8", "replace"))
+            private_key.chmod(0o600)
+            public_key.chmod(0o644)
+            signing_calls = []
+            run_with_passphrase = PROFILE_BOOTSTRAP._run_with_passphrase
+
+            def record_signing_call(argv, passphrase, **kwargs):
+                signing_calls.append((tuple(argv), passphrase))
+                return run_with_passphrase(argv, passphrase, **kwargs)
+
+            signing_directory = directory / "signed"
+            signing_directory.mkdir(mode=0o700)
+            with (mock.patch.object(PROFILE_BOOTSTRAP, "development_key_directory",
+                                    return_value=directory),
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_prompt_signing_passphrase",
+                                    return_value=secret) as prompt,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_run_with_passphrase",
+                                    side_effect=record_signing_call)):
+                private, public, _fingerprint, passphrase = (
+                    PROFILE_BOOTSTRAP.ensure_development_key(create=False))
+                artifact = PROFILE_BOOTSTRAP.build_signed_artifact(
+                    repo, sha, private, public, signing_directory, passphrase=passphrase)
+
+            prompt.assert_called_once_with()
+            self.assertEqual([value for _argv, value in signing_calls], [secret] * 3)
+            self.assertEqual(len(pathlib.Path(artifact["control_signature"]).read_bytes()), 64)
+            self.assertEqual(len(pathlib.Path(artifact["signature"]).read_bytes()), 64)
+
+    def test_bootstrap_authorization_displays_full_sha_but_requests_only_candidate_prefix(self):
+        sha = "1234567890abcdef1234567890abcdef12345678"
+        stdout = io.StringIO()
+        phrase = f"BOOTSTRAP PROFILE CONTROL {sha[:12]}"
+        with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                SimpleNamespace(isatty=lambda: True)),
+              mock.patch("builtins.input", return_value=phrase) as prompt,
+              contextlib.redirect_stdout(stdout)):
+            PROFILE_BOOTSTRAP._authorize_bootstrap_candidate(sha)
+        self.assertIn(sha, stdout.getvalue())
+        self.assertNotIn(sha, prompt.call_args.args[0])
+        self.assertIn(sha[:12], prompt.call_args.args[0])
+
+        with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                SimpleNamespace(isatty=lambda: True)),
+              mock.patch("builtins.input", return_value="BOOTSTRAP PROFILE CONTROL wrong"),
+              self.assertRaisesRegex(PROFILE_BOOTSTRAP.BootstrapError, "declined")):
+            PROFILE_BOOTSTRAP._authorize_bootstrap_candidate(sha)
+
+    def test_trust_fingerprint_approval_remains_an_independent_exact_check(self):
+        observed = "SHA256:" + "A" * 43
+        with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                SimpleNamespace(isatty=lambda: True)),
+              mock.patch("builtins.input", return_value=observed) as prompt):
+            self.assertEqual(PROFILE_BOOTSTRAP._confirm_fingerprint(observed, None), observed)
+        self.assertIn("independently approved SHA256 fingerprint", prompt.call_args.args[0])
+        with self.assertRaisesRegex(PROFILE_BOOTSTRAP.BootstrapError, "does not match"):
+            PROFILE_BOOTSTRAP._confirm_fingerprint(observed, "SHA256:" + "B" * 43)
+
+    def test_preparation_refusal_retries_new_candidate_without_recovering_old_state(self):
+        old_sha = "3e36eea18d40d1c7e9f4e08c186583ab630f0b0b"
+        new_sha = "f" * 40
+        fingerprint = "SHA256:" + "A" * 43
+        private_key = pathlib.Path("/owner/private.pem")
+        public_key = pathlib.Path("/owner/public.pem")
+        artifact = {
+            "artifact": pathlib.Path("/owner/bootstrap.tar"),
+            "signature": pathlib.Path("/owner/bootstrap.tar.sig"),
+            "public": public_key,
+            "fingerprint": fingerprint,
+        }
+        with tempfile.TemporaryDirectory(prefix="profile-bootstrap-retry-") as temporary:
+            state = pathlib.Path(temporary)
+            old_runtime = state / old_sha
+            old_runtime.mkdir()
+            (old_runtime / "runtime-sentinel").write_bytes(b"installed runtime preserved")
+            old_stage = state / "old-root-stage"
+            new_stage = state / "new-root-stage"
+            old_stage.mkdir()
+            new_stage.mkdir()
+            (old_stage / "artifact").write_bytes(b"previous staged artifact")
+            (new_stage / "artifact").write_bytes(b"new staged artifact")
+            completed = subprocess.CompletedProcess([], 0, b"", b"")
+            staged = iter((old_stage, new_stage))
+            preparation_attempts = 0
+            privileged_commands = []
+            stages = []
+            installed_runtimes = state
+            bootstrap = PROFILE_BOOTSTRAP.bootstrap_profile_control
+
+            def record_bootstrap_stages(*args, **kwargs):
+                kwargs["stage_callback"] = lambda *event: stages.append(event)
+                return bootstrap(*args, **kwargs)
+
+            def run_privileged(argv, *, interactive, capture=False):
+                nonlocal preparation_attempts
+                privileged_commands.append((list(argv), interactive))
+                if "--prepare-profile-host" in argv:
+                    preparation_attempts += 1
+                    if preparation_attempts == 1:
+                        raise PROFILE_BOOTSTRAP.BootstrapError(
+                            "preserving pre-existing non-matching workspace helper")
+                return completed
+
+            def install_candidate(stage, sha, _owner, _owner_uid, _fingerprint, *,
+                                 interactive):
+                self.assertTrue(interactive)
+                self.assertIn(stage, (old_stage, new_stage))
+                runtime = installed_runtimes / sha
+                if not runtime.exists():
+                    runtime.mkdir()
+                    (runtime / "runtime-sentinel").write_text(
+                        f"installed {sha}\n", encoding="ascii")
+
+            with (mock.patch.object(PROFILE_BOOTSTRAP, "fingerprint",
+                                    return_value=fingerprint),
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_validate_commit",
+                                    side_effect=(old_sha, new_sha)) as validate,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "ensure_development_key",
+                                    return_value=(private_key, public_key, fingerprint,
+                                                  b"one passphrase")) as ensure_key,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_confirm_fingerprint",
+                                    return_value=fingerprint) as confirm_fingerprint,
+                  mock.patch.object(PROFILE_BOOTSTRAP.pwd, "getpwuid",
+                                    return_value=SimpleNamespace(pw_name="owner")),
+                  mock.patch.object(PROFILE_BOOTSTRAP.os, "getuid", return_value=1200),
+                  mock.patch.object(PROFILE_BOOTSTRAP, "build_signed_artifact",
+                                    return_value=artifact) as build,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_stage_bootstrap",
+                                    side_effect=lambda *_args, **_kwargs: next(staged)),
+                  mock.patch.object(PROFILE_BOOTSTRAP, "bootstrap_profile_control",
+                                    side_effect=record_bootstrap_stages) as bootstrap_call,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_run_root_verifier",
+                                    side_effect=install_candidate) as verify,
+                  mock.patch.object(PROFILE_BOOTSTRAP, "_run_privileged",
+                                    side_effect=run_privileged)):
+                phrases = iter((f"BOOTSTRAP PROFILE CONTROL {old_sha[:12]}",
+                                f"BOOTSTRAP PROFILE CONTROL {new_sha[:12]}"))
+                with (mock.patch.object(PROFILE_BOOTSTRAP.sys, "stdin",
+                                        SimpleNamespace(isatty=lambda: True)),
+                      mock.patch("builtins.input", side_effect=lambda *_args: next(phrases)),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      contextlib.redirect_stderr(io.StringIO())):
+                    self.assertEqual(PROFILE_BOOTSTRAP.main(["bootstrap"]), 3)
+                    self.assertEqual(PROFILE_BOOTSTRAP.main(["bootstrap"]), 0)
+
+            self.assertEqual(validate.call_count, 2)
+            self.assertEqual(ensure_key.call_count, 2)
+            self.assertEqual(confirm_fingerprint.call_count, 2)
+            self.assertEqual(bootstrap_call.call_count, 2)
+
+            self.assertEqual((old_runtime / "runtime-sentinel").read_bytes(),
+                             b"installed runtime preserved")
+            self.assertEqual((installed_runtimes / new_sha / "runtime-sentinel").read_text(),
+                             f"installed {new_sha}\n")
+            self.assertEqual((old_stage / "artifact").read_bytes(), b"previous staged artifact")
+            self.assertEqual((new_stage / "artifact").read_bytes(), b"new staged artifact")
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(verify.call_count, 2)
+            install_commands = [argv for argv, _interactive in privileged_commands
+                                if "--install-profile-control" in argv]
+            self.assertEqual(len(install_commands), 1)
+            self.assertNotIn("--recover", install_commands[0])
+            self.assertEqual(stages.count(("host_enrollment", "FAIL")), 1)
+            self.assertEqual(stages.count(("profile_control_install", "PASS")), 1)
+
     def test_builder_signs_exact_commit_inventory_and_root_parser_rechecks_both_signatures(self):
         with two_commit_runtime_repository(include_bootstrap=True) as (repo, sha, head_sha), \
                 tempfile.TemporaryDirectory(prefix="profile-bootstrap-signing-") as temporary:
@@ -7066,7 +7413,7 @@ class ControlTransactionTests(unittest.TestCase):
 
 
 class ProfileHostPreparationTests(unittest.TestCase):
-    def test_host_preparation_enrolls_group_without_publishing_owner_record(self):
+    def test_host_preparation_coexists_with_existing_singleton_assets(self):
         owner = "profile-owner"
         with tempfile.TemporaryDirectory(prefix="profile-host-prepare-") as temporary:
             layout = make_probe_layout(pathlib.Path(temporary))
@@ -7077,23 +7424,50 @@ class ProfileHostPreparationTests(unittest.TestCase):
         empty_group = SimpleNamespace(gr_gid=998, gr_mem=[])
         enrolled_group = SimpleNamespace(gr_gid=998, gr_mem=[owner])
         group_states = [None, empty_group, enrolled_group]
-        helper_destination = pathlib.Path(
-            INSTALLER.FILES["lib/vm/system-vm-workspace.py"][0])
+        host = layout.config_directory.parent / "existing-singleton"
+        helper_destination = host / "usr/lib/little-mester-vm/system-vm-workspace.py"
+        helper_destination.parent.mkdir(parents=True)
+        helper_destination.write_bytes(b"pre-existing singleton workspace policy\n")
+        helper_destination.chmod(0o644)
+        singleton_assets = {
+            helper_destination: helper_destination.read_bytes(),
+            layout.systemd_unit_directory / "little-mester-vm-workspace.service": (
+                b"[Service]\nExecStartPost=/usr/bin/python3 "
+                b"/usr/lib/little-mester-vm/system-vm-workspace.py readiness\n"),
+            host / "etc/sudoers.d/little-mester-vm": (
+                b"%lm-vm ALL=(root) NOPASSWD: "
+                b"/usr/bin/python3 -I /usr/lib/little-mester-vm/"
+                b"system-vm-workspace.py configure *\n"),
+            host / "usr/lib/little-mester-vm/package-marker": b"singleton package\n",
+        }
+        for path, payload in singleton_assets.items():
+            if path != helper_destination:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+        snapshots = {
+            path: (path.read_bytes(), os.lstat(path).st_mode, os.lstat(path).st_ino)
+            for path in singleton_assets
+        }
+        files = dict(INSTALLER.FILES)
+        files["lib/vm/system-vm-workspace.py"] = (helper_destination, 0o644)
         candidate = pathlib.Path("/opt/little-mester-vm/v3") / ("a" * 40)
         with (mock.patch.object(INSTALLER.os, "geteuid", return_value=0),
               mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
               mock.patch.object(INSTALLER, "validate_group",
                                 side_effect=lambda *_args, **_kwargs: group_states.pop(0)),
+              mock.patch.object(INSTALLER, "FILES", files),
               mock.patch.object(INSTALLER, "_create_bootstrap_ownership_record"),
               mock.patch.object(INSTALLER, "_record_bootstrap_control_gid"),
-              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
+              mock.patch.object(INSTALLER, "_control_target_state",
+                                return_value=None) as target_state,
               mock.patch.object(INSTALLER, "validate_root_directory"),
               mock.patch.object(INSTALLER, "ensure_group") as ensure_group,
               mock.patch.object(INSTALLER, "_ensure_profile_state_parent") as ensure_state_parent,
               mock.patch.object(INSTALLER, "ensure_dir"),
               mock.patch.object(INSTALLER, "ensure_user") as ensure_user,
               mock.patch.object(INSTALLER, "install_file") as install_file,
-              mock.patch.object(INSTALLER, "source_payload", return_value=b"workspace-helper"),
+              mock.patch.object(INSTALLER, "source_payload",
+                                return_value=b"workspace-helper") as source_payload,
               mock.patch.object(INSTALLER, "_ensure_code_update_lock", return_value=73),
               mock.patch.object(INSTALLER, "_release_code_update_lock") as release_lock,
               mock.patch.object(INSTALLER.grp, "getgrnam", return_value=enrolled_group),
@@ -7107,12 +7481,68 @@ class ProfileHostPreparationTests(unittest.TestCase):
         run.assert_called_once_with(
             ["/usr/sbin/usermod", "-a", "-G", "lm-vm-control", owner],
             check=True, stdin=INSTALLER.subprocess.DEVNULL)
-        install_file.assert_called_once()
-        self.assertEqual(install_file.call_args.args[:3],
-                         (candidate / "lib/vm/system-vm-workspace.py",
-                          helper_destination, 0o644))
-        self.assertNotEqual(helper_destination, INSTALLER.OWNER_RECORD)
+        install_file.assert_not_called()
+        source_payload.assert_not_called()
+        target_state.assert_called_once_with(INSTALLER.OWNER_RECORD)
         ensure_user.assert_not_called()
+        for path, (payload, mode, inode) in snapshots.items():
+            info = os.lstat(path)
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(stat.S_IMODE(info.st_mode), stat.S_IMODE(mode))
+            self.assertEqual(info.st_ino, inode)
+
+    def test_new_ownership_does_not_claim_helper_but_reads_historical_claim(self):
+        owner = "profile-owner"
+        account = SimpleNamespace(pw_uid=1200, pw_gid=1200)
+        group = SimpleNamespace(gr_gid=998, gr_mem=[owner])
+        with tempfile.TemporaryDirectory(prefix="profile-host-ownership-") as temporary:
+            directory = pathlib.Path(temporary)
+            helper = directory / "system-vm-workspace.py"
+            helper.write_bytes(b"pre-existing singleton helper\n")
+            helper.chmod(0o644)
+            record_path = directory / "bootstrap-ownership.json"
+            lock_path = directory / "code-update.lock"
+            files = dict(INSTALLER.FILES)
+            files["lib/vm/system-vm-workspace.py"] = (helper, 0o644)
+            real_lexists = os.path.lexists
+
+            def lexists(path):
+                path = pathlib.Path(path)
+                if path == pathlib.Path("/etc/little-mester-vm"):
+                    return False
+                if path == lock_path:
+                    return False
+                if path == pathlib.Path("/usr/lib/little-mester-vm"):
+                    return True
+                return real_lexists(path)
+
+            with (mock.patch.object(INSTALLER, "FILES", files),
+                  mock.patch.object(INSTALLER, "PROFILE_CONTROL_BOOTSTRAP_RECORD", record_path),
+                  mock.patch.object(INSTALLER, "CODE_UPDATE_LOCK", lock_path),
+                  mock.patch.object(INSTALLER.os.path, "lexists", side_effect=lexists),
+                  mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=account),
+                  mock.patch.object(INSTALLER.grp, "getgrnam", return_value=group),
+                  mock.patch.object(INSTALLER, "_write_bootstrap_ownership_record") as write):
+                INSTALLER._create_bootstrap_ownership_record(owner, account.pw_uid)
+
+            body = write.call_args.args[0]
+            self.assertFalse(body["created"]["workspace_helper"])
+            self.assertEqual(helper.read_bytes(), b"pre-existing singleton helper\n")
+
+            historical = dict(body)
+            historical["created"] = {**body["created"], "workspace_helper": True}
+            decoded = INSTALLER._bootstrap_ownership_body(INSTALLER._control_seal(historical))
+            self.assertTrue(decoded["created"]["workspace_helper"])
+            without_singleton = INSTALLER._profile_control_host_cleanup_actions(
+                decoded, singleton_present=False)
+            with_singleton = INSTALLER._profile_control_host_cleanup_actions(
+                decoded, singleton_present=True)
+            self.assertIn({"path": "workspace_helper",
+                           "action": "remove bootstrap-created workspace helper"},
+                          without_singleton)
+            self.assertIn({"path": "workspace_helper",
+                           "action": "preserve singleton workspace helper"},
+                          with_singleton)
 
     def test_preparation_and_bootstrap_recovery_share_the_selected_state_path(self):
         owner = "profile-owner"
