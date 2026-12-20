@@ -3781,12 +3781,65 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             return path, body
 
         first = update("1" * 32)
-        self.assertIsNone(INSTALLER._unbootstrap_added_asset_prior([first], target))
+        self.assertIsNone(INSTALLER._unbootstrap_added_asset_prior(
+            [first], target, current_receipt_id="1" * 32))
         second = update("2" * 32)
         with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
-            INSTALLER._unbootstrap_added_asset_prior([first, second], target)
-        with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
-            INSTALLER._unbootstrap_added_asset_prior([], target)
+            INSTALLER._unbootstrap_added_asset_prior(
+                [first, second], target, current_receipt_id="2" * 32)
+        with self.assertRaisesRegex(RuntimeError, "no unique authenticated"):
+            INSTALLER._unbootstrap_added_asset_prior(
+                [], target, current_receipt_id="2" * 32)
+
+    def test_unbootstrap_added_control_asset_rejects_disconnected_or_malformed_history(self):
+        target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
+
+        def receipt(transaction_id, payload, prior):
+            candidate = {
+                "mode": 0o644, "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "payload": base64.b64encode(payload).decode("ascii"),
+            }
+            path = pathlib.Path(f"/journal/{transaction_id}.json")
+            body = {
+                "schema_version": 1, "owner": "profile-control", "operation": "update",
+                "transaction_id": transaction_id, "candidate_sha": "a" * 40,
+                "artifact_sha256": "b" * 64, "bootstrap_state": "installed",
+                "phase": "committed", "targets": [{
+                    "path": str(target), "prior": prior, "candidate": candidate,
+                }],
+            }
+            return path, body
+
+        introduced = receipt("3" * 32, b"adapter A", None)
+        orphan_b = b"adapter B"
+        orphan_c = b"adapter C"
+        disconnected = receipt("4" * 32, orphan_c, {
+            "dev": 1, "ino": 2, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(orphan_b),
+            "sha256": hashlib.sha256(orphan_b).hexdigest(),
+            "content": base64.b64encode(orphan_b).decode("ascii"),
+        })
+        disconnected_continuation = receipt("6" * 32, orphan_b, {
+            "dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(orphan_c),
+            "sha256": hashlib.sha256(orphan_c).hexdigest(),
+            "content": base64.b64encode(orphan_c).decode("ascii"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "disconnected or incomplete"):
+            INSTALLER._unbootstrap_added_asset_prior(
+                [introduced, disconnected, disconnected_continuation], target,
+                current_receipt_id="6" * 32)
+
+        bad_prior = {
+            "dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(b"adapter A"), "sha256": "f" * 64,
+            "content": base64.b64encode(b"adapter A").decode("ascii"),
+        }
+        malformed = receipt("5" * 32, b"adapter A", bad_prior)
+        with self.assertRaisesRegex(RuntimeError, "prior state is unsafe"):
+            INSTALLER._unbootstrap_added_asset_prior(
+                [introduced, malformed], target, current_receipt_id="5" * 32)
 
     def test_unbootstrap_added_control_asset_restores_signed_preexisting_prior(self):
         target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
@@ -3824,9 +3877,19 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
         introduction = update("1" * 32, prior_state)
         replacement = update("2" * 32, installed_state)
         self.assertEqual(
-            INSTALLER._unbootstrap_added_asset_prior([replacement, introduction], target),
+            INSTALLER._unbootstrap_added_asset_prior(
+                [replacement, introduction], target, current_receipt_id="2" * 32),
             {"uid": 0, "gid": 0, "mode": 0o644, "size": len(prior_payload),
              "sha256": prior_state["sha256"], "content": prior_state["content"]})
+        identical_prior = {
+            **installed_state, "dev": 1, "ino": 4,
+        }
+        identical_introduction = update("3" * 32, identical_prior)
+        self.assertEqual(
+            INSTALLER._unbootstrap_added_asset_prior(
+                [identical_introduction], target, current_receipt_id="3" * 32),
+            {"uid": 0, "gid": 0, "mode": 0o644, "size": len(payload),
+             "sha256": candidate["sha256"], "content": candidate["payload"]})
 
     def test_unbootstrap_restores_bootstrap_snapshot_after_different_length_update(self):
         target = pathlib.Path("/usr/libexec/lm-profile-control")
@@ -4032,6 +4095,7 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                 "sha256": hashlib.sha256(adapter_payload).hexdigest(),
                 "content": base64.b64encode(adapter_payload).decode("ascii"),
             }
+            expected_adapter_state = adapter_state
             ownership = {
                 "owner": "test-owner", "uid": 1234, "control_gid": 975,
                 "legacy_unowned": False,
@@ -4151,13 +4215,18 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "manifest receipt differs"):
                     INSTALLER._profile_control_unbootstrap_plan(
                         root, "test-owner", layout=layout)
+                current_journal.return_value = update
+                adapter_state = {**expected_adapter_state, "sha256": "f" * 64}
+                with self.assertRaisesRegex(RuntimeError, "asset drifted; preserving it"):
+                    INSTALLER._profile_control_unbootstrap_plan(
+                        root, "test-owner", layout=layout)
 
             expected_target_call = mock.call(
                 root, "test-owner", SimpleNamespace(pw_uid=1234, pw_gid=100),
                 {"profile-control-source.py": b"signed control source"}, root.parent,
                 transaction_id=receipt_id)
             self.assertEqual(make_targets.call_args_list,
-                             [expected_target_call, expected_target_call])
+                             [expected_target_call, expected_target_call, expected_target_call])
 
         trust_actions = [action for action in plan["actions"]
                          if action.get("path") == str(INSTALLER.PROFILE_CONTROL_TRUST_KEY)]
@@ -4168,7 +4237,7 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
         adapter_rows = [row for row in plan["internal_targets"]
                         if row["path"] == str(adapter_path)]
         self.assertEqual(adapter_rows, [{
-            "path": str(adapter_path), "before": adapter_state, "desired": None,
+            "path": str(adapter_path), "before": expected_adapter_state, "desired": None,
         }])
         self.assertFalse(any(
             row["path"] == str(INSTALLER.PROFILE_CONTROL_TRUST_KEY)

@@ -2847,35 +2847,54 @@ def _require_current_control_journal(
 
 
 def _unbootstrap_added_asset_prior(
-        journals: list[tuple[pathlib.Path, dict]], target: pathlib.Path) -> dict | None:
-    """Recover the pre-bootstrap state for a control asset added by a later update."""
+        journals: list[tuple[pathlib.Path, dict]], target: pathlib.Path, *,
+        current_receipt_id: str) -> dict | None:
+    """Recover an added asset's prior state through one connected receipt history."""
     history = []
     raw_target = str(target)
+    if re.fullmatch(r"[0-9a-f]{32}", current_receipt_id) is None:
+        refuse("current profile-control receipt identity is malformed")
+    current_entries = []
+    # Receipt IDs are random, so prove continuity from the prior/candidate
+    # asset identities rather than treating journal filename order as history.
     for path, body in journals:
         if body.get("operation") != "update" or body.get("phase") != "committed":
             continue
         rows = _control_receipt_rows(body, receipt_path=path)
         row = next((item for item in body["targets"] if item["path"] == raw_target), None)
         if row is not None:
-            history.append((rows[raw_target], row["prior"]))
+            candidate = rows[raw_target]
+            prior = _bootstrap_journal_prior_state(
+                candidate, row["prior"], target=target)
+            candidate_key = (candidate["mode"], candidate["size"], candidate["sha256"])
+            prior_key = (None if prior is None else
+                         (prior["mode"], prior["size"], prior["sha256"]))
+            entry = (body["transaction_id"], candidate_key, prior_key, prior)
+            history.append(entry)
+            if body["transaction_id"] == current_receipt_id:
+                current_entries.append(entry)
 
-    def prior_is_receipted_candidate(prior: dict | None) -> bool:
-        if type(prior) is not dict:
-            return False
-        return any(
-            type(prior.get("uid")) is int and prior["uid"] == 0
-            and type(prior.get("gid")) is int and prior["gid"] == 0
-            and type(prior.get("mode")) is int and prior["mode"] == candidate["mode"]
-            and type(prior.get("size")) is int and prior["size"] == candidate["size"]
-            and prior.get("sha256") == candidate["sha256"]
-            for candidate, _previous in history)
-
-    introductions = [(candidate, prior) for candidate, prior in history
-                     if prior is None or not prior_is_receipted_candidate(prior)]
+    if len(current_entries) != 1 or not history:
+        refuse("post-bootstrap control asset has no unique authenticated current receipt history")
+    introductions = [entry for entry in history if entry[2] is None or not any(
+        other[0] != entry[0] and other[1] == entry[2] for other in history)]
     if len(introductions) != 1:
         refuse("post-bootstrap control asset has missing or ambiguous signed introduction history")
-    candidate, prior = introductions[0]
-    return _bootstrap_journal_prior_state(candidate, prior, target=target)
+    introduction = introductions[0]
+    root_key = introduction[2]
+    reachable = {root_key}
+    changed = True
+    while changed:
+        changed = False
+        for _transaction_id, candidate_key, prior_key, _prior in history:
+            if prior_key in reachable and candidate_key not in reachable:
+                reachable.add(candidate_key)
+                changed = True
+    if (any(prior_key not in reachable for _transaction_id, _candidate_key, prior_key, _prior
+            in history)
+            or current_entries[0][1] not in reachable):
+        refuse("post-bootstrap control asset receipt history is disconnected or incomplete")
+    return introduction[3]
 
 
 def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
@@ -2996,7 +3015,14 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
             refuse(f"signed profile-control asset drifted; preserving it: {target}")
     if adapter_added_after_bootstrap:
         prior_by_path[PROFILE_WORKSPACE_ADAPTER] = _unbootstrap_added_asset_prior(
-            journals, PROFILE_WORKSPACE_ADAPTER)
+            journals, PROFILE_WORKSPACE_ADAPTER, current_receipt_id=receipt_id)
+        expected_payload, expected_mode = targets[PROFILE_WORKSPACE_ADAPTER]
+        current = _control_target_state(PROFILE_WORKSPACE_ADAPTER)
+        if (current is None or current["uid"] != 0 or current["gid"] != 0
+                or current["mode"] != expected_mode or current["size"] != len(expected_payload)
+                or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
+            refuse("signed profile-control asset drifted; preserving it: "
+                   f"{PROFILE_WORKSPACE_ADAPTER}")
 
     # These three files and the verified minimal virtiofs root are shared
     # substrate. They remain available for the legacy VM and repeat bootstrap.
