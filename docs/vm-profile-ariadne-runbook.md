@@ -67,24 +67,26 @@ acceptance remain unqualified until separately exercised.
   host-local development trust on each ephemeral runner. It needs no external
   signing secret and is not Ariadne or release trust. The earlier named-profile
   integration baseline received an independent Sol review; that review predates
-  and does not cover this shared virtiofs correction. Sol Medium reviewed exact
-  candidate `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` with no blockers. Final
-  `./scripts/validate --serial` passed on that commit (workers=1, 225.640s).
+  and does not cover this shared virtiofs/workspace-identity correction. Sol
+  Medium reviewed exact source commit
+  `f2fd388d11a31619df5a3ca7a0d613d15560f9c1` with no blockers. Final
+  `./scripts/validate --serial` passed on that commit (workers=1, 247.988s).
   This is local evidence only; no hosted qualification of this correction or
   physical-host/Ariadne acceptance is claimed.
 
 ## Resume the existing profile after the correction is published
 
-The correction's exact commit SHA will be recorded here after commit. The owner
-must publish it before Ariadne can fetch it. On Ariadne, start from a clean
-checkout, fetch the published commit, detach at that exact SHA, and verify the
-tree before any host operation:
+The exact reviewed source commit is
+`f2fd388d11a31619df5a3ca7a0d613d15560f9c1`. This session did not push or publish
+it; the owner must publish it before Ariadne can fetch it. On Ariadne, start
+from a clean checkout, fetch the published commit, detach at that exact SHA,
+and verify the tree before any host operation:
 
 ```text
 git fetch origin
 test -z "$(git status --porcelain)"
-git cat-file -e '<exact-reviewed-commit>^{commit}'
-git switch --detach <exact-reviewed-commit>
+git cat-file -e 'f2fd388d11a31619df5a3ca7a0d613d15560f9c1^{commit}'
+git switch --detach f2fd388d11a31619df5a3ca7a0d613d15560f9c1
 test -z "$(git status --porcelain)"
 git rev-parse --verify 'HEAD^{commit}'
 ./lab vm profiles show ariadne-test-1
@@ -96,21 +98,25 @@ git rev-parse --verify 'HEAD^{commit}'
 ./lab vm profiles show ariadne-test-1
 ```
 
-Replace `<exact-reviewed-commit>` with the SHA recorded above and confirm the
-printed HEAD is exact. Inspect the profile record before updating. Approve the
-exact displayed candidate at the ordinary public control-update prompt. Then
-stop the existing profile and explicitly revalidate the same existing directory
-with `up --dir ... --reassign`; this establishes a new native-identity baseline
-without replacing the workspace or guest data. Do not run `install`, `profile
+Confirm the printed HEAD is exactly the reviewed SHA above. Inspect the profile
+record before updating. Approve the exact displayed candidate at the ordinary
+public control-update prompt. Then stop the existing profile and explicitly
+revalidate the same existing directory with `up --dir ... --reassign`; this
+establishes a new native-identity baseline without replacing the workspace or
+guest data. If other assigned profiles still have legacy workspace records,
+start remains blocked until each affected owner has individually revalidated
+while stopped. The command may record Ariadne's baseline and then refuse to
+start; preserve that diagnostic, do not bypass the gate, and resume only after
+all legacy peer records have been revalidated. Do not run `install`, `profile
 update --sha`, reset, remove, bootstrap, or a direct installer. The control
-update does not change the profile runtime pin. `up` recreates the missing
-volatile SHA lock and validates the new workspace identity; read-only `verify`
-must follow the explicit revalidation/start. `status` and `profiles show` provide
-post-start state checks. If any step refuses, stop and retain exact output; do
-not manufacture lock files or clear `/run`/transaction state. The original
-`feat/vm-approach` development VM must remain untouched. If a future update is
-interrupted, use only the matching reviewed recovery route after administrator
-review of marker, journal, stage, and installed candidate.
+update does not change the profile runtime pin. The public route recreates a
+missing volatile SHA lock and validates the new workspace identity; read-only
+`verify` must follow successful revalidation/start. `status` and `profiles show`
+provide post-start state checks. If any step refuses, stop and retain exact
+output; do not manufacture lock files or clear `/run`/transaction state. The
+original `feat/vm-approach` development VM must remain untouched. If a future
+update is interrupted, use only the matching reviewed recovery route after
+administrator review of marker, journal, stage, and installed candidate.
 
 ## Shared virtiofs-root prerequisite repair
 

@@ -8,7 +8,7 @@
   "title": "Define lifecycle policy for host and runtime dependencies",
   "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
   "created_at": "2026-12-19T22:47:23.589Z",
-  "updated_at": "2026-12-20T22:47:01.264Z",
+  "updated_at": "2026-12-20T23:54:12.740Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -47,7 +47,9 @@
       "tools/vm-system-install and lib/vm/profile-control.py — schema-2 protected-asset identities and committed control-journal receipt verification, with coherent schema-1 migration checks.",
       "tests/vm-profile-control.test.py::SignedBundleTests.test_production_update_authenticates_legacy_receipt_repairs_root_and_preserves_profile — production signed-update flow from a simulated 3582061 installation, including root repair, profile-state preservation, post-update verification, and drift refusal.",
       "docs/vm-profile-schema-v2.md — records the native workspace identity contract, legacy revalidation, adjacent persisted-identity scope, and hosted-vs-host reboot/remount qualification limit.",
-      "docs/vm-profile-ariadne-runbook.md — preserves owner-reported physical evidence and records the exact public revalidation/resume sequence; no host action or physical acceptance claimed."
+      "docs/vm-profile-ariadne-runbook.md — preserves owner-reported physical evidence and records the exact public revalidation/resume sequence; no host action or physical acceptance claimed.",
+      "docs/vm-profile-schema-v2.md — documents native workspace identity, owner-only legacy baseline establishment, catalog-wide start gate while legacy peer records remain, adjacent identity scope, and unavailable host/Btrfs qualification.",
+      "tests/profile-control-core.test.py::ProfileMappingTests.test_native_workspace_schema_and_parser_reject_same_malformed_vectors — actual Draft 2020-12 validator plus production-parser parity for zero UUID and newline vectors."
     ],
     "cases": [
       "2026-12-19 decision C.9 accepts only virtiofsd 1.13.2 and 1.15.0 for this correction, explicitly preserves host packages, prefers justified ranges/capability checks elsewhere, and reuses the existing signed shared-root construction/probe/publication/recovery path. This is a bounded immediate decision, not completion of the cross-cutting inventory or runtime lifecycle policy.",
@@ -60,7 +62,11 @@
       "2026-12-20 Sol Medium review of commit 97158fb631f0061f283fd187ef07cef40124dbcc found repeated-identical-update and forked-history gaps. Follow-up now requires the full set of committed adapter transitions to form a receipt-level trail ending at the current manifest receipt; identical self-transitions remain valid, while incompatible forks, missing links, malformed priors, and adapter drift are refused. Regressions cover the reported identical A→A and absent→A/A→B/A→C histories. `./scripts/validate --serial` passed on the working tree based on source HEAD 97158fb631f0061f283fd187ef07cef40124dbcc (workers=1, 224.072s), with profile-control 262 passed/6 skipped and installed-payload smoke 8 passed. Final independent review remains pending. Local evidence only: broader dependency lifecycle criteria remain deferred, actual daemon confinement and physical-host/Ariadne acceptance are unqualified, and no hosted or host action was taken.",
       "2026-12-20 Sol Medium exact-commit review of 27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957 found no blocking issues. Review confirms receipt-trail connectivity and terminal receipt binding, while noting untested balanced-cycle, non-final-current-receipt and mode-only-drift fixtures; retained state cannot prove deleted identical-state receipt history or independent chronology. These are evidence limits, not physical qualification. Broader dependency lifecycle criteria remain deferred; daemon confinement and physical-host/Ariadne acceptance remain unqualified.",
       "Bounded dependency/lifecycle review: workspace device/inode/mount ID was the concrete cross-remount assumption corrected for named profiles. Protected artifact and transaction device/inode identities remain substitution/recovery guards and are not changed without separate schema/journal review.",
-      "GitHub-hosted KVM jobs use ephemeral runners and only reboot their disposable guest; host-reboot/remount recovery requires a persistent external orchestrator. No hosted dispatch or physical/Btrfs qualification was performed."
+      "GitHub-hosted KVM jobs use ephemeral runners and only reboot their disposable guest; host-reboot/remount recovery requires a persistent external orchestrator. No hosted dispatch or physical/Btrfs qualification was performed.",
+      "Sol Medium approved exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1. This is source review, not host qualification.",
+      "./scripts/validate --serial PASS on exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1 (workers=1, 247.988s). Local/offline results only; no hosted or physical job was dispatched.",
+      "Lifecycle boundary: native named-profile workspace mappings do not persist live device/inode/mount IDs. Legacy peer records are unresolved and globally block named-profile export/start until individually owner-revalidated; fixed-singleton and protected artifact/journal identity formats remain out of scope.",
+      "Qualification remains pending for actual Btrfs and persistent-host reboot/remount. Disposable guest reboot and mocked Btrfs ioctl tests do not satisfy those criteria; no acceptance status was promoted."
     ]
   },
   "models_used": [],
