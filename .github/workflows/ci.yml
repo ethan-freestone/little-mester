@@ -55,7 +55,7 @@ jobs:
   vm-unit-contract:
     name: VM unit and contract tests
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install local OpenSSH server for production-path pin regression
@@ -68,6 +68,8 @@ jobs:
         run: |
           sudo npm install --global @opencode/cli@2.2.5
           test "$(opencode --version)" = 'opencode v2.2.5'
+      - name: Bootstrap exact disposable profile runtime for privileged scanner tests
+        run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control
       - name: Run complete locally runnable Python unit and contract suites
         run: scripts/validate python-tests
 

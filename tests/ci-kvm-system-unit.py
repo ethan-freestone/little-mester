@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import errno
 import grp
 import hashlib
 import importlib.util
@@ -12,10 +13,12 @@ import json
 import os
 import pathlib
 import pwd
+import pty
 import re
 import secrets
 import select
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -52,7 +55,7 @@ if _SYSTEM_UNIT_HELPER_SPEC is None or _SYSTEM_UNIT_HELPER_SPEC.loader is None:
     raise RuntimeError("could not load the checked-in system-unit helper")
 SYSTEM_UNIT_HELPER = importlib.util.module_from_spec(_SYSTEM_UNIT_HELPER_SPEC)
 _SYSTEM_UNIT_HELPER_SPEC.loader.exec_module(SYSTEM_UNIT_HELPER)
-CI_INSTALL_PREFIX = pathlib.Path("/srv/little-mester-ci")
+CI_INSTALL_PREFIX = pathlib.Path("/opt/little-mester")
 CI_INSTALL_PARENT = CI_INSTALL_PREFIX / "v3"
 UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
@@ -145,9 +148,13 @@ FIXED_FILES = (
     "/etc/systemd/system/multi-user.target.wants/little-mester-vm.service",
     "/etc/systemd/system/multi-user.target.wants/little-mester-vm-proxy.service",
     "/etc/sudoers.d/little-mester-vm",
+    "/etc/sudoers.d/little-mester-vm-profile-control",
     "/usr/lib/little-mester-vm",
+    "/usr/libexec/little-mester-vm",
     "/usr/lib/little-mester-vm/host-metrics-tui",
     "/etc/little-mester-vm",
+    "/etc/little-mester-vm-development",
+    "/opt/little-mester",
     "/var/lib/little-mester-vm",
     "/run/little-mester-vm",
     "/run/lm-vm-proxy",
@@ -2634,6 +2641,93 @@ def install_pinned_candidate(sha: str, *, timeout: int = 120,
     return command_runner(command, timeout=timeout)
 
 
+def bootstrap_profile_control(sha: str, *, timeout: int = 900) -> None:
+    """Enroll fresh-runner development trust only through the public VM CLI."""
+    require(SHA_RE.fullmatch(sha) is not None,
+            "profile-control bootstrap requires the exact hosted candidate SHA")
+    argv = [str(REPO / "lab"), "vm", "bootstrap"]
+    child_env = os.environ.copy()
+    child_env.setdefault("TERM", "xterm-256color")
+    started = time.monotonic()
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execve(argv[0], argv, child_env)
+    output = bytearray()
+    status = None
+    master_eof = False
+    approved = False
+
+    def terminate_child() -> None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    try:
+        while time.monotonic() - started < timeout:
+            readable, _, _ = select.select([] if master_eof else [master], [], [], 0.1)
+            if readable:
+                try:
+                    block = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        block = b""
+                    else:
+                        raise
+                if block:
+                    output.extend(block)
+                    if len(output) > 2 * 1024 * 1024:
+                        raise RuntimeError("public profile-control bootstrap output exceeded its bound")
+                    text = output.decode("utf-8", "replace")
+                    for candidate in re.findall(
+                            r"Approve profile-control bootstrap for ([0-9a-f]{40})\? \[y/N\] ",
+                            text):
+                        if candidate != sha:
+                            raise RuntimeError(
+                                "public profile-control bootstrap prompt differs from the hosted candidate")
+                        if not approved:
+                            os.write(master, b"y\n")
+                            approved = True
+                    if "password for " in text.casefold() or "password:" in text.casefold():
+                        raise RuntimeError(
+                            "public profile-control bootstrap unexpectedly requested a sudo password")
+                else:
+                    master_eof = True
+            if status is None:
+                waited, child_status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    status = child_status
+            if status is not None and master_eof:
+                break
+        if status is None or not master_eof:
+            raise RuntimeError("public profile-control bootstrap exceeded its fixed deadline")
+    except BaseException:
+        if status is None:
+            terminate_child()
+        raise
+    finally:
+        os.close(master)
+
+    safe_output = STAGE_REPORTING.sanitize_output(bytes(output), limit=12 * 1024)
+    print("profile_control_bootstrap_output=BEGIN", flush=True)
+    print(safe_output or "[no public CLI output]", flush=True)
+    print("profile_control_bootstrap_output=END", flush=True)
+    returncode = os.waitstatus_to_exitcode(status)
+    require(returncode == 0,
+            f"public profile-control bootstrap failed with exit code {returncode}")
+    require(approved, "public profile-control bootstrap did not request exact candidate approval")
+    verify_profile_control_assets(sha)
+
+
 def verify_installed_files() -> None:
     sha = os.environ.get("GITHUB_SHA", "")
     require(SHA_RE.fullmatch(sha) is not None, "GITHUB_SHA is not a full exact commit SHA")
@@ -3201,6 +3295,13 @@ def sigkill_guest_persistence_marker_only(action: str, marker: str, expected: st
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--bootstrap-profile-control"]:
+        hosted_runner_guard()
+        fixed_name_preflight()
+        sha = os.environ["GITHUB_SHA"]
+        bootstrap_profile_control(sha)
+        print("disposable_profile_control_fixture=PASS exact_candidate=true", flush=True)
+        return 0
     if sys.argv[1:] == ["--namespace-diagnostics"]:
         return namespace_diagnostics_only()
     if sys.argv[1:2] == ["--guest-persistence-marker"]:
@@ -3276,6 +3377,7 @@ def main() -> int:
             "preflight", "PASS", reason="hosted runner, host policy, candidate identity, and runtime verified")
         active_stage = "candidate_install"
         with _timed_ci_stage(Stage.CANDIDATE_INSTALL) as stage_timer:
+            bootstrap_profile_control(sha)
             install_pinned_candidate(
                 sha, command_runner=lambda argv, **options: run(
                     argv, reporter=stage_timer, stage=Stage.CANDIDATE_INSTALL,

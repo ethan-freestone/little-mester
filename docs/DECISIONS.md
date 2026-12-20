@@ -343,6 +343,48 @@ engineering invariants are in `docs/tickets/architecture/DECISIONS.md` §K.
 
 ---
 
+### C.9 Host dependency compatibility and the shared virtiofs runtime (2026-12-19)
+
+**Decision:** Ordinary supported host upgrades should not routinely break Little
+Mester. Prefer justified version ranges and capability/behavior checks over exact
+host-package version assertions when those checks preserve the required security
+properties. Do not ask users to downgrade or freeze host packages. A precise
+version requirement is justified only when the relevant interface or security
+contract cannot yet be established behaviorally; it must be reviewed and
+qualified, fail closed with an actionable prerequisite diagnostic, and have a
+separately tracked path to reduce unnecessary host-version coupling.
+
+For the immediate shared virtiofs-root correction, accept only host virtiofsd
+outputs `virtiofsd 1.13.2` and `virtiofsd 1.15.0`, after review of both release
+interfaces and confinement behavior. Keep the host package untouched. The
+existing signed shared-root builder must capture the executable's exact ELF
+`PT_INTERP` path in addition to its shared-library dependencies, validate the
+staged daemon by executing it inside the staged root, and publish only after
+that isolated probe and the shared-root verifier pass. In the workspace command,
+explicit `--inode-file-handles=never` overrides 1.15.0's changed default of
+`prefer`; retain namespace sandboxing, default kill-on-violation seccomp, and the
+existing capability, identity, process, socket, and readiness checks. Source
+review is not runtime qualification: both versions still require execution and
+confinement regressions, and hosted/physical-host results must be reported
+separately.
+
+A missing or damaged shared virtiofs root is repaired only by the existing
+explicit `./lab vm control update` transaction. It stages and validates before
+publication, preserves the prior root if staging or validation fails, and uses
+the existing maintenance lease, durable marker/journal, and exact signed
+recovery route. Startup never repairs silently; it names the shared-root
+prerequisite and recommends control update. The operation must not retarget
+profiles or alter their disks, workspaces, trust, runtime pins, or unrelated
+host infrastructure. Do not add a second repair command or installer.
+
+The broader dependency-lifecycle inventory and policy work is deferred to ticket
+#72. Investigate whether the existing signed isolated-root mechanism can manage
+verified private artifacts for dependencies that genuinely need precise control;
+do not create a parallel installer or custom distribution. This deferred work
+does not block the current virtiofs vertical slice.
+
+---
+
 ## Licensing — standard AGPL (2026-10-28)
 
 **Decision:** Replace the root MIT licence and the MCP package's ISC declaration

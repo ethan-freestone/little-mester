@@ -387,11 +387,12 @@ BOOTSTRAP_FILESYSTEMS = frozenset((
     "overlay", "proc", "ramfs", "rootfs", "securityfs", "squashfs",
     "sysfs", "tmpfs", "tracefs", "udf", "vfat", "virtiofs", "xfs",
 ))
-# virtiofsd 1.13.2 main.rs capability policy, with inode handles disabled.
+# Both reviewed daemons support the explicitly selected no-file-handles policy.
+# Keep this set in parity with lib/vm/runtime-root.py.
 DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
 # The adapter pre-creates only the identity user namespace; native virtiofsd
-# 1.13.2 owns its remaining namespace, proc, pivot, seccomp, and cap setup.
-REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2",))
+# owns its remaining namespace, proc, pivot, seccomp, and capability setup.
+REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2", "virtiofsd 1.15.0"))
 # Needed only until the daemon's chroot/capng initialization has completed.
 EXEC_CAPS = DAEMON_CAPS | {8, 18}  # SETPCAP, SYS_CHROOT
 BOOTSTRAP_CAP_NAMES = (
@@ -1450,9 +1451,10 @@ def _socket_metadata(socket_dir: pathlib.Path, socket_path: pathlib.Path) -> str
 def build_virtiofsd_argv() -> list[str]:
     """Use upstream confinement and coherent uncached workspace I/O.
 
-    /usr/bin is resolved after entering RUNTIME_ROOT. The pinned 1.13.2
-    ``never`` policy disables regular-file page caching, metadata/entry TTLs,
-    readdir-plus and directory caching for this externally writable share.
+    /usr/bin is resolved after entering RUNTIME_ROOT. The explicit
+    ``--inode-file-handles=never`` setting overrides the 1.15.0 default and the
+    ``--cache=never`` policy disables regular-file page caching, metadata/entry
+    TTLs, readdir-plus and directory caching for this externally writable share.
     """
     return ["/usr/bin/virtiofsd", "--fd", str(LISTENER_FD),
             "--shared-dir", "/workspace", "--sandbox", "namespace",
@@ -2259,29 +2261,31 @@ def _verify_runtime_root() -> None:
     # The shared verifier is installed before owner enrollment is available.
     path = "/usr/lib/little-mester-vm/runtime-root.py"
     sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("workspace_root_verifier", path)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    if spec is None or spec.loader is None:
-        raise Refused("workspace runtime-root verifier is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
     try:
+        loader = importlib.machinery.SourceFileLoader("workspace_root_verifier", path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("workspace runtime-root verifier is unavailable")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
         module.verify()
-    except (OSError, ValueError, RuntimeError) as error:
-        raise Refused(str(error)) from error
+    except (ImportError, OSError, SyntaxError, ValueError, RuntimeError) as error:
+        raise Refused(
+            f"shared virtiofs runtime root is invalid: {error}; "
+            "run ./lab vm control update") from error
     # Run the version probe with the same root-relative ELF interpreter and
     # library resolution as production. A host /usr/bin/virtiofsd is never
     # consulted, even when present.
     try:
-        result = subprocess.run(
-            ["/usr/bin/python3", "-I", path, "probe-virtiofsd"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=5, check=False,
-            env={"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        result = module.probe_virtiofsd()
     except (OSError, subprocess.SubprocessError) as error:
-        raise Refused("pinned-root virtiofsd version probe could not run") from error
+        raise Refused(
+            "pinned-root virtiofsd version probe could not run; "
+            "run ./lab vm control update") from error
     if result.returncode or result.stdout.strip() not in REVIEWED_VIRTIOFSD_VERSIONS:
-        raise Refused("pinned runtime requires the reviewed virtiofsd 1.13.2 loader and interface")
+        raise Refused(
+            "shared virtiofs runtime root requires a reviewed virtiofsd loader/interface; "
+            "run ./lab vm control update")
 
 
 def _report_workspace_bootstrap_failure(error: BaseException) -> None:

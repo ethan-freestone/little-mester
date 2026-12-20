@@ -7501,6 +7501,140 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
             sha_lock.assert_not_called()
 
 
+class SharedVirtiofsRootPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="lm-virtiofs-publication-")
+        self.parent = pathlib.Path(self.temp.name)
+        self.root = self.parent / "virtiofs-root"
+        self.transaction_id = "a" * 32
+        self.stage = self.parent / f".virtiofs-root.{self.transaction_id}.tmp"
+        self.backup = self.parent / f".virtiofs-root.{self.transaction_id}.previous"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def _root_owned_lstat(real_lstat, fixture_paths):
+        class RootOwnedStat:
+            def __init__(self, original):
+                self.original = original
+                self.st_uid = 0
+                self.st_gid = 0
+
+            def __getattr__(self, name):
+                return getattr(self.original, name)
+
+        def inspect(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if pathlib.Path(path) in fixture_paths:
+                return RootOwnedStat(result)
+            return result
+        return inspect
+
+    @staticmethod
+    def _make_root(path, content):
+        path.mkdir(mode=0o755)
+        (path / "sentinel").write_text(content)
+        (path / "sentinel").chmod(0o444)
+        path.chmod(0o555)
+
+    def _publish_with_fake_root_metadata(self):
+        real_lstat = os.lstat
+        metadata = self._root_owned_lstat(
+            real_lstat, {self.parent, self.root, self.stage, self.backup})
+        with (mock.patch.object(INSTALLER.os, "lstat", side_effect=metadata),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root")):
+            return INSTALLER._publish_profile_virtiofs_root(
+                self.stage, self.root, self.transaction_id, repair_existing=True)
+
+    def test_update_publishes_candidate_and_retains_transaction_backup(self):
+        self._make_root(self.root, "old")
+        self._make_root(self.stage, "new")
+        self.assertEqual(self._publish_with_fake_root_metadata(), self.backup)
+        self.assertEqual((self.root / "sentinel").read_text(), "new")
+        self.assertEqual((self.backup / "sentinel").read_text(), "old")
+        self.assertFalse(self.stage.exists())
+
+    def test_recovery_publishes_when_old_root_is_already_in_backup(self):
+        self._make_root(self.backup, "old")
+        self._make_root(self.stage, "new")
+        self.assertEqual(self._publish_with_fake_root_metadata(), self.backup)
+        self.assertEqual((self.root / "sentinel").read_text(), "new")
+        self.assertEqual((self.backup / "sentinel").read_text(), "old")
+
+    def test_failed_publication_restores_old_root_and_preserves_stage(self):
+        self._make_root(self.root, "old")
+        self._make_root(self.stage, "new")
+        real_lstat = os.lstat
+        metadata = self._root_owned_lstat(
+            real_lstat, {self.parent, self.root, self.stage, self.backup})
+        with (mock.patch.object(INSTALLER.os, "lstat", side_effect=metadata),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root",
+                                side_effect=RuntimeError("post-publication verification failed"))):
+            with self.assertRaisesRegex(RuntimeError, "post-publication verification failed"):
+                INSTALLER._publish_profile_virtiofs_root(
+                    self.stage, self.root, self.transaction_id, repair_existing=True)
+        self.assertEqual((self.root / "sentinel").read_text(), "old")
+        self.assertEqual((self.stage / "sentinel").read_text(), "new")
+        self.assertFalse(self.backup.exists())
+
+    def test_parent_fsync_failure_restores_the_prior_root(self):
+        self._make_root(self.root, "old")
+        self._make_root(self.stage, "new")
+        real_lstat = os.lstat
+        metadata = self._root_owned_lstat(
+            real_lstat, {self.parent, self.root, self.stage, self.backup})
+        with (mock.patch.object(INSTALLER.os, "lstat", side_effect=metadata),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"),
+              mock.patch.object(INSTALLER, "_fsync_virtiofs_root_parent",
+                                side_effect=[OSError("directory sync failed"), None])):
+            with self.assertRaisesRegex(OSError, "directory sync failed"):
+                INSTALLER._publish_profile_virtiofs_root(
+                    self.stage, self.root, self.transaction_id, repair_existing=True)
+        self.assertEqual((self.root / "sentinel").read_text(), "old")
+        self.assertEqual((self.stage / "sentinel").read_text(), "new")
+        self.assertFalse(self.backup.exists())
+
+    def test_repair_paths_are_refused_without_update_authorization(self):
+        self._make_root(self.root, "old")
+        self._make_root(self.stage, "new")
+        with self.assertRaisesRegex(RuntimeError, "only explicit control update"):
+            INSTALLER._publish_profile_virtiofs_root(
+                self.stage, self.root, self.transaction_id, repair_existing=False)
+        self.assertEqual((self.root / "sentinel").read_text(), "old")
+        self.assertEqual((self.stage / "sentinel").read_text(), "new")
+        self.assertFalse(self.backup.exists())
+
+        self.root.rename(self.backup)
+        with self.assertRaisesRegex(RuntimeError, "not authorized by control update"):
+            INSTALLER._publish_profile_virtiofs_root(
+                self.stage, self.root, self.transaction_id, repair_existing=False)
+        self.assertFalse(self.root.exists())
+        self.assertEqual((self.backup / "sentinel").read_text(), "old")
+        self.assertEqual((self.stage / "sentinel").read_text(), "new")
+
+    def test_cleanup_retains_unverified_previous_tree(self):
+        self._make_root(self.backup, "damaged")
+        with (mock.patch.object(INSTALLER, "PROFILE_VIRTIOFS_ROOT", self.root),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root",
+                                side_effect=RuntimeError("unexpected previous tree"))):
+            self.assertFalse(INSTALLER._cleanup_profile_virtiofs_root_backup(
+                self.transaction_id))
+        self.assertEqual((self.backup / "sentinel").read_text(), "damaged")
+
+    def test_cleanup_removes_only_verified_root_owned_previous_tree(self):
+        self._make_root(self.backup, "verified")
+        real_lstat = os.lstat
+        metadata = self._root_owned_lstat(
+            real_lstat, {self.parent, self.backup, self.backup / "sentinel"})
+        with (mock.patch.object(INSTALLER, "PROFILE_VIRTIOFS_ROOT", self.root),
+              mock.patch.object(INSTALLER.os, "lstat", side_effect=metadata),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root")):
+            self.assertTrue(INSTALLER._cleanup_profile_virtiofs_root_backup(
+                self.transaction_id))
+        self.assertFalse(self.backup.exists())
+
+
 class ControlTransactionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(
@@ -8692,7 +8826,8 @@ class SignedBundleTests(unittest.TestCase):
         with mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
                 [str(resolver)], 0, output, b"")):
             dependencies = INSTALLER._profile_virtiofs_dependencies(
-                pathlib.Path("/usr/libexec/virtiofsd"), resolver)
+                pathlib.Path("/usr/libexec/virtiofsd"), resolver,
+                interpreter="/lib64/ld-linux-x86-64.so.2")
         self.assertEqual(dependencies, [
             pathlib.Path("/lib/x86_64-linux-gnu/libc.so.6"),
             pathlib.Path("/lib64/ld-linux-x86-64.so.2"),
@@ -8758,7 +8893,7 @@ class SignedBundleTests(unittest.TestCase):
         with (mock.patch.object(pathlib.Path, "exists", new=lambda path: path in present),
               mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
               mock.patch.object(INSTALLER, "_control_target_state", side_effect=states.get),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root") as verify):
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime") as verify):
             INSTALLER._validate_existing_profile_control_assets(targets)
             verify.assert_called_once_with(INSTALLER.PROFILE_VIRTIOFS_ROOT,
                                            INSTALLER.PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
@@ -8782,7 +8917,7 @@ class SignedBundleTests(unittest.TestCase):
         with (mock.patch.object(pathlib.Path, "exists", return_value=True),
               mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
               mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime"),
               mock.patch.object(pathlib.Path, "read_bytes", return_value=b"# old signed helper\n") as read):
             INSTALLER._validate_existing_profile_control_assets(targets)
             read.return_value = self.payloads["lib/vm/profile-control.py"]
@@ -8796,7 +8931,7 @@ class SignedBundleTests(unittest.TestCase):
               mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
               mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
               mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root")):
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime")):
             INSTALLER._validate_existing_profile_control_assets(targets)
             drifted = {"uid": 0, "gid": 0, "mode": 0o644, "size": 1,
                        "sha256": "0" * 64}

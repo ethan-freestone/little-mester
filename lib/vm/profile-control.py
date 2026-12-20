@@ -517,10 +517,22 @@ def _check_protected_ancestry(path: pathlib.Path) -> None:
                     or not fixed_state_ok):
                 raise Refused("protected profile state parent has unsafe identity or mode")
             continue
-        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != 0
-                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-            raise Refused("protected profile path ancestry is not root-controlled")
+        reason = None
+        if stat.S_ISLNK(info.st_mode):
+            reason = "is a symbolic link"
+        elif not stat.S_ISDIR(info.st_mode):
+            reason = "is not a directory"
+        elif info.st_uid != 0:
+            reason = "is not owned by root"
+        elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            reason = "is group- or world-writable"
+        if reason is not None:
+            component = current.name
+            if re.fullmatch(r"[A-Za-z0-9_.@+-]{1,128}", component) is None:
+                component = "<nonstandard>"
+            raise Refused(
+                "protected profile path ancestry is not root-controlled at "
+                f"component {component}: {reason}")
 
 
 def _mount_id_for_path(path: pathlib.Path) -> int:

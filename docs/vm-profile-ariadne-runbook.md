@@ -18,6 +18,12 @@ root-only staging. This runbook is guidance, not recovery or acceptance evidence
   noninteractive helper authorization failed at that point. It does **not**
   establish whether bootstrap is absent, whether group membership is stale, or
   whether other prerequisites are missing.
+- The owner also reports that a later profile startup refused with `pinned
+  runtime requires the reviewed virtiofsd 1.13.2 loader and interface`, and
+  reports host virtiofsd `1.15.0` with a missing loader. Neither the host version
+  nor the shared-root contents were independently inspected. Treat this as a
+  diagnostic lead, not proof that the root is damaged or that an update is safe;
+  the administrator must first inspect transaction state as described below.
 - No profile install/start or profile acceptance is evidenced on Ariadne.
 - The last observed transaction phase and exact failure are unverified. Do not
   delete a marker/journal, replace trust, unbootstrap, or retry ordinary bootstrap
@@ -38,9 +44,11 @@ root-only staging. This runbook is guidance, not recovery or acceptance evidence
   Missing, ambiguous, or mismatched marker/journal/staging is a stop condition.
 - Hosted named-profile qualification uses the public CLI and creates disposable
   host-local development trust on each ephemeral runner. It needs no external
-  signing secret and is not Ariadne or release trust. The current working diff
-  has passed local validation and independent Sol review. Hosted qualification
-  has not been run, and there is no physical-host or Ariadne acceptance evidence.
+  signing secret and is not Ariadne or release trust. The earlier named-profile
+  integration baseline received an independent Sol review; that review predates
+  and does not cover this shared virtiofs correction. This correction passed
+  local serial validation. Hosted qualification has not been run, and there is
+  no physical-host or Ariadne acceptance evidence.
 
 ## Safe next action
 
@@ -127,6 +135,40 @@ candidate with the yes/no prompt before native sudo authentication. A trust
 mismatch, foreign marker, journal mismatch, or refusal is a stop condition: do
 not rotate trust, clear transaction state, or invoke the installer directly. The separate profile `update --sha` changes a stopped profile's
 compatible runtime only; it does not update profile control.
+
+## Shared virtiofs-root prerequisite repair
+
+This is a future owner workflow, not authorization to act on the currently
+uninspected Ariadne state. Keep the STOP disposition above until an administrator
+has inspected the exact marker, journal, staged artifact, and phase, and a clean,
+independently reviewed candidate and enrolled trust are available. Do not update
+or downgrade the host virtiofsd package, hand-edit the root, or rebuild/recreate
+the profile.
+
+If the reviewed candidate's `up`/`verify` diagnostic identifies the shared
+virtiofs root or its staged loader as damaged, and the administrator has proved
+there is no interrupted transaction, use the existing explicit transaction:
+
+```text
+./lab vm control update
+```
+
+Review and approve the exact displayed candidate SHA. The update stages the
+shared root, validates its inventory, and executes the daemon's version probe
+inside that isolated root before publication. If validation fails, the current
+published root is retained. It does not change the profile's pinned runtime SHA,
+disk, workspace assignment, trust, or the original `feat/vm-approach` VM. If the
+operation is interrupted, stop and preserve the marker, journal, and staging;
+after administrator verification of the matching transaction, resume only with:
+
+```text
+./lab vm control update --recover
+```
+
+Never use `./lab vm --profile ariadne-test-1 update --sha ...` as a root-repair
+workaround. A startup attempt never repairs the shared root automatically.
+Physical-host startup, guest I/O, and owner acceptance remain unclaimed until
+the owner exercises the workflow and supplies evidence.
 
 ## Profile workflow after the trust and candidate blockers are resolved
 

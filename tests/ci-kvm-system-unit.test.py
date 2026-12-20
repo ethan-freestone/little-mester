@@ -457,7 +457,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("workflow_sha={sha} source_head_sha={source_sha}", SCRIPT.read_text())
         self.assertIn("pr_merge_commit_second_parent={merge_parent}", SCRIPT.read_text())
         self.assertIn("LM_CI_SOURCE_HEAD_SHA", SCRIPT.read_text())
-        self.assertEqual(unit.CI_INSTALL_PREFIX, pathlib.Path("/srv/little-mester-ci"))
+        self.assertEqual(unit.CI_INSTALL_PREFIX, pathlib.Path("/opt/little-mester"))
         self.assertEqual(unit.CI_INSTALL_PARENT, unit.CI_INSTALL_PREFIX / "v3")
         self.assertLess(production.index("Exercise exact pinned production systemd VM unit"),
                         production.index("Require production systemd VM and proxy stopped"))
@@ -2922,8 +2922,10 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("build_guest_cloud_init_status_command() {\n  local checker_payload", stage)
         self.assertIn(
             '"/usr/local/libexec/lm-ci-kvm-cloud-init-status.py"', stage)
-        self.assertIn('"probe-virtiofsd"', sources["workspace gate"])
-        self.assertIn("os.chroot(ROOT)", (ROOT / "lib/vm/runtime-root.py").read_text())
+        self.assertIn("module.probe_virtiofsd()", sources["workspace gate"])
+        root_verifier = (ROOT / "lib/vm/runtime-root.py").read_text()
+        self.assertIn("os.chroot(root)", root_verifier)
+        self.assertIn('["/usr/bin/virtiofsd", "--version"]', root_verifier)
 
     def test_installed_workspace_unit_marker_contract_matches_current_template(self):
         template = (ROOT / "systemd/little-mester-vm-workspace.service").read_bytes()
@@ -3868,6 +3870,20 @@ class HostedSystemUnitTests(unittest.TestCase):
 
     def test_script_uses_production_fixed_operations_and_bounded_stop_cleanup(self):
         source = SCRIPT.read_text()
+        bootstrap = source[source.index("def bootstrap_profile_control("):
+                           source.index("def verify_installed_files(")]
+        self.assertIn('argv = [str(REPO / "lab"), "vm", "bootstrap"]', bootstrap)
+        self.assertIn("pid, master = pty.fork()", bootstrap)
+        self.assertIn("if candidate != sha", bootstrap)
+        self.assertIn("STAGE_REPORTING.sanitize_output", bootstrap)
+        self.assertIn("verify_profile_control_assets(sha)", bootstrap)
+        main = source[source.index("def main("):]
+        self.assertIn('sys.argv[1:] == ["--bootstrap-profile-control"]', main)
+        self.assertIn("hosted_runner_guard()", main)
+        self.assertIn("fixed_name_preflight()", main)
+        candidate_stage = main[main.index('active_stage = "candidate_install"'):]
+        self.assertLess(candidate_stage.index("bootstrap_profile_control(sha)"),
+                        candidate_stage.index("install_pinned_candidate("))
         shared = (ROOT / "lib/vm/system-acceptance.py").read_text()
         tui = (ROOT / "lib/vm/tui-acceptance.py").read_text()
         for required in (

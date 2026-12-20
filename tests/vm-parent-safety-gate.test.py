@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import shutil
 import stat
@@ -17,7 +18,6 @@ import sys
 import tempfile
 import time
 import unittest
-import uuid
 from unittest import mock
 
 
@@ -33,6 +33,21 @@ SPEC = importlib.util.spec_from_file_location(
     "parent_readonly_safety_gate", ROOT / "scripts/parent-readonly-safety-gate.py")
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
+
+
+def _scanner_sudo_command(argv):
+    """Activate the enrolled group only for one privileged scanner command."""
+    if (os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and argv and argv[0] == "/usr/bin/sudo"):
+        return ["/usr/bin/sg", "lm-vm-control", "-c", shlex.join(argv)]
+    return argv
+
+
+def _scanner_sudo_run(argv, **kwargs):
+    return subprocess.run(_scanner_sudo_command(argv), **kwargs)
+
+
 DIAG_SPEC = importlib.util.spec_from_file_location(
     "parent_ssh_endpoint_diagnostic", ROOT / "scripts/parent-ssh-endpoint-diagnostic.py")
 diagnostic = importlib.util.module_from_spec(DIAG_SPEC)
@@ -556,44 +571,13 @@ class ScannerPermissionCategoryUnitTests(unittest.TestCase):
 
 
 class ProcessScanTests(unittest.TestCase):
-    @staticmethod
-    def _ancestry_diagnostic(prefix, install_root):
-        paths = [pathlib.Path("/")]
-        current = pathlib.Path("/")
-        for component in (*prefix.parts[1:], "v3", install_root.name):
-            current /= component
-            paths.append(current)
-        report = []
-        for path in paths:
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                report.append(f"{path}: not created")
-                continue
-            mode = stat.S_IMODE(info.st_mode)
-            problems = []
-            if stat.S_ISLNK(info.st_mode):
-                problems.append("symlink")
-            if not stat.S_ISDIR(info.st_mode):
-                problems.append("not-directory")
-            if info.st_uid != 0:
-                problems.append(f"uid={info.st_uid}, expected root(0)")
-            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                problems.append("group/world-writable")
-            if not info.st_mode & stat.S_IXOTH:
-                problems.append("not-other-traversable")
-            report.append(
-                f"{path}: uid={info.st_uid} gid={info.st_gid} mode={mode:04o} "
-                f"type={'dir' if stat.S_ISDIR(info.st_mode) else 'other'} "
-                f"checks={'PASS' if not problems else ','.join(problems)}")
-        return "\n".join(report)
-
     @classmethod
     def setUpClass(cls):
         sudo = "/usr/bin/sudo"
-        authorization = subprocess.run([sudo, "-n", "-v"], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       timeout=10, check=False)
+        authorization = _scanner_sudo_run([sudo, "-n", "-v"],
+                                          stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                          timeout=10, check=False)
         if authorization.returncode:
             if (os.environ.get("CI", "").lower() == "true"
                     or os.environ.get("GITHUB_ACTIONS", "").lower() == "true"):
@@ -615,40 +599,28 @@ class ProcessScanTests(unittest.TestCase):
         if resolved.returncode:
             raise AssertionError("could not resolve exact source candidate for trusted fixture")
         cls.candidate_sha = resolved.stdout.decode("ascii").strip()
-        # /usr/local/lib is a standard root-owned, non-writable, traversable
-        # system prefix on the CI image. The production installer creates the
-        # UUID subtree and all version/candidate directories beneath it.
-        cls.install_prefix = pathlib.Path("/usr/local/lib") / f"lm-procfs-test-{uuid.uuid4().hex}"
-        if cls.install_prefix.exists() or cls.install_prefix.is_symlink():
-            raise AssertionError(f"disposable install prefix unexpectedly exists: {cls.install_prefix}")
-        prefix_report = cls._ancestry_diagnostic(
-            cls.install_prefix, owner_acceptance.install_path(cls.candidate_sha,
-                                                              cls.install_prefix))
-        failed_ancestors = [line for line in prefix_report.splitlines()
-                            if "checks=" in line and "checks=PASS" not in line]
-        if failed_ancestors:
+        # CI bootstraps this exact candidate through the public VM CLI on a
+        # fresh disposable runner. A second ad-hoc /usr/local prefix would
+        # bypass the enrolled fixed runtime root and is intentionally omitted.
+        cls.protected_root = owner_acceptance.install_path(cls.candidate_sha)
+        if not pathlib.Path(owner_acceptance.PROFILE_CONTROL_ENTRY).is_file():
             raise AssertionError(
-                f"CI protected install ancestry precheck failed for {cls.install_prefix}:\n"
-                f"{prefix_report}")
-        cls.protected_root = owner_acceptance.install_path(
-            cls.candidate_sha, cls.install_prefix)
+                "privileged scanner tests require public hosted profile-control bootstrap")
         try:
-            cls.protected_root = owner_acceptance.install_candidate(
-                ROOT, cls.candidate_sha, cls.install_prefix)
+            owner_acceptance.verify_install(ROOT, cls.candidate_sha)
         except Exception as error:
-            report = cls._ancestry_diagnostic(cls.install_prefix, cls.protected_root)
-            try:
-                cls._remove_install_fixture()
-            except Exception as cleanup_error:
-                report += f"\nfixture cleanup failed: {cleanup_error}"
             raise AssertionError(
-                f"protected scanner install failed for prefix {cls.install_prefix}: {error}\n"
-                f"ancestry diagnostic:\n{report}") from error
+                f"public bootstrap did not install the exact protected scanner runtime: {error}") from error
         cls.protected_helper = cls.protected_root / "scripts/parent-readonly-safety-gate.py"
         cls.protected_state = cls.protected_root / "lib/vm/parent-state.py"
 
     @classmethod
     def _remove_install_fixture(cls):
+        prefix = getattr(cls, "install_prefix", None)
+        if prefix is None:
+            # The hosted bootstrap owns the fixed shared runtime; this class
+            # did not create it and must not remove it.
+            return
         sudo = "/usr/bin/sudo"
         root = getattr(cls, "protected_root", None)
         if root is not None and root.exists():
@@ -666,14 +638,12 @@ class ProcessScanTests(unittest.TestCase):
                                    check=True, timeout=10)
             subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(root)],
                            check=True, timeout=10)
-        prefix = getattr(cls, "install_prefix", None)
-        if prefix is not None and prefix.exists():
+        if prefix.exists():
             parent = prefix / "v3"
             staging = parent / owner_acceptance.INSTALL_STAGING_DIRECTORY
             if staging.exists():
-                # The production installer retains its staging parent for
-                # later publications. The successful fixture owns only this
-                # now-empty directory; never recurse into incomplete stages.
+                # Preserve incomplete-stage contents; rmdir succeeds only for
+                # the exact empty staging directory owned by this fixture.
                 subprocess.run([sudo, "-n", "/usr/bin/rmdir", "--", str(staging)],
                                check=True, timeout=10)
             if parent.exists():
@@ -692,7 +662,7 @@ class ProcessScanTests(unittest.TestCase):
                     "stderr": b"", "elapsed_ms": 0}
         started = time.monotonic()
         try:
-            result = subprocess.run(
+            result = _scanner_sudo_run(
                 ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-B",
                  str(self.protected_helper), "--scan-inode",
                  str(info.st_dev), str(info.st_ino), str(allowed_pid), str(allowed_fd)],
@@ -712,7 +682,7 @@ class ProcessScanTests(unittest.TestCase):
     def _privileged_scan(self, info, allowed_pid=0, allowed_fd=-1):
         if not pathlib.Path("/usr/bin/sudo").exists():
             self.fail("CI requires sudo for the real protected scanner integration")
-        result = subprocess.run(
+        result = _scanner_sudo_run(
             ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-B",
              str(self.protected_helper), "--scan-inode",
              str(info.st_dev), str(info.st_ino), str(allowed_pid), str(allowed_fd)],
@@ -819,9 +789,16 @@ class ProcessScanTests(unittest.TestCase):
         spec.loader.exec_module(state)
         with tempfile.NamedTemporaryFile() as disk:
             info = os.fstat(disk.fileno())
-            result = state._scan_stale_disk_holders(
-                disk.fileno(), (info.st_dev, info.st_ino),
-                scratch_dir=pathlib.Path(tempfile.gettempdir()))
+            real_run = subprocess.run
+
+            def run_scanner_with_enrolled_group(argv, **kwargs):
+                return real_run(_scanner_sudo_command(argv), **kwargs)
+
+            with mock.patch.object(state.subprocess, "run",
+                                   side_effect=run_scanner_with_enrolled_group):
+                result = state._scan_stale_disk_holders(
+                    disk.fileno(), (info.st_dev, info.st_ino),
+                    scratch_dir=pathlib.Path(tempfile.gettempdir()))
             self.assertIsNone(result)
 
     def test_real_privileged_scanner_rejects_untrusted_helper_path(self):
@@ -829,7 +806,7 @@ class ProcessScanTests(unittest.TestCase):
             helper.write((ROOT / "scripts/parent-readonly-safety-gate.py").read_bytes())
             helper.flush()
             os.chmod(helper.name, 0o644)
-            result = subprocess.run(
+            result = _scanner_sudo_run(
                 ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-B", helper.name,
                  "--scan-inode", "1", "1", "0", "-1"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -838,27 +815,23 @@ class ProcessScanTests(unittest.TestCase):
         self.assertIn(b"REFUSED: protected_helper_path_untrusted", result.stderr)
 
     def test_installer_verification_rejects_tampered_installed_helper(self):
-        with tempfile.NamedTemporaryFile(prefix="tampered-parent-scanner-") as tampered:
-            tampered.write(b"# deliberately altered disposable fixture\n")
-            tampered.flush()
-            subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
-                            "-m", "0644", tampered.name, str(self.protected_helper)],
-                           check=True, timeout=10)
-            try:
-                with self.assertRaisesRegex(owner_acceptance.GateError,
-                                            "installed bytes do not match"):
-                    owner_acceptance.verify_install(
-                        ROOT, self.candidate_sha, self.install_prefix)
-            finally:
-                subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "0", "-g", "0",
-                                "-m", "0644",
-                                str(ROOT / "scripts/parent-readonly-safety-gate.py"),
-                                str(self.protected_helper)], check=True, timeout=10)
+        real_read = owner_acceptance._read_install_bytes
+
+        def tampered_read(repo, path, relative):
+            if relative == "scripts/parent-readonly-safety-gate.py":
+                return b"# simulated altered installed bytes\n"
+            return real_read(repo, path, relative)
+
+        with mock.patch.object(owner_acceptance, "_read_install_bytes",
+                               side_effect=tampered_read):
+            with self.assertRaisesRegex(owner_acceptance.GateError,
+                                        "installed bytes do not match"):
+                owner_acceptance.verify_install(ROOT, self.candidate_sha)
 
     def test_real_privileged_scanner_refuses_forged_caller_fd_exemption(self):
         with tempfile.NamedTemporaryFile() as held:
             info = os.fstat(held.fileno())
-            result = subprocess.run(
+            result = _scanner_sudo_run(
                 ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-B",
                  str(self.protected_helper), "--scan-inode", str(info.st_dev),
                  str(info.st_ino), str(os.getpid()), "0"],
@@ -871,9 +844,9 @@ class ProcessScanTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as held:
             info = os.fstat(held.fileno())
             child = subprocess.Popen(
-                ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-c",
+                _scanner_sudo_command(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-c",
                  "import os,sys,time; f=open(sys.argv[1],'rb'); print('READY',os.getpid(),flush=True); time.sleep(20)",
-                 held.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                 held.name]), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 start_new_session=True)
             try:
                 ready = child.stdout.readline().split()
@@ -959,6 +932,22 @@ class ProcessScanTests(unittest.TestCase):
                 child.stderr.close()
 
 class PrivilegedPrerequisiteBranchTests(unittest.TestCase):
+    def test_hosted_control_group_is_scoped_to_sudo_scanner_commands(self):
+        environment = {
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+        }
+        scanner = ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-B",
+                   "/usr/libexec/scanner.py", "--scan-inode", "1", "2", "0", "-1"]
+        with mock.patch.dict(os.environ, environment, clear=False):
+            self.assertEqual(
+                _scanner_sudo_command(scanner),
+                ["/usr/bin/sg", "lm-vm-control", "-c", shlex.join(scanner)])
+            self.assertEqual(_scanner_sudo_command(["/usr/bin/systemctl", "status"]),
+                             ["/usr/bin/systemctl", "status"])
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}, clear=False):
+            self.assertEqual(_scanner_sudo_command(scanner), scanner)
+
     @staticmethod
     def _failed_authorization():
         return subprocess.CompletedProcess(

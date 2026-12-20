@@ -5,10 +5,13 @@ import os
 import pathlib
 import re
 import stat
+import struct
+import subprocess
 import sys
 
 RECIPE_SHA256 = "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97"
 LEGACY_RECIPE_SHA256 = "bb8224012d059c5edae4d0a3c2f2331f067c1a3078eac398720c45b55ad3156f"
+REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2", "virtiofsd 1.15.0"))
 ROOT = pathlib.Path("/usr/lib/little-mester-vm/virtiofs-root")
 RECIPE = ROOT.parent / "profile-virtiofs-root.json"
 
@@ -41,6 +44,77 @@ def _read(path, mode, limit):
         return bytes(payload)
     finally:
         os.close(fd)
+
+
+def elf_interpreter_payload(payload):
+    """Return the exact absolute PT_INTERP path, or None for a static ELF."""
+    if not isinstance(payload, bytes) or len(payload) < 20 or payload[:4] != b"\x7fELF":
+        raise RuntimeError("virtiofsd is not a supported ELF executable")
+    elf_class, encoding = payload[4], payload[5]
+    if elf_class not in (1, 2) or encoding not in (1, 2) or payload[6] != 1:
+        raise RuntimeError("virtiofsd has an unsupported ELF header")
+    endian = "<" if encoding == 1 else ">"
+    if elf_class == 1:
+        header_size = 52
+        header_format = endian + "HHIIIIIHHHHHH"
+        program_format = endian + "IIIIIIII"
+        interpreter_offset, entry_size, count = 4, 8, 9
+    else:
+        header_size = 64
+        header_format = endian + "HHIQQQIHHHHHH"
+        program_format = endian + "IIQQQQQQ"
+        interpreter_offset, entry_size, count = 4, 8, 9
+    if len(payload) < header_size:
+        raise RuntimeError("virtiofsd ELF header is truncated")
+    header = struct.unpack_from(header_format, payload, 16)
+    program_offset = header[interpreter_offset]
+    program_entry_size = header[entry_size]
+    program_count = header[count]
+    minimum_entry_size = struct.calcsize(program_format)
+    if (program_count > 4096 or (program_count and program_entry_size < minimum_entry_size)
+            or program_offset > len(payload)
+            or program_count * program_entry_size > len(payload) - program_offset):
+        raise RuntimeError("virtiofsd ELF program-header table is invalid")
+    interpreter = None
+    for index in range(program_count):
+        offset = program_offset + index * program_entry_size
+        program = struct.unpack_from(program_format, payload, offset)
+        if program[0] != 3:  # PT_INTERP
+            continue
+        if interpreter is not None:
+            raise RuntimeError("virtiofsd ELF has multiple interpreters")
+        if elf_class == 1:
+            path_offset, path_size = program[1], program[4]
+        else:
+            path_offset, path_size = program[2], program[5]
+        if (path_size < 2 or path_size > 4096 or path_offset > len(payload)
+                or path_size > len(payload) - path_offset):
+            raise RuntimeError("virtiofsd ELF interpreter record is invalid")
+        raw_path = payload[path_offset:path_offset + path_size]
+        if raw_path[-1:] != b"\0" or b"\0" in raw_path[:-1]:
+            raise RuntimeError("virtiofsd ELF interpreter path is malformed")
+        path = pathlib.PurePosixPath(os.fsdecode(raw_path[:-1]))
+        if (not path.is_absolute() or path.as_posix() != os.fsdecode(raw_path[:-1])
+                or ".." in path.parts):
+            raise RuntimeError("virtiofsd ELF interpreter path is not canonical")
+        interpreter = path.as_posix()
+    return interpreter
+
+
+def probe_virtiofsd(root=ROOT, *, timeout=5):
+    """Execute the staged/pinned daemon's version probe after entering its root."""
+    root = pathlib.Path(root)
+
+    def enter_root():
+        os.chroot(root)
+        os.chdir("/")
+
+    return subprocess.run(
+        ["/usr/bin/virtiofsd", "--version"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout,
+        check=False, close_fds=True,
+        env={"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"},
+        preexec_fn=enter_root)
 
 
 def verify(root=ROOT, recipe=RECIPE):
@@ -87,6 +161,12 @@ def verify(root=ROOT, recipe=RECIPE):
     for path in required_executables:
         if expected.get(path, {}).get("type") != "file" or expected[path]["mode"] != 0o555:
             raise RuntimeError("minimal-root executable is missing")
+    interpreter = elf_interpreter_payload(_read(root / "usr/bin/virtiofsd", 0o555,
+                                                128 * 1024 * 1024))
+    if interpreter is not None and (
+            expected.get(interpreter, {}).get("type") != "file"
+            or expected[interpreter]["mode"] != 0o555):
+        raise RuntimeError("minimal-root ELF interpreter is missing")
     if (manifest["recipe_sha256"] == RECIPE_SHA256
             and any(path in expected for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap"))):
         raise RuntimeError("new minimal root must not include namespace mapping helpers")
@@ -136,13 +216,14 @@ def main(arguments=None):
     if arguments != ["probe-virtiofsd"]:
         return 64
     try:
-        os.chroot(ROOT)
-        os.chdir("/")
-        os.execve("/usr/bin/virtiofsd", ["/usr/bin/virtiofsd", "--version"],
-                  {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
-    except OSError:
+        result = probe_virtiofsd(ROOT)
+    except (OSError, subprocess.SubprocessError):
         return 126
-    return 126
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    return result.returncode
 
 
 if __name__ == "__main__":

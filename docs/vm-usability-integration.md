@@ -1896,3 +1896,51 @@ change a profile's runtime pin.
 - Exact-candidate tests/reviews and hosted CI are recorded separately from
   owner-run Ariadne results. No KVM lifecycle or interactive acceptance is
   inferred from mocks.
+
+## Shared virtiofs runtime compatibility and repair
+
+The host's installed `virtiofsd` is an input to the existing shared isolated-root
+builder; Little Mester does not install, downgrade, freeze, or replace the host
+package. For the immediate correction, the builder accepts exactly
+`virtiofsd 1.13.2` and `virtiofsd 1.15.0`, after reviewed source/interface and
+confinement checks. This is a bounded compatibility decision, not a general
+policy of pinning every host dependency. Ticket #72 owns the deferred cross-cutting
+dependency-lifecycle review; prefer supported ranges and capability/behavior
+checks where justified, and evaluate the existing signed private-root path for
+dependencies that truly need precise control.
+
+The root inventory includes the source executable's exact ELF `PT_INTERP` path
+as well as its dynamic libraries. A staged daemon must pass the shared manifest
+verifier and execute its version probe inside that staged root before it can be
+published. Readiness uses the same root verifier and isolated probe; it never
+falls back to a host-side daemon lookup. The actual workspace argv explicitly
+sets `--inode-file-handles=never`, `--sandbox=namespace`,
+`--no-announce-submounts`, and `--cache=never`; the explicit inode-handle choice
+prevents virtiofsd 1.15.0's `prefer` default from adding a capability requirement
+or changing the file-handle security boundary. Default kill-on-violation
+seccomp and all existing identity, capability, process, socket, and readiness
+checks remain required. A version string or successful `--version` execution
+alone does not qualify namespace confinement or guest I/O behavior.
+
+Only explicit `./lab vm control update` may repair a missing or damaged shared
+root. It stages and executes the candidate before publication under the existing
+exclusive maintenance transaction; failed staging/validation preserves the
+currently published root. An interrupted repair is resumed only by the matching
+signed `./lab vm control update --recover` path. Ordinary startup reports the
+affected shared-root prerequisite and recommends control update; it does not
+repair. The operation preserves enrolled trust, profile runtime pins, disks,
+workspaces, and unrelated host infrastructure. No separate repair command or
+installer is introduced.
+
+Upstream source review for the immediate version pair: 1.13.2 uses the reviewed
+namespace sandbox, default `seccomp=kill`, and defaults inode file handles to
+`never`. 1.15.0 keeps those controls available but changes the inode-file-handle
+default to `prefer`, rechecks/drops supplementary groups after entering its user
+namespace, and uses `open_tree`/`move_mount` in its namespace mount setup. The
+explicit argv preserves the reviewed no-file-handles policy; the namespace
+setup changes still require actual isolated execution and integration tests.
+Upstream sources: [`v1.13.2/src/main.rs`](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.13.2/src/main.rs),
+[`v1.13.2/src/sandbox.rs`](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.13.2/src/sandbox.rs),
+[`v1.15.0/src/main.rs`](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.15.0/src/main.rs),
+[`v1.15.0/src/sandbox.rs`](https://gitlab.com/virtio-fs/virtiofsd/-/blob/v1.15.0/src/sandbox.rs),
+and the [1.15.0 release notes](https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.15.0).

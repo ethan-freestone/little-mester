@@ -382,7 +382,44 @@ def _safe_virtiofs_source(path: pathlib.Path, *, allow_symlink: bool = False) ->
     return resolved
 
 
-def _profile_virtiofs_dependencies(executable: pathlib.Path, resolver: pathlib.Path) -> list[pathlib.Path]:
+def _runtime_root_verifier():
+    verifier_path = pathlib.Path(__file__).resolve().parent.parent / "lib/vm/runtime-root.py"
+    spec = importlib.util.spec_from_file_location("installer_runtime_root", verifier_path)
+    if spec is None or spec.loader is None:
+        refuse("shared minimal-root verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _profile_virtiofs_elf_interpreter(executable: pathlib.Path) -> str | None:
+    real = _safe_virtiofs_source(executable)
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or info.st_size <= 0 or info.st_size > 128 * 1024 * 1024):
+            refuse("virtiofs executable changed while its ELF interpreter was read")
+        payload = bytearray()
+        while block := os.read(fd, min(1024 * 1024, info.st_size + 1 - len(payload))):
+            payload.extend(block)
+            if len(payload) > info.st_size:
+                refuse("virtiofs executable grew while its ELF interpreter was read")
+        if len(payload) != info.st_size:
+            refuse("virtiofs executable was truncated while its ELF interpreter was read")
+    finally:
+        os.close(fd)
+    try:
+        return _runtime_root_verifier().elf_interpreter_payload(bytes(payload))
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError("virtiofs ELF interpreter could not be verified") from error
+
+
+def _profile_virtiofs_dependencies(executable: pathlib.Path, resolver: pathlib.Path,
+                                  *, interpreter: str | None = None) -> list[pathlib.Path]:
+    if interpreter is None:
+        interpreter = _profile_virtiofs_elf_interpreter(executable)
     try:
         resolver = _safe_virtiofs_source(resolver)
         resolver_info = os.lstat(resolver)
@@ -403,9 +440,12 @@ def _profile_virtiofs_dependencies(executable: pathlib.Path, resolver: pathlib.P
     if result.returncode or len(result.stdout) > 65536 or len(result.stderr) > 4096:
         refuse("virtiofs dependency inspection failed")
     dependencies = set()
+    if interpreter is not None:
+        dependencies.add(pathlib.Path(interpreter))
     path_pattern = re.compile(rb"(?:[^=]*=>\s*)?(/[^\s()]+)\s+\(0x[0-9a-fA-F]+\)\s*$")
     for line in result.stdout.splitlines():
-        if b"linux-vdso" in line or b"statically linked" in line:
+        if (b"linux-vdso" in line or line.strip() in
+                (b"statically linked", b"not a dynamic executable")):
             continue
         if b"not found" in line:
             refuse("virtiofs has an unavailable dynamic dependency")
@@ -458,16 +498,147 @@ def _copy_profile_root_file(source: pathlib.Path, destination: pathlib.Path,
 
 
 def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> None:
-    verifier_path = pathlib.Path(__file__).resolve().parent.parent / "lib/vm/runtime-root.py"
-    spec = importlib.util.spec_from_file_location("installer_runtime_root", verifier_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _runtime_root_verifier()
     if recipe_sha256 != module.RECIPE_SHA256:
         refuse("minimal-root recipe pin differs from the shared verifier")
     module.verify(root, PROFILE_VIRTIOFS_ROOT_RECIPE)
 
 
-def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str) -> None:
+def _verify_profile_virtiofs_runtime(root: pathlib.Path, recipe_sha256: str) -> None:
+    _verify_profile_virtiofs_root(root, recipe_sha256)
+    verifier = _runtime_root_verifier()
+    try:
+        probe = verifier.probe_virtiofsd(root)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("shared virtiofs daemon isolated probe could not run") from error
+    if (probe.returncode
+            or probe.stdout.strip() not in verifier.REVIEWED_VIRTIOFSD_VERSIONS):
+        refuse("shared virtiofs daemon failed the reviewed isolated version/interface probe")
+
+
+def _virtiofs_root_transaction_path(root: pathlib.Path, transaction_id: str,
+                                   suffix: str) -> pathlib.Path:
+    return root.parent / f".virtiofs-root.{transaction_id}.{suffix}"
+
+
+def _validate_virtiofs_root_replacement_directory(path: pathlib.Path,
+                                                  parent: pathlib.Path) -> os.stat_result:
+    try:
+        info = os.lstat(path)
+        parent_info = os.lstat(parent)
+    except OSError as error:
+        raise RuntimeError("shared virtiofs root replacement identity is unavailable") from error
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o555
+            or info.st_dev != parent_info.st_dev):
+        refuse("shared virtiofs root has unexpected identity; preserving it")
+    return info
+
+
+def _fsync_virtiofs_root_parent(parent: pathlib.Path) -> None:
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _publish_profile_virtiofs_root(stage: pathlib.Path, root: pathlib.Path,
+                                   transaction_id: str, *, repair_existing: bool) -> pathlib.Path | None:
+    """Publish a prevalidated root and restore the previous tree on failure."""
+    parent = root.parent
+    backup = _virtiofs_root_transaction_path(root, transaction_id, "previous")
+    old_identity = None
+    root_exists = os.path.lexists(root)
+    backup_exists = os.path.lexists(backup)
+    if root_exists:
+        if not repair_existing:
+            refuse("shared virtiofs root already exists; only explicit control update may repair it")
+        old = _validate_virtiofs_root_replacement_directory(root, parent)
+        old_identity = (old.st_dev, old.st_ino)
+        if backup_exists:
+            refuse("shared virtiofs root recovery backup already exists; preserving both paths")
+    elif backup_exists:
+        if not repair_existing:
+            refuse("shared virtiofs root recovery backup is not authorized by control update")
+        old = _validate_virtiofs_root_replacement_directory(backup, parent)
+        old_identity = (old.st_dev, old.st_ino)
+
+    staged_identity = None
+    moved_old = False
+    try:
+        if root_exists:
+            os.rename(root, backup)
+            moved_old = True
+            _fsync_virtiofs_root_parent(parent)
+        staged = os.lstat(stage)
+        staged_identity = (staged.st_dev, staged.st_ino)
+        if os.path.lexists(root):
+            refuse("shared virtiofs root appeared during signed publication")
+        os.rename(stage, root)
+        _fsync_virtiofs_root_parent(parent)
+        _verify_profile_virtiofs_root(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    except BaseException as error:
+        try:
+            if os.path.lexists(root) and staged_identity is not None:
+                published = os.lstat(root)
+                if (published.st_dev, published.st_ino) != staged_identity:
+                    refuse("published shared virtiofs root changed; preserving it")
+                if os.path.lexists(stage):
+                    refuse("shared virtiofs transaction stage reappeared; preserving it")
+                os.rename(root, stage)
+            elif os.path.lexists(root) and (moved_old or backup_exists):
+                refuse("shared virtiofs root path is occupied during restoration")
+            if old_identity is not None and os.path.lexists(backup):
+                previous = _validate_virtiofs_root_replacement_directory(backup, parent)
+                if (previous.st_dev, previous.st_ino) != old_identity:
+                    refuse("shared virtiofs recovery backup changed; preserving it")
+                if os.path.lexists(root):
+                    refuse("shared virtiofs root path is occupied during restoration")
+                os.rename(backup, root)
+            elif moved_old and not os.path.lexists(root):
+                refuse("shared virtiofs recovery backup disappeared during restoration")
+            _fsync_virtiofs_root_parent(parent)
+        except BaseException as restore_error:
+            raise RuntimeError(
+                "shared virtiofs publication failed; preserving staged and recovery paths") from restore_error
+        raise error
+    return backup if os.path.lexists(backup) else None
+
+
+def _cleanup_profile_virtiofs_root_backup(transaction_id: str) -> bool:
+    backup = _virtiofs_root_transaction_path(PROFILE_VIRTIOFS_ROOT, transaction_id, "previous")
+    if not os.path.lexists(backup):
+        return True
+    try:
+        _verify_profile_virtiofs_root(backup, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        root_info = _validate_virtiofs_root_replacement_directory(
+            backup, PROFILE_VIRTIOFS_ROOT.parent)
+        for current, directories, files in os.walk(backup, followlinks=False):
+            for name in directories + files:
+                path = pathlib.Path(current) / name
+                info = os.lstat(path)
+                if (info.st_dev != root_info.st_dev or info.st_uid != 0 or info.st_gid != 0
+                        or stat.S_ISLNK(info.st_mode)
+                        or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+                                or (path == backup / "dev/null" and stat.S_ISCHR(info.st_mode)))):
+                    return False
+    except (OSError, RuntimeError, ValueError):
+        # A damaged prior root may contain state outside the known manifest.
+        # It is retained rather than recursively removed as an unverified tree.
+        return False
+    for current, directories, _files in os.walk(backup, topdown=False, followlinks=False):
+        for name in directories:
+            os.chmod(pathlib.Path(current) / name, 0o700, follow_symlinks=False)
+    os.chmod(backup, 0o700, follow_symlinks=False)
+    shutil.rmtree(backup)
+    _fsync_virtiofs_root_parent(backup.parent)
+    return True
+
+
+def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str,
+                                   repair_existing: bool = False) -> None:
     recipe = _profile_virtiofs_recipe(recipe_payload)
     root = pathlib.Path(recipe["root_directory"])
     if root != PROFILE_VIRTIOFS_ROOT:
@@ -476,9 +647,24 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
         refuse("minimal virtiofs root transaction identity is malformed")
     parent = root.parent
     ensure_dir(parent, group="root", mode=0o755)
-    if root.exists() or root.is_symlink():
-        _verify_profile_virtiofs_root(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
-        return
+    root_present = os.path.lexists(root)
+    backup = _virtiofs_root_transaction_path(root, transaction_id, "previous")
+    if root_present:
+        try:
+            _verify_profile_virtiofs_runtime(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            if not repair_existing:
+                raise RuntimeError(
+                    "shared virtiofs root is damaged; use ./lab vm control update "
+                    "to stage and validate a replacement") from error
+            _validate_virtiofs_root_replacement_directory(root, parent)
+            if os.path.lexists(backup):
+                refuse("shared virtiofs root and transaction backup are both present; preserving them")
+    elif os.path.lexists(backup):
+        if not repair_existing:
+            refuse("shared virtiofs root recovery backup is not authorized by control update")
+        _validate_virtiofs_root_replacement_directory(backup, parent)
 
     executable = None
     for candidate_text in recipe["daemon_candidates"]:
@@ -495,10 +681,13 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
             break
     if executable is None:
         refuse("no protected host virtiofsd executable is available")
+    interpreter = _profile_virtiofs_elf_interpreter(executable)
     resolver = pathlib.Path(recipe["dependency_resolver"])
-    dependencies = _profile_virtiofs_dependencies(executable, resolver)
+    dependencies = _profile_virtiofs_dependencies(
+        executable, resolver, interpreter=interpreter)
     dependencies = sorted(set(dependencies), key=str)
     stage = parent / f".virtiofs-root.{transaction_id}.tmp"
+    publication_attempted = False
     if stage.exists() or stage.is_symlink():
         stage_info = os.lstat(stage)
         if (not stat.S_ISDIR(stage_info.st_mode) or stat.S_ISLNK(stage_info.st_mode)
@@ -508,11 +697,7 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
             refuse("interrupted minimal virtiofs transaction stage has unsafe identity")
         os.chmod(stage, 0o700)
         shutil.rmtree(stage)
-        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
+        _fsync_virtiofs_root_parent(parent)
     os.mkdir(stage, 0o700)
     os.chown(stage, 0, 0)
     entries: dict[str, dict] = {}
@@ -580,26 +765,23 @@ def _install_profile_virtiofs_root(recipe_payload: bytes, *, transaction_id: str
         finally:
             os.close(fd)
         os.chmod(stage, 0o555)
-        _verify_profile_virtiofs_root(stage, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        _verify_profile_virtiofs_runtime(stage, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
         stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(stage_fd)
         finally:
             os.close(stage_fd)
-        os.rename(stage, root)
-        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
-        _verify_profile_virtiofs_root(root, PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+        publication_attempted = True
+        _publish_profile_virtiofs_root(
+            stage, root, transaction_id, repair_existing=repair_existing)
     except BaseException:
-        try:
-            if os.path.lexists(stage):
-                os.chmod(stage, 0o700)
-                shutil.rmtree(stage)
-        except OSError:
-            pass
+        if not publication_attempted:
+            try:
+                if os.path.lexists(stage):
+                    os.chmod(stage, 0o700)
+                    shutil.rmtree(stage)
+            except OSError:
+                pass
         raise
 
 
@@ -1606,6 +1788,10 @@ def install_profile_control(root: pathlib.Path, owner: str,
             _verify_profile_control_transaction(root, owner, payloads, targets,
                                                  bootstrap_state=body["bootstrap_state"],
                                                  layout=layout)
+            if (body["operation"] == "update"
+                    and not _cleanup_profile_virtiofs_root_backup(body["transaction_id"])):
+                print("Retained the prior shared virtiofs root because its contents did not verify.",
+                      file=sys.stderr)
             _control_remove_marker(marker)
             return
         _resume_profile_control_transaction(
@@ -1853,8 +2039,8 @@ def _validate_existing_profile_control_assets(
                         or current["mode"] != mode or current["size"] != len(payload)
                         or current["sha256"] != hashlib.sha256(payload).hexdigest()):
                     refuse("shared minimal-root bootstrap asset drifted; preserving it")
-            _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
-                                        PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+            _verify_profile_virtiofs_runtime(PROFILE_VIRTIOFS_ROOT,
+                                             PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
         for path in targets:
             if path in shared:
                 continue
@@ -1899,8 +2085,8 @@ def _validate_existing_profile_control_assets(
                 or current["mode"] != mode or current["size"] != len(payload)
                 or current["sha256"] != hashlib.sha256(payload).hexdigest()):
             refuse(f"installed signed control asset drifted; preserving it: {path}")
-    _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
-                                  PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    _verify_profile_virtiofs_runtime(PROFILE_VIRTIOFS_ROOT,
+                                    PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
 
 
 def _validate_profile_control_layout(layout: ProfileControlLayout) -> None:
@@ -3428,11 +3614,17 @@ def _resume_profile_control_transaction(root: pathlib.Path, owner: str,
         _publish_control_asset(target, candidate, targets[target][1], body["transaction_id"])
     _ensure_profile_control_directories()
     recipe = payloads["lib/vm/profile-virtiofs-root.json"]
-    _install_profile_virtiofs_root(recipe, transaction_id=body["transaction_id"])
+    _install_profile_virtiofs_root(
+        recipe, transaction_id=body["transaction_id"],
+        repair_existing=body["operation"] == "update")
     _verify_profile_control_transaction(root, owner, payloads, targets,
                                         bootstrap_state=bootstrap_state, layout=layout)
     journal = _control_write_journal_phase(journal_path, journal, "verified")
     journal = _control_write_journal_phase(journal_path, journal, "committed")
+    if (body["operation"] == "update"
+            and not _cleanup_profile_virtiofs_root_backup(body["transaction_id"])):
+        print("Retained the prior shared virtiofs root because its contents did not verify.",
+              file=sys.stderr)
     _control_remove_marker(marker)
     print("Installed the signed minimum named-profile control helper; no profile was started.")
 

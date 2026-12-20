@@ -197,82 +197,92 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                 workspace.verify_service_socket()
     def test_runtime_root_verification_does_not_require_owner_control_helper(self):
         verify = mock.Mock()
+        probe = mock.Mock()
         loader = mock.Mock()
         spec = SimpleNamespace(loader=loader)
         with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
                                 return_value=loader) as source_loader,
               mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
               mock.patch.object(workspace.importlib.util, "module_from_spec",
-                                return_value=SimpleNamespace(verify=verify)),
-              mock.patch.object(workspace.subprocess, "run") as run):
+                                return_value=SimpleNamespace(
+                                    verify=verify, probe_virtiofsd=probe))):
             for version in sorted(workspace.REVIEWED_VIRTIOFSD_VERSIONS):
                 with self.subTest(version=version):
-                    run.return_value = SimpleNamespace(returncode=0, stdout=version + "\n")
+                    probe.return_value = SimpleNamespace(
+                        returncode=0, stdout=version + "\n", stderr="")
                     workspace._verify_runtime_root()
-            self.assertEqual(source_loader.call_count, 1)
-            self.assertEqual(verify.call_count, 1)
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(source_loader.call_count,
+                             len(workspace.REVIEWED_VIRTIOFSD_VERSIONS))
+            self.assertEqual(verify.call_count, len(workspace.REVIEWED_VIRTIOFSD_VERSIONS))
+            self.assertEqual(probe.call_count, len(workspace.REVIEWED_VIRTIOFSD_VERSIONS))
             source_loader.assert_called_with(
                 "workspace_root_verifier", "/usr/lib/little-mester-vm/runtime-root.py")
-            argv = run.call_args.args[0]
-            self.assertEqual(argv, ["/usr/bin/python3", "-I",
-                                    "/usr/lib/little-mester-vm/runtime-root.py",
-                                    "probe-virtiofsd"])
-            self.assertEqual(run.call_args.kwargs["env"], {
-                "PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
-            self.assertNotEqual(argv[0], "/usr/bin/virtiofsd")
 
     def test_pinned_root_version_probe_never_depends_on_a_host_virtiofsd(self):
         loader = mock.Mock()
         spec = SimpleNamespace(loader=loader)
-        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
-                                 return_value=loader),
-              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
-              mock.patch.object(workspace.importlib.util, "module_from_spec",
-                                return_value=SimpleNamespace(verify=mock.Mock())),
-              mock.patch.object(workspace.subprocess, "run", return_value=SimpleNamespace(
-                  returncode=0, stdout="virtiofsd 1.13.2\n", stderr="")) as run):
-            workspace._verify_runtime_root()
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[0], "/usr/bin/python3")
-        self.assertNotIn("/usr/bin/virtiofsd", argv[:1])
-        self.assertEqual(argv[2:], ["/usr/lib/little-mester-vm/runtime-root.py",
-                                    "probe-virtiofsd"])
-        helper = (ROOT / "lib/vm/runtime-root.py").read_text()
-        self.assertIn('os.chroot(ROOT)', helper)
-        self.assertIn('os.execve("/usr/bin/virtiofsd"', helper)
-        self.assertNotIn('python3", "-I", "-c"', (ROOT / "lib/vm/system-vm-workspace.py").read_text())
-
-    def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
-        loader = mock.Mock()
-        spec = SimpleNamespace(loader=loader)
-        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
-                                return_value=loader),
-              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
-              mock.patch.object(workspace.importlib.util, "module_from_spec",
-                                return_value=SimpleNamespace(verify=mock.Mock())),
-              mock.patch.object(workspace.subprocess, "run") as run):
-            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.13.1\n"),
-                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.14.0\n"),
-                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.13.2\n")):
-                with self.subTest(result=result), self.assertRaisesRegex(
-                        workspace.Refused, "reviewed virtiofsd"):
-                    run.return_value = result
-                    workspace._verify_runtime_root()
-
-    def test_invalid_runtime_manifest_prevents_pinned_root_execution_probe(self):
-        loader = mock.Mock()
-        spec = SimpleNamespace(loader=loader)
+        probe = mock.Mock(return_value=SimpleNamespace(
+            returncode=0, stdout="virtiofsd 1.13.2\n", stderr=""))
         with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
                                  return_value=loader),
               mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
               mock.patch.object(workspace.importlib.util, "module_from_spec",
                                 return_value=SimpleNamespace(
-                                    verify=mock.Mock(side_effect=RuntimeError("bad root")))),
-              mock.patch.object(workspace.subprocess, "run") as run,
+                                    verify=mock.Mock(), probe_virtiofsd=probe))):
+            workspace._verify_runtime_root()
+        probe.assert_called_once_with()
+        helper = (ROOT / "lib/vm/runtime-root.py").read_text()
+        self.assertIn('os.chroot(root)', helper)
+        self.assertIn('["/usr/bin/virtiofsd", "--version"]', helper)
+        self.assertNotIn('python3", "-I", "-c"', (ROOT / "lib/vm/system-vm-workspace.py").read_text())
+
+    def test_runtime_root_probe_failures_recommend_explicit_control_update(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        probe = mock.Mock(side_effect=FileNotFoundError("loader unavailable"))
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(
+                                    verify=mock.Mock(), probe_virtiofsd=probe)),
+              self.assertRaisesRegex(
+                  workspace.Refused,
+                  "version probe could not run; run ./lab vm control update")):
+            workspace._verify_runtime_root()
+
+    def test_runtime_root_verification_refuses_unreviewed_or_failed_daemon_versions(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        probe = mock.Mock()
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(
+                                    verify=mock.Mock(), probe_virtiofsd=probe))):
+            for result in (SimpleNamespace(returncode=0, stdout="virtiofsd 1.13.1\n"),
+                           SimpleNamespace(returncode=0, stdout="virtiofsd 1.14.0\n"),
+                           SimpleNamespace(returncode=1, stdout="virtiofsd 1.13.2\n")):
+                with self.subTest(result=result), self.assertRaisesRegex(
+                        workspace.Refused, "reviewed virtiofsd"):
+                    probe.return_value = result
+                    workspace._verify_runtime_root()
+
+    def test_invalid_runtime_manifest_prevents_pinned_root_execution_probe(self):
+        loader = mock.Mock()
+        spec = SimpleNamespace(loader=loader)
+        probe = mock.Mock()
+        with (mock.patch.object(workspace.importlib.machinery, "SourceFileLoader",
+                                 return_value=loader),
+              mock.patch.object(workspace.importlib.util, "spec_from_loader", return_value=spec),
+              mock.patch.object(workspace.importlib.util, "module_from_spec",
+                                return_value=SimpleNamespace(
+                                    verify=mock.Mock(side_effect=RuntimeError("bad root")),
+                                    probe_virtiofsd=probe)),
               self.assertRaisesRegex(workspace.Refused, "bad root")):
             workspace._verify_runtime_root()
-        run.assert_not_called()
+        probe.assert_not_called()
 
     def test_listener_metadata_is_private_and_public_replacement_is_untouched(self):
         with tempfile.TemporaryDirectory() as raw:

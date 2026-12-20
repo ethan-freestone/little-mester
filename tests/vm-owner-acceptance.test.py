@@ -37,6 +37,22 @@ class TTYBuffer(io.StringIO):
 
 
 class OwnerAcceptanceTests(unittest.TestCase):
+    def test_blocked_install_report_emits_bounded_sanitized_reason(self):
+        output = io.StringIO()
+        data = {
+            "mode": "install", "candidate_sha": "a" * 40,
+            "evidence": {"report": "/run/private/report.json"},
+            "gates": {"candidate": "PASS", "install": "BLOCKED"},
+            "status": "BLOCKED",
+            "notes": ["fixed helper refused runtime installation\n"
+                      "Authorization: Bearer this-is-sensitive"],
+        }
+        with contextlib.redirect_stdout(output):
+            acceptance.print_report(data)
+        self.assertIn("install_failure_reason=fixed helper refused runtime installation",
+                      output.getvalue())
+        self.assertNotIn("this-is-sensitive", output.getvalue())
+
     def test_bounded_git_object_reader_stops_at_limit_plus_one(self):
         class TrackedOutput(io.BytesIO):
             def __init__(self, payload):

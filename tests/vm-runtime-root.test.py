@@ -6,6 +6,7 @@ import importlib.util
 import json
 import pathlib
 import stat
+import struct
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -16,14 +17,28 @@ verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
 
+def elf_with_interpreter(path="/lib64/ld-linux-x86-64.so.2"):
+    raw_path = path.encode("ascii") + b"\0"
+    offset = 120
+    payload = bytearray(offset + len(raw_path))
+    payload[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
+    struct.pack_into("<HHIQQQIHHHHHH", payload, 16,
+                     2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    struct.pack_into("<IIQQQQQQ", payload, 64,
+                     3, 0, offset, 0, 0, len(raw_path), len(raw_path), 1)
+    payload[offset:] = raw_path
+    return bytes(payload)
+
+
 class RuntimeRootTests(unittest.TestCase):
     def setUp(self):
         self.entries = [{"path": path, "type": "directory", "mode": 0o555}
-                        for path in ("/dev", "/etc", "/proc", "/run", "/tmp", "/usr",
-                                     "/usr/bin", "/workspace", "/run/profile")]
+                        for path in ("/dev", "/etc", "/lib64", "/proc", "/run", "/tmp",
+                                     "/usr", "/usr/bin", "/workspace", "/run/profile")]
         self.payloads = {verifier.RECIPE: (SOURCE / "lib/vm/profile-virtiofs-root.json").read_bytes()}
-        for path in ("/usr/bin/virtiofsd",):
-            payload = path.encode()
+        files = {"/usr/bin/virtiofsd": elf_with_interpreter(),
+                 "/lib64/ld-linux-x86-64.so.2": b"test loader bytes"}
+        for path, payload in files.items():
             self.payloads[verifier.ROOT / path[1:]] = payload
             self.entries.append({"path": path, "type": "file", "mode": 0o555,
                                  "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()})
@@ -85,15 +100,23 @@ class RuntimeRootTests(unittest.TestCase):
             self.verify()
 
     def test_pinned_virtiofsd_probe_chroots_then_execs_only_fixed_version_command(self):
+        result = __import__("subprocess").CompletedProcess(
+            ["/usr/bin/virtiofsd", "--version"], 0, "virtiofsd 1.13.2\n", "")
         with (mock.patch.object(verifier.os, "chroot") as chroot,
               mock.patch.object(verifier.os, "chdir") as chdir,
-              mock.patch.object(verifier.os, "execve", side_effect=OSError("exec failed")) as execve):
-            self.assertEqual(verifier.main(["probe-virtiofsd"]), 126)
+              mock.patch.object(verifier.subprocess, "run", return_value=result) as run):
+            observed = verifier.probe_virtiofsd(verifier.ROOT)
+            self.assertIs(observed, result)
+            preexec = run.call_args.kwargs["preexec_fn"]
+            preexec()
         chroot.assert_called_once_with(verifier.ROOT)
         chdir.assert_called_once_with("/")
-        execve.assert_called_once_with(
-            "/usr/bin/virtiofsd", ["/usr/bin/virtiofsd", "--version"],
-            {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/virtiofsd", "--version"])
+        self.assertEqual(run.call_args.kwargs["env"], {
+            "PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"})
+        with mock.patch.object(verifier, "probe_virtiofsd", return_value=result):
+            self.assertEqual(verifier.main(["probe-virtiofsd"]), 0)
         self.assertEqual(verifier.main(["probe-virtiofsd", "/tmp/other-root"]), 64)
 
     def test_default_install_builds_before_provision_and_workspace_imports_shared_api(self):

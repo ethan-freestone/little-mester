@@ -420,7 +420,13 @@
       "file_path": "ticket-071.json",
       "status": "draft",
       "area": "vm-profiles"
+    },
+    {
+      "number": 72,
+      "file_path": "ticket-072.json",
+      "status": "active",
+      "area": "infra"
     }
   ],
-  "updated_at": "2026-12-18T20:14:50.209Z"
+  "updated_at": "2026-12-20T00:25:08.264Z"
 }

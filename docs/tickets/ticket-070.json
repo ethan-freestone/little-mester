@@ -8,7 +8,7 @@
   "title": "Repository-first VM CLI, pinned profile dispatch, and safe settings UX",
   "objective": "Part of integration ticket #66 and shares a contract with #67. Provide a simple public ./lab vm interface while preserving the separation between source checkout, immutable installed runtime SHA and persistent profile. Also fix the observed installer bytecode defect and make ordinary supported OpenCode settings usable without weakening enforced policy. The shared design baseline is docs/vm-usability-integration.md; profile CLI dispatch uses the fixed helper and pinned runtime while preserving the singleton and global preparation compatibility paths. The fixed #20 singleton is transitional and mutually exclusive with profiles; the original feat/vm-approach development VM remains concurrent and untouched.",
   "created_at": "2026-11-23T23:21:29.454Z",
-  "updated_at": "2026-12-18T20:14:50.209Z",
+  "updated_at": "2026-12-20T00:25:08.256Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -82,7 +82,9 @@
       "Distribution matrix supersession: all earlier two-host Ubuntu/CachyOS-only test wording is incomplete; test all four required IDs—Ubuntu, Debian, Arch and CachyOS—with common control/runtime behavior and apt/pacman limited to prerequisites.",
       "Public bootstrap/recovery must use the authenticated release bootstrap artifact and administrator-enrolled trust source; prove repeat safety, exact transaction recovery, and noninteractive narrow owner helper authorization after bootstrap.",
       "Public profile verify/accept integration must resolve the protected profile record, recorded runtime SHA, and workspace; verify is read-only, accept requires explicit owner/CI lifecycle authorization, evidence is private and target-bound, and hosted qualification invokes the same public commands without counting CI as physical acceptance.",
-      "End-to-end exercise the public `./lab vm control update --recover` route with an actual retained matching marker/journal and production recovery transaction; wrapper coverage currently mocks the route boundary and production recovery is tested separately."
+      "End-to-end exercise the public `./lab vm control update --recover` route with an actual retained matching marker/journal and production recovery transaction; wrapper coverage currently mocks the route boundary and production recovery is tested separately.",
+      "Run the hosted VM unit/contract job through the public disposable bootstrap and real privileged scanner tests; no hosted rerun is authorized/performed in this iteration.",
+      "Ariadne owner/admin must complete authenticated bootstrap authorization, profile install/start/verify and explicit acceptance before owner-facing criterion promotion."
     ],
     "created": [
       "tests/vm-profile-cli.test.py",
@@ -106,7 +108,11 @@
       "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_lab_vm_routes_bootstrap_and_control_update_without_profile_or_sha_selectors — public bootstrap/control-update route grammar and dispatch contract.",
       "tests/vm-profile-control.test.py::HostedProfileTrustBoundaryTests.test_control_update_authenticates_root_installer_and_recovery_skips_owner_install — signed outer-artifact verification precedes candidate installer execution and recovery bypasses the ordinary marker-blocked owner install request.",
       "tests/vm-profile-control.test.py::SignedBootstrapArtifactTests.test_modified_root_installer_is_rejected_even_with_valid_inner_control_signature — rejects tampering of the root installer even when the nested control bundle signature is still valid.",
-      "tests/ci-kvm-system-unit.test.py::HostedSystemUnitTests.test_profile_control_install_stage_ends_after_its_own_checkpoint — enforces narrow CI stage attribution."
+      "tests/ci-kvm-system-unit.test.py::HostedSystemUnitTests.test_profile_control_install_stage_ends_after_its_own_checkpoint — enforces narrow CI stage attribution.",
+      "tests/ci-kvm-system-unit.test.py::HostedSystemUnitTests — exact-SHA, fixed-name-preflight and public-CLI bootstrap setup contract before hosted scanner/runtime tests.",
+      "tests/vm-owner-acceptance.test.py — install failure reason is bounded and sanitized before public reporting.",
+      "tests/vm-parent-safety-gate.test.py::ProcessScanTests — uses the exact public-bootstrap-installed protected runtime and preserves shared protected assets.",
+      "tests/vm-parent-safety-gate.test.py::PrivilegedPrerequisiteBranchTests.test_hosted_control_group_is_scoped_to_sudo_scanner_commands — tests the fresh-process group activation boundary used after public bootstrap."
     ],
     "cases": [
       "Owner reports install generated lib/vm/__pycache__/code-update-transaction.cpython-314.pyc inside the pinned SHA tree; immutable verification refused the tree. Owner manually removed the generated file and startup succeeded. This is a known defect to fix at source, not a supported workaround.",
@@ -153,7 +159,11 @@
       "2026-12-18 final local validation on candidate source HEAD 0a3518634f6787d30b86e4294b64155b4b721dfd: `./scripts/validate --serial` PASS on the uncommitted worktree (workers=1, approximately 254 s). Local validation only; no hosted KVM or physical-owner acceptance is inferred.",
       "2026-12-18 Sol final exact-worktree review: no blocking issues. Outer signature authenticates candidate programs before root execution; recovery reaches the production recovery path without the blocked ordinary runtime-install request. Reviewer noted recovery wrapper coverage is mocked and no single public-route end-to-end recovery test exists.",
       "Run #414 / Actions 50353504244 remains non-qualifying: candidate trust preflight blocked VM-profile/workspace qualification pending externally provisioned disposable CI trust. No hosted rerun or workflow dispatch occurred; availability of hosted secret/public-key/fingerprint remains unconfirmed. Ariadne authorization and physical acceptance remain outstanding.",
-      "Run #414's history-depth test issue is superseded locally: `OwnerAcceptanceTests.test_runtime_archive_is_exact_for_an_available_non_head_commit` now uses an isolated two-commit repository fixture, independent of CI checkout depth, and passed in final serial validation. This does not qualify the hosted workflow; no rerun occurred."
+      "Run #414's history-depth test issue is superseded locally: `OwnerAcceptanceTests.test_runtime_archive_is_exact_for_an_available_non_head_commit` now uses an isolated two-commit repository fixture, independent of CI checkout depth, and passed in final serial validation. This does not qualify the hosted workflow; no rerun occurred.",
+      "Run #419 / Actions 50436256406 attempt 1 failed the VM unit/contract scanner fixture because it attempted an ad-hoc /usr/local runtime install while the fixed /usr/libexec/little-mester-vm/profile-control helper was absent. The fixture now requires and verifies the exact candidate installed through the public VM bootstrap on an isolated hosted runner; no manual protected-file deletion is performed.",
+      "Ariadne remains uninspected and untested for this correction. Existing owner report only establishes a sudo -n password-required refusal at protected catalog lookup; it does not establish bootstrap/helper absence. No profile was recreated or started and no physical acceptance is claimed.",
+      "The scanner regression now verifies the exact public-bootstrap-installed candidate and routes only its privileged scanner sudo calls through `sg lm-vm-control`; the complete Python suite runs without elevated group activation. Local tests cover this command contract; the hosted privileged scanner remains unrerun.",
+      "2026-12-20 final local validation: ./scripts/validate --serial PASS on the complete uncommitted worktree based on source HEAD 3582061d95434849395acdff9fc1a7b2af05937f (workers=1, 227.629s); Bats, Python, Node/ticket-store, ShellCheck, Ruff/mypy and workflow validation groups passed. This is local evidence only. No hosted rerun/dispatch, real host virtiofsd execution/confinement, Ariadne exercise, or physical acceptance is claimed. The hosted scanner job, default-install diagnostic, and two protected-ancestry bootstrap outcomes remain unqualified pending owner authorization; Ariadne owner acceptance remains outstanding."
     ]
   },
   "models_used": [],

@@ -1,0 +1,55 @@
+{
+  "id": 72,
+  "file_path": "/home/mester/.local/share/opencode/worktree/9cac63/vm-profiles-clean-base/docs/tickets/ticket-072.json",
+  "number": 72,
+  "area": "infra",
+  "type": "spike",
+  "status": "active",
+  "title": "Define lifecycle policy for host and runtime dependencies",
+  "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
+  "created_at": "2026-12-19T22:47:23.589Z",
+  "updated_at": "2026-12-20T00:25:08.264Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Inventory declared host prerequisites and embedded/runtime dependencies, their consumers, current version or capability assumptions, package sources, and failure behavior.",
+      "status": "pending"
+    },
+    {
+      "id": "A2",
+      "text": "Define evidence-based criteria for choosing a supported version range, a capability/behavior contract, or a deliberately precise version requirement; include security review and compatibility qualification expectations.",
+      "status": "pending"
+    },
+    {
+      "id": "A3",
+      "text": "Evaluate whether existing shared isolated-runtime construction, signing, verification, update, and recovery can support dependencies needing precise control without a parallel installer or custom distribution; record a decision and deferred implementation scope.",
+      "status": "pending"
+    },
+    {
+      "id": "A4",
+      "text": "Do not require users to downgrade or freeze host packages; document supported upgrade behavior, clear refusal diagnostics, and owner/host qualification boundaries.",
+      "status": "pending"
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Inventory-review check that every declared host prerequisite has a documented consumer and a justified capability, behavior, or version contract.",
+      "For each approved dependency contract, add focused tests for supported behavior and fail-closed handling of unsupported capabilities/versions; keep physical-host acceptance separate.",
+      "If private runtime delivery is selected, test provenance, isolated execution, transactional publication/update/recovery, and preservation of host packages and dependent persistent state.",
+      "Complete inventory of all declared host and embedded/runtime dependencies and their compatibility assumptions; current work covers only the immediate virtiofsd pair.",
+      "Qualify supported daemon behavior and confinement on actual 1.13.2/1.15.0 hosts; local execution remains unavailable.",
+      "Document a tested decision on broader private-runtime lifecycle support after the dependency inventory; do not create a parallel installer."
+    ],
+    "created": [
+      "docs/DECISIONS.md C.9 and docs/vm-usability-integration.md — immediate virtiofs compatibility decision, host-package preservation policy, shared signed isolated-root reuse and qualification boundaries.",
+      "tests/vm-runtime-root.test.py::RuntimeRootTests and tests/vm-system-workspace.test.py — immediate two-version contract and isolated-probe behavior."
+    ],
+    "cases": [
+      "2026-12-19 decision C.9 accepts only virtiofsd 1.13.2 and 1.15.0 for this correction, explicitly preserves host packages, prefers justified ranges/capability checks elsewhere, and reuses the existing signed shared-root construction/probe/publication/recovery path. This is a bounded immediate decision, not completion of the cross-cutting inventory or runtime lifecycle policy.",
+      "Actual host daemon execution/confinement and physical-host acceptance are still unqualified; retain the deferred scope and do not promote broad policy criteria from source review alone.",
+      "Owner-reported Ariadne virtiofsd 1.15.0/missing-loader symptom motivates the immediate reviewed compatibility pair, but host/package/root state was not independently verified and no physical acceptance is claimed.",
+      "2026-12-20 final local validation: ./scripts/validate --serial PASS on the complete uncommitted worktree based on source HEAD 3582061d95434849395acdff9fc1a7b2af05937f (workers=1, 227.629s); Bats, Python, Node/ticket-store, ShellCheck, Ruff/mypy and workflow validation groups passed. This is local evidence only. No hosted rerun/dispatch, real host virtiofsd execution/confinement, Ariadne exercise, or physical acceptance is claimed. This validates only the implementation/tests in this worktree, not the deferred full dependency inventory, actual daemon behavior/confinement, or broader runtime lifecycle criteria."
+    ]
+  },
+  "models_used": []
+}

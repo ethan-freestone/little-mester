@@ -556,13 +556,16 @@ assert 'concurrency:' not in job and 'concurrency:' not in production_job and 'c
 assert 'Prove final identity-safe cleanup' not in production_job
 assert 'tests/ci-kvm-profile.py' not in production_job
 assert 'tests/ci-kvm-profile.py' in profile_job
-assert 'Require authenticated profile-control trust before host setup' in workspace_job
-assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in workspace_job
-assert workspace_job.index('--trust-preflight') < workspace_job.index('ci-kvm-host-dependencies.sh update')
-assert 'Require authenticated profile-control trust before host setup' in profile_job
-assert 'python3 tests/ci-kvm-profile.py --trust-preflight' in profile_job
-assert profile_job.index('--trust-preflight') < profile_job.index('Apply GitHub-documented KVM udev permissions')
-assert 'Run named-profile qualification after authenticated trust preflight' in profile_job
+assert 'bootstrap_profile_control(sha)' in singleton_harness_text
+assert 'Install production host dependencies' in workspace_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' not in workspace_job
+assert 'Run named-profile qualification with disposable host-local development trust' in profile_job
+assert 'python3 tests/ci-kvm-profile.py --trust-preflight' not in profile_job
+assert profile_job.index('Install disposable-VM host dependencies') < profile_job.index(
+    'Run named-profile qualification with disposable host-local development trust')
+assert 'Bootstrap exact disposable profile runtime for privileged scanner tests' in vm_unit_job
+assert 'python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control' in vm_unit_job
+assert 'run: scripts/validate python-tests' in vm_unit_job
 assert 'Require named profile stopped' in profile_job
 assert 'tests/ci-kvm-profile.py --cleanup' in profile_job
 assert 'tests/ci-kvm-system-unit.py' not in profile_job
@@ -571,11 +574,11 @@ assert 'bash tests/ci-kvm-host-dependencies.sh update' in profile_job
 assert 'bash tests/ci-kvm-host-dependencies.sh install' in profile_job
 assert "steps.host_dependencies.outcome == 'success'" in profile_job
 assert 'tools/vm-owner-acceptance' in singleton_harness_text
-assert 'PROFILE_BOOTSTRAP.load_ci_trust' in profile_harness_text
-assert 'PROFILE_BOOTSTRAP.bootstrap_profile_control' in profile_harness_text
-assert 'externally-provisioned-disposable-test-key' in profile_harness_text
+assert 'PROFILE_BOOTSTRAP._validate_commit(REPO) == sha' in profile_harness_text
+assert 'run_public_cli_approved(' in profile_harness_text
+assert 'required_confirmation="bootstrap"' in profile_harness_text
 assert 'create_test_signed_bundle' not in profile_harness_text
-assert 'hosted_trust_block_reason' not in profile_harness_text
+assert 'load_ci_trust' not in profile_harness_text
 assert 'SINGLETON_CI.install_pinned_candidate(' not in profile_harness_text
 assert 'profile_host_enrollment=PASS installer=production-vm-system-install' in profile_harness_text
 assert 'profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")' in lab_text

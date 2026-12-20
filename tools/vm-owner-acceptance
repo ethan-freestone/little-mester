@@ -38,6 +38,12 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENTRY = pathlib.Path(__file__).resolve()
+_STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
+    "owner_acceptance_stage_reporting", ROOT / "lib/vm/vm-stage-reporting.py")
+if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
+    raise RuntimeError("shared stage-reporting sanitizer is unavailable")
+STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
+_STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
 FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 PYTHON = "/usr/bin/python3"
 GIT = "/usr/bin/git"
@@ -3201,6 +3207,11 @@ def print_report(data: dict) -> None:
     print(f"Report: {data['evidence']['report']}")
     for name, status in data["gates"].items():
         print(f"{name}: {status}")
+    if (data["mode"] == "install" and data["status"] != "PASS"
+            and isinstance(data.get("notes"), list) and data["notes"]):
+        reason = STAGE_REPORTING.sanitize_output(str(data["notes"][-1]), limit=512)
+        if reason:
+            print("install_failure_reason=" + reason)
     if data["mode"] in ("system_vm_verify", "system_vm_accept",
                          "system_vm_workspace_accept"):
         diagnostic = data.get("evidence", {}).get("failure_diagnostic")
