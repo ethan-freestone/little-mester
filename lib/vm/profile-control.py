@@ -446,7 +446,7 @@ def _provision(instance, *, expected_manifest_sha256: str,
             or not isinstance(expected_manifest_sha256, str)
             or re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None):
         raise Refused("profile provisioner context has no validated runtime identity")
-    sha_fd = _take_sha_lock(instance.runtime_sha, exclusive=False, create=False)
+    sha_fd = _take_sha_lock(instance.runtime_sha, exclusive=False, create=True)
     try:
         manifest_sha256 = _runtime_manifest(instance.runtime_sha)
         if manifest_sha256 != expected_manifest_sha256:
@@ -478,7 +478,7 @@ def _system_vm_lease(instance, mapping: dict):
             or not isinstance(runtime.get("manifest_sha256"), str)):
         raise Refused("profile lifecycle implementation has no matching recorded runtime identity")
     runtime_sha = runtime["sha"]
-    lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+    lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=True)
     try:
         manifest_sha256 = _runtime_manifest(runtime_sha)
         if manifest_sha256 != runtime["manifest_sha256"]:
@@ -856,6 +856,7 @@ def _ensure_control_lock_root() -> None:
 
 
 def _take_sha_lock(runtime_sha: str, *, exclusive: bool, create: bool = True) -> int:
+    """Lease a SHA lock, recreating volatile state only for mutating/runtime use."""
     if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
         raise Refused("runtime SHA lock selector is malformed")
     return _take_control_lock(
@@ -1726,6 +1727,8 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
             reference_state = ("unknown/incomplete" if catalog_state != "verified"
                                else "referenced" if profiles else "unused")
             try:
+                # Inventory is read-only; a lock absent after reboot remains
+                # unknown here rather than being repaired by observation.
                 sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
             except Refused as error:
                 liveness = "busy" if "busy" in str(error) else "unknown"
@@ -1893,6 +1896,8 @@ def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
                 continue
             row: dict[str, Any]
             try:
+                # The confirmed candidate set already proved this lock exists;
+                # never create coordination state during prune revalidation.
                 sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
             except Refused:
                 continue
@@ -3183,7 +3188,7 @@ def _service_workspace(name: str) -> None:
         code_fd = _take_code_lock()
         _core_mapping, mapping, instance = _load_profile(name)
         _require_recorded_workspace_account(mapping)
-        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
             raise Refused("pinned profile workspace runtime changed before start")
         if mapping["workspace"] is None:
@@ -3494,7 +3499,7 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
         operation_fd = _take_profile_operation_lock(name)
         sha_lock_fd = None
         try:
-            sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+            sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=True)
             runtime_manifest = _runtime_manifest(runtime_sha)
             core = _core()
             try:
@@ -3536,7 +3541,7 @@ def _install_profile_locked(name: str, runtime_sha: str, caller_uid: int) -> Non
     sha_lock_fd = None
     try:
         assert install_lock_fd is not None
-        sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=False)
+        sha_lock_fd = _take_sha_lock(runtime_sha, exclusive=False, create=True)
         runtime_manifest = _runtime_manifest(runtime_sha)
         _install_profile_new(name, runtime_sha, caller_uid, port,
                              runtime_manifest, install_lock_fd)
@@ -3685,7 +3690,9 @@ def _install_profile_new_with_provisioner(
 
 def _load_profile(name: str, *, owner_uid: int | None = None,
                   verify_runtime: bool = True, require_ready: bool = True,
-                  allow_blank_account_marker: bool = False):
+                  allow_blank_account_marker: bool = False,
+                  create_runtime_lock: bool = True):
+    """Resolve and optionally verify a pinned runtime; read-only callers never repair /run."""
     core = _core()
     mapping, instance = core.load_mapping(
         name, expected_owner_uid=owner_uid, require_ready=require_ready)
@@ -3699,7 +3706,8 @@ def _load_profile(name: str, *, owner_uid: int | None = None,
             or mapping["base"]["manifest_sha256"] != expected_base_manifest):
         raise Refused("profile mapping does not identify the fixed approved-base manifest")
     if verify_runtime:
-        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False,
+                                create=create_runtime_lock)
         try:
             manifest = _runtime_manifest(mapping["runtime"]["sha"])
             if manifest != mapping["runtime"]["manifest_sha256"]:
@@ -4067,7 +4075,7 @@ def _service_qemu(name: str) -> None:
     try:
         code_lock_fd = _take_code_lock()
         _core, mapping, instance = _load_profile(name, verify_runtime=False)
-        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         manifest = _runtime_manifest(mapping["runtime"]["sha"])
         if manifest != mapping["runtime"]["manifest_sha256"]:
             raise Refused("pinned profile runtime no longer matches its installed manifest")
@@ -4401,7 +4409,7 @@ def _service_metrics(name: str) -> None:
     try:
         code_lock_fd = _take_code_lock()
         _core, mapping, instance = _load_profile(name, verify_runtime=False)
-        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
             raise Refused("pinned profile runtime no longer matches its installed manifest")
         _verify_unit_bytes(instance.metrics_unit, _expected_unit_text(instance, role="metrics"))
@@ -4667,7 +4675,7 @@ def _service_proxy(name: str) -> None:
     try:
         code_lock_fd = _take_code_lock()
         _core_mapping, mapping, instance = _load_profile(name, verify_runtime=False)
-        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
+        sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         if _runtime_manifest(mapping["runtime"]["sha"]) != mapping["runtime"]["manifest_sha256"]:
             raise Refused("pinned profile runtime no longer matches its installed manifest")
         _verify_unit_bytes(instance.proxy_unit, _expected_unit_text(instance, role="proxy"))
@@ -5004,7 +5012,8 @@ def _profile_verification_unit(unit: str, *, expected_dropins: set[str]) -> dict
 def _verify_profile_readonly(name: str, caller_uid: int) -> dict[str, Any]:
     """Verify one selected installed profile without starting or repairing it."""
     core, mapping, instance = _load_profile(
-        name, owner_uid=caller_uid, verify_runtime=True, require_ready=True)
+        name, owner_uid=caller_uid, verify_runtime=True, require_ready=True,
+        create_runtime_lock=False)
     sha_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=False)
     try:
         runtime_manifest = _runtime_manifest(mapping["runtime"]["sha"])

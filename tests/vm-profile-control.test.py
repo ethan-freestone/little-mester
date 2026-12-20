@@ -790,7 +790,7 @@ class RuntimeInventoryTests(unittest.TestCase):
             def take_sha_lock(runtime_sha, *, exclusive, create):
                 self.assertEqual(runtime_sha, sha)
                 self.assertFalse(exclusive)
-                self.assertFalse(create)
+                self.assertTrue(create)
                 fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
                 lock_fds.append(fd)
                 return fd
@@ -3543,7 +3543,7 @@ server.close()
               self.assertRaisesRegex(CONTROL.Refused, "profile QEMU assets are inaccessible")):
             CONTROL._service_qemu("dev")
         take_lock.assert_called_once_with()
-        take_sha.assert_called_once_with(runtime_sha, exclusive=False, create=False)
+        take_sha.assert_called_once_with(runtime_sha, exclusive=False, create=True)
         provision_context.assert_called_once_with(
             instance, expected_manifest_sha256="b" * 64,
             base_sha256=CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
@@ -6680,7 +6680,7 @@ class FixedOverlayInspectorTests(unittest.TestCase):
             output = io.StringIO()
             with (
                 mock.patch.object(CONTROL, "_load_profile",
-                                  return_value=(core, mapping, instance)),
+                                  return_value=(core, mapping, instance)) as load_profile,
                 mock.patch.object(CONTROL, "_take_sha_lock", side_effect=open_sha_lock),
                 mock.patch.object(CONTROL, "_runtime_manifest", return_value="b" * 64),
                 mock.patch.object(CONTROL, "_verify_profile_virtiofs_root"),
@@ -6705,6 +6705,10 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 self.assertEqual(verified_artifacts,
                                  [spec["key"] for spec in generated_specs] * 2)
                 self.assertEqual(inspected_modes, [os.O_RDONLY, os.O_RDONLY])
+                self.assertEqual(load_profile.call_count, 2)
+                self.assertTrue(all(
+                    call.kwargs.get("create_runtime_lock") is False
+                    for call in load_profile.call_args_list))
             self.assertEqual(disk_record["allocated_bytes"], initial_allocation,
                              "verification must preserve install-time allocation evidence")
             self.assertGreater(grown_info.st_blocks * 512, disk_record["allocated_bytes"])
@@ -6943,8 +6947,12 @@ class ProfileProvisionerContextTests(unittest.TestCase):
         instance = SimpleNamespace(kind="profile", runtime_sha=sha)
         with real_sha_lock_fixture(self.root, sha) as lock_root, \
                 self.runtime_patches(runtime, real_sha_lock_root=lock_root):
+            lock_path = lock_root / f"sha-{sha}.lock"
+            initial_lock_identity = (lock_path.stat().st_dev, lock_path.stat().st_ino)
             with CONTROL._provision(instance, expected_manifest_sha256=manifest_sha) as provision:
                 self.assertEqual(provision.TEST_RUNTIME, "locked")
+                self.assertEqual((lock_path.stat().st_dev, lock_path.stat().st_ino),
+                                 initial_lock_identity)
                 with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
                     CONTROL._take_sha_lock(sha, exclusive=True, create=False)
 
@@ -6961,6 +6969,99 @@ class ProfileProvisionerContextTests(unittest.TestCase):
                     raise RuntimeError("transaction body failed")
             exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
             os.close(exclusive_fd)
+
+    def test_missing_sha_lock_creation_refuses_unsafe_existing_symlink(self):
+        if os.geteuid() != 0:
+            self.skipTest("real SHA coordination lock metadata checks require root")
+        sha = "7" * 40
+        with tempfile.TemporaryDirectory(prefix="unsafe-sha-lock-") as temporary:
+            directory = pathlib.Path(temporary)
+            target = directory / "target"
+            target.write_bytes(b"preserve target")
+            with real_sha_lock_fixture(directory, sha) as lock_root, \
+                    mock.patch.object(CONTROL, "_check_protected_ancestry"):
+                lock_path = lock_root / f"sha-{sha}.lock"
+                lock_path.unlink()
+                lock_path.symlink_to(target)
+                with self.assertRaisesRegex(CONTROL.Refused, "lock is unavailable"):
+                    CONTROL._take_sha_lock(sha, exclusive=False, create=True)
+                self.assertTrue(lock_path.is_symlink())
+                self.assertEqual(target.read_bytes(), b"preserve target")
+
+    def test_existing_profile_runtime_recreates_volatile_sha_lock_after_each_reboot(self):
+        if os.geteuid() != 0:
+            self.skipTest("real SHA coordination lock lifecycle requires root")
+        sha = "8" * 40
+        source = self.provision_source("persistent-existing-runtime")
+        runtime, manifest_sha = self.write_runtime(sha, source)
+        runtime_info = runtime.stat()
+        manifest_bytes = (runtime / "manifest.json").read_bytes()
+        base_sha = next(iter(CONTROL.PROFILE_BASE_MANIFESTS))
+        mapping = {
+            "name": "ariadne-test-1", "owner_uid": 1000, "state": "ready",
+            "runtime": {"sha": sha, "manifest_sha256": manifest_sha},
+            "base": {"source_sha256": base_sha,
+                     "manifest_sha256": CONTROL.PROFILE_BASE_MANIFESTS[base_sha]},
+            "workspace": {"path": "/workspace/preserved", "device": 17, "inode": 23},
+            "provisioning": {"artifacts": {"disk": {"inode": 41}}},
+        }
+        mapping_before = json.loads(json.dumps(mapping))
+        instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+        core = SimpleNamespace(load_mapping=mock.Mock(return_value=(mapping, instance)))
+        lifecycle = object()
+
+        with real_sha_lock_fixture(self.root, sha) as lock_root, \
+                self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+                mock.patch.object(CONTROL, "_core", return_value=core), \
+                mock.patch.object(CONTROL, "_verify_profile_accounts"), \
+                mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle):
+            lock_path = lock_root / f"sha-{sha}.lock"
+
+            def ensure_lock_root():
+                if not lock_root.exists():
+                    lock_root.mkdir(mode=0o755)
+                    os.chown(lock_root, 0, 0)
+                    os.chmod(lock_root, 0o755)
+
+            CONTROL._ensure_control_lock_root.side_effect = ensure_lock_root
+
+            # Verification is intentionally read-only: it refuses the cleared
+            # volatile state rather than recreating a coordination object.
+            lock_path.unlink()
+            lock_root.rmdir()
+            with self.assertRaises(CONTROL.Refused):
+                CONTROL._load_profile(
+                    "ariadne-test-1", owner_uid=1000, create_runtime_lock=False)
+            self.assertFalse(lock_root.exists())
+
+            # Each pass models a boot with /run cleared, then exercises the
+            # normal installed-profile runtime resolution and runtime leases.
+            for reboot in range(2):
+                if reboot:
+                    lock_path.unlink()
+                    lock_root.rmdir()
+                loaded_core, loaded_mapping, loaded_instance = CONTROL._load_profile(
+                    "ariadne-test-1", owner_uid=1000)
+                self.assertIs(loaded_core, core)
+                self.assertIs(loaded_mapping, mapping)
+                self.assertIs(loaded_instance, instance)
+                with CONTROL._system_vm_lease(instance, mapping) as selected:
+                    self.assertIs(selected, lifecycle)
+                    with self.assertRaisesRegex(CONTROL.Refused, "lock is busy"):
+                        CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+                with CONTROL._provision(
+                        instance, expected_manifest_sha256=manifest_sha) as provision:
+                    self.assertEqual(provision.TEST_RUNTIME, "persistent-existing-runtime")
+                info = lock_path.stat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                                 (0, 0, 0o644))
+                self.assertEqual((info.st_nlink, info.st_size), (1, 0))
+                exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
+                os.close(exclusive_fd)
+                self.assertEqual(mapping, mapping_before)
+                self.assertEqual((runtime.stat().st_dev, runtime.stat().st_ino),
+                                 (runtime_info.st_dev, runtime_info.st_ino))
+                self.assertEqual((runtime / "manifest.json").read_bytes(), manifest_bytes)
 
     def test_real_sha_lease_is_released_when_selected_provisioner_load_fails(self):
         sha = "5" * 40
