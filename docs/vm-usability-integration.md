@@ -1932,6 +1932,16 @@ repair. The operation preserves enrolled trust, profile runtime pins, disks,
 workspaces, and unrelated host infrastructure. No separate repair command or
 installer is introduced.
 
+The shared-root control update does not replace the workspace policy embedded in
+an existing immutable profile runtime. A profile pinned to `3582061` still has
+the 1.13.2-only version allowlist and will reject a 1.15.0 daemon even after the
+shared root is repaired. Where 1.15.0 is present, use a separately reviewed and
+owner-authorized `./lab vm --profile NAME --sha SHA update` on the stopped
+profile to move it to a runtime whose workspace policy explicitly supports
+1.15.0; this changes the runtime pin but preserves the profile's disk and
+workspace. Do not describe control update alone as restoring startup for an
+older pinned runtime.
+
 Upstream source review for the immediate version pair: 1.13.2 uses the reviewed
 namespace sandbox, default `seccomp=kill`, and defaults inode file handles to
 `never`. 1.15.0 keeps those controls available but changes the inode-file-handle

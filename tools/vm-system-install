@@ -219,6 +219,11 @@ PROFILE_CONTROL_TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 PROFILE_CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
+# The prior source revision (3582061) shipped this exact shared verifier. It
+# was not covered by the schema-1 control manifest, so allow only this known
+# predecessor during the one-time authenticated upgrade.
+PREVIOUS_RUNTIME_ROOT_SHA256 = (
+    "090160af072be7a583293c41242024405e7c5169e367463ee8beafee826dcf83")
 PROFILE_CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 PROFILE_CONTROL_API = 3
 _SYSTEM_ACCEPTANCE_MODULE = None
@@ -2067,6 +2072,14 @@ def _validate_existing_profile_control_assets(
         if path == PROFILE_CONTROL_HELPER or path == PROFILE_CONTROL_MANIFEST:
             continue
         current = _control_target_state(path)
+        if (path == pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
+                and current is not None and current["uid"] == 0 and current["gid"] == 0
+                and current["mode"] == mode
+                and current["sha256"] == PREVIOUS_RUNTIME_ROOT_SHA256):
+            # The schema-1 manifest did not bind this additive shared verifier.
+            # Its exact bytes are nevertheless the authenticated predecessor
+            # from the candidate's parent revision, so permit only this digest.
+            continue
         if (path == pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py") and current is None
                 and not re.search(rb"(?m)^SHARED_RUNTIME_ROOT_API\s*=",
                                   PROFILE_CONTROL_HELPER.read_bytes())):
@@ -2085,8 +2098,10 @@ def _validate_existing_profile_control_assets(
                 or current["mode"] != mode or current["size"] != len(payload)
                 or current["sha256"] != hashlib.sha256(payload).hexdigest()):
             refuse(f"installed signed control asset drifted; preserving it: {path}")
-    _verify_profile_virtiofs_runtime(PROFILE_VIRTIOFS_ROOT,
-                                    PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
+    # Do not require the existing root to verify before an explicit signed
+    # update: repair is specifically authorized to replace a damaged/missing
+    # root. _install_profile_virtiofs_root verifies a healthy root or stages,
+    # verifies, and transactionally publishes its replacement under the marker.
 
 
 def _validate_profile_control_layout(layout: ProfileControlLayout) -> None:

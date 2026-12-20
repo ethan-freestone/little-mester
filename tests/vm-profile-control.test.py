@@ -8924,6 +8924,33 @@ class SignedBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "drifted"):
                 INSTALLER._validate_existing_profile_control_assets(targets)
 
+    def test_existing_update_accepts_only_exact_prior_verifier_and_does_not_preflight_root(self):
+        path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
+        targets = {path: (self.payloads["lib/vm/runtime-root.py"], 0o644)}
+        previous = {"uid": 0, "gid": 0, "mode": 0o644, "size": 123,
+                    "sha256": INSTALLER.PREVIOUS_RUNTIME_ROOT_SHA256}
+        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
+              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
+              mock.patch.object(INSTALLER, "_control_target_state", return_value=previous),
+              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime") as verify):
+            # A damaged/missing shared root must reach the authorized transaction;
+            # the exact parent-commit verifier is the only legacy replacement allowed.
+            INSTALLER._validate_existing_profile_control_assets(targets)
+            verify.assert_not_called()
+            previous["sha256"] = "0" * 64
+            with self.assertRaisesRegex(RuntimeError, "drifted"):
+                INSTALLER._validate_existing_profile_control_assets(targets)
+            verify.assert_not_called()
+
+    def test_previous_shared_verifier_allowlist_matches_exact_parent_blob(self):
+        previous = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "show",
+             "3582061d95434849395acdff9fc1a7b2af05937f:lib/vm/runtime-root.py"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True)
+        self.assertEqual(hashlib.sha256(previous.stdout).hexdigest(),
+                         INSTALLER.PREVIOUS_RUNTIME_ROOT_SHA256)
+
     def test_missing_signed_control_core_is_additive_but_existing_drift_refuses(self):
         path = INSTALLER.PROFILE_CONTROL_CORE
         targets = {path: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}

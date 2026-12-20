@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pure policy and argv regressions for the fixed system VM workspace export."""
 
+import ast
 import contextlib
 import errno
 import fcntl
@@ -195,6 +196,24 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                 stack.enter_context(patcher)
             with self.assertRaisesRegex(workspace.Refused, "unsafe access metadata"):
                 workspace.verify_service_socket()
+
+    def test_3582061_profile_pin_does_not_inherit_shared_115_allowlist(self):
+        pinned_source = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "show",
+             "3582061d95434849395acdff9fc1a7b2af05937f:lib/vm/system-vm-workspace.py"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True, text=True).stdout
+        tree = ast.parse(pinned_source)
+        assignment = next(
+            node for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name)
+                    and target.id == "REVIEWED_VIRTIOFSD_VERSIONS"
+                    for target in node.targets))
+        pinned_versions = set(ast.literal_eval(assignment.value.args[0]))
+        self.assertEqual(pinned_versions, {"virtiofsd 1.13.2"})
+        self.assertIn("virtiofsd 1.15.0", workspace.REVIEWED_VIRTIOFSD_VERSIONS)
+
     def test_runtime_root_verification_does_not_require_owner_control_helper(self):
         verify = mock.Mock()
         probe = mock.Mock()

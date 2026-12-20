@@ -18,12 +18,12 @@ root-only staging. This runbook is guidance, not recovery or acceptance evidence
   noninteractive helper authorization failed at that point. It does **not**
   establish whether bootstrap is absent, whether group membership is stale, or
   whether other prerequisites are missing.
-- The owner also reports that a later profile startup refused with `pinned
-  runtime requires the reviewed virtiofsd 1.13.2 loader and interface`, and
-  reports host virtiofsd `1.15.0` with a missing loader. Neither the host version
-  nor the shared-root contents were independently inspected. Treat this as a
-  diagnostic lead, not proof that the root is damaged or that an update is safe;
-  the administrator must first inspect transaction state as described below.
+- Physical-host diagnostics directly established the profile refusal
+  `pinned runtime requires the reviewed virtiofsd 1.13.2 loader and interface`,
+  host virtiofsd `1.15.0`, and the missing-loader symptom. These establish the
+  original compatibility failure, not that a control update is transactionally
+  safe or that this correction is effective. The administrator must first
+  inspect transaction state as described below.
 - No profile install/start or profile acceptance is evidenced on Ariadne.
 - The last observed transaction phase and exact failure are unverified. Do not
   delete a marker/journal, replace trust, unbootstrap, or retry ordinary bootstrap
@@ -156,19 +156,33 @@ there is no interrupted transaction, use the existing explicit transaction:
 Review and approve the exact displayed candidate SHA. The update stages the
 shared root, validates its inventory, and executes the daemon's version probe
 inside that isolated root before publication. If validation fails, the current
-published root is retained. It does not change the profile's pinned runtime SHA,
-disk, workspace assignment, trust, or the original `feat/vm-approach` VM. If the
-operation is interrupted, stop and preserve the marker, journal, and staging;
-after administrator verification of the matching transaction, resume only with:
+published root is retained. This control update does not change the profile's
+pinned runtime SHA, disk, workspace assignment, trust, or the original
+`feat/vm-approach` VM. If the operation is interrupted, stop and preserve the
+marker, journal, and staging; after administrator verification of the matching
+transaction, resume only with:
 
 ```text
 ./lab vm control update --recover
 ```
 
-Never use `./lab vm --profile ariadne-test-1 update --sha ...` as a root-repair
-workaround. A startup attempt never repairs the shared root automatically.
-Physical-host startup, guest I/O, and owner acceptance remain unclaimed until
-the owner exercises the workflow and supplies evidence.
+The control update alone does **not** make the existing `3582061` profile accept
+virtiofsd 1.15.0: that immutable runtime's workspace policy allows only 1.13.2.
+After the shared-root repair succeeds, the owner must separately authorize and
+apply a compatible runtime update while the profile is stopped before using
+1.15.0. For this candidate, the separate command is:
+
+```text
+./lab vm --profile ariadne-test-1 --sha <reviewed-candidate-sha> update
+```
+
+This explicitly changes the profile's pinned runtime SHA; it is not part of
+`control update` and must not be run under an instruction to preserve the pin.
+It preserves the existing profile data and workspace but is a separate owner
+decision. Never use it as a shared-root repair workaround. Startup does not
+repair the shared root automatically. Physical-host startup, guest I/O, and
+owner acceptance remain unclaimed until the owner exercises the workflow and
+supplies evidence.
 
 ## Profile workflow after the trust and candidate blockers are resolved
 
