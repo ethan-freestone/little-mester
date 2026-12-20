@@ -3784,7 +3784,7 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
         self.assertIsNone(INSTALLER._unbootstrap_added_asset_prior(
             [first], target, current_receipt_id="1" * 32))
         second = update("2" * 32)
-        with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
+        with self.assertRaisesRegex(RuntimeError, "does not reach the current receipt"):
             INSTALLER._unbootstrap_added_asset_prior(
                 [first, second], target, current_receipt_id="2" * 32)
         with self.assertRaisesRegex(RuntimeError, "no unique authenticated"):
@@ -3826,10 +3826,26 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             "sha256": hashlib.sha256(orphan_c).hexdigest(),
             "content": base64.b64encode(orphan_c).decode("ascii"),
         })
-        with self.assertRaisesRegex(RuntimeError, "disconnected or incomplete"):
+        with self.assertRaisesRegex(RuntimeError, "receipt history"):
             INSTALLER._unbootstrap_added_asset_prior(
                 [introduced, disconnected, disconnected_continuation], target,
                 current_receipt_id="6" * 32)
+
+        fork_b = receipt("7" * 32, b"adapter B", {
+            "dev": 1, "ino": 7, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(b"adapter A"),
+            "sha256": hashlib.sha256(b"adapter A").hexdigest(),
+            "content": base64.b64encode(b"adapter A").decode("ascii"),
+        })
+        fork_c = receipt("8" * 32, b"adapter C", {
+            "dev": 1, "ino": 8, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(b"adapter A"),
+            "sha256": hashlib.sha256(b"adapter A").hexdigest(),
+            "content": base64.b64encode(b"adapter A").decode("ascii"),
+        })
+        with self.assertRaisesRegex(RuntimeError, "receipt history"):
+            INSTALLER._unbootstrap_added_asset_prior(
+                [introduced, fork_b, fork_c], target, current_receipt_id="8" * 32)
 
         bad_prior = {
             "dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
@@ -3885,9 +3901,11 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             **installed_state, "dev": 1, "ino": 4,
         }
         identical_introduction = update("3" * 32, identical_prior)
+        identical_replacement = update("4" * 32, identical_prior)
         self.assertEqual(
             INSTALLER._unbootstrap_added_asset_prior(
-                [identical_introduction], target, current_receipt_id="3" * 32),
+                [identical_introduction, identical_replacement], target,
+                current_receipt_id="4" * 32),
             {"uid": 0, "gid": 0, "mode": 0o644, "size": len(payload),
              "sha256": candidate["sha256"], "content": candidate["payload"]})
 

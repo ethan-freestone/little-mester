@@ -2876,25 +2876,59 @@ def _unbootstrap_added_asset_prior(
 
     if len(current_entries) != 1 or not history:
         refuse("post-bootstrap control asset has no unique authenticated current receipt history")
-    introductions = [entry for entry in history if entry[2] is None or not any(
-        other[0] != entry[0] and other[1] == entry[2] for other in history)]
-    if len(introductions) != 1:
-        refuse("post-bootstrap control asset has missing or ambiguous signed introduction history")
-    introduction = introductions[0]
-    root_key = introduction[2]
-    reachable = {root_key}
-    changed = True
-    while changed:
-        changed = False
-        for _transaction_id, candidate_key, prior_key, _prior in history:
-            if prior_key in reachable and candidate_key not in reachable:
-                reachable.add(candidate_key)
-                changed = True
-    if (any(prior_key not in reachable for _transaction_id, _candidate_key, prior_key, _prior
-            in history)
-            or current_entries[0][1] not in reachable):
-        refuse("post-bootstrap control asset receipt history is disconnected or incomplete")
-    return introduction[3]
+    current = current_entries[0]
+    remaining = [entry for entry in history if entry[0] != current_receipt_id]
+    expected_end = current[2]
+    if remaining:
+        # Prove that every prior/candidate transition can be ordered as one
+        # trail ending at the current receipt's prior state. Mere reachability
+        # would accept forks such as A->B and A->C. Parallel identical-state
+        # receipts remain valid transitions in the trail.
+        degrees: dict[tuple | None, list[int]] = {}
+        neighbors: dict[tuple | None, set[tuple | None]] = {}
+        for _transaction_id, candidate_key, prior_key, _prior in remaining:
+            degrees.setdefault(prior_key, [0, 0])[0] += 1
+            degrees.setdefault(candidate_key, [0, 0])[1] += 1
+            neighbors.setdefault(prior_key, set()).add(candidate_key)
+            neighbors.setdefault(candidate_key, set()).add(prior_key)
+        starts = [state for state, (outgoing, incoming) in degrees.items()
+                  if outgoing - incoming == 1]
+        ends = [state for state, (outgoing, incoming) in degrees.items()
+                if incoming - outgoing == 1]
+        invalid_degree = any(abs(outgoing - incoming) > 1
+                             for outgoing, incoming in degrees.values())
+        if invalid_degree or (starts and (len(starts) != 1 or len(ends) != 1)):
+            refuse("post-bootstrap control asset receipt history is not one continuous chain")
+        if not starts:
+            if ends or any(outgoing != incoming for outgoing, incoming in degrees.values()):
+                refuse("post-bootstrap control asset receipt history is not one continuous chain")
+            start = expected_end
+        else:
+            start = starts[0]
+            if ends[0] != expected_end:
+                refuse("post-bootstrap control asset receipt history does not reach the current receipt")
+        reachable = {start}
+        pending = [start]
+        while pending:
+            state = pending.pop()
+            for neighbor in neighbors.get(state, set()):
+                if neighbor not in reachable:
+                    reachable.add(neighbor)
+                    pending.append(neighbor)
+        if reachable != set(degrees):
+            refuse("post-bootstrap control asset receipt history is disconnected or incomplete")
+    else:
+        start = expected_end
+
+    first_edges = [entry for entry in history if entry[2] == start]
+    if not first_edges:
+        refuse("post-bootstrap control asset receipt history has no authenticated prior state")
+    prior_states = {None if entry[3] is None else (
+        entry[3]["uid"], entry[3]["gid"], entry[3]["mode"], entry[3]["size"],
+        entry[3]["sha256"], entry[3]["content"]) for entry in first_edges}
+    if len(prior_states) != 1:
+        refuse("post-bootstrap control asset receipt history has ambiguous initial state")
+    return first_edges[0][3]
 
 
 def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
