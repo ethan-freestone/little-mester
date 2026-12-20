@@ -85,6 +85,10 @@ class ParentGateTests(unittest.TestCase):
         self.current_token = "0123456789abcdef0123456789abcdef"
         proc, write_fd = self.start_gate(self.current_token)
         try:
+            # Popen returns after fork, before the child is guaranteed to have
+            # execed parent-gate.py. Establish the exact target argv before
+            # mutating process observations below.
+            self.identity_for_gate(proc)
             observed = parent_state.observe_process(proc.pid)
             observed["argv"][3] = "--unexpected"
             with self.assertRaises(parent_state.Refused):
