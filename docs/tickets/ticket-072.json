@@ -8,7 +8,7 @@
   "title": "Define lifecycle policy for host and runtime dependencies",
   "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
   "created_at": "2026-12-19T22:47:23.589Z",
-  "updated_at": "2026-12-20T03:24:22Z",
+  "updated_at": "2026-12-20T11:44:16.631Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -58,5 +58,17 @@
       "2026-12-20 Sol Medium exact-commit review of 27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957 found no blocking issues. Review confirms receipt-trail connectivity and terminal receipt binding, while noting untested balanced-cycle, non-final-current-receipt and mode-only-drift fixtures; retained state cannot prove deleted identical-state receipt history or independent chronology. These are evidence limits, not physical qualification. Broader dependency lifecycle criteria remain deferred; daemon confinement and physical-host/Ariadne acceptance remain unqualified."
     ]
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-20T11:39:18.515Z",
+      "author": "cli",
+      "body": "2026-12-20 owner-reported Ariadne follow-up: ordinary shared control update from 27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957 repaired the shared virtiofs root and preserved the existing runtime pin 3582061d95434849395acdff9fc1a7b2af05937f and dependent profile state. A subsequent profile start refused because the volatile SHA lock for that pinned runtime was absent; /run reportedly retained other coordination locks and only the update-candidate SHA lock. No host commands were run here and owner-reported physical evidence was not independently verified. Production fix f4d81ab522e314e3c750b5e8557afff92c80d692 lets runtime consumers recreate a missing volatile SHA lock while read-only verification/inventory/prune revalidation do not create one. Test-only commit 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5 received Sol Medium no-blocker review; profile-control suite passed 264 with 6 skips as UID 1000. Actual reboot and daemon confinement remain unqualified, and this bounded fix does not complete the broader dependency inventory/lifecycle-policy criteria. Candidate publication and physical-host resume are still pending; no criteria promoted."
+    },
+    {
+      "timestamp": "2026-12-20T11:44:16.631Z",
+      "author": "cli",
+      "body": "Final local validation (2026-12-20): ./scripts/validate --serial PASS on exact source HEAD 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5 (workers=1, 225.640s); all groups passed, including ticket-store validation. This validates the local lock-lifecycle regression follow-up only, not actual daemon execution/confinement, reboot behavior on Ariadne, or the deferred full dependency inventory and lifecycle-policy criteria. Candidate publication and physical qualification remain pending; no acceptance criteria promoted."
+    }
+  ]
 }

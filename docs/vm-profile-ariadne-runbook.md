@@ -1,33 +1,44 @@
 # Ariadne named-profile runbook
 
-**Current disposition: STOP on Ariadne.** The owner-reported attempt installed
-candidate `3e36eea18d40d1c7e9f4e08c186583ab630f0b0b` as an immutable runtime and
-then refused during profile-host preparation because the singleton workspace
-helper differed from the candidate. The exact marker, journal, staged artifact,
-and transaction phase are unknown: Ariadne has not been inspected and no host
-command has been run here. A missing `/usr/libexec` parent can also be discovered
-after a signed transaction has entered `publishing`, so do not infer that no
-transaction began. Preserve the runtime, trust, journals, markers, and all
-root-only staging. This runbook is guidance, not recovery or acceptance evidence.
+**Current disposition: wait for publication of the reviewed lock-fix candidate.**
+The owner reports that an ordinary `./lab vm control update` from candidate
+`27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957` succeeded, repaired the shared
+virtiofs root, retained the damaged prior root, and preserved Ariadne's pinned
+runtime `3582061d95434849395acdff9fc1a7b2af05937f`, disk, workspace assignment,
+and the original development VM. The next `up` was refused with
+`REFUSED: profile coordination lock is unavailable`: the owner reports that
+`/run/little-mester-vm-control` had `host-admission.lock`, `maintenance.lock`,
+and the `sha-27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957.lock`, but no lock for the
+pinned runtime SHA. These are owner-reported physical-host observations; no host
+command was run here and the host was not independently inspected.
+
+The shared production correction is in `f4d81ab522e314e3c750b5e8557afff92c80d692`;
+test follow-up commit `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` is Sol Medium
+reviewed with no blockers. The candidate has not been pushed/published yet. Do
+not create a lock manually, reinstall or reset the profile, change its runtime
+pin, reassign its workspace, or clear volatile/transaction state. Startup and
+physical-host acceptance remain unqualified until the owner publishes and
+exercises the reviewed candidate.
 
 ## Evidence and limits
 
-- The owner reported `Host prerequisites (production): PASS`, followed by
-  `sudo: a password is required` while `./lab vm --profile ariadne-test-1
-  install` attempted the protected catalog lookup. This establishes that
-  noninteractive helper authorization failed at that point. It does **not**
-  establish whether bootstrap is absent, whether group membership is stale, or
-  whether other prerequisites are missing.
-- Physical-host diagnostics directly established the profile refusal
-  `pinned runtime requires the reviewed virtiofsd 1.13.2 loader and interface`,
-  host virtiofsd `1.15.0`, and the missing-loader symptom. These establish the
-  original compatibility failure, not that a control update is transactionally
-  safe or that this correction is effective. The administrator must first
-  inspect transaction state as described below.
-- No profile install/start or profile acceptance is evidenced on Ariadne.
-- The last observed transaction phase and exact failure are unverified. Do not
-  delete a marker/journal, replace trust, unbootstrap, or retry ordinary bootstrap
-  until the owner/admin has reviewed the protected transaction state.
+- Earlier owner reports included a protected-catalog `sudo: a password is
+  required` refusal and the virtiofsd 1.15.0/missing-loader incompatibility.
+  The later successful public control update supersedes those as the current
+  blocker; it does not establish guest startup or acceptance.
+- The reported control update repaired the shared root and retained the damaged
+  previous root without changing the pinned runtime, disk, workspace assignment,
+  or original development VM. No independent host inspection was performed.
+- The subsequent profile start refused because the volatile coordination lock
+  for pinned runtime `3582061d95434849395acdff9fc1a7b2af05937f` was absent. Runtime
+  consumers may recreate a missing SHA lock; read-only verification/inventory
+  and prune revalidation intentionally do not. Therefore, after the reviewed
+  control update, run `up` before `verify`; after a later reboot, run `up` first
+  again rather than expecting read-only verification to recreate `/run` state.
+- No successful Ariadne VM start, guest I/O, or profile acceptance is evidenced.
+  Preserve exact diagnostics and all transaction/runtime state on any new
+  refusal. Never create a lock manually, remove a marker/journal, replace trust,
+  unbootstrap, or retry a different transaction route as a workaround.
 - Hosted Run #410 is a hosted KVM qualification baseline only. It is not
   physical-host acceptance, owner authorization, real provider/model evidence,
   or Ariadne evidence.
@@ -46,108 +57,62 @@ root-only staging. This runbook is guidance, not recovery or acceptance evidence
   host-local development trust on each ephemeral runner. It needs no external
   signing secret and is not Ariadne or release trust. The earlier named-profile
   integration baseline received an independent Sol review; that review predates
-  and does not cover this shared virtiofs correction. This correction passed
-  local serial validation. Hosted qualification has not been run, and there is
-  no physical-host or Ariadne acceptance evidence.
+  and does not cover this shared virtiofs correction. Sol Medium reviewed exact
+  candidate `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` with no blockers. Final
+  `./scripts/validate --serial` passed on that commit (workers=1, 225.640s).
+  This is local evidence only; no hosted qualification of this correction or
+  physical-host/Ariadne acceptance is claimed.
 
-## Safe next action
+## Resume the existing profile after the reviewed candidate is published
 
-After a new candidate is independently reviewed and committed, record its full
-SHA and ensure the checkout is clean. Do not run an uncommitted or otherwise
-unreviewed checkout on Ariadne. First have the host administrator inspect the
-exact marker, transaction journal, stage directory, and installed candidate
-installer without modifying them. If they prove one matching signed transaction,
-use the explicit recovery route below; do not rebuild it using a new signer.
-If no transaction exists, preserve that finding and use the ordinary bootstrap
-route only after an explicit trust decision. Do not manually remove the prior
-runtime or staging and do not clear state. First review and authorize only the
-declared host dependencies:
+The exact reviewed candidate is
+`0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` (including production fix
+`f4d81ab522e314e3c750b5e8557afff92c80d692`). The owner must publish it before
+Ariadne can fetch it. On Ariadne, start from a clean checkout, fetch the published
+commit, detach at that exact SHA, and verify the tree before any host operation:
 
 ```text
-./lab vm prepare-dependencies production
-git status --short
+git fetch origin
+test -z "$(git status --porcelain)"
+git cat-file -e '0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5^{commit}'
+git switch --detach 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5
+test -z "$(git status --porcelain)"
 git rev-parse --verify 'HEAD^{commit}'
+./lab vm profiles show ariadne-test-1
+./lab vm control update
+./lab vm --profile ariadne-test-1 up
+./lab vm --profile ariadne-test-1 verify
+./lab vm --profile ariadne-test-1 status
+./lab vm profiles show ariadne-test-1
 ```
 
-The dependency command previews missing packages and waits for explicit owner
-approval; it does not enroll trust or install the helper. If the administrator
-confirms there is no interrupted transaction and the owner explicitly chooses
-to migrate legacy development trust, use:
-
-```text
-./lab vm bootstrap --migrate-trust
-```
-
-The route displays the full candidate SHA and explains that this is local
-development trust, then asks for an explicit yes/no approval before native sudo
-authentication. When `--migrate-trust` is selected, after sudo authentication the
-route displays the exact currently enrolled fingerprint and asks for a second
-yes/no confirmation before generating or signing with the replacement identity.
-The new private key is generated and retained root-only at
-`/etc/little-mester-vm-development/profile-control-ed25519.pem`; it is not
-copied into the owner home. Migration checks the old enrolled fingerprint under
-maintenance locks, refuses active profile services/jobs or transaction
-journals, and preserves existing private-key files. This is not a release key or
-an independently verified release signature. If the owner/admin does not
-approve replacing local development trust, stop; do not use the migration flag.
-
-If this fresh bootstrap refuses, stop and preserve diagnostics; do not manually
-clean staging or bypass the public bootstrap route.
-
-The command verifies and stages the signed artifact before running its signed
-bootstrap runner, installs the runtime from the exact Git tree proof, prepares
-only profile host prerequisites, enrolls the local public key without replacing
-existing trust, and runs the production control installer. Named workspace
-startup/readiness use the selected immutable runtime's signed helper; profile
-bootstrap neither installs nor claims ownership of the singleton's global
-`system-vm-workspace.py`. The fixed singleton service, global helper and its
-sudoers configure route remain unchanged. It does not touch the legacy
-`feat/vm-approach` development VM. It retains root-only staging under
-`/run/little-mester-vm-bootstrap` until reboot. Save the candidate SHA and any
-diagnostics; do not manually remove staging, control markers, journals, or
-unknown files.
-
-The earlier `sudo: a password is required` during profile catalog lookup did
-not prove bootstrap was absent. Bootstrap is a separate explicit sudo-authorized
-operation; after successful setup, log out and back in so `lm-vm-control` group
-membership is refreshed, then run `./lab vm profiles list`. If it still reports
-`sudo: a password is required`, stop and have the administrator diagnose the
-fixed helper's narrow authorization and owner enrollment. Do not loosen
-sudoers, expose credentials, or bypass the helper.
-
-For an interruption after a signed profile-control transaction has begun,
-preserve the exact error and root staging path. Once the host admin has reviewed
-the matching marker, journal, stage, and installed candidate installer, use only
-the recovery route from a clean, reviewed committed checkout:
-
-```text
-./lab vm bootstrap --recover
-```
-
-It displays the transaction identity, requires an explicit yes/no approval and
-native sudo authentication, safely creates `/usr/libexec` only if that optional
-shared parent is absent, then resumes the exact root-staged signed bundle under
-the existing enrolled trust. It does not sign again or require the legacy
-private-key passphrase. If any identity is missing, ambiguous, or mismatched,
-stop. For later explicit control-plane updates, use
-`./lab vm control update` from a clean reviewed checkout and approve the exact
-candidate with the yes/no prompt before native sudo authentication. A trust
-mismatch, foreign marker, journal mismatch, or refusal is a stop condition: do
-not rotate trust, clear transaction state, or invoke the installer directly. The separate profile `update --sha` changes a stopped profile's
-compatible runtime only; it does not update profile control.
+Confirm the printed HEAD is exactly the SHA above and that the public profile
+record still shows the expected runtime/workspace. Approve the exact displayed
+candidate in the ordinary public control-update prompt. Then run the existing
+profile's `up` **without `--dir`** so its assignment is retained. Do not run
+`install`, `profile update --sha`, reset, remove, bootstrap, or a direct installer
+for this repair. The control update changes shared control-plane assets, not the
+profile runtime pin. `up` is the runtime consumer that recreates the absent
+volatile SHA coordination lock; `verify` is read-only and must follow `up`.
+`status` and `profiles show` provide the post-start state check. If any step
+refuses, stop and retain its exact output; do not manufacture lock files or
+clear `/run`/transaction state. If a future update itself is interrupted, use
+only the matching, explicitly reviewed recovery route after administrator review
+of the marker, journal, stage, and installed candidate.
 
 ## Shared virtiofs-root prerequisite repair
 
-This is a future owner workflow, not authorization to act on the currently
-uninspected Ariadne state. Keep the STOP disposition above until an administrator
-has inspected the exact marker, journal, staged artifact, and phase, and a clean,
-independently reviewed candidate and enrolled trust are available. Do not update
-or downgrade the host virtiofsd package, hand-edit the root, or rebuild/recreate
-the profile.
+The owner reports this control update has already succeeded on Ariadne. This is
+owner evidence, not an independently inspected host transaction or guest-start
+result. Do not repeat it merely to address the separate missing-SHA-lock refusal;
+first publish and use the exact reviewed lock-fix candidate in the procedure
+above. Do not update/downgrade the host virtiofsd package, hand-edit the root, or
+rebuild/recreate the profile.
 
-If the reviewed candidate's `up`/`verify` diagnostic identifies the shared
-virtiofs root or its staged loader as damaged, and the administrator has proved
-there is no interrupted transaction, use the existing explicit transaction:
+For the owner-reported successful repair, the control update staged and validated
+the shared root and the old damaged root was retained. For a future independent
+root diagnostic, and only after any interrupted transaction has been reviewed,
+the same public route is:
 
 ```text
 ./lab vm control update
@@ -175,16 +140,18 @@ existing profile pin to remain unchanged while it accepts the reviewed
 1.15.0 daemon; do **not** run `profile update --sha` for this repair. The update
 still preserves the profile's disk, workspace assignment, trust, and original
 `feat/vm-approach` VM. Startup does not repair the shared root automatically.
-Physical-host startup, guest I/O, and owner acceptance remain unclaimed until
-the owner exercises the workflow and supplies evidence.
+The reported update does not establish physical-host startup, guest I/O, or
+owner acceptance. These remain unclaimed until separately exercised and reported.
 
-## Profile workflow after the trust and candidate blockers are resolved
+## New profile installation (not the Ariadne resume path)
 
-Use the reviewed clean checkout and record its exact full commit SHA before
-install. A new install defaults to committed `HEAD`; `--sha` selects any exact
-locally available commit. Reinstalling an existing profile does not retarget it.
-An explicit update requires a separately reviewed compatible SHA and a stopped
-profile; it performs no guest/disk migration. Keep the legacy
+The Ariadne profile already exists; do not use this new-install flow to resume
+it. For a different, newly authorized profile, use a reviewed clean checkout and
+record its exact full commit SHA before install. A new install defaults to
+committed `HEAD`; `--sha` selects an exact locally available commit. Reinstalling
+an existing profile does not retarget it. An explicit update requires a
+separately reviewed compatible SHA and a stopped profile; it performs no
+guest/disk migration. Keep the legacy
 `feat/vm-approach` development VM untouched. Use an owner-chosen workspace path
 and do not enable recursive repository sharing unless explicitly approved.
 
@@ -192,14 +159,14 @@ and do not enable recursive repository sharing unless explicitly approved.
 ./lab vm prepare-dependencies production
 ./lab vm profiles list
 git rev-parse --verify 'HEAD^{commit}'
-./lab vm --profile ariadne-test-1 --sha <reviewed-40-character-commit> install
-./lab vm --profile ariadne-test-1 up --dir /owner/approved/workspace
-./lab vm --profile ariadne-test-1 verify
-./lab vm --profile ariadne-test-1 accept
+./lab vm --profile <new-profile> --sha <reviewed-40-character-commit> install
+./lab vm --profile <new-profile> up --dir /owner/approved/workspace
+./lab vm --profile <new-profile> verify
+./lab vm --profile <new-profile> accept
 ```
 
-Replace the SHA placeholder with the literal full lowercase SHA; do not paste
-the angle-bracket placeholder. Run the sequence only after the reviewed
+Replace each placeholder with its approved literal value; do not paste the
+angle-bracket placeholders. Run the sequence only after the reviewed
 candidate is committed, the owner/admin explicitly approve the selected local
 development-trust route, bootstrap completes, helper authorization succeeds
 noninteractively, and the owner approves the workspace and lifecycle. The
