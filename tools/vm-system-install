@@ -2846,6 +2846,38 @@ def _require_current_control_journal(
     return matching[-1]
 
 
+def _unbootstrap_added_asset_prior(
+        journals: list[tuple[pathlib.Path, dict]], target: pathlib.Path) -> dict | None:
+    """Recover the pre-bootstrap state for a control asset added by a later update."""
+    history = []
+    raw_target = str(target)
+    for path, body in journals:
+        if body.get("operation") != "update" or body.get("phase") != "committed":
+            continue
+        rows = _control_receipt_rows(body, receipt_path=path)
+        row = next((item for item in body["targets"] if item["path"] == raw_target), None)
+        if row is not None:
+            history.append((rows[raw_target], row["prior"]))
+
+    def prior_is_receipted_candidate(prior: dict | None) -> bool:
+        if type(prior) is not dict:
+            return False
+        return any(
+            type(prior.get("uid")) is int and prior["uid"] == 0
+            and type(prior.get("gid")) is int and prior["gid"] == 0
+            and type(prior.get("mode")) is int and prior["mode"] == candidate["mode"]
+            and type(prior.get("size")) is int and prior["size"] == candidate["size"]
+            and prior.get("sha256") == candidate["sha256"]
+            for candidate, _previous in history)
+
+    introductions = [(candidate, prior) for candidate, prior in history
+                     if prior is None or not prior_is_receipted_candidate(prior)]
+    if len(introductions) != 1:
+        refuse("post-bootstrap control asset has missing or ambiguous signed introduction history")
+    candidate, prior = introductions[0]
+    return _bootstrap_journal_prior_state(candidate, prior, target=target)
+
+
 def _validate_bootstrap_substrate_cleanup(root: pathlib.Path, owner: str,
                                          ownership: dict, *,
                                          singleton_present: bool) -> None:
@@ -2924,16 +2956,31 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
                 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
             refuse(f"pinned control source is unsafe during unbootstrap: {relative}")
         payloads[relative] = path.read_bytes()
-    targets = _control_targets(root, owner, account, payloads, root.parent)
-    _require_current_control_journal(journals, root.name, targets)
+    installed_manifest, _manifest_bytes = _manifest_body_for_control_state(
+        _control_target_state(PROFILE_CONTROL_MANIFEST, max_bytes=16384))
+    receipt_id = installed_manifest.get("receipt")
+    if (type(installed_manifest.get("schema_version")) is not int
+            or installed_manifest["schema_version"] != 2
+            or not isinstance(receipt_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", receipt_id) is None):
+        refuse("unbootstrap requires a schema-2 control manifest with its committed receipt")
+    targets = _control_targets(root, owner, account, payloads, root.parent,
+                               transaction_id=receipt_id)
+    current_journal = _require_current_control_journal(journals, root.name, targets)
+    if current_journal.get("transaction_id") != receipt_id:
+        refuse("installed control manifest receipt differs from its committed journal")
     _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
                                   PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
     expected_paths = sorted(str(path) for path in targets)
     rows = bootstrap.get("targets")
-    if (not isinstance(rows, list) or len(rows) != len(expected_paths)
+    bootstrap_paths = ([row.get("path") if isinstance(row, dict) else None for row in rows]
+                       if isinstance(rows, list) else None)
+    adapter_path = str(PROFILE_WORKSPACE_ADAPTER)
+    legacy_paths = [path for path in expected_paths if path != adapter_path]
+    adapter_added_after_bootstrap = bootstrap_paths == legacy_paths
+    if (not isinstance(rows, list)
             or any(not isinstance(row, dict) for row in rows)
-            or [row.get("path") if isinstance(row, dict) else None for row in rows]
-            != expected_paths):
+            or (bootstrap_paths != expected_paths and not adapter_added_after_bootstrap)):
         refuse("bootstrap ownership journal differs from the fixed signed control inventory")
     prior_by_path = {}
     for row in rows:
@@ -2947,6 +2994,9 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
                 or current["mode"] != expected_mode or current["size"] != len(expected_payload)
                 or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
             refuse(f"signed profile-control asset drifted; preserving it: {target}")
+    if adapter_added_after_bootstrap:
+        prior_by_path[PROFILE_WORKSPACE_ADAPTER] = _unbootstrap_added_asset_prior(
+            journals, PROFILE_WORKSPACE_ADAPTER)
 
     # These three files and the verified minimal virtiofs root are shared
     # substrate. They remain available for the legacy VM and repeat bootstrap.

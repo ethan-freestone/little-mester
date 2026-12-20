@@ -267,6 +267,13 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
         # The production constant is absolute. Redirect only that fixed root to
         # this isolated system layout; the loader itself remains unchanged.
         helper.FIXED_LIB = self.fixed_lib
+        old_adapter = helper.PROFILE_WORKSPACE_ADAPTER
+        helper.PROFILE_WORKSPACE_ADAPTER = self.fixed_lib / "profile-workspace.py"
+        helper.CONTROL_ASSETS = {
+            (helper.PROFILE_WORKSPACE_ADAPTER if path == old_adapter
+             else path): mode
+            for path, mode in helper.CONTROL_ASSETS.items()
+        }
         return helper
 
     def test_production_installer_manifest_passes_owner_and_protected_consumers(self):
@@ -367,6 +374,17 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             info = real_fstat(fd)
             return synthetic(info) if runtime_fd(fd) else info
 
+        original_require_regular = helper._require_regular
+
+        def protected_require_regular(path, **kwargs):
+            if pathlib.Path(path) == helper.PROFILE_WORKSPACE_ADAPTER:
+                info = real_stat(path)
+                if (not stat.S_ISREG(info.st_mode)
+                        or stat.S_IMODE(info.st_mode) != kwargs.get("mode")):
+                    raise AssertionError("synthetic shared adapter metadata is invalid")
+                return synthetic(info)
+            return original_require_regular(path, **kwargs)
+
         helper._runtime_root = lambda: runtime.parent
         manifest_bytes = (runtime / "manifest.json").read_bytes()
         with (mock.patch.object(helper, "_check_protected_ancestry"),
@@ -390,12 +408,10 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(runtime / relative).st_mode), 0o444)
             self.assertEqual(rows[relative]["git_mode"], "100644")
 
-        # Reproduce the hosted workspace-only preparation boundary against a
-        # disposable copy of the fully helper-installed runtime. With ordinary
-        # -I bytecode settings, its authoritative _prepare_profile_workspace()
-        # path imports the pinned workspace policy and creates lib/vm/__pycache__.
-        # The corrected -B boundary must run the same preparation without adding
-        # anything to the installed inventory.
+        # Reproduce workspace-only preparation against disposable copies of the
+        # installed runtime and signed shared adapter. Without -B, importing the
+        # adapter creates bytecode in the protected shared library; the corrected
+        # service boundary must run the same preparation without creating caches.
         reproduction_parent = self.root / "bytecode-reproduction" / "v3"
         reproduction_parent.mkdir(parents=True)
         reproduction_runtime = reproduction_parent / self.sha
@@ -412,7 +428,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 import importlib.machinery, importlib.util, os, pathlib, sys, types
                 helper_path = pathlib.Path(sys.argv[1])
                 runtime_parent = pathlib.Path(sys.argv[2])
-                sha, workspace, repository, no_bytecode = sys.argv[3:]
+                sha, workspace, repository, no_bytecode, fixed_lib = sys.argv[3:]
                 loader = importlib.machinery.SourceFileLoader(
                     "hosted_profile_control", str(helper_path))
                 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -423,6 +439,13 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 assert sys.dont_write_bytecode == (no_bytecode == "true"), \
                     "workspace-only interpreter bytecode mode differs from its boundary"
                 control._runtime_root = lambda: runtime_parent
+                control.PROFILE_WORKSPACE_ADAPTER = (
+                    pathlib.Path(fixed_lib) / "profile-workspace.py")
+                control.CONTROL_ASSETS = {
+                    control.PROFILE_WORKSPACE_ADAPTER: 0o644}
+                # This probe isolates the bytecode boundary; manifest/receipt
+                # authentication is covered by the signed-control tests.
+                control._verify_control_manifest = lambda **_kwargs: {}
                 control._check_protected_ancestry = lambda _path: None
                 control._require_regular = lambda _path, **_kwargs: None
                 instance = types.SimpleNamespace(
@@ -451,23 +474,29 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             ''')
 
             def run_workspace_prepare(runtime_root, *, no_bytecode):
+                fixed_lib = runtime_root.parent.parent / "system/usr/lib/little-mester-vm"
+                fixed_lib.mkdir(parents=True)
+                shutil.copy2(self.fixed_lib / "profile-workspace.py",
+                             fixed_lib / "profile-workspace.py")
                 argv = [sys.executable]
                 if no_bytecode:
                     argv.append("-B")
                 argv.extend(("-I", "-c", workspace_prepare_probe,
                              str(self.helper_path), str(runtime_root.parent),
                              self.sha, str(workspace), str(ROOT),
-                             "true" if no_bytecode else "false"))
-                return subprocess.run(
+                             "true" if no_bytecode else "false", str(fixed_lib)))
+                result = subprocess.run(
                     argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, check=False)
+                return result, fixed_lib
 
-            ordinary = run_workspace_prepare(reproduction_runtime, no_bytecode=False)
+            ordinary, ordinary_fixed_lib = run_workspace_prepare(
+                reproduction_runtime, no_bytecode=False)
             self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
-            generated_cache = reproduction_runtime / "lib/vm/__pycache__"
+            generated_cache = ordinary_fixed_lib / "__pycache__"
             self.assertTrue(generated_cache.is_dir(),
-                            "ordinary -I preparation did not reproduce the reported cache")
-            self.assertTrue(any(generated_cache.glob("system-vm-workspace.*.pyc")))
+                            "ordinary -I preparation did not create shared-adapter bytecode")
+            self.assertTrue(any(generated_cache.glob("profile-workspace.*.pyc")))
 
             real_lstat = os.lstat
 
@@ -487,13 +516,15 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                   mock.patch.object(self.owner, "check_directory_chain"),
                   mock.patch.object(self.owner.os, "lstat",
                                     side_effect=root_owned_lstat(reproduction_runtime))):
-                with self.assertRaises(self.owner.GateError) as refusal:
-                    self.owner.verify_install(ROOT, self.sha, self.system_root)
-            self.assertIn("relative='lib/vm/__pycache__'", str(refusal.exception))
+                self.assertEqual(
+                    self.owner.verify_install(ROOT, self.sha, self.system_root),
+                    reproduction_runtime)
 
-            corrected = run_workspace_prepare(corrected_runtime, no_bytecode=True)
+            corrected, corrected_fixed_lib = run_workspace_prepare(
+                corrected_runtime, no_bytecode=True)
             self.assertEqual(corrected.returncode, 0, corrected.stderr)
             self.assertFalse(any(corrected_runtime.rglob("__pycache__")))
+            self.assertFalse((corrected_fixed_lib / "__pycache__").exists())
             with (mock.patch.object(self.owner, "install_path",
                                     return_value=corrected_runtime),
                   mock.patch.object(self.owner, "check_directory_chain"),
@@ -567,6 +598,9 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 mock.patch.object(helper, "_take_code_lock", side_effect=null_fd),
                 mock.patch.object(helper, "_take_sha_lock", side_effect=null_fd),
                 mock.patch.object(helper, "_core", side_effect=prestart_core),
+                mock.patch.object(helper, "_verify_control_manifest", return_value={}),
+                mock.patch.object(helper, "_require_regular",
+                                  side_effect=protected_require_regular),
                 mock.patch.object(helper, "_verify_profile_accounts"),
                 mock.patch.object(helper, "_verify_profile_virtiofs_root"),
                 mock.patch.object(helper, "_verify_unit_bytes"),

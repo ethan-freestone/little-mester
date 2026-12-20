@@ -3759,6 +3759,75 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             **row["candidate"], "payload": base64.b64encode(b"stale").decode("ascii")}}]}
         self.assertFalse(INSTALLER._journal_matches_control_targets(altered, targets))
 
+    def test_unbootstrap_added_control_asset_needs_one_signed_introduction_receipt(self):
+        target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
+        payload = b"signed shared adapter"
+        candidate = {
+            "mode": 0o644, "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "payload": base64.b64encode(payload).decode("ascii"),
+        }
+
+        def update(transaction_id):
+            path = pathlib.Path(f"/journal/{transaction_id}.json")
+            body = {
+                "schema_version": 1, "owner": "profile-control", "operation": "update",
+                "transaction_id": transaction_id, "candidate_sha": "a" * 40,
+                "artifact_sha256": "b" * 64, "bootstrap_state": "installed",
+                "phase": "committed", "targets": [{
+                    "path": str(target), "prior": None, "candidate": candidate,
+                }],
+            }
+            return path, body
+
+        first = update("1" * 32)
+        self.assertIsNone(INSTALLER._unbootstrap_added_asset_prior([first], target))
+        second = update("2" * 32)
+        with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
+            INSTALLER._unbootstrap_added_asset_prior([first, second], target)
+        with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
+            INSTALLER._unbootstrap_added_asset_prior([], target)
+
+    def test_unbootstrap_added_control_asset_restores_signed_preexisting_prior(self):
+        target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
+        prior_payload = b"safe pre-existing adapter path"
+        prior_state = {
+            "dev": 1, "ino": 2, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(prior_payload),
+            "sha256": hashlib.sha256(prior_payload).hexdigest(),
+            "content": base64.b64encode(prior_payload).decode("ascii"),
+        }
+        payload = b"signed shared adapter"
+        candidate = {
+            "mode": 0o644, "size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "payload": base64.b64encode(payload).decode("ascii"),
+        }
+        installed_state = {
+            "dev": 1, "ino": 3, "uid": 0, "gid": 0, "mode": 0o644,
+            "nlink": 1, "size": len(payload), "sha256": candidate["sha256"],
+            "content": candidate["payload"],
+        }
+
+        def update(transaction_id, prior):
+            path = pathlib.Path(f"/journal/{transaction_id}.json")
+            body = {
+                "schema_version": 1, "owner": "profile-control", "operation": "update",
+                "transaction_id": transaction_id, "candidate_sha": "a" * 40,
+                "artifact_sha256": "b" * 64, "bootstrap_state": "installed",
+                "phase": "committed", "targets": [{
+                    "path": str(target), "prior": prior, "candidate": candidate,
+                }],
+            }
+            return path, body
+
+        introduction = update("1" * 32, prior_state)
+        replacement = update("2" * 32, installed_state)
+        self.assertEqual(
+            INSTALLER._unbootstrap_added_asset_prior([replacement, introduction], target),
+            {"uid": 0, "gid": 0, "mode": 0o644, "size": len(prior_payload),
+             "sha256": prior_state["sha256"], "content": prior_state["content"]})
+
     def test_unbootstrap_restores_bootstrap_snapshot_after_different_length_update(self):
         target = pathlib.Path("/usr/libexec/lm-profile-control")
         bootstrap_payload = b"original bootstrap helper"
@@ -3947,6 +4016,22 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                 "sha256": hashlib.sha256(target_payload).hexdigest(),
                 "content": base64.b64encode(target_payload).decode("ascii"),
             }
+            receipt_id = "d" * 32
+            manifest_path = source_root / "control-manifest.json"
+            adapter_path = source_root / "profile-workspace.py"
+            adapter_payload = b"adapter introduced by a signed update"
+            manifest_payload = (json.dumps({"schema_version": 2, "receipt": receipt_id},
+                                           sort_keys=True) + "\n").encode("ascii")
+            manifest_state = {
+                "uid": 0, "gid": 0, "mode": 0o644, "size": len(manifest_payload),
+                "sha256": hashlib.sha256(manifest_payload).hexdigest(),
+                "content": base64.b64encode(manifest_payload).decode("ascii"),
+            }
+            adapter_state = {
+                "uid": 0, "gid": 0, "mode": 0o644, "size": len(adapter_payload),
+                "sha256": hashlib.sha256(adapter_payload).hexdigest(),
+                "content": base64.b64encode(adapter_payload).decode("ascii"),
+            }
             ownership = {
                 "owner": "test-owner", "uid": 1234, "control_gid": 975,
                 "legacy_unowned": False,
@@ -3960,7 +4045,30 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                 "trust_key_sha256": trust_state["sha256"],
             }
             bootstrap_path = pathlib.Path("/var/lib/little-mester-vm-control/bootstrap.json")
-            bootstrap = {"targets": [{"path": str(target), "candidate": {}, "prior": None}]}
+            current_targets = {
+                target: (target_payload, 0o755),
+                manifest_path: (manifest_payload, 0o644),
+                adapter_path: (adapter_payload, 0o644),
+            }
+            bootstrap = {"targets": [
+                {"path": str(path), "candidate": {}, "prior": None}
+                for path in sorted((target, manifest_path), key=str)
+            ]}
+            adapter_candidate = {
+                "mode": 0o644, "size": len(adapter_payload),
+                "sha256": hashlib.sha256(adapter_payload).hexdigest(),
+                "payload": base64.b64encode(adapter_payload).decode("ascii"),
+            }
+            update = {
+                "schema_version": 1, "owner": "profile-control", "operation": "update",
+                "transaction_id": receipt_id, "candidate_sha": root.name,
+                "artifact_sha256": "e" * 64, "bootstrap_state": "installed",
+                "phase": "committed", "targets": [{
+                    "path": str(adapter_path), "prior": None, "candidate": adapter_candidate,
+                }],
+            }
+            update_path = source_root / f"{receipt_id}.json"
+            journals = [(bootstrap_path, bootstrap), (update_path, update)]
             original_lstat = INSTALLER.os.lstat
             original_read_bytes = pathlib.Path.read_bytes
 
@@ -3980,48 +4088,87 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                 config_directory=source_root / "config",
                 systemd_unit_directory=source_root / "units",
                 system_units=(), manifest=source_root / "manifest", guard_targets=())
-            with (mock.patch.dict(os.environ, {"SUDO_USER": "test-owner"}),
-                  mock.patch.object(INSTALLER, "PROFILE_CONTROL_BUNDLE_FILES",
-                                    {"profile-control-source.py": (target, 0o755)}),
-                  mock.patch.object(INSTALLER, "_installed_runtime_is_exact"),
-                  mock.patch.object(INSTALLER, "_read_profile_control_owner",
-                                    return_value=("test-owner",
-                                                  SimpleNamespace(pw_uid=1234, pw_gid=100),
-                                                  {"runtime_root": "/opt/little-mester/v3"})),
-                  mock.patch.object(INSTALLER, "_read_bootstrap_ownership_record",
-                                    return_value=({}, ownership)),
-                  mock.patch.object(INSTALLER, "_profile_control_dependency_blockers",
-                                    return_value=[]),
-                  mock.patch.object(INSTALLER, "_read_maintenance_marker", return_value=None),
-                  mock.patch.object(INSTALLER, "_read_control_journals",
-                                    return_value=[(bootstrap_path, bootstrap)]),
-                  mock.patch.object(INSTALLER, "_require_bootstrap_ownership_journal",
-                                    return_value=(bootstrap_path, bootstrap)),
-                  mock.patch.object(INSTALLER, "_control_targets",
-                                    return_value={target: (target_payload, 0o755)}),
-                  mock.patch.object(INSTALLER, "_require_current_control_journal"),
-                  mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"),
-                  mock.patch.object(INSTALLER, "_bootstrap_journal_prior_state",
-                                    return_value=None),
-                  mock.patch.object(INSTALLER, "_control_target_state",
-                                    side_effect=lambda path: (
-                                        trust_state if pathlib.Path(path)
-                                        == INSTALLER.PROFILE_CONTROL_TRUST_KEY else target_state)),
-                  mock.patch.object(INSTALLER, "_profile_control_key_fingerprint",
-                                    return_value="SHA256:" + "A" * 43),
-                  mock.patch.object(INSTALLER, "_validate_bootstrap_substrate_cleanup"),
-                  mock.patch.object(INSTALLER, "_profile_control_host_cleanup_actions",
-                                    return_value=[]),
-                  mock.patch.object(INSTALLER.os, "lstat", side_effect=lstat),
-                  mock.patch.object(pathlib.Path, "read_bytes", read_bytes)):
+            def control_target_state(path, **_kwargs):
+                path = pathlib.Path(path)
+                if path == INSTALLER.PROFILE_CONTROL_TRUST_KEY:
+                    return trust_state
+                if path == manifest_path:
+                    return manifest_state
+                if path == adapter_path:
+                    return adapter_state
+                return target_state
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"SUDO_USER": "test-owner"}))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_BUNDLE_FILES",
+                    {"profile-control-source.py": (target, 0o755)}))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_CONTROL_MANIFEST", manifest_path))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "PROFILE_WORKSPACE_ADAPTER", adapter_path))
+                stack.enter_context(mock.patch.object(INSTALLER, "_installed_runtime_is_exact"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_read_profile_control_owner",
+                    return_value=("test-owner", SimpleNamespace(pw_uid=1234, pw_gid=100),
+                                  {"runtime_root": "/opt/little-mester/v3"})))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_read_bootstrap_ownership_record",
+                    return_value=({}, ownership)))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_profile_control_dependency_blockers", return_value=[]))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_read_maintenance_marker", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_read_control_journals", return_value=journals))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_bootstrap_ownership_journal",
+                    return_value=(bootstrap_path, bootstrap)))
+                make_targets = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_targets", return_value=current_targets))
+                current_journal = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_require_current_control_journal", return_value=update))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_bootstrap_journal_prior_state", return_value=None))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_control_target_state", side_effect=control_target_state))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_profile_control_key_fingerprint",
+                    return_value="SHA256:" + "A" * 43))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_validate_bootstrap_substrate_cleanup"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_profile_control_host_cleanup_actions", return_value=[]))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "lstat", side_effect=lstat))
+                stack.enter_context(mock.patch.object(
+                    pathlib.Path, "read_bytes", read_bytes))
                 plan = INSTALLER._profile_control_unbootstrap_plan(
                     root, "test-owner", layout=layout)
+                current_journal.assert_called_once_with(journals, root.name, current_targets)
+                current_journal.return_value = {**update, "transaction_id": "e" * 32}
+                with self.assertRaisesRegex(RuntimeError, "manifest receipt differs"):
+                    INSTALLER._profile_control_unbootstrap_plan(
+                        root, "test-owner", layout=layout)
+
+            expected_target_call = mock.call(
+                root, "test-owner", SimpleNamespace(pw_uid=1234, pw_gid=100),
+                {"profile-control-source.py": b"signed control source"}, root.parent,
+                transaction_id=receipt_id)
+            self.assertEqual(make_targets.call_args_list,
+                             [expected_target_call, expected_target_call])
 
         trust_actions = [action for action in plan["actions"]
                          if action.get("path") == str(INSTALLER.PROFILE_CONTROL_TRUST_KEY)]
         self.assertEqual(trust_actions, [{
             "path": str(INSTALLER.PROFILE_CONTROL_TRUST_KEY),
             "action": "preserve-bootstrap-created-trust-enrollment",
+        }])
+        adapter_rows = [row for row in plan["internal_targets"]
+                        if row["path"] == str(adapter_path)]
+        self.assertEqual(adapter_rows, [{
+            "path": str(adapter_path), "before": adapter_state, "desired": None,
         }])
         self.assertFalse(any(
             row["path"] == str(INSTALLER.PROFILE_CONTROL_TRUST_KEY)
