@@ -321,6 +321,48 @@ class ProfileMappingTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(core.Refused):
                 core.validate_mapping(mapping)
 
+    def test_workspace_accepts_legacy_evidence_only_for_explicit_revalidation(self):
+        mapping = ready_mapping()
+        mapping["workspace"] = {
+            "path": "/home/owner/work", "device": 54,
+            "inode": 23823360, "mount_id": 210,
+        }
+        validated = core.validate_mapping(mapping)
+        instance = core.instance_from_mapping(validated)
+        self.assertEqual(instance.workspace_path, pathlib.Path("/home/owner/work"))
+        self.assertEqual((instance.workspace_device, instance.workspace_inode,
+                          instance.workspace_mount_id), (54, 23823360, 210))
+
+    def test_workspace_native_identity_is_closed_and_contains_no_live_mount_ids(self):
+        mapping = ready_mapping()
+        mapping["workspace"] = {
+            "path": "/home/owner/work",
+            "identity": {
+                "filesystem_uuid": "11" * 16,
+                "subvolume_uuid": "22" * 16,
+                "handle_type": 1,
+                "handle": "01020304",
+            },
+        }
+        instance = core.instance_from_mapping(mapping)
+        self.assertEqual(instance.workspace_path, pathlib.Path("/home/owner/work"))
+        self.assertIsNone(instance.workspace_device)
+        self.assertIsNone(instance.workspace_inode)
+        self.assertIsNone(instance.workspace_mount_id)
+
+        for change in (
+                {"device": 54},
+                {"mount_id": 210},
+                {"identity": {**mapping["workspace"]["identity"], "extra": True}},
+                {"identity": {**mapping["workspace"]["identity"], "handle": "zz"}},
+                {"identity": {**mapping["workspace"]["identity"],
+                               "subvolume_uuid": "00" * 16}},
+        ):
+            invalid = copy.deepcopy(mapping)
+            invalid["workspace"].update(change)
+            with self.subTest(change=change), self.assertRaises(core.Refused):
+                core.validate_mapping(invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

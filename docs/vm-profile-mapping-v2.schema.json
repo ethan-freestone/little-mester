@@ -89,30 +89,30 @@
       "type": "object"
     },
     "base": {
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "properties": {
-              "manifest_sha256": {
-                "const": "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc"
-              },
-              "source_sha256": {
-                "const": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
-              }
-            }
-          },
-          {
-            "properties": {
-              "manifest_sha256": {
-                "const": "67bb4b2bf4653317bb193e0996c19c6e36b84bda7a4b385a82697fe07884bad0"
-              },
-              "source_sha256": {
-                "const": "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
-              }
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "manifest_sha256": {
+              "const": "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc"
+            },
+            "source_sha256": {
+              "const": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
             }
           }
-        ],
-        "properties": {
+        },
+        {
+          "properties": {
+            "manifest_sha256": {
+              "const": "67bb4b2bf4653317bb193e0996c19c6e36b84bda7a4b385a82697fe07884bad0"
+            },
+            "source_sha256": {
+              "const": "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d"
+            }
+          }
+        }
+      ],
+      "properties": {
         "manifest_sha256": {
           "enum": [
             "670b4e0e97ac81c4f7b684819cd7fece4d4bb20cc5bfc7dd983b4e21df6ca0bc",
@@ -749,6 +749,58 @@
             "device",
             "inode",
             "mount_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "identity": {
+              "additionalProperties": false,
+              "properties": {
+                "filesystem_uuid": {
+                  "pattern": "^(?:[0-9a-f]{2}){8,16}$",
+                  "type": "string"
+                },
+                "handle": {
+                  "pattern": "^(?:[0-9a-f]{2}){1,128}$",
+                  "type": "string"
+                },
+                "handle_type": {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "subvolume_uuid": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "pattern": "^[0-9a-f]{32}$",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "filesystem_uuid",
+                "subvolume_uuid",
+                "handle_type",
+                "handle"
+              ],
+              "type": "object"
+            },
+            "path": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^/[^\\x00\\r\\n]*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "identity"
           ],
           "type": "object"
         }

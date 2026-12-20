@@ -76,6 +76,77 @@ PID1_HANDOFF_MAX_RIGHTS = 8
 PID1_HANDOFF_FDINFO_LIMIT = 4096
 PID_NAMESPACE_NSTYPE = 0x20000000
 NS_GET_NSTYPE = (0xB7 << 8) | 0x3
+AT_EMPTY_PATH = 0x1000
+BTRFS_IOCTL_MAGIC = 0x94
+BTRFS_IOC_FS_INFO = (2 << 30) | (1024 << 16) | (BTRFS_IOCTL_MAGIC << 8) | 31
+
+
+class _BtrfsFsInfo(ctypes.Structure):
+    _fields_ = [
+        ("max_id", ctypes.c_uint64),
+        ("num_devices", ctypes.c_uint64),
+        ("fsid", ctypes.c_uint8 * 16),
+        ("nodesize", ctypes.c_uint32),
+        ("sectorsize", ctypes.c_uint32),
+        ("clone_alignment", ctypes.c_uint32),
+        ("csum_type", ctypes.c_uint16),
+        ("csum_size", ctypes.c_uint16),
+        ("flags", ctypes.c_uint64),
+        ("generation", ctypes.c_uint64),
+        ("metadata_uuid", ctypes.c_uint8 * 16),
+        ("reserved", ctypes.c_uint8 * 944),
+    ]
+
+
+class _BtrfsTimespec(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_uint64), ("nsec", ctypes.c_uint32)]
+
+
+class _BtrfsSubvolumeInfo(ctypes.Structure):
+    _fields_ = [
+        ("treeid", ctypes.c_uint64),
+        ("name", ctypes.c_char * 256),
+        ("parent_id", ctypes.c_uint64),
+        ("dirid", ctypes.c_uint64),
+        ("generation", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+        ("uuid", ctypes.c_uint8 * 16),
+        ("parent_uuid", ctypes.c_uint8 * 16),
+        ("received_uuid", ctypes.c_uint8 * 16),
+        ("ctransid", ctypes.c_uint64),
+        ("otransid", ctypes.c_uint64),
+        ("stransid", ctypes.c_uint64),
+        ("rtransid", ctypes.c_uint64),
+        ("ctime", _BtrfsTimespec),
+        ("otime", _BtrfsTimespec),
+        ("stime", _BtrfsTimespec),
+        ("rtime", _BtrfsTimespec),
+        ("reserved", ctypes.c_uint64 * 8),
+    ]
+
+
+BTRFS_IOC_GET_SUBVOL_INFO = (
+    (2 << 30) | (ctypes.sizeof(_BtrfsSubvolumeInfo) << 16)
+    | (BTRFS_IOCTL_MAGIC << 8) | 60)
+
+
+class _FileSystemUuid(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint8), ("uuid", ctypes.c_uint8 * 16)]
+
+
+FS_IOC_GETFSUUID = (2 << 30) | (ctypes.sizeof(_FileSystemUuid) << 16) | (0x15 << 8)
+EXT4_IOC_GETFSUUID = (2 << 30) | (8 << 16) | (ord("f") << 8) | 44
+MAX_FILE_HANDLE_BYTES = 128
+
+
+class _NativeFileHandle(ctypes.Structure):
+    _fields_ = [
+        ("handle_bytes", ctypes.c_uint),
+        ("handle_type", ctypes.c_int),
+        ("handle", ctypes.c_uint8 * MAX_FILE_HANDLE_BYTES),
+    ]
+
+
 WORKSPACE_DIAGNOSTIC_PREFIX = "workspace_diagnostic_v1 "
 # journalctl applies this to MESSAGE, keeping unrelated unit chatter from
 # consuming the bounded chronological capture used by the hosted diagnostics.
@@ -752,6 +823,145 @@ def open_directory_nofollow(path: pathlib.Path) -> tuple[int, os.stat_result]:
     except BaseException:
         os.close(fd)
         raise
+
+
+def _ioctl_structure(fd: int, request: int, structure: type[ctypes.Structure]):
+    raw = bytearray(ctypes.sizeof(structure))
+    fcntl.ioctl(fd, request, raw, True)
+    return structure.from_buffer_copy(raw)
+
+
+def _filesystem_uuid(fd: int) -> tuple[bytes, bytes | None]:
+    """Return the native filesystem UUID and, on Btrfs, containing subvolume UUID."""
+    try:
+        btrfs = _ioctl_structure(fd, BTRFS_IOC_FS_INFO, _BtrfsFsInfo)
+    except OSError as error:
+        if error.errno != errno.ENOTTY:
+            raise Refused("native Btrfs filesystem identity is unavailable") from error
+    else:
+        subvolume = _ioctl_structure(fd, BTRFS_IOC_GET_SUBVOL_INFO, _BtrfsSubvolumeInfo)
+        fs_uuid = bytes(btrfs.fsid)
+        subvolume_uuid = bytes(subvolume.uuid)
+        if (not any(fs_uuid) or not any(subvolume_uuid)
+                or type(subvolume.treeid) is not int or subvolume.treeid <= 0):
+            raise Refused("native Btrfs filesystem or subvolume identity is malformed")
+        return fs_uuid, subvolume_uuid
+
+    try:
+        raw = bytearray(ctypes.sizeof(_FileSystemUuid))
+        fcntl.ioctl(fd, FS_IOC_GETFSUUID, raw, True)
+        value = _FileSystemUuid.from_buffer_copy(raw)
+        if not 8 <= value.length <= len(value.uuid):
+            raise Refused("native filesystem UUID has an unsupported length")
+        return bytes(value.uuid[:value.length]), None
+    except OSError as generic_error:
+        if generic_error.errno != errno.ENOTTY:
+            raise Refused("native filesystem UUID is unavailable") from generic_error
+
+    # Linux 6.8 and earlier expose ext4's UUID ioctl before the generic
+    # FS_IOC_GETFSUUID interface. Keep this native compatibility path so the
+    # record does not depend on the running kernel's ioctl generation.
+    legacy = bytearray(24)
+    struct.pack_into("=II", legacy, 0, 16, 0)
+    try:
+        fcntl.ioctl(fd, EXT4_IOC_GETFSUUID, legacy, True)
+    except OSError as error:
+        raise Refused("filesystem has no supported durable UUID interface") from error
+    length, _flags = struct.unpack_from("=II", legacy)
+    if length != 16:
+        raise Refused("native ext4 filesystem UUID has an unsupported length")
+    return bytes(legacy[8:24]), None
+
+
+def _native_directory_identity(fd: int) -> tuple[dict[str, str | int | None], int]:
+    """Identify an opened directory with filesystem-native, remount-stable data.
+
+    The returned mount ID is intentionally live-only. Callers compare it with
+    the current mount table to close races, but never persist it.
+    """
+    try:
+        info = os.fstat(fd)
+    except OSError as error:
+        raise Refused("workspace directory descriptor is unavailable") from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused("workspace native identity requires an opened directory")
+    fs_uuid, subvolume_uuid = _filesystem_uuid(fd)
+
+    handle = _NativeFileHandle()
+    handle.handle_bytes = MAX_FILE_HANDLE_BYTES
+    mount_id = ctypes.c_int()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        name_to_handle_at = libc.name_to_handle_at
+        name_to_handle_at.argtypes = (
+            ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(_NativeFileHandle),
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int)
+        name_to_handle_at.restype = ctypes.c_int
+    except (AttributeError, OSError) as error:
+        raise Refused("native directory file handles are unavailable") from error
+    if name_to_handle_at(fd, ctypes.c_char_p(b""), ctypes.byref(handle),
+                         ctypes.byref(mount_id), AT_EMPTY_PATH) != 0:
+        number = ctypes.get_errno()
+        raise Refused(
+            "filesystem does not provide a native directory file handle "
+            f"(errno={number})")
+    if (not 1 <= handle.handle_bytes <= MAX_FILE_HANDLE_BYTES
+            or handle.handle_type <= 0 or mount_id.value <= 0):
+        raise Refused("native directory file handle is malformed")
+    return ({
+        "filesystem_uuid": fs_uuid.hex(),
+        "subvolume_uuid": None if subvolume_uuid is None else subvolume_uuid.hex(),
+        "handle_type": handle.handle_type,
+        "handle": bytes(handle.handle[:handle.handle_bytes]).hex(),
+    }, mount_id.value)
+
+
+def inspect_workspace_identity(path: pathlib.Path) -> dict:
+    """Capture durable identity and current live IDs from one race-checked path.
+
+    Filesystem UUID, the Btrfs containing-subvolume UUID when applicable, and
+    the opaque native file handle are persistent assignment identity. Device,
+    inode, and mount ID are returned only as current-session observations for
+    bind/race checks.
+    """
+    path = pathlib.Path(path)
+    fd = -1
+    reopened_fd = -1
+    try:
+        fd, opened = open_directory_nofollow(path)
+        identity, handle_mount_id = _native_directory_identity(fd)
+        mount_id = mount_id_for(path)
+        final = os.fstat(fd)
+        current = os.stat(path, follow_symlinks=False)
+        reopened_fd, reopened = open_directory_nofollow(path)
+        reopened_identity, reopened_handle_mount_id = _native_directory_identity(reopened_fd)
+        reopened_final = os.fstat(reopened_fd)
+        reopened_mount_id = mount_id_for(path)
+        current_again = os.stat(path, follow_symlinks=False)
+        expected = (opened.st_dev, opened.st_ino)
+        if (not stat.S_ISDIR(current.st_mode) or not stat.S_ISDIR(reopened.st_mode)
+                or not stat.S_ISDIR(reopened_final.st_mode)
+                or any((item.st_dev, item.st_ino) != expected
+                       for item in (final, current, reopened, reopened_final, current_again))
+                or identity != reopened_identity
+                or handle_mount_id != mount_id
+                or reopened_handle_mount_id != reopened_mount_id
+                or mount_id != reopened_mount_id):
+            raise Refused("workspace identity or mount changed while it was inspected")
+        return {
+            "identity": identity,
+            "device": final.st_dev,
+            "inode": final.st_ino,
+            "mount_id": mount_id,
+            "info": final,
+        }
+    except OSError as error:
+        raise Refused("workspace native identity inspection failed") from error
+    finally:
+        if reopened_fd >= 0:
+            os.close(reopened_fd)
+        if fd >= 0:
+            os.close(fd)
 
 
 def directory_identity_chain(path: pathlib.Path) -> tuple[tuple[int, int], ...]:

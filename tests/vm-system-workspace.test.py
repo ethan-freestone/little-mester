@@ -2306,6 +2306,51 @@ class WorkspaceValidationTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(workspace.Refused):
                 workspace._systemd_bind_path(pathlib.Path(raw))
 
+
+    def test_native_identity_is_separate_from_live_mount_observations(self):
+        first = workspace.inspect_workspace_identity(self.safe_project)
+        second = workspace.inspect_workspace_identity(self.safe_project)
+
+        self.assertEqual(first["identity"], second["identity"])
+        self.assertEqual(set(first["identity"]), {
+            "filesystem_uuid", "subvolume_uuid", "handle_type", "handle"})
+        self.assertNotIn("device", first["identity"])
+        self.assertNotIn("inode", first["identity"])
+        self.assertNotIn("mount_id", first["identity"])
+        self.assertGreater(first["device"], 0)
+        self.assertGreater(first["inode"], 0)
+        self.assertGreater(first["mount_id"], 0)
+        self.assertEqual(first["info"].st_ino, first["inode"])
+
+    def test_replacing_the_directory_at_the_same_path_changes_native_identity(self):
+        expected = workspace.inspect_workspace_identity(self.safe_project)["identity"]
+        displaced = self.root / "displaced"
+        self.safe_project.rename(displaced)
+        self.safe_project.mkdir(mode=0o700)
+
+        current = workspace.inspect_workspace_identity(self.safe_project)
+        self.assertNotEqual(current["identity"], expected)
+        self.assertEqual(current["identity"]["filesystem_uuid"],
+                         expected["filesystem_uuid"])
+
+    def test_btrfs_native_identity_includes_the_containing_subvolume_uuid(self):
+        fs_info = workspace._BtrfsFsInfo()
+        fs_info.fsid[:] = bytes.fromhex("11" * 16)
+        subvolume = workspace._BtrfsSubvolumeInfo()
+        subvolume.treeid = 257
+        subvolume.uuid[:] = bytes.fromhex("22" * 16)
+        with mock.patch.object(workspace, "_ioctl_structure",
+                               side_effect=(fs_info, subvolume)) as ioctl:
+            fs_uuid, subvolume_uuid = workspace._filesystem_uuid(123)
+
+        self.assertEqual(fs_uuid, bytes.fromhex("11" * 16))
+        self.assertEqual(subvolume_uuid, bytes.fromhex("22" * 16))
+        self.assertEqual(ioctl.call_args_list, [
+            mock.call(123, workspace.BTRFS_IOC_FS_INFO, workspace._BtrfsFsInfo),
+            mock.call(123, workspace.BTRFS_IOC_GET_SUBVOL_INFO,
+                      workspace._BtrfsSubvolumeInfo),
+        ])
+
     def test_effective_bind_property_requires_exactly_one_intended_recursive_bind(self):
         source = self.home / "path-safe_2"
         destination = workspace.SHARE_DIR

@@ -50,13 +50,17 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
             adapter_path = pathlib.Path(raw) / "installed/profile-workspace.py"
             adapter_path.parent.mkdir()
             shutil.copy2(source, adapter_path)
+            workspace_identity = {
+                "filesystem_uuid": "ab" * 16, "subvolume_uuid": None,
+                "handle_type": 1, "handle": "01020304",
+            }
             instance = CONTROL._instance(
                 "ci-profile", os.getuid(), sha,
-                workspace_path=str(pathlib.Path(raw) / "workspace"),
-                workspace_device=41, workspace_inode=42, workspace_mount_id=43)
+                workspace_path=str(pathlib.Path(raw) / "workspace"))
             mapping = {
                 "runtime": {"sha": sha, "manifest_sha256": manifest_sha},
-                "workspace": {"device": 41, "inode": 42},
+                "workspace": {"path": str(pathlib.Path(raw) / "workspace"),
+                              "identity": workspace_identity},
             }
             lock_fds = []
 
@@ -87,6 +91,12 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                         loaded_modules[name] = module
                         if pathlib.Path(path) == adapter_path:
                             loaded_workspace_modules.append(module)
+                            patches.enter_context(mock.patch.object(
+                                module, "inspect_workspace_identity", return_value={
+                                    "identity": workspace_identity, "device": 41,
+                                    "inode": 42, "mount_id": 43,
+                                    "info": SimpleNamespace(st_uid=os.getuid()),
+                                }))
                             boundaries["bootstrap"] = patches.enter_context(
                                 mock.patch.object(module, "bootstrap_workspace"))
                             patches.enter_context(
@@ -139,6 +149,8 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                     bootstrap = boundaries["bootstrap"]
                     self.assertEqual(bootstrap.call_args.kwargs["unit"],
                                      instance.workspace_unit)
+                    self.assertEqual(bootstrap.call_args.kwargs["device"], 41)
+                    self.assertEqual(bootstrap.call_args.kwargs["inode"], 42)
                     self.assertEqual(pathlib.Path(policy.__file__), adapter_path)
                     self.assertEqual(hashlib.sha256(adapter_path.read_bytes()).hexdigest(),
                                      hashlib.sha256(source.read_bytes()).hexdigest())

@@ -81,6 +81,15 @@ class InstanceDescriptorTests(unittest.TestCase):
                               instance.workspace_unit, instance.metrics_unit}), 4)
         self.assertEqual(instance.workspace_path, pathlib.Path("/home/owner/project"))
 
+    def test_profile_assignment_path_does_not_require_persisted_live_mount_ids(self):
+        instance = self.profile(workspace_path="/home/owner/project")
+        self.assertEqual(instance.workspace_path, pathlib.Path("/home/owner/project"))
+        self.assertIsNone(instance.workspace_device)
+        self.assertIsNone(instance.workspace_inode)
+        self.assertIsNone(instance.workspace_mount_id)
+        with self.assertRaises(instance_module.InvalidInstance):
+            self.profile(workspace_path="/home/owner/project", workspace_device=8)
+
     def test_profile_resources_and_accounts_are_independent_of_mapping_paths(self):
         first = self.profile()
         other = self.profile(name="test", owner_uid=1001, ssh_port=22226,

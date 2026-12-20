@@ -122,6 +122,66 @@ fails verification; it does not turn itself into a reprovision. Only the
 explicit confirmed `reset` followed by explicit `install` is the supported
 replacement route.
 
+### Durable workspace identity and legacy revalidation
+
+New named-profile workspace records store the canonical path and a native
+identity captured from an opened directory descriptor: the filesystem UUID,
+the containing Btrfs subvolume UUID when the filesystem is Btrfs, and the
+opaque handle returned by Linux `name_to_handle_at(AT_EMPTY_PATH)`, including
+its handle type. Btrfs identity uses `BTRFS_IOC_FS_INFO` and
+`BTRFS_IOC_GET_SUBVOL_INFO`; non-Btrfs filesystems must expose a native
+filesystem UUID interface. The implementation also supports ext4's native
+UUID ioctl on kernels predating `FS_IOC_GETFSUUID`.
+
+`st_dev`, inode, and mount ID are **live observations**, not durable mapping
+identity. They are still captured from no-follow-opened paths and compared
+across validation, bind, daemon-readiness, and publication boundaries. Mount
+IDs are never compared across boots. A filesystem without a supported durable
+UUID or native directory handle is refused; the helper does not fall back to a
+path/inode-only identity. Btrfs transaction generation is not recorded because
+normal writes change it.
+
+Older schema-2 workspace records contain only path, device, inode, and mount
+ID. Those values cannot prove that a directory survived a remount, so the
+helper does not migrate them automatically. `up` and read-only `verify` refuse
+such an assignment until the enrolled owner explicitly revalidates the current
+directory while stopped:
+
+```text
+./lab vm --profile <profile> down
+./lab vm --profile <profile> up --dir /absolute/existing/workspace --reassign
+```
+
+This is explicit authorization to establish a new baseline, not proof of
+historical continuity. The public workflow re-runs no-symlink, owner/mode,
+repository/protected-root, mount-boundary, systemd-path, and profile-overlap
+checks, then atomically replaces only the workspace assignment. It does not
+recreate or rewrite the workspace, disk, runtime pin, keys, or profile. Legacy
+peer paths remain conservative overlap reservations until individually
+revalidated; an unavailable or unsafe peer path prevents a migration rather
+than silently removing that reservation.
+
+### Adjacent identity scope and qualification limits
+
+This change is limited to named-profile workspace assignments. The fixed
+singleton workspace assignment in `system-vm-workspace.py` still uses its
+existing path/device/inode format; this correction neither migrates nor
+qualifies that assignment, so do not infer fixed-singleton remount resilience
+from these tests. Named-profile provisioning artifacts and some protected
+control-transaction journals also persist device/inode pairs for host-local
+file substitution and recovery checks. Those are not workspace mount IDs and
+are not silently replaced here: a changed identity continues to fail closed.
+Any broader conversion needs its own schema/recovery compatibility review.
+
+The current hosted workflow exercises reboot of a disposable guest under an
+ephemeral GitHub-hosted runner. It cannot resume the same host-side orchestration
+after rebooting that runner and does not qualify host reboot, persistent-host
+remount, or actual Btrfs behavior. No hosted job or physical VM was dispatched
+for this correction. Host reboot/remount qualification requires a separately
+orchestrated persistent VM that resumes the test after reboot and inspects the
+same protected assignment; Btrfs qualification also requires an actual Btrfs
+filesystem, not only mocked ioctl coverage.
+
 `up`, `ssh`, `tui`, authentication, and guest-readiness/acceptance operations
 refuse on `unprovisioned` without mutation. Status/display and fixed-helper
 recovery/removal operations may still describe the retained mapping without

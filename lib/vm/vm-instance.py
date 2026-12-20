@@ -94,6 +94,8 @@ class Instance:
     workspace_unit: str
     metrics_unit: str
     workspace_path: pathlib.Path | None
+    # Live validation observations only. Durable profile assignments are
+    # carried by the protected mapping and never inferred from these values.
     workspace_device: int | None
     workspace_inode: int | None
     workspace_mount_id: int | None
@@ -220,7 +222,8 @@ class Instance:
         if workspace_path is None:
             if any(value is not None for value in workspace_identity):
                 raise InvalidInstance("profile workspace identity has no assigned path")
-        elif any(type(value) is not int or value <= 0 for value in workspace_identity):
+        elif not (all(value is None for value in workspace_identity)
+                  or all(type(value) is int and value > 0 for value in workspace_identity)):
             raise InvalidInstance("profile workspace identity is incomplete")
 
         identity = hashlib.sha256(f"{owner_uid}:{name}".encode("ascii")).hexdigest()[:12]

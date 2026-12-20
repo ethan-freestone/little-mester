@@ -1,24 +1,29 @@
 # Ariadne named-profile runbook
 
-**Current disposition: wait for publication of the reviewed lock-fix candidate.**
-The owner reports that an ordinary `./lab vm control update` from candidate
-`27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957` succeeded, repaired the shared
+**Current disposition: preserve Ariadne and wait for publication of this
+workspace-identity correction.** The owner reports that the public signed
+control update on candidate `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` succeeded,
+and startup progressed beyond the prior missing-SHA-lock refusal. It now refuses
+because the persistent mapping stores transient workspace device/mount IDs.
+That physical-host evidence is owner-reported, not independently verified.
+
+Earlier, an ordinary control update from
+`27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957` reportedly repaired the shared
 virtiofs root, retained the damaged prior root, and preserved Ariadne's pinned
 runtime `3582061d95434849395acdff9fc1a7b2af05937f`, disk, workspace assignment,
-and the original development VM. The next `up` was refused with
-`REFUSED: profile coordination lock is unavailable`: the owner reports that
-`/run/little-mester-vm-control` had `host-admission.lock`, `maintenance.lock`,
-and the `sha-27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957.lock`, but no lock for the
-pinned runtime SHA. These are owner-reported physical-host observations; no host
-command was run here and the host was not independently inspected.
+and original development VM. On `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5`, the
+owner reports the same workspace path `/home/ethan/lm-profile-a.C1nTxb`, recorded
+device/inode/mount ID `54/23823360/210`, and current `56/23823360/60`; the
+current directory is reported as UID 1000, mode 0700, on Btrfs
+`/dev/nvme0n1p2[/@home]`. An unchanged path/inode and source spelling do not
+establish continuity, so this code does not automatically bless the old record.
 
-The shared production correction is in `f4d81ab522e314e3c750b5e8557afff92c80d692`;
-test follow-up commit `0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` is Sol Medium
-reviewed with no blockers. The candidate has not been pushed/published yet. Do
-not create a lock manually, reinstall or reset the profile, change its runtime
-pin, reassign its workspace, or clear volatile/transaction state. Startup and
-physical-host acceptance remain unqualified until the owner publishes and
-exercises the reviewed candidate.
+Do not create a lock manually, reinstall/reset/remove the profile, change its
+runtime pin, edit protected mappings, or clear volatile/transaction state. The
+new control update is expected to retain the existing profile and pin; the
+owner must explicitly revalidate the same directory through the public CLI.
+The new candidate, actual Btrfs remount behavior, guest startup, and physical
+acceptance remain unqualified until separately exercised.
 
 ## Evidence and limits
 
@@ -29,12 +34,17 @@ exercises the reviewed candidate.
 - The reported control update repaired the shared root and retained the damaged
   previous root without changing the pinned runtime, disk, workspace assignment,
   or original development VM. No independent host inspection was performed.
-- The subsequent profile start refused because the volatile coordination lock
-  for pinned runtime `3582061d95434849395acdff9fc1a7b2af05937f` was absent. Runtime
+- The first subsequent start refused because the volatile coordination lock for
+  pinned runtime `3582061d95434849395acdff9fc1a7b2af05937f` was absent. Runtime
   consumers may recreate a missing SHA lock; read-only verification/inventory
-  and prune revalidation intentionally do not. Therefore, after the reviewed
-  control update, run `up` before `verify`; after a later reboot, run `up` first
-  again rather than expecting read-only verification to recreate `/run` state.
+  and prune revalidation intentionally do not. The owner reports the lock fix
+  then let startup reach workspace-identity validation.
+- The workspace refusal is explained by source: schema-2 legacy records persist
+  path/device/inode/mount ID, and current mount observations differ. Those
+  fields cannot prove whether this is the same directory after remount. The new
+  helper therefore requires explicit revalidation; it retains filesystem,
+  Btrfs subvolume, file-handle, symlink, ownership/mode, mount-boundary,
+  overlap, and race checks.
 - No successful Ariadne VM start, guest I/O, or profile acceptance is evidenced.
   Preserve exact diagnostics and all transaction/runtime state on any new
   refusal. Never create a lock manually, remove a marker/journal, replace trust,
@@ -63,50 +73,53 @@ exercises the reviewed candidate.
   This is local evidence only; no hosted qualification of this correction or
   physical-host/Ariadne acceptance is claimed.
 
-## Resume the existing profile after the reviewed candidate is published
+## Resume the existing profile after the correction is published
 
-The exact reviewed candidate is
-`0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5` (including production fix
-`f4d81ab522e314e3c750b5e8557afff92c80d692`). The owner must publish it before
-Ariadne can fetch it. On Ariadne, start from a clean checkout, fetch the published
-commit, detach at that exact SHA, and verify the tree before any host operation:
+The correction's exact commit SHA will be recorded here after commit. The owner
+must publish it before Ariadne can fetch it. On Ariadne, start from a clean
+checkout, fetch the published commit, detach at that exact SHA, and verify the
+tree before any host operation:
 
 ```text
 git fetch origin
 test -z "$(git status --porcelain)"
-git cat-file -e '0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5^{commit}'
-git switch --detach 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5
+git cat-file -e '<exact-reviewed-commit>^{commit}'
+git switch --detach <exact-reviewed-commit>
 test -z "$(git status --porcelain)"
 git rev-parse --verify 'HEAD^{commit}'
 ./lab vm profiles show ariadne-test-1
 ./lab vm control update
-./lab vm --profile ariadne-test-1 up
+./lab vm --profile ariadne-test-1 down
+./lab vm --profile ariadne-test-1 up --dir /home/ethan/lm-profile-a.C1nTxb --reassign
 ./lab vm --profile ariadne-test-1 verify
 ./lab vm --profile ariadne-test-1 status
 ./lab vm profiles show ariadne-test-1
 ```
 
-Confirm the printed HEAD is exactly the SHA above and that the public profile
-record still shows the expected runtime/workspace. Approve the exact displayed
-candidate in the ordinary public control-update prompt. Then run the existing
-profile's `up` **without `--dir`** so its assignment is retained. Do not run
-`install`, `profile update --sha`, reset, remove, bootstrap, or a direct installer
-for this repair. The control update changes shared control-plane assets, not the
-profile runtime pin. `up` is the runtime consumer that recreates the absent
-volatile SHA coordination lock; `verify` is read-only and must follow `up`.
-`status` and `profiles show` provide the post-start state check. If any step
-refuses, stop and retain its exact output; do not manufacture lock files or
-clear `/run`/transaction state. If a future update itself is interrupted, use
-only the matching, explicitly reviewed recovery route after administrator review
-of the marker, journal, stage, and installed candidate.
+Replace `<exact-reviewed-commit>` with the SHA recorded above and confirm the
+printed HEAD is exact. Inspect the profile record before updating. Approve the
+exact displayed candidate at the ordinary public control-update prompt. Then
+stop the existing profile and explicitly revalidate the same existing directory
+with `up --dir ... --reassign`; this establishes a new native-identity baseline
+without replacing the workspace or guest data. Do not run `install`, `profile
+update --sha`, reset, remove, bootstrap, or a direct installer. The control
+update does not change the profile runtime pin. `up` recreates the missing
+volatile SHA lock and validates the new workspace identity; read-only `verify`
+must follow the explicit revalidation/start. `status` and `profiles show` provide
+post-start state checks. If any step refuses, stop and retain exact output; do
+not manufacture lock files or clear `/run`/transaction state. The original
+`feat/vm-approach` development VM must remain untouched. If a future update is
+interrupted, use only the matching reviewed recovery route after administrator
+review of marker, journal, stage, and installed candidate.
 
 ## Shared virtiofs-root prerequisite repair
 
-The owner reports this control update has already succeeded on Ariadne. This is
-owner evidence, not an independently inspected host transaction or guest-start
-result. Do not repeat it merely to address the separate missing-SHA-lock refusal;
-first publish and use the exact reviewed lock-fix candidate in the procedure
-above. Do not update/downgrade the host virtiofsd package, hand-edit the root, or
+The owner reports that the earlier control update already succeeded on Ariadne.
+This is owner evidence, not an independently inspected host transaction or
+guest-start result. Do not repeat that old candidate merely to repair the
+virtiofs root. The newly published correction still requires one ordinary public
+control update before the explicit workspace revalidation above. Do not
+update/downgrade the host virtiofsd package, hand-edit the root, or
 rebuild/recreate the profile.
 
 For the owner-reported successful repair, the control update staged and validated

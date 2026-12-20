@@ -3116,8 +3116,7 @@ def _expected_unit_text(instance, *, role: str) -> bytes:
 
 
 def _expected_workspace_dropin(instance) -> bytes:
-    if (instance.kind != "profile" or instance.workspace_path is None
-            or instance.workspace_device is None or instance.workspace_inode is None):
+    if instance.kind != "profile" or instance.workspace_path is None:
         raise Refused("profile has no complete protected workspace assignment")
     bind_workspace = _workspace_policy(instance)._systemd_bind_path(
         instance.workspace_path, pathlib.Path("/workspace")).splitlines()[1]
@@ -3193,14 +3192,21 @@ def _service_workspace(name: str) -> None:
             raise Refused("pinned profile workspace runtime changed before start")
         if mapping["workspace"] is None:
             raise Refused("profile workspace service has no assigned workspace")
+        workspace_record = mapping["workspace"]
+        if "identity" not in workspace_record:
+            raise Refused(
+                "assigned workspace predates durable identity; explicitly revalidate it "
+                "with --dir and --reassign while the profile is stopped")
         _verify_profile_virtiofs_root()
         _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
         policy = _workspace_policy(instance)
         _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
         try:
+            live = policy.inspect_workspace_identity(pathlib.Path("/workspace"))
+            if live["identity"] != workspace_record["identity"]:
+                raise Refused("assigned profile workspace durable identity changed")
             policy.verify_profile_share(
-                pathlib.Path("/workspace"), device=mapping["workspace"]["device"],
-                inode=mapping["workspace"]["inode"])
+                pathlib.Path("/workspace"), device=live["device"], inode=live["inode"])
             runtime_info = os.lstat(pathlib.Path("/run/profile"))
             runtime_mount = policy._mount_context(pathlib.Path("/run/profile"))
         except (OSError, policy.Refused) as error:
@@ -3219,8 +3225,7 @@ def _service_workspace(name: str) -> None:
                 socket_dir=pathlib.Path("/run/profile"),
                 owner_uid=instance.owner_uid, socket_uid=instance.owner_uid,
                 socket_gid=instance.vm_gid, service_name=instance.workspace_user,
-                device=mapping["workspace"]["device"],
-                inode=mapping["workspace"]["inode"],
+                device=live["device"], inode=live["inode"],
                 lock_fds=(maintenance_fd, code_fd, sha_fd), unit=instance.workspace_unit)
         except policy.Refused as error:
             raise Refused(str(error)) from error
@@ -3260,11 +3265,25 @@ def _verify_profile_workspace_started(instance, mapping: dict, *,
     workspace = mapping.get("workspace")
     if not isinstance(workspace, dict):
         raise Refused("profile workspace startup verification has no assigned workspace")
+    if "identity" not in workspace:
+        raise Refused(
+            "assigned workspace predates durable identity; explicitly revalidate it "
+            "with --dir and --reassign while the profile is stopped")
     policy = _workspace_policy(instance)
     try:
+        visible_path = (pathlib.Path("/workspace") if during_start
+                        else pathlib.Path(workspace["path"]))
+        live = policy.inspect_workspace_identity(visible_path)
+        if live["identity"] != workspace["identity"]:
+            raise Refused("assigned profile workspace durable identity changed")
         policy.workspace_ready(unit=instance.workspace_unit, service_name=instance.workspace_user,
-                               owner_uid=instance.owner_uid, device=workspace["device"],
-                               inode=workspace["inode"])
+                               owner_uid=instance.owner_uid, device=live["device"],
+                               inode=live["inode"])
+        confirmed = policy.inspect_workspace_identity(visible_path)
+        if (confirmed["identity"] != workspace["identity"]
+                or (confirmed["device"], confirmed["inode"], confirmed["mount_id"])
+                != (live["device"], live["inode"], live["mount_id"])):
+            raise Refused("assigned profile workspace changed during readiness verification")
         policy.verify_profile_service_socket(
             instance.workspace_runtime, instance.workspace_socket,
             owner_uid=instance.owner_uid, vm_gid=instance.vm_gid)
@@ -3301,18 +3320,21 @@ def _profile_workspace_record(instance, raw_path: str, repository: str,
                              pathlib.Path("/opt/little-mester"),
                              _runtime_root(), instance.state_root, instance.config_root),
             mountpoints=policy._mountpoints(), unsafe_recurse=unsafe_recurse)
-        mount_id = policy.mount_id_for(path)
+        opened_identity, opened_mount_id = policy._native_directory_identity(fd)
+        snapshot = policy.inspect_workspace_identity(path)
         final = os.fstat(fd)
         current = os.stat(path, follow_symlinks=False)
         if (workspace.path != path
                 or (opened.st_dev, opened.st_ino) != workspace.identity
                 or (final.st_dev, final.st_ino) != workspace.identity
                 or (current.st_dev, current.st_ino) != workspace.identity
-                or policy.mount_id_for(path) != mount_id):
+                or snapshot["identity"] != opened_identity
+                or snapshot["device"] != final.st_dev
+                or snapshot["inode"] != final.st_ino
+                or snapshot["mount_id"] != opened_mount_id):
             raise Refused("profile workspace changed while its identity was validated")
         policy._systemd_bind_path(path, pathlib.Path("/workspace"))
-        return {"path": str(path), "device": final.st_dev, "inode": final.st_ino,
-                "mount_id": mount_id}
+        return {"path": str(path), "identity": snapshot["identity"]}
     except (OSError, policy.Refused) as error:
         if isinstance(error, Refused):
             raise
@@ -3322,25 +3344,47 @@ def _profile_workspace_record(instance, raw_path: str, repository: str,
             os.close(fd)
 
 
-def _verify_profile_workspace_record(instance, record: dict) -> None:
+def _verify_profile_workspace_record(instance, record: dict) -> dict:
+    if "identity" not in record:
+        raise Refused(
+            "assigned workspace predates durable identity; explicitly revalidate it "
+            "with --dir and --reassign while the profile is stopped")
+    policy = _workspace_policy(instance)
+    path = pathlib.Path(record["path"])
+    try:
+        live = policy.inspect_workspace_identity(path)
+        current = live["info"]
+        if (current.st_uid != instance.owner_uid
+                or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or live["identity"] != record["identity"]):
+            raise Refused("assigned profile workspace identity changed")
+        policy.reject_nested_mounts(policy._mountpoints(), share_root=path)
+        policy._systemd_bind_path(path, pathlib.Path("/workspace"))
+        return live
+    except (OSError, policy.Refused) as error:
+        if isinstance(error, Refused):
+            raise
+        raise Refused("assigned profile workspace is unavailable or unsafe") from error
+
+
+def _verify_legacy_workspace_reservation(instance, record: dict) -> None:
+    """Keep an old path in overlap accounting without trusting its stale IDs."""
     policy = _workspace_policy(instance)
     path = pathlib.Path(record["path"])
     fd = -1
     try:
         fd, info = policy.open_directory_nofollow(path)
         current = os.fstat(fd)
-        owner = pwd.getpwuid(instance.owner_uid)
-        if (current.st_uid != instance.owner_uid
-                or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                or (current.st_dev, current.st_ino) != (record["device"], record["inode"])
-                or policy.mount_id_for(path) != record["mount_id"]):
-            raise Refused("assigned profile workspace identity changed")
-        if info.st_uid != owner.pw_uid:
-            raise Refused("assigned profile workspace is not owned by its enrolled owner")
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or current.st_uid != instance.owner_uid
+                or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise Refused("legacy workspace reservation is unavailable or unsafe")
+        policy.reject_nested_mounts(policy._mountpoints(), share_root=path)
+        policy._systemd_bind_path(path, pathlib.Path("/workspace"))
     except (OSError, policy.Refused) as error:
         if isinstance(error, Refused):
             raise
-        raise Refused("assigned profile workspace is unavailable or unsafe") from error
+        raise Refused("legacy workspace reservation is unavailable or unsafe") from error
     finally:
         if fd >= 0:
             os.close(fd)
@@ -3368,7 +3412,10 @@ def _check_profile_workspace_overlap(core, instance, record: dict) -> None:
         other = other_mapping["workspace"]
         if other is None:
             continue
-        _verify_profile_workspace_record(other_instance, other)
+        if "identity" in other:
+            _verify_profile_workspace_record(other_instance, other)
+        else:
+            _verify_legacy_workspace_reservation(other_instance, other)
         if _workspace_chain_overlaps(policy, selected, pathlib.Path(other["path"])):
             raise Refused("profile workspace overlaps another named profile assignment")
 
@@ -3431,6 +3478,9 @@ def _commit_profile_workspace(core, mapping: dict, instance, record: dict):
     next_instance = core.instance_from_mapping(
         updated, expected_name=instance.name, expected_owner_uid=instance.owner_uid,
         require_ready=True)
+    if record is not None:
+        _verify_profile_workspace_record(next_instance, record)
+        _check_profile_workspace_overlap(core, next_instance, record)
     expected = _expected_workspace_dropin(next_instance)
     previous = (None if mapping["workspace"] is None
                 else _expected_workspace_dropin(instance))
@@ -5028,9 +5078,10 @@ def _verify_profile_readonly(name: str, caller_uid: int) -> dict[str, Any]:
         expected_dropin = (
             _expected_workspace_dropin(instance) if mapping["workspace"] is not None else None)
         _verify_workspace_dropin(instance, expected_dropin)
+        workspace_live = None
         if mapping["workspace"] is not None:
             _require_recorded_workspace_account(mapping)
-            _verify_profile_workspace_record(instance, mapping["workspace"])
+            workspace_live = _verify_profile_workspace_record(instance, mapping["workspace"])
             _check_profile_workspace_overlap(core, instance, mapping["workspace"])
 
         disk_identity = None
@@ -5051,6 +5102,18 @@ def _verify_profile_readonly(name: str, caller_uid: int) -> dict[str, Any]:
                 unit,
                 expected_dropins=(expected_workspace_dropins if role == "workspace" else set()))
         _check_unit_jobs(_profile_unit_names(instance), action="profile verification")
+        workspace_public = None
+        if mapping["workspace"] is not None:
+            if workspace_live is None:
+                raise Refused("profile workspace live identity was not captured")
+            workspace_public = {
+                "path": mapping["workspace"]["path"],
+                "device": workspace_live["device"],
+                "inode": workspace_live["inode"],
+                "mount_id": workspace_live["mount_id"],
+                "owner_uid": mapping["owner_uid"],
+                "owner_gid": pwd.getpwuid(mapping["owner_uid"]).pw_gid,
+            }
         return {
             "schema_version": 1,
             "name": name,
@@ -5065,14 +5128,7 @@ def _verify_profile_readonly(name: str, caller_uid: int) -> dict[str, Any]:
             "metrics_socket": str(instance.metrics_socket),
             "metrics_user": instance.vm_user,
             "disk": disk_identity,
-            "workspace": (None if mapping["workspace"] is None else {
-                "path": mapping["workspace"]["path"],
-                "device": mapping["workspace"]["device"],
-                "inode": mapping["workspace"]["inode"],
-                "mount_id": mapping["workspace"]["mount_id"],
-                "owner_uid": mapping["owner_uid"],
-                "owner_gid": pwd.getpwuid(mapping["owner_uid"]).pw_gid,
-            }),
+            "workspace": workspace_public,
         }
     finally:
         os.close(sha_fd)

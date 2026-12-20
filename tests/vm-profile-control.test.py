@@ -355,8 +355,10 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
             name="dev", owner_uid=1000, workspace_dropin=pathlib.Path("/unused/dropin"),
             vm_unit="dev-vm.service", proxy_unit="dev-proxy.service",
             workspace_unit="dev-workspace.service", metrics_unit="dev-metrics.service")
-        self.old = {"path": "/old"}
-        self.new = {"path": "/new"}
+        identity = {"filesystem_uuid": "a" * 32, "subvolume_uuid": None,
+                    "handle_type": 1, "handle": "01"}
+        self.old = {"path": "/old", "identity": identity}
+        self.new = {"path": "/new", "identity": {**identity, "handle": "02"}}
         self.mapping = {"workspace": self.old,
                         "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
         self.core = mock.Mock()
@@ -365,6 +367,12 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
                                          Refused=RuntimeError)
         self.events = []
         stack = self.enterContext(contextlib.ExitStack())
+        stack.enter_context(mock.patch.object(
+            CONTROL, "_verify_profile_workspace_record",
+            side_effect=lambda *_args: self.events.append("verify")))
+        stack.enter_context(mock.patch.object(
+            CONTROL, "_check_profile_workspace_overlap",
+            side_effect=lambda *_args: self.events.append("overlap")))
         self.query = stack.enter_context(mock.patch.object(
             CONTROL, "_query_systemd_unit", side_effect=lambda unit: {
                 "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0",
@@ -406,7 +414,8 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.assertEqual(self.mapping["workspace"], self.old)
         self.lifecycle.stop_systemd_units.assert_called_once_with(
             CONTROL._profile_unit_names(self.instance))
-        self.assertEqual(self.events, ["stopped", "empty", "empty", "empty", "empty", "jobs", "publish"])
+        self.assertEqual(self.events, ["stopped", "empty", "empty", "empty", "empty",
+                                       "jobs", "verify", "overlap", "publish"])
         self.assertEqual(self.empty.call_args_list, [
             mock.call(f"/system.slice/{unit}", unit=unit)
             for unit in CONTROL._profile_unit_names(self.instance)])
@@ -441,7 +450,8 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
         self.commit(self.old)
         self.assertEqual(self.run.call_args_list[0].args[0],
                          ["/usr/bin/systemctl", "reset-failed", *CONTROL._profile_unit_names(self.instance)])
-        self.assertEqual(self.events, ["empty"] * 4 + ["jobs", "stopped", "jobs", "publish"])
+        self.assertEqual(self.events, ["empty"] * 4
+                         + ["jobs", "stopped", "jobs", "verify", "overlap", "publish"])
 
     def test_failed_unit_with_old_holders_cannot_hide_its_failure_evidence(self):
         self.query.side_effect = lambda unit: {
@@ -505,6 +515,135 @@ class WorkspaceCommitRevocationTests(unittest.TestCase):
                     self.assert_unpublished()
                 finally:
                     barrier.side_effect = previous
+
+
+class DurableProfileWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.owner_uid = os.getuid()
+        self.temp = tempfile.TemporaryDirectory(prefix="profile-durable-workspace-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name)
+        self.workspace = self.root / "assigned-workspace"
+        self.workspace.mkdir(mode=0o700)
+        os.chmod(self.workspace, 0o700)
+        self.instance = CONTROL._instance("dev", self.owner_uid, "a" * 40)
+        self.mapping = valid_unprovisioned_profile_mapping(
+            "dev", self.owner_uid, "a" * 40)
+
+    def assign(self):
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(CONTROL, "_runtime_root", return_value=self.root / "runtime")):
+            return CONTROL._profile_workspace_record(
+                self.instance, str(self.workspace), str(ROOT), unsafe_recurse=False)
+
+    def test_assignment_persists_native_identity_but_not_device_or_mount_ids(self):
+        record = self.assign()
+        self.assertEqual(set(record), {"path", "identity"})
+        self.assertEqual(record["path"], str(self.workspace))
+        self.assertEqual(set(record["identity"]), {
+            "filesystem_uuid", "subvolume_uuid", "handle_type", "handle"})
+        self.assertNotIn("device", record)
+        self.assertNotIn("inode", record)
+        self.assertNotIn("mount_id", record)
+
+    def test_same_durable_assignment_accepts_changed_live_device_and_mount_ids(self):
+        record = self.assign()
+        info = SimpleNamespace(st_uid=self.owner_uid, st_mode=stat.S_IFDIR | 0o700)
+        live = {"identity": record["identity"], "device": 56,
+                "inode": 23823360, "mount_id": 60, "info": info}
+        policy = SYSTEM_WORKSPACE
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(policy, "inspect_workspace_identity", return_value=live),
+              mock.patch.object(policy, "reject_nested_mounts"),
+              mock.patch.object(policy, "_systemd_bind_path", return_value="bind")):
+            observed = CONTROL._verify_profile_workspace_record(self.instance, record)
+        self.assertEqual((observed["device"], observed["inode"], observed["mount_id"]),
+                         (56, 23823360, 60))
+
+    def test_replaced_directory_at_same_path_is_refused(self):
+        record = self.assign()
+        displaced = self.workspace.with_name("displaced-workspace")
+        self.workspace.rename(displaced)
+        self.workspace.mkdir(mode=0o700)
+        policy = SYSTEM_WORKSPACE
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=policy),
+              mock.patch.object(policy, "reject_nested_mounts"),
+              mock.patch.object(policy, "_systemd_bind_path", return_value="bind")):
+            with self.assertRaisesRegex(CONTROL.Refused, "identity changed"):
+                CONTROL._verify_profile_workspace_record(self.instance, record)
+
+    def test_legacy_peer_reservation_uses_live_safe_path_not_stale_ids(self):
+        legacy = {"path": str(self.workspace), "device": 54,
+                  "inode": 1, "mount_id": 210}
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(SYSTEM_WORKSPACE, "_mountpoints", return_value=()),
+              mock.patch.object(SYSTEM_WORKSPACE, "_systemd_bind_path",
+                                return_value="[Service]\\nBindPaths=...\\n") as bind):
+            CONTROL._verify_legacy_workspace_reservation(self.instance, legacy)
+        bind.assert_called_once_with(self.workspace, pathlib.Path("/workspace"))
+
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(SYSTEM_WORKSPACE, "_mountpoints", return_value=()),
+              mock.patch.object(SYSTEM_WORKSPACE, "_systemd_bind_path",
+                                side_effect=SYSTEM_WORKSPACE.Refused("unrepresentable"))):
+            with self.assertRaisesRegex(CONTROL.Refused, "legacy workspace reservation"):
+                CONTROL._verify_legacy_workspace_reservation(self.instance, legacy)
+
+    def test_legacy_record_requires_owner_confirmed_reassign_of_the_existing_path(self):
+        artifact_identity = {"device": 1, "inode": 101}
+        digest_identity = {**artifact_identity, "sha256": "c" * 64}
+        self.mapping["state"] = "ready"
+        self.mapping["provisioning"] = {
+            "generation": "00000000-0000-4000-8000-000000000001",
+            "artifacts": {
+                "disk": {"device": 1, "inode": 201,
+                         "virtual_size": 64 * 1024**3, "allocated_bytes": 200704},
+                "seed": digest_identity,
+                "host_private": {"device": 1, "inode": 202},
+                "host_public": {**digest_identity, "inode": 203},
+                "client_private": {"device": 1, "inode": 204},
+                "client_public": {**digest_identity, "inode": 205},
+                "known_hosts": {**digest_identity, "inode": 206},
+            },
+        }
+        legacy = {"path": str(self.workspace), "device": 54,
+                  "inode": 23823360, "mount_id": 210}
+        self.mapping["workspace"] = legacy
+        self.mapping = CONTROL._core().validate_mapping(self.mapping)
+        instance = CONTROL._core().instance_from_mapping(self.mapping)
+        original = copy.deepcopy(self.mapping)
+
+        with self.assertRaisesRegex(CONTROL.Refused, "explicitly revalidate"):
+            CONTROL._prepare_profile_workspace(
+                CONTROL._core(), self.mapping, instance, workspace_path=None,
+                repository=None, unsafe_recurse=False, reassign=False)
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(CONTROL, "_runtime_root",
+                                return_value=self.workspace.parent / "runtime")):
+            with self.assertRaisesRegex(CONTROL.Refused, "use --reassign"):
+                CONTROL._prepare_profile_workspace(
+                    CONTROL._core(), self.mapping, instance,
+                    workspace_path=str(self.workspace), repository=str(ROOT),
+                    unsafe_recurse=False, reassign=False)
+
+        with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(CONTROL, "_runtime_root",
+                                return_value=self.workspace.parent / "runtime"),
+              mock.patch.object(CONTROL, "_check_profile_workspace_overlap"),
+              mock.patch.object(CONTROL, "_commit_profile_workspace",
+                                return_value=(self.mapping, instance)) as commit):
+            CONTROL._prepare_profile_workspace(
+                CONTROL._core(), self.mapping, instance,
+                workspace_path=str(self.workspace), repository=str(ROOT),
+                unsafe_recurse=False, reassign=True)
+
+        committed_record = commit.call_args.args[3]
+        self.assertEqual(committed_record["path"], legacy["path"])
+        self.assertEqual(set(committed_record), {"path", "identity"})
+        self.assertEqual(self.mapping["runtime"], original["runtime"])
+        self.assertEqual(self.mapping["provisioning"], original["provisioning"])
+        self.assertEqual(self.mapping["base"], original["base"])
+        self.assertEqual(self.mapping, original)
 
 
 class WorkspaceServiceAccountTests(unittest.TestCase):
@@ -2906,16 +3045,22 @@ server.close()
 
     def test_workspace_start_delegates_to_shared_production_readiness(self):
         instance = CONTROL._instance("dev", 1000, "a" * 40)
-        mapping = {"workspace": {"device": 8, "inode": 19},
+        identity = {"filesystem_uuid": "a" * 32, "subvolume_uuid": "b" * 32,
+                    "handle_type": 1, "handle": "010203"}
+        mapping = {"workspace": {"path": "/home/owner/work", "identity": identity},
                    "accounts": {"vm": {}, "proxy": {}, "workspace": {}}}
         policy = SimpleNamespace(Refused=RuntimeError, workspace_ready=mock.Mock(),
-                                 verify_profile_service_socket=mock.Mock())
+                                 verify_profile_service_socket=mock.Mock(),
+                                 inspect_workspace_identity=mock.Mock(return_value={
+                                     "identity": identity, "device": 56,
+                                     "inode": 23823360, "mount_id": 60}))
         with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
               mock.patch.object(CONTROL, "_workspace_policy", return_value=policy)):
             CONTROL._verify_profile_workspace_started(instance, mapping)
         policy.workspace_ready.assert_called_once_with(
             unit=instance.workspace_unit, service_name=instance.workspace_user,
-            owner_uid=1000, device=8, inode=19)
+            owner_uid=1000, device=56, inode=23823360)
+        self.assertEqual(policy.inspect_workspace_identity.call_count, 2)
         policy.verify_profile_service_socket.assert_called_once()
 
     def test_forced_stop_qmp_recovery_removes_only_an_owned_dead_socket(self):
