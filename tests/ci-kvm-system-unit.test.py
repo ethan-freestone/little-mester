@@ -2922,7 +2922,7 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertNotIn("build_guest_cloud_init_status_command() {\n  local checker_payload", stage)
         self.assertIn(
             '"/usr/local/libexec/lm-ci-kvm-cloud-init-status.py"', stage)
-        self.assertIn("module.probe_virtiofsd()", sources["workspace gate"])
+        self.assertIn("module.verify_runtime()", sources["workspace gate"])
         root_verifier = (ROOT / "lib/vm/runtime-root.py").read_text()
         self.assertIn("os.chroot(root)", root_verifier)
         self.assertIn('["/usr/bin/virtiofsd", "--version"]', root_verifier)

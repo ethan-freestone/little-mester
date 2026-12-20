@@ -9,6 +9,7 @@ and each backing descriptor have been revalidated.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import ctypes
 import dataclasses
@@ -43,6 +44,7 @@ from typing import Any, TypedDict
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 FIXED_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
+CONTROL_JOURNAL_ROOT = pathlib.Path("/var/lib/little-mester-vm-control-transactions")
 PROFILE_UNIT_DIRECTORY = pathlib.Path("/etc/systemd/system")
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 MAPPING_ROOT = CONFIG / "profiles"
@@ -54,6 +56,36 @@ SHA_LOCK_PREFIX = "sha-"
 CODE_LOCK = CONFIG / "code-update.lock"
 CODE_MARKER = CONFIG / "code-update.in-progress"
 OWNER_RECORD = CONFIG / "profile-control-owner.json"
+PROFILE_CONTROL_CORE = pathlib.Path("/usr/libexec/little-mester-vm/profile-control-core.py")
+PROFILE_INSTANCE_POLICY = pathlib.Path("/usr/libexec/little-mester-vm/vm-instance.py")
+PROFILE_WORKSPACE_ADAPTER = FIXED_LIB / "profile-workspace.py"
+PROFILE_CONTROL_SUDOERS = pathlib.Path(
+    "/etc/sudoers.d/little-mester-vm-profile-control")
+PROFILE_CONTROL_TMPFILES = pathlib.Path(
+    "/usr/lib/tmpfiles.d/little-mester-vm-control.conf")
+PROFILE_CONTROL_GUARDS = {
+    "little-mester-vm.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-proxy.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-proxy.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-workspace.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-workspace.service.d/95-profile-exclusion.conf"),
+    "little-mester-vm-metrics.service": pathlib.Path(
+        "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"),
+}
+CONTROL_ASSETS = {
+    FIXED_LIB / "runtime-root.py": 0o644,
+    FIXED_LIB / "vm-code-lock.py": 0o644,
+    PROFILE_CONTROL_CORE: 0o644,
+    PROFILE_INSTANCE_POLICY: 0o644,
+    FIXED_HELPER: 0o755,
+    PROFILE_WORKSPACE_ADAPTER: 0o644,
+    FIXED_LIB / "profile-virtiofs-root.json": 0o644,
+    PROFILE_CONTROL_SUDOERS: 0o440,
+    OWNER_RECORD: 0o600,
+    PROFILE_CONTROL_TMPFILES: 0o644,
+    **{path: 0o644 for path in PROFILE_CONTROL_GUARDS.values()},
+}
 MAX_REQUEST = 12 * 1024
 MAX_GUEST_COMMAND_ARGUMENTS = 64
 MAX_GUEST_COMMAND_BYTES = 4 * 1024
@@ -466,10 +498,17 @@ def _code_lock_policy():
 
 
 def _workspace_policy(instance):
-    name = ("profile_control_workspace_policy_" + instance.runtime_sha
-            if getattr(instance, "kind", None) == "profile"
-            else "profile_control_workspace_policy")
-    return _load_module(name, _lib_path("system-vm-workspace.py", instance))
+    if getattr(instance, "kind", None) == "profile":
+        # This adapter is a separately installed shared-control asset rather
+        # than a file from the immutable runtime. Authenticate the complete
+        # manifest/receipt before executing it.
+        _verify_control_manifest(required=True)
+        path = PROFILE_WORKSPACE_ADAPTER
+        _check_protected_ancestry(path.parent)
+        _require_regular(path, uid=0, gid=0, mode=CONTROL_ASSETS[path])
+        return _load_module("profile_control_workspace_policy_shared", path)
+    return _load_module("profile_control_workspace_policy",
+                        _lib_path("system-vm-workspace.py", instance))
 
 
 def _safe_root_dir(path: pathlib.Path, *, uid: int = 0, gid: int = 0,
@@ -1979,7 +2018,7 @@ def _expected_singleton_guard_bytes() -> bytes:
 def _expected_control_manifest(helper_digest: str) -> dict:
     guard_digest = hashlib.sha256(_expected_singleton_guard_bytes()).hexdigest()
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "helper_api": PROFILE_CONTROL_API,
         "helper": {"path": str(FIXED_HELPER), "sha256": helper_digest},
         "guards": {
@@ -1987,6 +2026,92 @@ def _expected_control_manifest(helper_digest: str) -> dict:
             for unit, path in sorted(SINGLETON_GUARDS.items())
         },
     }
+
+
+def _verify_committed_control_receipt(manifest: dict, manifest_bytes: bytes) -> None:
+    receipt_id = manifest.get("receipt")
+    if not isinstance(receipt_id, str) or re.fullmatch(r"[0-9a-f]{32}", receipt_id) is None:
+        raise Refused("signed profile-control manifest has an invalid installation receipt")
+    _check_protected_ancestry(CONTROL_JOURNAL_ROOT)
+    try:
+        root_info = os.lstat(CONTROL_JOURNAL_ROOT)
+        receipt_path = CONTROL_JOURNAL_ROOT / f"{receipt_id}.json"
+        receipt_info = os.lstat(receipt_path)
+    except OSError as error:
+        raise Refused("committed profile-control installation receipt is unavailable") from error
+    if (not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)
+            or root_info.st_uid != 0 or root_info.st_gid != 0
+            or stat.S_IMODE(root_info.st_mode) != 0o700
+            or not stat.S_ISREG(receipt_info.st_mode) or stat.S_ISLNK(receipt_info.st_mode)
+            or receipt_info.st_uid != 0 or receipt_info.st_gid != 0
+            or stat.S_IMODE(receipt_info.st_mode) != 0o600
+            or receipt_info.st_nlink != 1):
+        raise Refused("committed profile-control installation receipt has unsafe metadata")
+    try:
+        raw = _read_bounded(receipt_path, uid=0, mode=0o600, limit=8 * 1024 * 1024)
+        receipt = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError, Refused) as error:
+        raise Refused("committed profile-control installation receipt is malformed") from error
+    canonical = (json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True)).encode("ascii")
+    if canonical != raw or type(receipt) is not dict or not isinstance(receipt.get("sha256"), str):
+        raise Refused("committed profile-control installation receipt is not canonical")
+    body = {key: value for key, value in receipt.items() if key != "sha256"}
+    expected_seal = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"),
+                   ensure_ascii=True).encode("ascii")).hexdigest()
+    if (not secrets.compare_digest(receipt["sha256"], expected_seal)
+            or set(body) != {"schema_version", "owner", "operation", "transaction_id",
+                             "candidate_sha", "artifact_sha256", "bootstrap_state",
+                             "phase", "targets"}
+            or body.get("schema_version") != 1 or body.get("owner") != "profile-control"
+            or body.get("operation") not in ("bootstrap", "update")
+            or body.get("transaction_id") != receipt_id or body.get("phase") != "committed"
+            or not isinstance(body.get("candidate_sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", body["candidate_sha"]) is None
+            or not isinstance(body.get("artifact_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", body["artifact_sha256"]) is None
+            or body.get("bootstrap_state") not in ("all-absent", "installed")
+            or not isinstance(body.get("targets"), list)):
+        raise Refused("profile-control installation receipt is not a committed signed update")
+    rows = {}
+    previous = None
+    for row in body["targets"]:
+        if (type(row) is not dict or set(row) != {"path", "prior", "candidate"}
+                or not isinstance(row["path"], str)
+                or (previous is not None and row["path"] <= previous)):
+            raise Refused("profile-control receipt target inventory is malformed")
+        previous = row["path"]
+        candidate = row["candidate"]
+        if (type(candidate) is not dict
+                or set(candidate) != {"mode", "size", "sha256", "payload"}
+                or type(candidate["mode"]) is not int
+                or type(candidate["size"]) is not int or candidate["size"] < 0
+                or not isinstance(candidate["sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", candidate["sha256"]) is None
+                or not isinstance(candidate["payload"], str)):
+            raise Refused("profile-control receipt candidate is malformed")
+        try:
+            candidate_bytes = base64.b64decode(candidate["payload"], validate=True)
+        except (ValueError, TypeError) as error:
+            raise Refused("profile-control receipt candidate payload is malformed") from error
+        if (len(candidate_bytes) != candidate["size"]
+                or hashlib.sha256(candidate_bytes).hexdigest() != candidate["sha256"]):
+            raise Refused("profile-control receipt candidate integrity failed")
+        rows[row["path"]] = candidate
+    expected_paths = {str(path) for path in CONTROL_ASSETS} | {str(CONTROL_MANIFEST)}
+    if set(rows) != expected_paths:
+        raise Refused("profile-control receipt differs from the fixed protected-asset inventory")
+    manifest_candidate = rows[str(CONTROL_MANIFEST)]
+    if base64.b64decode(manifest_candidate["payload"], validate=True) != manifest_bytes:
+        raise Refused("installed profile-control manifest is not the receipt's committed candidate")
+    expected_assets = {
+        path: {"mode": candidate["mode"], "size": candidate["size"],
+               "sha256": candidate["sha256"]}
+        for path, candidate in rows.items() if path != str(CONTROL_MANIFEST)
+    }
+    if manifest.get("assets") != expected_assets:
+        raise Refused("profile-control manifest asset inventory differs from its receipt")
 
 
 def _verify_control_manifest(*, required: bool) -> dict | None:
@@ -2011,9 +2136,10 @@ def _verify_control_manifest(*, required: bool) -> dict | None:
     except (UnicodeError, json.JSONDecodeError, Refused) as error:
         raise Refused("signed singleton guard manifest is malformed") from error
     if (type(manifest) is not dict
-            or set(manifest) != {"schema_version", "helper_api", "helper", "guards"}
+            or set(manifest) != {"schema_version", "helper_api", "helper", "guards",
+                                 "assets", "receipt"}
             or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] != 1
+            or manifest["schema_version"] != 2
             or type(manifest.get("helper_api")) is not int
             or manifest["helper_api"] != PROFILE_CONTROL_API):
         raise Refused("signed singleton guard manifest has an unsupported API")
@@ -2028,8 +2154,26 @@ def _verify_control_manifest(*, required: bool) -> dict | None:
     if helper_info.st_nlink != 1:
         raise Refused("signed singleton helper has unsafe link count")
     expected = _expected_control_manifest(helper["sha256"])
-    if manifest != expected:
-        raise Refused("signed singleton guard manifest differs from the fixed artifact")
+    mismatched = [key for key, value in expected.items() if manifest.get(key) != value]
+    if mismatched:
+        raise Refused("signed profile-control manifest differs from the fixed artifact")
+    assets = manifest.get("assets")
+    if (type(assets) is not dict
+            or set(assets) != {str(path) for path in CONTROL_ASSETS}):
+        raise Refused("signed profile-control manifest has an incomplete asset inventory")
+    for path, mode in CONTROL_ASSETS.items():
+        identity = assets[str(path)]
+        if (type(identity) is not dict or set(identity) != {"mode", "size", "sha256"}
+                or identity.get("mode") != mode or type(identity.get("size")) is not int
+                or identity["size"] < 0 or not isinstance(identity.get("sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]) is None):
+            raise Refused("signed profile-control manifest contains a malformed asset identity")
+        _check_protected_ancestry(path.parent)
+        asset_info = _require_regular(path, uid=0, gid=0, mode=mode,
+                                      digest=identity["sha256"])
+        if asset_info.st_nlink != 1 or asset_info.st_size != identity["size"]:
+            raise Refused(f"signed profile-control asset metadata differs from its manifest ({path.name})")
+    _verify_committed_control_receipt(manifest, raw)
     for unit, path in SINGLETON_GUARDS.items():
         _check_protected_ancestry(path.parent)
         _require_regular(path, uid=0, gid=0, mode=0o644,

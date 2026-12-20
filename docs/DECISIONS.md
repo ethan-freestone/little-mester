@@ -377,6 +377,21 @@ prerequisite and recommends control update. The operation must not retarget
 profiles or alter their disks, workspaces, trust, runtime pins, or unrelated
 host infrastructure. Do not add a second repair command or installer.
 
+2026-12-20 follow-up: the named-profile workspace adapter and daemon
+compatibility policy are shared
+control-plane assets, not compatibility choices embedded in a profile pin. The
+signed control bundle installs the adapter at a separate path (leaving the
+singleton-owned helper alone) and centralizes daemon validation in the shared
+runtime-root verifier. A profile pinned to `3582061` can therefore use the
+reviewed pair after a control update without changing its runtime SHA or
+persistent state. Schema-2 manifests enumerate protected-asset identities and
+identify their committed transaction receipt. Legacy schema-1 installations
+are replaceable only when exactly one committed journal matches all installed
+candidate bytes; journal `prior` snapshots are not provenance. Missing or
+ambiguous provenance fails closed. This signed receipt reuses the existing
+control journal and transactional updater rather than adding a parallel
+manifest database or installer.
+
 The broader dependency-lifecycle inventory and policy work is deferred to ticket
 #72. Investigate whether the existing signed isolated-root mechanism can manage
 verified private artifacts for dependencies that genuinely need precise control;

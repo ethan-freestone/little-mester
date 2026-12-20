@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract that profile workspace services resolve the selected pinned runtime module."""
+"""Contract that profile workspace services resolve the signed shared adapter."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ CONTROL = load("test_workspace_bootstrap_path_control", ROOT / "lib/vm/profile-c
 
 
 class SharedPinnedWorkspacePathTests(unittest.TestCase):
-    def test_production_service_resolves_and_executes_the_selected_runtime_module(self):
+    def test_production_service_resolves_the_signed_shared_adapter_not_pinned_copy(self):
         source = ROOT / "lib/vm/system-vm-workspace.py"
         sha = "d" * 40
         manifest_sha = "e" * 64
@@ -43,9 +43,13 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lm-workspace-path-contract-") as raw:
             runtime_root = pathlib.Path(raw) / "runtime"
             runtime = runtime_root / sha
-            module_path = runtime / "lib/vm/system-vm-workspace.py"
-            module_path.parent.mkdir(parents=True)
-            shutil.copy2(source, module_path)
+            pinned_copy = runtime / "lib/vm/system-vm-workspace.py"
+            pinned_copy.parent.mkdir(parents=True)
+            pinned_copy.write_text("raise RuntimeError('pinned workspace policy must not load')\n",
+                                   encoding="ascii")
+            adapter_path = pathlib.Path(raw) / "installed/profile-workspace.py"
+            adapter_path.parent.mkdir()
+            shutil.copy2(source, adapter_path)
             instance = CONTROL._instance(
                 "ci-profile", os.getuid(), sha,
                 workspace_path=str(pathlib.Path(raw) / "workspace"),
@@ -81,7 +85,7 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                             return loaded_modules[name]
                         module = original_load_module(name, path)
                         loaded_modules[name] = module
-                        if pathlib.Path(path) == module_path:
+                        if pathlib.Path(path) == adapter_path:
                             loaded_workspace_modules.append(module)
                             boundaries["bootstrap"] = patches.enter_context(
                                 mock.patch.object(module, "bootstrap_workspace"))
@@ -96,6 +100,10 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                         mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
                         mock.patch.object(CONTROL, "_check_protected_ancestry"),
                         mock.patch.object(CONTROL, "_require_regular"),
+                        mock.patch.object(CONTROL, "PROFILE_WORKSPACE_ADAPTER", adapter_path),
+                        mock.patch.object(
+                            CONTROL, "CONTROL_ASSETS",
+                            {**CONTROL.CONTROL_ASSETS, adapter_path: 0o644}),
                         mock.patch.object(CONTROL, "_take_maintenance_lock", side_effect=lock_fd),
                         mock.patch.object(CONTROL, "_take_code_lock", side_effect=lock_fd),
                         mock.patch.object(CONTROL, "_take_sha_lock", side_effect=lock_fd),
@@ -114,6 +122,8 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                                           side_effect=load_runtime_module),
                     ):
                         patches.enter_context(patcher)
+                    verify_manifest = patches.enter_context(mock.patch.object(
+                        CONTROL, "_verify_control_manifest", return_value={}))
                     resolve_production = patches.enter_context(mock.patch.object(
                         CONTROL, "_workspace_policy", wraps=CONTROL._workspace_policy))
                     policy = CONTROL._workspace_policy(instance)
@@ -124,13 +134,16 @@ class SharedPinnedWorkspacePathTests(unittest.TestCase):
                         f"service workspace {instance.name}\n", production_unit)
                     CONTROL._service_workspace(instance.name)
                     self.assertGreaterEqual(resolve_production.call_count, 2)
+                    self.assertEqual(verify_manifest.call_count, resolve_production.call_count)
                     self.assertIs(loaded_workspace_modules[0], policy)
                     bootstrap = boundaries["bootstrap"]
                     self.assertEqual(bootstrap.call_args.kwargs["unit"],
                                      instance.workspace_unit)
-                    self.assertEqual(pathlib.Path(policy.__file__), module_path)
-                    self.assertEqual(hashlib.sha256(module_path.read_bytes()).hexdigest(),
+                    self.assertEqual(pathlib.Path(policy.__file__), adapter_path)
+                    self.assertEqual(hashlib.sha256(adapter_path.read_bytes()).hexdigest(),
                                      hashlib.sha256(source.read_bytes()).hexdigest())
+                    self.assertFalse(any(pathlib.Path(module.__file__) == pinned_copy
+                                         for module in loaded_workspace_modules))
             finally:
                 for fd in lock_fds:
                     try:

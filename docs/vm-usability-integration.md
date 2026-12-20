@@ -1932,15 +1932,24 @@ repair. The operation preserves enrolled trust, profile runtime pins, disks,
 workspaces, and unrelated host infrastructure. No separate repair command or
 installer is introduced.
 
-The shared-root control update does not replace the workspace policy embedded in
-an existing immutable profile runtime. A profile pinned to `3582061` still has
-the 1.13.2-only version allowlist and will reject a 1.15.0 daemon even after the
-shared root is repaired. Where 1.15.0 is present, use a separately reviewed and
-owner-authorized `./lab vm --profile NAME --sha SHA update` on the stopped
-profile to move it to a runtime whose workspace policy explicitly supports
-1.15.0; this changes the runtime pin but preserves the profile's disk and
-workspace. Do not describe control update alone as restoring startup for an
-older pinned runtime.
+The signed control bundle installs a dedicated shared workspace adapter for
+named profiles; it does not overwrite the singleton's workspace helper or any
+immutable profile runtime. The adapter uses the shared `runtime-root.py`
+verification API, which owns the reviewed daemon-version policy and runs the
+probe only after validating the isolated-root inventory. Thus a profile pinned
+to `3582061` can use the reviewed 1.15.0 daemon after a successful control
+update without changing its runtime pin, disk, workspace, or settings. The
+profile's lifecycle and application code remain pinned to its immutable
+runtime. This is source/test evidence for the designed path, not physical-host
+effectiveness or confinement qualification.
+
+Schema-2 control manifests bind each protected asset's mode, size, and digest
+and name the committed transaction-journal receipt that records the candidate
+bytes. Before a signed replacement, the updater authenticates current assets
+against that receipt; a missing, malformed, ambiguous, or mismatched receipt
+fails closed. A legacy schema-1 manifest is accepted only when exactly one
+committed journal coherently matches its helper, guards, and every installed
+target. Journal `prior` snapshots are not treated as installation provenance.
 
 Upstream source review for the immediate version pair: 1.13.2 uses the reviewed
 namespace sandbox, default `seccomp=kill`, and defaults inode file handles to

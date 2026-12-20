@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
+import copy
 import dataclasses
 import fcntl
 import hashlib
@@ -19,6 +21,7 @@ import pty
 import pwd
 import re
 import shlex
+import shutil
 import socket
 import stat
 import struct
@@ -740,7 +743,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
                     CONTROL._runtime_manifest(sha)
 
-    def test_named_workspace_policy_uses_the_selected_manifest_runtime_not_singleton(self):
+    def test_named_workspace_policy_uses_shared_signed_adapter_not_pinned_runtime(self):
         sha = "f" * 40
         with tempfile.TemporaryDirectory(prefix="lm-runtime-workspace-policy-") as temporary:
             directory = pathlib.Path(temporary)
@@ -775,8 +778,9 @@ class RuntimeInventoryTests(unittest.TestCase):
 
             singleton = directory / "singleton-lib"
             singleton.mkdir()
-            (singleton / "system-vm-workspace.py").write_bytes(
-                b"not the selected runtime workspace module\n")
+            selected_workspace = singleton / "profile-workspace.py"
+            selected_workspace.write_bytes(
+                (ROOT / "lib/vm/system-vm-workspace.py").read_bytes())
             control_entrypoint = directory / "control" / "profile-control.py"
             control_entrypoint.parent.mkdir()
             instance = SimpleNamespace(kind="profile", runtime_sha=sha)
@@ -792,7 +796,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                 return fd
 
             system_vm_name = "profile_control_system_vm_lifecycle_" + sha
-            workspace_name = "profile_control_workspace_policy_" + sha
+            workspace_name = "profile_control_workspace_policy_shared"
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(
                     CONTROL, "_runtime_root", return_value=runtime_parent))
@@ -801,6 +805,15 @@ class RuntimeInventoryTests(unittest.TestCase):
                     CONTROL, "_take_sha_lock", side_effect=take_sha_lock))
                 stack.enter_context(mock.patch.object(CONTROL, "FIXED_LIB", singleton))
                 stack.enter_context(mock.patch.object(
+                    CONTROL, "PROFILE_WORKSPACE_ADAPTER", selected_workspace))
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "CONTROL_ASSETS", {**CONTROL.CONTROL_ASSETS,
+                                                selected_workspace: 0o644}))
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "_require_regular", return_value=SimpleNamespace(st_nlink=1)))
+                manifest_verifier = stack.enter_context(mock.patch.object(
+                    CONTROL, "_verify_control_manifest", return_value={}))
+                stack.enter_context(mock.patch.object(
                     CONTROL, "__file__", str(control_entrypoint)))
                 for patcher in self.root_owned_stats(runtime_parent):
                     stack.enter_context(patcher)
@@ -808,6 +821,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                     with CONTROL._system_vm_lease(instance, mapping) as _lifecycle:
                         policy = CONTROL._workspace_policy(instance)
                         self.assertEqual(pathlib.Path(policy.__file__), selected_workspace)
+                        manifest_verifier.assert_called_once_with(required=True)
                         self.assertEqual(
                             policy._systemd_bind_path(pathlib.Path("/owner/workspace")),
                             "[Service]\nBindPaths=/owner/workspace:"
@@ -817,10 +831,9 @@ class RuntimeInventoryTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         os.fstat(lock_fds[0])
 
-                    # A helper changed after its immutable manifest was made
-                    # cannot be loaded through the same named-profile route.
-                    selected_workspace.write_bytes(
-                        selected_workspace.read_bytes() + b"# post-manifest change\n")
+                    # The lifecycle runtime remains tied to its immutable
+                    # manifest even though workspace host policy is shared.
+                    selected_lifecycle.write_bytes(b"tampered after manifest\n")
                     with (self.assertRaisesRegex(CONTROL.Refused, "digest or identity changed"),
                           CONTROL._system_vm_lease(instance, mapping)):
                         self.fail("tampered named workspace policy reached the lease")
@@ -8911,60 +8924,444 @@ class SignedBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unverified"):
                 INSTALLER._validate_existing_profile_control_assets(targets)
 
-    def test_missing_shared_verifier_is_additive_only_for_legacy_control_helper(self):
-        path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
-        targets = {path: (self.payloads["lib/vm/runtime-root.py"], 0o644)}
-        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
-              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
-              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime"),
-              mock.patch.object(pathlib.Path, "read_bytes", return_value=b"# old signed helper\n") as read):
+    def test_schema1_control_assets_require_one_coherent_committed_receipt(self):
+        transaction_id = "a" * 32
+        targets = INSTALLER._control_targets(
+            ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
+            pathlib.Path("/opt/little-mester/v3"), transaction_id="b" * 32)
+        old_manifest = {
+            "schema_version": 1,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {"path": str(INSTALLER.PROFILE_CONTROL_HELPER),
+                       "sha256": hashlib.sha256(self.payloads["lib/vm/profile-control.py"])
+                       .hexdigest()},
+            "guards": {
+                unit: {"path": str(path),
+                       "sha256": hashlib.sha256(INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD)
+                       .hexdigest()}
+                for unit, path in sorted(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.items())
+            },
+        }
+        old_manifest_bytes = (json.dumps(
+            old_manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        legacy_targets = {path: value for path, value in targets.items()
+                          if path != INSTALLER.PROFILE_WORKSPACE_ADAPTER}
+        legacy_targets[INSTALLER.PROFILE_CONTROL_MANIFEST] = (old_manifest_bytes, 0o644)
+        rows = []
+        states = {}
+        for path, (payload, mode) in sorted(legacy_targets.items(), key=lambda item: str(item[0])):
+            candidate = {"mode": mode, "size": len(payload),
+                         "sha256": hashlib.sha256(payload).hexdigest(),
+                         "payload": base64.b64encode(payload).decode("ascii")}
+            rows.append({"path": str(path), "prior": None, "candidate": candidate})
+            states[path] = {"uid": 0, "gid": 0, "mode": mode, "size": len(payload),
+                            "sha256": candidate["sha256"]}
+        states[INSTALLER.PROFILE_CONTROL_MANIFEST]["content"] = (
+            base64.b64encode(old_manifest_bytes).decode("ascii"))
+        receipt = INSTALLER._control_seal({
+            "schema_version": 1, "owner": "profile-control", "operation": "update",
+            "transaction_id": transaction_id, "candidate_sha": "c" * 40,
+            "artifact_sha256": "d" * 64, "bootstrap_state": "installed",
+            "phase": "committed", "targets": rows,
+        })
+        journal_root = self.directory / "journals"
+        journal_root.mkdir()
+        (journal_root / f"{transaction_id}.json").write_text("receipt", encoding="ascii")
+        records = {journal_root / f"{transaction_id}.json": receipt}
+        stale_id = "0" * 32
+        stale_body = copy.deepcopy(INSTALLER._control_verify_seal(receipt))
+        stale_body["transaction_id"] = stale_id
+        for row in stale_body["targets"]:
+            if row["path"] == str(INSTALLER.PROFILE_CONTROL_HELPER):
+                stale_payload = b"previous committed helper generation"
+                row["candidate"] = {
+                    "mode": 0o755, "size": len(stale_payload),
+                    "sha256": hashlib.sha256(stale_payload).hexdigest(),
+                    "payload": base64.b64encode(stale_payload).decode("ascii"),
+                }
+        stale_path = journal_root / f"{stale_id}.json"
+        stale_path.write_text("older committed receipt", encoding="ascii")
+        records[stale_path] = INSTALLER._control_seal(stale_body)
+
+        def read_record(path, **_kwargs):
+            self.assertIn(path, records)
+            return records[path]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(pathlib.Path, "exists", return_value=True))
+            stack.enter_context(mock.patch.object(INSTALLER, "_profile_control_guard_installed"))
+            stack.enter_context(mock.patch.object(
+                INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root))
+            stack.enter_context(mock.patch.object(INSTALLER, "_ensure_control_journal_root"))
+            stack.enter_context(mock.patch.object(INSTALLER, "_control_read_json",
+                                                  side_effect=read_record))
+            state_lookup = lambda path, **_kwargs: states.get(pathlib.Path(path))
+            stack.enter_context(mock.patch.object(INSTALLER, "_control_target_state",
+                                                  side_effect=state_lookup))
             INSTALLER._validate_existing_profile_control_assets(targets)
-            read.return_value = self.payloads["lib/vm/profile-control.py"]
-            with self.assertRaisesRegex(RuntimeError, "drifted"):
+            second_id = "e" * 32
+            second_body = INSTALLER._control_verify_seal(receipt)
+            second_body["transaction_id"] = second_id
+            second_path = journal_root / f"{second_id}.json"
+            second_path.write_text("second receipt", encoding="ascii")
+            records[second_path] = INSTALLER._control_seal(second_body)
+            with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
+                INSTALLER._validate_existing_profile_control_assets(targets)
+            second_path.unlink()
+            records.pop(second_path)
+
+            drift = dict(states[INSTALLER.PROFILE_CONTROL_CORE])
+            drift["sha256"] = "0" * 64
+            states[INSTALLER.PROFILE_CONTROL_CORE] = drift
+            body = INSTALLER._control_verify_seal(receipt)
+            for row in body["targets"]:
+                if row["path"] == str(INSTALLER.PROFILE_CONTROL_CORE):
+                    row["prior"] = drift
+            receipt = INSTALLER._control_seal(body)
+            records[journal_root / f"{transaction_id}.json"] = receipt
+            with self.assertRaisesRegex(RuntimeError, "missing or ambiguous"):
                 INSTALLER._validate_existing_profile_control_assets(targets)
 
-    def test_existing_update_accepts_only_exact_prior_verifier_and_does_not_preflight_root(self):
-        path = pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
-        targets = {path: (self.payloads["lib/vm/runtime-root.py"], 0o644)}
-        previous = {"uid": 0, "gid": 0, "mode": 0o644, "size": 123,
-                    "sha256": INSTALLER.PREVIOUS_RUNTIME_ROOT_SHA256}
-        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
-              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
-              mock.patch.object(INSTALLER, "_control_target_state", return_value=previous),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime") as verify):
-            # A damaged/missing shared root must reach the authorized transaction;
-            # the exact parent-commit verifier is the only legacy replacement allowed.
-            INSTALLER._validate_existing_profile_control_assets(targets)
-            verify.assert_not_called()
-            previous["sha256"] = "0" * 64
-            with self.assertRaisesRegex(RuntimeError, "drifted"):
-                INSTALLER._validate_existing_profile_control_assets(targets)
-            verify.assert_not_called()
+    def test_production_update_authenticates_legacy_receipt_repairs_root_and_preserves_profile(self):
+        old_sha = "3582061d95434849395acdff9fc1a7b2af05937f"
 
-    def test_previous_shared_verifier_allowlist_matches_exact_parent_blob(self):
-        previous = subprocess.run(
-            ["/usr/bin/git", "-C", str(ROOT), "show",
-             "3582061d95434849395acdff9fc1a7b2af05937f:lib/vm/runtime-root.py"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            check=True)
-        self.assertEqual(hashlib.sha256(previous.stdout).hexdigest(),
-                         INSTALLER.PREVIOUS_RUNTIME_ROOT_SHA256)
+        def git_blob(revision, relative):
+            return subprocess.run(
+                ["/usr/bin/git", "-C", str(ROOT), "show", f"{revision}:{relative}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=True).stdout
 
-    def test_missing_signed_control_core_is_additive_but_existing_drift_refuses(self):
-        path = INSTALLER.PROFILE_CONTROL_CORE
-        targets = {path: (self.payloads["lib/vm/profile-control-core.py"], 0o644)}
-        with (mock.patch.object(pathlib.Path, "exists", return_value=True),
-              mock.patch.object(pathlib.Path, "is_symlink", return_value=False),
-              mock.patch.object(INSTALLER, "_profile_control_guard_installed"),
-              mock.patch.object(INSTALLER, "_control_target_state", return_value=None),
-              mock.patch.object(INSTALLER, "_verify_profile_virtiofs_runtime")):
-            INSTALLER._validate_existing_profile_control_assets(targets)
-            drifted = {"uid": 0, "gid": 0, "mode": 0o644, "size": 1,
-                       "sha256": "0" * 64}
-            with mock.patch.object(INSTALLER, "_control_target_state", return_value=drifted):
-                with self.assertRaisesRegex(RuntimeError, "drifted"):
-                    INSTALLER._validate_existing_profile_control_assets(targets)
+        host = self.directory / "host"
+        lib = host / "usr/lib/little-mester-vm"
+        execdir = host / "usr/libexec/little-mester-vm"
+        config = host / "etc/little-mester-vm"
+        systemd = host / "etc/systemd/system"
+        target_by_relative = {
+            "lib/vm/runtime-root.py": lib / "runtime-root.py",
+            "lib/vm/system-vm-workspace.py": lib / "profile-workspace.py",
+            "lib/vm/profile-control-core.py": execdir / "profile-control-core.py",
+            "lib/vm/vm-instance.py": execdir / "vm-instance.py",
+            "lib/vm/vm-code-lock.py": lib / "vm-code-lock.py",
+            "lib/vm/profile-control.py": execdir / "profile-control",
+            "lib/vm/profile-virtiofs-root.json": lib / "profile-virtiofs-root.json",
+            "sudoers/little-mester-vm-profile-control":
+                host / "etc/sudoers.d/little-mester-vm-profile-control",
+            "systemd-tmpfiles/little-mester-vm-control.conf":
+                host / "usr/lib/tmpfiles.d/little-mester-vm-control.conf",
+        }
+        for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES:
+            if relative.startswith("systemd/"):
+                unit_dropin = pathlib.PurePosixPath(relative).parts[1]
+                unit = unit_dropin.removesuffix(".d")
+                target_by_relative[relative] = systemd / unit_dropin / "95-profile-exclusion.conf"
+        bundle_files = {
+            relative: (target_by_relative[relative], mode)
+            for relative, (_target, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items()
+        }
+        guard_targets = {
+            unit: bundle_files[
+                f"systemd/{unit}.d/95-profile-exclusion.conf"][0]
+            for unit in INSTALLER.PROFILE_CONTROL_GUARD_TARGETS
+        }
+        manifest_path = execdir / "control-manifest.json"
+        owner_record = config / "profile-control-owner.json"
+        journal_root = host / "var/lib/little-mester-vm-control-transactions"
+        marker_path = config / "code-update.in-progress"
+        trust_path = self.public_key
+        runtime_root = self.directory / "v3"
+        candidate_root = runtime_root / ("e" * 40)
+        candidate_root.mkdir(parents=True)
+        for relative, payload in self.payloads.items():
+            destination = candidate_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(payload)
+
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=1001)
+        self.public_key.chmod(0o644)
+        config.mkdir(parents=True, exist_ok=True)
+        for path, _mode in bundle_files.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        journal_root.mkdir(parents=True)
+        os.chmod(journal_root, 0o700)
+
+        old_installer_source = git_blob(old_sha, "tools/vm-system-install").decode("utf-8")
+        old_installer_tree = ast.parse(old_installer_source)
+        old_guard_node = next(node for node in old_installer_tree.body
+                              if isinstance(node, ast.Assign)
+                              and any(isinstance(name, ast.Name)
+                                      and name.id == "PROFILE_CONTROL_GUARD_PAYLOAD"
+                                      for name in node.targets))
+        old_guard_payload = ast.literal_eval(old_guard_node.value)
+        old_api_node = next(node for node in old_installer_tree.body
+                            if isinstance(node, ast.Assign)
+                            and any(isinstance(name, ast.Name)
+                                    and name.id == "PROFILE_CONTROL_API"
+                                    for name in node.targets))
+        old_api = ast.literal_eval(old_api_node.value)
+        old_helper = git_blob(old_sha, "lib/vm/profile-control.py")
+        old_manifest = {
+            "schema_version": 1,
+            "helper_api": old_api,
+            "helper": {"path": str(target_by_relative["lib/vm/profile-control.py"]),
+                       "sha256": hashlib.sha256(old_helper).hexdigest()},
+            "guards": {
+                unit: {"path": str(target),
+                       "sha256": hashlib.sha256(old_guard_payload).hexdigest()}
+                for unit, target in sorted(guard_targets.items())
+            },
+        }
+        old_manifest_bytes = (json.dumps(
+            old_manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        old_targets = {}
+        for relative, (target, mode) in bundle_files.items():
+            if relative == "lib/vm/system-vm-workspace.py":
+                continue
+            payload = git_blob(old_sha, relative)
+            old_targets[target] = (payload, mode)
+        old_targets[owner_record] = (
+            (json.dumps({"schema_version": 2, "uid": owner.pw_uid,
+                         "runtime_root": str(runtime_root)},
+                        sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"),
+            0o600)
+        old_targets[manifest_path] = (old_manifest_bytes, 0o644)
+        for path, (payload, mode) in old_targets.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            path.chmod(mode)
+
+        prior_transaction = "1" * 32
+        prior_artifact = hashlib.sha256(b"previous signed control artifact").hexdigest()
+        prior_rows = []
+        for path, (payload, mode) in sorted(old_targets.items(), key=lambda item: str(item[0])):
+            prior_rows.append({
+                "path": str(path), "prior": None,
+                "candidate": {"mode": mode, "size": len(payload),
+                              "sha256": hashlib.sha256(payload).hexdigest(),
+                              "payload": base64.b64encode(payload).decode("ascii")},
+            })
+        prior_receipt = INSTALLER._control_seal({
+            "schema_version": 1, "owner": "profile-control", "operation": "update",
+            "transaction_id": prior_transaction, "candidate_sha": old_sha,
+            "artifact_sha256": prior_artifact, "bootstrap_state": "installed",
+            "phase": "committed", "targets": prior_rows,
+        })
+        (journal_root / f"{prior_transaction}.json").write_bytes(
+            INSTALLER._control_canonical(prior_receipt))
+        (journal_root / f"{prior_transaction}.json").chmod(0o600)
+
+        damaged_root = host / "usr/lib/little-mester-vm/virtiofs-root"
+        damaged_root.mkdir(parents=True)
+        (damaged_root / "broken-loader").write_bytes(b"diagnostic evidence")
+        profile_mapping = config / "profiles/ariadne-test-1.json"
+        profile_mapping.parent.mkdir(parents=True)
+        workspace = self.directory / "ariadne-workspace"
+        workspace.mkdir()
+        (workspace / "preserved.txt").write_text("workspace data", encoding="ascii")
+        mapping_bytes = (json.dumps({
+            "runtime": {"sha": old_sha, "manifest_sha256": "f" * 64},
+            "workspace": {"path": str(workspace), "device": 1, "inode": 2},
+        }, sort_keys=True) + "\n").encode("ascii")
+        profile_mapping.write_bytes(mapping_bytes)
+        disk = host / "var/lib/little-mester-vm/profiles/ariadne-test-1/disk.qcow2"
+        disk.parent.mkdir(parents=True)
+        disk.write_bytes(b"persistent profile disk")
+        original_vm_disk = host / "var/lib/little-mester-vm/disk.qcow2"
+        original_vm_disk.write_bytes(b"original development VM disk")
+        for current, directories, _files in os.walk(host):
+            os.chmod(current, 0o755)
+            for name in directories:
+                os.chmod(pathlib.Path(current) / name, 0o755)
+        os.chmod(journal_root, 0o700)
+        preserved_profile_state = (mapping_bytes, disk.read_bytes(),
+                                  (workspace / "preserved.txt").read_bytes(),
+                                  original_vm_disk.read_bytes())
+
+        bundle = self.bundle()
+        signature = self.sign(bundle)
+        bundle_path = self.directory / "update-control.tar"
+        signature_path = self.directory / "update-control.tar.sig"
+        bundle_path.write_bytes(bundle)
+        signature_path.write_bytes(signature)
+
+        layout = INSTALLER.ProfileControlLayout(
+            state_directory=host / "var/lib/little-mester-vm",
+            config_directory=config, systemd_unit_directory=systemd,
+            system_units=tuple(guard_targets), manifest=manifest_path,
+            guard_targets=tuple(guard_targets.items()))
+
+        real_fstat = os.fstat
+        real_chown = os.chown
+        real_fchown = os.fchown
+        real_run = subprocess.run
+
+        def fixture_fd_path(fd):
+            try:
+                raw = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                return None
+            if raw.endswith(" (deleted)"):
+                raw = raw[:-10]
+            return pathlib.Path(raw)
+
+        def fixture_fstat(fd):
+            info = real_fstat(fd)
+            path = fixture_fd_path(fd)
+            if path is None or (path != self.directory and self.directory not in path.parents):
+                return info
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+
+        def fixture_chown(path, uid, gid, *args, **kwargs):
+            path = pathlib.Path(path)
+            if path == self.directory or self.directory in path.parents:
+                return None
+            return real_chown(path, uid, gid, *args, **kwargs)
+
+        def fixture_fchown(fd, uid, gid):
+            path = fixture_fd_path(fd)
+            if path is not None and (path == self.directory or self.directory in path.parents):
+                return None
+            return real_fchown(fd, uid, gid)
+
+        def host_run(argv, *args, **kwargs):
+            if argv[0] in ("/usr/sbin/visudo", "/usr/bin/systemctl"):
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return real_run(argv, *args, **kwargs)
+
+        def repair_root(recipe, *, transaction_id, repair_existing):
+            self.assertTrue(repair_existing)
+            self.assertTrue((damaged_root / "broken-loader").is_file())
+            shutil.rmtree(damaged_root)
+            damaged_root.mkdir()
+            (damaged_root / "manifest.json").write_text(
+                f"validated {transaction_id}\n", encoding="ascii")
+
+        patches = {
+            "PROFILE_CONTROL_BUNDLE_FILES": bundle_files,
+            "PROFILE_CONTROL_GUARD_TARGETS": guard_targets,
+            "PROFILE_RUNTIME_ROOT_VERIFIER": target_by_relative["lib/vm/runtime-root.py"],
+            "PROFILE_CODE_LOCK_ASSET": target_by_relative["lib/vm/vm-code-lock.py"],
+            "PROFILE_WORKSPACE_ADAPTER": target_by_relative["lib/vm/system-vm-workspace.py"],
+            "PROFILE_CONTROL_CORE": target_by_relative["lib/vm/profile-control-core.py"],
+            "PROFILE_INSTANCE_POLICY": target_by_relative["lib/vm/vm-instance.py"],
+            "PROFILE_CONTROL_HELPER": target_by_relative["lib/vm/profile-control.py"],
+            "PROFILE_CONTROL_MANIFEST": manifest_path,
+            "PROFILE_CONTROL_SUDOERS": target_by_relative[
+                "sudoers/little-mester-vm-profile-control"],
+            "PROFILE_CONTROL_TMPFILES": target_by_relative[
+                "systemd-tmpfiles/little-mester-vm-control.conf"],
+            "OWNER_RECORD": owner_record,
+            "PROFILE_CONTROL_JOURNAL_ROOT": journal_root,
+            "CODE_UPDATE_MARKER": marker_path,
+            "PROFILE_CONTROL_TRUST_KEY": trust_path,
+            "PROFILE_VIRTIOFS_ROOT_RECIPE": target_by_relative[
+                "lib/vm/profile-virtiofs-root.json"],
+        }
+        control_assets = {target: mode for target, mode in bundle_files.values()}
+        control_assets.update({owner_record: 0o600,
+                               target_by_relative["lib/vm/profile-control-core.py"]: 0o644,
+                               target_by_relative["lib/vm/vm-instance.py"]: 0o644,
+                               target_by_relative["systemd-tmpfiles/little-mester-vm-control.conf"]: 0o644})
+
+        with root_owned_fixture_metadata(self.directory, (layout,)):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam",
+                                                      return_value=SimpleNamespace(
+                                                          gr_gid=997, gr_mem=["test-owner"])))
+                stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam",
+                                                      return_value=owner))
+                for name, value in patches.items():
+                    stack.enter_context(mock.patch.object(INSTALLER, name, value))
+                stack.enter_context(mock.patch.object(INSTALLER, "_default_profile_control_layout",
+                                                      return_value=layout))
+                stack.enter_context(mock.patch.object(INSTALLER, "_record_profile_control_directories"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_read_bootstrap_ownership_record",
+                                                      return_value=({}, {"legacy_unowned": False})))
+                stack.enter_context(mock.patch.object(INSTALLER, "_profile_control_bootstrap_state",
+                                                      return_value="installed"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_control_assert_bootstrap_recovery_state"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_code_update_lock",
+                                                      return_value=40))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_code_update_lock"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_take_profile_control_lock",
+                                                      return_value=41))
+                stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_take_profile_catalog_control_lock",
+                                                      return_value=None))
+                stack.enter_context(mock.patch.object(INSTALLER, "_validate_profile_control_catalog_and_runtime"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_require_system_units_stopped"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_verify_effective_unit_guard"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_ensure_profile_control_directories"))
+                root_repair = stack.enter_context(mock.patch.object(
+                    INSTALLER, "_install_profile_virtiofs_root", side_effect=repair_root))
+                stack.enter_context(mock.patch.object(INSTALLER, "_verify_profile_virtiofs_root"))
+                stack.enter_context(mock.patch.object(INSTALLER,
+                                                      "_cleanup_profile_virtiofs_root_backup",
+                                                      return_value=True))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fstat",
+                                                      side_effect=fixture_fstat))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "chown",
+                                                      side_effect=fixture_chown))
+                stack.enter_context(mock.patch.object(INSTALLER.os, "fchown",
+                                                      side_effect=fixture_fchown))
+                stack.enter_context(mock.patch.object(INSTALLER.subprocess, "run",
+                                                      side_effect=host_run))
+                INSTALLER.install_profile_control(
+                    candidate_root, "test-owner", str(bundle_path), str(signature_path),
+                    layout=layout)
+
+                root_repair.assert_called_once()
+                self.assertTrue(root_repair.call_args.kwargs["repair_existing"])
+                new_manifest = json.loads(manifest_path.read_bytes())
+                self.assertEqual(new_manifest["schema_version"], 2)
+                self.assertNotEqual(new_manifest["receipt"], prior_transaction)
+
+                # The installed v2 manifest and receipt are consumed by the
+                # production profile-control verifier, not merely synthesized.
+                control_patches = {
+                    "FIXED_LIB": lib,
+                    "FIXED_HELPER": target_by_relative["lib/vm/profile-control.py"],
+                    "CONTROL_MANIFEST": manifest_path,
+                    "CONTROL_JOURNAL_ROOT": journal_root,
+                    "OWNER_RECORD": owner_record,
+                    "PROFILE_CONTROL_CORE": target_by_relative[
+                        "lib/vm/profile-control-core.py"],
+                    "PROFILE_INSTANCE_POLICY": target_by_relative["lib/vm/vm-instance.py"],
+                    "PROFILE_WORKSPACE_ADAPTER": target_by_relative[
+                        "lib/vm/system-vm-workspace.py"],
+                    "PROFILE_CONTROL_SUDOERS": target_by_relative[
+                        "sudoers/little-mester-vm-profile-control"],
+                    "PROFILE_CONTROL_TMPFILES": target_by_relative[
+                        "systemd-tmpfiles/little-mester-vm-control.conf"],
+                    "PROFILE_CONTROL_GUARDS": guard_targets,
+                    "SINGLETON_GUARDS": guard_targets,
+                    "CONTROL_ASSETS": control_assets,
+                }
+                for name, value in control_patches.items():
+                    stack.enter_context(mock.patch.object(CONTROL, name, value))
+                stack.enter_context(mock.patch.object(CONTROL, "_check_protected_ancestry"))
+                stack.enter_context(mock.patch.object(
+                    CONTROL, "_expected_singleton_guard_bytes",
+                    return_value=INSTALLER.PROFILE_CONTROL_GUARD_PAYLOAD))
+                CONTROL._verify_control_manifest(required=True)
+
+                self.assertEqual((profile_mapping.read_bytes(), disk.read_bytes(),
+                                  (workspace / "preserved.txt").read_bytes(),
+                                  original_vm_disk.read_bytes()), preserved_profile_state)
+
+                runtime_asset = target_by_relative["lib/vm/runtime-root.py"]
+                runtime_asset.write_bytes(b"unauthorized drift")
+                with self.assertRaisesRegex(CONTROL.Refused, "digest differs"):
+                    CONTROL._verify_control_manifest(required=True)
+                before_journals = set(journal_root.iterdir())
+                with self.assertRaisesRegex(RuntimeError, "differs from its inventory"):
+                    INSTALLER.install_profile_control(
+                        candidate_root, "test-owner", str(bundle_path), str(signature_path),
+                        layout=layout)
+                self.assertEqual(set(journal_root.iterdir()), before_journals)
+                self.assertFalse(marker_path.exists())
 
     def test_signed_core_dependencies_do_not_overwrite_default_vm_assets(self):
         default_core = pathlib.Path(
@@ -8976,7 +9373,7 @@ class SignedBundleTests(unittest.TestCase):
                          INSTALLER.PROFILE_INSTANCE_POLICY.parent)
         targets = INSTALLER._control_targets(
             ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
-            pathlib.Path("/opt/little-mester/v3"))
+            pathlib.Path("/opt/little-mester/v3"), transaction_id="a" * 32)
         self.assertEqual(targets[INSTALLER.PROFILE_CONTROL_CORE],
                          (self.payloads["lib/vm/profile-control-core.py"], 0o644))
         self.assertEqual(targets[INSTALLER.PROFILE_INSTANCE_POLICY],
@@ -8984,6 +9381,14 @@ class SignedBundleTests(unittest.TestCase):
         code_lock_path = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
         self.assertEqual(targets[code_lock_path],
                          (self.payloads["lib/vm/vm-code-lock.py"], 0o644))
+        self.assertEqual(targets[INSTALLER.PROFILE_WORKSPACE_ADAPTER],
+                         (self.payloads["lib/vm/system-vm-workspace.py"], 0o644))
+        manifest = json.loads(targets[INSTALLER.PROFILE_CONTROL_MANIFEST][0])
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["receipt"], "a" * 32)
+        self.assertEqual(set(manifest["assets"]),
+                         {str(path) for path in targets
+                          if path != INSTALLER.PROFILE_CONTROL_MANIFEST})
 
     def test_committed_candidate_ci_bundle_passes_production_verifier(self):
         result = subprocess.run(
@@ -9339,6 +9744,7 @@ class SignedBundleTests(unittest.TestCase):
         real_fstat = os.fstat
         real_chown = os.chown
         real_fchown = os.fchown
+        real_run = subprocess.run
 
         def fixture_fd_path(fd):
             try:

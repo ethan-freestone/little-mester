@@ -210,6 +210,16 @@ def verify(root=ROOT, recipe=RECIPE):
         raise RuntimeError("minimal-root inventory differs from manifest")
 
 
+def verify_runtime(root=ROOT, recipe=RECIPE):
+    """Verify the complete shared runtime and its reviewed host-daemon API."""
+    verify(root, recipe)
+    result = probe_virtiofsd(root)
+    version = result.stdout.strip()
+    if result.returncode or version not in REVIEWED_VIRTIOFSD_VERSIONS:
+        raise RuntimeError("shared virtiofs daemon loader/interface is not reviewed")
+    return version
+
+
 def main(arguments=None):
     """Run the version probe only inside the exact pinned minimal root."""
     arguments = sys.argv[1:] if arguments is None else arguments

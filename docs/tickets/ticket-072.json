@@ -8,7 +8,7 @@
   "title": "Define lifecycle policy for host and runtime dependencies",
   "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
   "created_at": "2026-12-19T22:47:23.589Z",
-  "updated_at": "2026-12-20T00:25:08.264Z",
+  "updated_at": "2026-12-20T02:22:00Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -42,13 +42,16 @@
     ],
     "created": [
       "docs/DECISIONS.md C.9 and docs/vm-usability-integration.md — immediate virtiofs compatibility decision, host-package preservation policy, shared signed isolated-root reuse and qualification boundaries.",
-      "tests/vm-runtime-root.test.py::RuntimeRootTests and tests/vm-system-workspace.test.py — immediate two-version contract and isolated-probe behavior."
+      "tests/vm-runtime-root.test.py::RuntimeRootTests and tests/vm-system-workspace.test.py — immediate two-version contract and isolated-probe behavior.",
+      "tools/vm-system-install and lib/vm/profile-control.py — schema-2 protected-asset identities and committed control-journal receipt verification, with coherent schema-1 migration checks.",
+      "tests/vm-profile-control.test.py::SignedBundleTests.test_production_update_authenticates_legacy_receipt_repairs_root_and_preserves_profile — production signed-update flow from a simulated 3582061 installation, including root repair, profile-state preservation, post-update verification, and drift refusal."
     ],
     "cases": [
       "2026-12-19 decision C.9 accepts only virtiofsd 1.13.2 and 1.15.0 for this correction, explicitly preserves host packages, prefers justified ranges/capability checks elsewhere, and reuses the existing signed shared-root construction/probe/publication/recovery path. This is a bounded immediate decision, not completion of the cross-cutting inventory or runtime lifecycle policy.",
       "Actual host daemon execution/confinement and physical-host acceptance are still unqualified; retain the deferred scope and do not promote broad policy criteria from source review alone.",
       "Owner-reported Ariadne virtiofsd 1.15.0/missing-loader symptom motivates the immediate reviewed compatibility pair, but host/package/root state was not independently verified and no physical acceptance is claimed.",
-      "2026-12-20 final local validation: ./scripts/validate --serial PASS on the complete uncommitted worktree based on source HEAD 3582061d95434849395acdff9fc1a7b2af05937f (workers=1, 227.629s); Bats, Python, Node/ticket-store, ShellCheck, Ruff/mypy and workflow validation groups passed. This is local evidence only. No hosted rerun/dispatch, real host virtiofsd execution/confinement, Ariadne exercise, or physical acceptance is claimed. This validates only the implementation/tests in this worktree, not the deferred full dependency inventory, actual daemon behavior/confinement, or broader runtime lifecycle criteria."
+      "2026-12-20 prior local validation: ./scripts/validate --serial PASS on an earlier uncommitted worktree based on source HEAD 3582061d95434849395acdff9fc1a7b2af05937f (workers=1, 227.629s); this is historical evidence and does not validate the current architecture changes.",
+      "2026-12-20 bounded architecture correction: named profiles now use a dedicated signed shared workspace adapter, and the shared runtime-root API owns daemon-version verification. Schema-2 manifests record protected-asset identities and a committed journal receipt; legacy schema-1 installs must match exactly one coherent committed receipt, stale journal generations are skipped, and journal prior snapshots are not used as provenance. Existing signed update, journal, and root-repair paths are reused; host packages and profile pins/state are not changed. Final local `./scripts/validate --serial` passed on the working tree based on source HEAD `67c517cfd5d35b59d559354feb662053e5b8003a` (workers=1, 222.733s). The full dependency inventory, actual daemon confinement, and physical-host acceptance remain pending; no acceptance criteria were promoted."
     ]
   },
   "models_used": []

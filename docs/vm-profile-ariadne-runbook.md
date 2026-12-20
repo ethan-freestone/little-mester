@@ -166,23 +166,17 @@ transaction, resume only with:
 ./lab vm control update --recover
 ```
 
-The control update alone does **not** make the existing `3582061` profile accept
-virtiofsd 1.15.0: that immutable runtime's workspace policy allows only 1.13.2.
-After the shared-root repair succeeds, the owner must separately authorize and
-apply a compatible runtime update while the profile is stopped before using
-1.15.0. For this candidate, the separate command is:
-
-```text
-./lab vm --profile ariadne-test-1 --sha <reviewed-candidate-sha> update
-```
-
-This explicitly changes the profile's pinned runtime SHA; it is not part of
-`control update` and must not be run under an instruction to preserve the pin.
-It preserves the existing profile data and workspace but is a separate owner
-decision. Never use it as a shared-root repair workaround. Startup does not
-repair the shared root automatically. Physical-host startup, guest I/O, and
-owner acceptance remain unclaimed until the owner exercises the workflow and
-supplies evidence.
+The signed control update also installs a separate shared workspace adapter
+and centralizes the reviewed daemon-version check in the shared
+`runtime-root.py` verifier. The named profile therefore consults control-plane
+policy for the host daemon instead of the `3582061` runtime's older
+workspace-policy copy. A successful control update is intended to allow the
+existing profile pin to remain unchanged while it accepts the reviewed
+1.15.0 daemon; do **not** run `profile update --sha` for this repair. The update
+still preserves the profile's disk, workspace assignment, trust, and original
+`feat/vm-approach` VM. Startup does not repair the shared root automatically.
+Physical-host startup, guest I/O, and owner acceptance remain unclaimed until
+the owner exercises the workflow and supplies evidence.
 
 ## Profile workflow after the trust and candidate blockers are resolved
 

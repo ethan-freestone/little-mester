@@ -119,6 +119,30 @@ class RuntimeRootTests(unittest.TestCase):
             self.assertEqual(verifier.main(["probe-virtiofsd"]), 0)
         self.assertEqual(verifier.main(["probe-virtiofsd", "/tmp/other-root"]), 64)
 
+    def test_shared_verifier_owns_version_validation_after_integrity_check(self):
+        supported = __import__("subprocess").CompletedProcess(
+            ["/usr/bin/virtiofsd", "--version"], 0, "virtiofsd 1.15.0\n", "")
+        with (mock.patch.object(verifier, "verify") as verify,
+              mock.patch.object(verifier, "probe_virtiofsd", return_value=supported) as probe):
+            self.assertEqual(verifier.verify_runtime("root", "recipe"), "virtiofsd 1.15.0")
+        verify.assert_called_once_with("root", "recipe")
+        probe.assert_called_once_with("root")
+        for result in (
+                __import__("subprocess").CompletedProcess([], 0, "virtiofsd 1.14.0\n", ""),
+                __import__("subprocess").CompletedProcess([], 1, "virtiofsd 1.15.0\n", "")):
+            with (self.subTest(result=result),
+                  mock.patch.object(verifier, "verify"),
+                  mock.patch.object(verifier, "probe_virtiofsd", return_value=result),
+                  self.assertRaisesRegex(RuntimeError, "loader/interface")):
+                verifier.verify_runtime("root", "recipe")
+
+    def test_shared_verifier_does_not_probe_unverified_inventory(self):
+        with (mock.patch.object(verifier, "verify", side_effect=RuntimeError("bad inventory")),
+              mock.patch.object(verifier, "probe_virtiofsd") as probe,
+              self.assertRaisesRegex(RuntimeError, "bad inventory")):
+            verifier.verify_runtime("root", "recipe")
+        probe.assert_not_called()
+
     def test_default_install_builds_before_provision_and_workspace_imports_shared_api(self):
         installer = ast.parse((SOURCE / "tools/vm-system-install").read_text())
         inventory = next(node.value for node in installer.body if isinstance(node, ast.Assign)

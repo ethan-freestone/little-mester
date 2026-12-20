@@ -219,11 +219,6 @@ PROFILE_CONTROL_TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 PROFILE_CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
-# The prior source revision (3582061) shipped this exact shared verifier. It
-# was not covered by the schema-1 control manifest, so allow only this known
-# predecessor during the one-time authenticated upgrade.
-PREVIOUS_RUNTIME_ROOT_SHA256 = (
-    "090160af072be7a583293c41242024405e7c5169e367463ee8beafee826dcf83")
 PROFILE_CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 PROFILE_CONTROL_API = 3
 _SYSTEM_ACCEPTANCE_MODULE = None
@@ -303,16 +298,22 @@ PROFILE_VIRTIOFS_ROOT_RECIPE = pathlib.Path(
     "/usr/lib/little-mester-vm/profile-virtiofs-root.json")
 PROFILE_CONTROL_CORE = pathlib.Path("/usr/libexec/little-mester-vm/profile-control-core.py")
 PROFILE_INSTANCE_POLICY = pathlib.Path("/usr/libexec/little-mester-vm/vm-instance.py")
+PROFILE_RUNTIME_ROOT_VERIFIER = pathlib.Path(
+    "/usr/lib/little-mester-vm/runtime-root.py")
+PROFILE_CODE_LOCK_ASSET = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
+PROFILE_WORKSPACE_ADAPTER = pathlib.Path(
+    "/usr/lib/little-mester-vm/profile-workspace.py")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
     "lib/vm/runtime-root.py":
-        (pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"), 0o644),
+        (PROFILE_RUNTIME_ROOT_VERIFIER, 0o644),
+    "lib/vm/system-vm-workspace.py": (PROFILE_WORKSPACE_ADAPTER, 0o644),
     "lib/vm/profile-control-core.py": (PROFILE_CONTROL_CORE, 0o644),
     "lib/vm/vm-instance.py": (PROFILE_INSTANCE_POLICY, 0o644),
     "lib/vm/vm-code-lock.py":
-        (pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"), 0o644),
+        (PROFILE_CODE_LOCK_ASSET, 0o644),
     "lib/vm/profile-control.py": (PROFILE_CONTROL_HELPER, 0o755),
     "lib/vm/profile-virtiofs-root.json": (PROFILE_VIRTIOFS_ROOT_RECIPE, 0o644),
     "sudoers/little-mester-vm-profile-control": (PROFILE_CONTROL_SUDOERS, 0o440),
@@ -510,15 +511,13 @@ def _verify_profile_virtiofs_root(root: pathlib.Path, recipe_sha256: str) -> Non
 
 
 def _verify_profile_virtiofs_runtime(root: pathlib.Path, recipe_sha256: str) -> None:
-    _verify_profile_virtiofs_root(root, recipe_sha256)
     verifier = _runtime_root_verifier()
+    if recipe_sha256 != verifier.RECIPE_SHA256:
+        refuse("minimal-root recipe pin differs from the shared verifier")
     try:
-        probe = verifier.probe_virtiofsd(root)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("shared virtiofs daemon isolated probe could not run") from error
-    if (probe.returncode
-            or probe.stdout.strip() not in verifier.REVIEWED_VIRTIOFSD_VERSIONS):
-        refuse("shared virtiofs daemon failed the reviewed isolated version/interface probe")
+        verifier.verify_runtime(root, PROFILE_VIRTIOFS_ROOT_RECIPE)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise RuntimeError("shared minimal root does not satisfy its signed runtime contract") from error
 
 
 def _virtiofs_root_transaction_path(root: pathlib.Path, transaction_id: str,
@@ -1418,21 +1417,17 @@ def _control_candidate_record(record: dict | None, payload: bytes, mode: int) ->
 
 
 def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[str, bytes],
-                     runtime_root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
+                     runtime_root: pathlib.Path, *,
+                     transaction_id: str | None = None) -> dict[pathlib.Path, tuple[bytes, int]]:
     recipe = payloads["lib/vm/profile-virtiofs-root.json"]
     _profile_virtiofs_recipe(recipe)
+    if transaction_id is None:
+        transaction_id = secrets.token_hex(16)
+    if re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        refuse("profile-control receipt identity is malformed")
     helper = payloads["lib/vm/profile-control.py"]
     helper_digest = hashlib.sha256(helper).hexdigest()
     guard_digest = hashlib.sha256(PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
-    manifest = {
-        "schema_version": 1,
-        "helper_api": PROFILE_CONTROL_API,
-        "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
-        "guards": {unit: {"path": str(target), "sha256": guard_digest}
-                   for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())},
-    }
-    manifest_payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-                        + "\n").encode("ascii")
     owner_payload = (json.dumps({"schema_version": 2, "uid": owner_info.pw_uid,
                                  "runtime_root": str(runtime_root)},
                                 sort_keys=True, separators=(",", ":"))
@@ -1440,16 +1435,15 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
     if runtime_root.name != "v3" or not runtime_root.is_absolute():
         refuse("pinned profile runtime parent is not the fixed v3 installation root")
     targets = {
-        pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"):
+        PROFILE_RUNTIME_ROOT_VERIFIER:
             (payloads["lib/vm/runtime-root.py"], 0o644),
-        pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"):
+        PROFILE_CODE_LOCK_ASSET:
             (payloads["lib/vm/vm-code-lock.py"], 0o644),
         PROFILE_CONTROL_CORE: (payloads["lib/vm/profile-control-core.py"], 0o644),
         PROFILE_INSTANCE_POLICY: (payloads["lib/vm/vm-instance.py"], 0o644),
         PROFILE_CONTROL_HELPER: (helper, 0o755),
         PROFILE_VIRTIOFS_ROOT_RECIPE: (recipe, 0o644),
         PROFILE_CONTROL_SUDOERS: (payloads["sudoers/little-mester-vm-profile-control"], 0o440),
-        PROFILE_CONTROL_MANIFEST: (manifest_payload, 0o644),
         OWNER_RECORD: (owner_payload, 0o600),
         PROFILE_CONTROL_TMPFILES: (
             payloads["systemd-tmpfiles/little-mester-vm-control.conf"], 0o644),
@@ -1463,6 +1457,26 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
             if payloads[relative] != PROFILE_CONTROL_GUARD_PAYLOAD:
                 refuse("signed singleton exclusion guard bytes differ from the fixed contract")
             targets[target] = (payloads[relative], mode)
+        elif relative == "lib/vm/system-vm-workspace.py":
+            # A dedicated signed host adapter for named profiles. The
+            # singleton-owned helper at system-vm-workspace.py is not replaced.
+            targets[target] = (payloads[relative], mode)
+    manifest = {
+        "schema_version": 2,
+        "helper_api": PROFILE_CONTROL_API,
+        "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
+        "guards": {unit: {"path": str(target), "sha256": guard_digest}
+                   for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())},
+        "assets": {
+            str(path): {"mode": mode, "size": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest()}
+            for path, (payload, mode) in sorted(targets.items(), key=lambda item: str(item[0]))
+        },
+        "receipt": transaction_id,
+    }
+    manifest_payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                        + "\n").encode("ascii")
+    targets[PROFILE_CONTROL_MANIFEST] = (manifest_payload, 0o644)
     if targets[PROFILE_CONTROL_SUDOERS][0] != PROFILE_CONTROL_SUDOERS_BYTES:
         refuse("signed profile-control sudoers bytes differ from the exact owner protocol")
     return targets
@@ -1475,8 +1489,6 @@ def _control_new_journal(targets: dict[pathlib.Path, tuple[bytes, int]], *,
     rows = []
     for path, (payload, mode) in sorted(targets.items(), key=lambda item: str(item[0])):
         state = _control_target_state(path)
-        if state is not None and state["mode"] != mode:
-            refuse(f"profile-control target mode differs from the signed contract: {path}")
         rows.append({"path": str(path), "prior": state,
                      "candidate": {"mode": mode, "size": len(payload),
                                    "sha256": hashlib.sha256(payload).hexdigest(),
@@ -1660,6 +1672,7 @@ def install_profile_control(root: pathlib.Path, owner: str,
     code_fd = catalog_fd = admission_fd = None
     try:
         marker_preexists = CODE_UPDATE_MARKER.exists() or CODE_UPDATE_MARKER.is_symlink()
+        marker_preflight = None
         if marker_preexists:
             if not recover:
                 refuse("a maintenance transaction is incomplete; use explicit signed recovery")
@@ -1703,7 +1716,17 @@ def install_profile_control(root: pathlib.Path, owner: str,
         if (runtime_root.name != "v3" or not runtime_root.is_absolute()
                 or os.path.realpath(runtime_root) != str(runtime_root)):
             refuse("pinned profile runtime parent is not the protected v3 installation root")
-        targets = _control_targets(root, owner, owner_info, payloads, runtime_root)
+        if marker_preexists:
+            transaction_id = marker_preflight["transaction_id"]
+        elif recover:
+            recovery_path, _recovery_journal = _find_control_recovery_journal(
+                root.name, artifact_sha256)
+            transaction_id = recovery_path.stem
+        else:
+            transaction_id = secrets.token_hex(16)
+        targets = _control_targets(
+            root, owner, owner_info, payloads, runtime_root,
+            transaction_id=transaction_id)
         _validate_profile_control_candidate(payloads["lib/vm/profile-control.py"])
 
         if not marker_preexists:
@@ -1770,7 +1793,6 @@ def install_profile_control(root: pathlib.Path, owner: str,
             if _profile_control_bootstrap_state(layout) != bootstrap_state:
                 refuse("fixed singleton installation state changed during signed bootstrap")
             _require_no_control_recovery_journal()
-            transaction_id = secrets.token_hex(16)
             # Probe paths are injectable for primitive tests; signed asset
             # publication and its operation identity remain system-fixed.
             operation = ("bootstrap" if _lstat_optional(
@@ -2025,13 +2047,205 @@ def _validate_profile_control_catalog_and_runtime(root: pathlib.Path,
             refuse(f"signed helper would strand profile {name}'s pinned runtime")
 
 
+def _control_receipt_rows(body: dict, *, receipt_path: pathlib.Path) -> dict[str, dict]:
+    if (set(body) != {"schema_version", "owner", "operation", "transaction_id",
+                      "candidate_sha", "artifact_sha256", "bootstrap_state", "phase",
+                      "targets"}
+            or type(body.get("schema_version")) is not int or body.get("schema_version") != 1
+            or body.get("owner") != "profile-control"
+            or body.get("operation") not in ("bootstrap", "update")
+            or body.get("bootstrap_state") not in ("all-absent", "installed")
+            or body.get("phase") != "committed"
+            or body.get("transaction_id") != receipt_path.stem
+            or not isinstance(body.get("candidate_sha"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", body["candidate_sha"]) is None
+            or not isinstance(body.get("artifact_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", body["artifact_sha256"]) is None
+            or not isinstance(body.get("targets"), list)):
+        refuse("installed profile-control receipt is not a committed signed transaction")
+    rows = {}
+    previous_path = None
+    for row in body["targets"]:
+        if (type(row) is not dict or set(row) != {"path", "prior", "candidate"}
+                or not isinstance(row["path"], str)
+                or not pathlib.Path(row["path"]).is_absolute()
+                or str(pathlib.Path(row["path"])) != row["path"]
+                or (previous_path is not None and row["path"] <= previous_path)):
+            refuse("installed profile-control receipt target inventory is malformed")
+        previous_path = row["path"]
+        candidate = row["candidate"]
+        if (type(candidate) is not dict
+                or set(candidate) != {"mode", "size", "sha256", "payload"}
+                or type(candidate["mode"]) is not int
+                or type(candidate["size"]) is not int or candidate["size"] < 0
+                or not isinstance(candidate["sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", candidate["sha256"]) is None
+                or not isinstance(candidate["payload"], str)):
+            refuse("installed profile-control receipt candidate is malformed")
+        try:
+            payload = base64.b64decode(candidate["payload"], validate=True)
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("installed profile-control receipt payload is malformed") from error
+        if (len(payload) != candidate["size"]
+                or hashlib.sha256(payload).hexdigest() != candidate["sha256"]):
+            refuse("installed profile-control receipt payload integrity failed")
+        rows[row["path"]] = candidate
+    return rows
+
+
+def _candidate_state_matches(current: dict | None, candidate: dict) -> bool:
+    return (current is not None and current["uid"] == 0 and current["gid"] == 0
+            and current["mode"] == candidate["mode"]
+            and current["size"] == candidate["size"]
+            and current["sha256"] == candidate["sha256"])
+
+
+def _read_control_receipt(receipt_id: str) -> tuple[dict, dict[str, dict]]:
+    path = _control_journal_path(receipt_id)
+    try:
+        record = _control_read_json(path, limit=8 * 1024 * 1024)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError("committed profile-control installation receipt is unavailable") from error
+    body = _control_verify_seal(record)
+    return body, _control_receipt_rows(body, receipt_path=path)
+
+
+def _manifest_body_for_control_state(state: dict | None) -> tuple[dict, bytes]:
+    if state is None:
+        refuse("profile-control manifest is unavailable")
+    try:
+        payload = base64.b64decode(state["content"], validate=True)
+        manifest = json.loads(payload.decode("ascii"), object_pairs_hook=_unique_json_pairs)
+    except (KeyError, ValueError, UnicodeError, json.JSONDecodeError, RuntimeError) as error:
+        raise RuntimeError("installed profile-control manifest is malformed") from error
+    if type(manifest) is not dict:
+        refuse("installed profile-control manifest is not an object")
+    return manifest, payload
+
+
+def _verify_receipt_manifest_common(manifest: dict, rows: dict[str, dict], *,
+                                    schema_version: int) -> None:
+    if (manifest.get("schema_version") != schema_version
+            or manifest.get("helper_api") != PROFILE_CONTROL_API
+            or manifest.get("helper") != {
+                "path": str(PROFILE_CONTROL_HELPER),
+                "sha256": rows.get(str(PROFILE_CONTROL_HELPER), {}).get("sha256")}
+            or manifest.get("guards") != {
+                unit: {"path": str(target), "sha256": rows.get(str(target), {}).get("sha256")}
+                for unit, target in sorted(PROFILE_CONTROL_GUARD_TARGETS.items())}):
+        refuse("installed profile-control manifest differs from its recorded receipt")
+
+
+def _fixed_control_target_paths() -> set[pathlib.Path]:
+    paths = {target for target, _mode in PROFILE_CONTROL_BUNDLE_FILES.values()}
+    paths.update({PROFILE_CONTROL_CORE, PROFILE_INSTANCE_POLICY, OWNER_RECORD,
+                  PROFILE_CONTROL_TMPFILES, PROFILE_CONTROL_MANIFEST})
+    return paths
+
+
+def _receipt_matches_installed_assets(rows: dict[str, dict], manifest_payload: bytes,
+                                      targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                                      expected_paths: set[str]) -> bool:
+    if set(rows) != expected_paths or str(PROFILE_CONTROL_MANIFEST) not in rows:
+        return False
+    for raw_path, candidate in rows.items():
+        path = pathlib.Path(raw_path)
+        current = _control_target_state(path)
+        if not _candidate_state_matches(current, candidate):
+            return False
+        if path == PROFILE_CONTROL_MANIFEST:
+            try:
+                payload = base64.b64decode(candidate["payload"], validate=True)
+            except (ValueError, TypeError):
+                return False
+            if payload != manifest_payload:
+                return False
+    # Targets introduced after this receipt are legitimate only when absent;
+    # the signed candidate may add them transactionally, but may not adopt bytes.
+    for target in set(targets) - {pathlib.Path(item) for item in expected_paths}:
+        if _control_target_state(target) is not None:
+            return False
+    return True
+
+
+def _committed_legacy_control_receipt(manifest: dict, manifest_payload: bytes,
+                                      targets: dict[pathlib.Path, tuple[bytes, int]]) -> dict:
+    legacy_paths = {str(path) for path in targets if path != PROFILE_WORKSPACE_ADAPTER}
+    if PROFILE_CONTROL_MANIFEST not in targets:
+        refuse("signed profile-control inventory has no manifest target")
+    try:
+        _ensure_control_journal_root()
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError("legacy profile-control installation receipt is unavailable") from error
+    matches = []
+    for entry in sorted(PROFILE_CONTROL_JOURNAL_ROOT.iterdir(), key=lambda item: item.name):
+        if re.fullmatch(r"[0-9a-f]{32}\.json", entry.name) is None:
+            refuse("profile-control receipt directory contains an unexpected entry")
+        record = _control_read_json(entry, limit=8 * 1024 * 1024)
+        body = _control_verify_seal(record)
+        if body.get("phase") != "committed":
+            # Incomplete records are not installation provenance; the ordinary
+            # transaction preflight separately refuses to proceed while one exists.
+            continue
+        rows = _control_receipt_rows(body, receipt_path=entry)
+        if set(rows) != legacy_paths:
+            continue
+        if not _receipt_matches_installed_assets(
+                rows, manifest_payload, targets, expected_paths=legacy_paths):
+            continue
+        try:
+            _verify_receipt_manifest_common(manifest, rows, schema_version=1)
+        except RuntimeError:
+            # Older committed journals are retained. Their candidate bytes
+            # commonly differ from the installed schema-1 generation; only a
+            # journal matching every installed target can be provenance.
+            continue
+        matches.append((body, rows))
+    if len(matches) != 1:
+        refuse("legacy profile-control installation provenance is missing or ambiguous")
+    return matches[0][0]
+
+
+def _authenticate_installed_control_assets(
+        targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
+    manifest_state = _control_target_state(PROFILE_CONTROL_MANIFEST, max_bytes=16384)
+    manifest, manifest_payload = _manifest_body_for_control_state(manifest_state)
+    schema = manifest.get("schema_version")
+    if schema == 1:
+        if set(manifest) != {"schema_version", "helper_api", "helper", "guards"}:
+            refuse("legacy profile-control manifest has an unsupported inventory")
+        _committed_legacy_control_receipt(manifest, manifest_payload, targets)
+        return
+    if schema != 2 or set(manifest) != {
+            "schema_version", "helper_api", "helper", "guards", "assets", "receipt"}:
+        refuse("installed profile-control manifest has an unsupported schema")
+    if (not isinstance(manifest.get("receipt"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", manifest["receipt"]) is None
+            or type(manifest.get("assets")) is not dict):
+        refuse("installed profile-control manifest receipt inventory is malformed")
+    body, rows = _read_control_receipt(manifest["receipt"])
+    expected_paths = {str(path) for path in _fixed_control_target_paths()}
+    if set(rows) != expected_paths or str(PROFILE_CONTROL_MANIFEST) not in rows:
+        refuse("committed profile-control receipt differs from the fixed target inventory")
+    _verify_receipt_manifest_common(manifest, rows, schema_version=2)
+    expected_assets = {
+        path: {"mode": candidate["mode"], "size": candidate["size"],
+               "sha256": candidate["sha256"]}
+        for path, candidate in rows.items() if path != str(PROFILE_CONTROL_MANIFEST)
+    }
+    if manifest["assets"] != expected_assets:
+        refuse("installed profile-control manifest inventory differs from its receipt")
+    if not _receipt_matches_installed_assets(
+            rows, manifest_payload, {}, expected_paths=expected_paths):
+        refuse("installed protected control assets differ from their committed receipt")
+
+
 def _validate_existing_profile_control_assets(
         targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
     manifest_present = PROFILE_CONTROL_MANIFEST.exists() or PROFILE_CONTROL_MANIFEST.is_symlink()
     if not manifest_present:
-        shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
-                  pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")}
-        shared_code_lock = pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")
+        shared = {PROFILE_VIRTIOFS_ROOT_RECIPE, PROFILE_RUNTIME_ROOT_VERIFIER}
+        shared_code_lock = PROFILE_CODE_LOCK_ASSET
         present = {path for path in shared if path.exists() or path.is_symlink()}
         root_present = PROFILE_VIRTIOFS_ROOT.exists() or PROFILE_VIRTIOFS_ROOT.is_symlink()
         if present or root_present:
@@ -2068,36 +2282,7 @@ def _validate_existing_profile_control_assets(
                 refuse(f"unmanifested profile-control asset exists; preserving it: {path}")
         return
     _profile_control_guard_installed()
-    for path, (payload, mode) in targets.items():
-        if path == PROFILE_CONTROL_HELPER or path == PROFILE_CONTROL_MANIFEST:
-            continue
-        current = _control_target_state(path)
-        if (path == pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py")
-                and current is not None and current["uid"] == 0 and current["gid"] == 0
-                and current["mode"] == mode
-                and current["sha256"] == PREVIOUS_RUNTIME_ROOT_SHA256):
-            # The schema-1 manifest did not bind this additive shared verifier.
-            # Its exact bytes are nevertheless the authenticated predecessor
-            # from the candidate's parent revision, so permit only this digest.
-            continue
-        if (path == pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py") and current is None
-                and not re.search(rb"(?m)^SHARED_RUNTIME_ROOT_API\s*=",
-                                  PROFILE_CONTROL_HELPER.read_bytes())):
-            # The manifest-verified old helper predates this additive artifact.
-            # Once the new helper is enrolled, absence is drift, not an upgrade.
-            continue
-        if path == PROFILE_CONTROL_CORE and current is None:
-            # Older signed helper enrollments did not bundle this dependency.
-            # The authenticated update transaction may add it, but never replace drift.
-            continue
-        if path == PROFILE_INSTANCE_POLICY and current is None:
-            # Older signed helper enrollments did not include the core's sibling
-            # policy module. The authenticated update may add this dependency.
-            continue
-        if (current is None or current["uid"] != 0 or current["gid"] != 0
-                or current["mode"] != mode or current["size"] != len(payload)
-                or current["sha256"] != hashlib.sha256(payload).hexdigest()):
-            refuse(f"installed signed control asset drifted; preserving it: {path}")
+    _authenticate_installed_control_assets(targets)
     # Do not require the existing root to verify before an explicit signed
     # update: repair is specifically authorized to replace a damaged/missing
     # root. _install_profile_virtiofs_root verifies a healthy root or stages,
@@ -2765,9 +2950,8 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
 
     # These three files and the verified minimal virtiofs root are shared
     # substrate. They remain available for the legacy VM and repeat bootstrap.
-    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
-              pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
-              pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")}
+    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE, PROFILE_RUNTIME_ROOT_VERIFIER,
+              PROFILE_CODE_LOCK_ASSET}
     actions = []
     journal_targets = []
     for target in sorted(targets, key=str):
@@ -2943,9 +3127,8 @@ def _profile_control_host_only_unbootstrap_plan(
     if os.path.lexists(PROFILE_VIRTIOFS_ROOT):
         _verify_profile_virtiofs_root(PROFILE_VIRTIOFS_ROOT,
                                       PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
-    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE,
-              pathlib.Path("/usr/lib/little-mester-vm/runtime-root.py"),
-              pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py")}
+    shared = {PROFILE_VIRTIOFS_ROOT_RECIPE, PROFILE_RUNTIME_ROOT_VERIFIER,
+              PROFILE_CODE_LOCK_ASSET}
     preserved_owner_record = False
     for target, (payload, mode) in targets.items():
         current = _control_target_state(target)
@@ -4195,7 +4378,7 @@ def _profile_control_guard_installed(
         raise RuntimeError("profile exclusion control manifest or helper is malformed") from error
     helper_digest = hashlib.sha256(helper_bytes).hexdigest()
     guard_digest = hashlib.sha256(PROFILE_CONTROL_GUARD_PAYLOAD).hexdigest()
-    expected = {
+    base = {
         "schema_version": 1,
         "helper_api": PROFILE_CONTROL_API,
         "helper": {"path": str(PROFILE_CONTROL_HELPER), "sha256": helper_digest},
@@ -4204,6 +4387,35 @@ def _profile_control_guard_installed(
             for unit, target in sorted(guard_targets.items())
         },
     }
+    legacy_expected = dict(base)
+    expected_assets = None
+    if (type(manifest) is dict and manifest.get("schema_version") == 2
+            and set(manifest) == {"schema_version", "helper_api", "helper", "guards",
+                                  "assets", "receipt"}):
+        expected_assets = manifest.get("assets")
+        expected_paths = _fixed_control_target_paths() - {PROFILE_CONTROL_MANIFEST}
+        if (type(manifest.get("receipt")) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", manifest["receipt"]) is None
+                or type(expected_assets) is not dict
+                or set(expected_assets) != {str(path) for path in expected_paths}):
+            refuse("profile exclusion manifest has an invalid protected-asset inventory")
+        for raw_path, identity in expected_assets.items():
+            if (type(identity) is not dict or set(identity) != {"mode", "size", "sha256"}
+                    or type(identity["mode"]) is not int
+                    or type(identity["size"]) is not int or identity["size"] < 0
+                    or not isinstance(identity["sha256"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]) is None):
+                refuse("profile exclusion manifest contains a malformed asset identity")
+            state = _control_target_state(pathlib.Path(raw_path))
+            if (state is None or state["uid"] != 0 or state["gid"] != 0
+                    or state["mode"] != identity["mode"]
+                    or state["size"] != identity["size"]
+                    or state["sha256"] != identity["sha256"]):
+                refuse("profile exclusion manifest protected asset differs from its inventory")
+        expected = {**base, "schema_version": 2, "assets": expected_assets,
+                    "receipt": manifest["receipt"]}
+    else:
+        expected = legacy_expected
     if (manifest != expected or not stat.S_ISREG(helper_info.st_mode)
             or stat.S_ISLNK(helper_info.st_mode) or helper_info.st_uid != 0
             or helper_info.st_gid != 0 or stat.S_IMODE(helper_info.st_mode) != 0o755

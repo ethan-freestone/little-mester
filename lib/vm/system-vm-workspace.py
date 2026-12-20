@@ -387,12 +387,11 @@ BOOTSTRAP_FILESYSTEMS = frozenset((
     "overlay", "proc", "ramfs", "rootfs", "securityfs", "squashfs",
     "sysfs", "tmpfs", "tracefs", "udf", "vfat", "virtiofs", "xfs",
 ))
-# Both reviewed daemons support the explicitly selected no-file-handles policy.
-# Keep this set in parity with lib/vm/runtime-root.py.
+# Shared daemon-version compatibility is owned by the signed runtime-root API.
+# Keep the selected daemon options/capabilities here; do not duplicate its API list.
 DAEMON_CAPS = frozenset((0, 1, 3, 4, 6, 7, 27, 31))
 # The adapter pre-creates only the identity user namespace; native virtiofsd
 # owns its remaining namespace, proc, pivot, seccomp, and capability setup.
-REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2", "virtiofsd 1.15.0"))
 # Needed only until the daemon's chroot/capng initialization has completed.
 EXEC_CAPS = DAEMON_CAPS | {8, 18}  # SETPCAP, SYS_CHROOT
 BOOTSTRAP_CAP_NAMES = (
@@ -2268,24 +2267,12 @@ def _verify_runtime_root() -> None:
             raise RuntimeError("workspace runtime-root verifier is unavailable")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.verify()
-    except (ImportError, OSError, SyntaxError, ValueError, RuntimeError) as error:
+        module.verify_runtime()
+    except (ImportError, OSError, SyntaxError, ValueError, RuntimeError,
+            subprocess.SubprocessError) as error:
         raise Refused(
             f"shared virtiofs runtime root is invalid: {error}; "
             "run ./lab vm control update") from error
-    # Run the version probe with the same root-relative ELF interpreter and
-    # library resolution as production. A host /usr/bin/virtiofsd is never
-    # consulted, even when present.
-    try:
-        result = module.probe_virtiofsd()
-    except (OSError, subprocess.SubprocessError) as error:
-        raise Refused(
-            "pinned-root virtiofsd version probe could not run; "
-            "run ./lab vm control update") from error
-    if result.returncode or result.stdout.strip() not in REVIEWED_VIRTIOFSD_VERSIONS:
-        raise Refused(
-            "shared virtiofs runtime root requires a reviewed virtiofsd loader/interface; "
-            "run ./lab vm control update")
 
 
 def _report_workspace_bootstrap_failure(error: BaseException) -> None:
