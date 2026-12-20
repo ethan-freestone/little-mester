@@ -759,11 +759,11 @@
               "additionalProperties": false,
               "properties": {
                 "filesystem_uuid": {
-                  "pattern": "^(?!0+$)(?:[0-9a-f]{2}){8,16}$",
+                  "pattern": "^(?!0+$)(?:[0-9a-f]{2}){8,16}(?![\\s\\S])",
                   "type": "string"
                 },
                 "handle": {
-                  "pattern": "^(?:[0-9a-f]{2}){1,128}$",
+                  "pattern": "^(?:[0-9a-f]{2}){1,128}(?![\\s\\S])",
                   "type": "string"
                 },
                 "handle_type": {
@@ -777,7 +777,7 @@
                       "type": "null"
                     },
                     {
-                      "pattern": "^(?!0+$)[0-9a-f]{32}$",
+                      "pattern": "^(?!0+$)[0-9a-f]{32}(?![\\s\\S])",
                       "type": "string"
                     }
                   ]

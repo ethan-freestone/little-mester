@@ -3197,6 +3197,7 @@ def _service_workspace(name: str) -> None:
             raise Refused(
                 "assigned workspace predates durable identity; explicitly revalidate it "
                 "with --dir and --reassign while the profile is stopped")
+        _require_profile_workspace_reservations_resolved(_profile_catalog_mappings())
         _verify_profile_virtiofs_root()
         _verify_unit_bytes(instance.workspace_unit, _expected_unit_text(instance, role="workspace"))
         policy = _workspace_policy(instance)
@@ -3269,6 +3270,7 @@ def _verify_profile_workspace_started(instance, mapping: dict, *,
         raise Refused(
             "assigned workspace predates durable identity; explicitly revalidate it "
             "with --dir and --reassign while the profile is stopped")
+    _require_profile_workspace_reservations_resolved(_profile_catalog_mappings())
     policy = _workspace_policy(instance)
     try:
         visible_path = (pathlib.Path("/workspace") if during_start
@@ -3367,55 +3369,24 @@ def _verify_profile_workspace_record(instance, record: dict) -> dict:
         raise Refused("assigned profile workspace is unavailable or unsafe") from error
 
 
-def _verify_legacy_workspace_reservation(instance, record: dict) -> None:
-    """Keep a legacy path reserved without accepting same-path replacement.
-
-    The stored inode is a necessary consistency witness while the full legacy
-    tuple is not durable across remounts. A changed inode makes the reservation
-    ambiguous, so catalog-changing operations stop until that profile's owner
-    explicitly revalidates it. Matching inode is not promoted to durable
-    identity; the legacy profile itself still requires --reassign.
-    """
-    policy = _workspace_policy(instance)
-    path = pathlib.Path(record["path"])
-    fd = -1
-    try:
-        fd, info = policy.open_directory_nofollow(path)
-        current = os.fstat(fd)
-        mount_id = policy.mount_id_for(path)
-        current_path = os.stat(path, follow_symlinks=False)
-        confirmed = os.fstat(fd)
-        confirmed_mount_id = policy.mount_id_for(path)
-        confirmed_path = os.stat(path, follow_symlinks=False)
-        if (current.st_ino != record["inode"]
-                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-                or (confirmed.st_dev, confirmed.st_ino) != (info.st_dev, info.st_ino)
-                or (current_path.st_dev, current_path.st_ino) != (info.st_dev, info.st_ino)
-                or (confirmed_path.st_dev, confirmed_path.st_ino) != (info.st_dev, info.st_ino)
-                or mount_id != confirmed_mount_id
-                or current.st_uid != instance.owner_uid
-                or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-            raise Refused(
-                "legacy workspace reservation changed or is ambiguous; its owner must "
-                "revalidate that profile with the public --dir and --reassign route")
-        policy.reject_nested_mounts(policy._mountpoints(), share_root=path)
-        policy._systemd_bind_path(path, pathlib.Path("/workspace"))
-    except (OSError, policy.Refused) as error:
-        if isinstance(error, Refused):
-            raise
-        raise Refused("legacy workspace reservation is unavailable or unsafe") from error
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
 def _workspace_chain_overlaps(policy, path: pathlib.Path, other: pathlib.Path) -> bool:
     left = policy.directory_identity_chain(path)
     right = policy.directory_identity_chain(other)
     return left[-1] in right or right[-1] in left
 
 
+def _require_profile_workspace_reservations_resolved(mappings: dict[str, dict]) -> None:
+    """Do not start any export while a legacy peer's location is ambiguous."""
+    if any(mapping["workspace"] is not None and "identity" not in mapping["workspace"]
+           for mapping in mappings.values()):
+        raise Refused(
+            "named profile start is blocked by an unresolved legacy workspace reservation; "
+            "each affected profile owner must revalidate through public up --dir "
+            "<existing-path> --reassign while stopped")
+
+
 def _check_profile_workspace_overlap(core, instance, record: dict) -> None:
+    """Check identities that are provable; start admission gates legacy peers."""
     try:
         entries = sorted(MAPPING_ROOT.iterdir(), key=lambda item: item.name)
     except OSError as error:
@@ -3431,10 +3402,15 @@ def _check_profile_workspace_overlap(core, instance, record: dict) -> None:
         other = other_mapping["workspace"]
         if other is None:
             continue
-        if "identity" in other:
-            _verify_profile_workspace_record(other_instance, other)
-        else:
-            _verify_legacy_workspace_reservation(other_instance, other)
+        if "identity" not in other:
+            # The old device/inode/mount tuple cannot prove where the assigned
+            # tree moved, including when another Btrfs subvolume reuses inode
+            # 256. Permit an owner to record a new baseline, but keep every
+            # named-profile start blocked until all such peer records have
+            # individually been revalidated. Their new native assignments are
+            # checked against each other before any export can start.
+            continue
+        _verify_profile_workspace_record(other_instance, other)
         if _workspace_chain_overlaps(policy, selected, pathlib.Path(other["path"])):
             raise Refused("profile workspace overlaps another named profile assignment")
 
@@ -5932,6 +5908,7 @@ def _admit_profile_start(core, requested_mapping: dict, requested_instance) -> N
         raise Refused("named profile start blocked by fixed singleton: " + "; ".join(blockers))
 
     mappings = _profile_catalog_mappings()
+    _require_profile_workspace_reservations_resolved(mappings)
     known_profile_units = list(_profile_unit_names(requested_instance))
     for profile_name, profile_mapping in mappings.items():
         if profile_name == requested_mapping["name"]:

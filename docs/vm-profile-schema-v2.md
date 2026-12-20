@@ -154,12 +154,23 @@ directory while stopped:
 
 This is explicit authorization to establish a new baseline, not proof of
 historical continuity. The public workflow re-runs no-symlink, owner/mode,
-repository/protected-root, mount-boundary, systemd-path, and profile-overlap
-checks, then atomically replaces only the workspace assignment. It does not
-recreate or rewrite the workspace, disk, runtime pin, keys, or profile. Legacy
-peer paths remain conservative overlap reservations until individually
-revalidated; an unavailable or unsafe peer path prevents a migration rather
-than silently removing that reservation.
+repository/protected-root, mount-boundary, systemd-path, and all provable
+native-peer overlap checks, then atomically replaces only the workspace
+assignment. It does not recreate or rewrite the workspace, disk, runtime pin,
+keys, or profile.
+
+A legacy peer's old path/device/inode/mount tuple cannot establish either
+continuity or non-overlap: another Btrfs subvolume can reuse the same live inode
+number, and a renamed original can be hidden by a safe replacement at the old
+path. Therefore an owner may record a new native baseline through the public
+reassignment route, but **no named-profile export or VM start is admitted while
+any assigned legacy workspace remains**. Each affected profile owner must
+individually revalidate while stopped. Their new baselines are checked against
+already-native peers; the last revalidation must be non-overlapping before any
+profile can start. A revalidation attempted while peers remain may update only
+that stopped profile's workspace assignment and then refuse to start. Once all
+legacy records are gone, retry `up` normally. This keeps unresolved peer
+reservations fail-closed without treating stale inode equality as proof.
 
 ### Adjacent identity scope and qualification limits
 

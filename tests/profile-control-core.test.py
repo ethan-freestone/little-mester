@@ -7,7 +7,6 @@ import copy
 import importlib.util
 import json
 import pathlib
-import re
 import stat
 import sys
 import tempfile
@@ -15,6 +14,11 @@ from types import SimpleNamespace
 from unittest import mock
 import unittest
 import uuid
+
+try:
+    import jsonschema
+except ImportError:
+    jsonschema = None
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CORE_SPEC = importlib.util.spec_from_file_location(
@@ -364,33 +368,31 @@ class ProfileMappingTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(core.Refused):
                 core.validate_mapping(invalid)
 
-    def test_native_uuid_schema_patterns_match_parser_zero_uuid_refusal(self):
-        workspace_schema = core.mapping_schema()["properties"]["workspace"]
-        native_branch = next(
-            branch for branch in workspace_schema["oneOf"]
-            if "identity" in branch.get("properties", {}))
-        identity_properties = native_branch["properties"]["identity"]["properties"]
-        filesystem_pattern = identity_properties["filesystem_uuid"]["pattern"]
-        subvolume_pattern = identity_properties["subvolume_uuid"]["oneOf"][1]["pattern"]
+    def test_native_workspace_schema_and_parser_reject_same_malformed_vectors(self):
+        if jsonschema is None:
+            self.skipTest("optional jsonschema package is unavailable")
+        validator = jsonschema.Draft202012Validator(core.mapping_schema())
 
-        for filesystem_uuid, subvolume_uuid, schema_accepts in (
-                ("11" * 16, "22" * 16, True),
-                ("00" * 16, "22" * 16, False),
-                ("11" * 16, "00" * 16, False)):
+        for changes, schema_accepts in (
+                ({}, True),
+                ({"filesystem_uuid": "00" * 16}, False),
+                ({"subvolume_uuid": "00" * 16}, False),
+                ({"filesystem_uuid": "11" * 16 + "\n"}, False),
+                ({"subvolume_uuid": "22" * 16 + "\n"}, False),
+                ({"handle": "01020304\n"}, False)):
             mapping = ready_mapping()
+            identity = {
+                "filesystem_uuid": "11" * 16,
+                "subvolume_uuid": "22" * 16,
+                "handle_type": 1,
+                "handle": "01020304",
+            }
+            identity.update(changes)
             mapping["workspace"] = {
                 "path": "/home/owner/work",
-                "identity": {
-                    "filesystem_uuid": filesystem_uuid,
-                    "subvolume_uuid": subvolume_uuid,
-                    "handle_type": 1,
-                    "handle": "01020304",
-                },
+                "identity": identity,
             }
-            uuid_values_match_schema = (
-                re.fullmatch(filesystem_pattern, filesystem_uuid) is not None
-                and re.fullmatch(subvolume_pattern, subvolume_uuid) is not None)
-            self.assertEqual(uuid_values_match_schema, schema_accepts)
+            self.assertEqual(validator.is_valid(mapping), schema_accepts)
             if schema_accepts:
                 core.validate_mapping(mapping)
             else:
