@@ -163,11 +163,11 @@ def mapping_schema() -> dict:
                       "pattern": r"^/[^\x00\r\n]*$"}
     native_workspace_identity = _object({
         "filesystem_uuid": {
-            "type": "string", "pattern": r"^(?:[0-9a-f]{2}){8,16}$",
+            "type": "string", "pattern": r"^(?!0+$)(?:[0-9a-f]{2}){8,16}$",
         },
         "subvolume_uuid": {
             "oneOf": [{"type": "null"},
-                      {"type": "string", "pattern": r"^[0-9a-f]{32}$"}],
+                      {"type": "string", "pattern": r"^(?!0+$)[0-9a-f]{32}$"}],
         },
         "handle_type": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "handle": {"type": "string", "pattern": r"^(?:[0-9a-f]{2}){1,128}$"},

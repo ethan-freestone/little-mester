@@ -759,7 +759,7 @@
               "additionalProperties": false,
               "properties": {
                 "filesystem_uuid": {
-                  "pattern": "^(?:[0-9a-f]{2}){8,16}$",
+                  "pattern": "^(?!0+$)(?:[0-9a-f]{2}){8,16}$",
                   "type": "string"
                 },
                 "handle": {
@@ -777,7 +777,7 @@
                       "type": "null"
                     },
                     {
-                      "pattern": "^[0-9a-f]{32}$",
+                      "pattern": "^(?!0+$)[0-9a-f]{32}$",
                       "type": "string"
                     }
                   ]

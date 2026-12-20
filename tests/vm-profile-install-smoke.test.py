@@ -460,7 +460,6 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 def workspace_policy(profile):
                     policy = load_policy(profile)
                     policy._mountpoints = lambda: ()
-                    policy.mount_id_for = lambda _path: 123
                     policy._systemd_bind_path = lambda path, destination: (
                         str(path) + ":" + str(destination))
                     return policy
@@ -544,6 +543,10 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
             kind="profile", runtime_sha=self.sha, owner_uid=owner_uid, vm_gid=vm_gid,
             workspace_user="lmw-ci-profile",
             workspace_unit="little-mester-ci-profile-workspace.service")
+        workspace_identity = {
+            "filesystem_uuid": "ab" * 16, "subvolume_uuid": None,
+            "handle_type": 1, "handle": "01020304",
+        }
         mapping = {
             "state": "ready", "owner_uid": owner_uid,
             "runtime": {"sha": self.sha, "manifest_sha256": consumer_digest},
@@ -551,7 +554,7 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
                 "source_sha256": helper._core().APPROVED_BASE_IMAGE_SHA256,
                 "manifest_sha256": helper.PROFILE_BASE_MANIFEST,
             },
-            "workspace": {"path": "/workspace", "device": 1, "inode": 1},
+            "workspace": {"path": "/workspace", "identity": workspace_identity},
             "accounts": {"vm": {}, "proxy": {}, "workspace": {}},
         }
         original_core = helper._core
@@ -566,6 +569,11 @@ class InstalledProfilePayloadSmokeTests(unittest.TestCase):
 
         def prestart_workspace_policy(profile):
             policy = original_workspace_policy(profile)
+            policy.inspect_workspace_identity = lambda _path: {
+                "identity": workspace_identity,
+                "device": 1, "inode": 1, "mount_id": 1,
+                "info": SimpleNamespace(st_uid=owner_uid),
+            }
             policy.verify_profile_share = lambda *_args, **_kwargs: None
             policy._mount_context = lambda _path: {"is_exact_mountpoint": True}
             policy.bootstrap_workspace = mock.Mock()

@@ -3368,17 +3368,36 @@ def _verify_profile_workspace_record(instance, record: dict) -> dict:
 
 
 def _verify_legacy_workspace_reservation(instance, record: dict) -> None:
-    """Keep an old path in overlap accounting without trusting its stale IDs."""
+    """Keep a legacy path reserved without accepting same-path replacement.
+
+    The stored inode is a necessary consistency witness while the full legacy
+    tuple is not durable across remounts. A changed inode makes the reservation
+    ambiguous, so catalog-changing operations stop until that profile's owner
+    explicitly revalidates it. Matching inode is not promoted to durable
+    identity; the legacy profile itself still requires --reassign.
+    """
     policy = _workspace_policy(instance)
     path = pathlib.Path(record["path"])
     fd = -1
     try:
         fd, info = policy.open_directory_nofollow(path)
         current = os.fstat(fd)
-        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        mount_id = policy.mount_id_for(path)
+        current_path = os.stat(path, follow_symlinks=False)
+        confirmed = os.fstat(fd)
+        confirmed_mount_id = policy.mount_id_for(path)
+        confirmed_path = os.stat(path, follow_symlinks=False)
+        if (current.st_ino != record["inode"]
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or (confirmed.st_dev, confirmed.st_ino) != (info.st_dev, info.st_ino)
+                or (current_path.st_dev, current_path.st_ino) != (info.st_dev, info.st_ino)
+                or (confirmed_path.st_dev, confirmed_path.st_ino) != (info.st_dev, info.st_ino)
+                or mount_id != confirmed_mount_id
                 or current.st_uid != instance.owner_uid
                 or current.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
-            raise Refused("legacy workspace reservation is unavailable or unsafe")
+            raise Refused(
+                "legacy workspace reservation changed or is ambiguous; its owner must "
+                "revalidate that profile with the public --dir and --reassign route")
         policy.reject_nested_mounts(policy._mountpoints(), share_root=path)
         policy._systemd_bind_path(path, pathlib.Path("/workspace"))
     except (OSError, policy.Refused) as error:

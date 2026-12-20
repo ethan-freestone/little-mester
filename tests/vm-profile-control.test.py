@@ -573,10 +573,12 @@ class DurableProfileWorkspaceTests(unittest.TestCase):
                 CONTROL._verify_profile_workspace_record(self.instance, record)
 
     def test_legacy_peer_reservation_uses_live_safe_path_not_stale_ids(self):
+        observed = SYSTEM_WORKSPACE.inspect_workspace_identity(self.workspace)
         legacy = {"path": str(self.workspace), "device": 54,
-                  "inode": 1, "mount_id": 210}
+                  "inode": observed["inode"], "mount_id": 210}
         with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
               mock.patch.object(SYSTEM_WORKSPACE, "_mountpoints", return_value=()),
+              mock.patch.object(SYSTEM_WORKSPACE, "mount_id_for", return_value=999),
               mock.patch.object(SYSTEM_WORKSPACE, "_systemd_bind_path",
                                 return_value="[Service]\\nBindPaths=...\\n") as bind):
             CONTROL._verify_legacy_workspace_reservation(self.instance, legacy)
@@ -584,10 +586,44 @@ class DurableProfileWorkspaceTests(unittest.TestCase):
 
         with (mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
               mock.patch.object(SYSTEM_WORKSPACE, "_mountpoints", return_value=()),
+              mock.patch.object(SYSTEM_WORKSPACE, "mount_id_for", return_value=999),
               mock.patch.object(SYSTEM_WORKSPACE, "_systemd_bind_path",
-                                side_effect=SYSTEM_WORKSPACE.Refused("unrepresentable"))):
-            with self.assertRaisesRegex(CONTROL.Refused, "legacy workspace reservation"):
+                                return_value="bind")):
+            changed = {**legacy, "inode": legacy["inode"] + 1}
+            with self.assertRaisesRegex(CONTROL.Refused, "changed or is ambiguous"):
+                CONTROL._verify_legacy_workspace_reservation(self.instance, changed)
+
+            displaced = self.workspace.with_name("displaced-legacy-workspace")
+            self.workspace.rename(displaced)
+            self.workspace.mkdir(mode=0o700)
+            with self.assertRaisesRegex(CONTROL.Refused, "changed or is ambiguous"):
                 CONTROL._verify_legacy_workspace_reservation(self.instance, legacy)
+
+    def test_legacy_peer_rename_replacement_cannot_release_original_overlap_reservation(self):
+        observed = SYSTEM_WORKSPACE.inspect_workspace_identity(self.workspace)
+        legacy = {"path": str(self.workspace), "device": observed["device"],
+                  "inode": observed["inode"], "mount_id": observed["mount_id"]}
+        displaced = self.root / "displaced-legacy-workspace"
+        self.workspace.rename(displaced)
+        self.workspace.mkdir(mode=0o700)
+        self.assertNotEqual(os.stat(displaced).st_ino, os.stat(self.workspace).st_ino)
+
+        mapping_root = self.root / "profiles"
+        (mapping_root / "peer").mkdir(parents=True)
+        peer_instance = CONTROL._instance("peer", self.owner_uid, "b" * 40)
+        core = SimpleNamespace(load_mapping=lambda *_args, **_kwargs:
+                               ({"workspace": legacy}, peer_instance))
+        requested = {"path": str(displaced), "identity": {
+            "filesystem_uuid": "11" * 16, "subvolume_uuid": None,
+            "handle_type": 1, "handle": "01020304",
+        }}
+
+        with (mock.patch.object(CONTROL, "MAPPING_ROOT", mapping_root),
+              mock.patch.object(CONTROL, "_workspace_policy", return_value=SYSTEM_WORKSPACE),
+              mock.patch.object(SYSTEM_WORKSPACE, "_mountpoints", return_value=()),
+              mock.patch.object(SYSTEM_WORKSPACE, "_systemd_bind_path", return_value="bind")):
+            with self.assertRaisesRegex(CONTROL.Refused, "changed or is ambiguous"):
+                CONTROL._check_profile_workspace_overlap(core, self.instance, requested)
 
     def test_legacy_record_requires_owner_confirmed_reassign_of_the_existing_path(self):
         artifact_identity = {"device": 1, "inode": 101}

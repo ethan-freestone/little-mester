@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 import pathlib
+import re
 import stat
 import sys
 import tempfile
@@ -362,6 +363,39 @@ class ProfileMappingTests(unittest.TestCase):
             invalid["workspace"].update(change)
             with self.subTest(change=change), self.assertRaises(core.Refused):
                 core.validate_mapping(invalid)
+
+    def test_native_uuid_schema_patterns_match_parser_zero_uuid_refusal(self):
+        workspace_schema = core.mapping_schema()["properties"]["workspace"]
+        native_branch = next(
+            branch for branch in workspace_schema["oneOf"]
+            if "identity" in branch.get("properties", {}))
+        identity_properties = native_branch["properties"]["identity"]["properties"]
+        filesystem_pattern = identity_properties["filesystem_uuid"]["pattern"]
+        subvolume_pattern = identity_properties["subvolume_uuid"]["oneOf"][1]["pattern"]
+
+        for filesystem_uuid, subvolume_uuid, schema_accepts in (
+                ("11" * 16, "22" * 16, True),
+                ("00" * 16, "22" * 16, False),
+                ("11" * 16, "00" * 16, False)):
+            mapping = ready_mapping()
+            mapping["workspace"] = {
+                "path": "/home/owner/work",
+                "identity": {
+                    "filesystem_uuid": filesystem_uuid,
+                    "subvolume_uuid": subvolume_uuid,
+                    "handle_type": 1,
+                    "handle": "01020304",
+                },
+            }
+            uuid_values_match_schema = (
+                re.fullmatch(filesystem_pattern, filesystem_uuid) is not None
+                and re.fullmatch(subvolume_pattern, subvolume_uuid) is not None)
+            self.assertEqual(uuid_values_match_schema, schema_accepts)
+            if schema_accepts:
+                core.validate_mapping(mapping)
+            else:
+                with self.assertRaises(core.Refused):
+                    core.validate_mapping(mapping)
 
 
 if __name__ == "__main__":
