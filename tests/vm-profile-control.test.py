@@ -131,6 +131,74 @@ def real_sha_lock_fixture(directory: pathlib.Path, sha: str):
 
 
 @contextlib.contextmanager
+def simulated_sha_lock_fixture(lock_root: pathlib.Path):
+    """Exercise the real lock/open/flock path while simulating root-only metadata."""
+    real_uid = os.geteuid()
+    current_fstat = CONTROL.os.fstat
+    fstat_impl = (current_fstat.side_effect
+                  if isinstance(current_fstat, mock.Mock)
+                  and callable(current_fstat.side_effect) else current_fstat)
+    real_fchown = os.fchown
+    real_safe_root_dir = CONTROL._safe_root_dir
+
+    def fd_path(fd: int) -> pathlib.Path | None:
+        try:
+            return pathlib.Path(os.readlink(f"/proc/self/fd/{fd}"))
+        except (OSError, ValueError):
+            return None
+
+    def ensure_lock_root() -> None:
+        try:
+            info = os.lstat(lock_root)
+        except FileNotFoundError:
+            lock_root.mkdir(mode=0o755)
+            os.chmod(lock_root, 0o755)
+            return
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o755
+                or (real_uid == 0 and (info.st_uid != 0 or info.st_gid != 0))):
+            raise CONTROL.Refused("simulated coordination lock root is unsafe")
+
+    def safe_root_dir(path, *, uid=0, gid=0, mode=None):
+        if path != lock_root or real_uid == 0:
+            return real_safe_root_dir(path, uid=uid, gid=gid, mode=mode)
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            raise CONTROL.Refused("simulated coordination lock root is unavailable") from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or (mode is not None and stat.S_IMODE(info.st_mode) != mode)):
+            raise CONTROL.Refused("simulated coordination lock root has unsafe mode")
+        return info
+
+    def synthetic_fstat(fd: int):
+        info = fstat_impl(fd)
+        opened = fd_path(fd)
+        if opened is not None and opened.parent == lock_root and opened.name.startswith("sha-"):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino)
+        return info
+
+    def simulated_fchown(fd: int, uid: int, gid: int) -> None:
+        opened = fd_path(fd)
+        if (opened is not None and opened.parent == lock_root
+                and real_uid != 0 and uid == 0 and gid == 0):
+            return
+        real_fchown(fd, uid, gid)
+
+    with (mock.patch.object(CONTROL, "CONTROL_LOCK_ROOT", lock_root),
+          mock.patch.object(CONTROL, "_check_protected_ancestry"),
+          mock.patch.object(CONTROL, "_ensure_control_lock_root",
+                            side_effect=ensure_lock_root),
+          mock.patch.object(CONTROL, "_safe_root_dir", side_effect=safe_root_dir),
+          mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+          mock.patch.object(CONTROL.os, "fstat", side_effect=synthetic_fstat),
+          mock.patch.object(CONTROL.os, "fchown", side_effect=simulated_fchown)):
+        yield 0 if real_uid == 0 else os.getuid()
+
+
+@contextlib.contextmanager
 def use_lifecycle(lifecycle):
     yield lifecycle
 
@@ -6012,11 +6080,9 @@ class ProfileRemovalTests(unittest.TestCase):
                 "manifest_sha256": CONTROL.PROFILE_BASE_MANIFEST}
         mapping = {"state": "ready", "base": base}
         instance = SimpleNamespace(name="dev")
-        core = SimpleNamespace(
-            load_mapping=mock.Mock(return_value=(mapping, instance)),
-            _approved_base_digest=mock.Mock(
-                return_value=CONTROL._core().APPROVED_BASE_IMAGE_SHA256))
+        core = CONTROL._core()
         with (mock.patch.object(CONTROL, "_core", return_value=core),
+              mock.patch.object(core, "load_mapping", return_value=(mapping, instance)),
               mock.patch.object(CONTROL, "_provision",
                                 side_effect=AssertionError("runtime provisioner was loaded")) as provision,
               mock.patch.object(CONTROL, "_verify_profile_accounts") as verify_accounts):
@@ -6971,17 +7037,15 @@ class ProfileProvisionerContextTests(unittest.TestCase):
             os.close(exclusive_fd)
 
     def test_missing_sha_lock_creation_refuses_unsafe_existing_symlink(self):
-        if os.geteuid() != 0:
-            self.skipTest("real SHA coordination lock metadata checks require root")
         sha = "7" * 40
         with tempfile.TemporaryDirectory(prefix="unsafe-sha-lock-") as temporary:
             directory = pathlib.Path(temporary)
             target = directory / "target"
             target.write_bytes(b"preserve target")
-            with real_sha_lock_fixture(directory, sha) as lock_root, \
-                    mock.patch.object(CONTROL, "_check_protected_ancestry"):
+            lock_root = directory / "sha-locks"
+            with simulated_sha_lock_fixture(lock_root):
+                CONTROL._ensure_control_lock_root()
                 lock_path = lock_root / f"sha-{sha}.lock"
-                lock_path.unlink()
                 lock_path.symlink_to(target)
                 with self.assertRaisesRegex(CONTROL.Refused, "lock is unavailable"):
                     CONTROL._take_sha_lock(sha, exclusive=False, create=True)
@@ -6989,8 +7053,6 @@ class ProfileProvisionerContextTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"preserve target")
 
     def test_existing_profile_runtime_recreates_volatile_sha_lock_after_each_reboot(self):
-        if os.geteuid() != 0:
-            self.skipTest("real SHA coordination lock lifecycle requires root")
         sha = "8" * 40
         source = self.provision_source("persistent-existing-runtime")
         runtime, manifest_sha = self.write_runtime(sha, source)
@@ -7007,28 +7069,20 @@ class ProfileProvisionerContextTests(unittest.TestCase):
         }
         mapping_before = json.loads(json.dumps(mapping))
         instance = SimpleNamespace(kind="profile", runtime_sha=sha)
-        core = SimpleNamespace(load_mapping=mock.Mock(return_value=(mapping, instance)))
+        core = CONTROL._core()
         lifecycle = object()
+        lock_root = self.root / "sha-locks-after-reboot"
 
-        with real_sha_lock_fixture(self.root, sha) as lock_root, \
-                self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+        with self.runtime_patches(runtime, real_sha_lock_root=lock_root), \
+                simulated_sha_lock_fixture(lock_root) as expected_lock_uid, \
                 mock.patch.object(CONTROL, "_core", return_value=core), \
+                mock.patch.object(core, "load_mapping", return_value=(mapping, instance)), \
                 mock.patch.object(CONTROL, "_verify_profile_accounts"), \
                 mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle):
             lock_path = lock_root / f"sha-{sha}.lock"
 
-            def ensure_lock_root():
-                if not lock_root.exists():
-                    lock_root.mkdir(mode=0o755)
-                    os.chown(lock_root, 0, 0)
-                    os.chmod(lock_root, 0o755)
-
-            CONTROL._ensure_control_lock_root.side_effect = ensure_lock_root
-
             # Verification is intentionally read-only: it refuses the cleared
             # volatile state rather than recreating a coordination object.
-            lock_path.unlink()
-            lock_root.rmdir()
             with self.assertRaises(CONTROL.Refused):
                 CONTROL._load_profile(
                     "ariadne-test-1", owner_uid=1000, create_runtime_lock=False)
@@ -7054,7 +7108,8 @@ class ProfileProvisionerContextTests(unittest.TestCase):
                     self.assertEqual(provision.TEST_RUNTIME, "persistent-existing-runtime")
                 info = lock_path.stat()
                 self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
-                                 (0, 0, 0o644))
+                                 (expected_lock_uid,
+                                  os.getgid() if expected_lock_uid != 0 else 0, 0o644))
                 self.assertEqual((info.st_nlink, info.st_size), (1, 0))
                 exclusive_fd = CONTROL._take_sha_lock(sha, exclusive=True, create=False)
                 os.close(exclusive_fd)
