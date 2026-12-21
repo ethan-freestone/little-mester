@@ -245,7 +245,7 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
             raise GateError("BLOCKED", "workspace assignment was refused; the VM was not started")
     elif unsafe_recurse or reassign:
         raise GateError("BLOCKED", "--unsafe-recurse and --reassign require --dir with up")
-    env = clean_env(desktop_session=operation == "auth")
+    env = (clean_env(desktop_session=True) if operation == "auth" else clean_env())
     term = os.environ.get("TERM", "")
     if operation in ("ssh", "auth", "tui") and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
         # lab-vm independently verifies this terminfo entry before preserving it.
@@ -639,7 +639,7 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
         request = {"schema_version": 1, "operation": "exec", "name": name,
                    "guest_command": guest_command,
                    "command_timeout_seconds": command_timeout_seconds}
-    elif operation in ("up", "down", "status", "ssh", "tui", "reset", "remove"):
+    elif operation in ("up", "down", "status", "ssh", "auth", "tui", "reset", "remove"):
         if operation != "up" and (workspace_dir is not None or unsafe_recurse or reassign):
             raise GateError("BLOCKED", "workspace options are supported only with profile up")
         request = {"schema_version": 1, "operation": operation, "name": name}
@@ -664,14 +664,15 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                           ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > OWNER_PROFILE_CONTROL_REQUEST_LIMIT:
         raise GateError("BLOCKED", "profile control request exceeds its fixed 12 KiB line bound")
-    env = clean_env()
+    env = (clean_env(desktop_session=True) if operation == "auth" else clean_env())
     term = os.environ.get("TERM", "")
-    if (operation in ("ssh", "tui") and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term)
+    if (operation in ("ssh", "auth", "tui")
+            and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term)
             and subprocess.run(["/usr/bin/infocmp", "-1", term],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, check=False).returncode == 0):
         env["TERM"] = term
-    if operation in ("ssh", "tui"):
+    if operation in ("ssh", "auth", "tui"):
         # Interactive traffic must use the caller's inherited terminal. Do not
         # frame JSON on sudo stdin, which is also where queued terminal input
         # would otherwise be consumed.
@@ -3270,7 +3271,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_argument("--system-vm", choices=("verify", "accept", "workspace-accept",
                                                 "up", "down", "status", "ssh", "auth", "tui"),
                        help="verify read-only, accept the fixed VM or workspace lifecycle, or run one fixed operation")
-    p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "tui", "exec", "reset", "remove"),
+    p.add_argument("--profile-operation", choices=("install", "update", "up", "down", "status", "verify", "accept", "ssh", "auth", "tui", "exec", "reset", "remove"),
                     help="run the minimum signed named-profile lifecycle operation")
     p.add_argument("--profile-name", help="validated named-profile selector")
     p.add_argument("--profiles-operation", choices=("list", "show"),

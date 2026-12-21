@@ -61,6 +61,7 @@ PROFILE_INSTANCE_POLICY = pathlib.Path("/usr/libexec/little-mester-vm/vm-instanc
 PROFILE_WORKSPACE_ADAPTER = FIXED_LIB / "profile-workspace.py"
 PROFILE_CONTROL_SUDOERS = pathlib.Path(
     "/etc/sudoers.d/little-mester-vm-profile-control")
+PROFILE_USER_RUNTIME_ROOT = pathlib.Path("/run/user")
 PROFILE_CONTROL_TMPFILES = pathlib.Path(
     "/usr/lib/tmpfiles.d/little-mester-vm-control.conf")
 PROFILE_CONTROL_GUARDS = {
@@ -253,6 +254,18 @@ def _load_module(name: str, path: pathlib.Path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _stage_reporting():
+    """Load the installed shared reporter, never code from a candidate checkout."""
+    path = FIXED_LIB / "vm-stage-reporting.py"
+    if not path.exists() and pathlib.Path(__file__).with_name("vm-stage-reporting.py").is_file():
+        # Source-tree execution is used by offline tests; the installed helper
+        # resolves only the root-controlled system asset above.
+        path = pathlib.Path(__file__).with_name("vm-stage-reporting.py")
+    _check_protected_ancestry(path.parent)
+    _require_regular(path, uid=0, gid=0, mode=0o644)
+    return _load_module("profile_control_stage_reporting", path)
 
 
 def _lib_path(name: str, instance=None) -> pathlib.Path:
@@ -795,6 +808,9 @@ def _take_control_lock(path: pathlib.Path, *, exclusive: bool, mode: int,
             created = create
         except FileExistsError:
             fd = os.open(path.name, flags, dir_fd=directory_fd)
+    except FileNotFoundError as error:
+        os.close(directory_fd)
+        raise Refused("profile coordination lock is missing") from error
     except OSError as error:
         os.close(directory_fd)
         raise Refused("profile coordination lock is unavailable") from error
@@ -1089,6 +1105,93 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
     return inventories
 
 
+def _verify_existing_runtime_reuse(runtime_sha: str, archive_bytes: bytes,
+                                   git_proof_bytes: bytes, *,
+                                   runtime_root: pathlib.Path) -> None:
+    """Authenticate a reuse request without staging or mutating an installed tree."""
+    _runtime_manifest(runtime_sha, runtime_root=runtime_root)
+    inventories = _runtime_install_inventory()
+    observed_files: dict[str, tuple[int, str, str]] = {}
+    observed_directories: set[str] = set()
+    policy_source: bytes | None = None
+    total_size = 0
+    archive_stream = io.BytesIO(archive_bytes)
+    try:
+        archive = tarfile.open(fileobj=archive_stream, mode="r:")
+        members = archive.getmembers()
+    except (tarfile.TarError, OSError) as error:
+        raise Refused("profile runtime archive is malformed") from error
+    if any(archive_bytes[archive_stream.tell():]):
+        raise Refused("profile runtime archive has nonzero trailing data")
+    if not members or len(members) > len(PROFILE_RUNTIME_FILES) * 2:
+        raise Refused("profile runtime archive has an invalid member count")
+    for member in members:
+        name = member.name
+        is_directory = member.isdir()
+        path = pathlib.PurePosixPath(name)
+        if (not name or not name.isascii() or "\\" in name or "\0" in name
+                or name.startswith("/") or str(path) != name or ".." in path.parts
+                or member.pax_headers):
+            raise Refused("profile runtime archive contains a non-canonical path")
+        if is_directory:
+            if (name not in PROFILE_RUNTIME_DIRECTORIES
+                    or stat.S_IMODE(member.mode) != 0o755
+                    or name in observed_directories or name in observed_files):
+                raise Refused("profile runtime archive contains an unexpected directory")
+            observed_directories.add(name)
+            continue
+        expected_mode = PROFILE_RUNTIME_FILES.get(name)
+        expected_git_mode = 0o755 if expected_mode == 0o755 else 0o644
+        if (not member.isfile() or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                or expected_mode is None or stat.S_IMODE(member.mode) != expected_git_mode
+                or member.size < 0 or member.size > 4 * 1024 * 1024
+                or name in observed_files or name in observed_directories):
+            raise Refused("profile runtime archive contains an unexpected path, type, mode, or size")
+        total_size += member.size
+        if total_size > 16 * 1024 * 1024:
+            raise Refused("profile runtime archive exceeds its fixed total-size bound")
+        source = archive.extractfile(member)
+        if source is None:
+            raise Refused("profile runtime archive member could not be read")
+        digest = hashlib.sha256()
+        git_digest = hashlib.sha1(usedforsecurity=False)
+        git_digest.update(b"blob " + str(member.size).encode("ascii") + b"\0")
+        content = bytearray() if name == "lib/vm/profile-control.py" else None
+        remaining = member.size
+        try:
+            while remaining:
+                block = source.read(min(65536, remaining))
+                if not block:
+                    raise Refused("profile runtime archive member is truncated")
+                digest.update(block)
+                git_digest.update(block)
+                if content is not None:
+                    content.extend(block)
+                remaining -= len(block)
+            if source.read(1):
+                raise Refused("profile runtime archive member exceeds its declared size")
+        finally:
+            source.close()
+        observed_files[name] = (expected_mode, digest.hexdigest(), git_digest.hexdigest())
+        if content is not None:
+            policy_source = bytes(content)
+
+    selected_inventory = next((inventory for inventory in inventories.values()
+                               if set(observed_files) == set(inventory)
+                               and observed_directories == set(PROFILE_RUNTIME_DIRECTORIES)), None)
+    if selected_inventory is None:
+        raise Refused("profile runtime archive does not contain one complete supported inventory")
+    _verify_runtime_git_proof(runtime_sha, git_proof_bytes, observed_files)
+    if policy_source is None:
+        raise Refused("candidate profile runtime policy source is unavailable")
+    runtime_api = _runtime_source_constant(policy_source, "PROFILE_RUNTIME_API")
+    helper_min = _runtime_source_constant(policy_source, "PROFILE_CONTROL_API_MIN")
+    helper_max = _runtime_source_constant(policy_source, "PROFILE_CONTROL_API_MAX")
+    if (runtime_api != PROFILE_RUNTIME_API or helper_min > helper_max
+            or not helper_min <= PROFILE_CONTROL_API <= helper_max):
+        raise Refused("candidate profile runtime does not support this fixed helper API")
+
+
 def _runtime_source_constant(source: bytes, name: str) -> int:
     """Read one integer policy literal from candidate source without executing it."""
     try:
@@ -1293,6 +1396,27 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
     stage_identity = None
     staging_info = None
     try:
+        # Existing immutable trees are read under a shared lease. This keeps
+        # same-SHA reuse concurrent with profile readers while still excluding
+        # replacement and pruning. A missing tree falls through to the
+        # exclusive installation transaction below.
+        reuse_fd = _take_sha_lock(runtime_sha, exclusive=False, create=True)
+        try:
+            try:
+                current = os.stat(runtime_sha, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                if not stat.S_ISDIR(current.st_mode):
+                    raise Refused("preserving an existing non-directory runtime path")
+                _verify_existing_runtime_reuse(
+                    runtime_sha, archive_bytes, git_proof_bytes,
+                    runtime_root=runtime_root)
+                print(f"Immutable runtime {runtime_sha} is already installed and verified.")
+                return
+        finally:
+            os.close(reuse_fd)
+
         sha_fd = _take_sha_lock(runtime_sha, exclusive=True, create=True)
         try:
             current = os.stat(runtime_sha, dir_fd=root_fd, follow_symlinks=False)
@@ -1301,6 +1425,14 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
         if current is not None:
             if not stat.S_ISDIR(current.st_mode):
                 raise Refused("preserving an existing non-directory runtime path")
+            # Another installer may have won the missing-tree race while the
+            # shared lease was released and this exclusive lease was acquired.
+            # Revalidate its exact archive proof rather than staging over it.
+            _verify_existing_runtime_reuse(
+                runtime_sha, archive_bytes, git_proof_bytes,
+                runtime_root=runtime_root)
+            print(f"Immutable runtime {runtime_sha} is already installed and verified.")
+            return
 
         try:
             staging_info = os.stat(".staging", dir_fd=root_fd, follow_symlinks=False)
@@ -1729,14 +1861,19 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
             try:
                 # Inventory is read-only; a lock absent after reboot remains
                 # unknown here rather than being repaired by observation.
-                sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
+                sha_fd = _take_sha_lock(sha, exclusive=False, create=False)
             except Refused as error:
-                liveness = "busy" if "busy" in str(error) else "unknown"
+                lock_error = str(error)
+                liveness = "busy" if lock_error.endswith("lock is busy") else "unknown"
+                reason = ("runtime coordination lock is absent after reboot; inventory did not repair it"
+                          if lock_error.endswith("lock is missing") else
+                          "runtime is held by an active operation or service"
+                          if liveness == "busy" else
+                          "runtime coordination lock is unsafe or unavailable")
                 row = {"sha": sha, "reference_state": reference_state,
-                             "integrity": "unknown/incomplete", "liveness": liveness,
-                             "profiles": profiles, "allocated_bytes": None,
-                             "reason": "runtime lock is unavailable" if liveness == "unknown"
-                             else "runtime is held by an active operation or service"}
+                              "integrity": "unknown/incomplete", "liveness": liveness,
+                              "profiles": profiles, "allocated_bytes": None,
+                              "reason": reason}
                 if include_identity:
                     row["identity"] = [info.st_dev, info.st_ino]
                 rows.append(row)
@@ -1841,88 +1978,133 @@ def _read_exact_tty_line(fd: int) -> str:
     raise Refused("runtime prune confirmation exceeds its fixed bound")
 
 
-def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
-    _require_owner(caller_uid)
-    inventory = _runtime_inventory(include_identity=True)
-    if inventory["catalog_state"] != "verified":
-        raise Refused("runtime pruning refuses an unscannable profile catalog")
-    candidates = _runtime_candidates_from_rows(inventory)
-    if not candidates:
-        print("No verified, unused, idle runtime trees are eligible for pruning.")
-        return
+def _runtime_prune_snapshot(references: dict[str, list[str]], *,
+                            held: dict[str, tuple[int, dict[str, Any]]]
+                            ) -> tuple[list[dict[str, Any]], int]:
+    """Verify eligible trees under exclusive leases, establishing missing /run locks."""
+    root = _runtime_root()
+    root_fd = _open_directory_nofollow(root)
     try:
-        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError as error:
-        raise Refused("runtime pruning requires an interactive controlling terminal") from error
-    try:
-        if not os.isatty(tty_fd):
-            raise Refused("runtime pruning requires an interactive controlling terminal")
-        expected_confirmation = _display_runtime_prune_plan(candidates, tty_fd)
-        if _read_exact_tty_line(tty_fd) != expected_confirmation:
-            raise Refused("runtime prune confirmation did not exactly match the displayed candidate set")
-    finally:
-        os.close(tty_fd)
-
-    try:
-        fcntl.flock(maintenance_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError as error:
-        raise Refused("runtime pruning is blocked by control maintenance") from error
-    catalog_fd = _take_profile_catalog_lock(exclusive=True, operation="runtime prune revalidation")
-    root_fd = None
-    held: dict[str, tuple[int, dict[str, Any]]] = {}
-    quarantined: list[tuple[str, str, int, dict[str, Any]]] = []
-    try:
-        mappings = _profile_catalog_mappings()
-        references: dict[str, list[str]] = {}
-        for name, mapping in mappings.items():
-            references.setdefault(mapping["runtime"]["sha"], []).append(name)
-        root = _runtime_root()
-        root_fd = _open_directory_nofollow(root)
         root_info = os.fstat(root_fd)
         if (root_info.st_uid != 0 or root_info.st_gid != 0
                 or stat.S_IMODE(root_info.st_mode) != 0o755):
             raise Refused("runtime root changed to an unsafe identity during pruning")
-
-        current: list[dict[str, Any]] = []
-        names = sorted(os.listdir(root_fd))
-        for sha in names:
+        rows: list[dict[str, Any]] = []
+        for sha in sorted(os.listdir(root_fd)):
             if re.fullmatch(r"[0-9a-f]{40}", sha) is None or references.get(sha):
                 continue
             try:
                 info = os.stat(sha, dir_fd=root_fd, follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
                 continue
             if not stat.S_ISDIR(info.st_mode):
                 continue
-            row: dict[str, Any]
+            existing_lease = held.get(sha)
+            new_lease = existing_lease is None
+            if existing_lease is None:
+                try:
+                    # Explicit prune is the one read/maintenance operation
+                    # allowed to recreate volatile coordination after reboot.
+                    sha_fd = _take_sha_lock(sha, exclusive=True, create=True)
+                except Refused:
+                    continue
+            else:
+                sha_fd = existing_lease[0]
             try:
-                # The confirmed candidate set already proved this lock exists;
-                # never create coordination state during prune revalidation.
-                sha_fd = _take_sha_lock(sha, exclusive=True, create=False)
-            except Refused:
-                continue
-            try:
+                current_info = os.stat(sha, dir_fd=root_fd, follow_symlinks=False)
+                identity = [current_info.st_dev, current_info.st_ino]
+                if (not stat.S_ISDIR(current_info.st_mode)
+                        or identity != [info.st_dev, info.st_ino]):
+                    if existing_lease is not None:
+                        raise Refused(f"runtime changed during prune revalidation ({sha})")
+                    continue
                 manifest_sha = _runtime_manifest(sha)
                 allocated = _runtime_allocated_bytes(sha)
                 liveness, _reason = _runtime_systemd_evidence(sha)
                 if liveness != "idle":
-                    os.close(sha_fd)
+                    if existing_lease is not None:
+                        raise Refused(f"runtime liveness changed during prune revalidation ({sha})")
                     continue
                 row = {"sha": sha, "manifest_sha256": manifest_sha,
-                       "allocated_bytes": allocated,
-                       "identity": [info.st_dev, info.st_ino]}
-                current.append(row)
+                       "allocated_bytes": allocated, "identity": identity}
+                rows.append(row)
                 held[sha] = (sha_fd, row)
+                sha_fd = -1
             except (OSError, Refused):
-                os.close(sha_fd)
+                if existing_lease is not None:
+                    raise
+            finally:
+                if new_lease and sha_fd >= 0:
+                    os.close(sha_fd)
+        rows.sort(key=lambda row: row["sha"])
+        return rows, root_fd
+    except BaseException:
+        os.close(root_fd)
+        raise
 
+
+def _runtime_references(mappings: dict[str, dict]) -> dict[str, list[str]]:
+    references: dict[str, list[str]] = {}
+    for name, mapping in mappings.items():
+        references.setdefault(mapping["runtime"]["sha"], []).append(name)
+    return references
+
+
+def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
+    _require_owner(caller_uid)
+    held: dict[str, tuple[int, dict[str, Any]]] = {}
+    quarantined: list[tuple[str, str, int, dict[str, Any]]] = []
+    catalog_fd = None
+    root_fd = None
+    quarantine_committed = False
+    try:
+        catalog_fd = _take_existing_profile_catalog_lock(
+            operation="runtime prune planning")
+        if catalog_fd is None:
+            raise Refused("runtime pruning refuses an absent profile catalog")
+        mappings = _profile_catalog_mappings()
+        candidates, root_fd = _runtime_prune_snapshot(
+            _runtime_references(mappings), held=held)
+        os.close(root_fd)
+        root_fd = None
+        os.close(catalog_fd)
+        catalog_fd = None
+        if not candidates:
+            print("No verified, unused, idle runtime trees are eligible for pruning.")
+            return
+        try:
+            tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise Refused("runtime pruning requires an interactive controlling terminal") from error
+        try:
+            if not os.isatty(tty_fd):
+                raise Refused("runtime pruning requires an interactive controlling terminal")
+            expected_confirmation = _display_runtime_prune_plan(candidates, tty_fd)
+            if _read_exact_tty_line(tty_fd) != expected_confirmation:
+                raise Refused(
+                    "runtime prune confirmation did not exactly match the displayed candidate set")
+        finally:
+            os.close(tty_fd)
+
+        # The request already holds the shared maintenance lease. Keep it shared
+        # so a running profile's unrelated shared lease does not block pruning;
+        # exclusive per-SHA leases below serialize every tree being quarantined
+        # against installs, profile pinning, inventory readers, and other prunes.
+        catalog_fd = _take_existing_profile_catalog_lock(
+            exclusive=True, operation="runtime prune revalidation")
+        if catalog_fd is None:
+            raise Refused("profile catalog disappeared during runtime prune revalidation")
+        mappings = _profile_catalog_mappings()
+        current, root_fd = _runtime_prune_snapshot(
+            _runtime_references(mappings), held=held)
         expected = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
                      row["identity"]) for row in candidates]
         observed = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
-                     row["identity"]) for row in sorted(current, key=lambda item: item["sha"])]
+                     row["identity"]) for row in current]
         if observed != expected:
-            raise Refused("runtime prune candidate set, size, identity, or manifest changed after confirmation")
-        for row in sorted(current, key=lambda item: item["sha"]):
+            raise Refused(
+                "runtime prune candidate set, size, identity, or manifest changed after confirmation")
+        for row in current:
             sha = row["sha"]
             info = os.stat(sha, dir_fd=root_fd, follow_symlinks=False)
             if [info.st_dev, info.st_ino] != row["identity"]:
@@ -1932,12 +2114,17 @@ def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
             os.fsync(root_fd)
             quarantined.append((sha, quarantine, held[sha][0], row))
             del held[sha]
+        quarantine_committed = True
     finally:
         if root_fd is not None:
             os.close(root_fd)
-        os.close(catalog_fd)
+        if catalog_fd is not None:
+            os.close(catalog_fd)
         for sha_fd, _row in held.values():
             os.close(sha_fd)
+        if not quarantine_committed:
+            for _sha, _quarantine, sha_fd, _row in quarantined:
+                os.close(sha_fd)
 
     deleted: list[tuple[str, int]] = []
     for sha, quarantine, sha_fd, row in quarantined:
@@ -2458,8 +2645,10 @@ def _take_profile_catalog_lock(*, exclusive: bool, operation: str) -> int:
         raise
 
 
-def _take_existing_profile_catalog_lock() -> int | None:
-    """Take a read lock without creating catalog state during a systemd guard."""
+def _take_existing_profile_catalog_lock(*, exclusive: bool = False,
+                                        operation: str = "read-only profile catalog access"
+                                        ) -> int | None:
+    """Lock an existing catalog inode without creating persistent catalog state."""
     _check_protected_ancestry(MAPPING_ROOT.parent)
     if not MAPPING_ROOT.exists() and not MAPPING_ROOT.is_symlink():
         return None
@@ -2471,9 +2660,10 @@ def _take_existing_profile_catalog_lock() -> int | None:
         raise Refused("profile catalog lock directory is unavailable") from error
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise Refused("profile catalog is busy during singleton admission") from error
+            raise Refused(f"profile catalog is busy during {operation}") from error
         return fd
     except BaseException:
         os.close(fd)
@@ -3781,6 +3971,220 @@ def _verify_owner_ssh_artifacts(mapping: dict, instance) -> None:
                      digest=artifacts["known_hosts"]["sha256"])
 
 
+def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode: int,
+                                identity: tuple[int, int], digest: str | None = None) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("profile browser-auth SSH material is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != identity or not 1 <= info.st_size <= 65536):
+            raise Refused("profile browser-auth SSH material changed identity or permissions")
+        payload = bytearray()
+        while block := os.read(fd, min(8192, 65537 - len(payload))):
+            payload.extend(block)
+            if len(payload) > 65536:
+                raise Refused("profile browser-auth SSH material exceeds its fixed bound")
+        if len(payload) != info.st_size:
+            raise Refused("profile browser-auth SSH material changed while being read")
+        if digest is not None and hashlib.sha256(payload).hexdigest() != digest:
+            raise Refused("profile browser-auth known-host data differs from its mapping")
+        return bytes(payload)
+    finally:
+        os.close(fd)
+
+
+def _profile_auth_session_environment(owner: pwd.struct_passwd,
+                                      runtime: pathlib.Path) -> dict[str, str]:
+    """Preserve only a revalidated desktop session surface for the auth bridge."""
+    environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
+                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+    term = os.environ.get("TERM", "")
+    if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
+        environment["TERM"] = term
+    runtime_value = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime_value == str(runtime):
+        environment["XDG_RUNTIME_DIR"] = runtime_value
+    bus_address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    bus = runtime / "bus"
+    try:
+        bus_info = os.lstat(bus)
+    except OSError:
+        bus_info = None
+    if (bus_address == f"unix:path={bus}" and bus_info is not None
+            and stat.S_ISSOCK(bus_info.st_mode) and bus_info.st_uid == owner.pw_uid):
+        environment["DBUS_SESSION_BUS_ADDRESS"] = bus_address
+    display = os.environ.get("DISPLAY", "")
+    if re.fullmatch(r"(?:[A-Za-z0-9._/-]+)?:[0-9]{1,5}(?:\.[0-9]{1,3})?", display):
+        environment["DISPLAY"] = display
+    wayland = os.environ.get("WAYLAND_DISPLAY", "")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", wayland):
+        try:
+            wayland_info = os.lstat(runtime / wayland)
+        except OSError:
+            wayland_info = None
+        if (wayland_info is not None and stat.S_ISSOCK(wayland_info.st_mode)
+                and wayland_info.st_uid == owner.pw_uid):
+            environment["WAYLAND_DISPLAY"] = wayland
+    authority = os.environ.get("XAUTHORITY", "")
+    if authority.startswith("/"):
+        try:
+            authority_info = os.lstat(authority)
+        except OSError:
+            authority_info = None
+        if (authority_info is not None and stat.S_ISREG(authority_info.st_mode)
+                and not stat.S_ISLNK(authority_info.st_mode)
+                and authority_info.st_uid == owner.pw_uid and authority_info.st_nlink == 1
+                and stat.S_IMODE(authority_info.st_mode) & 0o077 == 0):
+            environment["XAUTHORITY"] = authority
+    return environment
+
+
+def _profile_browser_auth(mapping: dict, instance) -> int:
+    """Run the pinned profile runtime's existing bounded browser-auth bridge."""
+    owner_uid = mapping["owner_uid"]
+    owner = pwd.getpwuid(owner_uid)
+    runtime = PROFILE_USER_RUNTIME_ROOT / str(owner_uid)
+    _check_protected_ancestry(runtime.parent)
+    runtime_info = _safe_root_dir(runtime, uid=owner_uid, gid=owner.pw_gid, mode=0o700)
+    runtime_fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if (os.fstat(runtime_fd).st_dev, os.fstat(runtime_fd).st_ino) != (
+            runtime_info.st_dev, runtime_info.st_ino):
+        os.close(runtime_fd)
+        raise Refused("profile browser-auth runtime directory changed while opening")
+
+    nonce = secrets.token_hex(12)
+    run_name = f"a-{nonce}"
+    control_name = f"lmv3-{run_name}"
+    run_dir = runtime / run_name
+    control_dir = runtime / control_name
+    socket_path = control_dir / "auth-control.sock"
+    if len(os.fsencode(socket_path)) >= 100:
+        os.close(runtime_fd)
+        raise Refused("private SSH auth control socket path exceeds the fixed OpenSSH bound")
+    created: list[tuple[str, int, tuple[int, int]]] = []
+    run_fd = control_fd = None
+    result = 1
+    try:
+        for name in (run_name, control_name):
+            try:
+                os.mkdir(name, 0o700, dir_fd=runtime_fd)
+            except OSError as error:
+                raise Refused("profile browser-auth private directory could not be created") from error
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=runtime_fd)
+            try:
+                os.fchown(fd, owner_uid, owner.pw_gid)
+                os.fchmod(fd, 0o700)
+                info = os.fstat(fd)
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid
+                        or info.st_gid != owner.pw_gid or stat.S_IMODE(info.st_mode) != 0o700):
+                    raise Refused("profile browser-auth private directory has unsafe metadata")
+                created.append((name, fd, (info.st_dev, info.st_ino)))
+            except BaseException:
+                os.close(fd)
+                raise
+        run_fd = created[0][1]
+        control_fd = created[1][1]
+        artifacts = mapping["provisioning"]["artifacts"]
+        private_record = artifacts["client_private"]
+        known_record = artifacts["known_hosts"]
+        identity = _read_profile_auth_artifact(
+            instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+            identity=(private_record["device"], private_record["inode"]))
+        known_hosts = _read_profile_auth_artifact(
+            instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
+            identity=(known_record["device"], known_record["inode"]),
+            digest=known_record["sha256"])
+        for name, payload in (("identity_file", identity), ("known_hosts", known_hosts)):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=run_fd)
+            try:
+                os.fchown(fd, owner_uid, owner.pw_gid)
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise Refused("profile browser-auth credential staging made no progress")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        os.fsync(run_fd)
+
+        helper_path = _lib_path("browser-auth-session.py", instance)
+        bridge = _load_module(
+            "profile_control_browser_auth_" + instance.runtime_sha, helper_path)
+        environment = _profile_auth_session_environment(owner, runtime)
+        os.environ.clear()
+        os.environ.update(environment)
+        _drop_privileges(owner, [])
+        result = bridge.main([
+            "--ssh", "/usr/bin/ssh", "--ssh-port", str(instance.ssh_port),
+            "--identity-file", str(run_dir / "identity_file"),
+            "--known-hosts", str(run_dir / "known_hosts"),
+            "--control-socket", str(socket_path),
+            "--ssh-identity", str(run_dir / "ssh_identity"),
+            "--callback-port-file", str(run_dir / "callback_port_file"),
+            "--proof-file", str(run_dir / "proof_file"), "--run-dir", str(run_dir),
+            "--guest-auth-dir", "/tmp/mester-v3-auth-system-vm",
+            "--timeout-seconds", "600", "--output-limit", "65536",
+            "--persistent-parent",
+        ])
+    finally:
+        cleanup_error = None
+        if run_fd is not None:
+            for name in ("identity_file", "known_hosts", "ssh_identity",
+                         "callback_port_file", "proof_file"):
+                try:
+                    info = os.stat(name, dir_fd=run_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                        or info.st_gid != owner.pw_gid or stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_nlink != 1):
+                    cleanup_error = Refused(
+                        "profile browser-auth temporary artifact is unsafe; preserving it")
+                    break
+                os.unlink(name, dir_fd=run_fd)
+            if cleanup_error is None and os.listdir(run_fd):
+                cleanup_error = Refused(
+                    "profile browser-auth cleanup found unexpected private evidence")
+        if control_fd is not None and os.listdir(control_fd):
+            cleanup_error = cleanup_error or Refused(
+                "profile browser-auth cleanup left unexpected SSH control evidence")
+        for name, fd, directory_identity in reversed(created):
+            try:
+                opened = os.fstat(fd)
+                current = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
+                if ((opened.st_dev, opened.st_ino) != directory_identity
+                        or (current.st_dev, current.st_ino) != directory_identity
+                        or not stat.S_ISDIR(current.st_mode)
+                        or current.st_uid != owner_uid or current.st_gid != owner.pw_gid
+                        or stat.S_IMODE(current.st_mode) != 0o700):
+                    cleanup_error = cleanup_error or Refused(
+                        "profile browser-auth private directory changed; preserving evidence")
+                elif not os.listdir(fd):
+                    os.rmdir(name, dir_fd=runtime_fd)
+                    os.fsync(runtime_fd)
+                else:
+                    cleanup_error = cleanup_error or Refused(
+                        "profile browser-auth cleanup left unexpected private evidence")
+            except OSError as error:
+                cleanup_error = cleanup_error or Refused(
+                    "profile browser-auth cleanup could not verify private evidence")
+            finally:
+                os.close(fd)
+        os.close(runtime_fd)
+        if cleanup_error is not None:
+            raise cleanup_error
+    return result
+
+
 def _ensure_runtime_dirs(instance) -> None:
     def ensure(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int) -> None:
         if path.exists() or path.is_symlink():
@@ -4832,6 +5236,38 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
             or units != (prefix + ".service", prefix + "-proxy.service",
                          prefix + "-workspace.service", prefix + "-metrics.service")):
         raise Refused("profile systemd shutdown unit set is not its fixed dependency graph")
+
+    initial = {unit: _query_systemd_unit(unit) for unit in units}
+    absent = [state["LoadState"] == "not-found"
+              and state["ActiveState"] == "inactive"
+              and state["MainPID"] == "0" and state["ControlGroup"] == ""
+              for state in initial.values()]
+    if all(absent):
+        # A no-op is allowed only when systemd confirms the complete fixed
+        # graph is absent, no matching job is pending, and no process remains
+        # in any stale unit cgroup. Repeat the proof to catch load/job races.
+        _check_unit_jobs(units, action="profile shutdown absence check")
+        for unit in units:
+            _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+        repeated = {unit: _query_systemd_unit(unit) for unit in units}
+        if not all(state["LoadState"] == "not-found"
+                   and state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
+                   for state in repeated.values()):
+            raise Refused("profile unit appeared during confirmed-absence shutdown")
+        _check_unit_jobs(units, action="profile shutdown absence recheck")
+        for unit in units:
+            _require_empty_cgroup_tree(f"/system.slice/{unit}", unit=unit)
+        return 0
+    if any(absent):
+        raise Refused("profile shutdown found a partial or changing unit graph")
+    for unit, state in initial.items():
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in (
+                    "active", "activating", "deactivating", "reloading", "inactive", "failed")
+                or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
+            raise Refused(f"profile unit state is unsafe or ambiguous before shutdown ({unit})")
+    _check_unit_jobs(units, action="profile shutdown")
     deadline = time.monotonic() + timeout
     try:
         result = subprocess.run(
@@ -4843,23 +5279,15 @@ def _stop_profile_systemd_units(instance, *, timeout: float = 60.0) -> int:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise Refused("profile stop postconditions exceeded the fixed deadline")
-        state_result = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
-             "--property=ActiveState", "--property=MainPID", unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=min(5, remaining), check=False)
-        state: dict[str, str] = {}
-        for line in state_result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            if key in state:
-                raise Refused("systemd returned duplicate profile stop properties")
-            state[key] = value
-        if (state_result.returncode or state.get("LoadState") != "loaded"
-                or state.get("ActiveState") not in ("inactive", "failed")
-                or state.get("MainPID") != "0"):
+        state = _query_systemd_unit(unit)
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in ("inactive", "failed")
+                or state["MainPID"] != "0"):
             raise Refused(f"systemd stop transaction did not stop all profile services: {unit}")
+        cgroup = state["ControlGroup"] or f"/system.slice/{unit}"
+        if cgroup != f"/system.slice/{unit}":
+            raise Refused(f"profile service cgroup changed during shutdown ({unit})")
+        _require_empty_cgroup_tree(cgroup, unit=unit)
     return result.returncode
 
 
@@ -7173,10 +7601,11 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             _profile_route_event(operation, "profile_resolved")
     if operation == "status" and mapping["state"] not in ("ready", "unprovisioned"):
         raise Refused("named profile has an incomplete lifecycle transaction")
-    unit_states = {unit: _systemd_state(unit) for unit in (
-        instance.vm_unit, instance.proxy_unit,
-        instance.workspace_unit, instance.metrics_unit)}
-    vm_state = unit_states[instance.vm_unit]
+    unit_states = ({} if operation == "down" else {
+        unit: _systemd_state(unit) for unit in (
+            instance.vm_unit, instance.proxy_unit,
+            instance.workspace_unit, instance.metrics_unit)})
+    vm_state = unit_states.get(instance.vm_unit)
     if operation == "up":
         _require_recorded_workspace_account(mapping)
         if any(state not in ("inactive", "failed") for state in unit_states.values()):
@@ -7268,10 +7697,15 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
         return 0
     if operation == "down":
-        returncode = _stop_profile_systemd_units(instance)
-        if returncode:
-            raise Refused("named profile graceful stop failed; evidence was retained")
-        _cleanup_stopped_profile_artifacts(instance)
+        reporting = _stage_reporting()
+        Stage = reporting.Stage
+        timer = reporting.StageTimer(stream=sys.stderr)
+        with timer.timed_stage(Stage.PROFILE_GRACEFUL_SHUTDOWN):
+            returncode = _stop_profile_systemd_units(instance)
+            if returncode:
+                raise Refused("named profile graceful stop failed; evidence was retained")
+        with timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+            _cleanup_stopped_profile_artifacts(instance)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0
     if operation == "exec":
@@ -7305,12 +7739,15 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     expected_runtime_uid=owner.pw_uid)
             except lifecycle.Refused as error:
                 raise Refused(f"guest command SSH was refused: {error}") from error
-    if operation in ("ssh", "tui"):
+    if operation in ("ssh", "tui", "auth"):
         if vm_state != "active":
-            raise Refused("named profile VM must be active before SSH or TUI")
+            raise Refused("named profile VM must be active before SSH, auth, or TUI")
         _verify_owner_ssh_artifacts(mapping, instance)
-        _profile_route_event(operation, "ssh_artifacts_verified")
         owner = pwd.getpwuid(caller_uid)
+        if operation == "auth":
+            with _system_vm_lease(instance, mapping):
+                return _profile_browser_auth(mapping, instance)
+        _profile_route_event(operation, "ssh_artifacts_verified")
         _profile_route_event(operation, "runtime_lease_wait")
         with _system_vm_lease(instance, mapping) as lifecycle:
             _profile_route_event(operation, "runtime_lease_acquired")
@@ -7777,7 +8214,7 @@ def main(argv: list[str] | None = None) -> int:
                 _singleton_start_guard()
                 return 0
             if argv and argv[0] == "interactive":
-                if (len(argv) != 3 or argv[1] not in ("ssh", "tui")
+                if (len(argv) != 3 or argv[1] not in ("ssh", "auth", "tui")
                         or re.fullmatch(r"[a-z][a-z0-9-]{0,31}", argv[2]) is None
                         or argv[2] in _core()._instance_policy().RESERVED_NAMES):
                     raise Refused("unsupported fixed interactive profile invocation")

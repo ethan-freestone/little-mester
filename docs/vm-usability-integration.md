@@ -444,12 +444,17 @@ service identity.
 
 The fixed owner protocol invokes
 `/usr/libexec/little-mester-vm/profile-control` with **no arguments** by members
-of `lm-vm-control`; the two interactive routes pass only the operation-specific
-`interactive ssh <profile>` or `interactive tui <profile>` arguments. The
-installed sudoers rules contain wildcards only in those two route-specific
+of `lm-vm-control`; interactive routes pass only operation-specific
+`interactive ssh <profile>`, `interactive auth <profile>`, or
+`interactive tui <profile>` arguments. The installed sudoers rules contain
+wildcards only in those three route-specific
 argument positions; strict helper validation rejects other arguments. No rule
-grants a shell, `SETENV`, or environment preservation. The helper also has a separate fixed internal
-systemd-only `singleton-start-guard` mode named literally in the artifact-owned
+grants a shell or `SETENV`. A group-scoped `env_keep` allowlist carries only
+`TERM`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`,
+`WAYLAND_DISPLAY`, and `XAUTHORITY`; the public wrapper filters these and the
+fixed helper revalidates each endpoint before the browser bridge uses it. The
+helper also has a separate fixed internal systemd-only `singleton-start-guard`
+mode named literally in the artifact-owned
 drop-in, plus a fixed `profile-unit-stop` mode named by generated profile units;
 neither is available through the sudoers rule or owner request schema.
 Both systemd-only modes take a shared maintenance lease and fail closed on the
@@ -1089,7 +1094,11 @@ catalog (exclusive) → host-admission (exclusive)** for common control
 bootstrap/update, **maintenance lease (exclusive) → fixed-system code-update
 lock (exclusive)** for legacy fixed-system update/rollback,
 **maintenance lease → catalog → profile → SHA** for other profile dispatch, and
-**maintenance lease → catalog → SHA** for prune. Every lock acquisition is
+**maintenance lease (shared) → catalog (shared planning/exclusive revalidation)
+→ SHA (exclusive per candidate)** for prune. Prune keeps maintenance shared so
+an unrelated running profile does not block deletion of independently verified
+unused runtime trees; the exclusive SHA leases serialize candidates against
+install, pin, inventory and other prune operations. Every lock acquisition is
 nonblocking; on contention
 the helper releases locks already held and returns a bounded `BUSY` diagnostic
 or retries from the beginning. It never waits for a lower-ranked lock while
@@ -1292,7 +1301,7 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm [--profile NAME] [--sha SHA] install
 ./lab vm [--profile NAME] --sha SHA update  # fixed API-compatible, stopped profile only
 ./lab vm [--profile NAME] up [--dir WORKSPACE] [--unsafe-recurse] [--reassign]
-./lab vm [--profile NAME] status|down|verify|accept|ssh|tui
+./lab vm [--profile NAME] status|down|verify|accept|ssh|auth|tui
 ./lab vm [--profile NAME] exec [--timeout SECONDS] -- COMMAND [ARG ...]
 ./lab vm profiles list
 ./lab vm profiles show NAME
@@ -1304,6 +1313,15 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm system up|down|status|ssh|auth|tui|verify|accept  # existing singleton
 ./lab vm prepare-dependencies [production|acceptance|system-install] # existing global host prerequisite
 ```
+
+Named-profile `auth` requires the selected VM to be active and uses the browser
+auth bridge from that profile's pinned runtime, its own SSH port, private
+identity and pinned known-hosts file. The public wrapper passes only the
+validated desktop-session endpoints needed by the portal; the fixed helper
+revalidates those paths and drops to the enrolled owner before starting the
+bridge. Temporary auth material stays in the owner's private runtime directory
+and is removed only after the bridge's cleanup checks. This adds the route, not
+evidence of successful provider authentication or a provider/model call.
 
 Bootstrap and helper update are explicit trust transitions, not profile
 operations. The root bootstrap runner is taken from the exact signed artifact
@@ -1372,7 +1390,7 @@ create, or require `.bashrc` or any other guest startup file.
 ### Acceptance qualification boundary
 
 The public profile CLI provides `verify` and `accept` in addition to lifecycle,
-SSH/TUI and bounded guest-exec operations. `./lab vm --profile NAME verify`
+SSH, browser `auth`, TUI and bounded guest-exec operations. `./lab vm --profile NAME verify`
 uses the fixed helper to check the selected protected profile mapping, recorded
 runtime manifest, unit/drop-in bytes and loaded systemd state, assigned workspace
 identity (if present), SSH artifacts and persistent disk identity. It does not

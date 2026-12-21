@@ -1152,24 +1152,29 @@ class SystemdPolicyTests(unittest.TestCase):
 
     def test_shared_stop_transaction_waits_for_delayed_dependent_units(self):
         units = vm.SYSTEM_UNITS
-        inactive = "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
-        states = {unit: inactive for unit in units}
-        states[units[1]] = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+        inactive = {unit: ("LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                           f"ControlGroup=/system.slice/{unit}\n") for unit in units}
+        states = dict(inactive)
+        states[units[1]] = ("LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+                            f"ControlGroup=/system.slice/{units[1]}\n")
         events = []
 
         def systemctl(argv, **_kwargs):
-            if argv[:5] == ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", units[0]]:
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                if "stop-transaction-complete" in events:
+                    events.append("verify:" + argv[-1])
+                return subprocess.CompletedProcess(argv, 0, states[argv[-1]], "")
+            if "stop" in argv:
                 self.assertEqual(tuple(argv[4:]), units)
                 events.append("stop-transaction-start")
                 # Simulate the VM finishing before its dependent proxy.
                 time.sleep(0.02)
-                states[units[1]] = inactive
+                states[units[1]] = inactive[units[1]]
                 events.append("stop-transaction-complete")
                 return subprocess.CompletedProcess(argv, 0)
-            unit = argv[-1]
-            self.assertIn("stop-transaction-complete", events)
-            events.append("verify:" + unit)
-            return subprocess.CompletedProcess(argv, 0, states[unit], "")
+            raise AssertionError(f"unexpected systemctl request: {argv}")
 
         with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
             self.assertEqual(vm.stop_systemd_units(units, privileged=True), 0)
@@ -1181,9 +1186,12 @@ class SystemdPolicyTests(unittest.TestCase):
         units = (vm_unit, vm_unit.removesuffix(".service") + "-proxy.service",
                  vm_unit.removesuffix(".service") + "-workspace.service",
                  vm_unit.removesuffix(".service") + "-metrics.service")
-        state = "LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+        state = ("LoadState=loaded\nActiveState=deactivating\nMainPID=4321\n"
+                 "ControlGroup=/system.slice/" + vm_unit + "\n")
 
         def systemctl(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
             if "show" in argv:
                 return subprocess.CompletedProcess(argv, 0, state, "")
             self.assertEqual(argv, ["/usr/bin/systemctl", "stop", *units])
@@ -1195,17 +1203,52 @@ class SystemdPolicyTests(unittest.TestCase):
 
     def test_shared_stop_transaction_preserves_forced_stop_failure_status(self):
         units = vm.SYSTEM_UNITS
-        states = {unit: "LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+        states = {unit: ("LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                         f"ControlGroup=/system.slice/{unit}\n")
                   for unit in units}
-        states[units[0]] = "LoadState=loaded\nActiveState=failed\nMainPID=0\n"
+        states[units[0]] = ("LoadState=loaded\nActiveState=failed\nMainPID=0\n"
+                            f"ControlGroup=/system.slice/{units[0]}\n")
 
         def systemctl(argv, **_kwargs):
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
             if "show" in argv:
                 return subprocess.CompletedProcess(argv, 0, states[argv[-1]], "")
             return subprocess.CompletedProcess(argv, 1)
 
         with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
             self.assertEqual(vm.stop_systemd_units(units, privileged=True), 1)
+
+    def test_shared_stop_transaction_is_idempotent_only_for_confirmed_full_absence(self):
+        units = vm.SYSTEM_UNITS
+        absent = "LoadState=not-found\nActiveState=inactive\nMainPID=0\nControlGroup=\n"
+        calls = []
+
+        def systemctl(argv, **_kwargs):
+            calls.append(argv)
+            if "list-jobs" in argv:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, absent, "")
+            self.fail("confirmed absence must not issue a stop transaction")
+
+        with mock.patch.object(vm.subprocess, "run", side_effect=systemctl):
+            self.assertEqual(vm.stop_systemd_units(units), 0)
+        self.assertEqual(sum("show" in call for call in calls), 2 * len(units))
+        self.assertEqual(sum("list-jobs" in call for call in calls), 2)
+
+        mixed = {unit: absent for unit in units}
+        mixed[units[0]] = ("LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                           f"ControlGroup=/system.slice/{units[0]}\n")
+
+        def partial(argv, **_kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, mixed[argv[-1]], "")
+            self.fail("partial absence must fail before stopping any unit")
+
+        with (mock.patch.object(vm.subprocess, "run", side_effect=partial),
+              self.assertRaisesRegex(vm.Refused, "partial or changing unit graph")):
+            vm.stop_systemd_units(units)
 
     def test_install_manifest_contains_all_fixed_assets(self):
         required = {
@@ -1968,6 +2011,18 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                             "--profile-command-timeout", "21" if profile == "default" else "300",
                             "--profile-command", *command]
                 self.assertEqual(calls[1], expected)
+
+    def test_named_public_auth_routes_reach_the_owner_auth_operation(self):
+        for arguments, profile in (
+                (["vm", "--profile", "docs", "auth"], "docs"),
+                (["vm", "profile", "auth", "dev"], "dev")):
+            with self.subTest(arguments=arguments):
+                result, calls = self.invoke_lab(arguments)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(calls, [
+                    ["--prepare-dependencies", "production"],
+                    ["--profile-operation", "auth", "--profile-name", profile],
+                ])
 
     def test_public_exec_keeps_preflight_diagnostics_off_guest_stdout(self):
         for arguments in (

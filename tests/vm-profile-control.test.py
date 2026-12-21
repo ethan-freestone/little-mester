@@ -1213,7 +1213,46 @@ class RuntimeInventoryTests(unittest.TestCase):
             self.assertEqual(rows[corrupt]["integrity"], "unknown/incomplete")
             self.assertEqual(inventory["reclaimable_bytes"], 0)
 
-    def test_prune_requires_exact_tty_confirmation_then_quarantines_and_deletes_only_candidate(self):
+    def test_inventory_reports_missing_volatile_sha_lock_without_creating_it(self):
+        sha = "f" * 40
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-inventory-missing-lock-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            runtime_root.chmod(0o755)
+            self.make_runtime(runtime_root, sha)
+            requests = []
+
+            def missing_lock(runtime_sha, *, exclusive, create):
+                requests.append((runtime_sha, exclusive, create))
+                raise CONTROL.Refused("profile coordination lock is missing")
+
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock", return_value=None),
+                  mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                  mock.patch.object(CONTROL, "_take_sha_lock", side_effect=missing_lock),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                inventory = CONTROL._runtime_inventory()
+            row = next(item for item in inventory["runtimes"] if item.get("sha") == sha)
+            self.assertEqual(requests, [(sha, False, False)])
+            self.assertEqual(row["reference_state"], "unused")
+            self.assertEqual(row["integrity"], "unknown/incomplete")
+            self.assertEqual(row["liveness"], "unknown")
+            self.assertIn("absent after reboot", row["reason"])
+            self.assertEqual(inventory["reclaimable_bytes"], 0)
+
+    def test_explicit_prune_refuses_to_create_an_absent_persistent_catalog(self):
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock",
+                                return_value=None),
+              mock.patch.object(CONTROL, "_take_profile_catalog_lock") as create_catalog,
+              mock.patch.object(CONTROL, "_runtime_prune_snapshot") as snapshot,
+              self.assertRaisesRegex(CONTROL.Refused, "absent profile catalog")):
+            CONTROL._runtime_prune(os.getuid(), 99)
+        create_catalog.assert_not_called()
+        snapshot.assert_not_called()
+
+    def test_prune_keeps_shared_maintenance_with_live_profile_and_quarantines_only_candidate(self):
         sha = "e" * 40
         with tempfile.TemporaryDirectory(prefix="lm-runtime-prune-") as temporary:
             runtime_root = pathlib.Path(temporary) / "runtimes"
@@ -1223,6 +1262,8 @@ class RuntimeInventoryTests(unittest.TestCase):
             lock_root.mkdir()
 
             def take_sha(runtime_sha, **_kwargs):
+                self.assertTrue(_kwargs.get("exclusive"))
+                self.assertTrue(_kwargs.get("create"))
                 path = lock_root / f"{runtime_sha}.lock"
                 fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1230,8 +1271,14 @@ class RuntimeInventoryTests(unittest.TestCase):
 
             catalog_lock = os.open(lock_root / "catalog.lock",
                                    os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            catalog_recheck_lock = os.open(lock_root / "catalog-recheck.lock",
+                                           os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
             maintenance_lock = os.open(lock_root / "maintenance.lock",
                                        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            unrelated_profile_lease = os.open(
+                lock_root / "maintenance.lock", os.O_RDWR | os.O_CLOEXEC)
+            fcntl.flock(maintenance_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(unrelated_profile_lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
             master_fd, slave_fd = pty.openpty()
             os.write(master_fd, f"DELETE {sha}\n".encode("ascii"))
             real_open = os.open
@@ -1245,8 +1292,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                 with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
                       mock.patch.object(CONTROL, "_require_owner"),
                       mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                      mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock", return_value=None),
-                      mock.patch.object(CONTROL, "_take_profile_catalog_lock", return_value=catalog_lock),
+                      mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock",
+                                        side_effect=[catalog_lock, catalog_recheck_lock]),
                       mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
                       mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha),
                       mock.patch.object(CONTROL, "_runtime_systemd_evidence", return_value=("idle", None)),
@@ -1259,6 +1306,12 @@ class RuntimeInventoryTests(unittest.TestCase):
                     CONTROL._runtime_prune(os.getuid(), maintenance_lock)
                 self.assertFalse((runtime_root / sha).exists())
                 self.assertEqual(list(runtime_root.iterdir()), [])
+                exclusive_probe = os.open(lock_root / "maintenance.lock", os.O_RDWR | os.O_CLOEXEC)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(exclusive_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(exclusive_probe)
             finally:
                 os.close(master_fd)
                 os.close(slave_fd)
@@ -1266,7 +1319,12 @@ class RuntimeInventoryTests(unittest.TestCase):
                     os.close(catalog_lock)
                 except OSError:
                     pass
+                try:
+                    os.close(catalog_recheck_lock)
+                except OSError:
+                    pass
                 os.close(maintenance_lock)
+                os.close(unrelated_profile_lease)
 
 class ProfileCatalogRequestTests(unittest.TestCase):
     def read_request(self, payload: bytes) -> dict:
@@ -2106,26 +2164,64 @@ server.close()
         instance = SimpleNamespace(
             vm_unit=prefix + ".service", proxy_unit=prefix + "-proxy.service",
             workspace_unit=prefix + "-workspace.service", metrics_unit=prefix + "-metrics.service")
-        inactive = subprocess.CompletedProcess(
-            [], 0, stdout="LoadState=loaded\nActiveState=inactive\nMainPID=0\n")
         calls = []
 
         def run(argv, **_kwargs):
             calls.append(argv)
-            return subprocess.CompletedProcess([], 0) if argv[1] == "stop" else inactive
+            if argv[1] == "stop":
+                return subprocess.CompletedProcess([], 0)
+            unit = argv[-1]
+            return subprocess.CompletedProcess(
+                [], 0, stdout=f"LoadState=loaded\nActiveState=inactive\nMainPID=0\n"
+                f"ControlGroup=/system.slice/{unit}\n")
 
-        with mock.patch.object(CONTROL.subprocess, "run", side_effect=run):
+        with (mock.patch.object(CONTROL.subprocess, "run", side_effect=run),
+              mock.patch.object(CONTROL, "_check_unit_jobs")):
             self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
         units = CONTROL._profile_unit_names(instance)
-        self.assertEqual(calls[0], ["/usr/bin/systemctl", "stop", *units])
-        self.assertEqual({call[-1] for call in calls[1:]}, set(units))
-        self.assertEqual(len(calls), 1 + len(units))
+        self.assertIn(["/usr/bin/systemctl", "stop", *units], calls)
+        self.assertEqual(sum(1 for call in calls if "show" in call), 2 * len(units))
 
         foreign = SimpleNamespace(**{**vars(instance), "vm_unit": "not-a-profile.service"})
         with mock.patch.object(CONTROL.subprocess, "run") as run:
             with self.assertRaisesRegex(CONTROL.Refused, "fixed dependency graph"):
                 CONTROL._stop_profile_systemd_units(foreign)
         run.assert_not_called()
+
+    def test_profile_down_is_noop_only_for_confirmed_complete_unit_absence(self):
+        prefix = "little-mester-vm-profile-0123456789ab"
+        instance = SimpleNamespace(
+            vm_unit=prefix + ".service", proxy_unit=prefix + "-proxy.service",
+            workspace_unit=prefix + "-workspace.service", metrics_unit=prefix + "-metrics.service")
+        units = CONTROL._profile_unit_names(instance)
+        absent = {"LoadState": "not-found", "ActiveState": "inactive",
+                  "MainPID": "0", "ControlGroup": ""}
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent) as query,
+              mock.patch.object(CONTROL, "_check_unit_jobs") as jobs,
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree") as empty,
+              mock.patch.object(CONTROL.subprocess, "run") as run):
+            self.assertEqual(CONTROL._stop_profile_systemd_units(instance), 0)
+        self.assertEqual(query.call_count, len(units) * 2)
+        self.assertEqual(jobs.call_count, 2)
+        self.assertEqual(empty.call_count, len(units) * 2)
+        run.assert_not_called()
+
+        mixed = {unit: absent for unit in units}
+        mixed[units[0]] = {"LoadState": "loaded", "ActiveState": "inactive",
+                           "MainPID": "0", "ControlGroup": f"/system.slice/{units[0]}"}
+        with (mock.patch.object(CONTROL, "_query_systemd_unit",
+                                side_effect=lambda unit: mixed[unit]),
+              mock.patch.object(CONTROL, "_check_unit_jobs") as jobs,
+              self.assertRaisesRegex(CONTROL.Refused, "partial or changing unit graph")):
+            CONTROL._stop_profile_systemd_units(instance)
+        jobs.assert_not_called()
+
+        with (mock.patch.object(CONTROL, "_query_systemd_unit", return_value=absent),
+              mock.patch.object(CONTROL, "_check_unit_jobs"),
+              mock.patch.object(CONTROL, "_require_empty_cgroup_tree",
+                                side_effect=CONTROL.Refused("unsafe cgroup")),
+              self.assertRaisesRegex(CONTROL.Refused, "unsafe cgroup")):
+            CONTROL._stop_profile_systemd_units(instance)
 
     def test_hosted_cross_profile_probe_is_syntactically_valid_and_covers_process_boundary(self):
         compile(CI_PROFILE._PROFILE_NAMESPACE_PROBE,
@@ -3353,6 +3449,11 @@ server.close()
             workspace_path=None)
         mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
         events = []
+        reporting = SimpleNamespace(
+            Stage=SimpleNamespace(PROFILE_GRACEFUL_SHUTDOWN="shutdown",
+                                  PROFILE_FINAL_CLEANUP="cleanup"),
+            StageTimer=lambda **_kwargs: SimpleNamespace(
+                timed_stage=lambda _stage: contextlib.nullcontext()))
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
@@ -3368,7 +3469,8 @@ server.close()
               mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
               mock.patch.object(CONTROL, "_cleanup_qmp_socket"),
               mock.patch.object(CONTROL, "_cleanup_metrics_socket",
-                                side_effect=lambda _instance: events.append("metrics-cleanup"))):
+                                side_effect=lambda _instance: events.append("metrics-cleanup")),
+              mock.patch.object(CONTROL, "_stage_reporting", return_value=reporting)):
             self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
         stop.assert_called_once_with(instance)
         cleanup.assert_called_once_with(instance)
@@ -3383,6 +3485,11 @@ server.close()
             metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
             workspace_path=None)
         mapping = {"runtime": {"sha": "a" * 40}, "workspace": None}
+        reporting = SimpleNamespace(
+            Stage=SimpleNamespace(PROFILE_GRACEFUL_SHUTDOWN="shutdown",
+                                  PROFILE_FINAL_CLEANUP="cleanup"),
+            StageTimer=lambda **_kwargs: SimpleNamespace(
+                timed_stage=lambda _stage: contextlib.nullcontext()))
         with (mock.patch.object(CONTROL, "_require_owner"),
               mock.patch.object(CONTROL, "_take_profile_operation_lock",
                                 side_effect=lambda _name: os.open(os.devnull, os.O_RDONLY)),
@@ -3391,9 +3498,94 @@ server.close()
                                 side_effect=["inactive", "inactive", "inactive", "inactive"]),
               mock.patch.object(CONTROL, "_stop_profile_systemd_units", return_value=1),
               mock.patch.object(CONTROL, "_cleanup_metrics_socket") as cleanup_metrics,
+              mock.patch.object(CONTROL, "_stage_reporting", return_value=reporting),
               self.assertRaisesRegex(CONTROL.Refused, "graceful stop failed")):
             CONTROL._owner_operation("down", "dev", None, owner.pw_uid)
         cleanup_metrics.assert_not_called()
+
+    def test_profile_auth_reuses_pinned_bridge_with_profile_ssh_identity_and_cleanup(self):
+        owner = pwd.getpwuid(os.getuid())
+        sha = "3582061d95434849395acdff9fc1a7b2af05937"
+        with tempfile.TemporaryDirectory(prefix="profile-browser-auth-") as temporary:
+            root = pathlib.Path(temporary)
+            user_runtime_root = root / "run-user"
+            runtime = user_runtime_root / str(owner.pw_uid)
+            runtime.mkdir(parents=True, mode=0o700)
+            runtime.chmod(0o700)
+            private = root / "profile-client-key"
+            known_hosts = root / "profile-known-hosts"
+            private.write_bytes(b"profile private credential bytes\n")
+            private.chmod(0o600)
+            known_hosts.write_bytes(b"[127.0.0.1]:23456 ssh-ed25519 profile-host-key\n")
+            known_hosts.chmod(0o600)
+            private_info = private.stat()
+            known_info = known_hosts.stat()
+            mapping = {
+                "owner_uid": owner.pw_uid,
+                "provisioning": {"artifacts": {
+                    "client_private": {"device": private_info.st_dev,
+                                       "inode": private_info.st_ino},
+                    "known_hosts": {"device": known_info.st_dev,
+                                    "inode": known_info.st_ino,
+                                    "sha256": hashlib.sha256(known_hosts.read_bytes()).hexdigest()},
+                }},
+            }
+            instance = SimpleNamespace(
+                kind="profile", runtime_sha=sha, control_key=private,
+                known_hosts=known_hosts, ssh_port=23456)
+            captured = {}
+
+            def bridge_main(argv):
+                captured["argv"] = argv
+                captured["environment"] = dict(os.environ)
+                return 0
+
+            module = SimpleNamespace(main=bridge_main)
+            with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
+                  mock.patch.object(CONTROL, "_runtime_root", return_value=root / "runtimes"),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_require_regular"),
+                  mock.patch.object(CONTROL, "_load_module", return_value=module) as load,
+                  mock.patch.object(CONTROL, "_drop_privileges"),
+                  mock.patch.dict(os.environ, {
+                      "XDG_RUNTIME_DIR": str(runtime), "TERM": "xterm-256color",
+                      "UNSAFE_SECRET": "must-not-reach-bridge",
+                  }, clear=True)):
+                self.assertEqual(CONTROL._profile_browser_auth(mapping, instance), 0)
+
+            selected = root / "runtimes" / sha / "lib/vm/browser-auth-session.py"
+            load.assert_called_once_with("profile_control_browser_auth_" + sha, selected)
+            argv = captured["argv"]
+            self.assertEqual(argv[argv.index("--ssh-port") + 1], "23456")
+            self.assertEqual(argv[argv.index("--identity-file") + 1],
+                             argv[argv.index("--run-dir") + 1] + "/identity_file")
+            self.assertIn("--persistent-parent", argv)
+            self.assertEqual(captured["environment"]["XDG_RUNTIME_DIR"], str(runtime))
+            self.assertNotIn("UNSAFE_SECRET", captured["environment"])
+            self.assertEqual(list(runtime.iterdir()), [])
+
+    def test_profile_auth_route_requires_active_vm_and_holds_selected_runtime_lease(self):
+        owner = pwd.getpwuid(os.getuid())
+        prefix = "little-mester-vm-profile-0123456789ab"
+        instance = SimpleNamespace(
+            runtime_sha="3582061d95434849395acdff9fc1a7b2af05937",
+            vm_unit=prefix + ".service", proxy_unit=prefix + "-proxy.service",
+            workspace_unit=prefix + "-workspace.service", metrics_unit=prefix + "-metrics.service")
+        mapping = {"state": "ready", "runtime": {
+            "sha": instance.runtime_sha, "manifest_sha256": "a" * 64}}
+        lease = mock.Mock()
+        with (mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile", return_value=(None, mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="active"),
+              mock.patch.object(CONTROL, "_verify_owner_ssh_artifacts") as verify,
+              mock.patch.object(CONTROL, "_system_vm_lease", return_value=contextlib.nullcontext(lease))
+              as runtime_lease,
+              mock.patch.object(CONTROL, "_profile_browser_auth", return_value=0) as auth):
+            self.assertEqual(CONTROL._owner_operation_unlocked(
+                "auth", "dev", None, owner.pw_uid), 0)
+        verify.assert_called_once_with(mapping, instance)
+        runtime_lease.assert_called_once_with(instance, mapping)
+        auth.assert_called_once_with(mapping, instance)
 
     def test_profile_proxy_exec_publishes_port_and_passes_identity_readiness_gate(self):
         if os.geteuid() == 0:
@@ -5791,6 +5983,7 @@ class RuntimeArchiveInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="runtime-archive-helper-") as temporary:
             runtime_root = pathlib.Path(temporary) / "v3"
             runtime_root.mkdir(mode=0o755)
+            lock_requests = []
 
             def open_directory(path):
                 return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -5800,8 +5993,11 @@ class RuntimeArchiveInstallTests(unittest.TestCase):
                 mock.patch.object(CONTROL, "_safe_root_dir"),
                 mock.patch.object(CONTROL, "_open_directory_nofollow",
                                   side_effect=open_directory),
-                mock.patch.object(CONTROL, "_take_sha_lock", side_effect=lambda *_a, **_kw:
-                                  os.open(os.devnull, os.O_RDONLY)),
+                mock.patch.object(
+                    CONTROL, "_take_sha_lock",
+                    side_effect=lambda _sha, *, exclusive, create:
+                    lock_requests.append((exclusive, create)) or
+                    os.open(os.devnull, os.O_RDONLY)),
                 mock.patch.object(CONTROL, "_runtime_manifest", return_value="e" * 64),
                 mock.patch.object(CONTROL.os, "fchown"),
                 mock.patch.object(CONTROL.os, "fstat", side_effect=fake_fstat),
@@ -5817,6 +6013,9 @@ class RuntimeArchiveInstallTests(unittest.TestCase):
                 self.assertEqual((installed / "lab-vm").read_bytes(), before)
                 with self.assertRaises(CONTROL.Refused):
                     CONTROL._install_runtime_archive("b" * 40, archive_bytes, git_proof)
+                self.assertEqual(lock_requests, [
+                    (False, True), (True, True), (False, True),
+                    (False, True), (False, True), (True, True)])
 
             with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as source:
                 for relative, mode in files.items():
@@ -5828,6 +6027,44 @@ class RuntimeArchiveInstallTests(unittest.TestCase):
             self.assertEqual(manifest["commit_sha"], sha)
             self.assertEqual(set(row["path"] for row in manifest["files"]), set(files))
             self.assertEqual(list((runtime_root / ".staging").iterdir()), [])
+
+    def test_same_sha_install_revalidates_tree_published_between_shared_and_exclusive_lease(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory(prefix="runtime-install-race-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "v3"
+            runtime_root.mkdir(mode=0o755)
+            requests = []
+
+            def take_sha_lock(runtime_sha, *, exclusive, create):
+                requests.append((runtime_sha, exclusive, create))
+                if exclusive:
+                    (runtime_root / runtime_sha).mkdir(mode=0o755)
+                return os.open(os.devnull, os.O_RDONLY)
+
+            real_fstat, real_stat = os.fstat, os.stat
+
+            def root_metadata(info):
+                return SimpleNamespace(
+                    st_mode=info.st_mode, st_uid=0, st_gid=0, st_nlink=info.st_nlink,
+                    st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino,
+                    st_blocks=getattr(info, "st_blocks", 0))
+
+            def open_directory(path):
+                return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_safe_root_dir"),
+                  mock.patch.object(CONTROL, "_open_directory_nofollow", side_effect=open_directory),
+                  mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha_lock),
+                  mock.patch.object(CONTROL, "_verify_existing_runtime_reuse") as verify,
+                  mock.patch.object(CONTROL.os, "fstat", side_effect=lambda fd: root_metadata(real_fstat(fd))),
+                  mock.patch.object(CONTROL.os, "stat", side_effect=lambda path, *args, **kwargs:
+                                    root_metadata(real_stat(path, *args, **kwargs)))):
+                CONTROL._install_runtime_archive(sha, b"bounded archive", b"bounded proof")
+
+            self.assertEqual(requests, [(sha, False, True), (sha, True, True)])
+            verify.assert_called_once_with(
+                sha, b"bounded archive", b"bounded proof", runtime_root=runtime_root)
 
 
 class ProfileRuntimeUpdateTests(unittest.TestCase):
@@ -9451,17 +9688,21 @@ class SignedBundleTests(unittest.TestCase):
 
     def test_operation_scoped_sudoers_rules_parse_with_native_visudo(self):
         expected = (
-            b"# Fixed owner protocol and narrowly scoped interactive profile routes.\n"
+            b"# Fixed owner protocol with a narrow validated desktop-session surface for browser auth.\n"
+            b"Defaults:%lm-vm-control env_keep += \"TERM XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY\"\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control interactive ssh *\n"
+            b"%lm-vm-control ALL=(root) NOPASSWD: "
+            b"/usr/libexec/little-mester-vm/profile-control interactive auth *\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control interactive tui *\n"
         )
         self.assertEqual(INSTALLER.PROFILE_CONTROL_SUDOERS_BYTES, expected)
         self.assertEqual((ROOT / "sudoers/little-mester-vm-profile-control").read_bytes(), expected)
         self.assertNotIn(b"interactive *", expected)
+        self.assertNotIn(b"SETENV", expected)
         self.assertNotIn(b"^", expected)
         visudo = pathlib.Path("/usr/sbin/visudo")
         if not visudo.is_file():

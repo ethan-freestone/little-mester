@@ -1,4 +1,6 @@
-# Fixed owner protocol and narrowly scoped interactive profile routes.
+# Fixed owner protocol with a narrow validated desktop-session surface for browser auth.
+Defaults:%lm-vm-control env_keep += "TERM XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY"
 %lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control ""
 %lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive ssh *
+%lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive auth *
 %lm-vm-control ALL=(root) NOPASSWD: /usr/libexec/little-mester-vm/profile-control interactive tui *

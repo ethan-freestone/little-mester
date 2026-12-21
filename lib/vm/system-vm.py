@@ -1949,6 +1949,31 @@ def stop_systemd_units(units: tuple[str, ...], *, privileged: bool = False,
     if (type(privileged) is not bool or type(timeout) not in (int, float)
             or not 0 < timeout <= 120):
         raise Refused("systemd shutdown bounds are invalid")
+
+    initial = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+    absent = [state["LoadState"] == "not-found"
+              and state["ActiveState"] == "inactive"
+              and state["MainPID"] == "0" and state["ControlGroup"] == ""
+              for state in initial.values()]
+    if all(absent):
+        _require_no_unit_jobs(units)
+        repeated = {unit: _systemd_unit_shutdown_state(unit) for unit in units}
+        if not all(state["LoadState"] == "not-found"
+                   and state["ActiveState"] == "inactive"
+                   and state["MainPID"] == "0" and state["ControlGroup"] == ""
+                   for state in repeated.values()):
+            raise Refused("VM service appeared during confirmed-absence shutdown")
+        _require_no_unit_jobs(units)
+        return 0
+    if any(absent):
+        raise Refused("VM shutdown found a partial or changing unit graph")
+    for unit, state in initial.items():
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in (
+                    "active", "activating", "deactivating", "reloading", "inactive", "failed")
+                or re.fullmatch(r"(?:0|[1-9][0-9]*)", state["MainPID"]) is None):
+            raise Refused(f"VM service state is unsafe or ambiguous before shutdown: {unit}")
+    _require_no_unit_jobs(units)
     deadline = time.monotonic() + timeout
     prefix = ["/usr/bin/sudo", "-n"] if privileged else []
     try:
@@ -1961,18 +1986,42 @@ def stop_systemd_units(units: tuple[str, ...], *, privileged: bool = False,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise Refused("systemd shutdown postconditions exceeded the fixed stop deadline")
-        state_result = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
-             "--property=ActiveState", "--property=MainPID", unit],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=min(5, remaining), check=False)
-        state = dict(line.split("=", 1) for line in state_result.stdout.splitlines()
-                     if "=" in line)
-        if (state_result.returncode or state.get("LoadState") != "loaded"
-                or state.get("ActiveState") not in ("inactive", "failed")
-                or state.get("MainPID") != "0"):
+        state = _systemd_unit_shutdown_state(unit, timeout=min(5, remaining))
+        if (state["LoadState"] != "loaded"
+                or state["ActiveState"] not in ("inactive", "failed")
+                or state["MainPID"] != "0"):
             raise Refused(f"systemd stop transaction did not stop all VM services: {unit}")
     return result.returncode
+
+
+def _systemd_unit_shutdown_state(unit: str, *, timeout: float = 10) -> dict[str, str]:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
+         "--property=ActiveState", "--property=MainPID", "--property=ControlGroup", unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise Refused(f"could not verify VM service state: {unit}")
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in values:
+            raise Refused(f"systemd returned malformed VM service state: {unit}")
+        values[key] = value
+    if set(values) != {"LoadState", "ActiveState", "MainPID", "ControlGroup"}:
+        raise Refused(f"systemd returned incomplete VM service state: {unit}")
+    return values
+
+
+def _require_no_unit_jobs(units: tuple[str, ...]) -> None:
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        raise Refused("could not verify VM service jobs before shutdown")
+    if any(any(unit in line.split() for unit in units) for line in result.stdout.splitlines()):
+        raise Refused("VM shutdown is blocked by a pending systemd job")
 
 
 def _fixed_exec_locked(action: str) -> int:
@@ -1986,7 +2035,8 @@ def _fixed_exec_locked(action: str) -> int:
     }
     if action not in commands:
         if action == "down":
-            return stop_systemd_units(SYSTEM_UNITS, privileged=True)
+            with StageTimer(stream=sys.stderr).timed_stage(Stage.CLEAN_VM_SHUTDOWN):
+                return stop_systemd_units(SYSTEM_UNITS, privileged=True)
         raise Refused("unsupported fixed VM operation")
     if action == "ssh":
         if not _system_unit_active():

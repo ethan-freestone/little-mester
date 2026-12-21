@@ -236,6 +236,25 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertEqual(options["env"]["TERM"], "xterm-256color")
         self.assertNotIn("SUDO_UID", options["env"])
 
+    def test_profile_auth_uses_desktop_filtered_environment_and_static_interactive_route(self):
+        clean = mock.Mock(return_value={"PATH": acceptance.FIXED_PATH, "HOME": "/nonexistent"})
+        result = subprocess.CompletedProcess([], 0, b"", b"")
+        with (mock.patch.dict(acceptance.os.environ, {"TERM": "xterm-256color"}),
+              mock.patch.object(acceptance, "clean_env", clean),
+              mock.patch.object(acceptance.subprocess, "run",
+                                side_effect=[subprocess.CompletedProcess([], 0), result]) as run):
+            self.assertEqual(acceptance.owner_profile("auth", "dev"), 0)
+        clean.assert_called_once_with(desktop_session=True)
+        self.assertEqual(run.call_count, 2)
+        command, options = run.call_args_list[-1].args[0], run.call_args_list[-1].kwargs
+        self.assertEqual(command, [
+            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY),
+            "interactive", "auth", "dev"])
+        self.assertNotIn("stdin", options)
+        self.assertNotIn("input", options)
+        self.assertEqual(options["env"]["TERM"], "xterm-256color")
+        self.assertNotIn("SUDO_UID", options["env"])
+
     def test_protected_sudoers_bytes_are_read_only_and_still_available_for_integrity_check(self):
         expected = b"%lm-vm-control ALL=(root) NOPASSWD: fixed-command\n"
         path = pathlib.Path("/protected/install/sudoers/little-mester-vm")
