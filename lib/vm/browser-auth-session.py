@@ -38,6 +38,7 @@ URL_CHARACTERS = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 SSH_STOP_GRACE_SECONDS = 3
 FORWARD_COMMAND_TIMEOUT_SECONDS = 5
 CONTROL_SOCKET_LIMIT = 100
+OWNER_RUNTIME_ROOT = pathlib.Path("/run/user")
 SECRET_QUERY_KEYS = {"code", "access_token", "refresh_token", "id_token", "code_verifier"}
 REQUIRED_QUERY_KEYS = {
     "client_id",
@@ -85,6 +86,30 @@ _PORTAL_DEFINITE_OPEN_REJECTIONS = frozenset({
     "org.freedesktop.portal.Error.InvalidArgument",
     "org.freedesktop.portal.Error.NotAllowed",
 })
+
+
+def _owner_session_bus_is_valid() -> bool:
+    """Require the current owner identity and its canonical user-session bus."""
+    try:
+        owner_uid = os.geteuid()
+        if owner_uid <= 0 or os.getuid() != owner_uid:
+            return False
+        runtime = OWNER_RUNTIME_ROOT / str(owner_uid)
+        if os.environ.get("XDG_RUNTIME_DIR") != str(runtime):
+            return False
+        if os.environ.get("DBUS_SESSION_BUS_ADDRESS") != f"unix:path={runtime / 'bus'}":
+            return False
+        runtime_info = os.lstat(runtime)
+        bus_info = os.lstat(runtime / "bus")
+    except (OSError, TypeError, ValueError):
+        return False
+    return (
+        stat.S_ISDIR(runtime_info.st_mode)
+        and runtime_info.st_uid == owner_uid
+        and stat.S_IMODE(runtime_info.st_mode) & 0o077 == 0
+        and stat.S_ISSOCK(bus_info.st_mode)
+        and bus_info.st_uid == owner_uid
+    )
 
 
 class AuthSessionError(Exception):
@@ -723,7 +748,8 @@ class BrowserAuthSession:
             "access_denied", "completed", "dbus_error", "dbus_failed", "disconnected",
             "invalid_request", "invalid_response", "no_reply", "nonexistent",
             "portal_failed", "request_rejected", "request_unverified",
-            "response_timeout", "service_unavailable", "timeout",
+            "response_timeout", "service_unavailable", "session_bus_unavailable",
+            "session_identity_mismatch", "session_identity_unverified", "timeout",
             "transport_error", "unclassified_error", "unsupported_interface",
             "unsupported_method", "user_cancelled",
         }
@@ -753,6 +779,10 @@ class BrowserAuthSession:
         if self.auth_process_completed:
             self.portal_request_state = "not_submitted"
             return False
+        if not _owner_session_bus_is_valid():
+            self.portal_request_state = "unavailable"
+            self._record_portal_diagnostic("setup", "session_bus_unavailable")
+            return False
         try:
             import dbus
             from dbus.mainloop.glib import DBusGMainLoop
@@ -760,6 +790,22 @@ class BrowserAuthSession:
 
             DBusGMainLoop(set_as_default=True)
             bus = dbus.SessionBus()
+            unique_name = bus.get_unique_name()
+            if not unique_name.startswith(":"):
+                self.portal_request_state = "unavailable"
+                self._record_portal_diagnostic("setup", "session_identity_unverified")
+                return False
+            owner_uid = os.geteuid()
+            try:
+                bus_uid = int(bus.get_unix_user(unique_name))
+            except Exception:
+                self.portal_request_state = "unavailable"
+                self._record_portal_diagnostic("setup", "session_identity_unverified")
+                return False
+            if bus_uid != owner_uid:
+                self.portal_request_state = "unavailable"
+                self._record_portal_diagnostic("setup", "session_identity_mismatch")
+                return False
             token = "mester_auth_" + uuid.uuid4().hex
             response = {"code": None}
             loop = GLib.MainLoop()
@@ -784,11 +830,6 @@ class BrowserAuthSession:
                     self._record_portal_diagnostic("Response", "invalid_response")
                 loop.quit()
 
-            unique_name = bus.get_unique_name()
-            if not unique_name.startswith(":"):
-                self.portal_request_state = "unavailable"
-                self._record_portal_diagnostic("setup", "unclassified_error")
-                return False
             sender = unique_name[1:].replace(".", "_")
             expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
             receiver = bus.add_signal_receiver(
@@ -848,12 +889,21 @@ class BrowserAuthSession:
                     )
                 except Exception as error:
                     category = _portal_error_category(error)
-                    if (category == "request_not_found"
-                            and (request_handle_confirmed or submission_rejected)):
+                    # The standard Request interface returns its object handle
+                    # only from a successful OpenURI reply. UnknownObject proves
+                    # absence after that confirmed handle or a definitive
+                    # submission rejection. UnknownMethod is *not* a general
+                    # absence signal; accept it only after a definitive
+                    # rejection, when OpenURI returned no request handle.
+                    if ((category == "request_not_found"
+                         and (request_handle_confirmed or submission_rejected))
+                            or (category == "unsupported_method" and submission_rejected
+                                and not request_handle_confirmed)):
                         self.portal_request_state = "nonexistent"
                         self.portal_cleanup_state = "absent"
                         self._record_portal_diagnostic(
-                            "Close", "nonexistent", request_state=self.portal_request_state)
+                            "Close", "nonexistent", _portal_dbus_error_name(error),
+                            request_state=self.portal_request_state)
                         return
                     self.portal_cleanup_failed = True
                     self.portal_cleanup_state = "unproved"

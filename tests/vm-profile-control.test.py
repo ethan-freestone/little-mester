@@ -3919,6 +3919,7 @@ server.close()
             runtime = user_runtime_root / str(owner.pw_uid)
             runtime.mkdir(parents=True, mode=0o700)
             runtime.chmod(0o700)
+            bus_path = runtime / "bus"
             private = root / "profile-client-key"
             known_hosts = root / "profile-known-hosts"
             private.write_bytes(b"profile private credential bytes\n")
@@ -3957,17 +3958,22 @@ server.close()
                 return 0
 
             module = SimpleNamespace(main=bridge_main)
-            with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
-                  mock.patch.object(CONTROL, "_runtime_root", return_value=root / "runtimes"),
-                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                  mock.patch.object(CONTROL, "_require_regular"),
-                  mock.patch.object(CONTROL, "_load_module", return_value=module) as load,
-                  mock.patch.object(CONTROL, "_drop_privileges"),
-                  mock.patch.dict(os.environ, {
-                      "XDG_RUNTIME_DIR": str(runtime), "TERM": "xterm-256color",
-                      "UNSAFE_SECRET": "must-not-reach-bridge",
-                  }, clear=True)):
-                self.assertEqual(CONTROL._profile_browser_auth(mapping, instance), 0)
+            with socket.socket(socket.AF_UNIX) as owner_bus:
+                owner_bus.bind(str(bus_path))
+                with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
+                      mock.patch.object(CONTROL, "_runtime_root", return_value=root / "runtimes"),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                      mock.patch.object(CONTROL, "_require_regular"),
+                      mock.patch.object(CONTROL, "_load_module", return_value=module) as load,
+                      mock.patch.object(CONTROL, "_drop_privileges"),
+                      mock.patch.dict(os.environ, {
+                          "XDG_RUNTIME_DIR": str(runtime),
+                          "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_path}",
+                          "TERM": "xterm-256color",
+                          "UNSAFE_SECRET": "must-not-reach-bridge",
+                      }, clear=True)):
+                    self.assertEqual(CONTROL._profile_browser_auth(mapping, instance), 0)
+                bus_path.unlink()
 
             selected = pathlib.Path(CONTROL.__file__).resolve().parent / "browser-auth-session.py"
             load.assert_called_once_with("profile_control_browser_auth", selected)
@@ -3978,6 +3984,8 @@ server.close()
                              argv[argv.index("--run-dir") + 1] + "/identity_file")
             self.assertIn("--persistent-parent", argv)
             self.assertEqual(captured["environment"]["XDG_RUNTIME_DIR"], str(runtime))
+            self.assertEqual(captured["environment"]["DBUS_SESSION_BUS_ADDRESS"],
+                             f"unix:path={bus_path}")
             self.assertNotIn("UNSAFE_SECRET", captured["environment"])
             self.assertEqual(list(runtime.iterdir()), [])
 
