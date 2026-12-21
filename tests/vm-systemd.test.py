@@ -2023,7 +2023,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             return result, calls
 
     def test_default_and_named_public_exec_routes_keep_explicit_boundary_argv(self):
-        command = ["/usr/bin/printf", "%s", "-oProxyCommand=not-an-ssh-option"]
+        command = ["/usr/bin/printf", "%s", "-oProxyCommand=not-an-ssh-option",
+                   "--", " leading ", "", "quote' \"literal\"", "line one\nline two"]
         cases = (
             (["vm", "exec", "--timeout", "21", "--", *command], "default"),
             (["vm", "--profile", "docs", "exec", "--", *command], "docs"),
@@ -2036,8 +2037,16 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 self.assertEqual(calls[0], ["--prepare-dependencies", "production"])
                 expected = ["--profile-operation", "exec", "--profile-name", profile,
                             "--profile-command-timeout", "21" if profile == "default" else "300",
-                            "--profile-command", *command]
+                            "--profile-command-argv", *command]
                 self.assertEqual(calls[1], expected)
+
+    def test_public_exec_preserves_the_reported_rm_double_dash_boundary(self):
+        command = ["rm", "--", "/workspace/.lm-profile1-probe.KAHmsgwt"]
+        result, calls = self.invoke_lab(["vm", "--profile", "ariadne-test-1", "exec",
+                                         "--", *command])
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(calls[1][-len(command) - 1:],
+                         ["--profile-command-argv", *command])
 
     def test_named_public_auth_routes_reach_the_owner_auth_operation(self):
         for arguments, profile in (
@@ -2078,7 +2087,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                     # profile selector or local ssh option.
                     self.assertEqual(result.returncode, 0, result.stderr.decode())
                     self.assertEqual(calls[1][-3:],
-                                     ["--profile-command", "--profile", "other"])
+                                     ["--profile-command-argv", "--profile", "other"])
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(calls, [])

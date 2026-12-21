@@ -1541,11 +1541,12 @@ class OwnerAcceptanceTests(unittest.TestCase):
             sha_explicit=True)
 
     def test_profile_exec_cli_passes_the_bounded_guest_argv_and_timeout(self):
-        command = ["/usr/bin/printf", "-n", "literal-guest-argument"]
+        command = ["/usr/bin/printf", "-n", "literal-guest-argument", "--",
+                   " leading and trailing ", "", "--profile-name", "other"]
         with mock.patch.object(acceptance, "owner_profile", return_value=0) as profile:
             result = acceptance.main([
                 "--profile-operation", "exec", "--profile-name", "ci-profile",
-                "--profile-command-timeout", "29", "--profile-command", *command])
+                "--profile-command-timeout", "29", "--profile-command-argv", *command])
         self.assertEqual(result, 0)
         profile.assert_called_once_with(
             "exec", "ci-profile", repository=None, sha=None, prefix=None,

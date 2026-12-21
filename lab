@@ -403,7 +403,7 @@ VM_HELP
         fi
         if [[ "$profile_operation" == exec ]]; then
           profile_args+=(--profile-command-timeout "$VM_GUEST_EXEC_TIMEOUT" \
-            --profile-command "${VM_GUEST_EXEC_ARGV[@]}")
+            --profile-command-argv "${VM_GUEST_EXEC_ARGV[@]}")
         fi
         if [[ "$profile_operation" == up ]]; then
           if [[ -z "$profile_dir" && "$profile_unsafe_recurse" == 1 ]]; then
@@ -496,7 +496,7 @@ VM_HELP
         profile_args=(--profile-operation "$vm_operation" --profile-name "$vm_profile")
         if [[ "$vm_operation" == exec ]]; then
           profile_args+=(--profile-command-timeout "$VM_GUEST_EXEC_TIMEOUT" \
-            --profile-command "${VM_GUEST_EXEC_ARGV[@]}")
+            --profile-command-argv "${VM_GUEST_EXEC_ARGV[@]}")
         fi
         if [[ "$vm_operation" == install || "$vm_operation" == update ]]; then
           profile_args+=(--sha "$profile_sha" --repo "$LAB_DIR")

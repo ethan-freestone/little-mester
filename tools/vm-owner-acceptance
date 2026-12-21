@@ -3287,8 +3287,6 @@ def parser() -> argparse.ArgumentParser:
                    help="explicitly replace a stopped profile workspace assignment")
     p.add_argument("--profile-command-timeout", type=int,
                    help=argparse.SUPPRESS)
-    p.add_argument("--profile-command", nargs=argparse.REMAINDER,
-                   help=argparse.SUPPRESS)
     p.add_argument("--prepare-dependencies", choices=("production", "acceptance", "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
     p.add_argument("--approve-system-vm-lifecycle", action="store_true",
@@ -3331,7 +3329,21 @@ def load_host_dependencies():
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    command_marker = "--profile-command-argv"
+    command_present = command_marker in raw_argv
+    if command_present:
+        command_index = raw_argv.index(command_marker)
+        profile_command = raw_argv[command_index + 1:]
+        raw_argv = raw_argv[:command_index]
+    else:
+        profile_command = None
+    args = parser().parse_args(raw_argv)
+    # The public wrapper places this sentinel after all helper options. Split
+    # before argparse so every subsequent token, including literal `--`,
+    # option-looking strings, whitespace and empty arguments, remains guest
+    # argv instead of being interpreted by the helper's option parser.
+    args.profile_command = profile_command if command_present else None
     workflow_modes = ("preflight", "install", "storage_proof", "run", "verify_cleanup", "all", "parent_accept")
     if args.workspace_services_only and not args.install:
         parser().error("--workspace-services-only is valid only with --install")
