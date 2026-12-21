@@ -3356,6 +3356,19 @@ server.close()
             self.assertTrue(metrics_socket.exists())
             self.assertNotIn("metrics-cleanup", events)
 
+    def test_startup_progress_state_probe_is_bounded_and_allowlisted(self):
+        unit = "little-mester-vm-profile-0123456789ab.service"
+        result = subprocess.CompletedProcess([], 0, "activating\n", "")
+        with mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run:
+            self.assertEqual(CONTROL._profile_vm_start_readiness_state(unit), "activating")
+        self.assertEqual(run.call_args.args[0], [
+            "/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit])
+        self.assertEqual(run.call_args.kwargs["timeout"], 2)
+
+        malformed = subprocess.CompletedProcess([], 0, "unexpected private state\n", "")
+        with mock.patch.object(CONTROL.subprocess, "run", return_value=malformed):
+            self.assertEqual(CONTROL._profile_vm_start_readiness_state(unit), "unknown")
+
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
         owner_uid = 1000
         mapping = valid_unprovisioned_profile_mapping("dev", owner_uid, "a" * 40)
@@ -3425,6 +3438,7 @@ server.close()
                         (object(), mapping, instance),
                         (object(), reloaded_mapping, reloaded_instance)]}),
                     ("_systemd_state", {"return_value": "inactive"}),
+                    ("_profile_vm_start_readiness_state", {"return_value": "activating"}),
                     ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
                     ("_ensure_runtime_dirs", {}),
                     ("_verify_profile_virtiofs_root", {}),
@@ -3467,11 +3481,17 @@ server.close()
         self.assertEqual(progress_calls[0][1]["progress_interval"], 15)
         self.assertEqual(progress_calls[0][1]["stage"], "vm-start-readiness")
         self.assertEqual(progress_calls[0][1]["operation"], "profile_vm_start_readiness")
-        self.assertEqual(
-            progress_calls[0][1]["terminal_progress"](0),
-            {"waiting_for": "strict host-key-pinned SSH readiness",
-             "typical_duration": "2–3m; host varies"},
-        )
+        with mock.patch.object(
+                CONTROL, "_profile_vm_start_readiness_state", return_value="activating"):
+            self.assertEqual(
+                progress_calls[0][1]["progress"](0),
+                {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"},
+            )
+            self.assertEqual(
+                progress_calls[0][1]["terminal_progress"](0),
+                {"waiting_for": "strict guest SSH readiness (systemd activating)",
+                 "typical_duration": "Ariadne observed ~145s; host varies"},
+            )
         verify_started.assert_called_once_with(instance, mapping)
 
     def test_profile_up_refuses_changed_derived_instance_before_systemd_start(self):

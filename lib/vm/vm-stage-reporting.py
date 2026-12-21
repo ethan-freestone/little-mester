@@ -250,8 +250,11 @@ class StageTimer:
         if type(typical) is str and typical:
             second_parts.append(f"typical {typical}")
         second_parts.append(f"elapsed {self._elapsed_text(elapsed_ms)}")
+        next_check = fields.get("next_check_seconds")
         next_progress = fields.get("next_progress_seconds")
-        if type(next_progress) is int and next_progress >= 0:
+        if type(next_check) is int and next_check >= 0:
+            second_parts.append(f"next check in {next_check}s")
+        elif type(next_progress) is int and next_progress >= 0:
             second_parts.append(f"next progress report in {next_progress}s")
         try:
             width = os.get_terminal_size(self.stream.fileno()).columns
@@ -266,7 +269,9 @@ class StageTimer:
             if label is Stage.PROFILE_VM_START_READINESS:
                 first_line = "VM startup: SSH readiness"
             elapsed = self._elapsed_text(elapsed_ms).replace(" ", "")
-            if type(next_progress) is int and next_progress >= 0:
+            if type(next_check) is int and next_check >= 0:
+                second_line = f"{elapsed}; check in {next_check}s"
+            elif type(next_progress) is int and next_progress >= 0:
                 second_line = f"{elapsed}; progress in {next_progress}s"
         if len(first_line) > max_chars:
             first_line = first_line[:max_chars - 1] + "…"
@@ -489,8 +494,8 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
     if progress_interval and (reporter is None or stage is None):
         raise ValueError("progress requires a shared reporter and allowlisted stage")
     if terminal_progress is not None and (
-            reporter is None or stage is None or progress_interval <= 0 or progress is not None):
-        raise ValueError("terminal progress requires a reporter, stage, interval, and no structured callback")
+            reporter is None or stage is None or progress_interval <= 0):
+        raise ValueError("terminal progress requires a reporter, stage, and interval")
     out_target = (sys.stdout.buffer if preserve_stdout and stdout_stream is None
                   else sys.stdout if stdout_stream is None else stdout_stream)
     err_target = sys.stderr if stderr_stream is None else stderr_stream
@@ -676,27 +681,34 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                             target.write("[streamed output truncated at fixed bound]\n")
                         target.flush()
             now = time.monotonic()
-            if (interactive_progress and next_progress is not None
-                    and now >= next_progress):
-                # This is a progress-report cadence, not the guest's SSH retry
-                # cadence. The interactive display counts down to this report.
+            if (next_progress is not None and now >= next_progress
+                    and process.poll() is None):
+                elapsed_seconds = max(0.0, now - started)
+                fields: dict[str, object] = {"operation": operation or "subprocess"}
+                if progress is not None:
+                    fields.update(progress(elapsed_seconds) or {})
+                if not interactive_progress:
+                    reporter.progress(
+                        stage,
+                        elapsed_ms=max(0, round(elapsed_seconds * 1000)),
+                        **fields,
+                    )
+                # Schedule the next observation from callback completion, not
+                # from the terminal redraw that preceded it.
+                now = time.monotonic()
                 next_progress = now + progress_interval
             if (interactive_progress and next_terminal_refresh is not None
                     and now >= next_terminal_refresh and process.poll() is None):
                 elapsed = max(0, round((now - started) * 1000))
                 fields = dict(terminal_progress(now - started) or {})
-                fields["next_progress_seconds"] = max(
+                countdown = max(
                     0, math.ceil((next_progress - now) if next_progress is not None else 0))
+                if progress is not None:
+                    fields["next_check_seconds"] = countdown
+                else:
+                    fields["next_progress_seconds"] = countdown
                 reporter.progress(stage, elapsed_ms=elapsed, **fields)
                 next_terminal_refresh = now + TERMINAL_PROGRESS_REFRESH_SECONDS
-            elif (not interactive_progress and next_progress is not None
-                    and now >= next_progress and process.poll() is None):
-                elapsed = max(0, round((now - started) * 1000))
-                fields: dict[str, object] = {"operation": operation or "subprocess"}
-                if progress is not None:
-                    fields.update(progress(now - started) or {})
-                reporter.progress(stage, elapsed_ms=elapsed, **fields)
-                next_progress = now + progress_interval
         try:
             returncode = process.wait(timeout=2)
         except subprocess.TimeoutExpired:

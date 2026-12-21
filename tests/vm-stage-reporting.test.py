@@ -251,6 +251,7 @@ class ProcessInputTests(unittest.TestCase):
     def test_noninteractive_progress_remains_structured_without_terminal_callback(self):
         output = io.StringIO()
         terminal_callback_calls = []
+        state_checks = []
         timer = STAGE_REPORTING.StageTimer(stream=output)
         self.assertFalse(timer.interactive)
         started = timer.start_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS)
@@ -259,15 +260,59 @@ class ProcessInputTests(unittest.TestCase):
             timeout=2, capture=True, reporter=timer,
             stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
             progress_interval=0.02,
+            progress=lambda elapsed: (
+                state_checks.append(elapsed)
+                or {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"}),
             terminal_progress=lambda _elapsed: terminal_callback_calls.append(True),
         )
         timer.end_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS, started, "PASS")
 
         self.assertEqual(result.returncode, 0)
         self.assertEqual(terminal_callback_calls, [])
+        self.assertGreaterEqual(len(state_checks), 2)
         self.assertIn('"event":"PROGRESS","label":"profile_vm_start_readiness"',
                       output.getvalue())
+        self.assertIn('"unit_state":"activating"', output.getvalue())
         self.assertNotIn("progress report in", output.getvalue())
+
+    def test_interactive_countdown_tracks_an_actual_state_check(self):
+        class TerminalBuffer(io.StringIO):
+            def isatty(self):
+                return True
+
+            def fileno(self):
+                return 91
+
+        terminal = TerminalBuffer()
+        timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
+        checks = []
+        with (
+            mock.patch.dict(os.environ, {"TERM": "xterm-256color"}),
+            mock.patch.object(STAGE_REPORTING.os, "get_terminal_size",
+                              return_value=os.terminal_size((120, 24))),
+            mock.patch.object(STAGE_REPORTING, "TERMINAL_PROGRESS_REFRESH_SECONDS", 0.01),
+        ):
+            result = STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(0.08)"],
+                timeout=2, capture=True, reporter=timer,
+                stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                progress_interval=0.03,
+                progress=lambda elapsed: (
+                    checks.append(elapsed)
+                    or {"unit_state": "activating"}),
+                terminal_progress=lambda _elapsed: {
+                    "waiting_for": "strict guest SSH readiness (systemd activating)",
+                    "typical_duration": "Ariadne observed ~145s; host varies",
+                },
+            )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertGreaterEqual(len(checks), 2)
+        rendered = terminal.getvalue()
+        self.assertIn("systemd activating", rendered)
+        self.assertIn("Ariadne observed ~145s", rendered)
+        self.assertIn("next check in", rendered)
+        self.assertNotIn("next progress report in", rendered)
 
     def test_narrow_terminal_progress_does_not_wrap_or_hide_countdown(self):
         class TerminalBuffer(io.StringIO):
@@ -286,14 +331,14 @@ class ProcessInputTests(unittest.TestCase):
                         elapsed_ms=84_000,
                         waiting_for="strict host-key-pinned SSH readiness",
                         typical_duration="2–3m; host varies",
-                        next_progress_seconds=5,
+                        next_check_seconds=5,
                     )
 
                 rendered = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", terminal.getvalue())
                 rows = [row for row in re.split(r"[\r\n]+", rendered) if row]
                 self.assertEqual(len(rows), 2)
                 self.assertTrue(all(len(row) <= width - 1 for row in rows))
-                self.assertIn("progress in 5s", rendered)
+                self.assertIn("check in 5s", rendered)
 
 
 if __name__ == "__main__":

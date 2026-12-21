@@ -5559,6 +5559,22 @@ def _systemd_state(unit: str) -> str:
     return state
 
 
+def _profile_vm_start_readiness_state(unit: str) -> str:
+    """Read a bounded, allowlisted systemd state for startup progress only."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return "unknown"
+    state = result.stdout.strip() if isinstance(result.stdout, str) else "unknown"
+    if result.returncode or state not in (
+            "inactive", "failed", "active", "activating", "deactivating", "reloading"):
+        return "unknown"
+    return state
+
+
 PROFILE_UNIT_ROLES = ("vm", "proxy", "workspace", "metrics")
 SINGLETON_UNITS = (
     "little-mester-vm.service", "little-mester-vm-proxy.service",
@@ -8067,6 +8083,23 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         stage_started = _start_best_effort_stage(timer, readiness_stage)
         print("PROFILE_UP phase=vm_start_readiness status=WAITING_FOR_STRICT_SSH",
               file=sys.stderr, flush=True)
+        readiness_observation = {"unit_state": handoff_state}
+
+        def readiness_check(_elapsed: float) -> dict[str, str]:
+            state = _profile_vm_start_readiness_state(instance.vm_unit)
+            readiness_observation["unit_state"] = state
+            return {
+                "waiting_for": "strict guest SSH readiness",
+                "unit_state": state,
+            }
+
+        def terminal_readiness_progress(_elapsed: float) -> dict[str, str]:
+            state = readiness_observation["unit_state"]
+            return {
+                "waiting_for": f"strict guest SSH readiness (systemd {state})",
+                "typical_duration": "Ariadne observed ~145s; host varies",
+            }
+
         try:
             if reporting is None:
                 result = subprocess.run(
@@ -8081,10 +8114,8 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     stage=Stage.PROFILE_VM_START_READINESS,
                     operation="profile_vm_start_readiness",
                     progress_interval=15,
-                    terminal_progress=lambda _elapsed: {
-                        "waiting_for": "strict host-key-pinned SSH readiness",
-                        "typical_duration": "2–3m; host varies",
-                    })
+                    progress=readiness_check,
+                    terminal_progress=terminal_readiness_progress)
         except OSError as error:
             _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
             _rollback_failed_profile_start(instance, mapping, error)
