@@ -1727,7 +1727,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
                 refuse("profile-control marker does not match its durable journal")
             bootstrap_state = preflight_body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, preflight_body["transaction_id"], layout)
+                bootstrap_state, preflight_body["transaction_id"], layout,
+                allow_retained_profile_catalog=preflight_body.get("operation") == "update")
         else:
             if recover:
                 # A journal-only prepared transaction is located and proven after
@@ -1776,7 +1777,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
         if (not marker_preexists
                 and _profile_control_bootstrap_state(layout) != bootstrap_state):
             refuse("fixed singleton installation state changed during signed bootstrap")
-        if bootstrap_state == "all-absent" and not marker_preexists:
+        if (bootstrap_state == "all-absent" and not marker_preexists
+                and _lstat_optional(layout.manifest, "profile-control manifest") is None):
             _ensure_profile_control_substrate(control_group.gr_gid)
         code_fd = _ensure_code_update_lock(control_group.gr_gid)
         catalog_fd = _take_profile_catalog_control_lock()
@@ -1811,7 +1813,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
                 refuse("maintenance marker and journal transaction identities differ")
             bootstrap_state = body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, body["transaction_id"], layout)
+                bootstrap_state, body["transaction_id"], layout,
+                allow_retained_profile_catalog=body.get("operation") == "update")
         elif recover:
             journal_path, journal = _find_control_recovery_journal(root.name, artifact_sha256)
             body = _control_validate_journal(
@@ -1822,7 +1825,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
                     refuse("journal-only recovery requires every protected target to remain unchanged")
             bootstrap_state = body["bootstrap_state"]
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, body["transaction_id"], layout)
+                bootstrap_state, body["transaction_id"], layout,
+                allow_retained_profile_catalog=body.get("operation") == "update")
             marker = _control_marker_from_journal(journal_path, body)
             _control_publish_marker(marker)
         else:
@@ -1843,7 +1847,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
             # Confirm this newly journaled state is admissible to the recovery
             # path before publishing the marker that makes the transaction live.
             _control_assert_bootstrap_recovery_state(
-                bootstrap_state, body["transaction_id"], layout)
+                bootstrap_state, body["transaction_id"], layout,
+                allow_retained_profile_catalog=body["operation"] == "update")
             marker = _control_marker_from_journal(journal_path, body)
             _control_publish_marker(marker)
 
@@ -2621,8 +2626,8 @@ def _require_exact_directory(path: pathlib.Path, info: os.stat_result, *,
         refuse(f"{description} has unsafe type, owner, group, or mode: {path}")
 
 
-def _validate_empty_retained_profile_catalog(config: pathlib.Path) -> None:
-    """Allow only the root-owned empty mapping root left by profile removal."""
+def _validate_retained_profile_catalog(config: pathlib.Path, *, require_empty: bool) -> None:
+    """Validate the shared protected catalog root and optionally require it empty."""
     profiles = config / "profiles"
     info = _lstat_optional(profiles, "retained profile catalog")
     if info is None:
@@ -2632,13 +2637,15 @@ def _validate_empty_retained_profile_catalog(config: pathlib.Path) -> None:
             or stat.S_IMODE(info.st_mode) != 0o700):
         refuse("all-absent bootstrap retained profile catalog is unsafe")
     try:
-        if os.listdir(profiles):
-            refuse("all-absent bootstrap retained profile catalog is not empty")
+        entries = os.listdir(profiles)
     except OSError as error:
         raise RuntimeError("all-absent bootstrap retained profile catalog is unavailable") from error
+    if require_empty and entries:
+        refuse("all-absent bootstrap retained profile catalog is not empty")
 
 
-def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
+def _assert_all_absent_singleton_state(
+        layout: ProfileControlLayout, *, allow_retained_profile_catalog: bool = False) -> None:
     """Accept only the shared profile namespace beneath a pristine singleton root."""
     _validate_profile_control_layout(layout)
     state = layout.state_directory
@@ -2683,7 +2690,8 @@ def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
         raise RuntimeError("singleton configuration group lm-vm-control is unavailable") from error
     _require_exact_directory(config, config_info, uid=0, gid=config_gid, mode=0o750,
                              description="singleton configuration directory")
-    _validate_empty_retained_profile_catalog(config)
+    _validate_retained_profile_catalog(
+        config, require_empty=not allow_retained_profile_catalog)
     for name in sorted(SINGLETON_CONFIG_PROVISIONING_NAMES):
         if _lstat_optional(config / name, "singleton provisioning artifact") is not None:
             refuse("all-absent singleton state contains provisioning evidence")
@@ -2691,7 +2699,8 @@ def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
 
 def _control_assert_bootstrap_recovery_state(
         expected: str, transaction_id: str,
-        layout: ProfileControlLayout | None = None) -> None:
+        layout: ProfileControlLayout | None = None, *,
+        allow_retained_profile_catalog: bool = False) -> None:
     layout = _profile_control_layout(layout)
     _validate_profile_control_layout(layout)
     _validate_profile_control_unit_directory(layout)
@@ -2712,7 +2721,8 @@ def _control_assert_bootstrap_recovery_state(
     if observed != expected:
         refuse("fixed singleton component inventory differs from the durable control journal")
     if observed == "all-absent":
-        _assert_all_absent_singleton_state(layout)
+        _assert_all_absent_singleton_state(
+            layout, allow_retained_profile_catalog=allow_retained_profile_catalog)
         guard_targets = dict(layout.guard_targets)
         for unit in layout.system_units:
             dropin_dir = layout.systemd_unit_directory / f"{unit}.d"
@@ -4234,7 +4244,11 @@ def _profile_control_bootstrap_state(
                 refuse("all-absent singleton contains unowned drop-in files")
         if manifest_present:
             _profile_control_guard_installed(layout)
-        _assert_all_absent_singleton_state(layout)
+        # A manifest marks a possible installed-control update, not fresh
+        # bootstrap. The signed update validates its receipt and every retained
+        # mapping/runtime before it writes a journal or marker.
+        _assert_all_absent_singleton_state(
+            layout, allow_retained_profile_catalog=manifest_present)
         return "all-absent"
     owner = pwd.getpwuid(os.getuid()).pw_name
     for unit in layout.system_units:
@@ -4267,7 +4281,7 @@ def _ensure_profile_control_substrate(control_gid: int) -> None:
     expected_entries = {CODE_UPDATE_LOCK.name, trust_key.name, owner_record.name}
     profiles = config / "profiles"
     if profiles.name in entries:
-        _validate_empty_retained_profile_catalog(config)
+        _validate_retained_profile_catalog(config, require_empty=True)
         expected_entries.add(profiles.name)
     if trust_key.name not in entries:
         refuse("all-absent bootstrap requires the pre-enrolled profile-control trust key")

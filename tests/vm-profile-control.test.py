@@ -9253,6 +9253,7 @@ class ControlTransactionTests(unittest.TestCase):
         transaction_id = "d" * 32
         journal_path = self.directory / "recovery-journal.json"
         body = {
+            "operation": "bootstrap",
             "transaction_id": transaction_id,
             "candidate_sha": "e" * 40,
             "artifact_sha256": "f" * 64,
@@ -9260,6 +9261,7 @@ class ControlTransactionTests(unittest.TestCase):
         }
         marker = {
             "owner": "profile-control",
+            "operation": "bootstrap",
             "transaction_id": transaction_id,
             "candidate_sha": body["candidate_sha"],
             "artifact_sha256": body["artifact_sha256"],
@@ -9298,7 +9300,8 @@ class ControlTransactionTests(unittest.TestCase):
                         self.directory, "owner", "unused-bundle", "unused-signature",
                         recover=True, layout=layout)
 
-        probe.assert_called_once_with("all-absent", transaction_id, layout)
+        probe.assert_called_once_with(
+            "all-absent", transaction_id, layout, allow_retained_profile_catalog=False)
         owner_lookup.assert_not_called()
         resume.assert_not_called()
         publish.assert_not_called()
@@ -9704,7 +9707,6 @@ class SingletonBootstrapStateTests(unittest.TestCase):
     def test_missing_parent_and_exact_profile_namespaces_are_accepted(self):
         layout = self._layout()
         self._assert_both_accept(layout)
-
         self._create_state(layout)
         self._assert_both_accept(layout)
         profiles = layout.state_directory / "profiles"
@@ -9716,9 +9718,102 @@ class SingletonBootstrapStateTests(unittest.TestCase):
         # Namespace contents belong to the established profile validators;
         # singleton admission checks only each namespace directory itself.
         (profiles / "profile-owned-data").mkdir()
-        (profiles / "profile-owned-data" / "payload").write_text(
-            "opaque")
+        (profiles / "profile-owned-data" / "payload").write_text("opaque")
         self._assert_both_accept(layout)
+
+    def test_installed_all_absent_update_preserves_only_a_safe_retained_catalog(self):
+        layout = self._layout(
+            config_directory=self.directory / "installed-config")
+        self._create_state(layout, namespaces=True)
+        layout.config_directory.mkdir(mode=0o750)
+        os.chmod(layout.config_directory, 0o750)
+        profiles = layout.config_directory / "profiles"
+        profiles.mkdir(mode=0o700)
+        os.chmod(profiles, 0o700)
+        (profiles / "ci-profile").mkdir(mode=0o700)
+        os.chmod(profiles / "ci-profile", 0o700)
+        layout.manifest.write_text("installed receipt marker", encoding="ascii")
+        layout.manifest.chmod(0o644)
+
+        with root_owned_fixture_metadata(self.directory, (layout,)), \
+                mock.patch.object(INSTALLER, "_profile_control_guard_installed") as guard:
+            self.assertEqual(INSTALLER._profile_control_bootstrap_state(layout), "all-absent")
+            guard.assert_called_once_with(layout)
+            with self.assertRaisesRegex(RuntimeError, "profile catalog is not empty"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", "f" * 32, layout)
+            INSTALLER._control_assert_bootstrap_recovery_state(
+                "all-absent", "f" * 32, layout, allow_retained_profile_catalog=True)
+
+            profiles.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", "f" * 32, layout,
+                    allow_retained_profile_catalog=True)
+
+    def test_signed_update_recovery_uses_journal_operation_for_retained_catalog(self):
+        layout = self._layout(config_directory=self.directory / "update-config")
+        layout.config_directory.mkdir(mode=0o750)
+        os.chmod(layout.config_directory, 0o750)
+        profiles = layout.config_directory / "profiles"
+        profiles.mkdir(mode=0o700)
+        os.chmod(profiles, 0o700)
+        (profiles / "ci-profile").mkdir(mode=0o700)
+        os.chmod(profiles / "ci-profile", 0o700)
+        marker_path = self.directory / "maintenance-marker"
+        marker_path.write_text("active", encoding="ascii")
+        transaction_id = "1" * 32
+        body = {
+            "operation": "update",
+            "transaction_id": transaction_id,
+            "candidate_sha": "2" * 40,
+            "artifact_sha256": "3" * 64,
+            "bootstrap_state": "all-absent",
+        }
+        marker = {
+            "owner": "profile-control", "operation": "update",
+            "transaction_id": transaction_id,
+            "candidate_sha": body["candidate_sha"],
+            "artifact_sha256": body["artifact_sha256"],
+            "journal": str(self.directory / "journal.json"),
+        }
+        owner = SimpleNamespace(pw_uid=1001, pw_gid=997)
+        control_group = SimpleNamespace(gr_gid=997, gr_mem=[])
+        with root_owned_fixture_metadata(self.directory, (layout,)), \
+                contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(INSTALLER.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(INSTALLER, "_read_bootstrap_ownership_record",
+                                                  return_value={"owner": "profile-owner"}))
+            stack.enter_context(mock.patch.object(INSTALLER, "_record_profile_control_directories"))
+            stack.enter_context(mock.patch.object(INSTALLER, "PROFILE_CONTROL_MANIFEST",
+                                                  layout.manifest))
+            stack.enter_context(mock.patch.object(INSTALLER, "CODE_UPDATE_MARKER", marker_path))
+            stack.enter_context(mock.patch.object(INSTALLER.grp, "getgrnam",
+                                                  return_value=control_group))
+            stack.enter_context(mock.patch.object(INSTALLER, "_take_profile_control_lock",
+                                                  return_value=51))
+            stack.enter_context(mock.patch.object(INSTALLER, "_release_profile_control_lock"))
+            stack.enter_context(mock.patch.object(INSTALLER, "_control_read_marker",
+                                                  return_value=marker))
+            stack.enter_context(mock.patch.object(INSTALLER, "_control_read_json",
+                                                  return_value={}))
+            stack.enter_context(mock.patch.object(INSTALLER, "_control_verify_seal",
+                                                  return_value=body))
+            probe = stack.enter_context(mock.patch.object(
+                INSTALLER, "_control_assert_bootstrap_recovery_state",
+                wraps=INSTALLER._control_assert_bootstrap_recovery_state))
+            stack.enter_context(mock.patch.object(INSTALLER.pwd, "getpwnam", return_value=owner))
+            read_bundle = stack.enter_context(mock.patch.object(
+                INSTALLER, "_read_bundle_input",
+                side_effect=RuntimeError("stop after recovery preflight")))
+            with self.assertRaisesRegex(RuntimeError, "stop after recovery preflight"):
+                INSTALLER.install_profile_control(
+                    self.directory, "profile-owner", "unused-bundle", "unused-signature",
+                    recover=True, layout=layout)
+
+        probe.assert_called_once_with(
+            "all-absent", transaction_id, layout, allow_retained_profile_catalog=True)
+        read_bundle.assert_called_once()
 
     def test_direct_singleton_finals_partials_and_unknown_entries_are_refused(self):
         state_names = INSTALLER.SINGLETON_STATE_PROVISIONING_NAMES
@@ -11358,7 +11453,8 @@ class SignedBundleTests(unittest.TestCase):
         self.assertTrue(all(call == mock.call(probe_layout)
                             for call in bootstrap_state.call_args_list))
         recovery_state.assert_called_once_with(
-            "installed", new_journal.call_args.kwargs["transaction_id"], probe_layout)
+            "installed", new_journal.call_args.kwargs["transaction_id"], probe_layout,
+            allow_retained_profile_catalog=False)
         targets = new_journal.call_args.args[0]
         self.assertIn(INSTALLER.PROFILE_CONTROL_CORE, targets)
         self.assertIn(INSTALLER.PROFILE_CONTROL_MANIFEST, targets)
