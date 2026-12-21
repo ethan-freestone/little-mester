@@ -3796,6 +3796,105 @@ class ProfileOnlyHostPreparationTests(unittest.TestCase):
         self.assertIn(pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"), observed)
         self.assertIn(pathlib.Path("/etc/systemd/system/little-mester-vm.service"), observed)
 
+    def test_host_preparation_accepts_empty_profile_namespace_and_retained_approved_base(self):
+        with tempfile.TemporaryDirectory(prefix="profile-host-state-") as temporary:
+            state_parent = pathlib.Path(temporary) / "state"
+            profiles = state_parent / "profiles"
+            bases = state_parent / "bases"
+            base_sha = "a" * 64
+            base_dir = bases / base_sha
+            state_parent.mkdir(mode=0o751)
+            os.chmod(state_parent, 0o751)
+            profiles.mkdir(mode=0o711)
+            os.chmod(profiles, 0o711)
+            base_dir.mkdir(parents=True, mode=0o755)
+            os.chmod(bases, 0o755)
+            os.chmod(base_dir, 0o755)
+            base_path = base_dir / "base.qcow2"
+            base_path.write_bytes(b"approved immutable base fixture")
+            base_path.chmod(0o444)
+
+            def protected_lstat(raw_path):
+                path = pathlib.Path(raw_path)
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    return None
+                gid = 998 if path == state_parent else 0
+                return {
+                    "mode": info.st_mode,
+                    "uid": 0,
+                    "gid": gid,
+                    "nlink": info.st_nlink,
+                    "size": info.st_size,
+                    "device": info.st_dev,
+                    "inode": info.st_ino,
+                }
+
+            with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                    side_effect=protected_lstat),
+                  mock.patch.object(PROFILE.SINGLETON_CI, "run", return_value=(
+                      subprocess.CompletedProcess([], 0, "", ""))),
+                  mock.patch.object(PROFILE.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=998)),
+                  mock.patch.object(PROFILE.pwd, "getpwnam", side_effect=KeyError("absent")),
+                  mock.patch.object(PROFILE.CONTROL, "_core", return_value=SimpleNamespace(
+                      APPROVED_BASE_IMAGES={base_sha: {"virtual_size": 1}}))):
+                PROFILE.verify_profile_host_preparation(state_parent)
+
+    def test_host_preparation_rejects_nonempty_profile_namespace_and_unknown_base(self):
+        for mutation, expected in (("profile-entry", "unexpected retained per-profile state"),
+                                   ("unknown-base", "unrecognized entry")):
+            with self.subTest(mutation=mutation), \
+                    tempfile.TemporaryDirectory(prefix="profile-host-state-unsafe-") as temporary:
+                state_parent = pathlib.Path(temporary) / "state"
+                profiles = state_parent / "profiles"
+                state_parent.mkdir(mode=0o751)
+                os.chmod(state_parent, 0o751)
+                profiles.mkdir(mode=0o711)
+                os.chmod(profiles, 0o711)
+                if mutation == "profile-entry":
+                    (profiles / "unremoved-profile").mkdir()
+                else:
+                    bases = state_parent / "bases"
+                    foreign = bases / "foreign"
+                    foreign.mkdir(parents=True, mode=0o755)
+                    os.chmod(bases, 0o755)
+                    os.chmod(foreign, 0o755)
+
+                def protected_lstat(raw_path):
+                    path = pathlib.Path(raw_path)
+                    try:
+                        info = os.lstat(path)
+                    except FileNotFoundError:
+                        return None
+                    return {
+                        "mode": info.st_mode,
+                        "uid": 0,
+                        "gid": 998 if path == state_parent else 0,
+                        "nlink": info.st_nlink,
+                        "size": info.st_size,
+                        "device": info.st_dev,
+                        "inode": info.st_ino,
+                    }
+
+                def directory_probe(argv, **_kwargs):
+                    output = ("entry\n" if mutation == "profile-entry"
+                              and str(profiles) in argv else "")
+                    return subprocess.CompletedProcess(argv, 0, output, "")
+
+                with (mock.patch.object(PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                        side_effect=protected_lstat),
+                      mock.patch.object(PROFILE.SINGLETON_CI, "run", side_effect=directory_probe),
+                      mock.patch.object(PROFILE.grp, "getgrnam",
+                                        return_value=SimpleNamespace(gr_gid=998)),
+                      mock.patch.object(PROFILE.pwd, "getpwnam",
+                                        side_effect=KeyError("absent")),
+                      mock.patch.object(PROFILE.CONTROL, "_core", return_value=SimpleNamespace(
+                          APPROVED_BASE_IMAGES={"a" * 64: {"virtual_size": 1}})),
+                      self.assertRaisesRegex(RuntimeError, expected)):
+                    PROFILE.verify_profile_host_preparation(state_parent)
+
     def test_host_prerequisite_check_rejects_unexpected_singleton_user_or_parent(self):
         state_parent = pathlib.Path("/var/lib/little-mester-vm")
         info = {"mode": stat.S_IFDIR | 0o750, "uid": 0, "gid": 998,

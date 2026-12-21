@@ -1293,9 +1293,68 @@ def assert_absent(path: pathlib.Path) -> None:
         raise RuntimeError(f"fresh hosted profile target already exists; preserving it: {path}")
 
 
-def verify_profile_host_preparation() -> None:
+def _protected_directory_is_empty(path: pathlib.Path, *, description: str) -> bool:
+    """Probe one protected directory entry without exposing names or following links."""
+    result = SINGLETON_CI.run(
+        ["/usr/bin/sudo", "-n", "/usr/bin/find", "-P", str(path),
+         "-mindepth", "1", "-maxdepth", "1", "-printf", "entry\\n", "-quit"],
+        timeout=10, check=False, capture=True)
+    require(result.returncode == 0,
+            f"could not safely inspect retained {description} entries")
+    return not result.stdout
+
+
+def _verify_retained_profile_state_namespaces(state_parent: pathlib.Path) -> None:
+    """Accept only the safe empty profile namespace and approved immutable bases."""
+    profiles_root = state_parent / "profiles"
+    profiles = SINGLETON_CI.protected_path_lstat(profiles_root)
+    if profiles is not None:
+        require(stat.S_ISDIR(profiles["mode"]) and profiles["uid"] == 0
+                and profiles["gid"] == 0 and stat.S_IMODE(profiles["mode"]) == 0o711,
+                "retained profile state namespace has unsafe metadata")
+        require(_protected_directory_is_empty(
+            profiles_root, description="profile state namespace"),
+            "preserving unexpected retained per-profile state after cleanup")
+
+    bases_root = state_parent / "bases"
+    bases = SINGLETON_CI.protected_path_lstat(bases_root)
+    if bases is None:
+        return
+    require(stat.S_ISDIR(bases["mode"]) and bases["uid"] == 0 and bases["gid"] == 0
+            and stat.S_IMODE(bases["mode"]) == 0o755,
+            "retained approved-base directory has unsafe metadata")
+    approved = set(CONTROL._core().APPROVED_BASE_IMAGES)
+    try:
+        base_names = set(os.listdir(bases_root))
+    except OSError as error:
+        raise RuntimeError("could not inspect retained approved-base directory") from error
+    require(base_names <= approved,
+            "retained approved-base directory contains an unrecognized entry")
+    for base_sha in sorted(base_names):
+        base_dir = bases_root / base_sha
+        base_directory = SINGLETON_CI.protected_path_lstat(base_dir)
+        require(base_directory is not None and stat.S_ISDIR(base_directory["mode"])
+                and base_directory["uid"] == 0 and base_directory["gid"] == 0
+                and stat.S_IMODE(base_directory["mode"]) == 0o755,
+                "retained approved-base entry has unsafe directory metadata")
+        try:
+            entries = set(os.listdir(base_dir))
+        except OSError as error:
+            raise RuntimeError("could not inspect retained approved-base entry") from error
+        require(entries == {"base.qcow2"},
+                "retained approved-base entry has unexpected or incomplete files")
+        base_path = base_dir / "base.qcow2"
+        base_file = SINGLETON_CI.protected_path_lstat(base_path)
+        require(base_file is not None and stat.S_ISREG(base_file["mode"])
+                and base_file["uid"] == 0 and base_file["gid"] == 0
+                and stat.S_IMODE(base_file["mode"]) == 0o444
+                and base_file["nlink"] == 1 and base_file["size"] > 0,
+                "retained approved base has unsafe file metadata")
+
+
+def verify_profile_host_preparation(
+        state_parent: pathlib.Path = pathlib.Path("/var/lib/little-mester-vm")) -> None:
     """Prove profile enrollment created shared storage, not the fixed singleton VM."""
-    state_parent = pathlib.Path("/var/lib/little-mester-vm")
     state = SINGLETON_CI.protected_path_lstat(state_parent)
     try:
         state_gid = grp.getgrnam("lm-vm").gr_gid
@@ -1315,16 +1374,15 @@ def verify_profile_host_preparation() -> None:
             f"profile-only host preparation unexpectedly installed singleton service account: {username}")
 
     absent = (
-        pathlib.Path("/var/lib/little-mester-vm/disk.qcow2"),
-        pathlib.Path("/var/lib/little-mester-vm/seed.iso"),
-        pathlib.Path("/var/lib/little-mester-vm/profiles"),
-        pathlib.Path("/var/lib/little-mester-vm/bases"),
+        state_parent / "disk.qcow2",
+        state_parent / "seed.iso",
         pathlib.Path("/usr/lib/little-mester-vm/parent-provision.py"),
         *(pathlib.Path("/etc/systemd/system") / unit
           for unit in SYSTEM_ACCEPTANCE.SYSTEM_UNITS),
     )
     for path in absent:
         assert_absent(path)
+    _verify_retained_profile_state_namespaces(state_parent)
     print("profile_host_substrate=PASS state_parent=root:lm-vm:0751 "
           "singleton_account=false singleton_units=false singleton_disk=false "
           "singleton_provisioner=false", flush=True)
