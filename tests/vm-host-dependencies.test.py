@@ -26,9 +26,13 @@ OWNER_SPEC.loader.exec_module(owner_cli)
 
 
 class HostDependencyTests(unittest.TestCase):
-    def test_unit_contract_ci_tools_install_the_virtiofs_bootstrap_source(self):
+    def test_unit_contract_ci_tools_install_virtiofs_and_qemu_runtime_tools(self):
         packages = dependencies.package_names("apt", "ci-tools")
         self.assertIn("virtiofsd", packages)
+        self.assertIn("qemu-system-x86", packages)
+        qemu = next(item for item in dependencies.REQUIREMENTS["ci-tools"]
+                    if item.executable == "/usr/bin/qemu-system-x86_64")
+        self.assertIn(("apt", "qemu-system-x86"), qemu.packages)
 
     def test_production_scope_declares_fixed_profile_bootstrap_utilities(self):
         by_path = {item.executable: item for item in dependencies.REQUIREMENTS["production"]

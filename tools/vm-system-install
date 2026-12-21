@@ -1767,7 +1767,8 @@ def install_profile_control(root: pathlib.Path, owner: str,
         _validate_profile_control_candidate(payloads["lib/vm/profile-control.py"])
 
         if not marker_preexists:
-            _validate_existing_profile_control_assets(targets)
+            _validate_existing_profile_control_assets(
+                targets, historical_runtime_root=runtime_root)
 
         # Revalidate under the maintenance lease before creating bootstrap
         # substrate. The later check remains under the full lock set, just
@@ -2180,17 +2181,94 @@ def _fixed_control_target_paths() -> set[pathlib.Path]:
     return paths
 
 
+def _historical_control_source(candidate_sha: str, runtime_root: pathlib.Path,
+                               target: pathlib.Path) -> tuple[bytes, int]:
+    """Read one legacy bundle asset from the receipt-authenticated pinned tree."""
+    relative_by_target = {
+        PROFILE_CONTROL_BUNDLE_FILES[relative][0]: relative
+        for relative in PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+    }
+    relative = relative_by_target.get(target)
+    if (relative is None or not isinstance(candidate_sha, str)
+            or re.fullmatch(r"[0-9a-f]{40}", candidate_sha) is None
+            or not isinstance(runtime_root, pathlib.Path)
+            or not runtime_root.is_absolute()
+            or str(runtime_root) != os.path.normpath(str(runtime_root))):
+        refuse("authenticated historical profile-control source identity is invalid")
+
+    source_root = runtime_root / candidate_sha
+    if source_root.parent != runtime_root:
+        refuse("authenticated historical profile-control source path is invalid")
+    for directory in (runtime_root, source_root):
+        try:
+            info = os.lstat(directory)
+        except OSError as error:
+            raise RuntimeError("authenticated historical profile-control source is unavailable") from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("authenticated historical profile-control source tree is unsafe")
+
+    source_path = source_root / relative
+    current = source_root
+    for component in pathlib.Path(relative).parts[:-1]:
+        current /= component
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise RuntimeError("authenticated historical profile-control source is unavailable") from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            refuse("authenticated historical profile-control source ancestry is unsafe")
+
+    expected_mode = FILES[relative][1]
+    try:
+        info = os.lstat(source_path)
+    except OSError as error:
+        raise RuntimeError("authenticated historical profile-control source is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != expected_mode or info.st_size > 1024 * 1024):
+        refuse("authenticated historical profile-control source asset is unsafe")
+    try:
+        fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise RuntimeError("authenticated historical profile-control source is unavailable") from error
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(opened.st_mode)):
+            refuse("authenticated historical profile-control source changed while being read")
+        chunks = bytearray()
+        while block := os.read(fd, min(65536, 1024 * 1024 + 1 - len(chunks))):
+            chunks.extend(block)
+            if len(chunks) > 1024 * 1024:
+                refuse("authenticated historical profile-control source exceeds its fixed bound")
+    finally:
+        os.close(fd)
+    return bytes(chunks), expected_mode
+
+
 def _receipt_matches_installed_assets(rows: dict[str, dict], manifest_payload: bytes,
-                                      targets: dict[pathlib.Path, tuple[bytes, int]], *,
+                                      targets: dict[pathlib.Path, tuple[bytes, int]] | None, *,
                                       expected_paths: set[str],
                                       manifest_path: pathlib.Path | None = None,
-                                      repairable_missing_paths: frozenset[str] = frozenset()
+                                      repairable_missing_paths: frozenset[str] = frozenset(),
+                                      historical_candidate_sha: str | None = None,
+                                      historical_runtime_root: pathlib.Path | None = None,
+                                      mismatch: list[tuple[str, str]] | None = None,
                                       ) -> bool:
     manifest_path = PROFILE_CONTROL_MANIFEST if manifest_path is None else manifest_path
     if (set(rows) != expected_paths or str(manifest_path) not in rows
             or not repairable_missing_paths.issubset(expected_paths)
-            or not repairable_missing_paths.issubset({str(path) for path in targets})):
+            or (targets is not None and not repairable_missing_paths.issubset(
+                {str(path) for path in targets}))):
         return False
+
+    def reject(path: str, category: str) -> bool:
+        if mismatch is not None:
+            mismatch[:] = [(path, category)]
+        return False
+
     for raw_path, candidate in rows.items():
         path = pathlib.Path(raw_path)
         current = _control_target_state(path)
@@ -2199,28 +2277,43 @@ def _receipt_matches_installed_assets(rows: dict[str, dict], manifest_payload: b
         if current is None and raw_path in repairable_missing_paths:
             continue
         if not _candidate_state_matches(current, candidate):
-            return False
+            return reject(raw_path, "receipt-listed drift")
         if path == manifest_path:
             try:
                 payload = base64.b64decode(candidate["payload"], validate=True)
             except (ValueError, TypeError):
-                return False
+                return reject(raw_path, "receipt-listed manifest mismatch")
             if payload != manifest_payload:
-                return False
-    # Some control-bundle targets were deployed by the ordinary installer
-    # before they entered the signed-control receipt inventory. An old
-    # schema-1 receipt does not authenticate those targets, so accept only
-    # absence or exact equality with the currently authenticated signed
-    # candidate; never adopt arbitrary pre-existing bytes.
-    for target in set(targets) - {pathlib.Path(item) for item in expected_paths}:
+                return reject(raw_path, "receipt-listed manifest mismatch")
+    # Some fixed targets were deployed by the ordinary installer before they
+    # entered the signed-control receipt inventory. Accept only absence, exact
+    # equality with the incoming signed candidate, or equality with the asset
+    # in the protected install tree named by this committed receipt. Never
+    # adopt arbitrary pre-existing bytes.
+    target_map = targets or {}
+    for target in set(target_map) - {pathlib.Path(item) for item in expected_paths}:
         current = _control_target_state(target)
         if current is None:
             continue
-        payload, mode = targets[target]
+        payload, mode = target_map[target]
         expected = {"mode": mode, "size": len(payload),
                     "sha256": hashlib.sha256(payload).hexdigest()}
-        if not _candidate_state_matches(current, expected):
-            return False
+        if _candidate_state_matches(current, expected):
+            continue
+        if historical_candidate_sha is not None and historical_runtime_root is not None:
+            try:
+                historical_payload, historical_mode = _historical_control_source(
+                    historical_candidate_sha, historical_runtime_root, target)
+            except (OSError, RuntimeError):
+                return reject(str(target), "unreceipted historical-source unavailable")
+            historical = {
+                "mode": historical_mode,
+                "size": len(historical_payload),
+                "sha256": hashlib.sha256(historical_payload).hexdigest(),
+            }
+            if _candidate_state_matches(current, historical):
+                continue
+        return reject(str(target), "unreceipted historical-source mismatch")
     return True
 
 
@@ -2228,7 +2321,8 @@ def _validate_schema2_control_receipt(
         manifest: dict, manifest_payload: bytes,
         targets: dict[pathlib.Path, tuple[bytes, int]] | None = None, *,
         manifest_path: pathlib.Path | None = None,
-        repairable_missing_paths: frozenset[str] = frozenset()
+        repairable_missing_paths: frozenset[str] = frozenset(),
+        historical_runtime_root: pathlib.Path | None = None,
         ) -> tuple[dict, dict[str, dict], set[str]]:
     """Authenticate one installed schema-2 generation from its own receipt.
 
@@ -2263,10 +2357,17 @@ def _validate_schema2_control_receipt(
     }
     if manifest["assets"] != expected_assets:
         refuse("installed profile-control manifest inventory differs from its receipt")
+    mismatch = []
     if not _receipt_matches_installed_assets(
-            rows, manifest_payload, targets or {}, expected_paths=expected_paths,
+            rows, manifest_payload, targets, expected_paths=expected_paths,
             manifest_path=manifest_path,
-            repairable_missing_paths=repairable_missing_paths):
+            repairable_missing_paths=repairable_missing_paths,
+            historical_candidate_sha=body["candidate_sha"],
+            historical_runtime_root=historical_runtime_root, mismatch=mismatch):
+        if mismatch:
+            path, category = mismatch[0]
+            refuse("installed protected control assets differ from their committed receipt: "
+                   f"{path} ({category})")
         refuse("installed protected control assets differ from their committed receipt")
     return body, rows, expected_paths
 
@@ -2339,7 +2440,8 @@ def _committed_legacy_control_receipt(manifest: dict, manifest_payload: bytes,
 
 
 def _authenticate_installed_control_assets(
-        targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
+        targets: dict[pathlib.Path, tuple[bytes, int]], *,
+        historical_runtime_root: pathlib.Path | None = None) -> None:
     manifest_state = _control_target_state(PROFILE_CONTROL_MANIFEST, max_bytes=16384)
     manifest, manifest_payload = _manifest_body_for_control_state(manifest_state)
     schema = manifest.get("schema_version")
@@ -2356,11 +2458,13 @@ def _authenticate_installed_control_assets(
                           if reporter_path in manifest["assets"] else frozenset())
     _validate_schema2_control_receipt(
         manifest, manifest_payload, targets,
-        repairable_missing_paths=repairable_missing)
+        repairable_missing_paths=repairable_missing,
+        historical_runtime_root=historical_runtime_root)
 
 
 def _validate_existing_profile_control_assets(
-        targets: dict[pathlib.Path, tuple[bytes, int]]) -> None:
+        targets: dict[pathlib.Path, tuple[bytes, int]], *,
+        historical_runtime_root: pathlib.Path | None = None) -> None:
     manifest_present = PROFILE_CONTROL_MANIFEST.exists() or PROFILE_CONTROL_MANIFEST.is_symlink()
     if not manifest_present:
         shared = {PROFILE_VIRTIOFS_ROOT_RECIPE, PROFILE_RUNTIME_ROOT_VERIFIER}
@@ -2400,8 +2504,10 @@ def _validate_existing_profile_control_assets(
             if path.exists() or path.is_symlink():
                 refuse(f"unmanifested profile-control asset exists; preserving it: {path}")
         return
-    _profile_control_guard_installed(targets=targets)
-    _authenticate_installed_control_assets(targets)
+    _profile_control_guard_installed(
+        targets=targets, historical_runtime_root=historical_runtime_root)
+    _authenticate_installed_control_assets(
+        targets, historical_runtime_root=historical_runtime_root)
     # Do not require the existing root to verify before an explicit signed
     # update: repair is specifically authorized to replace a damaged/missing
     # root. _install_profile_virtiofs_root verifies a healthy root or stages,
@@ -2515,6 +2621,23 @@ def _require_exact_directory(path: pathlib.Path, info: os.stat_result, *,
         refuse(f"{description} has unsafe type, owner, group, or mode: {path}")
 
 
+def _validate_empty_retained_profile_catalog(config: pathlib.Path) -> None:
+    """Allow only the root-owned empty mapping root left by profile removal."""
+    profiles = config / "profiles"
+    info = _lstat_optional(profiles, "retained profile catalog")
+    if info is None:
+        return
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        refuse("all-absent bootstrap retained profile catalog is unsafe")
+    try:
+        if os.listdir(profiles):
+            refuse("all-absent bootstrap retained profile catalog is not empty")
+    except OSError as error:
+        raise RuntimeError("all-absent bootstrap retained profile catalog is unavailable") from error
+
+
 def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
     """Accept only the shared profile namespace beneath a pristine singleton root."""
     _validate_profile_control_layout(layout)
@@ -2560,6 +2683,7 @@ def _assert_all_absent_singleton_state(layout: ProfileControlLayout) -> None:
         raise RuntimeError("singleton configuration group lm-vm-control is unavailable") from error
     _require_exact_directory(config, config_info, uid=0, gid=config_gid, mode=0o750,
                              description="singleton configuration directory")
+    _validate_empty_retained_profile_catalog(config)
     for name in sorted(SINGLETON_CONFIG_PROVISIONING_NAMES):
         if _lstat_optional(config / name, "singleton provisioning artifact") is not None:
             refuse("all-absent singleton state contains provisioning evidence")
@@ -4141,6 +4265,10 @@ def _ensure_profile_control_substrate(control_gid: int) -> None:
     # The owner record is published by the signed control transaction and is
     # authenticated against that transaction's candidate before this check.
     expected_entries = {CODE_UPDATE_LOCK.name, trust_key.name, owner_record.name}
+    profiles = config / "profiles"
+    if profiles.name in entries:
+        _validate_empty_retained_profile_catalog(config)
+        expected_entries.add(profiles.name)
     if trust_key.name not in entries:
         refuse("all-absent bootstrap requires the pre-enrolled profile-control trust key")
     if entries - expected_entries:
@@ -4599,7 +4727,8 @@ def _unique_json_pairs(pairs):
 def _profile_control_guard_installed(
         layout: ProfileControlLayout | None = None, *,
         targets: dict[pathlib.Path, tuple[bytes, int]] | None = None,
-        current_transaction: bool = False) -> bool:
+        current_transaction: bool = False,
+        historical_runtime_root: pathlib.Path | None = None) -> bool:
     layout = _profile_control_layout(layout)
     _validate_profile_control_layout(layout)
     guard_targets = dict(layout.guard_targets)
@@ -4646,8 +4775,7 @@ def _profile_control_guard_installed(
         reporter_path = str(PROFILE_CONTROL_BUNDLE_FILES[
             "lib/vm/vm-stage-reporting.py"][0])
         repairable_missing = (
-            frozenset({reporter_path})
-            if targets is not None and type(expected_assets) is dict
+            frozenset({reporter_path}) if type(expected_assets) is dict
             and reporter_path in expected_assets else frozenset())
         if current_transaction:
             if targets is None:
@@ -4657,7 +4785,8 @@ def _profile_control_guard_installed(
         else:
             _validate_schema2_control_receipt(
                 manifest, manifest_payload, targets, manifest_path=layout.manifest,
-                repairable_missing_paths=repairable_missing)
+                repairable_missing_paths=repairable_missing,
+                historical_runtime_root=historical_runtime_root)
         expected = {**base, "schema_version": 2, "assets": expected_assets,
                     "receipt": manifest["receipt"]}
     else:

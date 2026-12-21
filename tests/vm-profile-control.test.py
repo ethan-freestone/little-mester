@@ -20,6 +20,7 @@ import pathlib
 import pty
 import pwd
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -10391,6 +10392,13 @@ class SignedBundleTests(unittest.TestCase):
             self.assertTrue(INSTALLER._receipt_matches_installed_assets(
                 rows, manifest_payload, targets, expected_paths=expected_paths,
                 repairable_missing_paths=frozenset({str(reporter)})))
+            # The pre-candidate bootstrap-state probe may validate the receipt
+            # before a signed target map is available. Only the diagnostic
+            # reporter's absence is tolerated there; the later signed update
+            # still supplies and publishes its candidate bytes.
+            self.assertTrue(INSTALLER._receipt_matches_installed_assets(
+                rows, manifest_payload, None, expected_paths=expected_paths,
+                repairable_missing_paths=frozenset({str(reporter)})))
 
             states[helper] = None
             self.assertFalse(INSTALLER._receipt_matches_installed_assets(
@@ -10404,6 +10412,159 @@ class SignedBundleTests(unittest.TestCase):
             self.assertFalse(INSTALLER._receipt_matches_installed_assets(
                 rows, manifest_payload, targets, expected_paths=expected_paths,
                 repairable_missing_paths=frozenset({str(reporter)})))
+
+    def test_d4_signed_receipt_migrates_exact_historical_bundle_additions(self):
+        historical_sha = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
+
+        def git_blob(revision, relative):
+            return subprocess.run(
+                ["/usr/bin/git", "-C", str(ROOT), "show", f"{revision}:{relative}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=30, check=True).stdout
+
+        historical_installer_path = self.directory / "historical-vm-system-install.py"
+        historical_installer_path.write_bytes(
+            git_blob(historical_sha, "tools/vm-system-install"))
+        historical_spec = importlib.util.spec_from_file_location(
+            "d4_vm_system_install_fixture", historical_installer_path)
+        historical_installer = importlib.util.module_from_spec(historical_spec)
+        sys.modules[historical_spec.name] = historical_installer
+        historical_spec.loader.exec_module(historical_installer)
+
+        runtime_root = self.directory / "v3"
+        historical_root = runtime_root / historical_sha
+        historical_payloads = {
+            relative: git_blob(historical_sha, relative)
+            for relative in historical_installer.PROFILE_CONTROL_BUNDLE_FILES
+        }
+        with mock.patch.object(historical_installer, "_control_target_state", return_value=None):
+            historical_targets = historical_installer._control_targets(
+                historical_root, "test-owner", SimpleNamespace(pw_uid=1234),
+                historical_payloads, runtime_root, transaction_id="a" * 32)
+
+        current_targets = INSTALLER._control_targets(
+            ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
+            runtime_root, transaction_id="b" * 32)
+        historical_manifest_payload = historical_targets[
+            INSTALLER.PROFILE_CONTROL_MANIFEST][0]
+        historical_manifest = json.loads(historical_manifest_payload)
+        self.assertEqual(historical_manifest["schema_version"], 2)
+
+        source_assets = {
+            relative: git_blob(historical_sha, relative)
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+        }
+        browser_relative = "lib/vm/browser-auth-session.py"
+        callback_relative = "lib/vm/callback-listener.py"
+        reporter_relative = "lib/vm/vm-stage-reporting.py"
+        browser_target = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[browser_relative][0]
+        callback_target = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[callback_relative][0]
+        reporter_target = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[reporter_relative][0]
+        self.assertNotEqual(source_assets[browser_relative], self.payloads[browser_relative])
+        self.assertEqual(source_assets[callback_relative], self.payloads[callback_relative])
+
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        runtime_root.chmod(0o755)
+        historical_root.mkdir(parents=True, exist_ok=True)
+        historical_root.chmod(0o755)
+        for relative, payload in source_assets.items():
+            source = historical_root / relative
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.parent.chmod(0o755)
+            source.parent.parent.chmod(0o755)
+            source.write_bytes(payload)
+            source_mode = INSTALLER.FILES[relative][1]
+            source.chmod(source_mode)
+            self.assertEqual(source_mode, 0o644)
+
+        receipt_candidates = {
+            str(path): {
+                "mode": mode,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "payload": base64.b64encode(payload).decode("ascii"),
+            }
+            for path, (payload, mode) in historical_targets.items()
+        }
+        receipt_body = INSTALLER._control_seal({
+            "schema_version": 1,
+            "owner": "profile-control",
+            "operation": "update",
+            "transaction_id": "a" * 32,
+            "candidate_sha": historical_sha,
+            "artifact_sha256": "d" * 64,
+            "bootstrap_state": "installed",
+            "phase": "committed",
+            "targets": [
+                {"path": path, "prior": None, "candidate": candidate}
+                for path, candidate in sorted(receipt_candidates.items())
+            ],
+        })
+        states = {
+            pathlib.Path(path): {
+                "uid": 0,
+                "gid": 0,
+                "mode": candidate["mode"],
+                "size": candidate["size"],
+                "sha256": candidate["sha256"],
+            }
+            for path, candidate in receipt_candidates.items()
+        }
+        states[INSTALLER.PROFILE_CONTROL_MANIFEST]["content"] = base64.b64encode(
+            historical_manifest_payload).decode("ascii")
+        states[browser_target] = {
+            "uid": 0, "gid": 0, "mode": 0o644,
+            "size": len(source_assets[browser_relative]),
+            "sha256": hashlib.sha256(source_assets[browser_relative]).hexdigest(),
+        }
+        states[callback_target] = {
+            "uid": 0, "gid": 0, "mode": 0o644,
+            "size": len(source_assets[callback_relative]),
+            "sha256": hashlib.sha256(source_assets[callback_relative]).hexdigest(),
+        }
+        states[reporter_target] = None
+
+        def state_for(path, **_kwargs):
+            return states.get(pathlib.Path(path))
+
+        real_exists = pathlib.Path.exists
+
+        def fixture_exists(path):
+            if path == INSTALLER.PROFILE_CONTROL_MANIFEST:
+                return True
+            return real_exists(path)
+
+        def validate_guard(_layout=None, *, targets=None, current_transaction=False,
+                           historical_runtime_root=None):
+            self.assertFalse(current_transaction)
+            self.assertIs(targets, current_targets)
+            self.assertEqual(historical_runtime_root, runtime_root)
+            INSTALLER._validate_schema2_control_receipt(
+                historical_manifest, historical_manifest_payload, targets,
+                historical_runtime_root=historical_runtime_root)
+
+        with (root_owned_fixture_metadata(self.directory, ()),
+              mock.patch.object(pathlib.Path, "exists", new=fixture_exists),
+              mock.patch.object(INSTALLER, "_profile_control_guard_installed",
+                                side_effect=validate_guard),
+              mock.patch.object(INSTALLER, "_read_control_receipt",
+                                return_value=(receipt_body, receipt_candidates)),
+              mock.patch.object(INSTALLER, "_control_target_state", side_effect=state_for)):
+            INSTALLER._validate_existing_profile_control_assets(
+                current_targets, historical_runtime_root=runtime_root)
+
+            # A familiar path never licenses arbitrary bytes: the only accepted
+            # non-current bytes are exact bytes from the receipt's protected d4 tree.
+            states[browser_target] = {
+                "uid": 0, "gid": 0, "mode": 0o644,
+                "size": len(b"unrecognized browser-auth drift"),
+                "sha256": hashlib.sha256(b"unrecognized browser-auth drift").hexdigest(),
+            }
+            with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"browser-auth-session\.py \(unreceipted historical-source mismatch\)"):
+                INSTALLER._validate_existing_profile_control_assets(
+                    current_targets, historical_runtime_root=runtime_root)
 
     def test_schema2_transition_authenticates_the_receipt_inventory_not_today_inventory(self):
         targets = INSTALLER._control_targets(
@@ -11337,6 +11498,106 @@ class SignedBundleTests(unittest.TestCase):
                       host_commands)
         self.assertIn(("/usr/bin/systemctl", "daemon-reload"), host_commands)
 
+    def test_all_absent_substrate_accepts_only_an_empty_retained_profile_catalog(self):
+        control_gid = 997
+
+        class SyntheticStat:
+            def __init__(self, original, *, uid, gid):
+                self._original = original
+                self.st_uid = uid
+                self.st_gid = gid
+
+            def __getattr__(self, name):
+                return getattr(self._original, name)
+
+        def prepare(entries=(), *, profiles_mode=0o700, profiles_symlink=False,
+                    profiles_uid=0, profiles_gid=0):
+            directory = self.directory / f"catalog-case-{secrets.token_hex(4)}"
+            config = directory / "config"
+            config.mkdir(parents=True, mode=0o750)
+            os.chmod(config, 0o750)
+            trust_key = config / "profile-control-trust.pem"
+            trust_key.write_bytes(b"test trust key")
+            trust_key.chmod(0o644)
+            profiles = config / "profiles"
+            if profiles_symlink:
+                profiles.symlink_to(directory, target_is_directory=True)
+            else:
+                profiles.mkdir(mode=profiles_mode)
+                os.chmod(profiles, profiles_mode)
+                for name in entries:
+                    (profiles / name).write_text("retained", encoding="ascii")
+            owner_record = config / "profile-control-owner.json"
+            lock_path = config / "code-update.lock"
+            real_lstat = os.lstat
+            real_fstat = os.fstat
+
+            def fake_lstat(path, *args, **kwargs):
+                path = pathlib.Path(path)
+                info = real_lstat(path, *args, **kwargs)
+                if path == config:
+                    return SyntheticStat(info, uid=0, gid=control_gid)
+                if path == trust_key:
+                    return SyntheticStat(info, uid=0, gid=0)
+                if path == profiles:
+                    return SyntheticStat(info, uid=profiles_uid, gid=profiles_gid)
+                return info
+
+            def fake_fstat(fd):
+                info = real_fstat(fd)
+                return SyntheticStat(info, uid=0, gid=control_gid)
+
+            with (mock.patch.object(INSTALLER, "CODE_UPDATE_LOCK", lock_path),
+                  mock.patch.object(INSTALLER, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(INSTALLER, "OWNER_RECORD", owner_record),
+                  mock.patch.object(INSTALLER.os, "lstat", side_effect=fake_lstat),
+                  mock.patch.object(INSTALLER.os, "fstat", side_effect=fake_fstat)):
+                INSTALLER._ensure_profile_control_substrate(control_gid)
+            return lock_path
+
+        lock = prepare()
+        self.assertTrue(lock.is_file())
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is not empty"):
+            prepare(("unexpected",))
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            prepare(profiles_mode=0o755)
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            prepare(profiles_symlink=True)
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            prepare(profiles_uid=1001)
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            prepare(profiles_gid=1001)
+
+    def test_all_absent_recovery_requires_an_empty_retained_profile_catalog(self):
+        def recovery_case(name, *, nonempty=False, profiles_mode=0o700,
+                          profiles_symlink=False):
+            directory = self.directory / name
+            directory.mkdir()
+            directory.chmod(0o755)
+            config = directory / "config"
+            config.mkdir(mode=0o750)
+            os.chmod(config, 0o750)
+            profiles = config / "profiles"
+            if profiles_symlink:
+                profiles.symlink_to(directory, target_is_directory=True)
+            else:
+                profiles.mkdir(mode=profiles_mode)
+                os.chmod(profiles, profiles_mode)
+                if nonempty:
+                    (profiles / "orphan").write_text("retained", encoding="ascii")
+            layout = make_probe_layout(directory, config_directory=config)
+            with root_owned_fixture_metadata(directory, (layout,)):
+                INSTALLER._control_assert_bootstrap_recovery_state(
+                    "all-absent", "a" * 32, layout)
+
+        recovery_case("recovery-empty-catalog")
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is not empty"):
+            recovery_case("recovery-nonempty-catalog", nonempty=True)
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            recovery_case("recovery-unsafe-catalog", profiles_mode=0o755)
+        with self.assertRaisesRegex(RuntimeError, "profile catalog is unsafe"):
+            recovery_case("recovery-symlink-catalog", profiles_symlink=True)
+
     def test_signed_recovery_resumes_and_verifies_prepared_same_layout_state(self):
         bundle = self.bundle()
         signature = self.sign(bundle)
@@ -11525,7 +11786,7 @@ class SignedBundleTests(unittest.TestCase):
                     raise FileNotFoundError(path)
                 return fixture_lstat(path, *args, **kwargs)
 
-            def introduce_provisioning_evidence(_targets):
+            def introduce_provisioning_evidence(_targets, **_kwargs):
                 artifact.write_bytes(b"appeared after the initial singleton probe")
 
             with contextlib.ExitStack() as stack:

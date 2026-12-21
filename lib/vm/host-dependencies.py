@@ -109,6 +109,8 @@ REQUIREMENTS = {
     "ci-tools": (
         Requirement("Python pexpect module", module="pexpect", packages=(
             ("apt", "python3-pexpect"),)),
+        Requirement("QEMU x86_64", "/usr/bin/qemu-system-x86_64", packages=(
+            ("apt", "qemu-system-x86"),)),
         Requirement("socket inspection", "/usr/bin/ss", packages=(
             ("apt", "iproute2"),)),
         Requirement("OpenSSH server", packages=(
