@@ -8,7 +8,7 @@
   "title": "Repository-first VM CLI, pinned profile dispatch, and safe settings UX",
   "objective": "Part of integration ticket #66 and shares a contract with #67. Provide a simple public ./lab vm interface while preserving the separation between source checkout, immutable installed runtime SHA and persistent profile. Also fix the observed installer bytecode defect and make ordinary supported OpenCode settings usable without weakening enforced policy. The shared design baseline is docs/vm-usability-integration.md; profile CLI dispatch uses the fixed helper and pinned runtime while preserving the singleton and global preparation compatibility paths. The fixed #20 singleton is transitional and mutually exclusive with profiles; the original feat/vm-approach development VM remains concurrent and untouched.",
   "created_at": "2026-11-23T23:21:29.454Z",
-  "updated_at": "2026-12-21T02:17:53.306Z",
+  "updated_at": "2026-12-21T21:49:31.351Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -119,7 +119,8 @@
       "tests/vm-profile-control.test.py::SignedBundleTests.test_operation_scoped_sudoers_rules_parse_with_native_visudo — the installed sudoers contract preserves only validated portal/terminal variables and keeps exact interactive authorization.",
       "tests/vm-profile-control.test.py::RuntimeInventoryTests.test_prune_keeps_shared_maintenance_with_live_profile_and_quarantines_only_candidate — pruning uses exclusive candidate SHA coordination without excluding unrelated running profiles.",
       "tests/vm-systemd.test.py::ProfileGuestExecCliTests.test_named_public_auth_routes_reach_the_owner_auth_operation — both public named-profile auth grammars.",
-      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_auth_uses_desktop_filtered_environment_and_static_interactive_route — filtered owner desktop environment reaches the fixed auth route."
+      "tests/vm-owner-acceptance.test.py::OwnerAcceptanceTests.test_profile_auth_uses_desktop_filtered_environment_and_static_interactive_route — filtered owner desktop environment reaches the fixed auth route.",
+      "Owner-reported physical-host auth/TUI acceptance: the public profile auth path completed through manual browser fallback, OpenCode launched, and a real Luna response was received; auth persisted across an ordinary VM restart. Automatic portal opening remains denied and its backend/policy cause is unresolved. This is partial owner evidence for A1/A4 only; no criterion status is promoted."
     ],
     "cases": [
       "Owner reports install generated lib/vm/__pycache__/code-update-transaction.cpython-314.pyc inside the pinned SHA tree; immutable verification refused the tree. Owner manually removed the generated file and startup succeeded. This is a known defect to fix at source, not a supported workaround.",
@@ -180,7 +181,8 @@
       "Sol's first exact-diff review found that standard sudo env_reset could strip the browser portal surface and that prune's global exclusive maintenance upgrade excluded live profiles. Both were corrected and regression-tested: a group-scoped six-variable env_keep allowlist is revalidated by the fixed helper; prune remains maintenance-shared and takes exclusive candidate SHA leases. Exact-candidate re-review is pending.",
       "Supersedes the prior owner observation that named-profile auth was absent from the CLI: the two public auth spellings now dispatch through the selected pinned bridge. This is not successful provider authentication, credential/model-use evidence, or owner acceptance. #69/#70 deferred Ctrl+Z/settings observations remain unimplemented; no acceptance status was promoted.",
       "2026-12-21 Sol Medium exact-worktree re-review APPROVE, no remaining concrete blockers, on base HEAD 087bef8492e40ecf6d8579ee8f01674c7e23f12f and binary diff fingerprint f3fa65a936f1d58ce56300c40892d3d9bd452d5fdcef5485b57e4c9e514b79d1. Sol confirmed both prior P2 findings resolved and the candidate unchanged during review. This is source/offline review only; no live sudo-to-desktop handoff, provider auth, hosted CI, VM lifecycle, or physical-host acceptance was exercised; no acceptance criteria promoted.",
-      "Supersedes the earlier same-day note that final exact-candidate re-review was pending: Sol Medium's exact-worktree verdict is APPROVE as recorded above."
+      "Supersedes the earlier same-day note that final exact-candidate re-review was pending: Sol Medium's exact-worktree verdict is APPROVE as recorded above.",
+      "OWNER-REPORTED physical-host results on candidate b5f226d supersede earlier notes saying provider auth/model use remained unproven: signed shared-control migration and preservation of pins/workspace were successful; owner completed browser auth through manual fallback, launched the public OpenCode TUI and received a real Luna response, then restarted normally without reauthentication. No Ariadne access or trust changes were made by this agent. Automatic OpenURI still returns AccessDenied; no source-specific portal/backend reason was available and policy bypass remains prohibited. Explicit runtime updates, profile authentication isolation, actual pruning, and full owner acceptance are still outstanding; A1/A4 remain pending because the broader criteria are not fully qualified."
     ]
   },
   "models_used": [],
