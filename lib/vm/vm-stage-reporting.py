@@ -259,10 +259,10 @@ class StageTimer:
             width = 120
         max_chars = max(1, min(width - 1, 160))
         second_line = " | ".join(second_parts)
-        if max_chars < 40:
-            # Keep both cursor-managed rows to one physical terminal row. On a
-            # narrow terminal, compact the estimate away before elapsed time
-            # or the progress-report countdown can be lost to wrapping.
+        if max_chars < 40 or len(second_line) > max_chars:
+            # Keep both cursor-managed rows to one physical terminal row. When
+            # the full estimate/countdown line does not fit, compact the
+            # estimate away before the countdown can be truncated or wrapped.
             if label is Stage.PROFILE_VM_START_READINESS:
                 first_line = "VM startup: SSH readiness"
             elapsed = self._elapsed_text(elapsed_ms).replace(" ", "")

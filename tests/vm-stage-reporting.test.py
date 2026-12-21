@@ -274,23 +274,26 @@ class ProcessInputTests(unittest.TestCase):
             def fileno(self):
                 return 91
 
-        terminal = TerminalBuffer()
-        timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
-        with mock.patch.object(STAGE_REPORTING.os, "get_terminal_size",
-                               return_value=os.terminal_size((24, 24))):
-            timer.progress(
-                STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
-                elapsed_ms=84_000,
-                waiting_for="strict host-key-pinned SSH readiness",
-                typical_duration="2–3m; host varies",
-                next_progress_seconds=5,
-            )
+        for width in (24, 60):
+            with self.subTest(width=width):
+                terminal = TerminalBuffer()
+                timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
+                with mock.patch.object(
+                        STAGE_REPORTING.os, "get_terminal_size",
+                        return_value=os.terminal_size((width, 24))):
+                    timer.progress(
+                        STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                        elapsed_ms=84_000,
+                        waiting_for="strict host-key-pinned SSH readiness",
+                        typical_duration="2–3m; host varies",
+                        next_progress_seconds=5,
+                    )
 
-        rendered = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", terminal.getvalue())
-        rows = [row for row in re.split(r"[\r\n]+", rendered) if row]
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(all(len(row) <= 23 for row in rows))
-        self.assertIn("progress in 5s", rendered)
+                rendered = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", terminal.getvalue())
+                rows = [row for row in re.split(r"[\r\n]+", rendered) if row]
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(len(row) <= width - 1 for row in rows))
+                self.assertIn("progress in 5s", rendered)
 
 
 if __name__ == "__main__":
