@@ -153,160 +153,270 @@
               "additionalProperties": false,
               "properties": {
                 "client_private": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
+                    {
+                      "additionalProperties": false,
+                      "properties": {},
+                      "required": [],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "client_public": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode",
+                        "sha256"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "sha256": {
-                      "pattern": "^[0-9a-f]{64}$",
-                      "type": "string"
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "sha256"
+                      ],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode",
-                    "sha256"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "disk": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "allocated_bytes": {
-                      "maximum": 68719476735,
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allocated_bytes": {
+                          "maximum": 68719476735,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "virtual_size": {
+                          "const": 68719476736
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode",
+                        "virtual_size",
+                        "allocated_bytes"
+                      ],
+                      "type": "object"
                     },
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "virtual_size": {
-                      "const": 68719476736
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allocated_bytes": {
+                          "maximum": 68719476735,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "virtual_size": {
+                          "const": 68719476736
+                        }
+                      },
+                      "required": [
+                        "virtual_size",
+                        "allocated_bytes"
+                      ],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode",
-                    "virtual_size",
-                    "allocated_bytes"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "host_private": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
+                    {
+                      "additionalProperties": false,
+                      "properties": {},
+                      "required": [],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "host_public": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode",
+                        "sha256"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "sha256": {
-                      "pattern": "^[0-9a-f]{64}$",
-                      "type": "string"
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "sha256"
+                      ],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode",
-                    "sha256"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "known_hosts": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode",
+                        "sha256"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "sha256": {
-                      "pattern": "^[0-9a-f]{64}$",
-                      "type": "string"
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "sha256"
+                      ],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode",
-                    "sha256"
-                  ],
-                  "type": "object"
+                  ]
                 },
                 "seed": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "device": {
-                      "minimum": 1,
-                      "type": "integer"
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "device": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "inode": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "device",
+                        "inode",
+                        "sha256"
+                      ],
+                      "type": "object"
                     },
-                    "inode": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "sha256": {
-                      "pattern": "^[0-9a-f]{64}$",
-                      "type": "string"
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "sha256": {
+                          "pattern": "^[0-9a-f]{64}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "sha256"
+                      ],
+                      "type": "object"
                     }
-                  },
-                  "required": [
-                    "device",
-                    "inode",
-                    "sha256"
-                  ],
-                  "type": "object"
+                  ]
                 }
               },
               "required": [

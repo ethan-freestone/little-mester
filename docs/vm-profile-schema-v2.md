@@ -174,15 +174,24 @@ reservations fail-closed without treating stale inode equality as proof.
 
 ### Adjacent identity scope and qualification limits
 
-This change is limited to named-profile workspace assignments. The fixed
-singleton workspace assignment in `system-vm-workspace.py` still uses its
-existing path/device/inode format; this correction neither migrates nor
-qualifies that assignment, so do not infer fixed-singleton remount resilience
-from these tests. Named-profile provisioning artifacts and some protected
-control-transaction journals also persist device/inode pairs for host-local
-file substitution and recovery checks. Those are not workspace mount IDs and
-are not silently replaced here: a changed identity continues to fail closed.
-Any broader conversion needs its own schema/recovery compatibility review.
+Workspace assignments are not the only reboot-sensitive host identity. New
+named-profile artifact records pin disk geometry and the seed/public-key/
+known-host content digests, not persistent `st_dev`/inode values. Old schema-2
+artifact shapes remain readable without migration, but those numbers are not
+treated as durable across host boots. Every use still opens with no-follow and
+checks the opened descriptor against the current path, ownership, type, mode,
+link count, and the applicable digest, approved-base metadata, or disk geometry.
+This is distinct from retaining an inode snapshot across reboot: the live check
+still closes the path-replacement race while durable checks use stable content
+or geometry.
+
+This correction remains limited to named-profile artifacts and workspace
+assignments. The fixed singleton workspace and its lifecycle identity checks
+retain their existing host-local format; no singleton behavior is migrated or
+qualified here. Existing profile-removal journal identity pins for generated
+unit files are also unchanged. Physical host reboot acceptance still requires
+the owner to repeat the test on the same host; hosted disposable-guest tests
+cannot establish that result.
 
 The current hosted workflow exercises reboot of a disposable guest under an
 ephemeral GitHub-hosted runner. It cannot resume the same host-side orchestration

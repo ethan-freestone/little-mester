@@ -42,8 +42,7 @@ def ready_mapping() -> dict:
         base_source_sha256=core.APPROVED_BASE_IMAGE_SHA256,
         base_manifest_sha256=core.APPROVED_BASE_IMAGES[
             core.APPROVED_BASE_IMAGE_SHA256]["manifest_sha256"], ssh_port=22223)
-    identity = {"device": 1, "inode": 101}
-    digest_identity = {**identity, "sha256": "c" * 64}
+    digest_identity = {"sha256": "c" * 64}
     return {
         "schema_version": 2, "name": "dev", "owner_uid": 1000,
         "state": "ready", "transaction": None,
@@ -65,14 +64,13 @@ def ready_mapping() -> dict:
         "provisioning": {
             "generation": str(uuid.uuid4()),
             "artifacts": {
-                "disk": {"device": 1, "inode": 201, "virtual_size": 64 * 1024**3,
-                         "allocated_bytes": 200704},
-                "seed": digest_identity,
-                "host_private": {"device": 1, "inode": 202},
-                "host_public": {**digest_identity, "inode": 203},
-                "client_private": {"device": 1, "inode": 204},
-                "client_public": {**digest_identity, "inode": 205},
-                "known_hosts": {**digest_identity, "inode": 206},
+                "disk": {"virtual_size": 64 * 1024**3, "allocated_bytes": 200704},
+                "seed": dict(digest_identity),
+                "host_private": {},
+                "host_public": dict(digest_identity),
+                "client_private": {},
+                "client_public": dict(digest_identity),
+                "known_hosts": dict(digest_identity),
             },
         },
     }
@@ -119,6 +117,29 @@ class ProfileMappingTests(unittest.TestCase):
         self.assertTrue(schema_path.is_file())
         self.assertEqual(json.loads(schema_path.read_text()), core.mapping_schema())
         self.assertEqual(core.validate_mapping(ready_mapping())["state"], "ready")
+
+    def test_new_artifact_records_use_content_and_geometry_pins_and_read_legacy_records(self):
+        current = ready_mapping()
+        artifacts = current["provisioning"]["artifacts"]
+        self.assertEqual(set(artifacts["disk"]), {"virtual_size", "allocated_bytes"})
+        self.assertEqual(set(artifacts["seed"]), {"sha256"})
+        self.assertEqual(artifacts["host_private"], {})
+        self.assertEqual(set(artifacts["host_public"]), {"sha256"})
+        self.assertEqual(artifacts["client_private"], {})
+        self.assertEqual(set(artifacts["client_public"]), {"sha256"})
+        self.assertEqual(set(artifacts["known_hosts"]), {"sha256"})
+        self.assertEqual(core.validate_mapping(current), current)
+
+        legacy = copy.deepcopy(current)
+        legacy_artifacts = legacy["provisioning"]["artifacts"]
+        legacy_artifacts["disk"].update(device=1, inode=201)
+        for index, key in enumerate(("seed", "host_public", "client_public", "known_hosts"), 1):
+            legacy_artifacts[key].update(device=1, inode=201 + index)
+        legacy_artifacts["host_private"].update(device=1, inode=210)
+        legacy_artifacts["client_private"].update(device=1, inode=211)
+        unchanged = copy.deepcopy(legacy)
+        self.assertEqual(core.validate_mapping(legacy), legacy)
+        self.assertEqual(legacy, unchanged, "legacy pin shapes remain readable without migration")
 
     def test_schema_validation_instance_and_publication_need_no_singleton_provisioner(self):
         mapping = ready_mapping()
@@ -312,6 +333,10 @@ class ProfileMappingTests(unittest.TestCase):
         invalid = copy.deepcopy(mapping)
         invalid["transaction"]["unit_files"]["vm"]["inode"] = 0
         with self.assertRaisesRegex(core.Refused, "remove vm file evidence"):
+            core.validate_mapping(invalid)
+        invalid = copy.deepcopy(mapping)
+        invalid["transaction"]["unit_files"]["vm"] = {"sha256": "e" * 64}
+        with self.assertRaisesRegex(core.Refused, "unsupported field set"):
             core.validate_mapping(invalid)
         unprovisioned = copy.deepcopy(mapping)
         unprovisioned["provisioning"] = None

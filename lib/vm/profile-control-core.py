@@ -84,25 +84,42 @@ def _object(properties: dict, required: tuple[str, ...]) -> dict:
 
 def mapping_schema() -> dict:
     """Return the machine-readable closed mapping schema used by the parser."""
-    artifact_identity = _object({
+    # v2 profile mappings predate reboot-safe artifact pins and contain durable
+    # st_dev/st_ino snapshots. Keep those shapes readable, but new records use
+    # only content/geometry pins; filesystem device numbers are not persistent
+    # identities across host boots.
+    legacy_artifact_identity = _object({
         "device": {"type": "integer", "minimum": 1},
         "inode": {"type": "integer", "minimum": 1},
     }, ("device", "inode"))
-    hashed_artifact = _object({
+    artifact_identity = {"oneOf": [legacy_artifact_identity, _object({}, ())]}
+    legacy_hashed_artifact = _object({
         "device": {"type": "integer", "minimum": 1},
         "inode": {"type": "integer", "minimum": 1},
         "sha256": {"type": "string", "pattern": SHA256},
     }, ("device", "inode", "sha256"))
+    hashed_artifact = {"oneOf": [
+        legacy_hashed_artifact,
+        _object({"sha256": {"type": "string", "pattern": SHA256}}, ("sha256",)),
+    ]}
+    removal_file_identity = legacy_hashed_artifact
     provision = _object({
         "generation": {"type": "string", "pattern": UUID},
         "artifacts": _object({
-            "disk": _object({
-                "device": {"type": "integer", "minimum": 1},
-                "inode": {"type": "integer", "minimum": 1},
-                "virtual_size": {"const": 68719476736},
-                "allocated_bytes": {"type": "integer", "minimum": 1,
-                                    "maximum": 68719476735},
-            }, ("device", "inode", "virtual_size", "allocated_bytes")),
+            "disk": {"oneOf": [
+                _object({
+                    "device": {"type": "integer", "minimum": 1},
+                    "inode": {"type": "integer", "minimum": 1},
+                    "virtual_size": {"const": 68719476736},
+                    "allocated_bytes": {"type": "integer", "minimum": 1,
+                                        "maximum": 68719476735},
+                }, ("device", "inode", "virtual_size", "allocated_bytes")),
+                _object({
+                    "virtual_size": {"const": 68719476736},
+                    "allocated_bytes": {"type": "integer", "minimum": 1,
+                                        "maximum": 68719476735},
+                }, ("virtual_size", "allocated_bytes")),
+            ]},
             "seed": hashed_artifact,
             "host_private": artifact_identity,
             "host_public": hashed_artifact,
@@ -147,9 +164,9 @@ def mapping_schema() -> dict:
                  "generation": {"type": ["string", "null"], "pattern": UUID},
                  "source_state": {"enum": ["ready", "unprovisioned", "empty-install"]},
                  "unit_files": _object({
-                     **{role: {"oneOf": [hashed_artifact, {"type": "null"}]}
+                     **{role: {"oneOf": [removal_file_identity, {"type": "null"}]}
                         for role in ("vm", "proxy", "workspace", "metrics")},
-                     "workspace_dropin": {"oneOf": [hashed_artifact, {"type": "null"}]},
+                     "workspace_dropin": {"oneOf": [removal_file_identity, {"type": "null"}]},
                  }, ("vm", "proxy", "workspace", "metrics", "workspace_dropin"))},
                 ("schema_version", "operation", "transaction_id", "phase", "generation",
                  "source_state", "unit_files")),
@@ -405,10 +422,17 @@ def inspect_profile_overlay_fd(fd: int, *, expected_base: str,
 
 
 def _validate_artifact_identity(value: object, label: str, *, digest: bool) -> None:
-    keys = {"device", "inode", "sha256"} if digest else {"device", "inode"}
-    record = _exact_object(value, keys, label)
-    _integer(record["device"], 1, 2**63 - 1, f"{label} device")
-    _integer(record["inode"], 1, 2**63 - 1, f"{label} inode")
+    if type(value) is not dict:
+        raise Refused(f"{label} must be an object")
+    fields = set(value)
+    legacy_keys = {"device", "inode", *(('sha256',) if digest else ())}
+    current_keys = {"sha256"} if digest else set()
+    if fields not in (legacy_keys, current_keys):
+        raise Refused(f"{label} has an unsupported field set")
+    record = value
+    if fields == legacy_keys:
+        _integer(record["device"], 1, 2**63 - 1, f"{label} device")
+        _integer(record["inode"], 1, 2**63 - 1, f"{label} inode")
     if digest:
         _sha(record["sha256"], 64, f"{label} digest")
 
@@ -556,6 +580,9 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
             }, "remove unit-file evidence")
             for role, identity in unit_files.items():
                 if identity is not None:
+                    if type(identity) is not dict or set(identity) != {
+                            "device", "inode", "sha256"}:
+                        raise Refused(f"remove {role} file evidence has an unsupported field set")
                     _validate_artifact_identity(
                         identity, f"remove {role} file evidence", digest=True)
 
@@ -568,11 +595,15 @@ def validate_mapping(value: object, *, expected_name: str | None = None,
             "disk", "seed", "host_private", "host_public", "client_private",
             "client_public", "known_hosts",
         }, "provisioning artifacts")
-        disk = _exact_object(artifacts["disk"], {
-            "device", "inode", "virtual_size", "allocated_bytes",
-        }, "disk evidence")
-        _integer(disk["device"], 1, 2**63 - 1, "disk device")
-        _integer(disk["inode"], 1, 2**63 - 1, "disk inode")
+        disk_value = artifacts["disk"]
+        if type(disk_value) is not dict or set(disk_value) not in (
+                {"device", "inode", "virtual_size", "allocated_bytes"},
+                {"virtual_size", "allocated_bytes"}):
+            raise Refused("disk evidence has an unsupported field set")
+        disk = disk_value
+        if "device" in disk:
+            _integer(disk["device"], 1, 2**63 - 1, "disk device")
+            _integer(disk["inode"], 1, 2**63 - 1, "disk inode")
         if type(disk["virtual_size"]) is not int or disk["virtual_size"] != 64 * 1024**3:
             raise Refused("profile disk virtual capacity is invalid")
         _integer(disk["allocated_bytes"], 1, 64 * 1024**3 - 1, "disk allocated size")

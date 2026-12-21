@@ -3497,10 +3497,6 @@ server.close()
                 {"waiting_for": "profile workspace service startup", "unit_state": "activating"},
             )
             self.assertEqual(
-                workspace_call[1]["terminal_progress"](0),
-                {"waiting_for": "profile workspace service startup (systemd activating)"},
-            )
-            self.assertEqual(
                 handoff_call[1]["progress"](0),
                 {"waiting_for": "systemd VM start handoff", "unit_state": "activating"},
             )
@@ -3508,11 +3504,8 @@ server.close()
                 readiness_call[1]["progress"](0),
                 {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"},
             )
-            self.assertEqual(
-                readiness_call[1]["terminal_progress"](0),
-                {"waiting_for": "strict guest SSH readiness (systemd activating)",
-                 "typical_duration": "Ariadne observed 145–146s; host varies"},
-            )
+        for _call in progress_calls:
+            self.assertNotIn("terminal_progress", _call[1])
         verify_started.assert_called_once_with(instance, mapping)
 
     def test_profile_up_refuses_changed_derived_instance_before_systemd_start(self):
@@ -3967,16 +3960,14 @@ server.close()
             private.chmod(0o600)
             known_hosts.write_bytes(b"[127.0.0.1]:23456 ssh-ed25519 profile-host-key\n")
             known_hosts.chmod(0o600)
-            private_info = private.stat()
-            known_info = known_hosts.stat()
             mapping = {
                 "owner_uid": owner.pw_uid,
                 "provisioning": {"artifacts": {
-                    "client_private": {"device": private_info.st_dev,
-                                       "inode": private_info.st_ino},
-                    "known_hosts": {"device": known_info.st_dev,
-                                    "inode": known_info.st_ino,
-                                    "sha256": hashlib.sha256(known_hosts.read_bytes()).hexdigest()},
+                    # Legacy host-local numbers may differ after reboot; retain
+                    # only the real known-host content pin.
+                    "client_private": {"device": 1, "inode": 2},
+                    "known_hosts": {
+                        "sha256": hashlib.sha256(known_hosts.read_bytes()).hexdigest()},
                 }},
             }
             instance = SimpleNamespace(
@@ -4044,16 +4035,12 @@ server.close()
             private.chmod(0o600)
             known_hosts.write_bytes(b"[127.0.0.1]:23456 ssh-ed25519 fixture\n")
             known_hosts.chmod(0o600)
-            private_info, known_info = private.stat(), known_hosts.stat()
             mapping = {
                 "owner_uid": owner.pw_uid,
                 "provisioning": {"artifacts": {
-                    "client_private": {"device": private_info.st_dev,
-                                       "inode": private_info.st_ino},
-                    "known_hosts": {"device": known_info.st_dev,
-                                    "inode": known_info.st_ino,
-                                    "sha256": hashlib.sha256(
-                                        known_hosts.read_bytes()).hexdigest()},
+                    "client_private": {"device": 1, "inode": 2},
+                    "known_hosts": {"sha256": hashlib.sha256(
+                        known_hosts.read_bytes()).hexdigest()},
                 }},
             }
             instance = SimpleNamespace(
@@ -6834,8 +6821,7 @@ class ProfileResetTests(unittest.TestCase):
                 content = f"secret-{key}".encode()
                 path.write_bytes(content)
                 path.chmod(0o600)
-                info = path.stat()
-                record = {"device": info.st_dev, "inode": info.st_ino}
+                record = {}
                 if key != "client-private":
                     record["sha256"] = hashlib.sha256(content).hexdigest()
                 specs.append({
@@ -6884,14 +6870,12 @@ class ProfileResetTests(unittest.TestCase):
             staged = stage / "vm" / "seed.iso"
             staged.write_bytes(b"new-seed")
             staged.chmod(0o600)
-            info = staged.stat()
             generation = "22222222-2222-4222-8222-222222222222"
             spec = {
                 "key": "seed", "path": vm_dir / "seed.iso", "uid": uid, "gid": gid,
                 "disk": False,
                 "mode": 0o600,
-                "record": {"device": info.st_dev, "inode": info.st_ino,
-                           "sha256": hashlib.sha256(b"new-seed").hexdigest()},
+                "record": {"sha256": hashlib.sha256(b"new-seed").hexdigest()},
             }
             mapping = {
                 "name": "dev", "state": "installing",
@@ -6931,12 +6915,10 @@ class ProfileResetTests(unittest.TestCase):
             source = source_dir / "seed.iso"
             source.write_bytes(b"approved")
             source.chmod(0o600)
-            info = source.stat()
             spec = {
                 "key": "seed", "path": source, "uid": uid, "gid": gid, "mode": 0o600,
                 "disk": False,
-                "record": {"device": info.st_dev, "inode": info.st_ino,
-                           "sha256": hashlib.sha256(b"approved").hexdigest()},
+                "record": {"sha256": hashlib.sha256(b"approved").hexdigest()},
             }
             mapping = {
                 "name": "dev", "state": "resetting",
@@ -6963,6 +6945,30 @@ class ProfileResetTests(unittest.TestCase):
             self.assertEqual((stage / "seed").read_bytes(), b"unapproved replacement")
 
 
+class ProfileArtifactPinTests(unittest.TestCase):
+    def test_file_records_persist_only_digests_and_keep_transient_path_check(self):
+        uid, gid = os.getuid(), os.getgid()
+        with tempfile.TemporaryDirectory(prefix="profile-artifact-record-") as temporary:
+            path = pathlib.Path(temporary) / "artifact"
+            path.write_bytes(b"pinned content\n")
+            path.chmod(0o600)
+            info = path.stat()
+            digest_record = CONTROL._file_record(
+                path, uid=uid, gid=gid, mode=0o600, digest=True)
+            metadata_record = CONTROL._file_record(
+                path, uid=uid, gid=gid, mode=0o600, digest=False)
+
+            self.assertEqual(digest_record, {
+                "sha256": hashlib.sha256(b"pinned content\n").hexdigest()})
+            self.assertEqual(metadata_record, {})
+            changed_path = SimpleNamespace(st_dev=info.st_dev + 1, st_ino=info.st_ino)
+            with (mock.patch.object(CONTROL.os, "stat", return_value=changed_path),
+                  self.assertRaisesRegex(CONTROL.Refused, "path changed while opening")):
+                CONTROL._require_regular(
+                    path, uid=uid, gid=gid, mode=0o600,
+                    digest=digest_record["sha256"])
+
+
 class ProfileRemovalTests(unittest.TestCase):
     def test_remove_unit_file_identity_is_bound_to_inode_digest_and_expected_bytes(self):
         with tempfile.TemporaryDirectory(prefix="profile-unit-identity-") as temporary:
@@ -6984,15 +6990,25 @@ class ProfileRemovalTests(unittest.TestCase):
                   mock.patch.object(CONTROL, "_require_same_mount"),
                   mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
                 identity = CONTROL._capture_remove_file_identity(unit, expected=expected)
+                self.assertEqual(set(identity), {"device", "inode", "sha256"})
                 self.assertEqual(identity["inode"], unit.stat().st_ino)
                 self.assertEqual(identity["sha256"], hashlib.sha256(expected).hexdigest())
-                CONTROL._remove_unlink_exact(
-                    unit, expected=expected, identity=identity, allow_absent=False)
-            self.assertFalse(unit.exists())
+                replacement = unit.with_name("replacement.service")
+                replacement.write_bytes(expected)
+                replacement.chmod(0o644)
+                replacement.replace(unit)
+                with self.assertRaisesRegex(CONTROL.Refused, "foreign or changed"):
+                    CONTROL._remove_unlink_exact(
+                        unit, expected=expected, identity=identity, allow_absent=False)
+            self.assertTrue(unit.exists())
 
             unit.write_bytes(expected)
             unit.chmod(0o644)
-            wrong_identity = {**identity, "inode": identity["inode"] + 1}
+            wrong_identity = {
+                "device": unit.stat().st_dev,
+                "inode": unit.stat().st_ino + 1,
+                "sha256": hashlib.sha256(expected).hexdigest(),
+            }
             with (mock.patch.object(CONTROL, "_check_protected_ancestry"),
                   mock.patch.object(CONTROL, "_require_same_mount"),
                   mock.patch.object(CONTROL.os, "fstat", side_effect=fixed_root_file)):
@@ -7656,8 +7672,6 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 os.close(disk_fd)
 
             disk_record = {
-                "device": grown_info.st_dev,
-                "inode": grown_info.st_ino,
                 "virtual_size": core.PROFILE_OVERLAY_SIZE,
                 "allocated_bytes": initial_allocation,
             }
@@ -7711,6 +7725,23 @@ class FixedOverlayInspectorTests(unittest.TestCase):
                 metrics_socket=pathlib.Path(
                     "/run/little-mester-vm-profiles/docs/vm/metrics.sock"))
             generated_specs = CONTROL._reset_artifact_specs(mapping, instance)
+            self.assertEqual(set(generated_specs[0]["record"]),
+                             {"virtual_size", "allocated_bytes"})
+            self.assertEqual(generated_specs[1]["record"], artifacts["seed"])
+            stale_legacy_disk = {
+                **generated_specs[0],
+                "record": {**generated_specs[0]["record"],
+                           "device": disk.stat().st_dev + 1,
+                           "inode": disk.stat().st_ino},
+            }
+            CONTROL._verify_reset_artifact(disk, stale_legacy_disk, core)
+            stale_legacy_seed = {
+                **generated_specs[1],
+                "record": {**generated_specs[1]["record"],
+                           "device": artifact_paths["seed"].stat().st_dev + 1,
+                           "inode": artifact_paths["seed"].stat().st_ino},
+            }
+            CONTROL._verify_reset_artifact(artifact_paths["seed"], stale_legacy_seed, core)
             self.assertEqual({spec["key"] for spec in generated_specs},
                              set(CONTROL.PROFILE_RESET_ARTIFACT_MODES))
             self.assertEqual([spec["disk"] for spec in generated_specs],
@@ -7811,10 +7842,10 @@ class FixedOverlayInspectorTests(unittest.TestCase):
             for key, path in artifact_paths.items():
                 self.assertEqual(path.read_bytes(), artifact_contents[key])
 
-            # Re-running the complete verifier accepts legitimate allocation growth
-            # beyond the install-time record while retaining disk identity and bounds.
-            self.assertEqual((grown_info.st_dev, grown_info.st_ino),
-                             (disk_record["device"], disk_record["inode"]))
+            # Re-running the verifier accepts legitimate allocation growth while
+            # validating current descriptor/path identity and the durable geometry.
+            self.assertEqual(set(disk_record), {"virtual_size", "allocated_bytes"})
+            self.assertEqual(disk_record["virtual_size"], core.PROFILE_OVERLAY_SIZE)
 
             for current_allocation in (0, core.PROFILE_OVERLAY_SIZE):
                 refusing_core = SimpleNamespace(
@@ -8633,8 +8664,7 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
             path.write_bytes(payload)
             os.chown(path, uid, gid)
             os.chmod(path, mode)
-            info = path.stat()
-            record = {"device": info.st_dev, "inode": info.st_ino}
+            record = {}
             if digest:
                 record["sha256"] = hashlib.sha256(payload).hexdigest()
             return record
@@ -8647,7 +8677,6 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
         finally:
             os.close(fd)
         disk_record = {
-            "device": info.st_dev, "inode": info.st_ino,
             "virtual_size": self.core.PROFILE_OVERLAY_SIZE,
             "allocated_bytes": info.st_blocks * 512,
         }
@@ -8696,7 +8725,7 @@ class FixedLifecycleFilesystemRecoveryTests(unittest.TestCase):
         self.core.atomic_write_mapping(self.mapping_path, mapping)
         self.instance = instance
         self.mapping = mapping
-        self.disk_identity = (disk_record["device"], disk_record["inode"])
+        self.disk_identity = (info.st_dev, info.st_ino)
         self.account_state = {
             "users": {}, "groups": {}, "active_users": set(), "active_groups": set(),
         }

@@ -7725,6 +7725,8 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             == 64 * 1024**3,
             "named profile did not publish a ready mapping pinned to the exact candidate")
     disk_record = mapping["provisioning"]["artifacts"]["disk"]
+    require("device" not in disk_record and "inode" not in disk_record,
+            "new profile disk evidence must not persist host filesystem identity numbers")
     base_path = instance.base_path
     base_info = SINGLETON_CI.protected_path_lstat(base_path)
     require(base_info is not None and stat.S_ISREG(base_info["mode"])
@@ -7738,11 +7740,9 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
             and overlay_info["gid"] == mapping["accounts"]["vm"]["gid"]
             and stat.S_IMODE(overlay_info["mode"]) == 0o600
             and overlay_info["nlink"] == 1
-            and (overlay_info["device"], overlay_info["inode"])
-            == (disk_record["device"], disk_record["inode"])
             and overlay_info["size"] >= 65536
             and 0 < disk_record["allocated_bytes"] < 64 * 1024**3,
-            "ready profile mapping does not identify its protected sparse overlay")
+            "ready profile mapping does not describe its protected sparse overlay")
     qemu_info_result = run(
         ["/usr/bin/sudo", "-n", "/usr/bin/qemu-img", "info", "--output=json",
          "-f", "qcow2", str(instance.disk)], timeout=30, capture_diagnostics=True)

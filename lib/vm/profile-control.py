@@ -766,8 +766,7 @@ def _mkdir(path: pathlib.Path, *, uid: int = 0, gid: int = 0, mode: int = 0o700)
 
 
 def _require_regular(path: pathlib.Path, *, uid: int, gid: int | None = None,
-                     mode: int, identity: tuple[int, int] | None = None,
-                     digest: str | None = None) -> os.stat_result:
+                     mode: int, digest: str | None = None) -> os.stat_result:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
@@ -776,11 +775,16 @@ def _require_regular(path: pathlib.Path, *, uid: int, gid: int | None = None,
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
                 or (gid is not None and info.st_gid != gid)
-                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
-                or (identity is not None and (info.st_dev, info.st_ino) != identity)):
+                or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1):
             raise Refused(f"profile artifact identity or permissions are unsafe: {path.name}")
         if digest is not None and _sha256_fd(fd) != digest:
             raise Refused(f"profile artifact digest differs from its protected mapping: {path.name}")
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as error:
+            raise Refused(f"profile artifact path changed while opening: {path.name}") from error
+        if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+            raise Refused(f"profile artifact path changed while opening: {path.name}")
         return info
     finally:
         os.close(fd)
@@ -796,13 +800,20 @@ def _sha256_fd(fd: int) -> str:
 
 
 def _file_record(path: pathlib.Path, *, uid: int, gid: int | None,
-                 mode: int, digest: bool) -> dict[str, int | str]:
+                 mode: int, digest: bool) -> dict[str, str]:
+    """Record durable content pins, not reboot-volatile filesystem numbers."""
     info = _require_regular(path, uid=uid, gid=gid, mode=mode)
-    result: dict[str, int | str] = {"device": info.st_dev, "inode": info.st_ino}
+    result: dict[str, str] = {}
     if digest:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise Refused(f"profile artifact changed while recording its pin: {path.name}")
             result["sha256"] = _sha256_fd(fd)
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                raise Refused(f"profile artifact changed while recording its pin: {path.name}")
         finally:
             os.close(fd)
     return result
@@ -4162,8 +4173,7 @@ def _install_profile_new_with_provisioner(
 
     _write_units(instance)
     artifacts = {
-        "disk": {"device": disk_info["device"], "inode": disk_info["inode"],
-                 "virtual_size": disk_info["virtual_size"],
+        "disk": {"virtual_size": disk_info["virtual_size"],
                  "allocated_bytes": disk_info["allocated_bytes"]},
         "seed": _file_record(instance.seed, uid=vm_uid, gid=vm_gid, mode=0o600, digest=True),
         "host_private": _file_record(instance.host_key, uid=vm_uid, gid=vm_gid,
@@ -4223,22 +4233,19 @@ def _verify_owner_ssh_artifacts(mapping: dict, instance) -> None:
     artifacts = mapping["provisioning"]["artifacts"]
     owner_uid = mapping["owner_uid"]
     owner = pwd.getpwuid(owner_uid)
-    _require_regular(instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-                     identity=(artifacts["client_private"]["device"],
-                               artifacts["client_private"]["inode"]))
+    # The owner can already change these private-key bytes. A durable inode pin
+    # only blocks atomic replacement, not in-place edits, and Linux st_dev can
+    # change across a normal reboot. Keep the actual owner/mode/type/link checks.
+    _require_regular(instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600)
     _require_regular(pathlib.Path(str(instance.control_key) + ".pub"), uid=owner_uid,
                      gid=owner.pw_gid, mode=0o644,
-                     identity=(artifacts["client_public"]["device"],
-                               artifacts["client_public"]["inode"]),
                      digest=artifacts["client_public"]["sha256"])
     _require_regular(instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-                     identity=(artifacts["known_hosts"]["device"],
-                               artifacts["known_hosts"]["inode"]),
                      digest=artifacts["known_hosts"]["sha256"])
 
 
 def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode: int,
-                                identity: tuple[int, int], digest: str | None = None) -> bytes:
+                                digest: str | None = None) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
@@ -4247,8 +4254,8 @@ def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
                 or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
-                or (info.st_dev, info.st_ino) != identity or not 1 <= info.st_size <= 65536):
-            raise Refused("profile browser-auth SSH material changed identity or permissions")
+                or not 1 <= info.st_size <= 65536):
+            raise Refused("profile browser-auth SSH material has unsafe metadata")
         payload = bytearray()
         while block := os.read(fd, min(8192, 65537 - len(payload))):
             payload.extend(block)
@@ -4258,6 +4265,12 @@ def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode:
             raise Refused("profile browser-auth SSH material changed while being read")
         if digest is not None and hashlib.sha256(payload).hexdigest() != digest:
             raise Refused("profile browser-auth known-host data differs from its mapping")
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as error:
+            raise Refused("profile browser-auth SSH material changed while being read") from error
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise Refused("profile browser-auth SSH material changed while being read")
         return bytes(payload)
     finally:
         os.close(fd)
@@ -4405,14 +4418,11 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
         run_fd = created[0][1]
         control_fd = created[1][1]
         artifacts = mapping["provisioning"]["artifacts"]
-        private_record = artifacts["client_private"]
         known_record = artifacts["known_hosts"]
         identity = _read_profile_auth_artifact(
-            instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-            identity=(private_record["device"], private_record["inode"]))
+            instance.control_key, uid=owner_uid, gid=owner.pw_gid, mode=0o600)
         known_hosts = _read_profile_auth_artifact(
             instance.known_hosts, uid=owner_uid, gid=owner.pw_gid, mode=0o600,
-            identity=(known_record["device"], known_record["inode"]),
             digest=known_record["sha256"])
         for name, payload in (("identity_file", identity), ("known_hosts", known_hosts)):
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -4727,8 +4737,7 @@ def _profile_readiness_runtime(instance) -> pathlib.Path:
     return instance.qmp_runtime.parent / "readiness"
 
 
-def _read_profile_ssh_artifact(path: pathlib.Path, *, uid: int, gid: int,
-                               expected_identity: tuple[int, int], limit: int,
+def _read_profile_ssh_artifact(path: pathlib.Path, *, uid: int, gid: int, limit: int,
                                expected_digest: str | None = None) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -4738,9 +4747,8 @@ def _read_profile_ssh_artifact(path: pathlib.Path, *, uid: int, gid: int,
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-                or (info.st_dev, info.st_ino) != expected_identity
                 or info.st_size < 0 or info.st_size > limit):
-            raise Refused(f"profile SSH credential identity or size is unsafe: {path.name}")
+            raise Refused(f"profile SSH credential metadata or size is unsafe: {path.name}")
         data = bytearray()
         while block := os.read(fd, min(4096, limit + 1 - len(data))):
             data.extend(block)
@@ -4748,6 +4756,12 @@ def _read_profile_ssh_artifact(path: pathlib.Path, *, uid: int, gid: int,
                 raise Refused(f"profile SSH credential exceeds its fixed bound: {path.name}")
         if expected_digest is not None and hashlib.sha256(data).hexdigest() != expected_digest:
             raise Refused(f"profile SSH credential digest differs from its protected mapping: {path.name}")
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as error:
+            raise Refused(f"profile SSH credential changed while being read: {path.name}") from error
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise Refused(f"profile SSH credential changed while being read: {path.name}")
         return bytes(data)
     finally:
         os.close(fd)
@@ -4782,14 +4796,11 @@ def _prepare_guest_readiness_credentials(instance, mapping: dict) -> None:
     if os.listdir(runtime):
         raise Refused("preserving pre-existing profile readiness credential evidence")
     artifacts = mapping["provisioning"]["artifacts"]
-    client = artifacts["client_private"]
     known_hosts = artifacts["known_hosts"]
     identity_data = _read_profile_ssh_artifact(
-        instance.control_key, uid=owner_uid, gid=owner.pw_gid,
-        expected_identity=(client["device"], client["inode"]), limit=16 * 1024)
+        instance.control_key, uid=owner_uid, gid=owner.pw_gid, limit=16 * 1024)
     known_data = _read_profile_ssh_artifact(
         instance.known_hosts, uid=owner_uid, gid=owner.pw_gid,
-        expected_identity=(known_hosts["device"], known_hosts["inode"]),
         limit=4096, expected_digest=known_hosts["sha256"])
     try:
         _write_readiness_credential(runtime / "identity", identity_data,
@@ -5720,20 +5731,24 @@ def _validate_reset_artifact_spec(spec: dict) -> None:
     if type(record) is not dict:
         raise Refused(f"profile reset artifact record is malformed: {key}")
     if key == "disk":
-        expected_fields = {"device", "inode", "virtual_size", "allocated_bytes"}
+        expected_shapes = (
+            {"virtual_size", "allocated_bytes"},
+            {"device", "inode", "virtual_size", "allocated_bytes"},
+        )
         if ("base_path" not in spec
                 or not isinstance(spec["base_path"], (str, pathlib.Path))
                 or not pathlib.Path(spec["base_path"]).is_absolute()):
             raise Refused("profile reset disk base specification is malformed")
     elif key in PROFILE_RESET_DIGEST_ARTIFACTS:
-        expected_fields = {"device", "inode", "sha256"}
+        expected_shapes = ({"sha256"}, {"device", "inode", "sha256"})
     else:
-        expected_fields = {"device", "inode"}
-    if set(record) != expected_fields:
+        expected_shapes = (set(), {"device", "inode"})
+    if set(record) not in expected_shapes:
         raise Refused(f"profile reset artifact record has an invalid shape: {key}")
-    if (type(record.get("device")) is not int or record["device"] < 0
-            or type(record.get("inode")) is not int or record["inode"] <= 0):
-        raise Refused(f"profile reset artifact identity is malformed: {key}")
+    if "device" in record and (
+            type(record["device"]) is not int or record["device"] < 0
+            or type(record["inode"]) is not int or record["inode"] <= 0):
+        raise Refused(f"profile reset legacy artifact identity is malformed: {key}")
     if key == "disk":
         overlay_size = _core().PROFILE_OVERLAY_SIZE
         if (type(record.get("virtual_size")) is not int
@@ -5801,26 +5816,28 @@ def _verify_reset_artifact(path: pathlib.Path, spec: dict, core) -> os.stat_resu
         record = spec["record"]
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != spec["uid"]
                 or info.st_gid != spec["gid"] or stat.S_IMODE(info.st_mode) != spec["mode"]
-                or info.st_nlink != 1 or (info.st_dev, info.st_ino)
-                != (record["device"], record["inode"])):
-            raise Refused(f"profile reset artifact identity changed: {spec['key']}")
+                or info.st_nlink != 1):
+            raise Refused(f"profile reset artifact metadata is unsafe: {spec['key']}")
         if spec["disk"]:
             try:
                 observed = core.inspect_profile_overlay_fd(
                     fd, expected_base=str(spec["base_path"]),
-                    expected_identity=(record["device"], record["inode"]),
                     expected_uid=spec["uid"])
             except core.Refused as error:
                 raise Refused("profile reset disk overlay is malformed or unsafe") from error
-            # The mapping records allocation at install time; guest writes and
-            # discard can change current allocation without changing disk
-            # identity. Keep the pinned capacity and the launch path's sparse
-            # allocation bounds, rather than requiring allocation equality.
+            # Guest writes/discard change allocation. Preserve capacity and
+            # sparse bounds without a reboot-volatile persistent inode pin.
             if (observed["virtual_size"] != record["virtual_size"]
                     or not 0 < observed["allocated_bytes"] < record["virtual_size"]):
                 raise Refused("profile reset disk geometry/allocation differs from its protected mapping")
         elif "sha256" in record and _sha256_fd(fd) != record["sha256"]:
             raise Refused(f"profile reset artifact digest changed: {spec['key']}")
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as error:
+            raise Refused(f"profile reset artifact changed while being checked: {spec['key']}") from error
+        if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+            raise Refused(f"profile reset artifact path changed: {spec['key']}")
         return info
     finally:
         os.close(fd)
@@ -6355,7 +6372,8 @@ def _capture_remove_file_identity(path: pathlib.Path, *, expected: bytes,
                     or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
                     or bytes(actual) != expected):
                 raise Refused(f"preserving foreign or changed profile-owned file: {path.name}")
-            return {"device": info.st_dev, "inode": info.st_ino, "sha256": digest.hexdigest()}
+            return {"device": info.st_dev, "inode": info.st_ino,
+                    "sha256": digest.hexdigest()}
         finally:
             os.close(fd)
     finally:
@@ -7757,8 +7775,7 @@ def _build_profile_reprovision_stage(core, mapping: dict, instance,
     _fsync_directory(staged_instance.client_state)
     _fsync_directory(stage)
     artifacts = {
-        "disk": {key: disk_info[key] for key in (
-            "device", "inode", "virtual_size", "allocated_bytes")},
+        "disk": {key: disk_info[key] for key in ("virtual_size", "allocated_bytes")},
         "seed": _file_record(staged_instance.seed, uid=vm_user.pw_uid,
                              gid=instance.vm_gid, mode=0o600, digest=True),
         "host_private": _file_record(staged_instance.host_key, uid=vm_user.pw_uid,
@@ -8055,11 +8072,6 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                 return {"waiting_for": "profile workspace service startup",
                         "unit_state": state}
 
-            def workspace_terminal_progress(_elapsed: float) -> dict[str, str]:
-                return {"waiting_for": (
-                    "profile workspace service startup (systemd "
-                    f"{workspace_observation['unit_state']})")}
-
             workspace_command = ["/usr/bin/systemctl", "start", instance.workspace_unit]
             if reporting is None:
                 with _best_effort_timed_stage(timer, None):
@@ -8082,8 +8094,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                         progress_interval=5,
                         elapsed_offset_seconds=max(
                             0.0, time.monotonic() - startup_started),
-                        progress=workspace_progress_check,
-                        terminal_progress=workspace_terminal_progress)
+                        progress=workspace_progress_check)
                     if workspace_result.returncode:
                         raise Refused("named profile workspace service failed to start")
                     _verify_profile_workspace_started(instance, mapping)
@@ -8095,11 +8106,6 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                 state = _profile_start_unit_state(instance.vm_unit)
                 handoff_observation["unit_state"] = state
                 return {"waiting_for": "systemd VM start handoff", "unit_state": state}
-
-            def handoff_terminal_progress(_elapsed: float) -> dict[str, str]:
-                return {"waiting_for": (
-                    "systemd VM start handoff (systemd "
-                    f"{handoff_observation['unit_state']})")}
 
             handoff_command = [
                 "/usr/bin/systemctl", "start", "--no-block", instance.vm_unit]
@@ -8121,8 +8127,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                         operation="profile_vm_start_handoff", progress_interval=5,
                         elapsed_offset_seconds=max(
                             0.0, time.monotonic() - startup_started),
-                        progress=handoff_progress_check,
-                        terminal_progress=handoff_terminal_progress)
+                        progress=handoff_progress_check)
                     if start_request.returncode:
                         raise Refused("named profile VM start request failed")
             print("PROFILE_UP phase=vm_start_handoff status=REQUESTED",
@@ -8160,13 +8165,6 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                 "unit_state": state,
             }
 
-        def terminal_readiness_progress(_elapsed: float) -> dict[str, str]:
-            state = readiness_observation["unit_state"]
-            return {
-                "waiting_for": f"strict guest SSH readiness (systemd {state})",
-                "typical_duration": "Ariadne observed 145–146s; host varies",
-            }
-
         try:
             if reporting is None:
                 result = subprocess.run(
@@ -8183,8 +8181,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     progress_interval=15,
                     elapsed_offset_seconds=max(
                         0.0, time.monotonic() - startup_started),
-                    progress=readiness_check,
-                    terminal_progress=terminal_readiness_progress)
+                    progress=readiness_check)
         except OSError as error:
             _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
             _rollback_failed_profile_start(instance, mapping, error)

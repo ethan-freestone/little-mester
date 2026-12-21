@@ -880,23 +880,31 @@ class SystemdPolicyTests(unittest.TestCase):
                 finally:
                     os.close(disk_fd)
                 profile_disk_inodes.append(disk_info.st_ino)
-                seed_info = seed_path.stat()
-                private_info = host_key.stat()
-                public_info = host_public.stat()
                 artifacts = {
-                    "disk": {"device": disk_info.st_dev, "inode": disk_info.st_ino,
-                             "virtual_size": provision.PROFILE_OVERLAY_SIZE,
+                    "disk": {"virtual_size": provision.PROFILE_OVERLAY_SIZE,
                              # Guest writes may grow the overlay after install;
                              # the stored allocation is not an immutable pin.
                              "allocated_bytes": max(1, disk_info.st_blocks * 256)},
-                    "seed": {"device": seed_info.st_dev, "inode": seed_info.st_ino,
-                             "sha256": hashlib.sha256(seed_path.read_bytes()).hexdigest()},
-                    "host_private": {"device": private_info.st_dev,
-                                     "inode": private_info.st_ino},
-                    "host_public": {"device": public_info.st_dev,
-                                    "inode": public_info.st_ino,
-                                    "sha256": hashlib.sha256(host_public.read_bytes()).hexdigest()},
+                    "seed": {"sha256": hashlib.sha256(seed_path.read_bytes()).hexdigest()},
+                    "host_private": {},
+                    "host_public": {
+                        "sha256": hashlib.sha256(host_public.read_bytes()).hexdigest()},
                 }
+                if name == "profile-b":
+                    # Preserve a legacy schema-2 mapping whose persisted st_dev
+                    # is stale after host reboot. Startup still checks each
+                    # opened FD against its current path and retains real pins.
+                    artifacts["disk"].update(
+                        device=disk_info.st_dev + 1, inode=disk_info.st_ino)
+                    artifacts["seed"].update(
+                        device=seed_path.stat().st_dev + 1,
+                        inode=seed_path.stat().st_ino)
+                    artifacts["host_private"].update(
+                        device=host_key.stat().st_dev + 1,
+                        inode=host_key.stat().st_ino)
+                    artifacts["host_public"].update(
+                        device=host_public.stat().st_dev + 1,
+                        inode=host_public.stat().st_ino)
                 instance = SimpleNamespace(
                     kind="profile", name=f"little-mester-profile-{name}",
                     vm_user=service.pw_name, vm_uid=service.pw_uid, vm_gid=service.pw_gid,
@@ -975,7 +983,7 @@ class SystemdPolicyTests(unittest.TestCase):
             for listener in metrics_sockets:
                 listener.close()
 
-    def test_qemu_asset_open_rejects_wrong_inode_and_symlink(self):
+    def test_qemu_asset_open_rejects_changed_path_identity_and_symlink(self):
         uid, gid = os.geteuid(), os.getegid()
         with tempfile.TemporaryDirectory(prefix="qemu-asset-refusal-") as temporary:
             root = pathlib.Path(temporary)
@@ -983,10 +991,12 @@ class SystemdPolicyTests(unittest.TestCase):
             asset.write_bytes(b"disk")
             asset.chmod(0o600)
             info = asset.stat()
-            with self.assertRaisesRegex(vm.Refused, "pin is unsafe"):
-                vm._open_qemu_asset(
-                    asset, uid=uid, gid=gid, mode=0o600, access=os.O_RDWR,
-                    identity=(info.st_dev, info.st_ino + 1))
+            changed_path_info = SimpleNamespace(
+                st_dev=info.st_dev + 1, st_ino=info.st_ino)
+            with (mock.patch.object(vm.os, "stat", return_value=changed_path_info),
+                  self.assertRaisesRegex(vm.Refused, "metadata, access, or path is unsafe")):
+                vm._open_qemu_asset(asset, uid=uid, gid=gid, mode=0o600,
+                                    access=os.O_RDWR)
             alias = root / "alias.qcow2"
             alias.symlink_to(asset)
             with self.assertRaisesRegex(vm.Refused, "syscall=os.open.*errno=40:ELOOP"):

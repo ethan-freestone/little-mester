@@ -470,8 +470,7 @@ def _qemu_open_failure(path: pathlib.Path, access: int, error: OSError) -> str:
 
 
 def _open_qemu_asset(path: pathlib.Path, *, uid: int, gid: int, mode: int,
-                     access: int, identity: tuple[int, int] | None = None,
-                     require_group_access: bool = False) -> int:
+                     access: int, require_group_access: bool = False) -> int:
     try:
         fd = os.open(path, access | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
@@ -480,14 +479,15 @@ def _open_qemu_asset(path: pathlib.Path, *, uid: int, gid: int, mode: int,
         info = os.fstat(fd)
         access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
         opened_path = os.readlink(f"/proc/self/fd/{fd}")
+        current = os.stat(path, follow_symlinks=False)
         group_access = gid == os.getegid() or gid in os.getgroups()
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != uid or info.st_gid != gid
                 or stat.S_IMODE(info.st_mode) != mode or access_mode != access
                 or opened_path != str(path)
-                or (identity is not None and (info.st_dev, info.st_ino) != identity)
+                or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
                 or (require_group_access and not group_access)):
-            raise Refused(f"QEMU asset identity, access, or pin is unsafe: {path.name}")
+            raise Refused(f"QEMU asset metadata, access, or path is unsafe: {path.name}")
         return fd
     except BaseException:
         os.close(fd)
@@ -528,19 +528,18 @@ def _open_profile_qemu_assets(instance, artifacts: dict,
         seed = artifacts["seed"]
         disk_fd = _open_qemu_asset(
             instance.disk, uid=service.pw_uid, gid=service.pw_gid, mode=0o600,
-            access=os.O_RDWR, identity=(disk["device"], disk["inode"]))
+            access=os.O_RDWR)
         opened.append(disk_fd)
         base_fd = _open_qemu_asset(
             instance.base_path, uid=0, gid=0, mode=0o444, access=os.O_RDONLY)
         opened.append(base_fd)
         seed_fd = _open_qemu_asset(
             instance.seed, uid=service.pw_uid, gid=service.pw_gid, mode=0o600,
-            access=os.O_RDONLY, identity=(seed["device"], seed["inode"]))
+            access=os.O_RDONLY)
         opened.append(seed_fd)
 
         overlay = provision.inspect_profile_overlay_fd(
             disk_fd, expected_base=str(instance.base_path),
-            expected_identity=(disk["device"], disk["inode"]),
             expected_uid=service.pw_uid)
         if (overlay["virtual_size"] != disk["virtual_size"]
                 or not 0 < overlay["allocated_bytes"] < overlay["virtual_size"]):
@@ -556,7 +555,7 @@ def _open_profile_qemu_assets(instance, artifacts: dict,
                 instance.host_key if name == "host_private"
                 else pathlib.Path(str(instance.host_key) + ".pub"),
                 uid=service.pw_uid, gid=service.pw_gid, mode=mode,
-                access=os.O_RDONLY, identity=(record["device"], record["inode"]))
+                access=os.O_RDONLY)
             try:
                 if "sha256" in record and _sha256_open_fd(provision, fd) != record["sha256"]:
                     raise Refused("profile host public key differs from its protected pin")
