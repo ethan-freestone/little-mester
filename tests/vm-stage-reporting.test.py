@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import os
 import pathlib
 import subprocess
 import sys
@@ -190,6 +192,81 @@ class ProcessInputTests(unittest.TestCase):
                     ["/usr/bin/true"], timeout=2, input_data=b"x" * 4097)
 
         popen.assert_not_called()
+
+    def test_interactive_stage_progress_updates_elapsed_and_report_countdown(self):
+        class TerminalBuffer(io.StringIO):
+            def isatty(self):
+                return True
+
+            def fileno(self):
+                return 91
+
+        class RecordingTimer(STAGE_REPORTING.StageTimer):
+            def __init__(self, stream):
+                super().__init__(stream=stream, interactive=True)
+                self.samples = []
+
+            def progress(self, label, *, elapsed_ms, **fields):
+                self.samples.append((elapsed_ms, fields.copy()))
+                super().progress(label, elapsed_ms=elapsed_ms, **fields)
+
+        terminal = TerminalBuffer()
+        timer = RecordingTimer(terminal)
+        with (
+            mock.patch.dict(os.environ, {"TERM": "xterm-256color"}),
+            mock.patch.object(STAGE_REPORTING.os, "get_terminal_size",
+                              return_value=os.terminal_size((140, 24))),
+            mock.patch.object(STAGE_REPORTING, "TERMINAL_PROGRESS_REFRESH_SECONDS", 0.01),
+        ):
+            self.assertTrue(timer.interactive)
+            started = timer.start_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS)
+            result = STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(0.07)"],
+                timeout=2, capture=True, reporter=timer,
+                stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                progress_interval=0.03,
+                terminal_progress=lambda _elapsed: {
+                    "waiting_for": "strict host-key-pinned SSH readiness",
+                    "typical_duration": "2–3 min; host-dependent, not a deadline",
+                },
+            )
+            timer.end_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                            started, "PASS")
+
+        self.assertEqual(result.returncode, 0)
+        self.assertGreaterEqual(len(timer.samples), 3)
+        self.assertEqual(
+            [sample[0] for sample in timer.samples],
+            sorted(sample[0] for sample in timer.samples),
+        )
+        self.assertTrue(all("next_progress_seconds" in fields
+                            for _elapsed, fields in timer.samples))
+        output = terminal.getvalue()
+        self.assertIn("waiting for strict host-key-pinned SSH readiness", output)
+        self.assertIn("typical", output)
+        self.assertIn("progress report in", output)
+        self.assertNotIn("system_vm_stage=", output)
+
+    def test_noninteractive_progress_remains_structured_without_terminal_callback(self):
+        output = io.StringIO()
+        terminal_callback_calls = []
+        timer = STAGE_REPORTING.StageTimer(stream=output)
+        self.assertFalse(timer.interactive)
+        started = timer.start_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS)
+        result = STAGE_REPORTING.run_process(
+            [sys.executable, "-c", "import time; time.sleep(0.06)"],
+            timeout=2, capture=True, reporter=timer,
+            stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+            progress_interval=0.02,
+            terminal_progress=lambda _elapsed: terminal_callback_calls.append(True),
+        )
+        timer.end_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS, started, "PASS")
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(terminal_callback_calls, [])
+        self.assertIn('"event":"PROGRESS","label":"profile_vm_start_readiness"',
+                      output.getvalue())
+        self.assertNotIn("progress report in", output.getvalue())
 
 
 if __name__ == "__main__":

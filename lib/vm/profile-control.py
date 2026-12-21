@@ -352,6 +352,10 @@ class _BestEffortStageProgress:
     def __init__(self, timer):
         self.timer = timer
 
+    @property
+    def interactive(self) -> bool:
+        return bool(getattr(self.timer, "interactive", False))
+
     def progress(self, stage: Stage, *, elapsed_ms: int, **fields) -> None:
         if self.timer is None:
             return
@@ -8076,7 +8080,11 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     output_limit=8192, reporter=_BestEffortStageProgress(timer),
                     stage=Stage.PROFILE_VM_START_READINESS,
                     operation="profile_vm_start_readiness",
-                    progress_interval=15)
+                    progress_interval=15,
+                    terminal_progress=lambda _elapsed: {
+                        "waiting_for": "strict host-key-pinned SSH readiness",
+                        "typical_duration": "2–3m; host varies",
+                    })
         except OSError as error:
             _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
             _rollback_failed_profile_start(instance, mapping, error)

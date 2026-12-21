@@ -3467,6 +3467,11 @@ server.close()
         self.assertEqual(progress_calls[0][1]["progress_interval"], 15)
         self.assertEqual(progress_calls[0][1]["stage"], "vm-start-readiness")
         self.assertEqual(progress_calls[0][1]["operation"], "profile_vm_start_readiness")
+        self.assertEqual(
+            progress_calls[0][1]["terminal_progress"](0),
+            {"waiting_for": "strict host-key-pinned SSH readiness",
+             "typical_duration": "2–3m; host varies"},
+        )
         verify_started.assert_called_once_with(instance, mapping)
 
     def test_profile_up_refuses_changed_derived_instance_before_systemd_start(self):

@@ -111,6 +111,7 @@ _SSH_PUBLIC_KEY = re.compile(
     r"[A-Za-z0-9+/]{32,}={0,2}(?:\s+[^\r\n]+)?"
 )
 _REDACT_LIMIT = 24 * 1024
+TERMINAL_PROGRESS_REFRESH_SECONDS = 1.0
 
 
 def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) -> str:
@@ -153,11 +154,23 @@ def sanitize_output(value: bytes | str | None, *, limit: int = _REDACT_LIMIT) ->
 class StageTimer:
     """Emit bounded, secret-free, flushed stage timing records."""
 
-    def __init__(self, stream=None, *, wall_clock=None, monotonic=None):
+    def __init__(self, stream=None, *, wall_clock=None, monotonic=None,
+                 interactive: bool | None = None):
         self.stream = sys.stdout if stream is None else stream
         self.wall_clock = (wall_clock if wall_clock is not None else
                            lambda: datetime.datetime.now(datetime.timezone.utc))
         self.monotonic = time.monotonic if monotonic is None else monotonic
+        if interactive is not None and type(interactive) is not bool:
+            raise ValueError("interactive stage reporting mode is invalid")
+        if interactive is None:
+            try:
+                interactive = bool(
+                    self.stream is sys.stderr and self.stream.isatty()
+                    and os.environ.get("TERM", "").lower() not in ("", "dumb"))
+            except (AttributeError, OSError, ValueError):
+                interactive = False
+        self.interactive = interactive
+        self._terminal_progress_active = False
 
     @contextlib.contextmanager
     def timed_stage(self, label: Stage):
@@ -204,7 +217,56 @@ class StageTimer:
                 safe_fields[key] = value
             else:
                 raise ValueError("progress fields must be scalar")
+        if self.interactive:
+            self._terminal_progress(label, elapsed_ms, safe_fields)
+            return
         self._emit("PROGRESS", label, self.wall_clock(), **safe_fields)
+
+    @staticmethod
+    def _elapsed_text(elapsed_ms: int) -> str:
+        seconds = elapsed_ms // 1000
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours}h {minutes}m {seconds}s"
+        if minutes:
+            return f"{minutes}m {seconds}s"
+        return f"{seconds}s"
+
+    @staticmethod
+    def _display_stage_name(label: Stage) -> str:
+        return ("VM startup/readiness" if label is Stage.PROFILE_VM_START_READINESS
+                else label.value.replace("_", " "))
+
+    def _terminal_progress(self, label: Stage, elapsed_ms: int,
+                           fields: Mapping[str, object]) -> None:
+        stage_name = self._display_stage_name(label)
+        waiting_for = fields.get("waiting_for")
+        if type(waiting_for) is not str or not waiting_for:
+            waiting_for = "the current readiness check"
+        first_line = f"{stage_name}: waiting for {waiting_for}"
+        second_parts = []
+        typical = fields.get("typical_duration")
+        if type(typical) is str and typical:
+            second_parts.append(f"typical {typical}")
+        second_parts.append(f"elapsed {self._elapsed_text(elapsed_ms)}")
+        next_progress = fields.get("next_progress_seconds")
+        if type(next_progress) is int and next_progress >= 0:
+            second_parts.append(f"next progress report in {next_progress}s")
+        try:
+            width = os.get_terminal_size(self.stream.fileno()).columns
+        except (AttributeError, OSError, ValueError):
+            width = 120
+        max_chars = max(40, min(width - 1, 160))
+        second_line = " | ".join(second_parts)
+        if len(first_line) > max_chars:
+            first_line = first_line[:max_chars - 1] + "…"
+        if len(second_line) > max_chars:
+            second_line = second_line[:max_chars - 1] + "…"
+        prefix = "\x1b[1A\r\x1b[2K" if self._terminal_progress_active else "\r\x1b[2K"
+        self.stream.write(prefix + first_line + "\n\x1b[2K" + second_line)
+        self.stream.flush()
+        self._terminal_progress_active = True
 
     @staticmethod
     def _require_label(label: Stage) -> None:
@@ -214,6 +276,21 @@ class StageTimer:
     def _emit(self, event: str, label: Stage, timestamp: datetime.datetime, **extra) -> None:
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("stage clock must return a timezone-aware timestamp")
+        if self.interactive:
+            if event == "START":
+                text = f"{self._display_stage_name(label)}: started"
+            else:
+                if self._terminal_progress_active:
+                    self.stream.write("\x1b[1A\r\x1b[2K\n\r\x1b[2K\n")
+                    self._terminal_progress_active = False
+                elapsed_ms = extra.get("elapsed_ms")
+                elapsed = (self._elapsed_text(elapsed_ms)
+                           if type(elapsed_ms) is int and elapsed_ms >= 0 else "unknown time")
+                text = (f"{self._display_stage_name(label)}: "
+                        f"{str(extra.get('outcome', 'finished')).lower()} after {elapsed}")
+            self.stream.write(text + "\n")
+            self.stream.flush()
+            return
         timestamp = timestamp.astimezone(datetime.timezone.utc)
         record = {"event": event, "label": label.value,
                   "timestamp": timestamp.isoformat().replace("+00:00", "Z"), **extra}
@@ -375,10 +452,11 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 reporter: StageTimer | None = None, stage: Stage | None = None,
                 operation: str | None = None, progress_interval: float = 0,
                 kill_after: float = 0, new_session: bool = True,
-                preserve_stdout: bool = False,
-                preserve_capture_prefix: bool = False,
-                progress: Callable[[float], Mapping[str, object] | None] | None = None
-                ) -> subprocess.CompletedProcess:
+                 preserve_stdout: bool = False,
+                 preserve_capture_prefix: bool = False,
+                 progress: Callable[[float], Mapping[str, object] | None] | None = None,
+                 terminal_progress: Callable[[float], Mapping[str, object] | None] | None = None,
+                 ) -> subprocess.CompletedProcess:
     """Run a child with live, redacted output and bounded capture when requested."""
     if (not isinstance(argv, list) or not argv or any(type(arg) is not str for arg in argv)
             or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
@@ -391,6 +469,8 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or progress_interval < 0 or progress_interval > 3600
             or type(preserve_stdout) is not bool
             or type(preserve_capture_prefix) is not bool
+            or (progress is not None and not callable(progress))
+            or (terminal_progress is not None and not callable(terminal_progress))
             or (input_data is not None
                 and (type(input_data) is not bytes or len(input_data) > 4096))
             or (preserve_stdout and (merge_stderr or not stream))):
@@ -399,6 +479,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
         raise ValueError("stage reference is not registered")
     if progress_interval and (reporter is None or stage is None):
         raise ValueError("progress requires a shared reporter and allowlisted stage")
+    if terminal_progress is not None and (
+            reporter is None or stage is None or progress_interval <= 0 or progress is not None):
+        raise ValueError("terminal progress requires a reporter, stage, interval, and no structured callback")
     out_target = (sys.stdout.buffer if preserve_stdout and stdout_stream is None
                   else sys.stdout if stdout_stream is None else stdout_stream)
     err_target = sys.stderr if stderr_stream is None else stderr_stream
@@ -407,6 +490,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
         # child output when the caller has not requested capture.
         stream = True
     started = time.monotonic()
+    interactive_progress = bool(
+        terminal_progress is not None and getattr(reporter, "interactive", False))
+    next_terminal_refresh = started if interactive_progress else None
     saved_handlers = {}
 
     def restore_signal_handlers() -> None:
@@ -542,6 +628,8 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 wait_for = min(wait_for, max(0, kill_deadline - now))
             if next_progress is not None:
                 wait_for = min(wait_for, max(0, next_progress - now))
+            if next_terminal_refresh is not None:
+                wait_for = min(wait_for, max(0, next_terminal_refresh - now))
             events = selector.select(wait_for) if selector.get_map() else ()
             for key, _mask in events:
                 try:
@@ -579,8 +667,21 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                             target.write("[streamed output truncated at fixed bound]\n")
                         target.flush()
             now = time.monotonic()
-            if (next_progress is not None and now >= next_progress
-                    and process.poll() is None):
+            if (interactive_progress and next_progress is not None
+                    and now >= next_progress):
+                # This is a progress-report cadence, not the guest's SSH retry
+                # cadence. The interactive display counts down to this report.
+                next_progress = now + progress_interval
+            if (interactive_progress and next_terminal_refresh is not None
+                    and now >= next_terminal_refresh and process.poll() is None):
+                elapsed = max(0, round((now - started) * 1000))
+                fields = dict(terminal_progress(now - started) or {})
+                fields["next_progress_seconds"] = max(
+                    0, math.ceil((next_progress - now) if next_progress is not None else 0))
+                reporter.progress(stage, elapsed_ms=elapsed, **fields)
+                next_terminal_refresh = now + TERMINAL_PROGRESS_REFRESH_SECONDS
+            elif (not interactive_progress and next_progress is not None
+                    and now >= next_progress and process.poll() is None):
                 elapsed = max(0, round((now - started) * 1000))
                 fields: dict[str, object] = {"operation": operation or "subprocess"}
                 if progress is not None:
