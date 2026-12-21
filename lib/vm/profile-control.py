@@ -4898,6 +4898,53 @@ def _inherited_interactive_terminal_fd() -> int:
     return 0
 
 
+def _profile_runtime_artifacts(instance, artifacts: dict) -> dict:
+    """Add transient live identities for compatibility with pinned launchers.
+
+    Older immutable profile runtimes require device/inode fields when opening
+    QEMU assets. Derive those values for this launch only; never write them
+    back to the protected mapping.
+    """
+    paths = {
+        "disk": instance.disk,
+        "seed": instance.seed,
+        "host_private": instance.host_key,
+        "host_public": pathlib.Path(str(instance.host_key) + ".pub"),
+        "client_private": instance.control_key,
+        "client_public": pathlib.Path(str(instance.control_key) + ".pub"),
+        "known_hosts": instance.known_hosts,
+    }
+    if type(artifacts) is not dict or set(artifacts) != set(paths):
+        raise Refused("profile provisioning artifact inventory is malformed")
+    result = {}
+    for name, path in paths.items():
+        record = artifacts[name]
+        if type(record) is not dict:
+            raise Refused(f"profile artifact record is malformed: {name}")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            raise Refused(f"profile artifact is unavailable for launch: {name}") from error
+        try:
+            info = os.fstat(fd)
+            current = os.stat(path, follow_symlinks=False)
+            opened_path = os.readlink(f"/proc/self/fd/{fd}")
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
+                    or opened_path != str(path)):
+                raise Refused(f"profile artifact path changed while preparing launch: {name}")
+            result[name] = {
+                **record,
+                "device": info.st_dev,
+                "inode": info.st_ino,
+            }
+        except OSError as error:
+            raise Refused(f"profile artifact path changed while preparing launch: {name}") from error
+        finally:
+            os.close(fd)
+    return result
+
+
 def _service_qemu(name: str) -> None:
     if os.geteuid() != 0:
         raise Refused("profile QEMU service entrypoint must be invoked by its fixed systemd unit")
@@ -4926,6 +4973,8 @@ def _service_qemu(name: str) -> None:
             _verify_workspace_dropin(instance, _expected_workspace_dropin(instance))
             _ensure_runtime_dirs(instance)
             lifecycle = _system_vm(instance)
+            runtime_artifacts = _profile_runtime_artifacts(
+                instance, mapping["provisioning"]["artifacts"])
             # The verified provisioner module is in sys.modules under this
             # SHA-specific name before system-vm drops to the VM identity.
             # Keep both shared SHA leases open through descriptor validation.
@@ -4938,7 +4987,7 @@ def _service_qemu(name: str) -> None:
                 os.umask(0o077)
                 lifecycle.exec_qemu(
                     instance, lock_fd=code_lock_fd,
-                    profile_artifacts=mapping["provisioning"]["artifacts"])
+                    profile_artifacts=runtime_artifacts)
             except lifecycle.Refused as error:
                 raise Refused(str(error)) from error
     except BaseException:

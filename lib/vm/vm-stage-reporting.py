@@ -176,6 +176,7 @@ class StageTimer:
         self._terminal_spinner_index = 0
         self._terminal_states: dict[tuple[Stage, str], object] = {}
         self._terminal_elapsed_ms: dict[Stage, int] = {}
+        self._terminal_progress_times: dict[Stage, float] = {}
 
     @contextlib.contextmanager
     def timed_stage(self, label: Stage):
@@ -194,6 +195,7 @@ class StageTimer:
     def start_stage(self, label: Stage) -> float:
         self._require_label(label)
         self._terminal_elapsed_ms.pop(label, None)
+        self._terminal_progress_times.pop(label, None)
         for state_key in tuple(self._terminal_states):
             if state_key[0] is label:
                 del self._terminal_states[state_key]
@@ -205,9 +207,14 @@ class StageTimer:
         self._require_label(label)
         if outcome not in ("PASS", "FAIL"):
             raise ValueError("stage outcome is not allowlisted")
-        elapsed_ms = max(0, round((self.monotonic() - started) * 1000))
+        now = self.monotonic()
+        elapsed_ms = max(0, round((now - started) * 1000))
         if self.interactive:
-            elapsed_ms = max(elapsed_ms, self._terminal_elapsed_ms.pop(label, 0))
+            sampled_elapsed = self._terminal_elapsed_ms.pop(label, 0)
+            sampled_at = self._terminal_progress_times.pop(label, None)
+            if sampled_at is not None:
+                sampled_elapsed += max(0, round((now - sampled_at) * 1000))
+            elapsed_ms = max(elapsed_ms, sampled_elapsed)
         self._emit("END", label, self.wall_clock(), elapsed_ms=elapsed_ms, outcome=outcome)
 
     def progress(self, label: Stage, *, elapsed_ms: int, **fields: object) -> None:
@@ -232,6 +239,7 @@ class StageTimer:
             reported_elapsed = safe_fields.get("startup_elapsed_ms", elapsed_ms)
             if type(reported_elapsed) is int and reported_elapsed >= 0:
                 self._terminal_elapsed_ms[label] = reported_elapsed
+                self._terminal_progress_times[label] = self.monotonic()
             self._terminal_progress(label, elapsed_ms, safe_fields)
             return
         self._emit("PROGRESS", label, self.wall_clock(), **safe_fields)

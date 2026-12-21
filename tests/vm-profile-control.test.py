@@ -4472,6 +4472,8 @@ server.close()
                 os.fstat(fd)
 
     def test_qemu_service_translates_shared_lifecycle_refusal_and_closes_lock(self):
+        observed = {}
+
         class LifecycleRefused(RuntimeError):
             pass
 
@@ -4481,12 +4483,14 @@ server.close()
             @staticmethod
             def exec_qemu(instance, *, lock_fd, profile_artifacts):
                 umask.assert_called_once_with(0o077)
+                observed["artifacts"] = profile_artifacts
                 raise LifecycleRefused("profile QEMU assets are inaccessible")
 
         lock_fd = os.open(os.devnull, os.O_RDONLY)
         sha_lock_fd = os.open(os.devnull, os.O_RDONLY)
         maintenance_fd = os.open(os.devnull, os.O_RDONLY)
         runtime_sha = "a" * 40
+        runtime_artifacts = {"disk": {"device": 10, "inode": 20}}
         mapping = {"workspace": {"path": "/tmp/workspace"},
                    "runtime": {"sha": runtime_sha, "manifest_sha256": "b" * 64},
                    "base": {"source_sha256": CONTROL._core().APPROVED_BASE_IMAGE_SHA256},
@@ -4516,6 +4520,8 @@ server.close()
               mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
               mock.patch.object(CONTROL, "_verify_workspace_dropin"),
               mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
+              mock.patch.object(CONTROL, "_profile_runtime_artifacts",
+                                return_value=runtime_artifacts) as add_runtime_ids,
               mock.patch.object(CONTROL, "_provision", side_effect=verified_provisioner) as provision_context,
               mock.patch.object(CONTROL, "_system_vm", return_value=Lifecycle),
               mock.patch.object(CONTROL.os, "umask") as umask,
@@ -4526,6 +4532,8 @@ server.close()
         provision_context.assert_called_once_with(
             instance, expected_manifest_sha256="b" * 64,
             base_sha256=CONTROL._core().APPROVED_BASE_IMAGE_SHA256)
+        add_runtime_ids.assert_called_once_with(instance, mapping["provisioning"]["artifacts"])
+        self.assertIs(observed["artifacts"], runtime_artifacts)
         for fd in (lock_fd, sha_lock_fd, maintenance_fd):
             with self.assertRaises(OSError):
                 os.fstat(fd)
@@ -6967,6 +6975,71 @@ class ProfileArtifactPinTests(unittest.TestCase):
                 CONTROL._require_regular(
                     path, uid=uid, gid=gid, mode=0o600,
                     digest=digest_record["sha256"])
+
+    def test_runtime_artifact_ids_are_derived_for_each_launch_without_mapping_mutation(self):
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-artifacts-") as temporary:
+            root = pathlib.Path(temporary)
+            paths = {
+                "disk": root / "disk.qcow2",
+                "seed": root / "seed.iso",
+                "host_private": root / "host_key",
+                "host_public": root / "host_key.pub",
+                "client_private": root / "client_key",
+                "client_public": root / "client_key.pub",
+                "known_hosts": root / "known_hosts",
+            }
+            for path in paths.values():
+                path.write_bytes(b"artifact fixture\n")
+            instance = SimpleNamespace(
+                disk=paths["disk"], seed=paths["seed"], host_key=paths["host_private"],
+                control_key=paths["client_private"], known_hosts=paths["known_hosts"])
+            stale_device = paths["seed"].stat().st_dev + 1
+            artifacts = {
+                "disk": {"virtual_size": CONTROL._core().PROFILE_OVERLAY_SIZE,
+                         "allocated_bytes": 4096},
+                "seed": {"sha256": "a" * 64, "device": stale_device,
+                         "inode": paths["seed"].stat().st_ino},
+                "host_private": {},
+                "host_public": {"sha256": "b" * 64},
+                "client_private": {},
+                "client_public": {"sha256": "c" * 64},
+                "known_hosts": {"sha256": "d" * 64},
+            }
+            original = copy.deepcopy(artifacts)
+
+            runtime_artifacts = CONTROL._profile_runtime_artifacts(instance, artifacts)
+
+            self.assertEqual(artifacts, original, "ephemeral launch fields must not persist")
+            for key, path in paths.items():
+                info = path.stat()
+                self.assertEqual(
+                    (runtime_artifacts[key]["device"], runtime_artifacts[key]["inode"]),
+                    (info.st_dev, info.st_ino))
+            self.assertNotEqual(runtime_artifacts["seed"]["device"], stale_device)
+
+    def test_runtime_artifact_identity_refuses_path_replacement(self):
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-artifact-race-") as temporary:
+            root = pathlib.Path(temporary)
+            paths = {
+                "disk": root / "disk.qcow2",
+                "seed": root / "seed.iso",
+                "host_private": root / "host_key",
+                "host_public": root / "host_key.pub",
+                "client_private": root / "client_key",
+                "client_public": root / "client_key.pub",
+                "known_hosts": root / "known_hosts",
+            }
+            for path in paths.values():
+                path.write_bytes(b"artifact fixture\n")
+            instance = SimpleNamespace(
+                disk=paths["disk"], seed=paths["seed"], host_key=paths["host_private"],
+                control_key=paths["client_private"], known_hosts=paths["known_hosts"])
+            artifacts = {key: {} for key in paths}
+            info = paths["disk"].stat()
+            replaced_path = SimpleNamespace(st_dev=info.st_dev + 1, st_ino=info.st_ino)
+            with (mock.patch.object(CONTROL.os, "stat", return_value=replaced_path),
+                  self.assertRaisesRegex(CONTROL.Refused, "path changed while preparing launch")):
+                CONTROL._profile_runtime_artifacts(instance, artifacts)
 
 
 class ProfileRemovalTests(unittest.TestCase):

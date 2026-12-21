@@ -185,6 +185,12 @@ This is distinct from retaining an inode snapshot across reboot: the live check
 still closes the path-replacement race while durable checks use stable content
 or geometry.
 
+For compatibility with older immutable runtimes that still require filesystem
+identity fields at the QEMU launch boundary, the fixed profile-control helper
+derives each current artifact's device/inode into a transient in-memory launch
+record. It verifies no-follow FD/path identity before handoff and never writes
+those live values back to the protected mapping.
+
 This correction remains limited to named-profile artifacts and workspace
 assignments. The fixed singleton workspace and its lifecycle identity checks
 retain their existing host-local format; no singleton behavior is migrated or

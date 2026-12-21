@@ -376,6 +376,28 @@ class ProcessInputTests(unittest.TestCase):
         self.assertIn("\x1b[", terminal.getvalue())
         self.assertIn("pass after 2m 30s", terminal.getvalue())
 
+    def test_final_elapsed_advances_from_the_last_cumulative_progress_sample(self):
+        class Clock:
+            now = 0.0
+
+            def __call__(self):
+                return self.now
+
+        clock = Clock()
+        terminal = io.StringIO()
+        timer = STAGE_REPORTING.StageTimer(
+            stream=terminal, monotonic=clock, interactive=True)
+        label = STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS
+        started = timer.start_stage(label)
+        clock.now = 20.0
+        timer.progress(
+            label, elapsed_ms=20_000, startup_elapsed_ms=145_000,
+            waiting_for="strict guest SSH readiness", unit_state="activating")
+        clock.now = 30.0
+        timer.end_stage(label, started, "PASS")
+
+        self.assertIn("pass after 2m 35s", terminal.getvalue())
+
     def test_interrupted_terminal_progress_clears_spinner_and_reports_failure(self):
         class TerminalBuffer(io.StringIO):
             def fileno(self):
