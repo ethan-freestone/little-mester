@@ -727,6 +727,8 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 fields: dict[str, object] = {"operation": operation or "subprocess"}
                 if progress is not None:
                     fields.update(progress(elapsed_seconds) or {})
+                now = time.monotonic()
+                elapsed_seconds = max(0.0, now - started)
                 if elapsed_offset_seconds:
                     fields["startup_elapsed_ms"] = max(
                         0, round((elapsed_offset_seconds + elapsed_seconds) * 1000))
@@ -742,13 +744,16 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 next_progress = now + progress_interval
             if (interactive_progress and next_terminal_refresh is not None
                     and now >= next_terminal_refresh and process.poll() is None):
-                elapsed = max(0, round((now - started) * 1000))
-                total_elapsed = elapsed_offset_seconds + max(0.0, now - started)
+                elapsed_seconds = max(0.0, now - started)
                 fields = {"operation": operation or "subprocess"}
                 if progress is not None:
-                    fields.update(progress(max(0.0, now - started)) or {})
+                    fields.update(progress(elapsed_seconds) or {})
+                now = time.monotonic()
+                elapsed_seconds = max(0.0, now - started)
+                elapsed = max(0, round(elapsed_seconds * 1000))
                 if elapsed_offset_seconds:
-                    fields["startup_elapsed_ms"] = max(0, round(total_elapsed * 1000))
+                    fields["startup_elapsed_ms"] = max(
+                        0, round((elapsed_offset_seconds + elapsed_seconds) * 1000))
                 reporter.progress(stage, elapsed_ms=elapsed, **fields)
                 next_terminal_refresh = now + TERMINAL_PROGRESS_REFRESH_SECONDS
         try:

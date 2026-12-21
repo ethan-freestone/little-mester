@@ -6992,7 +6992,8 @@ class ProfileArtifactPinTests(unittest.TestCase):
                 path.write_bytes(b"artifact fixture\n")
             instance = SimpleNamespace(
                 disk=paths["disk"], seed=paths["seed"], host_key=paths["host_private"],
-                control_key=paths["client_private"], known_hosts=paths["known_hosts"])
+                control_key=paths["client_private"], known_hosts=paths["known_hosts"],
+                vm_uid=12001, vm_gid=12002)
             stale_device = paths["seed"].stat().st_dev + 1
             artifacts = {
                 "disk": {"virtual_size": CONTROL._core().PROFILE_OVERLAY_SIZE,
@@ -7007,15 +7008,25 @@ class ProfileArtifactPinTests(unittest.TestCase):
             }
             original = copy.deepcopy(artifacts)
 
-            runtime_artifacts = CONTROL._profile_runtime_artifacts(instance, artifacts)
+            original_gid = os.getegid()
+            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                  mock.patch.object(CONTROL.os, "getegid", return_value=original_gid),
+                  mock.patch.object(CONTROL.os, "seteuid") as seteuid,
+                  mock.patch.object(CONTROL.os, "setegid") as setegid):
+                runtime_artifacts = CONTROL._profile_runtime_artifacts(instance, artifacts)
 
             self.assertEqual(artifacts, original, "ephemeral launch fields must not persist")
-            for key, path in paths.items():
+            for key in ("disk", "seed", "host_private", "host_public"):
+                path = paths[key]
                 info = path.stat()
                 self.assertEqual(
                     (runtime_artifacts[key]["device"], runtime_artifacts[key]["inode"]),
                     (info.st_dev, info.st_ino))
             self.assertNotEqual(runtime_artifacts["seed"]["device"], stale_device)
+            self.assertNotIn("device", runtime_artifacts["client_private"])
+            self.assertNotIn("inode", runtime_artifacts["client_public"])
+            seteuid.assert_has_calls([mock.call(12001), mock.call(0)])
+            setegid.assert_has_calls([mock.call(12002), mock.call(original_gid)])
 
     def test_runtime_artifact_identity_refuses_path_replacement(self):
         with tempfile.TemporaryDirectory(prefix="profile-runtime-artifact-race-") as temporary:
@@ -7033,11 +7044,17 @@ class ProfileArtifactPinTests(unittest.TestCase):
                 path.write_bytes(b"artifact fixture\n")
             instance = SimpleNamespace(
                 disk=paths["disk"], seed=paths["seed"], host_key=paths["host_private"],
-                control_key=paths["client_private"], known_hosts=paths["known_hosts"])
+                control_key=paths["client_private"], known_hosts=paths["known_hosts"],
+                vm_uid=12001, vm_gid=12002)
             artifacts = {key: {} for key in paths}
             info = paths["disk"].stat()
             replaced_path = SimpleNamespace(st_dev=info.st_dev + 1, st_ino=info.st_ino)
-            with (mock.patch.object(CONTROL.os, "stat", return_value=replaced_path),
+            original_gid = os.getegid()
+            with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+                  mock.patch.object(CONTROL.os, "getegid", return_value=original_gid),
+                  mock.patch.object(CONTROL.os, "seteuid"),
+                  mock.patch.object(CONTROL.os, "setegid"),
+                  mock.patch.object(CONTROL.os, "stat", return_value=replaced_path),
                   self.assertRaisesRegex(CONTROL.Refused, "path changed while preparing launch")):
                 CONTROL._profile_runtime_artifacts(instance, artifacts)
 

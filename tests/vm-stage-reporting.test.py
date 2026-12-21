@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -397,6 +398,40 @@ class ProcessInputTests(unittest.TestCase):
         timer.end_stage(label, started, "PASS")
 
         self.assertIn("pass after 2m 35s", terminal.getvalue())
+
+    def test_cumulative_elapsed_includes_time_spent_in_state_probe_callback(self):
+        class TerminalBuffer(io.StringIO):
+            def fileno(self):
+                return 91
+
+        terminal = TerminalBuffer()
+        timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
+        label = STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS
+        started = timer.start_stage(label)
+        probes = []
+
+        def slow_probe(elapsed):
+            probes.append(elapsed)
+            time.sleep(1.05)
+            return {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"}
+
+        with (
+            mock.patch.object(
+                STAGE_REPORTING.os, "get_terminal_size",
+                return_value=os.terminal_size((80, 24))),
+            mock.patch.object(
+                STAGE_REPORTING, "TERMINAL_PROGRESS_REFRESH_SECONDS", 0.01),
+        ):
+            result = STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(0.1)"],
+                timeout=3, capture=True, reporter=timer, stage=label,
+                progress_interval=0.01, elapsed_offset_seconds=100,
+                progress=slow_probe)
+        timer.end_stage(label, started, "PASS")
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(probes), 1)
+        self.assertIn("pass after 1m 41s", terminal.getvalue())
 
     def test_interrupted_terminal_progress_clears_spinner_and_reports_failure(self):
         class TerminalBuffer(io.StringIO):

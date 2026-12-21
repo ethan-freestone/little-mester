@@ -4902,46 +4902,63 @@ def _profile_runtime_artifacts(instance, artifacts: dict) -> dict:
     """Add transient live identities for compatibility with pinned launchers.
 
     Older immutable profile runtimes require device/inode fields when opening
-    QEMU assets. Derive those values for this launch only; never write them
-    back to the protected mapping.
+    QEMU assets. Derive those values as the VM service user for this launch
+    only; never write them back to the protected mapping. Owner-private browser
+    authentication files are not QEMU assets and are not opened here.
     """
     paths = {
         "disk": instance.disk,
         "seed": instance.seed,
         "host_private": instance.host_key,
         "host_public": pathlib.Path(str(instance.host_key) + ".pub"),
-        "client_private": instance.control_key,
-        "client_public": pathlib.Path(str(instance.control_key) + ".pub"),
-        "known_hosts": instance.known_hosts,
     }
-    if type(artifacts) is not dict or set(artifacts) != set(paths):
+    expected_artifacts = {
+        "disk", "seed", "host_private", "host_public",
+        "client_private", "client_public", "known_hosts",
+    }
+    if type(artifacts) is not dict or set(artifacts) != expected_artifacts:
         raise Refused("profile provisioning artifact inventory is malformed")
     result = {}
-    for name, path in paths.items():
-        record = artifacts[name]
+    for name, record in artifacts.items():
         if type(record) is not dict:
             raise Refused(f"profile artifact record is malformed: {name}")
+        result[name] = dict(record)
+
+    service_uid = instance.vm_uid
+    service_gid = instance.vm_gid
+    if (type(service_uid) is not int or service_uid <= 0
+            or type(service_gid) is not int or service_gid < 0 or os.geteuid() != 0):
+        raise Refused("profile QEMU service identity is invalid for launch preparation")
+    original_euid = os.geteuid()
+    original_egid = os.getegid()
+    try:
+        os.setegid(service_gid)
+        os.seteuid(service_uid)
+        for name, path in paths.items():
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError as error:
+                raise Refused(f"profile artifact is unavailable for launch: {name}") from error
+            try:
+                info = os.fstat(fd)
+                current = os.stat(path, follow_symlinks=False)
+                opened_path = os.readlink(f"/proc/self/fd/{fd}")
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
+                        or opened_path != str(path)):
+                    raise Refused(
+                        f"profile artifact path changed while preparing launch: {name}")
+                result[name].update(device=info.st_dev, inode=info.st_ino)
+            except OSError as error:
+                raise Refused(
+                    f"profile artifact path changed while preparing launch: {name}") from error
+            finally:
+                os.close(fd)
+    finally:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as error:
-            raise Refused(f"profile artifact is unavailable for launch: {name}") from error
-        try:
-            info = os.fstat(fd)
-            current = os.stat(path, follow_symlinks=False)
-            opened_path = os.readlink(f"/proc/self/fd/{fd}")
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
-                    or opened_path != str(path)):
-                raise Refused(f"profile artifact path changed while preparing launch: {name}")
-            result[name] = {
-                **record,
-                "device": info.st_dev,
-                "inode": info.st_ino,
-            }
-        except OSError as error:
-            raise Refused(f"profile artifact path changed while preparing launch: {name}") from error
+            os.seteuid(original_euid)
         finally:
-            os.close(fd)
+            os.setegid(original_egid)
     return result
 
 
