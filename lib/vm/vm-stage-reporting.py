@@ -257,8 +257,17 @@ class StageTimer:
             width = os.get_terminal_size(self.stream.fileno()).columns
         except (AttributeError, OSError, ValueError):
             width = 120
-        max_chars = max(40, min(width - 1, 160))
+        max_chars = max(1, min(width - 1, 160))
         second_line = " | ".join(second_parts)
+        if max_chars < 40:
+            # Keep both cursor-managed rows to one physical terminal row. On a
+            # narrow terminal, compact the estimate away before elapsed time
+            # or the progress-report countdown can be lost to wrapping.
+            if label is Stage.PROFILE_VM_START_READINESS:
+                first_line = "VM startup: SSH readiness"
+            elapsed = self._elapsed_text(elapsed_ms).replace(" ", "")
+            if type(next_progress) is int and next_progress >= 0:
+                second_line = f"{elapsed}; progress in {next_progress}s"
         if len(first_line) > max_chars:
             first_line = first_line[:max_chars - 1] + "…"
         if len(second_line) > max_chars:

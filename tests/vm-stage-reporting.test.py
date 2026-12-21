@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -267,6 +268,29 @@ class ProcessInputTests(unittest.TestCase):
         self.assertIn('"event":"PROGRESS","label":"profile_vm_start_readiness"',
                       output.getvalue())
         self.assertNotIn("progress report in", output.getvalue())
+
+    def test_narrow_terminal_progress_does_not_wrap_or_hide_countdown(self):
+        class TerminalBuffer(io.StringIO):
+            def fileno(self):
+                return 91
+
+        terminal = TerminalBuffer()
+        timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
+        with mock.patch.object(STAGE_REPORTING.os, "get_terminal_size",
+                               return_value=os.terminal_size((24, 24))):
+            timer.progress(
+                STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                elapsed_ms=84_000,
+                waiting_for="strict host-key-pinned SSH readiness",
+                typical_duration="2–3m; host varies",
+                next_progress_seconds=5,
+            )
+
+        rendered = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", terminal.getvalue())
+        rows = [row for row in re.split(r"[\r\n]+", rendered) if row]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(len(row) <= 23 for row in rows))
+        self.assertIn("progress in 5s", rendered)
 
 
 if __name__ == "__main__":
