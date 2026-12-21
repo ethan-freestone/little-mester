@@ -354,7 +354,7 @@ def _require_protected_paths_present(paths, reason: str) -> None:
 
 def protected_file_bytes(path: pathlib.Path | str, *, limit: int) -> bytes:
     """Read one bounded protected regular file without following its final path."""
-    require(type(limit) is int and 0 < limit <= 2 * 1024 * 1024,
+    require(type(limit) is int and 0 < limit <= 4 * 1024 * 1024,
             "protected file read limit is outside its fixed bound")
     result = _run_system_unit_helper(
         "protected-read", {"path": str(path), "limit": limit}, timeout=10)

@@ -113,6 +113,8 @@ REQUIREMENTS = {
             ("apt", "iproute2"),)),
         Requirement("OpenSSH server", packages=(
             ("apt", "openssh-server"),)),
+        Requirement("virtiofs daemon", packages=(
+            ("apt", "virtiofsd"),)),
         Requirement("terminal capability compiler", "/usr/bin/infocmp", packages=(
             ("apt", "ncurses-bin"),)),
     ),

@@ -8614,6 +8614,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"profile_runtime_bootstrap=PASS sha={runtime_sha}", flush=True)
             return 0
         if argv:
+            if argv == ["verify-control-manifest"]:
+                manifest = _verify_control_manifest(required=False)
+                print("control_manifest=verified" if manifest is not None
+                      else "control_manifest=absent", flush=True)
+                return 0
             if argv == ["singleton-start-guard"]:
                 _singleton_start_guard()
                 return 0

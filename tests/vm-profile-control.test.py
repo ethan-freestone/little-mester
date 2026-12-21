@@ -269,6 +269,154 @@ def root_owned_fixture_metadata(directory: pathlib.Path, layouts, overrides=None
         yield
 
 
+class SystemAcceptanceControlManifestTests(unittest.TestCase):
+    def test_historical_public_bootstrap_fixture_uses_exact_worktree_and_persisted_receipt(self):
+        historical_sha = CI_PROFILE.PROFILE_CONTROL_RECOVERY_BASE_SHA
+        helper_result = subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), "show",
+             f"{historical_sha}:lib/vm/profile-control.py"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=True)
+        helper_bytes = helper_result.stdout
+        current_paths = {
+            str(path) for path in INSTALLER._fixed_control_target_paths()
+            if path != INSTALLER.PROFILE_CONTROL_MANIFEST
+        }
+        newly_protected = {
+            str(INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[relative][0])
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+        }
+        historical_paths = current_paths - newly_protected
+
+        def candidate(payload: bytes, mode: int) -> dict:
+            return {"mode": mode, "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "payload": base64.b64encode(payload).decode("ascii")}
+
+        # The current installer exposes fixed target paths as a set, so use its
+        # bundle source mapping for modes and harmless deterministic fixture bytes.
+        path_modes = {
+            str(path): mode
+            for _relative, (path, mode) in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES.items()
+        }
+        path_modes[str(INSTALLER.OWNER_RECORD)] = 0o600
+        path_modes[str(INSTALLER.PROFILE_CONTROL_TMPFILES)] = 0o644
+        rows = {}
+        for index, path in enumerate(sorted(historical_paths)):
+            payload = f"historical-asset-{index}".encode("ascii")
+            rows[path] = candidate(payload, path_modes[path])
+
+        manifest_path = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
+        receipt_id = "a" * 32
+        manifest = {
+            "schema_version": 2,
+            "assets": {
+                path: {"mode": row["mode"], "size": row["size"],
+                       "sha256": row["sha256"]}
+                for path, row in rows.items()
+            },
+            "receipt": receipt_id,
+        }
+        manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                          + "\n").encode("ascii")
+        rows[str(manifest_path)] = candidate(manifest_bytes, 0o644)
+        receipt_path = pathlib.Path(
+            "/var/lib/little-mester-vm-control-transactions") / f"{receipt_id}.json"
+        receipt_payload = b"{}"
+
+        def read_protected(path, *, limit):
+            del limit
+            path = pathlib.Path(path)
+            if path == CI_PROFILE.CONTROL_HELPER:
+                return helper_bytes
+            if path == manifest_path:
+                return manifest_bytes
+            if path == receipt_path:
+                return receipt_payload
+            raise AssertionError(f"unexpected protected read: {path}")
+
+        def public_bootstrap(arguments, **kwargs):
+            self.assertEqual(arguments, ["bootstrap"])
+            self.assertEqual(kwargs["required_confirmation"], "bootstrap")
+            lab_path = kwargs["lab_path"]
+            self.assertEqual(lab_path.name, "lab")
+            actual = subprocess.run(
+                ["/usr/bin/git", "-C", str(lab_path.parent), "rev-parse", "--verify",
+                 "HEAD^{commit}"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            self.assertEqual(actual.stdout.decode("ascii").strip(), historical_sha)
+            return subprocess.CompletedProcess([str(lab_path), "vm", "bootstrap"], 0, b"", b"")
+
+        with tempfile.TemporaryDirectory(prefix="historical-profile-bootstrap-") as temporary:
+            with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temporary}),
+                  mock.patch.object(CI_PROFILE, "run_public_cli_approved",
+                                    side_effect=public_bootstrap) as public_cli,
+                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                   side_effect=read_protected),
+                  mock.patch.object(CI_PROFILE.PROFILE_INSTALLER, "_control_canonical",
+                                    return_value=receipt_payload),
+                  mock.patch.object(CI_PROFILE.PROFILE_INSTALLER, "_control_verify_seal", return_value={
+                      "operation": "bootstrap", "phase": "committed",
+                      "candidate_sha": historical_sha}),
+                  mock.patch.object(CI_PROFILE.PROFILE_INSTALLER, "_control_receipt_rows",
+                                    return_value=rows)):
+                CI_PROFILE.qualify_public_historical_control_installation()
+            public_cli.assert_called_once()
+            self.assertEqual(public_cli.call_args.kwargs["timeout"], 1800)
+            self.assertFalse(list(pathlib.Path(temporary).iterdir()))
+
+    def test_hosted_transition_bootstraps_historical_generation_before_current_update(self):
+        historical = inspect.getsource(
+            CI_PROFILE.qualify_public_historical_control_installation)
+        self.assertIn('lab_path=legacy_checkout / "lab"', historical)
+        self.assertIn('run_public_cli_approved(\n            ["bootstrap"]', historical)
+        self.assertIn('receipt_body.get("candidate_sha") == PROFILE_CONTROL_RECOVERY_BASE_SHA',
+                      historical)
+        self.assertIn('receipt_body.get("phase") == "committed"', historical)
+        current_bootstrap = inspect.getsource(CI_PROFILE.qualification)
+        self.assertLess(
+            current_bootstrap.index("qualify_public_historical_control_installation()"),
+            current_bootstrap.index('run_public_cli_approved(\n            ["bootstrap"]'))
+
+    def test_acceptance_uses_privileged_signed_manifest_verifier_without_loading_it(self):
+        acceptance = CI_PROFILE.SYSTEM_ACCEPTANCE
+        with tempfile.TemporaryDirectory(prefix="system-acceptance-manifest-") as temporary:
+            manifest = pathlib.Path(temporary) / "control-manifest.json"
+            manifest.write_text("{}\n", encoding="ascii")
+            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
+                  mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                      stdout=b"control_manifest=verified\n")) as run):
+                module_name = acceptance.__name__
+                previous_module = sys.modules.pop(module_name, None)
+                try:
+                    self.assertTrue(acceptance._control_manifest_guard_state())
+                finally:
+                    if previous_module is not None:
+                        sys.modules[module_name] = previous_module
+            run.assert_called_once_with(
+                ["/usr/bin/sudo", "-n", acceptance._PROFILE_CONTROL_HELPER,
+                 "verify-control-manifest"], timeout=30,
+                operation="verify signed profile-control manifest and receipt")
+            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
+                  mock.patch.object(acceptance, "run", return_value=SimpleNamespace(
+                      stdout=b"control_manifest=absent\n"))):
+                with self.assertRaisesRegex(
+                        acceptance.AcceptanceError, "returned invalid state"):
+                    acceptance._control_manifest_guard_state()
+
+    def test_absent_manifest_and_guards_do_not_require_profile_control_bootstrap(self):
+        acceptance = CI_PROFILE.SYSTEM_ACCEPTANCE
+        with tempfile.TemporaryDirectory(prefix="system-acceptance-manifest-") as temporary:
+            manifest = pathlib.Path(temporary) / "missing-manifest.json"
+            with (mock.patch.object(acceptance, "_CONTROL_MANIFEST_PATH", str(manifest)),
+                  mock.patch.object(acceptance, "_PROFILE_GUARD_PATHS", {}),
+                  mock.patch.object(acceptance, "_PROFILE_CONTROL_HELPER",
+                                    str(pathlib.Path(temporary) / "missing-helper")),
+                  mock.patch.object(acceptance, "run") as run):
+                self.assertFalse(acceptance._control_manifest_guard_state())
+            run.assert_not_called()
+
+
 class WorkspaceSecondaryGidQualificationTests(unittest.TestCase):
     def test_service_only_assignment_holds_production_lifecycle_leases(self):
         with mock.patch.object(CI_PROFILE, "run") as run:
@@ -1558,6 +1706,32 @@ class ProfileCatalogRequestTests(unittest.TestCase):
                     pass
         self.assertEqual(json.loads(stdout.getvalue()), {"profiles": []})
         self.assertFalse(catalog.exists())
+
+    def test_control_manifest_verify_cli_is_root_only_and_returns_only_validity(self):
+        stdout = io.StringIO()
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_verify_control_manifest",
+                                return_value={"schema_version": 2}) as verify,
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(CONTROL.main(["verify-control-manifest"]), 0)
+        verify.assert_called_once_with(required=False)
+        self.assertEqual(stdout.getvalue(), "control_manifest=verified\n")
+
+        stdout = io.StringIO()
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=0),
+              mock.patch.object(CONTROL, "_verify_control_manifest", return_value=None),
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(CONTROL.main(["verify-control-manifest"]), 0)
+        self.assertEqual(stdout.getvalue(), "control_manifest=absent\n")
+
+        stderr = io.StringIO()
+        verify = mock.Mock()
+        with (mock.patch.object(CONTROL.os, "geteuid", return_value=1000),
+              mock.patch.object(CONTROL, "_verify_control_manifest", verify),
+              contextlib.redirect_stderr(stderr)):
+            self.assertEqual(CONTROL.main(["verify-control-manifest"]), 2)
+        verify.assert_not_called()
+        self.assertIn("requires its fixed root-owned sudo entrypoint", stderr.getvalue())
 
     def test_exec_request_parser_reaches_main_dispatch_and_leaves_guest_stdin(self):
         owner_uid = os.getuid()
@@ -10116,6 +10290,8 @@ class SignedBundleTests(unittest.TestCase):
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
+            b"/usr/libexec/little-mester-vm/profile-control verify-control-manifest\n"
+            b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control interactive ssh *\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control interactive auth *\n"
@@ -10228,6 +10404,114 @@ class SignedBundleTests(unittest.TestCase):
             self.assertFalse(INSTALLER._receipt_matches_installed_assets(
                 rows, manifest_payload, targets, expected_paths=expected_paths,
                 repairable_missing_paths=frozenset({str(reporter)})))
+
+    def test_schema2_transition_authenticates_the_receipt_inventory_not_today_inventory(self):
+        targets = INSTALLER._control_targets(
+            ROOT, "test-owner", SimpleNamespace(pw_uid=1234), self.payloads,
+            pathlib.Path("/opt/little-mester/v3"), transaction_id="b" * 32)
+        added_paths = {
+            INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[relative][0]
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+        }
+        historical_targets = {
+            path: value for path, value in targets.items()
+            if path != INSTALLER.PROFILE_CONTROL_MANIFEST and path not in added_paths
+        }
+        receipt_id = "a" * 32
+
+        def receipt_candidate(payload, mode):
+            return {"mode": mode, "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "payload": base64.b64encode(payload).decode("ascii")}
+
+        manifest = {
+            "schema_version": 2,
+            "helper_api": INSTALLER.PROFILE_CONTROL_API,
+            "helper": {
+                "path": str(INSTALLER.PROFILE_CONTROL_HELPER),
+                "sha256": hashlib.sha256(
+                    historical_targets[INSTALLER.PROFILE_CONTROL_HELPER][0]).hexdigest(),
+            },
+            "guards": {
+                unit: {"path": str(path), "sha256": hashlib.sha256(
+                    historical_targets[path][0]).hexdigest()}
+                for unit, path in sorted(INSTALLER.PROFILE_CONTROL_GUARD_TARGETS.items())
+            },
+            "assets": {
+                str(path): {"mode": mode, "size": len(payload),
+                            "sha256": hashlib.sha256(payload).hexdigest()}
+                for path, (payload, mode) in historical_targets.items()
+            },
+            "receipt": receipt_id,
+        }
+        manifest_payload = (json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+                            + "\n").encode("ascii")
+        receipt_candidates = {
+            str(path): receipt_candidate(payload, mode)
+            for path, (payload, mode) in historical_targets.items()
+        }
+        receipt_candidates[str(INSTALLER.PROFILE_CONTROL_MANIFEST)] = receipt_candidate(
+            manifest_payload, 0o644)
+        receipt_body = INSTALLER._control_seal({
+            "schema_version": 1, "owner": "profile-control", "operation": "update",
+            "transaction_id": receipt_id, "candidate_sha": "c" * 40,
+            "artifact_sha256": "d" * 64, "bootstrap_state": "installed",
+            "phase": "committed", "targets": [],
+        })
+        states = {
+            pathlib.Path(raw_path): {
+                "uid": 0, "gid": 0, "mode": candidate["mode"],
+                "size": candidate["size"], "sha256": candidate["sha256"],
+            }
+            for raw_path, candidate in receipt_candidates.items()
+        }
+        states[INSTALLER.PROFILE_CONTROL_MANIFEST]["content"] = base64.b64encode(
+            manifest_payload).decode("ascii")
+        for path in added_paths:
+            if path != INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[
+                    "lib/vm/vm-stage-reporting.py"][0]:
+                payload, mode = targets[path]
+                states[path] = {"uid": 0, "gid": 0, "mode": mode, "size": len(payload),
+                                "sha256": hashlib.sha256(payload).hexdigest()}
+
+        with (mock.patch.object(INSTALLER, "_read_control_receipt",
+                                return_value=(receipt_body, receipt_candidates)),
+              mock.patch.object(INSTALLER, "_control_target_state",
+                                side_effect=lambda path, **_kwargs: states.get(
+                                    pathlib.Path(path)))):
+            INSTALLER._validate_schema2_control_receipt(manifest, manifest_payload, targets)
+
+            # Receipt-recorded drift and unexpected bytes on an unrecorded new
+            # target still block the upgrade; only absence/exact signed bytes pass.
+            drift_path = next(iter(historical_targets))
+            original_state = states[drift_path]
+            states[drift_path] = {**original_state, "sha256": "0" * 64}
+            with self.assertRaisesRegex(RuntimeError, "differ from their committed receipt"):
+                INSTALLER._validate_schema2_control_receipt(
+                    manifest, manifest_payload, targets)
+            states[drift_path] = original_state
+            reporter = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[
+                "lib/vm/vm-stage-reporting.py"][0]
+            states[reporter] = {"uid": 0, "gid": 0, "mode": 0o644,
+                                "size": 3, "sha256": hashlib.sha256(b"bad").hexdigest()}
+            with self.assertRaisesRegex(RuntimeError, "differ from their committed receipt"):
+                INSTALLER._validate_schema2_control_receipt(
+                    manifest, manifest_payload, targets)
+
+    def test_large_control_journal_can_be_rechecked_and_removed_with_its_journal_bound(self):
+        journal_root = self.directory / "journals"
+        journal_root.mkdir(mode=0o700)
+        os.chmod(journal_root, 0o700)
+        journal_path = journal_root / ("a" * 32 + ".json")
+        journal_path.write_bytes(b"j" * (1024 * 1024 + 1))
+        journal_path.chmod(0o600)
+        with (root_owned_fixture_metadata(self.directory, ()),
+              mock.patch.object(INSTALLER, "PROFILE_CONTROL_JOURNAL_ROOT", journal_root)):
+            state = INSTALLER._control_target_state(journal_path)
+            self.assertIsNotNone(state)
+            self.assertEqual(state["size"], 1024 * 1024 + 1)
+            INSTALLER._control_unlink_asset(journal_path, state)
+        self.assertFalse(journal_path.exists())
 
     def test_schema1_control_assets_require_one_coherent_committed_receipt(self):
         transaction_id = "a" * 32
@@ -10701,7 +10985,7 @@ class SignedBundleTests(unittest.TestCase):
                 with self.assertRaisesRegex(CONTROL.Refused, "digest differs"):
                     CONTROL._verify_control_manifest(required=True)
                 before_journals = set(journal_root.iterdir())
-                with self.assertRaisesRegex(RuntimeError, "differs from its inventory"):
+                with self.assertRaisesRegex(RuntimeError, "committed receipt"):
                     INSTALLER.install_profile_control(
                         candidate_root, "test-owner", str(bundle_path), str(signature_path),
                         layout=layout)

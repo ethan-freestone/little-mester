@@ -60,14 +60,10 @@ _FIXED_GUARD_PATHS = {
 _WORKSPACE_DROPIN_PATH = "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"
 _CONTROL_MANIFEST_PATH = "/usr/libexec/little-mester-vm/control-manifest.json"
 _PROFILE_CONTROL_HELPER = "/usr/libexec/little-mester-vm/profile-control"
-_PROFILE_CONTROL_API = 3
 _PROFILE_GUARD_PATHS = {
     unit: f"/etc/systemd/system/{unit}.d/95-profile-exclusion.conf"
     for unit in SYSTEM_UNITS
 }
-_PROFILE_GUARD_BYTES = (
-    b"[Service]\nExecStartPre=+/usr/bin/python3 -I "
-    b"/usr/libexec/little-mester-vm/profile-control singleton-start-guard\n")
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 DISK = "/var/lib/little-mester-vm/disk.qcow2"
 GUEST_PERSISTENCE_STATE = "/home/mester/.local/state"
@@ -686,9 +682,10 @@ def _unit_directive_value(unit_text: str, name: str) -> str:
 
 
 def _control_manifest_guard_state() -> bool:
+    """Use the signed root helper's single manifest/receipt verifier."""
     manifest_path = pathlib.Path(_CONTROL_MANIFEST_PATH)
     try:
-        manifest_fd = os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        os.lstat(manifest_path)
     except FileNotFoundError:
         if any(pathlib.Path(path).exists() or pathlib.Path(path).is_symlink()
                for path in _PROFILE_GUARD_PATHS.values()):
@@ -696,77 +693,11 @@ def _control_manifest_guard_state() -> bool:
         return False
     except OSError as error:
         raise AcceptanceError("profile exclusion manifest is unsafe or unavailable") from error
-    try:
-        info = os.fstat(manifest_fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
-                or info.st_size > 16384):
-            raise AcceptanceError("profile exclusion manifest has unsafe metadata")
-        raw = bytearray()
-        while block := os.read(manifest_fd, 4096):
-            raw.extend(block)
-            if len(raw) > 16384:
-                raise AcceptanceError("profile exclusion manifest exceeds its fixed bound")
-        current = os.stat(manifest_path, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-            raise AcceptanceError("profile exclusion manifest changed during verification")
-    finally:
-        os.close(manifest_fd)
-
-    def unique_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise AcceptanceError("profile exclusion manifest has duplicate keys")
-            result[key] = value
-        return result
-
-    try:
-        manifest = json.loads(bytes(raw), object_pairs_hook=unique_pairs)
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise AcceptanceError("profile exclusion manifest is malformed") from error
-
-    def read_asset(path: pathlib.Path, *, mode: int, limit: int) -> bytes:
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError as error:
-            raise AcceptanceError(f"protected profile guard asset is unavailable: {path.name}") from error
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                    or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1
-                    or info.st_size > limit):
-                raise AcceptanceError(f"protected profile guard asset is unsafe: {path.name}")
-            data = bytearray()
-            while block := os.read(fd, min(4096, limit + 1 - len(data))):
-                data.extend(block)
-                if len(data) > limit:
-                    raise AcceptanceError(f"protected profile guard asset is oversized: {path.name}")
-            current = os.stat(path, follow_symlinks=False)
-            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                raise AcceptanceError(f"protected profile guard asset changed: {path.name}")
-            return bytes(data)
-        finally:
-            os.close(fd)
-
-    helper_bytes = read_asset(pathlib.Path(_PROFILE_CONTROL_HELPER), mode=0o755, limit=2 * 1024 * 1024)
-    helper_digest = hashlib.sha256(helper_bytes).hexdigest()
-    guard_digest = hashlib.sha256(_PROFILE_GUARD_BYTES).hexdigest()
-    expected = {
-        "schema_version": 1,
-        "helper_api": _PROFILE_CONTROL_API,
-        "helper": {"path": _PROFILE_CONTROL_HELPER, "sha256": helper_digest},
-        "guards": {
-            unit: {"path": path, "sha256": guard_digest}
-            for unit, path in sorted(_PROFILE_GUARD_PATHS.items())
-        },
-    }
-    if manifest != expected:
-        raise AcceptanceError("profile exclusion manifest does not bind the installed helper and four guards")
-    for path in _PROFILE_GUARD_PATHS.values():
-        actual = read_asset(pathlib.Path(path), mode=0o644, limit=4096)
-        if actual != _PROFILE_GUARD_BYTES or hashlib.sha256(actual).hexdigest() != guard_digest:
-            raise AcceptanceError("profile exclusion guard differs from its signed manifest")
+    result = run(
+        ["/usr/bin/sudo", "-n", _PROFILE_CONTROL_HELPER, "verify-control-manifest"],
+        timeout=30, operation="verify signed profile-control manifest and receipt")
+    if result.stdout != b"control_manifest=verified\n":
+        raise AcceptanceError("profile exclusion manifest verifier returned invalid state")
     return True
 
 

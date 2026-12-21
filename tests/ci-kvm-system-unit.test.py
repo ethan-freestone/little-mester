@@ -1934,6 +1934,14 @@ class HostedSystemUnitTests(unittest.TestCase):
             self.assertEqual(unit.protected_file_bytes(path, limit=32), b"raw\x00bytes")
         run.assert_called_once_with(
             "protected-read", {"path": str(path), "limit": 32}, timeout=10)
+        with mock.patch.object(unit, "_run_system_unit_helper", return_value=SimpleNamespace(
+                returncode=0, stdout=b"receipt", stderr=b"")) as run:
+            self.assertEqual(unit.protected_file_bytes(path, limit=4 * 1024 * 1024),
+                             b"receipt")
+        run.assert_called_once_with(
+            "protected-read", {"path": str(path), "limit": 4 * 1024 * 1024}, timeout=10)
+        with self.assertRaises(RuntimeError):
+            unit.protected_file_bytes(path, limit=4 * 1024 * 1024 + 1)
         helper_source = pathlib.Path(unit.SYSTEM_UNIT_HELPER.__file__).read_text()
         self.assertIn("os.O_NOFOLLOW", helper_source)
         self.assertIn("os.O_NONBLOCK", helper_source)
