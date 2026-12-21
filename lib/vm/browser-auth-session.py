@@ -55,6 +55,36 @@ OPTIONAL_QUERY_KEYS = set()
 BASE64URL_43 = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
 PINNED_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+_PORTAL_DBUS_ERROR_CATEGORIES = {
+    "org.freedesktop.DBus.Error.AccessDenied": "access_denied",
+    "org.freedesktop.DBus.Error.Disconnected": "disconnected",
+    "org.freedesktop.DBus.Error.Failed": "dbus_failed",
+    "org.freedesktop.DBus.Error.InvalidArgs": "invalid_request",
+    "org.freedesktop.DBus.Error.NameHasNoOwner": "service_unavailable",
+    "org.freedesktop.DBus.Error.NoReply": "no_reply",
+    "org.freedesktop.DBus.Error.ServiceUnknown": "service_unavailable",
+    "org.freedesktop.DBus.Error.Timeout": "timeout",
+    "org.freedesktop.DBus.Error.TimedOut": "timeout",
+    "org.freedesktop.DBus.Error.UnknownInterface": "unsupported_interface",
+    "org.freedesktop.DBus.Error.UnknownMethod": "unsupported_method",
+    "org.freedesktop.DBus.Error.UnknownObject": "request_not_found",
+    "org.freedesktop.portal.Error.Failed": "portal_failed",
+    "org.freedesktop.portal.Error.InvalidArgument": "invalid_request",
+    "org.freedesktop.portal.Error.NotAllowed": "request_rejected",
+}
+_PORTAL_DBUS_ERROR_NAME = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z")
+_PORTAL_DEFINITE_OPEN_REJECTIONS = frozenset({
+    "org.freedesktop.DBus.Error.AccessDenied",
+    "org.freedesktop.DBus.Error.InvalidArgs",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.portal.Error.InvalidArgument",
+    "org.freedesktop.portal.Error.NotAllowed",
+})
 
 
 class AuthSessionError(Exception):
@@ -63,6 +93,43 @@ class AuthSessionError(Exception):
     def __init__(self, message: str, status: int = 75):
         super().__init__(message)
         self.status = status
+
+
+def _portal_dbus_error_name(error: BaseException) -> str | None:
+    """Read a bounded symbolic D-Bus name, never free-form error text."""
+    get_name = getattr(error, "get_dbus_name", None)
+    if callable(get_name):
+        try:
+            name = get_name()
+        except Exception:
+            name = None
+        if (type(name) is str and len(name) <= 128
+                and _PORTAL_DBUS_ERROR_NAME.fullmatch(name)):
+            return name
+    name = getattr(error, "_dbus_error_name", None)
+    if (type(name) is str and len(name) <= 128
+            and _PORTAL_DBUS_ERROR_NAME.fullmatch(name)):
+        return name
+    return None
+
+
+def _portal_error_category(error: BaseException) -> str:
+    """Map portal/transport errors to fixed, safe diagnostic categories."""
+    name = _portal_dbus_error_name(error)
+    if name is not None:
+        return _PORTAL_DBUS_ERROR_CATEGORIES.get(name, "dbus_error")
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, PermissionError):
+        return "access_denied"
+    if isinstance(error, OSError):
+        return "transport_error"
+    return "unclassified_error"
+
+
+def _portal_open_error_is_definitive(error: BaseException) -> bool:
+    """Whether a failed OpenURI call definitively returned before creating a request."""
+    return _portal_dbus_error_name(error) in _PORTAL_DEFINITE_OPEN_REJECTIONS
 
 
 def classify_missing_authorization(
@@ -397,6 +464,9 @@ class BrowserAuthSession:
         self.deadline: float | None = None
         self.auth_process_completed = False
         self.portal_cleanup_failed = False
+        self.portal_request_state = "not_started"
+        self.portal_cleanup_state = "not_needed"
+        self.portal_diagnostics: list[str] = []
         self.output_bytes = 0
         self.signal_received: int | None = None
         self.status = 1
@@ -643,10 +713,45 @@ class BrowserAuthSession:
                 return
             raise AuthSessionError("browser opening refused because the callback forward is no longer verified", 77)
 
+    def _record_portal_diagnostic(self, operation: str, category: str,
+                                  error_name: str | None = None,
+                                  request_state: str | None = None) -> None:
+        """Retain only fixed operation/category labels for owner-facing diagnostics."""
+        if operation not in {"OpenURI", "Close", "Response", "wait", "setup"}:
+            operation = "setup"
+        allowed_categories = {
+            "access_denied", "completed", "dbus_error", "dbus_failed", "disconnected",
+            "invalid_request", "invalid_response", "no_reply", "nonexistent",
+            "portal_failed", "request_rejected", "request_unverified",
+            "response_timeout", "service_unavailable", "timeout",
+            "transport_error", "unclassified_error", "unsupported_interface",
+            "unsupported_method", "user_cancelled",
+        }
+        if category not in allowed_categories:
+            category = "unclassified_error"
+        diagnostics = getattr(self, "portal_diagnostics", None)
+        if not isinstance(diagnostics, list):
+            diagnostics = []
+            self.portal_diagnostics = diagnostics
+        item = f"operation={operation} category={category}"
+        if error_name in _PORTAL_DBUS_ERROR_CATEGORIES:
+            item += f" name={error_name}"
+        if request_state in {
+                "closed", "completed", "completed_with_error",
+                "completed_with_unknown_response", "connecting", "handle_unverified",
+                "not_started", "not_submitted", "nonexistent", "pending", "rejected",
+                "submission_unknown", "timed_out", "unavailable"}:
+            item += f" request_state={request_state}"
+        if item not in diagnostics and len(diagnostics) < 4:
+            diagnostics.append(item)
+
     def _open_portal(self, url: str, deadline: float | None = None) -> bool:
         """Ask the invoking owner's desktop portal to open one validated URL."""
+        self.portal_request_state = "connecting"
+        self.portal_cleanup_state = "not_needed"
         self._assert_auth_live(deadline)
         if self.auth_process_completed:
+            self.portal_request_state = "not_submitted"
             return False
         try:
             import dbus
@@ -660,11 +765,29 @@ class BrowserAuthSession:
             loop = GLib.MainLoop()
 
             def on_response(code, _results):
-                response["code"] = int(code)
+                response_code = int(code)
+                response["code"] = response_code
+                if response_code == 0:
+                    self.portal_request_state = "completed"
+                    self.portal_cleanup_state = "completed"
+                elif response_code == 1:
+                    self.portal_request_state = "rejected"
+                    self.portal_cleanup_state = "completed"
+                    self._record_portal_diagnostic("Response", "user_cancelled")
+                elif response_code == 2:
+                    self.portal_request_state = "completed_with_error"
+                    self.portal_cleanup_state = "completed"
+                    self._record_portal_diagnostic("Response", "portal_failed")
+                else:
+                    self.portal_request_state = "completed_with_unknown_response"
+                    self.portal_cleanup_state = "completed"
+                    self._record_portal_diagnostic("Response", "invalid_response")
                 loop.quit()
 
             unique_name = bus.get_unique_name()
             if not unique_name.startswith(":"):
+                self.portal_request_state = "unavailable"
+                self._record_portal_diagnostic("setup", "unclassified_error")
                 return False
             sender = unique_name[1:].replace(".", "_")
             expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
@@ -674,8 +797,11 @@ class BrowserAuthSession:
                 dbus_interface="org.freedesktop.portal.Request",
                 path=expected_path,
             )
-            request_path = expected_path
             open_attempted = False
+            request_handle_confirmed = False
+            submission_rejected = False
+            handle_unverified = False
+            wait_timed_out = False
             abort = {"error": None}
 
             def monitor_session():
@@ -692,28 +818,64 @@ class BrowserAuthSession:
                 return True
 
             def portal_timeout():
+                nonlocal wait_timed_out
+                wait_timed_out = True
                 loop.quit()
                 return False
 
             def close_pending_request():
-                if not open_attempted or response["code"] is not None:
+                if not open_attempted:
+                    return
+                if response["code"] is not None:
+                    self.portal_cleanup_state = "completed"
+                    return
+                if handle_unverified:
+                    self.portal_cleanup_failed = True
+                    self.portal_cleanup_state = "unproved"
+                    self._record_portal_diagnostic("Close", "request_unverified")
                     return
                 try:
+                    # Never send Close to a portal-selected object path. The
+                    # token-derived path is the only request identity we own.
                     bus.call_blocking(
                         "org.freedesktop.portal.Desktop",
-                        request_path,
+                        expected_path,
                         "org.freedesktop.portal.Request",
                         "Close",
                         "",
                         (),
                         timeout=2,
                     )
-                except Exception:
+                except Exception as error:
+                    category = _portal_error_category(error)
+                    if (category == "request_not_found"
+                            and (request_handle_confirmed or submission_rejected)):
+                        self.portal_request_state = "nonexistent"
+                        self.portal_cleanup_state = "absent"
+                        self._record_portal_diagnostic(
+                            "Close", "nonexistent", request_state=self.portal_request_state)
+                        return
                     self.portal_cleanup_failed = True
+                    self.portal_cleanup_state = "unproved"
+                    self._record_portal_diagnostic(
+                        "Close", category, _portal_dbus_error_name(error),
+                        self.portal_request_state)
+                    return
+                if wait_timed_out:
+                    self.portal_request_state = "timed_out"
+                    self.portal_cleanup_state = "closed_after_timeout"
+                    self._record_portal_diagnostic(
+                        "Close", "completed", request_state=self.portal_request_state)
+                else:
+                    self.portal_request_state = "closed"
+                    self.portal_cleanup_state = "closed"
+                    self._record_portal_diagnostic(
+                        "Close", "completed", request_state=self.portal_request_state)
 
             try:
                 self._assert_auth_live(deadline)
                 if self.auth_process_completed:
+                    self.portal_request_state = "not_submitted"
                     return False
                 open_args = (
                     "",
@@ -721,8 +883,10 @@ class BrowserAuthSession:
                     dbus.Dictionary({"handle_token": dbus.String(token, variant_level=1)}, signature="sv"),
                 )
                 if self._check_auth_abort(deadline):
+                    self.portal_request_state = "not_submitted"
                     return False
                 if self.auth_process_completed:
+                    self.portal_request_state = "not_submitted"
                     return False
                 auth_deadline = deadline if deadline is not None else self.deadline
                 call_timeout = 5.0
@@ -737,21 +901,39 @@ class BrowserAuthSession:
                 # this deadline calculation; submit immediately with the
                 # remaining-budget timeout.
                 open_attempted = True
-                returned_path = bus.call_blocking(
-                    "org.freedesktop.portal.Desktop",
-                    "/org/freedesktop/portal/desktop",
-                    "org.freedesktop.portal.OpenURI",
-                    "OpenURI",
-                    "ssa{sv}",
-                    open_args,
-                    timeout=call_timeout,
-                )
-                request_path = str(returned_path)
+                try:
+                    returned_path = bus.call_blocking(
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                        "org.freedesktop.portal.OpenURI",
+                        "OpenURI",
+                        "ssa{sv}",
+                        open_args,
+                        timeout=call_timeout,
+                    )
+                except Exception as error:
+                    category = _portal_error_category(error)
+                    submission_rejected = _portal_open_error_is_definitive(error)
+                    self.portal_request_state = (
+                        "rejected" if submission_rejected else "submission_unknown")
+                    self._record_portal_diagnostic(
+                        "OpenURI", category, _portal_dbus_error_name(error),
+                        self.portal_request_state)
+                    return False
+
+                returned_path = str(returned_path)
+                if returned_path != expected_path:
+                    handle_unverified = True
+                    self.portal_request_state = "handle_unverified"
+                    self.portal_cleanup_failed = True
+                    self.portal_cleanup_state = "unproved"
+                    self._record_portal_diagnostic("OpenURI", "request_unverified")
+                    raise AuthSessionError("desktop portal returned an unexpected request handle", 77)
+                request_handle_confirmed = True
+                self.portal_request_state = "pending"
                 self._assert_auth_live(deadline)
                 if self.auth_process_completed:
                     return False
-                if request_path != expected_path:
-                    raise AuthSessionError("desktop portal returned an unexpected request handle", 77)
                 if response["code"] is None:
                     timeout_ms = 15000
                     if auth_deadline is not None:
@@ -768,6 +950,9 @@ class BrowserAuthSession:
                 if abort.get("completed"):
                     return False
                 if response["code"] is None:
+                    if wait_timed_out:
+                        self.portal_request_state = "timed_out"
+                        self._record_portal_diagnostic("wait", "response_timeout")
                     return False
             finally:
                 try:
@@ -777,7 +962,10 @@ class BrowserAuthSession:
             return response["code"] == 0
         except AuthSessionError:
             raise
-        except Exception:
+        except Exception as error:
+            self.portal_request_state = "unavailable"
+            self._record_portal_diagnostic(
+                "setup", _portal_error_category(error), _portal_dbus_error_name(error))
             return False
 
     def _portal_or_manual(self, url: str, deadline: float | None = None) -> None:
@@ -1035,6 +1223,8 @@ class BrowserAuthSession:
             self.cleanup_failures.append("cleanup state was not proved")
         if self.cleanup_failures:
             self.status = self.status or 1
+        for diagnostic in getattr(self, "portal_diagnostics", ()):
+            print("browser authentication portal: " + diagnostic, file=sys.stderr)
         if self.failure:
             print(f"browser authentication failed: {self.failure}", file=sys.stderr)
         if self.cleanup_failures:
