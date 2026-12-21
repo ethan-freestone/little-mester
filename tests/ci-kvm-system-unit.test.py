@@ -634,6 +634,12 @@ class HostedSystemUnitTests(unittest.TestCase):
         unit._require_default_sigkill_systemd_evidence(
             {**base, "ExecStop": successful_qmp, "Result": "signal"})
 
+        not_invoked = command.replace(
+            "code=exited ; status=2",
+            "start_time=[not set] ; stop_time=[not set] ; pid=0 ; code=(null) ; status=0")
+        self.assertEqual(unit._require_default_sigkill_systemd_evidence(
+            {**base, "ExecStop": not_invoked, "Result": "signal"}), "not-invoked")
+
         for invalid in (
                 {**base, "Result": "signal", "ControlPID": "112"},
                 {**base, "Result": "signal", "ControlPID": ""},
@@ -643,6 +649,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                 {**base, "Result": "exit-code", "ExecMainStatus": "15"},
                 {**base, "Result": "exit-code", "ExecMainCode": "1"},
                 {**base, "Result": "timeout"},
+                {**base, "Result": "exit-code", "ExecStop": not_invoked},
                 {**base, "Result": "signal", "ExecStop": command.replace("status=2", "status=7")},
                 {**base, "Result": "signal", "ExecStop": command.replace(
                     "qmp-stop $MAINPID", "unexpected $MAINPID")},

@@ -2884,11 +2884,11 @@ def assert_default_systemd_recovery_cleanup(
     """Prove default fixed-unit death, cleanup, and restart for one explicit fault case.
 
     The SIGSTOP lane invokes orderly ``down`` first so the frozen QMP ExecStop
-    fails and systemd exercises its configured fallback. SIGKILL can be recorded
-    as either ``signal`` or ``exit-code`` depending on whether the fixed QMP
-    ExecStop refusal races with systemd's MainPID result aggregation. In either
-    case, ExecMainCode/status must prove SIGKILL. This is specific to the default
-    fixed-unit layout, not named profiles.
+    fails and systemd exercises its configured fallback. An unexpected QEMU
+    SIGKILL may leave the configured ExecStop uninvoked; if systemd did run it,
+    its outcome must still be successful or the fixed QMP refusal. In all cases
+    MainPID evidence must prove SIGKILL and the later explicit ``down`` must
+    prove artifact cleanup. This is specific to the default fixed-unit layout.
     """
     marker_valid = (durable_disk_marker is None
                     or (type(durable_disk_marker) is tuple
@@ -3037,6 +3037,23 @@ def _require_default_sigkill_systemd_evidence(state: dict[str, str]) -> str:
     raw_exec_stop = state["ExecStop"]
     code_values = re.findall(r"(?:^|;\s*)code=([^ ;}]+)", raw_exec_stop)
     status_values = re.findall(r"(?:^|;\s*)status=([^ ;}]+)", raw_exec_stop)
+    start_times = re.findall(
+        r"(?:^|;\s*)start_time=(.*?)(?=\s*;\s*stop_time=)", raw_exec_stop)
+    stop_times = re.findall(
+        r"(?:^|;\s*)stop_time=(.*?)(?=\s*;\s*pid=)", raw_exec_stop)
+    pids = re.findall(r"(?:^|;\s*)pid=([^ ;}]+)", raw_exec_stop)
+    not_invoked = (
+        len(start_times) == len(stop_times) == len(pids) == len(code_values) == len(status_values) == 1
+        and start_times[0].strip() == "[not set]"
+        and stop_times[0].strip() == "[not set]"
+        and pids[0] == "0"
+        and code_values[0] == "(null)"
+        and status_values[0] == "0"
+    )
+    if not_invoked:
+        require(state["Result"] == "signal",
+                "SIGKILL ExecStop was not invoked without a MainPID signal result")
+        return "not-invoked"
     require(len(code_values) == len(status_values) == 1
             and code_values[0] == "exited"
             and status_values[0].split("/", 1)[0] in ("0", "2"),
