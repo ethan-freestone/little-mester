@@ -5559,7 +5559,7 @@ def _systemd_state(unit: str) -> str:
     return state
 
 
-def _profile_vm_start_readiness_state(unit: str) -> str:
+def _profile_start_unit_state(unit: str) -> str:
     """Read a bounded, allowlisted systemd state for startup progress only."""
     try:
         result = subprocess.run(
@@ -7995,6 +7995,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             instance.workspace_unit, instance.metrics_unit)})
     vm_state = unit_states.get(instance.vm_unit)
     if operation == "up":
+        startup_started = time.monotonic()
         reporting, timer = _optional_stage_reporting()
         print("PROFILE_UP phase=workspace_preflight status=START",
               file=sys.stderr, flush=True)
@@ -8046,20 +8047,86 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             service_start_attempted = True
             print("PROFILE_UP phase=workspace_service status=START",
                   file=sys.stderr, flush=True)
-            with _best_effort_timed_stage(
-                    timer, reporting.Stage.PROFILE_WORKSPACE_SERVICES
-                    if reporting is not None else None):
-                workspace_result = subprocess.run(
-                    ["/usr/bin/systemctl", "start", instance.workspace_unit],
-                    stdin=subprocess.DEVNULL, timeout=45, check=False)
-                if workspace_result.returncode:
-                    raise Refused("named profile workspace service failed to start")
-                _verify_profile_workspace_started(instance, mapping)
-            start_request = subprocess.run(
-                ["/usr/bin/systemctl", "start", "--no-block", instance.vm_unit],
-                stdin=subprocess.DEVNULL, timeout=45, check=False)
-            if start_request.returncode:
-                raise Refused("named profile VM start request failed")
+            workspace_observation = {"unit_state": "starting"}
+
+            def workspace_progress_check(_elapsed: float) -> dict[str, str]:
+                state = _profile_start_unit_state(instance.workspace_unit)
+                workspace_observation["unit_state"] = state
+                return {"waiting_for": "profile workspace service startup",
+                        "unit_state": state}
+
+            def workspace_terminal_progress(_elapsed: float) -> dict[str, str]:
+                return {"waiting_for": (
+                    "profile workspace service startup (systemd "
+                    f"{workspace_observation['unit_state']})")}
+
+            workspace_command = ["/usr/bin/systemctl", "start", instance.workspace_unit]
+            if reporting is None:
+                with _best_effort_timed_stage(timer, None):
+                    workspace_result = subprocess.run(
+                        workspace_command, stdin=subprocess.DEVNULL,
+                        timeout=45, check=False)
+                    if workspace_result.returncode:
+                        raise Refused("named profile workspace service failed to start")
+                    _verify_profile_workspace_started(instance, mapping)
+            else:
+                Stage = reporting.Stage
+                with _best_effort_timed_stage(
+                        timer, Stage.PROFILE_WORKSPACE_SERVICES):
+                    workspace_result = reporting.run_process(
+                        workspace_command, timeout=45, capture=True, stream=True,
+                        output_limit=8192, stream_limit=8192,
+                        reporter=_BestEffortStageProgress(timer),
+                        stage=Stage.PROFILE_WORKSPACE_SERVICES,
+                        operation="profile_workspace_service_start",
+                        progress_interval=5,
+                        elapsed_offset_seconds=max(
+                            0.0, time.monotonic() - startup_started),
+                        progress=workspace_progress_check,
+                        terminal_progress=workspace_terminal_progress)
+                    if workspace_result.returncode:
+                        raise Refused("named profile workspace service failed to start")
+                    _verify_profile_workspace_started(instance, mapping)
+            print("PROFILE_UP phase=vm_start_handoff status=START",
+                  file=sys.stderr, flush=True)
+            handoff_observation = {"unit_state": "starting"}
+
+            def handoff_progress_check(_elapsed: float) -> dict[str, str]:
+                state = _profile_start_unit_state(instance.vm_unit)
+                handoff_observation["unit_state"] = state
+                return {"waiting_for": "systemd VM start handoff", "unit_state": state}
+
+            def handoff_terminal_progress(_elapsed: float) -> dict[str, str]:
+                return {"waiting_for": (
+                    "systemd VM start handoff (systemd "
+                    f"{handoff_observation['unit_state']})")}
+
+            handoff_command = [
+                "/usr/bin/systemctl", "start", "--no-block", instance.vm_unit]
+            if reporting is None:
+                with _best_effort_timed_stage(timer, None):
+                    start_request = subprocess.run(
+                        handoff_command, stdin=subprocess.DEVNULL, timeout=45, check=False)
+                    if start_request.returncode:
+                        raise Refused("named profile VM start request failed")
+            else:
+                Stage = reporting.Stage
+                with _best_effort_timed_stage(
+                        timer, Stage.PROFILE_VM_START_HANDOFF):
+                    start_request = reporting.run_process(
+                        handoff_command, timeout=45, capture=True, stream=True,
+                        output_limit=8192, stream_limit=8192,
+                        reporter=_BestEffortStageProgress(timer),
+                        stage=Stage.PROFILE_VM_START_HANDOFF,
+                        operation="profile_vm_start_handoff", progress_interval=5,
+                        elapsed_offset_seconds=max(
+                            0.0, time.monotonic() - startup_started),
+                        progress=handoff_progress_check,
+                        terminal_progress=handoff_terminal_progress)
+                    if start_request.returncode:
+                        raise Refused("named profile VM start request failed")
+            print("PROFILE_UP phase=vm_start_handoff status=REQUESTED",
+                  file=sys.stderr, flush=True)
             handoff_state, handoff_pending = _wait_profile_start_handoff(instance.vm_unit)
             if handoff_state == "inactive" and not handoff_pending:
                 raise Refused("named profile VM start did not enter systemd")
@@ -8086,7 +8153,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         readiness_observation = {"unit_state": handoff_state}
 
         def readiness_check(_elapsed: float) -> dict[str, str]:
-            state = _profile_vm_start_readiness_state(instance.vm_unit)
+            state = _profile_start_unit_state(instance.vm_unit)
             readiness_observation["unit_state"] = state
             return {
                 "waiting_for": "strict guest SSH readiness",
@@ -8097,7 +8164,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             state = readiness_observation["unit_state"]
             return {
                 "waiting_for": f"strict guest SSH readiness (systemd {state})",
-                "typical_duration": "Ariadne observed ~145s; host varies",
+                "typical_duration": "Ariadne observed 145–146s; host varies",
             }
 
         try:
@@ -8114,6 +8181,8 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                     stage=Stage.PROFILE_VM_START_READINESS,
                     operation="profile_vm_start_readiness",
                     progress_interval=15,
+                    elapsed_offset_seconds=max(
+                        0.0, time.monotonic() - startup_started),
                     progress=readiness_check,
                     terminal_progress=terminal_readiness_progress)
         except OSError as error:

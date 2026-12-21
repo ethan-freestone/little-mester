@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import re
@@ -260,6 +261,7 @@ class ProcessInputTests(unittest.TestCase):
             timeout=2, capture=True, reporter=timer,
             stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
             progress_interval=0.02,
+            elapsed_offset_seconds=60,
             progress=lambda elapsed: (
                 state_checks.append(elapsed)
                 or {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"}),
@@ -273,6 +275,15 @@ class ProcessInputTests(unittest.TestCase):
         self.assertIn('"event":"PROGRESS","label":"profile_vm_start_readiness"',
                       output.getvalue())
         self.assertIn('"unit_state":"activating"', output.getvalue())
+        progress_records = [
+            json.loads(line.removeprefix("system_vm_stage="))
+            for line in output.getvalue().splitlines()
+            if line.startswith("system_vm_stage=")
+            and '"event":"PROGRESS"' in line
+        ]
+        self.assertTrue(progress_records)
+        self.assertTrue(all(record["startup_elapsed_ms"] >= 60_000
+                            for record in progress_records))
         self.assertNotIn("progress report in", output.getvalue())
 
     def test_interactive_countdown_tracks_an_actual_state_check(self):
@@ -297,12 +308,13 @@ class ProcessInputTests(unittest.TestCase):
                 timeout=2, capture=True, reporter=timer,
                 stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
                 progress_interval=0.03,
+                elapsed_offset_seconds=145,
                 progress=lambda elapsed: (
                     checks.append(elapsed)
                     or {"unit_state": "activating"}),
                 terminal_progress=lambda _elapsed: {
                     "waiting_for": "strict guest SSH readiness (systemd activating)",
-                    "typical_duration": "Ariadne observed ~145s; host varies",
+                    "typical_duration": "Ariadne observed 145–146s; host varies",
                 },
             )
 
@@ -310,7 +322,8 @@ class ProcessInputTests(unittest.TestCase):
         self.assertGreaterEqual(len(checks), 2)
         rendered = terminal.getvalue()
         self.assertIn("systemd activating", rendered)
-        self.assertIn("Ariadne observed ~145s", rendered)
+        self.assertIn("Ariadne observed 145–146s; host varies", rendered)
+        self.assertIn("elapsed 2m 25s", rendered)
         self.assertIn("next check in", rendered)
         self.assertNotIn("next progress report in", rendered)
 
@@ -336,9 +349,36 @@ class ProcessInputTests(unittest.TestCase):
 
                 rendered = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", terminal.getvalue())
                 rows = [row for row in re.split(r"[\r\n]+", rendered) if row]
-                self.assertEqual(len(rows), 2)
+                normalized = " ".join(rendered.split())
+                self.assertGreaterEqual(len(rows), 2)
                 self.assertTrue(all(len(row) <= width - 1 for row in rows))
-                self.assertIn("check in 5s", rendered)
+                self.assertIn("check in 5s", normalized)
+                self.assertIn("typical", normalized)
+                self.assertIn("host", normalized)
+                self.assertIn("varies", normalized)
+
+    def test_progress_completion_clears_every_wrapped_terminal_row(self):
+        class TerminalBuffer(io.StringIO):
+            def fileno(self):
+                return 91
+
+        terminal = TerminalBuffer()
+        timer = STAGE_REPORTING.StageTimer(stream=terminal, interactive=True)
+        with mock.patch.object(
+                STAGE_REPORTING.os, "get_terminal_size",
+                return_value=os.terminal_size((30, 24))):
+            started = timer.start_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS)
+            timer.progress(
+                STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                elapsed_ms=150_000,
+                waiting_for="strict guest SSH readiness (systemd activating)",
+                typical_duration="Ariadne observed 145–146s; host varies",
+                next_check_seconds=5,
+            )
+            timer.end_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS, started, "PASS")
+
+        self.assertIn("\x1b[", terminal.getvalue())
+        self.assertIn("pass after 0s", terminal.getvalue())
 
 
 if __name__ == "__main__":

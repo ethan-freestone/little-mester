@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import textwrap
 from collections.abc import Callable, Mapping
 
 
@@ -43,6 +44,7 @@ class Stage(str, enum.Enum):
     WORKSPACE_IMMEDIATE_COHERENCE = "workspace_immediate_coherence"
     OPENCODE_TUI = "opencode_tui"
     PROFILE_VM_START_READINESS = "profile_vm_start_readiness"
+    PROFILE_VM_START_HANDOFF = "profile_vm_start_handoff"
     PROFILE_CANDIDATE_INSTALL = "profile_candidate_install"
     PROFILE_PREFLIGHT = "profile_preflight"
     PROFILE_HOST_ENROLLMENT = "profile_host_enrollment"
@@ -171,6 +173,7 @@ class StageTimer:
                 interactive = False
         self.interactive = interactive
         self._terminal_progress_active = False
+        self._terminal_progress_line_count = 0
 
     @contextlib.contextmanager
     def timed_stage(self, label: Stage):
@@ -249,7 +252,11 @@ class StageTimer:
         typical = fields.get("typical_duration")
         if type(typical) is str and typical:
             second_parts.append(f"typical {typical}")
-        second_parts.append(f"elapsed {self._elapsed_text(elapsed_ms)}")
+        total_elapsed_ms = fields.get("startup_elapsed_ms")
+        display_elapsed_ms = (total_elapsed_ms
+                              if type(total_elapsed_ms) is int and total_elapsed_ms >= 0
+                              else elapsed_ms)
+        second_parts.append(f"elapsed {self._elapsed_text(display_elapsed_ms)}")
         next_check = fields.get("next_check_seconds")
         next_progress = fields.get("next_progress_seconds")
         if type(next_check) is int and next_check >= 0:
@@ -261,26 +268,26 @@ class StageTimer:
         except (AttributeError, OSError, ValueError):
             width = 120
         max_chars = max(1, min(width - 1, 160))
-        second_line = " | ".join(second_parts)
-        if max_chars < 40 or len(second_line) > max_chars:
-            # Keep both cursor-managed rows to one physical terminal row. When
-            # the full estimate/countdown line does not fit, compact the
-            # estimate away before the countdown can be truncated or wrapped.
-            if label is Stage.PROFILE_VM_START_READINESS:
-                first_line = "VM startup: SSH readiness"
-            elapsed = self._elapsed_text(elapsed_ms).replace(" ", "")
-            if type(next_check) is int and next_check >= 0:
-                second_line = f"{elapsed}; check in {next_check}s"
-            elif type(next_progress) is int and next_progress >= 0:
-                second_line = f"{elapsed}; progress in {next_progress}s"
-        if len(first_line) > max_chars:
-            first_line = first_line[:max_chars - 1] + "…"
-        if len(second_line) > max_chars:
-            second_line = second_line[:max_chars - 1] + "…"
-        prefix = "\x1b[1A\r\x1b[2K" if self._terminal_progress_active else "\r\x1b[2K"
-        self.stream.write(prefix + first_line + "\n\x1b[2K" + second_line)
+        lines = textwrap.wrap(
+            first_line, width=max_chars, break_long_words=True, break_on_hyphens=False) or [""]
+        detail_line = " | ".join(second_parts)
+        lines.extend(textwrap.wrap(
+            detail_line, width=max_chars, break_long_words=True, break_on_hyphens=False) or [""])
+        previous_lines = self._terminal_progress_line_count if self._terminal_progress_active else 0
+        line_count = max(previous_lines, len(lines))
+        lines.extend([""] * (line_count - len(lines)))
+        if previous_lines:
+            move_up = f"\x1b[{previous_lines - 1}A" if previous_lines > 1 else ""
+            prefix = move_up + "\r\x1b[2K"
+        else:
+            prefix = "\r\x1b[2K"
+        rendered = prefix + lines[0]
+        for line in lines[1:]:
+            rendered += "\n\r\x1b[2K" + line
+        self.stream.write(rendered)
         self.stream.flush()
         self._terminal_progress_active = True
+        self._terminal_progress_line_count = line_count
 
     @staticmethod
     def _require_label(label: Stage) -> None:
@@ -295,8 +302,14 @@ class StageTimer:
                 text = f"{self._display_stage_name(label)}: started"
             else:
                 if self._terminal_progress_active:
-                    self.stream.write("\x1b[1A\r\x1b[2K\n\r\x1b[2K\n")
+                    line_count = max(1, self._terminal_progress_line_count)
+                    move_up = f"\x1b[{line_count - 1}A" if line_count > 1 else ""
+                    self.stream.write(move_up + "\r\x1b[2K")
+                    for _ in range(line_count - 1):
+                        self.stream.write("\n\r\x1b[2K")
+                    self.stream.write("\n")
                     self._terminal_progress_active = False
+                    self._terminal_progress_line_count = 0
                 elapsed_ms = extra.get("elapsed_ms")
                 elapsed = (self._elapsed_text(elapsed_ms)
                            if type(elapsed_ms) is int and elapsed_ms >= 0 else "unknown time")
@@ -468,6 +481,7 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 kill_after: float = 0, new_session: bool = True,
                  preserve_stdout: bool = False,
                  preserve_capture_prefix: bool = False,
+                 elapsed_offset_seconds: float = 0,
                  progress: Callable[[float], Mapping[str, object] | None] | None = None,
                  terminal_progress: Callable[[float], Mapping[str, object] | None] | None = None,
                  ) -> subprocess.CompletedProcess:
@@ -481,6 +495,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             or type(progress_interval) not in (int, float)
             or not math.isfinite(progress_interval)
             or progress_interval < 0 or progress_interval > 3600
+            or type(elapsed_offset_seconds) not in (int, float)
+            or not math.isfinite(elapsed_offset_seconds)
+            or elapsed_offset_seconds < 0 or elapsed_offset_seconds > 86400
             or type(preserve_stdout) is not bool
             or type(preserve_capture_prefix) is not bool
             or (progress is not None and not callable(progress))
@@ -687,6 +704,9 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
                 fields: dict[str, object] = {"operation": operation or "subprocess"}
                 if progress is not None:
                     fields.update(progress(elapsed_seconds) or {})
+                if elapsed_offset_seconds:
+                    fields["startup_elapsed_ms"] = max(
+                        0, round((elapsed_offset_seconds + elapsed_seconds) * 1000))
                 if not interactive_progress:
                     reporter.progress(
                         stage,
@@ -700,7 +720,10 @@ def run_process(argv: list[str], *, timeout: float, capture: bool = True,
             if (interactive_progress and next_terminal_refresh is not None
                     and now >= next_terminal_refresh and process.poll() is None):
                 elapsed = max(0, round((now - started) * 1000))
-                fields = dict(terminal_progress(now - started) or {})
+                total_elapsed = elapsed_offset_seconds + max(0.0, now - started)
+                fields = dict(terminal_progress(total_elapsed) or {})
+                if elapsed_offset_seconds:
+                    fields["startup_elapsed_ms"] = max(0, round(total_elapsed * 1000))
                 countdown = max(
                     0, math.ceil((next_progress - now) if next_progress is not None else 0))
                 if progress is not None:

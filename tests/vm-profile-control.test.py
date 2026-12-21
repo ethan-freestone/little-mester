@@ -3040,6 +3040,7 @@ server.close()
             Stage=SimpleNamespace(
                 PROFILE_PREFLIGHT="preflight",
                 PROFILE_WORKSPACE_SERVICES="workspace-services",
+                PROFILE_VM_START_HANDOFF="vm-start-handoff",
                 PROFILE_VM_START_READINESS="vm-start-readiness"),
             run_process=lambda argv, **kwargs: systemd_run(argv, **kwargs))
 
@@ -3360,14 +3361,14 @@ server.close()
         unit = "little-mester-vm-profile-0123456789ab.service"
         result = subprocess.CompletedProcess([], 0, "activating\n", "")
         with mock.patch.object(CONTROL.subprocess, "run", return_value=result) as run:
-            self.assertEqual(CONTROL._profile_vm_start_readiness_state(unit), "activating")
+            self.assertEqual(CONTROL._profile_start_unit_state(unit), "activating")
         self.assertEqual(run.call_args.args[0], [
             "/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit])
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
 
         malformed = subprocess.CompletedProcess([], 0, "unexpected private state\n", "")
         with mock.patch.object(CONTROL.subprocess, "run", return_value=malformed):
-            self.assertEqual(CONTROL._profile_vm_start_readiness_state(unit), "unknown")
+            self.assertEqual(CONTROL._profile_start_unit_state(unit), "unknown")
 
     def test_profile_up_starts_workspace_unit_before_qemu_unit(self):
         owner_uid = 1000
@@ -3418,6 +3419,7 @@ server.close()
             Stage=SimpleNamespace(
                 PROFILE_PREFLIGHT="preflight",
                 PROFILE_WORKSPACE_SERVICES="workspace-services",
+                PROFILE_VM_START_HANDOFF="vm-start-handoff",
                 PROFILE_VM_START_READINESS="vm-start-readiness"),
             StageTimer=lambda **_kwargs: timer,
             run_process=lambda argv, **kwargs: (
@@ -3438,7 +3440,7 @@ server.close()
                         (object(), mapping, instance),
                         (object(), reloaded_mapping, reloaded_instance)]}),
                     ("_systemd_state", {"return_value": "inactive"}),
-                    ("_profile_vm_start_readiness_state", {"return_value": "activating"}),
+                    ("_profile_start_unit_state", {"return_value": "activating"}),
                     ("_prepare_profile_workspace", {"return_value": (mapping, instance)}),
                     ("_ensure_runtime_dirs", {}),
                     ("_verify_profile_virtiofs_root", {}),
@@ -3477,20 +3479,39 @@ server.close()
                                  instance.vm_unit])
         self.assertIn("--no-block", systemd_argv[1])
         self.assertNotIn("--no-block", systemd_argv[2])
-        self.assertEqual(len(progress_calls), 1)
-        self.assertEqual(progress_calls[0][1]["progress_interval"], 15)
-        self.assertEqual(progress_calls[0][1]["stage"], "vm-start-readiness")
-        self.assertEqual(progress_calls[0][1]["operation"], "profile_vm_start_readiness")
+        self.assertEqual(len(progress_calls), 3)
+        workspace_call, handoff_call, readiness_call = progress_calls
+        self.assertEqual(workspace_call[1]["progress_interval"], 5)
+        self.assertEqual(workspace_call[1]["stage"], "workspace-services")
+        self.assertEqual(workspace_call[1]["operation"], "profile_workspace_service_start")
+        self.assertEqual(handoff_call[1]["progress_interval"], 5)
+        self.assertEqual(handoff_call[1]["stage"], "vm-start-handoff")
+        self.assertEqual(handoff_call[1]["operation"], "profile_vm_start_handoff")
+        self.assertEqual(readiness_call[1]["progress_interval"], 15)
+        self.assertEqual(readiness_call[1]["stage"], "vm-start-readiness")
+        self.assertEqual(readiness_call[1]["operation"], "profile_vm_start_readiness")
         with mock.patch.object(
-                CONTROL, "_profile_vm_start_readiness_state", return_value="activating"):
+                CONTROL, "_profile_start_unit_state", return_value="activating"):
             self.assertEqual(
-                progress_calls[0][1]["progress"](0),
+                workspace_call[1]["progress"](0),
+                {"waiting_for": "profile workspace service startup", "unit_state": "activating"},
+            )
+            self.assertEqual(
+                workspace_call[1]["terminal_progress"](0),
+                {"waiting_for": "profile workspace service startup (systemd activating)"},
+            )
+            self.assertEqual(
+                handoff_call[1]["progress"](0),
+                {"waiting_for": "systemd VM start handoff", "unit_state": "activating"},
+            )
+            self.assertEqual(
+                readiness_call[1]["progress"](0),
                 {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"},
             )
             self.assertEqual(
-                progress_calls[0][1]["terminal_progress"](0),
+                readiness_call[1]["terminal_progress"](0),
                 {"waiting_for": "strict guest SSH readiness (systemd activating)",
-                 "typical_duration": "Ariadne observed ~145s; host varies"},
+                 "typical_duration": "Ariadne observed 145–146s; host varies"},
             )
         verify_started.assert_called_once_with(instance, mapping)
 
