@@ -341,15 +341,47 @@ class HostedSystemUnitTests(unittest.TestCase):
     def test_namespace_diagnostics_uses_provenance_guard_not_kvm_guard(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = pathlib.Path(temp) / "diagnostics"
+            lock_fixture = {
+                "parent": {"device": 1, "inode": 2, "uid": 0, "gid": 3, "mode": 0o750},
+                "lock": {"device": 1, "inode": 4, "uid": 0, "gid": 3, "mode": 0o660},
+            }
             with mock.patch.object(unit, "hosted_runner_guard") as provenance, \
                     mock.patch.object(unit, "hosted_kvm_guard",
                                       side_effect=AssertionError("diagnostics required KVM")) as kvm, \
                     mock.patch.object(unit, "production_host_preflight"), \
                     mock.patch.object(unit, "disposable_workspace_path", return_value=workspace), \
-                    mock.patch.object(unit, "run_workspace_bind_reproductions"):
+                    mock.patch.object(unit, "_ensure_diagnostic_control_group") as ensure_group, \
+                    mock.patch.object(unit, "_run_diagnostic_lock_fixture",
+                                      side_effect=[lock_fixture, {}]) as lock_fixture_run, \
+                    mock.patch.object(unit, "run_workspace_bind_reproductions") as reproductions:
                 self.assertEqual(unit.namespace_diagnostics_only(), 0)
             provenance.assert_called_once_with()
             kvm.assert_not_called()
+            ensure_group.assert_called_once_with()
+            self.assertEqual(lock_fixture_run.call_args_list, [
+                mock.call("create"),
+                mock.call("cleanup", expected=lock_fixture),
+            ])
+            reproductions.assert_called_once_with(workspace)
+
+    def test_namespace_diagnostics_preserves_a_preexisting_workspace_before_fixture_setup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = pathlib.Path(temp) / "diagnostics"
+            workspace.mkdir(mode=0o700)
+            sentinel = workspace / "owner-data"
+            sentinel.write_text("preserve", encoding="ascii")
+            with mock.patch.object(unit, "hosted_runner_guard"), \
+                    mock.patch.object(unit, "production_host_preflight"), \
+                    mock.patch.object(unit, "disposable_workspace_path", return_value=workspace), \
+                    mock.patch.object(unit, "_ensure_diagnostic_control_group") as ensure_group, \
+                    mock.patch.object(unit, "_run_diagnostic_lock_fixture") as lock_fixture, \
+                    self.assertRaisesRegex(
+                        RuntimeError, "preserving pre-existing namespace-diagnostic workspace"):
+                unit.namespace_diagnostics_only()
+
+            ensure_group.assert_not_called()
+            lock_fixture.assert_not_called()
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "preserve")
 
     def test_default_acceptance_and_cleanup_still_enter_kvm_guard(self):
         with mock.patch.object(unit, "hosted_kvm_guard",
