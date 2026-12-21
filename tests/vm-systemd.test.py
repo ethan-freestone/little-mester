@@ -573,6 +573,9 @@ class SystemdPolicyTests(unittest.TestCase):
             trust_key = config / "profile-control-trust.pem"
             trust_key.write_bytes(b"pre-enrolled public key")
             trust_key.chmod(0o644)
+            owner_record = config / "profile-control-owner.json"
+            owner_record.write_text("signed transaction owner record", encoding="ascii")
+            owner_record.chmod(0o600)
             control_gid = 4321
             directory_info = SimpleNamespace(
                 st_mode=stat.S_IFDIR | 0o750, st_uid=0, st_gid=control_gid)
@@ -593,6 +596,7 @@ class SystemdPolicyTests(unittest.TestCase):
 
             with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
                   mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer, "OWNER_RECORD", owner_record),
                   mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
                   mock.patch.object(system_installer.os, "fstat", return_value=lock_info)):
                 system_installer._ensure_profile_control_substrate(control_gid)
@@ -601,9 +605,23 @@ class SystemdPolicyTests(unittest.TestCase):
             unexpected.write_text("preserve me")
             with (mock.patch.object(system_installer, "CODE_UPDATE_LOCK", lock),
                   mock.patch.object(system_installer, "PROFILE_CONTROL_TRUST_KEY", trust_key),
+                  mock.patch.object(system_installer, "OWNER_RECORD", owner_record),
                   mock.patch.object(system_installer.os, "lstat", side_effect=lstat),
                   self.assertRaisesRegex(RuntimeError, "unexpected config substrate entries")):
                 system_installer._ensure_profile_control_substrate(control_gid)
+
+    def test_fresh_system_install_allows_only_the_known_profile_control_config_entries(self):
+        allowed = system_installer.FIXED_CONFIG_ALLOWED_ENTRIES
+        self.assertTrue({
+            "code-update.lock", "profile-control-trust.pem",
+            "profile-control-owner.json", "profiles", "workspace.json",
+        }.issubset(allowed))
+        self.assertNotIn("foreign.conf", allowed)
+        installer_source = (ROOT / "tools/vm-system-install").read_text()
+        preflight = installer_source[installer_source.index("def preflight("):
+                                     installer_source.index("def ensure_dir(")]
+        self.assertIn("FIXED_CONFIG_ALLOWED_ENTRIES", preflight)
+        self.assertIn("_code_update_lock_state(control_group.gr_gid)", preflight)
 
     def test_qemu_is_main_process_and_service_policy_has_bounded_cgroup_fallback(self):
         unit = (ROOT / "systemd/little-mester-vm.service").read_text()

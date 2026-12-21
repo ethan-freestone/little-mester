@@ -228,6 +228,15 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         self.assertNotIn("needs:", transient)
         self.assertNotIn("needs:", production)
 
+    def test_unit_contract_bootstrap_uses_shared_opt_ancestry_preparation(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        unit_contract = workflow.split("  vm-unit-contract:", 1)[1].split(
+            "  # ── 4.", 1)[0]
+        self.assertIn("bash tests/ci-kvm-host-dependencies.sh update", unit_contract)
+        self.assertLess(
+            unit_contract.index("ci-kvm-host-dependencies.sh update"),
+            unit_contract.index("--bootstrap-profile-control"))
+
     def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         profile = workflow.split("  vm-profile-integration:", 1)[1].split(

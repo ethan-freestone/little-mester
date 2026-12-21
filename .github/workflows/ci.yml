@@ -62,7 +62,7 @@ jobs:
         run: |
           mapfile -t packages < <(python3 -I lib/vm/host-dependencies.py ci-tools --list-packages apt)
           test "${#packages[@]}" -gt 0
-          sudo apt-get update -qq
+          bash tests/ci-kvm-host-dependencies.sh update
           sudo apt-get install -y --no-install-recommends --no-upgrade --no-remove "${packages[@]}"
       - name: Install pinned OpenCode for real-binary config and TUI regressions
         run: |

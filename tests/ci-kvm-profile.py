@@ -37,9 +37,11 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 PROFILE_NAME = "ci-profile"
 PROFILE_PEER_NAME = "ci-profile-peer"
 PROFILE_QUALIFICATION_NAMES = (PROFILE_NAME, PROFILE_PEER_NAME)
+PROFILE_CONTROL_RECOVERY_BASE_SHA = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
 TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
 CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+PROFILE_STAGE_REPORTER = pathlib.Path("/usr/lib/little-mester-vm/vm-stage-reporting.py")
 CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
 PROFILE_PROBE_PARENT = pathlib.Path("/var/lib/little-mester-vm")
 PROFILE_PROBE_MARKER_ROOT = PROFILE_PROBE_PARENT / "acceptance-probe-accounts"
@@ -889,10 +891,11 @@ def run(argv: list[str], *, timeout: int = 60, check: bool = True,
 def run_public_cli_approved(arguments: list[str], *, env: dict[str, str] | None = None,
                             timeout: int = 1800, check: bool = True,
                             required_confirmation: str | None = None,
-                            stage_callback=None) -> subprocess.CompletedProcess:
+                            stage_callback=None,
+                            lab_path: pathlib.Path | None = None) -> subprocess.CompletedProcess:
     """Drive only the public CLI's visible yes/no or exact profile-removal prompt."""
     global PROFILE_LAST_COMMAND, PROFILE_LAST_COMMAND_STAGE, PROFILE_LAST_COMMAND_RESULT
-    argv = [str(REPO / "lab"), "vm", *arguments]
+    argv = [str(REPO / "lab" if lab_path is None else lab_path), "vm", *arguments]
     child_env = os.environ.copy()
     if env is not None:
         child_env.update(env)
@@ -7372,6 +7375,205 @@ def shutdown_profile_qualification(
           f"workspace_marker_retained={str(workspace_retained).lower()}", flush=True)
 
 
+def qualify_profile_control_recovery(
+        instance, env: dict[str, str], workspace_marker: pathlib.Path | None,
+        workspace_token: str | None, disk_marker: str | None,
+        disk_value: str | None) -> None:
+    """Exercise signed recovery from the historical required-reporter stop guard."""
+    global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
+    current_helper = (REPO / "lib/vm/profile-control.py").read_bytes()
+    unit_names = CONTROL._profile_unit_names(instance)
+    mapping_path = pathlib.Path("/etc/little-mester-vm/profiles") / instance.name / "profile.json"
+    mapping_before = json.loads(
+        SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+    disk_before = SINGLETON_CI.protected_path_lstat(instance.disk)
+    require(disk_before is not None and stat.S_ISREG(disk_before["mode"]),
+            "recovery fixture has no protected profile disk")
+
+    def restore_candidate_control() -> None:
+        """Leave the disposable runner on corrected control even after a failed assertion."""
+        states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
+        if any(state.get("ActiveState") in
+               ("active", "activating", "deactivating", "reloading") for state in states):
+            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", *unit_names],
+                timeout=90, check=False)
+        states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
+        require(all(state.get("ActiveState") in ("inactive", "failed")
+                    and state.get("MainPID") == "0" for state in states),
+                "recovery fixture could not be stopped by native systemd")
+        installed_helper = SINGLETON_CI.protected_file_bytes(
+            CONTROL_HELPER, limit=4 * 1024 * 1024)
+        reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
+        if installed_helper != current_helper or reporter_info is None:
+            result = run_public_cli_approved(
+                ["control", "update"], env=env, timeout=1800, check=False,
+                required_confirmation="update")
+            require(result.returncode == 0,
+                    "cleanup could not restore the current signed control candidate")
+        result = run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
+                     timeout=90, check=False, env=env, capture_diagnostics=True)
+        require(result.returncode == 0,
+                "cleanup could not remove stopped profile runtime artifacts")
+        PROFILE_STARTED = False
+
+    worktree_parent = tempfile.TemporaryDirectory(
+        prefix="lm-profile-old-control-", dir=os.environ.get("RUNNER_TEMP"))
+    legacy_checkout = pathlib.Path(worktree_parent.name) / "legacy"
+    worktree_added = False
+    try:
+        PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_old_helper_install"
+        old_helper_result = subprocess.run(
+            ["/usr/bin/git", "-C", str(REPO), "show",
+             f"{PROFILE_CONTROL_RECOVERY_BASE_SHA}:lib/vm/profile-control.py"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=False)
+        require(old_helper_result.returncode == 0 and old_helper_result.stdout,
+                "historical shutdown-defective helper source is unavailable")
+        historical_down_gate = (
+            b'    if operation == "down":\n'
+            b'        reporting = _stage_reporting()\n')
+        require(historical_down_gate in old_helper_result.stdout,
+                "pinned historical helper no longer has the required-reporter shutdown path")
+        # Keep the current asset/manifest verifier so the fixture can start with
+        # today's signed bundle; reproduce only the historical down dependency.
+        current_helper_source = current_helper.decode("utf-8")
+        corrected_down_gate = (
+            '    if operation == "down":\n'
+            '        reporting, timer = _optional_stage_reporting()\n')
+        historical_fixture_gate = (
+            '    if operation == "down":\n'
+            '        reporting = _stage_reporting()\n'
+            '        timer = reporting.StageTimer(stream=sys.stderr)\n')
+        require(current_helper_source.count(corrected_down_gate) == 1,
+                "corrected shutdown reporting gate changed; recovery fixture must be reviewed")
+        broken_helper = current_helper_source.replace(
+            corrected_down_gate, historical_fixture_gate, 1).encode("utf-8")
+        run(["/usr/bin/git", "-C", str(REPO), "worktree", "add", "--detach",
+             str(legacy_checkout), os.environ["GITHUB_SHA"]], timeout=60)
+        worktree_added = True
+        legacy_helper_path = legacy_checkout / "lib/vm/profile-control.py"
+        legacy_helper_path.write_bytes(broken_helper)
+        run(["/usr/bin/git", "-C", str(legacy_checkout), "add", "--",
+             "lib/vm/profile-control.py"], timeout=30)
+        run(["/usr/bin/git", "-C", str(legacy_checkout), "-c",
+             "user.name=Little Mester CI", "-c", "user.email=ci@example.invalid",
+             "commit", "--message", "CI recovery fixture: prior profile helper"], timeout=60)
+        run_public_cli_approved(
+            ["control", "update"], env=env, timeout=1800,
+            required_confirmation="update", lab_path=legacy_checkout / "lab")
+        require(SINGLETON_CI.protected_file_bytes(CONTROL_HELPER, limit=4 * 1024 * 1024)
+                == broken_helper,
+                "public signed update did not install the historical shutdown-guard fixture")
+        run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
+            timeout=1050, env=env, capture_diagnostics=True)
+        PROFILE_STARTED = True
+        for unit in unit_names:
+            require(SINGLETON_CI.service_state(unit).get("ActiveState") == "active",
+                    f"historical control did not start the exact recovery fixture: {unit}")
+
+        reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
+        require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
+                and reporter_info["uid"] == 0 and reporter_info["gid"] == 0
+                and stat.S_IMODE(reporter_info["mode"]) == 0o644
+                and reporter_info["nlink"] == 1,
+                "historical control recovery reporter has unexpected protected metadata")
+        run(["/usr/bin/sudo", "-n", "/usr/bin/rm", "--", str(PROFILE_STAGE_REPORTER)],
+            timeout=30)
+        failed_down = run_public_cli_approved(
+            ["profile", "down", instance.name], env=env, timeout=90, check=False)
+        failed_down_text = failed_down.stdout.decode("utf-8", "replace").casefold()
+        require(failed_down.returncode != 0 and "report" in failed_down_text,
+                "historical control did not reproduce the missing-reporter shutdown refusal")
+        require(all(SINGLETON_CI.service_state(unit).get("ActiveState") == "active"
+                    for unit in unit_names),
+                "broken shutdown changed profile unit state before systemd recovery")
+
+        PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_systemd_stop"
+        run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", *unit_names],
+            timeout=90)
+        for unit in unit_names:
+            state = SINGLETON_CI.service_state(unit)
+            require(state.get("ActiveState") in ("inactive", "failed")
+                    and state.get("MainPID") == "0",
+                    f"native systemd recovery left a profile unit active: {unit}")
+
+        PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_signed_update"
+        run_public_cli_approved(
+            ["control", "update"], env=env, timeout=1800,
+            required_confirmation="update")
+        require(SINGLETON_CI.protected_file_bytes(CONTROL_HELPER, limit=4 * 1024 * 1024)
+                == current_helper,
+                "public signed update did not restore the exact candidate control helper")
+        reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
+        require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
+                and reporter_info["uid"] == 0 and reporter_info["gid"] == 0
+                and stat.S_IMODE(reporter_info["mode"]) == 0o644,
+                "signed control update did not restore the shared reporter asset")
+
+        run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
+            timeout=1050, env=env, capture_diagnostics=True)
+        if disk_marker is not None and disk_value is not None:
+            profile_guest_exec(
+                instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                    "verify", disk_marker, disk_value),
+                phase="profile_control_recovery_disk_persistence")
+        if workspace_marker is not None and workspace_token is not None:
+            verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
+        reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
+        require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
+                and reporter_info["uid"] == 0 and reporter_info["gid"] == 0
+                and stat.S_IMODE(reporter_info["mode"]) == 0o644
+                and reporter_info["nlink"] == 1,
+                "reporter disappeared before the corrected shutdown qualification")
+        run(["/usr/bin/sudo", "-n", "/usr/bin/rm", "--", str(PROFILE_STAGE_REPORTER)],
+            timeout=30)
+        corrected_down = run(
+            [str(REPO / "lab"), "vm", "profile", "down", instance.name],
+            timeout=90, check=False, env=env, capture_diagnostics=True)
+        require(corrected_down.returncode == 0,
+                "corrected profile helper still depends on the optional reporter to stop")
+        require(all(SINGLETON_CI.service_state(unit).get("ActiveState")
+                    in ("inactive", "failed") for unit in unit_names),
+                "corrected down did not stop all exact profile services without the reporter")
+        run_public_cli_approved(
+            ["control", "update"], env=env, timeout=1800,
+            required_confirmation="update")
+        reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
+        require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
+                and reporter_info["uid"] == 0 and reporter_info["gid"] == 0
+                and stat.S_IMODE(reporter_info["mode"]) == 0o644,
+                "signed update could not repair reporter absence after corrected shutdown")
+        mapping_after = json.loads(
+            SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
+        disk_after = SINGLETON_CI.protected_path_lstat(instance.disk)
+        require(mapping_after["runtime"] == mapping_before["runtime"]
+                and mapping_after["workspace"] == mapping_before["workspace"]
+                and mapping_after["provisioning"] == mapping_before["provisioning"]
+                and disk_after is not None
+                and (disk_after["device"], disk_after["inode"])
+                == (disk_before["device"], disk_before["inode"]),
+                "control recovery changed the runtime pin, workspace assignment, or profile disk")
+        PROFILE_STARTED = False
+        print("profile_control_recovery=PASS historical_shutdown_guard=true "
+              "missing_reporter_refused=true "
+              "systemd_stop=true signed_update=true optional_reporter_down=true "
+              "runtime_workspace_disk_preserved=true "
+              f"disk_marker_verified={str(disk_marker is not None).lower()} "
+              f"workspace_marker_verified={str(workspace_marker is not None).lower()}",
+              flush=True)
+    finally:
+        if worktree_added:
+            run(["/usr/bin/git", "-C", str(REPO), "worktree", "remove", "--force",
+                 str(legacy_checkout)], timeout=60, check=False)
+        worktree_parent.cleanup()
+        try:
+            restore_candidate_control()
+        except BaseException as error:  # noqa: BLE001 - report cleanup without hiding qualification failure
+            detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+            print(f"profile_control_recovery_cleanup=FAIL error={type(error).__name__}: {detail}",
+                  file=sys.stderr, flush=True)
+
+
 def finish_profile_functional_acceptance(profile_functional_started: float) -> None:
     """Report functional completion after shutdown; retain earlier stage failures."""
     failure = _mandatory_functional_failure()
@@ -7924,6 +8126,14 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
 
     shutdown_profile_qualification(
         instance, peer_instance, workspace_marker, workspace_token, mapping_path, env)
+    qualify_profile_control_recovery(
+        instance, env,
+        workspace_marker if workspace_coherence_failure is None
+        and workspace_persistence_post_failure is None else None,
+        workspace_token if workspace_coherence_failure is None
+        and workspace_persistence_post_failure is None else None,
+        persistence_marker if disk_persistence_created else None,
+        persistence_value if disk_persistence_created else None)
 
     finish_profile_functional_acceptance(profile_functional_started)
     qualify_public_profile_control_teardown(

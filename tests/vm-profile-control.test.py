@@ -9939,32 +9939,20 @@ class SingletonBootstrapStateTests(unittest.TestCase):
 
 
 class AriadneStopRunbookTests(unittest.TestCase):
-    def test_stop_script_checks_sigterm_and_proves_cgroup2_membership_files(self):
+    def test_recovery_runbook_uses_exact_native_units_and_public_signed_update(self):
         text = (ROOT / "docs/vm-profile-ariadne-runbook.md").read_text(encoding="utf-8")
-        marker = "sudo -n /usr/bin/python3 -I - <<'PY'\n"
-        self.assertEqual(text.count(marker), 1)
-        start = text.index(marker) + len(marker)
-        end = text.index("\nPY\n```", start)
-        source = text[start:end]
-        compile(source, "ariadne-admin-stop-runbook", "exec")
-        self.assertIn('"KillSignal"', source)
-        self.assertIn('values["KillSignal"] != "15"', source)
-        self.assertIn('values["SuccessAction"] != "none"', source)
-        self.assertIn('values["FailureAction"] != "none"', source)
-        self.assertIn('values["StartLimitAction"] != "none"', source)
-        self.assertIn('values["JobTimeoutAction"] != "none"', source)
-        self.assertIn('command_record(values["ExecStartPre"]) != expected_start_pre', source)
-        self.assertIn('command_record(values["ExecStartPost"]) != expected_start_post', source)
-        self.assertIn('command_record(values["ExecCondition"]) is not None', source)
-        self.assertIn('values["OnFailure"] or values["OnSuccess"]', source)
-        self.assertIn('matches != [("/", "cgroup2")]', source)
-        self.assertIn('("cgroup.procs", "cgroup.threads")', source)
-        self.assertIn("require_cgroup_membership_files(current, require_empty=True)", source)
-        self.assertIn("except FileNotFoundError:\n        validate_cgroup_mount()", source)
-        self.assertIn("def verify_fixed_renderer(profile):", source)
-        self.assertIn('{"schema_version": 1, "operation": "verify", "name": profile}', source)
-        self.assertIn("verify_fixed_renderer(profile)", source)
-        self.assertIn('values["User"] != str(OWNER_UID)', source)
+        self.assertNotIn("sudo -n /usr/bin/python3 -I - <<'PY'", text)
+        self.assertIn('PROFILE_NAMES=(ariadne-test-1 ariadne-test-2 ariadne-test-3)', text)
+        self.assertIn("PROFILE_UNITS+=(\"little-mester-vm-profile-${prefix}${role}.service\")", text)
+        self.assertIn('sudo /usr/bin/systemctl stop "${PROFILE_UNITS[@]}"', text)
+        self.assertIn('sudo /usr/bin/systemctl show --property=ActiveState --value "$unit"', text)
+        self.assertIn("./lab vm control update", text)
+        self.assertIn("fixed QMP", text)
+        command = text.split("```bash\n", 1)[1].split("\n```", 1)[0]
+        parsed = subprocess.run(["/bin/bash", "-n"], input=command, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=5, check=False)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
 
     def test_full_renderer_verification_rejects_context_and_exec_prefix_changes(self):
         profile = "ariadne-test-1"
@@ -10183,6 +10171,63 @@ class SignedBundleTests(unittest.TestCase):
             verify.side_effect = RuntimeError("unverified root")
             with self.assertRaisesRegex(RuntimeError, "unverified"):
                 INSTALLER._validate_existing_profile_control_assets(targets)
+
+    def test_signed_update_repairs_only_a_missing_diagnostic_reporter(self):
+        reporter = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[
+            "lib/vm/vm-stage-reporting.py"][0]
+        helper = INSTALLER.PROFILE_CONTROL_HELPER
+        manifest_path = INSTALLER.PROFILE_CONTROL_MANIFEST
+        manifest_payload = b'{"schema_version":2}\n'
+
+        def receipt_row(payload, mode):
+            return {
+                "mode": mode,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "payload": base64.b64encode(payload).decode("ascii"),
+            }
+
+        reporter_row = receipt_row(b"old diagnostic reporter", 0o644)
+        helper_row = receipt_row(b"installed helper", 0o755)
+        manifest_row = receipt_row(manifest_payload, 0o644)
+        rows = {
+            str(reporter): reporter_row,
+            str(helper): helper_row,
+            str(manifest_path): manifest_row,
+        }
+        expected_paths = set(rows)
+        targets = {
+            reporter: (b"signed replacement reporter", 0o644),
+            helper: (b"signed replacement helper", 0o755),
+        }
+        states = {
+            reporter: None,
+            helper: {"uid": 0, "gid": 0, "mode": 0o755,
+                     "size": helper_row["size"], "sha256": helper_row["sha256"]},
+            manifest_path: {"uid": 0, "gid": 0, "mode": 0o644,
+                            "size": manifest_row["size"],
+                            "sha256": manifest_row["sha256"],
+                            "content": base64.b64encode(manifest_payload).decode("ascii")},
+        }
+        with mock.patch.object(INSTALLER, "_control_target_state", side_effect=states.get):
+            self.assertFalse(INSTALLER._receipt_matches_installed_assets(
+                rows, manifest_payload, targets, expected_paths=expected_paths))
+            self.assertTrue(INSTALLER._receipt_matches_installed_assets(
+                rows, manifest_payload, targets, expected_paths=expected_paths,
+                repairable_missing_paths=frozenset({str(reporter)})))
+
+            states[helper] = None
+            self.assertFalse(INSTALLER._receipt_matches_installed_assets(
+                rows, manifest_payload, targets, expected_paths=expected_paths,
+                repairable_missing_paths=frozenset({str(reporter)})))
+            states[helper] = {"uid": 0, "gid": 0, "mode": 0o755,
+                              "size": helper_row["size"], "sha256": helper_row["sha256"]}
+            states[reporter] = {"uid": 0, "gid": 0, "mode": 0o644,
+                                "size": len(b"tampered reporter"),
+                                "sha256": hashlib.sha256(b"tampered reporter").hexdigest()}
+            self.assertFalse(INSTALLER._receipt_matches_installed_assets(
+                rows, manifest_payload, targets, expected_paths=expected_paths,
+                repairable_missing_paths=frozenset({str(reporter)})))
 
     def test_schema1_control_assets_require_one_coherent_committed_receipt(self):
         transaction_id = "a" * 32

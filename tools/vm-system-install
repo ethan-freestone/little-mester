@@ -217,6 +217,11 @@ PROFILE_CONTROL_BOOTSTRAP_RECORD = pathlib.Path(
     "/var/lib/little-mester-vm-control-bootstrap.json")
 PROFILE_CONTROL_TRUST_KEY = pathlib.Path("/etc/little-mester-vm/profile-control-trust.pem")
 OWNER_RECORD = pathlib.Path("/etc/little-mester-vm/profile-control-owner.json")
+FIXED_CONFIG_ALLOWED_ENTRIES = frozenset({
+    *(pathlib.Path(path).name for path in PROVISION_FINALS[2:]),
+    "workspace.json", "profiles", CODE_UPDATE_LOCK.name,
+    PROFILE_CONTROL_TRUST_KEY.name, OWNER_RECORD.name,
+})
 PROFILE_CONTROL_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
 PROFILE_CONTROL_MANIFEST = pathlib.Path("/usr/libexec/little-mester-vm/control-manifest.json")
 PROFILE_CONTROL_SUDOERS = pathlib.Path("/etc/sudoers.d/little-mester-vm-profile-control")
@@ -2167,12 +2172,20 @@ def _fixed_control_target_paths() -> set[pathlib.Path]:
 
 def _receipt_matches_installed_assets(rows: dict[str, dict], manifest_payload: bytes,
                                       targets: dict[pathlib.Path, tuple[bytes, int]], *,
-                                      expected_paths: set[str]) -> bool:
-    if set(rows) != expected_paths or str(PROFILE_CONTROL_MANIFEST) not in rows:
+                                      expected_paths: set[str],
+                                      repairable_missing_paths: frozenset[str] = frozenset()
+                                      ) -> bool:
+    if (set(rows) != expected_paths or str(PROFILE_CONTROL_MANIFEST) not in rows
+            or not repairable_missing_paths.issubset(expected_paths)
+            or not repairable_missing_paths.issubset({str(path) for path in targets})):
         return False
     for raw_path, candidate in rows.items():
         path = pathlib.Path(raw_path)
         current = _control_target_state(path)
+        # The shared reporter is diagnostic-only. A signed control update can
+        # repair its absence without trusting or adopting any changed bytes.
+        if current is None and raw_path in repairable_missing_paths:
+            continue
         if not _candidate_state_matches(current, candidate):
             return False
         if path == PROFILE_CONTROL_MANIFEST:
@@ -2274,7 +2287,9 @@ def _authenticate_installed_control_assets(
     if manifest["assets"] != expected_assets:
         refuse("installed profile-control manifest inventory differs from its receipt")
     if not _receipt_matches_installed_assets(
-            rows, manifest_payload, {}, expected_paths=expected_paths):
+            rows, manifest_payload, targets, expected_paths=expected_paths,
+            repairable_missing_paths=frozenset({str(PROFILE_CONTROL_BUNDLE_FILES[
+                "lib/vm/vm-stage-reporting.py"][0])})):
         refuse("installed protected control assets differ from their committed receipt")
 
 
@@ -4038,8 +4053,11 @@ def _profile_control_bootstrap_state(
 def _ensure_profile_control_substrate(control_gid: int) -> None:
     config = CODE_UPDATE_LOCK.parent
     trust_key = PROFILE_CONTROL_TRUST_KEY
+    owner_record = OWNER_RECORD
     if trust_key.parent != config:
         refuse("all-absent bootstrap trust key is outside the fixed config substrate")
+    if owner_record.parent != config:
+        refuse("all-absent bootstrap owner record is outside the fixed config substrate")
     try:
         info = os.lstat(config)
     except FileNotFoundError:
@@ -4052,7 +4070,9 @@ def _ensure_profile_control_substrate(control_gid: int) -> None:
             or stat.S_IMODE(info.st_mode) != 0o750):
         refuse("all-absent bootstrap config substrate is unsafe")
     entries = set(os.listdir(config))
-    expected_entries = {CODE_UPDATE_LOCK.name, trust_key.name}
+    # The owner record is published by the signed control transaction and is
+    # authenticated against that transaction's candidate before this check.
+    expected_entries = {CODE_UPDATE_LOCK.name, trust_key.name, owner_record.name}
     if trust_key.name not in entries:
         refuse("all-absent bootstrap requires the pre-enrolled profile-control trust key")
     if entries - expected_entries:
@@ -4221,8 +4241,7 @@ def preflight(root: pathlib.Path, owner: str) -> None:
                                     PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256)
 
     for raw, allowed in (
-        ("/etc/little-mester-vm", {pathlib.Path(path).name for path in PROVISION_FINALS[2:]} |
-         {"workspace.json", "profiles", PROFILE_CONTROL_TRUST_KEY.name, OWNER_RECORD.name}),
+        ("/etc/little-mester-vm", FIXED_CONFIG_ALLOWED_ENTRIES),
         ("/var/lib/little-mester-vm",
          {pathlib.Path(PROVISION_FINALS[0]).name, pathlib.Path(PROVISION_FINALS[1]).name,
           *(pathlib.Path(path).name for path in PROVISION_PARTIALS), "profiles", "bases"}),
@@ -4232,6 +4251,14 @@ def preflight(root: pathlib.Path, owner: str) -> None:
             unexpected = {entry.name for entry in directory.iterdir()} - allowed
             if unexpected:
                 refuse(f"unexpected fixed system VM state exists; preserving {directory}")
+
+    try:
+        control_group = grp.getgrnam("lm-vm-control")
+    except KeyError:
+        if os.path.lexists(CODE_UPDATE_LOCK):
+            refuse("preserving code-update lock without its fixed control group")
+    else:
+        _code_update_lock_state(control_group.gr_gid)
 
     for path, uid, gid, mode, kind in (
             (OWNER_RECORD, 0, 0, 0o600, "file"),

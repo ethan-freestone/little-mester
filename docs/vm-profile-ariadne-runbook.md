@@ -80,426 +80,72 @@ public CLI specifically refuses and its diagnostic requires it.
   signing secret and is not Ariadne or release trust. The earlier named-profile
   integration baseline received earlier independent Sol reviews, but they do not
   cover this current shared-control/auth/liveness/startup-progress correction.
-  The most recent historical Sol-reviewed commit was
-  `f2fd388d11a31619df5a3ca7a0d613d15560f9c1`; its historical local validation is
-  not evidence for this worktree. Final Sol review and local validation of the
-  current candidate remain pending; no hosted qualification is claimed.
+  The hosted broken-to-corrected recovery regression is part of the profile
+  integration job but has not run on hosted KVM, and no physical-host acceptance
+  is claimed.
 
 ## Safe continuation for the reporter-blocked stop
 
-The current installed helper reportedly refuses `down` before shutdown because
-the shared reporter file is absent. The ordinary signed control update correctly
-refuses while any generated profile unit or job remains active. Do not stop the
-QEMU process manually, remove sockets/locks, or bypass the control transaction.
-An owner-authorized host administrator can use systemd's existing exact profile
-unit graph as a one-time graceful-stop route. Its VM unit `ExecStop` invokes the
-fixed QMP shutdown helper; systemd then applies the unit's existing timeout and
-control-group policy. This is an administrative workaround for the broken
-installed reporter, not a replacement lifecycle implementation.
+The installed helper reportedly refuses `down` before it reaches systemd because
+its optional shared reporter is absent. The normal signed update correctly
+refuses while any generated profile unit or job remains active. The minimal
+recovery is to ask native systemd to stop the exact reviewed profile unit names,
+then use the existing owner-approved signed control update. `systemctl stop`
+executes each unit's installed stop policy, including the VM unit's fixed QMP
+`ExecStop`, timeout, and control-group handling; do not signal QEMU or remove
+runtime artifacts directly.
 
-First, during an agreed maintenance window, have the profile owner and host
-administrator review `./lab vm profiles list` and `show` for **every** profile.
-Agree that no owner or administrator will run profile lifecycle commands or
-direct systemd starts until the control update is complete. Obtain explicit
-owner approval to stop every running named profile; the signed control update
-requires all named-profile units/jobs stopped. Set `OWNER_UID` to the UID
-independently confirmed by the owner (do not derive it from `sudo id -u`). Keep
-the literal profile list synchronized with the reviewed catalog. The command
-below never uses a wildcard or creates a lock. It takes the existing shared
-maintenance lease (compatible with QEMU's inherited shared lease), then the
-exclusive host-admission lock (to block a concurrent public `up`), and upgrades
-maintenance to exclusive only after the exact units are stopped and proved
-empty. The agreed maintenance window must also exclude concurrent owner `down`
-commands and direct administrator-initiated systemd starts; the shared lease
-alone does not exclude them. Before stopping each profile, the script invokes
-the installed read-only profile verifier under the owner-bound identity. That
-verifier compares each complete unit fragment byte-for-byte with the signed
-helper's renderer, rejecting unmodeled execution-context directives as well as
-changed command prefixes.
+Use an agreed maintenance window. The owner and administrator must review
+`./lab vm profiles list` and `show` for every entry, agree that the names below
+are the complete catalog, and record which profiles were running. No owner may
+run concurrent lifecycle commands, and no administrator may start or stop a
+profile unit outside the exact systemd stop below, until the signed update
+completes. The owner must explicitly approve stopping every profile in the
+reviewed catalog. Run this as the profile owner; replace `1000` only with the UID
+independently confirmed by that owner. If the catalog differs from the reviewed
+list, stop and update the reviewed list before proceeding.
 
 ```bash
+set -euo pipefail
+OWNER_UID=1000  # independently confirm; this must equal `id -u` for this owner session
+[[ "$OWNER_UID" == "$(id -u)" ]] || { echo "wrong profile-owner session" >&2; exit 1; }
+PROFILE_NAMES=(ariadne-test-1 ariadne-test-2 ariadne-test-3)
 sudo -v
-sudo -n /usr/bin/python3 -I - <<'PY'
-import fcntl
-import hashlib
-import json
-import os
-import pathlib
-import re
-import shlex
-import stat
-import subprocess
-
-OWNER_UID = 1000  # replace only after independent owner confirmation
-PROFILE_NAMES = ("ariadne-test-1", "ariadne-test-2", "ariadne-test-3")
-UNIT_RE = re.compile(
-    r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
-LOCK_DIR = "/run/little-mester-vm-control"
-HELPER = "/usr/libexec/little-mester-vm/profile-control"
-SHOW_PROPERTIES = (
-    "LoadState", "ActiveState", "MainPID", "ControlGroup", "FragmentPath",
-    "DropInPaths", "NeedDaemonReload", "ExecCondition", "ExecStartPre",
-    "ExecStart", "ExecStartPost", "ExecStop", "ExecStopPre", "ExecStopPost",
-    "ExecReload", "OnFailure", "OnSuccess", "SuccessAction", "FailureAction",
-    "StartLimitAction", "JobTimeoutAction", "Description", "Restart", "KillMode",
-    "KillSignal", "TimeoutStopUSec", "SendSIGKILL", "User",
-)
-
-def refuse(message):
-    raise SystemExit("STOP: " + message)
-
-lock_dir_fd = os.open(LOCK_DIR, os.O_RDONLY | os.O_DIRECTORY
-                      | os.O_NOFOLLOW | os.O_CLOEXEC)
-lock_dir_info = os.fstat(lock_dir_fd)
-if (not stat.S_ISDIR(lock_dir_info.st_mode) or lock_dir_info.st_uid != 0
-        or lock_dir_info.st_gid != 0 or stat.S_IMODE(lock_dir_info.st_mode) != 0o755):
-    refuse("existing control-lock directory has unsafe metadata")
-def take_existing_lock(name, operation, label):
-    fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                 dir_fd=lock_dir_fd)
-    info = os.fstat(fd)
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-        refuse("existing " + label + " lock has unsafe metadata")
-    try:
-        fcntl.flock(fd, operation | fcntl.LOCK_NB)
-    except BlockingIOError:
-        refuse(label + " lock is busy; do not bypass it")
-    return fd
-
-maintenance_fd = take_existing_lock("maintenance.lock", fcntl.LOCK_SH, "maintenance")
-admission_fd = take_existing_lock("host-admission.lock", fcntl.LOCK_EX, "host admission")
-
-def run_systemctl(*args, timeout=20):
-    result = subprocess.run(
-        ["/usr/bin/systemctl", *args], stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, timeout=timeout, check=False)
-    if result.returncode:
-        refuse("systemd query/stop failed")
-    return result.stdout
-
-def show(unit):
-    output = run_systemctl(
-        "show", "--no-pager", *[f"--property={name}" for name in SHOW_PROPERTIES], unit)
-    values = {}
-    for line in output.splitlines():
-        key, separator, value = line.partition("=")
-        if not separator or key not in SHOW_PROPERTIES or key in values:
-            refuse("systemd returned ambiguous effective-unit properties")
-        values[key] = value
-    if set(values) != set(SHOW_PROPERTIES):
-        refuse("systemd omitted effective-unit properties")
-    return values
-
-def command_record(value):
-    raw = value.strip()
-    if not raw:
-        return None
-    records = re.findall(r"\{([^{}]*)\}", raw)
-    if len(records) != 1 or re.sub(r"\{[^{}]*\}", "{}", raw) != "{}":
-        refuse("effective command has multiple or malformed records")
-    paths, argvs = [], []
-    for field in records[0].split(";"):
-        field = field.strip()
-        if field.startswith("path="):
-            paths.append(field[5:].strip())
-        elif field.startswith("argv[]="):
-            argvs.append(field[7:].strip())
-        elif field and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", field) is None:
-            refuse("effective command record is malformed")
-    if len(paths) != 1 or len(argvs) != 1:
-        refuse("effective command path/argv is incomplete or ambiguous")
-    try:
-        argv = tuple(shlex.split(argvs[0]))
-    except ValueError:
-        refuse("effective command argv cannot be parsed")
-    return paths[0], argv
-
-def verify_fixed_renderer(profile):
-    # The enrolled root helper re-renders every unit from the protected profile
-    # mapping and compares the complete fragment bytes, not only selected
-    # systemd properties or Exec lines. This also rejects WorkingDirectory,
-    # RootDirectory, environment, and other unreviewed execution-context edits.
-    request = json.dumps(
-        {"schema_version": 1, "operation": "verify", "name": profile},
-        separators=(",", ":")).encode("ascii") + b"\n"
-    result = subprocess.run(
-        ["/usr/bin/python3", "-I", HELPER], input=request,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env={"PATH": "/usr/bin:/bin", "SUDO_UID": str(OWNER_UID)},
-        timeout=120, check=False)
-    if result.returncode:
-        refuse("installed helper rejected full profile renderer verification")
-
-def verify_workspace_dropin(unit, paths):
-    expected_path = f"/etc/systemd/system/{unit}.d/20-workspace.conf"
-    if not paths:
-        return
-    if paths != (expected_path,):
-        refuse("workspace unit has an unexpected effective drop-in set")
-    path = pathlib.Path(expected_path)
-    info = os.lstat(path)
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
-        refuse("workspace drop-in has unsafe metadata")
-    lines = path.read_text(encoding="ascii").splitlines()
-    binds = [line for line in lines if line.startswith("BindPaths=")]
-    allowed = {"[Service]", "RootDirectoryStartOnly=yes", *binds}
-    if (lines.count("[Service]") != 1 or len(binds) != 2 or len(lines) != len(allowed)
-            or any(line not in allowed for line in lines)
-            or not any(line.endswith(":/workspace") for line in binds)
-            or not any(line.endswith(":/run/profile") for line in binds)):
-        refuse("workspace drop-in contains unexpected effective directives")
-
-def verify_effective(unit, profile, role):
-    values = show(unit)
-    expected_fragment = f"/etc/systemd/system/{unit}"
-    if (values["LoadState"] != "loaded" or values["FragmentPath"] != expected_fragment
-            or values["NeedDaemonReload"] != "no"
-            or values["ActiveState"] not in ("inactive", "failed", "active")
-            or re.fullmatch(r"(?:0|[1-9][0-9]*)", values["MainPID"]) is None):
-        refuse("unit fragment/load/reload evidence is not the expected current file")
-    if role == "vm" and values["User"] != str(OWNER_UID):
-        refuse("VM service identity differs from the owner-bound renderer")
-    if ((values["ActiveState"] == "active" and values["MainPID"] == "0")
-            or (values["ActiveState"] in ("inactive", "failed")
-                and values["MainPID"] != "0")):
-        refuse("unit ActiveState/MainPID evidence is inconsistent")
-    dropins = tuple(values["DropInPaths"].split())
-    if role == "workspace":
-        verify_workspace_dropin(unit, dropins)
-    elif dropins:
-        refuse("unit has an unexpected effective drop-in")
-    option = ("-B", "-I") if role in ("workspace", "metrics") else ("-I",)
-    action = "qemu" if role == "vm" else role
-    expected_argv = ("/usr/bin/python3", *option, HELPER, "service", action, profile)
-    if command_record(values["ExecStart"]) != ("/usr/bin/python3", expected_argv):
-        refuse("effective start command differs from the fixed profile renderer")
-    expected_start_pre = None
-    if role == "workspace":
-        expected_start_pre = ("/usr/bin/python3", (
-            "/usr/bin/python3", "-I", HELPER, "service", "workspace-check", profile))
-    if command_record(values["ExecCondition"]) is not None:
-        refuse("unit has an unexpected effective ExecCondition")
-    if command_record(values["ExecStartPre"]) != expected_start_pre:
-        refuse("effective start-pre command differs from the fixed profile renderer")
-    post_operation = {
-        "vm": "guest-ready",
-        "proxy": "proxy-ready",
-        "workspace": "workspace-socket-ready",
-        "metrics": "metrics-ready",
-    }[role]
-    post_arguments = ("$MAINPID",) if role == "vm" else ()
-    post_option = ("-B", "-I") if role in ("workspace", "metrics") else ("-I",)
-    expected_start_post = (
-        "/usr/bin/python3",
-        ("/usr/bin/python3", *post_option, HELPER, "service", post_operation,
-         profile, *post_arguments))
-    if command_record(values["ExecStartPost"]) != expected_start_post:
-        refuse("effective start-post command differs from the fixed profile renderer")
-    expected_stop = None
-    if role == "vm":
-        expected_stop = ("/usr/bin/python3", (
-            "/usr/bin/python3", "-I", HELPER, "service", "qmp-stop", profile, "$MAINPID"))
-    expected_description = f"Little Mester named VM profile {profile}"
-    if role != "vm":
-        expected_description = {
-            "proxy": f"Little Mester restricted egress proxy for profile {profile}",
-            "workspace": f"Little Mester workspace export for profile {profile}",
-            "metrics": f"Little Mester isolated host metrics for profile {profile}",
-        }[role]
-    if (values["Description"] != expected_description
-            or command_record(values["ExecStop"]) != expected_stop
-            or values["ExecStopPre"] or values["ExecStopPost"] or values["ExecReload"]
-            or values["Restart"] != "no"):
-        refuse("effective stop command differs from the fixed graceful QMP route")
-    if (values["OnFailure"] or values["OnSuccess"]
-            or values["SuccessAction"] != "none"
-            or values["FailureAction"] != "none"
-            or values["StartLimitAction"] != "none"
-            or values["JobTimeoutAction"] != "none"):
-        refuse("unit has an unexpected effective lifecycle action or failure hook")
-    expected_timeout = {"vm": "25s", "proxy": "10s", "workspace": "10s", "metrics": "5s"}[role]
-    # systemd exposes the effective KillSignal as its numeric signal value.
-    # The fixed VM renderer explicitly sets SIGTERM; other profile roles use
-    # systemd's SIGTERM default. Do not approve a route that could escalate to
-    # a different signal after the bounded graceful-stop timeout.
-    if (values["KillMode"] != "control-group" or values["KillSignal"] != "15"
-            or values["TimeoutStopUSec"] != expected_timeout
-            or values["SendSIGKILL"] != "yes"):
-        refuse("effective stop timeout/cgroup policy differs from the fixed renderer")
-    expected_cgroup = f"/system.slice/{unit}"
-    if (values["ControlGroup"] not in ("", expected_cgroup)
-            or (values["ActiveState"] == "active"
-                and values["ControlGroup"] != expected_cgroup)):
-        refuse("unit control-group path is unexpected")
-    return values
-
-def mountinfo_unescape(value):
-    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
-
-def require_cgroup_membership_files(directory, *, require_empty):
-    for name in ("cgroup.procs", "cgroup.threads"):
-        path = directory / name
-        try:
-            before = os.lstat(path)
-        except OSError:
-            refuse("cgroup membership evidence is unavailable")
-        if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode):
-            refuse("cgroup membership evidence is not a regular cgroup file")
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            refuse("cgroup membership evidence cannot be opened safely")
-        try:
-            opened = os.fstat(fd)
-            if ((opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
-                    or not stat.S_ISREG(opened.st_mode)):
-                refuse("cgroup membership evidence changed while opening")
-            if require_empty and os.read(fd, 1):
-                refuse("post-stop profile cgroup still contains a process/thread")
-        finally:
-            os.close(fd)
-
-def validate_cgroup_mount():
-    matches = []
-    try:
-        with open("/proc/self/mountinfo", "r", encoding="ascii") as mountinfo:
-            for line in mountinfo:
-                left, separator, right = line.partition(" - ")
-                before, after = left.split(), right.split()
-                if not separator or len(before) < 6 or len(after) < 3:
-                    refuse("cgroup mount table is malformed")
-                if mountinfo_unescape(before[4]) == "/sys/fs/cgroup":
-                    matches.append((mountinfo_unescape(before[3]), after[0]))
-    except (OSError, UnicodeError, ValueError):
-        refuse("cgroup mount table cannot be inspected")
-    if matches != [("/", "cgroup2")]:
-        refuse("/sys/fs/cgroup is not one unambiguous root cgroup2 mount")
-    mount = pathlib.Path("/sys/fs/cgroup")
-    try:
-        mount_info = os.lstat(mount)
-        system_slice = mount / "system.slice"
-        slice_info = os.lstat(system_slice)
-    except OSError:
-        refuse("system.slice cgroup is unavailable")
-    if (not stat.S_ISDIR(mount_info.st_mode) or stat.S_ISLNK(mount_info.st_mode)
-            or not stat.S_ISDIR(slice_info.st_mode) or stat.S_ISLNK(slice_info.st_mode)):
-        refuse("cgroup mount or system.slice identity is unsafe")
-    require_cgroup_membership_files(system_slice, require_empty=False)
-    return system_slice
-
-system_slice = validate_cgroup_mount()
-
-profiles = {}
-for name in PROFILE_NAMES:
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
-        refuse("profile name list is malformed")
-    identity = hashlib.sha256(f"{OWNER_UID}:{name}".encode("ascii")).hexdigest()[:12]
-    prefix = f"little-mester-vm-profile-{identity}"
-    profiles[name] = {
-        "vm": prefix + ".service",
-        "proxy": prefix + "-proxy.service",
-        "workspace": prefix + "-workspace.service",
-        "metrics": prefix + "-metrics.service",
-    }
-target_units = {unit for roles in profiles.values() for unit in roles.values()}
-jobs = run_systemctl("list-jobs", "--no-legend", "--no-pager")
-if any(UNIT_RE.fullmatch(word) for line in jobs.splitlines() for word in line.split()):
-    refuse("a generated profile systemd job is pending")
-listed = run_systemctl("list-units", "--all", "--type=service", "--no-legend", "--no-pager")
-for line in listed.splitlines():
-    columns = line.split()
-    if columns and UNIT_RE.fullmatch(columns[0]):
-        if len(columns) < 4:
-            refuse("generated profile unit state is malformed")
-        if columns[2] in ("active", "activating", "deactivating", "reloading") \
-                and columns[0] not in target_units:
-            refuse("an unlisted generated profile unit is active; expand owner-reviewed scope")
-
-for profile, roles in profiles.items():
-    verify_fixed_renderer(profile)
-    for role, unit in roles.items():
-        verify_effective(unit, profile, role)
-
-run_systemctl("stop", *sorted(target_units), timeout=60)
-
-def require_empty_cgroup(unit, control_group):
-    expected = f"/system.slice/{unit}"
-    if control_group not in ("", expected):
-        refuse("post-stop control-group identity changed")
-    # systemd normally clears ControlGroup after stop and may already have
-    # removed the unit cgroup. Its parent mount and system.slice membership
-    # files must be proved first; only then is absence meaningful.
-    root = system_slice / unit
-    try:
-        root_info = os.lstat(root)
-    except FileNotFoundError:
-        validate_cgroup_mount()
-        return
-    except OSError:
-        refuse("post-stop unit cgroup cannot be inspected")
-    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
-        refuse("post-stop cgroup path is unsafe")
-    pending = [root]
-    while pending:
-        current = pending.pop()
-        require_cgroup_membership_files(current, require_empty=True)
-        with os.scandir(current) as entries:
-            for entry in entries:
-                if entry.is_symlink():
-                    refuse("post-stop cgroup tree contains a symlink")
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(pathlib.Path(entry.path))
-
-jobs = run_systemctl("list-jobs", "--no-legend", "--no-pager")
-if any(UNIT_RE.fullmatch(word) for line in jobs.splitlines() for word in line.split()):
-    refuse("generated profile job remains after stop")
-listed = run_systemctl("list-units", "--all", "--type=service", "--no-legend", "--no-pager")
-for line in listed.splitlines():
-    columns = line.split()
-    if columns and UNIT_RE.fullmatch(columns[0]):
-        if len(columns) < 4:
-            refuse("post-stop generated profile unit state is malformed")
-        if columns[2] in ("active", "activating", "deactivating", "reloading"):
-            refuse("generated profile unit remains active or transitional")
-system_slice = validate_cgroup_mount()
-for profile, roles in profiles.items():
-    for role, unit in roles.items():
-        values = verify_effective(unit, profile, role)
-        if values["ActiveState"] not in ("inactive", "failed") or values["MainPID"] != "0":
-            refuse("post-stop unit state/MainPID is not inactive/zero")
-        require_empty_cgroup(unit, values["ControlGroup"])
-try:
-    fcntl.flock(maintenance_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    refuse("another maintenance lease remains after stop; do not update yet")
-print("Generated profile units are stopped; systemd jobs and cgroup processes are absent.")
-PY
+PROFILE_UNITS=()
+for name in "${PROFILE_NAMES[@]}"; do
+  prefix=$(printf '%s:%s' "$OWNER_UID" "$name" | sha256sum | cut -c1-12)
+  for role in "" -proxy -workspace -metrics; do
+    PROFILE_UNITS+=("little-mester-vm-profile-${prefix}${role}.service")
+  done
+done
+sudo /usr/bin/systemctl stop "${PROFILE_UNITS[@]}"
+for unit in "${PROFILE_UNITS[@]}"; do
+  state=$(sudo /usr/bin/systemctl show --property=ActiveState --value "$unit")
+  case "$state" in
+    inactive|failed) ;;
+    *) echo "STOP: $unit remains $state" >&2; exit 1 ;;
+  esac
+done
+./lab vm control update
 ```
 
-If a config check, stop result, lock upgrade, or postcondition differs, stop and
-preserve the state for administrator review. A failed lock upgrade is not
-permission to proceed with update. Do not stop the fixed singleton units or the
-separate `feat/vm-approach` development VM. Keep the maintenance window in force
-until the public control update is complete; the script releases its lock when it
-exits, so do not permit another operator/start between the stop and update. Once
-all generated named-profile services/jobs and cgroups are proven stopped, use a
-clean checkout of the final independently
-reviewed, committed candidate, verify its exact full SHA, and run the ordinary
-public `./lab vm control update` flow. Approve only the exact displayed candidate
-through the enrolled signed-control route. The update installs the shared
-reporter, browser-auth bridge, and callback-listener dependency without changing
-any profile runtime pin.
+Approve only the exact full candidate SHA displayed by the public update. Do not
+use the low-level installer, a root shell, a different checkout, or a wildcard
+unit stop. The signed updater takes its existing maintenance, catalog, and host
+admission locks and independently refuses if any profile unit/job is active or
+ambiguous. A stop failure or update refusal is a hard stop; preserve all state
+and diagnostics rather than trying another route. Use a clean checkout of the
+final independently reviewed, committed candidate, and verify its full SHA
+before the update. The exact generated profile unit names do not include the
+singleton/default VM or the original `feat/vm-approach` development VM.
 
-After successful update, use public `down` for each profile whose services were
-stopped so the fixed helper performs its guarded stale-artifact cleanup, then
-restart only profiles the owner wants running with `./lab vm --profile NAME up`
-using their existing workspace assignments (no `--dir`, `--reassign`, install,
-or runtime update). Run public `verify`, `status`, and `profiles show` and retain
-the output. Any refusal is a stop condition. This session has not operated on
-the host, installed the candidate, or tested this recovery route physically.
+After a successful update, use public `down` for each profile that was stopped
+so the corrected helper performs guarded stale-artifact cleanup. Restart only
+profiles recorded as running before maintenance, using their existing workspace
+assignments and runtime pins (no `--dir`, `--reassign`, install, or runtime
+update). Run public `verify`, `status`, and `profiles show`; retain the output.
+This session has not operated on Ariadne, installed the candidate, or tested the
+recovery route physically.
 
 ## Runtime inventory and safe reclamation after reboot
 
