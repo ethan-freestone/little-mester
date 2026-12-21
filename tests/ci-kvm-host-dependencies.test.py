@@ -21,16 +21,41 @@ class HostAptSetupTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.args_file = self.root / "apt-args"
+        self.opt_metadata = self.root / "opt-metadata"
+        self.opt_metadata.write_text("0:0:777:directory\n", encoding="ascii")
+        self.opt_chmod_log = self.root / "opt-chmod-log"
+        self.events = self.root / "events"
         self._executable("sudo", """#!/usr/bin/env bash
 set -euo pipefail
 [[ "${1:-}" == -n ]]
 shift
-exec "$@"
+case "${1:-}" in
+  /usr/bin/stat)
+    [[ "${2:-}" == -c && "${4:-}" == -- && "${5:-}" == /opt ]]
+    cat "$FAKE_OPT_METADATA_FILE"
+    ;;
+  /usr/bin/chmod)
+    [[ "${2:-}" == go-w && "${3:-}" == -- && "${4:-}" == /opt ]]
+    printf '%s\n' "$2 $3 $4" >> "$FAKE_OPT_CHMOD_LOG"
+    printf 'chmod\n' >> "$FAKE_EVENTS_FILE"
+    if [[ "${FAKE_OPT_CHMOD_STATUS:-0}" != 0 ]]; then
+      exit "$FAKE_OPT_CHMOD_STATUS"
+    fi
+    if [[ "${FAKE_OPT_CHMOD_NOOP:-0}" != 1 ]]; then
+      IFS=' ' read -r uid gid _mode kind < <(tr ':' ' ' < "$FAKE_OPT_METADATA_FILE")
+      printf '%s:%s:755:%s\n' "$uid" "$gid" "$kind" > "$FAKE_OPT_METADATA_FILE"
+    fi
+    ;;
+  *)
+    exec "$@"
+    ;;
+esac
 """)
         self._executable("apt-get", """#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$@" > "$FAKE_APT_ARGS_FILE"
 printf '%s\\n' "${FAKE_APT_OUTPUT:-apt mock succeeded}"
+printf 'apt\\n' >> "$FAKE_EVENTS_FILE"
 exit "${FAKE_APT_EXIT_STATUS:-0}"
 """)
 
@@ -39,20 +64,76 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
 
-    def _run(self, phase: str, *, status: int = 0, output: str = ""):
+    def _run(self, phase: str, *, status: int = 0, output: str = "",
+             opt_metadata: str | None = None, chmod_status: int = 0,
+             chmod_noop: bool = False,
+             runner_environment: str = "github-hosted"):
+        if opt_metadata is not None:
+            self.opt_metadata.write_text(opt_metadata + "\n", encoding="ascii")
         environment = os.environ.copy()
         environment.update({
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "RUNNER_TEMP": str(self.root),
+            "RUNNER_ENVIRONMENT": runner_environment,
             "FAKE_APT_ARGS_FILE": str(self.args_file),
             "FAKE_APT_EXIT_STATUS": str(status),
             "FAKE_APT_OUTPUT": output or "apt mock succeeded",
+            "FAKE_OPT_METADATA_FILE": str(self.opt_metadata),
+            "FAKE_OPT_CHMOD_LOG": str(self.opt_chmod_log),
+            "FAKE_OPT_CHMOD_STATUS": str(chmod_status),
+            "FAKE_OPT_CHMOD_NOOP": "1" if chmod_noop else "0",
+            "FAKE_EVENTS_FILE": str(self.events),
         })
         return subprocess.run(
             ["bash", str(SCRIPT), phase], env=environment,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=15, check=False,
         )
+
+    def test_repairs_only_opt_group_and_world_write_before_package_setup(self):
+        result = self._run("update")
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(self.opt_chmod_log.read_text(encoding="ascii"), "go-w -- /opt\n")
+        self.assertEqual(self.opt_metadata.read_text(encoding="ascii"), "0:0:755:directory\n")
+        self.assertEqual(self.events.read_text(encoding="ascii").splitlines(), ["chmod", "apt"])
+
+    def test_runner_ancestry_preparation_is_idempotent(self):
+        first = self._run("update")
+        second = self._run("install")
+        self.assertEqual(first.returncode, 0, first.stderr.decode("utf-8", "replace"))
+        self.assertEqual(second.returncode, 0, second.stderr.decode("utf-8", "replace"))
+        self.assertEqual(self.opt_chmod_log.read_text(encoding="ascii"), "go-w -- /opt\n")
+        self.assertEqual(self.events.read_text(encoding="ascii").splitlines(),
+                         ["chmod", "apt", "apt"])
+
+    def test_unsafe_opt_identity_and_failed_or_unverified_repair_fail_before_apt(self):
+        for metadata in ("1000:0:777:directory", "0:0:777:symbolic link"):
+            with self.subTest(metadata=metadata):
+                result = self._run("update", opt_metadata=metadata)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"reason=unsafe_opt_metadata", result.stderr)
+                self.assertFalse(self.args_file.exists())
+                self.assertFalse(self.opt_chmod_log.exists())
+
+        failed = self._run("update", opt_metadata="0:0:777:directory", chmod_status=1)
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn(b"reason=opt_permissions_not_repaired", failed.stderr)
+        self.assertFalse(self.args_file.exists())
+
+        unverified = self._run(
+            "update", opt_metadata="0:0:777:directory", chmod_noop=True)
+        self.assertEqual(unverified.returncode, 2)
+        self.assertIn(b"reason=unsafe_opt_metadata_after_repair", unverified.stderr)
+        self.assertFalse(self.args_file.exists())
+
+        chmod_before_self_hosted = self.opt_chmod_log.read_bytes()
+        self_hosted = self._run(
+            "update", opt_metadata="0:0:777:directory",
+            runner_environment="self-hosted")
+        self.assertEqual(self_hosted.returncode, 2)
+        self.assertIn(b"reason=unsafe_opt_requires_disposable_runner", self_hosted.stderr)
+        self.assertEqual(self.opt_chmod_log.read_bytes(), chmod_before_self_hosted)
+        self.assertFalse(self.args_file.exists())
 
     def test_update_uses_bounded_acquisition_and_lock_options(self):
         result = self._run("update")

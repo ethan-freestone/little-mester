@@ -102,7 +102,7 @@ def _single_value_query(raw_query: str) -> dict[str, str]:
 
 
 def validate_authorization_url(raw_url: str) -> int:
-    """Validate pinned OpenCode 2.2.5 OAuth shape and return its callback port."""
+    """Validate the reviewed OpenCode ChatGPT OAuth contract and callback port."""
     if not isinstance(raw_url, str) or not raw_url or len(raw_url) > MAX_AUTH_URL_LENGTH:
         raise AuthSessionError("authorization URL structure is invalid", 73)
     try:
@@ -137,7 +137,7 @@ def validate_authorization_url(raw_url: str) -> int:
             or query.get("id_token_add_organizations") != "true"
             or query.get("codex_cli_simplified_flow") != "true"
             or query.get("originator") != "opencode"):
-        raise AuthSessionError("authorization parameters do not match pinned OpenCode 2.2.5", 73)
+        raise AuthSessionError("authorization parameters do not match the reviewed ChatGPT contract", 73)
     if query.get("client_id") != PINNED_CLIENT_ID or not CLIENT_ID.fullmatch(query.get("client_id", "")):
         raise AuthSessionError("authorization client identifier is invalid", 73)
     if (
@@ -401,6 +401,7 @@ class BrowserAuthSession:
         self.signal_received: int | None = None
         self.status = 1
         self.failure: str | None = None
+        self.cleanup_failures: list[str] = []
         self.identity_path = pathlib.Path(args.ssh_identity)
         self.port_path = pathlib.Path(args.callback_port_file)
         self.socket_path = pathlib.Path(args.control_socket)
@@ -948,49 +949,76 @@ class BrowserAuthSession:
         return True
 
     def _cleanup(self) -> bool:
-        clean = not self.portal_cleanup_failed
+        if self.portal_cleanup_failed:
+            self.cleanup_failures.append("desktop portal request close was not proved")
         if self.forward_attempted and self.callback_port is not None and self.ssh_process is not None:
             if self.ssh_process.poll() is None:
                 # A cancel failure is tolerated only if the master is then stopped
                 # and the exact host port is independently proven closed.
-                self._control("cancel", self.callback_port)
-        if not self._stop_ssh():
-            clean = False
+                try:
+                    self._control("cancel", self.callback_port)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        try:
+            ssh_stopped = self._stop_ssh()
+        except (OSError, subprocess.SubprocessError):
+            ssh_stopped = False
+        if not ssh_stopped:
+            self.cleanup_failures.append("SSH forwarding process stop was not proved")
         if self.callback_port is not None:
             if self.forward_installed or (self.forward_attempted and self.listener_was_available):
-                self.listener_verified_closed = listener_absent(self.callback_port)
+                try:
+                    self.listener_verified_closed = listener_absent(self.callback_port)
+                except OSError:
+                    self.listener_verified_closed = False
                 if not self.listener_verified_closed:
-                    clean = False
+                    self.cleanup_failures.append("callback listener absence was not proved")
             elif not self.listener_was_available:
                 self.listener_verified_closed = False
-                clean = False
+                self.cleanup_failures.append("callback listener was not safely claimed")
             elif self.ssh_process is None or self.ssh_process.poll() is not None:
                 # ExitOnForwardFailure means an unsuccessful install never owns
                 # a listener; the control master is now absent as an extra check.
                 self.listener_verified_closed = True
-        if self.socket_path.exists() or self.socket_path.is_symlink():
+        try:
+            socket_present = self.socket_path.exists() or self.socket_path.is_symlink()
+        except OSError:
+            socket_present = True
+            self.cleanup_failures.append("SSH control socket state could not be inspected")
+        if socket_present:
             try:
                 info = os.lstat(self.socket_path)
                 if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
                     self.socket_path.unlink()
                 else:
-                    clean = False
+                    self.cleanup_failures.append("SSH control socket identity was unsafe")
             except OSError:
-                clean = False
-        if self.socket_path.exists() or self.socket_path.is_symlink():
-            clean = False
+                self.cleanup_failures.append("SSH control socket removal failed")
+        try:
+            if self.socket_path.exists() or self.socket_path.is_symlink():
+                self.cleanup_failures.append("SSH control socket remains")
+        except OSError:
+            self.cleanup_failures.append("SSH control socket absence was not proved")
         if self.ipv6_guard is not None:
             try:
                 self.ipv6_guard.close()
                 self.ipv6_guard = None
             except OSError:
-                clean = False
-        if self.identity_path.exists() and (self.ssh_process is None or self.ssh_process.poll() is not None):
-            try:
-                self.identity_path.unlink()
-            except OSError:
-                clean = False
-        return clean
+                self.cleanup_failures.append("IPv6 callback guard close failed")
+        try:
+            identity_present = self.identity_path.exists() or self.identity_path.is_symlink()
+        except OSError:
+            identity_present = True
+            self.cleanup_failures.append("SSH identity state could not be inspected")
+        if identity_present:
+            if self.ssh_process is None or self.ssh_process.poll() is not None:
+                try:
+                    self.identity_path.unlink()
+                except OSError:
+                    self.cleanup_failures.append("SSH identity removal failed")
+            else:
+                self.cleanup_failures.append("SSH identity retained because process stop was not proved")
+        return not self.cleanup_failures
 
     def _write_proof(self, clean: bool) -> None:
         proof = {
@@ -1002,6 +1030,21 @@ class BrowserAuthSession:
         }
         _private_json(self.proof_path, proof)
 
+    def _report_outcome(self, clean: bool) -> int:
+        if not clean and not self.cleanup_failures:
+            self.cleanup_failures.append("cleanup state was not proved")
+        if self.cleanup_failures:
+            self.status = self.status or 1
+        if self.failure:
+            print(f"browser authentication failed: {self.failure}", file=sys.stderr)
+        if self.cleanup_failures:
+            details = "; ".join(dict.fromkeys(self.cleanup_failures))
+            print("browser authentication cleanup could not be proved: " + details,
+                  file=sys.stderr)
+        elif not self.failure and self.status == 0:
+            print("BROWSER_AUTH_COMPLETE")
+        return int(self.status or 0)
+
     def run(self) -> int:
         old_handlers = {}
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -1009,7 +1052,7 @@ class BrowserAuthSession:
         clean = False
         try:
             self._optional_tty()
-            self._write_tty(b"Starting pinned OpenCode 2.2.5 ChatGPT browser authorization.\r\n")
+            self._write_tty(b"Starting pinned OpenCode ChatGPT browser authorization.\r\n")
             self._start_ssh()
             self._run_ui()
         except AuthSessionError as error:
@@ -1019,25 +1062,33 @@ class BrowserAuthSession:
             self.failure = "browser authentication failed safely"
             self.status = 1
         finally:
-            clean = self._cleanup()
+            try:
+                clean = self._cleanup()
+            except (OSError, subprocess.SubprocessError):
+                clean = False
+                self.cleanup_failures.append("browser authentication cleanup raised an I/O failure")
             if self.tty_fd is not None:
-                os.close(self.tty_fd)
+                try:
+                    os.close(self.tty_fd)
+                except OSError:
+                    self.cleanup_failures.append("interactive terminal close failed")
                 self.tty_fd = None
-            self.output_selector.close()
+            try:
+                self.output_selector.close()
+            except OSError:
+                self.cleanup_failures.append("guest output selector close failed")
             for signum, handler in old_handlers.items():
-                signal.signal(signum, handler)
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    self.cleanup_failures.append("signal handler restoration failed")
+            clean = clean and not self.cleanup_failures
             try:
                 self._write_proof(clean)
             except OSError:
                 clean = False
-        if not clean:
-            self.status = self.status or 1
-            self.failure = "browser authentication cleanup could not be proved"
-        if self.failure:
-            print(self.failure, file=sys.stderr)
-        elif self.status == 0:
-            print("BROWSER_AUTH_COMPLETE")
-        return int(self.status or 0)
+                self.cleanup_failures.append("cleanup proof file could not be written")
+        return self._report_outcome(clean)
 
 
 def _arguments(argv):

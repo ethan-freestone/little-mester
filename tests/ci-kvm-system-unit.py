@@ -116,6 +116,12 @@ PROFILE_CONTROL_INSTALL_ASSETS = {
         ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
     "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
+    "/usr/lib/little-mester-vm/browser-auth-session.py":
+        ("lib/vm/browser-auth-session.py", 0o644),
+    "/usr/lib/little-mester-vm/callback-listener.py":
+        ("lib/vm/callback-listener.py", 0o644),
+    "/usr/lib/little-mester-vm/vm-stage-reporting.py":
+        ("lib/vm/vm-stage-reporting.py", 0o644),
     "/etc/sudoers.d/little-mester-vm-profile-control":
         ("sudoers/little-mester-vm-profile-control", 0o440),
     "/etc/systemd/system/little-mester-vm.service.d/95-profile-exclusion.conf":

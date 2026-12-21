@@ -621,6 +621,15 @@ class SystemdPolicyTests(unittest.TestCase):
                          ("/usr/lib/little-mester-vm/vm-code-lock.py", 0o644))
         self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES["lib/vm/vm-code-lock.py"],
                          (pathlib.Path("/usr/lib/little-mester-vm/vm-code-lock.py"), 0o644))
+        self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES[
+            "lib/vm/browser-auth-session.py"],
+            (pathlib.Path("/usr/lib/little-mester-vm/browser-auth-session.py"), 0o644))
+        self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES[
+            "lib/vm/callback-listener.py"],
+            (pathlib.Path("/usr/lib/little-mester-vm/callback-listener.py"), 0o644))
+        self.assertEqual(system_installer.PROFILE_CONTROL_BUNDLE_FILES[
+            "lib/vm/vm-stage-reporting.py"],
+            (pathlib.Path("/usr/lib/little-mester-vm/vm-stage-reporting.py"), 0o644))
         self.assertIn("def _locked_service_exec", (ROOT / "lib/vm/system-vm.py").read_text())
         self.assertIn('if args.action == "guest-ready":\n            _qemu_guest_ready()',
                       (ROOT / "lib/vm/system-vm.py").read_text())

@@ -39,7 +39,12 @@ import syslog
 import tarfile
 import time
 import uuid
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
+
+# The installed reporting module is loaded by fixed path at runtime. This
+# annotation alias marks only parameters carrying its Stage enum values; the
+# repository stage-contract check validates every concrete enum member.
+Stage = Any
 
 FIXED_LIB = pathlib.Path("/usr/lib/little-mester-vm")
 FIXED_HELPER = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
@@ -74,19 +79,27 @@ PROFILE_CONTROL_GUARDS = {
     "little-mester-vm-metrics.service": pathlib.Path(
         "/etc/systemd/system/little-mester-vm-metrics.service.d/95-profile-exclusion.conf"),
 }
-CONTROL_ASSETS = {
-    FIXED_LIB / "runtime-root.py": 0o644,
-    FIXED_LIB / "vm-code-lock.py": 0o644,
-    PROFILE_CONTROL_CORE: 0o644,
-    PROFILE_INSTANCE_POLICY: 0o644,
-    FIXED_HELPER: 0o755,
-    PROFILE_WORKSPACE_ADAPTER: 0o644,
-    FIXED_LIB / "profile-virtiofs-root.json": 0o644,
-    PROFILE_CONTROL_SUDOERS: 0o440,
-    OWNER_RECORD: 0o600,
-    PROFILE_CONTROL_TMPFILES: 0o644,
-    **{path: 0o644 for path in PROFILE_CONTROL_GUARDS.values()},
-}
+def _control_asset_inventory() -> dict[pathlib.Path, int]:
+    """Return the exact fixed shared-control assets authenticated at runtime."""
+    return {
+        FIXED_LIB / "browser-auth-session.py": 0o644,
+        FIXED_LIB / "callback-listener.py": 0o644,
+        FIXED_LIB / "runtime-root.py": 0o644,
+        FIXED_LIB / "vm-stage-reporting.py": 0o644,
+        FIXED_LIB / "vm-code-lock.py": 0o644,
+        PROFILE_CONTROL_CORE: 0o644,
+        PROFILE_INSTANCE_POLICY: 0o644,
+        FIXED_HELPER: 0o755,
+        PROFILE_WORKSPACE_ADAPTER: 0o644,
+        FIXED_LIB / "profile-virtiofs-root.json": 0o644,
+        PROFILE_CONTROL_SUDOERS: 0o440,
+        OWNER_RECORD: 0o600,
+        PROFILE_CONTROL_TMPFILES: 0o644,
+        **{path: 0o644 for path in PROFILE_CONTROL_GUARDS.values()},
+    }
+
+
+CONTROL_ASSETS = _control_asset_inventory()
 MAX_REQUEST = 12 * 1024
 MAX_GUEST_COMMAND_ARGUMENTS = 64
 MAX_GUEST_COMMAND_BYTES = 4 * 1024
@@ -266,6 +279,87 @@ def _stage_reporting():
     _check_protected_ancestry(path.parent)
     _require_regular(path, uid=0, gid=0, mode=0o644)
     return _load_module("profile_control_stage_reporting", path)
+
+
+def _stage_reporting_warning() -> None:
+    try:
+        print("PROFILE_LIFECYCLE_PROGRESS_WARNING reason=reporting_unavailable",
+              file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _optional_stage_reporting():
+    """Reporting is diagnostic only; lifecycle authorization stays mandatory."""
+    try:
+        reporting = _stage_reporting()
+        timer = reporting.StageTimer(stream=sys.stderr)
+        return reporting, timer
+    except Exception:
+        _stage_reporting_warning()
+        return None, None
+
+
+@contextlib.contextmanager
+def _best_effort_timed_stage(timer, stage: Stage | None):
+    context = None
+    if timer is not None:
+        try:
+            context = timer.timed_stage(stage)
+            context.__enter__()
+        except Exception:
+            context = None
+            _stage_reporting_warning()
+    try:
+        yield
+    except BaseException as error:
+        if context is not None:
+            try:
+                context.__exit__(type(error), error, error.__traceback__)
+            except Exception:
+                _stage_reporting_warning()
+        raise
+    else:
+        if context is not None:
+            try:
+                context.__exit__(None, None, None)
+            except Exception:
+                _stage_reporting_warning()
+
+
+def _start_best_effort_stage(timer, stage: Stage | None):
+    if timer is None:
+        return None
+    try:
+        return timer.start_stage(stage)
+    except Exception:
+        _stage_reporting_warning()
+        return None
+
+
+def _finish_best_effort_stage(timer, stage: Stage | None, started, outcome: str) -> None:
+    if timer is None or started is None:
+        return
+    try:
+        timer.end_stage(stage, started, outcome)
+    except Exception:
+        _stage_reporting_warning()
+
+
+class _BestEffortStageProgress:
+    """Keep a failed diagnostic stream from interrupting an active systemd start."""
+
+    def __init__(self, timer):
+        self.timer = timer
+
+    def progress(self, stage: Stage, *, elapsed_ms: int, **fields) -> None:
+        if self.timer is None:
+            return
+        try:
+            self.timer.progress(stage, elapsed_ms=elapsed_ms, **fields)
+        except Exception:
+            self.timer = None
+            _stage_reporting_warning()
 
 
 def _lib_path(name: str, instance=None) -> pathlib.Path:
@@ -518,7 +612,7 @@ def _workspace_policy(instance):
         _verify_control_manifest(required=True)
         path = PROFILE_WORKSPACE_ADAPTER
         _check_protected_ancestry(path.parent)
-        _require_regular(path, uid=0, gid=0, mode=CONTROL_ASSETS[path])
+        _require_regular(path, uid=0, gid=0, mode=_control_asset_inventory()[path])
         return _load_module("profile_control_workspace_policy_shared", path)
     return _load_module("profile_control_workspace_policy",
                         _lib_path("system-vm-workspace.py", instance))
@@ -1702,20 +1796,155 @@ def _runtime_allocated_bytes(runtime_sha: str) -> int:
         os.close(root_fd)
 
 
-def _runtime_systemd_evidence(runtime_sha: str) -> tuple[str, str | None]:
-    """Return busy/idle/unknown from every fixed profile unit fragment and job."""
-    unit_root = pathlib.Path("/etc/systemd/system")
+def _runtime_profile_unit_bindings(
+        mappings: dict[str, dict]
+) -> dict[str, "RuntimeProfileUnitBinding"]:
+    """Bind exact generated unit names and commands to verified profile pins."""
+    bindings: dict[str, RuntimeProfileUnitBinding] = {}
+    if not mappings:
+        return bindings
+    core = _core()
+    for name, expected_mapping in sorted(mappings.items()):
+        try:
+            mapping, instance = core.load_mapping(name, require_ready=False)
+        except (core.Refused, OSError) as error:
+            raise Refused("profile mapping changed while resolving runtime unit ownership") from error
+        if (mapping != expected_mapping
+                or instance.runtime_sha != mapping.get("runtime", {}).get("sha")):
+            raise Refused("profile mapping changed while resolving runtime unit ownership")
+        for role in PROFILE_UNIT_ROLES:
+            unit = getattr(instance, f"{role}_unit")
+            if (not isinstance(unit, str)
+                    or re.fullmatch(
+                        r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service",
+                        unit) is None
+                    or unit in bindings):
+                raise Refused("profile catalog has ambiguous generated unit ownership")
+            try:
+                expected_text = _expected_unit_text(instance, role=role)
+                commands = [line.removeprefix("ExecStart=")
+                            for line in expected_text.decode("ascii").splitlines()
+                            if line.startswith("ExecStart=")]
+                if len(commands) != 1:
+                    raise ValueError("renderer did not emit exactly one ExecStart")
+                command = commands[0]
+                # systemd removes its ExecStart command-prefix modifiers from
+                # the effective argv reported by `systemctl show`.
+                while command.startswith(("!", "+", "-", "@", ":")):
+                    command = command[1:]
+                expected_argv = tuple(shlex.split(command))
+            except (KeyError, OSError, UnicodeError, ValueError, TypeError) as error:
+                raise Refused("profile unit renderer has a malformed start command") from error
+            expected_dropins: tuple[str, ...] = ()
+            if role == "workspace":
+                if mapping.get("workspace") is None:
+                    _verify_workspace_dropin(instance, None)
+                else:
+                    _verify_workspace_dropin(
+                        instance, _expected_workspace_dropin(instance))
+                    expected_dropins = (str(instance.workspace_dropin),)
+            bindings[unit] = RuntimeProfileUnitBinding(
+                instance.runtime_sha, expected_argv,
+                PROFILE_UNIT_DIRECTORY / unit, expected_dropins, expected_text)
+    return bindings
+
+
+class RuntimeProfileUnitBinding(NamedTuple):
+    runtime_sha: str
+    argv: tuple[str, ...]
+    fragment_path: pathlib.Path
+    dropin_paths: tuple[str, ...]
+    fragment_payload: bytes
+
+
+def _systemd_execstart_record(value: str) -> tuple[str, tuple[str, ...]] | None:
+    """Parse exactly one full systemd ExecCommand record, including its path."""
+    raw = value.strip()
+    records = re.findall(r"\{([^{}]*)\}", raw)
+    if len(records) != 1 or re.sub(r"\{[^{}]*\}", "{}", raw) != "{}":
+        return None
+    path_values = []
+    argv_values = []
+    for field in records[0].split(";"):
+        field = field.strip()
+        if not field:
+            continue
+        if field.startswith("path="):
+            path_values.append(field[len("path="):].strip())
+        elif field.startswith("argv[]="):
+            argv_values.append(field[len("argv[]="):].strip())
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", field) is None:
+            return None
+    if len(path_values) != 1 or len(argv_values) != 1 or not path_values[0]:
+        return None
+    try:
+        argv = tuple(shlex.split(argv_values[0]))
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    return path_values[0], argv
+
+
+def _runtime_active_unit_configuration(
+        unit: str, binding: RuntimeProfileUnitBinding, *, listed_state: str | None = None
+) -> bool:
+    properties = (
+        "LoadState", "ActiveState", "FragmentPath", "DropInPaths",
+        "NeedDaemonReload", "ExecStart",
+    )
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "--no-pager",
+         *[f"--property={name}" for name in properties], unit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=10, check=False)
+    if result.returncode:
+        return False
+    observed: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in properties or key in observed:
+            return False
+        observed[key] = value
+    if set(observed) != set(properties):
+        return False
+    dropins = tuple(observed["DropInPaths"].split())
+    active_state = observed["ActiveState"]
+    if (active_state not in (
+                "inactive", "failed", "active", "activating", "deactivating", "reloading")
+            or (listed_state is not None and active_state != listed_state)
+            or observed["LoadState"] != "loaded"
+            or observed["FragmentPath"] != str(binding.fragment_path)
+            or len(dropins) != len(set(dropins))
+            or set(dropins) != set(binding.dropin_paths)
+            or observed["NeedDaemonReload"] != "no"):
+        return False
+    command = _systemd_execstart_record(observed["ExecStart"])
+    return command == (binding.argv[0], binding.argv)
+
+
+def _runtime_systemd_evidence(
+        runtime_sha: str, *,
+        unit_bindings: dict[str, RuntimeProfileUnitBinding] | None = None
+) -> tuple[str, str | None]:
+    """Return busy/idle/unknown after attributing generated units to verified pins."""
+    unit_root = PROFILE_UNIT_DIRECTORY
+    if unit_bindings is None:
+        try:
+            unit_bindings = _runtime_profile_unit_bindings(_profile_catalog_mappings())
+        except Refused:
+            return "unknown", "profile unit ownership could not be verified"
     try:
         _check_protected_ancestry(unit_root)
         root_fd = os.open(unit_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                           | os.O_CLOEXEC)
-    except OSError:
+    except (OSError, Refused):
         return "unknown", "profile systemd directory is unavailable"
-    expected_fragment = os.fsencode(_runtime_root() / runtime_sha) + b"/"
-    matched: list[str] = []
+    observed_units: dict[str, bytes] = {}
     try:
         root_info = os.fstat(root_fd)
-        if root_info.st_uid != 0 or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        if (root_info.st_uid != 0 or root_info.st_gid != 0
+                or stat.S_IMODE(root_info.st_mode) != 0o755):
             return "unknown", "profile systemd directory is unsafe"
         try:
             names = os.listdir(root_fd)
@@ -1750,12 +1979,14 @@ def _runtime_systemd_evidence(runtime_sha: str) -> tuple[str, str | None]:
                     os.close(fd)
             except OSError:
                 return "unknown", "profile unit cannot be read safely"
-            if expected_fragment in payload:
-                matched.append(name)
+            binding = unit_bindings.get(name)
+            if binding is None:
+                return "unknown", "generated profile unit has no verified mapping"
+            if payload != binding.fragment_payload:
+                return "unknown", "generated profile unit differs from its verified renderer"
+            observed_units[name] = bytes(payload)
     finally:
         os.close(root_fd)
-    if matched:
-        return "busy", "generated profile unit still references this runtime"
     jobs = subprocess.run(
         ["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1764,9 +1995,17 @@ def _runtime_systemd_evidence(runtime_sha: str) -> tuple[str, str | None]:
         return "unknown", "systemd job state is unavailable"
     profile_unit_pattern = (
         r"little-mester-vm-profile-[0-9a-f]{12}(?:-(?:proxy|workspace|metrics))?\.service")
-    if any(re.fullmatch(profile_unit_pattern, word)
-           for line in jobs.stdout.splitlines() for word in line.split()):
-        return "unknown", "a generated profile unit has a pending systemd job"
+    pending_units: set[str] = set()
+    for line in jobs.stdout.splitlines():
+        for word in line.split():
+            if re.fullmatch(profile_unit_pattern, word) is None:
+                continue
+            pending_units.add(word)
+            binding = unit_bindings.get(word)
+            if binding is None:
+                return "unknown", "an unmapped generated profile unit has a pending job"
+            if word not in observed_units:
+                return "unknown", "a pending generated profile unit is unavailable"
     units = subprocess.run(
         ["/usr/bin/systemctl", "list-units", "--all", "--type=service",
          "--no-legend", "--no-pager"],
@@ -1774,22 +2013,32 @@ def _runtime_systemd_evidence(runtime_sha: str) -> tuple[str, str | None]:
         text=True, timeout=10, check=False)
     if units.returncode:
         return "unknown", "loaded profile unit state is unavailable"
+    active_units: dict[str, str] = {}
     for line in units.stdout.splitlines():
         columns = line.split()
-        if len(columns) < 4 or re.fullmatch(profile_unit_pattern, columns[0]) is None:
+        if not columns or re.fullmatch(profile_unit_pattern, columns[0]) is None:
             continue
+        if len(columns) < 4:
+            return "unknown", "generated profile unit state is malformed"
         if columns[2] not in ("active", "activating", "deactivating", "reloading"):
             continue
-        show = subprocess.run(
-            ["/usr/bin/systemctl", "show", "--no-pager", "--property=ExecStart",
-             "--value", columns[0]],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10, check=False)
-        if show.returncode or not show.stdout.strip():
-            return "unknown", "active profile unit command is unavailable"
-        if os.fsdecode(expected_fragment) in show.stdout:
-            return "busy", "an active generated profile unit still executes this runtime"
-        return "unknown", "an active generated profile unit runtime cannot be ruled out"
+        active_units[columns[0]] = columns[2]
+        binding = unit_bindings.get(columns[0])
+        if binding is None:
+            return "unknown", "an active generated profile unit has no verified mapping"
+        if columns[0] not in observed_units:
+            return "unknown", "an active generated profile unit is unavailable"
+    for unit in sorted(set(active_units) | pending_units):
+        binding = unit_bindings.get(unit)
+        if binding is None or unit not in observed_units:
+            return "unknown", "a live generated profile unit is unavailable"
+        if not _runtime_active_unit_configuration(
+                unit, binding, listed_state=active_units.get(unit)):
+            return "unknown", "effective generated profile unit configuration differs from its verified mapping"
+        if binding.runtime_sha == runtime_sha:
+            if unit in pending_units:
+                return "busy", "a generated profile unit for this runtime has a pending job"
+            return "busy", "an active generated profile unit is pinned to this runtime"
     return "idle", None
 
 
@@ -1816,6 +2065,12 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
         catalog_state, catalog_error = "verified", None
     except Refused as error:
         mappings = {}
+        catalog_state, catalog_error = "unknown/incomplete", str(error)
+    try:
+        unit_bindings = (_runtime_profile_unit_bindings(mappings)
+                         if catalog_state == "verified" else {})
+    except Refused as error:
+        unit_bindings = {}
         catalog_state, catalog_error = "unknown/incomplete", str(error)
     references: dict[str, list[str]] = {}
     for name, mapping in mappings.items():
@@ -1880,7 +2135,8 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
                 continue
             try:
                 try:
-                    liveness, reason = _runtime_systemd_evidence(sha)
+                    liveness, reason = _runtime_systemd_evidence(
+                        sha, unit_bindings=unit_bindings)
                 except (OSError, subprocess.SubprocessError):
                     liveness, reason = "unknown", "systemd liveness query failed"
                 try:
@@ -1979,6 +2235,7 @@ def _read_exact_tty_line(fd: int) -> str:
 
 
 def _runtime_prune_snapshot(references: dict[str, list[str]], *,
+                            unit_bindings: dict[str, RuntimeProfileUnitBinding],
                             held: dict[str, tuple[int, dict[str, Any]]]
                             ) -> tuple[list[dict[str, Any]], int]:
     """Verify eligible trees under exclusive leases, establishing missing /run locks."""
@@ -2020,7 +2277,8 @@ def _runtime_prune_snapshot(references: dict[str, list[str]], *,
                     continue
                 manifest_sha = _runtime_manifest(sha)
                 allocated = _runtime_allocated_bytes(sha)
-                liveness, _reason = _runtime_systemd_evidence(sha)
+                liveness, _reason = _runtime_systemd_evidence(
+                    sha, unit_bindings=unit_bindings)
                 if liveness != "idle":
                     if existing_lease is not None:
                         raise Refused(f"runtime liveness changed during prune revalidation ({sha})")
@@ -2063,8 +2321,9 @@ def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
         if catalog_fd is None:
             raise Refused("runtime pruning refuses an absent profile catalog")
         mappings = _profile_catalog_mappings()
+        unit_bindings = _runtime_profile_unit_bindings(mappings)
         candidates, root_fd = _runtime_prune_snapshot(
-            _runtime_references(mappings), held=held)
+            _runtime_references(mappings), unit_bindings=unit_bindings, held=held)
         os.close(root_fd)
         root_fd = None
         os.close(catalog_fd)
@@ -2095,8 +2354,9 @@ def _runtime_prune(caller_uid: int, maintenance_fd: int) -> None:
         if catalog_fd is None:
             raise Refused("profile catalog disappeared during runtime prune revalidation")
         mappings = _profile_catalog_mappings()
+        unit_bindings = _runtime_profile_unit_bindings(mappings)
         current, root_fd = _runtime_prune_snapshot(
-            _runtime_references(mappings), held=held)
+            _runtime_references(mappings), unit_bindings=unit_bindings, held=held)
         expected = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
                      row["identity"]) for row in candidates]
         observed = [(row["sha"], row["allocated_bytes"], row["manifest_sha256"],
@@ -2291,7 +2551,8 @@ def _verify_committed_control_receipt(manifest: dict, manifest_bytes: bytes) -> 
                 or hashlib.sha256(candidate_bytes).hexdigest() != candidate["sha256"]):
             raise Refused("profile-control receipt candidate integrity failed")
         rows[row["path"]] = candidate
-    expected_paths = {str(path) for path in CONTROL_ASSETS} | {str(CONTROL_MANIFEST)}
+    control_assets = _control_asset_inventory()
+    expected_paths = {str(path) for path in control_assets} | {str(CONTROL_MANIFEST)}
     if set(rows) != expected_paths:
         raise Refused("profile-control receipt differs from the fixed protected-asset inventory")
     manifest_candidate = rows[str(CONTROL_MANIFEST)]
@@ -2307,6 +2568,7 @@ def _verify_committed_control_receipt(manifest: dict, manifest_bytes: bytes) -> 
 
 
 def _verify_control_manifest(*, required: bool) -> dict | None:
+    control_assets = _control_asset_inventory()
     try:
         info = os.lstat(CONTROL_MANIFEST)
     except FileNotFoundError:
@@ -2351,9 +2613,9 @@ def _verify_control_manifest(*, required: bool) -> dict | None:
         raise Refused("signed profile-control manifest differs from the fixed artifact")
     assets = manifest.get("assets")
     if (type(assets) is not dict
-            or set(assets) != {str(path) for path in CONTROL_ASSETS}):
+            or set(assets) != {str(path) for path in control_assets}):
         raise Refused("signed profile-control manifest has an incomplete asset inventory")
-    for path, mode in CONTROL_ASSETS.items():
+    for path, mode in control_assets.items():
         identity = assets[str(path)]
         if (type(identity) is not dict or set(identity) != {"mode", "size", "sha256"}
                 or identity.get("mode") != mode or type(identity.get("size")) is not int
@@ -4043,6 +4305,54 @@ def _profile_auth_session_environment(owner: pwd.struct_passwd,
     return environment
 
 
+def _profile_browser_auth_cleanup_proved(
+        run_fd: int, *, owner_uid: int, owner_gid: int) -> bool:
+    """Accept only the signed bridge's complete, private shutdown proof."""
+    try:
+        fd = os.open("proof_file", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=run_fd)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1 or info.st_size > 4096):
+            return False
+        payload = bytearray()
+        while block := os.read(fd, 1024):
+            payload.extend(block)
+            if len(payload) > 4096:
+                return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    try:
+        proof = json.loads(bytes(payload), object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError, Refused):
+        return False
+    fields = {
+        "version": 1,
+        "ssh_stopped": True,
+        "control_socket_absent": True,
+        "listener_verified_closed": True,
+        "cleanup_complete": True,
+    }
+    if type(proof) is not dict or set(proof) != set(fields):
+        return False
+    if any(type(proof.get(key)) is not type(value) or proof.get(key) != value
+           for key, value in fields.items()):
+        return False
+    try:
+        os.stat("ssh_identity", dir_fd=run_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _profile_browser_auth(mapping: dict, instance) -> int:
     """Run the pinned profile runtime's existing bounded browser-auth bridge."""
     owner_uid = mapping["owner_uid"]
@@ -4067,6 +4377,7 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
         raise Refused("private SSH auth control socket path exceeds the fixed OpenSSH bound")
     created: list[tuple[str, int, tuple[int, int]]] = []
     run_fd = control_fd = None
+    bridge_invoked = False
     result = 1
     try:
         for name in (run_name, control_name):
@@ -4116,13 +4427,18 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
                 os.close(fd)
         os.fsync(run_fd)
 
-        helper_path = _lib_path("browser-auth-session.py", instance)
-        bridge = _load_module(
-            "profile_control_browser_auth_" + instance.runtime_sha, helper_path)
+        # Host-side browser supervision is a signed shared-control asset. The
+        # guest executable remains selected by the profile's explicit runtime
+        # pin; repinning must not be required to repair bridge diagnostics.
+        helper_path = _lib_path("browser-auth-session.py")
+        _check_protected_ancestry(helper_path.parent)
+        _require_regular(helper_path, uid=0, gid=0, mode=0o644)
+        bridge = _load_module("profile_control_browser_auth", helper_path)
         environment = _profile_auth_session_environment(owner, runtime)
         os.environ.clear()
         os.environ.update(environment)
         _drop_privileges(owner, [])
+        bridge_invoked = True
         result = bridge.main([
             "--ssh", "/usr/bin/ssh", "--ssh-port", str(instance.ssh_port),
             "--identity-file", str(run_dir / "identity_file"),
@@ -4137,23 +4453,72 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
         ])
     finally:
         cleanup_error = None
+        cleanup_proved = False
         if run_fd is not None:
-            for name in ("identity_file", "known_hosts", "ssh_identity",
-                         "callback_port_file", "proof_file"):
-                try:
-                    info = os.stat(name, dir_fd=run_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
-                        or info.st_gid != owner.pw_gid or stat.S_IMODE(info.st_mode) != 0o600
-                        or info.st_nlink != 1):
+            if bridge_invoked:
+                cleanup_proved = _profile_browser_auth_cleanup_proved(
+                    run_fd, owner_uid=owner_uid, owner_gid=owner.pw_gid)
+                if cleanup_proved and control_fd is not None:
+                    try:
+                        cleanup_proved = not os.listdir(control_fd)
+                    except OSError:
+                        cleanup_proved = False
+                if not cleanup_proved:
                     cleanup_error = Refused(
-                        "profile browser-auth temporary artifact is unsafe; preserving it")
-                    break
-                os.unlink(name, dir_fd=run_fd)
-            if cleanup_error is None and os.listdir(run_fd):
-                cleanup_error = Refused(
-                    "profile browser-auth cleanup found unexpected private evidence")
+                        "profile browser-auth cleanup could not be proved; preserving private evidence")
+            else:
+                cleanup_proved = True
+            if cleanup_proved:
+                expected = {"identity_file", "known_hosts", "ssh_identity",
+                            "callback_port_file", "proof_file"}
+                names: set[str] | None
+                try:
+                    names = set(os.listdir(run_fd))
+                except OSError:
+                    names = None
+                if names is None or names - expected:
+                    cleanup_error = Refused(
+                        "profile browser-auth cleanup found unexpected private evidence")
+                    cleanup_proved = False
+                else:
+                    checked = []
+                    for name in sorted(names):
+                        try:
+                            info = os.stat(name, dir_fd=run_fd, follow_symlinks=False)
+                        except OSError:
+                            cleanup_error = Refused(
+                                "profile browser-auth temporary artifact changed; preserving evidence")
+                            cleanup_proved = False
+                            break
+                        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                                or info.st_gid != owner.pw_gid
+                                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                            cleanup_error = Refused(
+                                "profile browser-auth temporary artifact is unsafe; preserving it")
+                            cleanup_proved = False
+                            break
+                        checked.append((name, info.st_dev, info.st_ino))
+                    if cleanup_proved:
+                        for name, device, inode in checked:
+                            try:
+                                current = os.stat(name, dir_fd=run_fd, follow_symlinks=False)
+                                if ((current.st_dev, current.st_ino) != (device, inode)
+                                        or not stat.S_ISREG(current.st_mode)):
+                                    raise OSError("temporary artifact changed")
+                                os.unlink(name, dir_fd=run_fd)
+                            except OSError:
+                                cleanup_error = Refused(
+                                    "profile browser-auth temporary artifact changed; preserving evidence")
+                                cleanup_proved = False
+                                break
+            if cleanup_proved:
+                try:
+                    if os.listdir(run_fd):
+                        cleanup_error = Refused(
+                            "profile browser-auth cleanup left unexpected private evidence")
+                except OSError:
+                    cleanup_error = Refused(
+                        "profile browser-auth private evidence could not be inspected")
         if control_fd is not None and os.listdir(control_fd):
             cleanup_error = cleanup_error or Refused(
                 "profile browser-auth cleanup left unexpected SSH control evidence")
@@ -4168,7 +4533,10 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
                         or stat.S_IMODE(current.st_mode) != 0o700):
                     cleanup_error = cleanup_error or Refused(
                         "profile browser-auth private directory changed; preserving evidence")
-                elif not os.listdir(fd):
+                elif not bridge_invoked and not os.listdir(fd):
+                    os.rmdir(name, dir_fd=runtime_fd)
+                    os.fsync(runtime_fd)
+                elif cleanup_proved and not os.listdir(fd):
                     os.rmdir(name, dir_fd=runtime_fd)
                     os.fsync(runtime_fd)
                 else:
@@ -7607,12 +7975,17 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             instance.workspace_unit, instance.metrics_unit)})
     vm_state = unit_states.get(instance.vm_unit)
     if operation == "up":
-        _require_recorded_workspace_account(mapping)
-        if any(state not in ("inactive", "failed") for state in unit_states.values()):
-            raise Refused("named profile services are active or transitioning")
-        mapping, instance = _prepare_profile_workspace(
-            core, mapping, instance, workspace_path=workspace_path,
-            repository=repository, unsafe_recurse=unsafe_recurse, reassign=reassign)
+        reporting, timer = _optional_stage_reporting()
+        print("PROFILE_UP phase=workspace_preflight status=START",
+              file=sys.stderr, flush=True)
+        with _best_effort_timed_stage(
+                timer, reporting.Stage.PROFILE_PREFLIGHT if reporting is not None else None):
+            _require_recorded_workspace_account(mapping)
+            if any(state not in ("inactive", "failed") for state in unit_states.values()):
+                raise Refused("named profile services are active or transitioning")
+            mapping, instance = _prepare_profile_workspace(
+                core, mapping, instance, workspace_path=workspace_path,
+                repository=repository, unsafe_recurse=unsafe_recurse, reassign=reassign)
     if operation == "status":
         workspace_state = "assigned" if mapping["workspace"] is not None else "unassigned"
         print(f"Profile: {name}\nState: {mapping['state']}\n"
@@ -7651,12 +8024,17 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             _cleanup_qmp_socket(instance)
             _prepare_guest_readiness_credentials(instance, mapping)
             service_start_attempted = True
-            workspace_result = subprocess.run(
-                ["/usr/bin/systemctl", "start", instance.workspace_unit],
-                stdin=subprocess.DEVNULL, timeout=45, check=False)
-            if workspace_result.returncode:
-                raise Refused("named profile workspace service failed to start")
-            _verify_profile_workspace_started(instance, mapping)
+            print("PROFILE_UP phase=workspace_service status=START",
+                  file=sys.stderr, flush=True)
+            with _best_effort_timed_stage(
+                    timer, reporting.Stage.PROFILE_WORKSPACE_SERVICES
+                    if reporting is not None else None):
+                workspace_result = subprocess.run(
+                    ["/usr/bin/systemctl", "start", instance.workspace_unit],
+                    stdin=subprocess.DEVNULL, timeout=45, check=False)
+                if workspace_result.returncode:
+                    raise Refused("named profile workspace service failed to start")
+                _verify_profile_workspace_started(instance, mapping)
             start_request = subprocess.run(
                 ["/usr/bin/systemctl", "start", "--no-block", instance.vm_unit],
                 stdin=subprocess.DEVNULL, timeout=45, check=False)
@@ -7680,31 +8058,57 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             _rollback_failed_profile_start(
                 instance, mapping,
                 Refused("named profile VM failed before activation"))
+        readiness_stage = (reporting.Stage.PROFILE_VM_START_READINESS
+                           if reporting is not None else None)
+        stage_started = _start_best_effort_stage(timer, readiness_stage)
+        print("PROFILE_UP phase=vm_start_readiness status=WAITING_FOR_STRICT_SSH",
+              file=sys.stderr, flush=True)
         try:
-            result = subprocess.run(["/usr/bin/systemctl", "start", instance.vm_unit],
-                                    stdin=subprocess.DEVNULL, timeout=1000, check=False)
+            if reporting is None:
+                result = subprocess.run(
+                    ["/usr/bin/systemctl", "start", instance.vm_unit],
+                    stdin=subprocess.DEVNULL, timeout=1000, check=False)
+            else:
+                Stage = reporting.Stage
+                result = reporting.run_process(
+                    ["/usr/bin/systemctl", "start", instance.vm_unit],
+                    timeout=1000, capture=True, stream=False,
+                    output_limit=8192, reporter=_BestEffortStageProgress(timer),
+                    stage=Stage.PROFILE_VM_START_READINESS,
+                    operation="profile_vm_start_readiness",
+                    progress_interval=15)
         except OSError as error:
+            _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
             _rollback_failed_profile_start(instance, mapping, error)
         except subprocess.TimeoutExpired as error:
+            _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
             timeout_error = Refused("named profile readiness wait timed out")
             _rollback_failed_profile_start(
                 instance, mapping, timeout_error,
                 require_definitive_vm_failure=True, startup_cause=error)
             raise timeout_error from error
+        except BaseException:
+            _finish_best_effort_stage(timer, readiness_stage, stage_started, "FAIL")
+            raise
+        _finish_best_effort_stage(
+            timer, readiness_stage, stage_started,
+            "PASS" if result.returncode == 0 else "FAIL")
         if result.returncode:
             _rollback_failed_profile_start(
                 instance, mapping, Refused("named profile VM failed to start"))
         print(f"Named profile {name} is running and passed strict host-key-pinned SSH readiness.")
         return 0
     if operation == "down":
-        reporting = _stage_reporting()
-        Stage = reporting.Stage
-        timer = reporting.StageTimer(stream=sys.stderr)
-        with timer.timed_stage(Stage.PROFILE_GRACEFUL_SHUTDOWN):
+        reporting, timer = _optional_stage_reporting()
+        with _best_effort_timed_stage(
+                timer, reporting.Stage.PROFILE_GRACEFUL_SHUTDOWN
+                if reporting is not None else None):
             returncode = _stop_profile_systemd_units(instance)
             if returncode:
                 raise Refused("named profile graceful stop failed; evidence was retained")
-        with timer.timed_stage(Stage.PROFILE_FINAL_CLEANUP):
+        with _best_effort_timed_stage(
+                timer, reporting.Stage.PROFILE_FINAL_CLEANUP
+                if reporting is not None else None):
             _cleanup_stopped_profile_artifacts(instance)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0

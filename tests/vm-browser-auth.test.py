@@ -2,7 +2,9 @@
 """Synthetic-only browser-auth validation and local OpenSSH forwarding tests."""
 
 import errno
+import contextlib
 import importlib.util
+import io
 import os
 import pathlib
 import pty
@@ -688,6 +690,7 @@ class AuthorizationValidationTests(unittest.TestCase):
             session.identity_path = root / "ssh.identity"
             session.ssh_process = None
             session.proof_path = root / "proof.json"
+            session.cleanup_failures = []
             session._reserve_ipv6_localhost = lambda _port: (_ for _ in ()).throw(
                 auth.AuthSessionError("IPv6 localhost callback collision could not be excluded", 77)
             )
@@ -1146,6 +1149,34 @@ class BrowserAuthProcessTests(unittest.TestCase):
         temporary.cleanup()
         return status, bytes(terminal), evidence_bytes
 
+    def test_cleanup_only_failure_has_its_own_sanitized_diagnostic_and_nonzero_status(self):
+        session = auth.BrowserAuthSession.__new__(auth.BrowserAuthSession)
+        session.status = 0
+        session.failure = None
+        session.cleanup_failures = ["callback listener absence was not proved"]
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            status = session._report_outcome(False)
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            output.getvalue(),
+            "browser authentication cleanup could not be proved: callback listener absence was not proved\n",
+        )
+
+    def test_authentication_failure_is_not_relabelled_as_cleanup_failure(self):
+        session = auth.BrowserAuthSession.__new__(auth.BrowserAuthSession)
+        session.status = 78
+        session.failure = "authorization diagnostics: provider process exited before completion"
+        session.cleanup_failures = []
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            status = session._report_outcome(True)
+        self.assertEqual(status, 78)
+        self.assertEqual(
+            output.getvalue(),
+            "browser authentication failed: authorization diagnostics: provider process exited before completion\n",
+        )
+
     def test_synthetic_oauth_waits_for_forward_and_reaches_fake_callback_target(self):
         status, terminal, _evidence = self._run_session("success")
         self.assertEqual(status, 0, terminal.decode("utf-8", "replace"))
@@ -1159,11 +1190,12 @@ class BrowserAuthProcessTests(unittest.TestCase):
 
     def test_cancel_provider_failure_and_timeout_are_nonzero_and_clean(self):
         cancel_status, _, _ = self._run_session("cancel")
-        failure_status, _, _ = self._run_session("failure")
+        failure_status, failure_terminal, _ = self._run_session("failure")
         status75_process, _, _ = self._run_session("failure75")
         timeout_status, _, _ = self._run_session("timeout", timeout_seconds=1)
         self.assertEqual(cancel_status, 130)
         self.assertEqual(failure_status, 78)
+        self.assertNotIn(b"cleanup could not be proved", failure_terminal)
         self.assertEqual(status75_process, 78)
         self.assertEqual(timeout_status, 124)
 
@@ -1174,8 +1206,9 @@ class BrowserAuthProcessTests(unittest.TestCase):
         self.assertNotEqual(race_status, 0)
 
     def test_occupied_host_callback_port_is_not_taken_over(self):
-        status, _, _ = self._run_session("success", occupied=True)
+        status, terminal, _ = self._run_session("success", occupied=True)
         self.assertNotEqual(status, 0)
+        self.assertNotIn(b"state=", terminal)
 
 
 class LocalOpenSSHForwardingTests(unittest.TestCase):

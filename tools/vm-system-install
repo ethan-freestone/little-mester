@@ -311,6 +311,12 @@ PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
 PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path("manifest.json")
 PROFILE_CONTROL_BUNDLE_FILES = {
+    "lib/vm/browser-auth-session.py":
+        (pathlib.Path("/usr/lib/little-mester-vm/browser-auth-session.py"), 0o644),
+    "lib/vm/callback-listener.py":
+        (pathlib.Path("/usr/lib/little-mester-vm/callback-listener.py"), 0o644),
+    "lib/vm/vm-stage-reporting.py":
+        (pathlib.Path("/usr/lib/little-mester-vm/vm-stage-reporting.py"), 0o644),
     "lib/vm/runtime-root.py":
         (PROFILE_RUNTIME_ROOT_VERIFIER, 0o644),
     "lib/vm/system-vm-workspace.py": (PROFILE_WORKSPACE_ADAPTER, 0o644),
@@ -331,6 +337,16 @@ PROFILE_CONTROL_BUNDLE_FILES = {
         (PROFILE_CONTROL_GUARD_TARGETS["little-mester-vm-metrics.service"], 0o644),
     "systemd-tmpfiles/little-mester-vm-control.conf": (PROFILE_CONTROL_TMPFILES, 0o644),
 }
+PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS = frozenset({
+    "lib/vm/browser-auth-session.py",
+    "lib/vm/callback-listener.py",
+    "lib/vm/vm-stage-reporting.py",
+})
+PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_BOOTSTRAP = frozenset({
+    PROFILE_WORKSPACE_ADAPTER,
+    *(PROFILE_CONTROL_BUNDLE_FILES[relative][0]
+      for relative in PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS),
+})
 
 
 def refuse(message: str) -> None:
@@ -1465,6 +1481,8 @@ def _control_targets(root: pathlib.Path, owner: str, owner_info, payloads: dict[
             # A dedicated signed host adapter for named profiles. The
             # singleton-owned helper at system-vm-workspace.py is not replaced.
             targets[target] = (payloads[relative], mode)
+        else:
+            targets[target] = (payloads[relative], mode)
     manifest = {
         "schema_version": 2,
         "helper_api": PROFILE_CONTROL_API,
@@ -2164,17 +2182,33 @@ def _receipt_matches_installed_assets(rows: dict[str, dict], manifest_payload: b
                 return False
             if payload != manifest_payload:
                 return False
-    # Targets introduced after this receipt are legitimate only when absent;
-    # the signed candidate may add them transactionally, but may not adopt bytes.
+    # Some control-bundle targets were deployed by the ordinary installer
+    # before they entered the signed-control receipt inventory. An old
+    # schema-1 receipt does not authenticate those targets, so accept only
+    # absence or exact equality with the currently authenticated signed
+    # candidate; never adopt arbitrary pre-existing bytes.
     for target in set(targets) - {pathlib.Path(item) for item in expected_paths}:
-        if _control_target_state(target) is not None:
+        current = _control_target_state(target)
+        if current is None:
+            continue
+        payload, mode = targets[target]
+        expected = {"mode": mode, "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest()}
+        if not _candidate_state_matches(current, expected):
             return False
     return True
 
 
 def _committed_legacy_control_receipt(manifest: dict, manifest_payload: bytes,
                                       targets: dict[pathlib.Path, tuple[bytes, int]]) -> dict:
-    legacy_paths = {str(path) for path in targets if path != PROFILE_WORKSPACE_ADAPTER}
+    added_paths = {
+        str(PROFILE_CONTROL_BUNDLE_FILES[relative][0])
+        for relative in PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+    }
+    legacy_paths = {
+        str(path) for path in targets
+        if path != PROFILE_WORKSPACE_ADAPTER and str(path) not in added_paths
+    }
     if PROFILE_CONTROL_MANIFEST not in targets:
         refuse("signed profile-control inventory has no manifest target")
     try:
@@ -3032,12 +3066,19 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
     rows = bootstrap.get("targets")
     bootstrap_paths = ([row.get("path") if isinstance(row, dict) else None for row in rows]
                        if isinstance(rows, list) else None)
-    adapter_path = str(PROFILE_WORKSPACE_ADAPTER)
-    legacy_paths = [path for path in expected_paths if path != adapter_path]
-    adapter_added_after_bootstrap = bootstrap_paths == legacy_paths
     if (not isinstance(rows, list)
-            or any(not isinstance(row, dict) for row in rows)
-            or (bootstrap_paths != expected_paths and not adapter_added_after_bootstrap)):
+            or any(not isinstance(row, dict) for row in rows)):
+        refuse("bootstrap ownership journal differs from the fixed signed control inventory")
+    bootstrap_path_set = set(bootstrap_paths)
+    expected_path_set = set(expected_paths)
+    added_paths = expected_path_set - bootstrap_path_set
+    known_post_bootstrap_paths = {
+        str(path) for path in PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_BOOTSTRAP
+    }
+    if (len(bootstrap_paths) != len(bootstrap_path_set)
+            or bootstrap_path_set - expected_path_set
+            or not added_paths <= known_post_bootstrap_paths
+            or sorted(bootstrap_path_set) != bootstrap_paths):
         refuse("bootstrap ownership journal differs from the fixed signed control inventory")
     prior_by_path = {}
     for row in rows:
@@ -3051,16 +3092,16 @@ def _profile_control_unbootstrap_plan(root: pathlib.Path, owner: str, *,
                 or current["mode"] != expected_mode or current["size"] != len(expected_payload)
                 or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
             refuse(f"signed profile-control asset drifted; preserving it: {target}")
-    if adapter_added_after_bootstrap:
-        prior_by_path[PROFILE_WORKSPACE_ADAPTER] = _unbootstrap_added_asset_prior(
-            journals, PROFILE_WORKSPACE_ADAPTER, current_receipt_id=receipt_id)
-        expected_payload, expected_mode = targets[PROFILE_WORKSPACE_ADAPTER]
-        current = _control_target_state(PROFILE_WORKSPACE_ADAPTER)
+    for raw_path in sorted(added_paths):
+        target = pathlib.Path(raw_path)
+        prior_by_path[target] = _unbootstrap_added_asset_prior(
+            journals, target, current_receipt_id=receipt_id)
+        expected_payload, expected_mode = targets[target]
+        current = _control_target_state(target)
         if (current is None or current["uid"] != 0 or current["gid"] != 0
                 or current["mode"] != expected_mode or current["size"] != len(expected_payload)
                 or current["sha256"] != hashlib.sha256(expected_payload).hexdigest()):
-            refuse("signed profile-control asset drifted; preserving it: "
-                   f"{PROFILE_WORKSPACE_ADAPTER}")
+            refuse(f"signed profile-control asset drifted; preserving it: {target}")
 
     # These three files and the verified minimal virtiofs root are shared
     # substrate. They remain available for the legacy VM and repeat bootstrap.

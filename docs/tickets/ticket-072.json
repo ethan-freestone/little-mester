@@ -8,7 +8,7 @@
   "title": "Define lifecycle policy for host and runtime dependencies",
   "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
   "created_at": "2026-12-19T22:47:23.589Z",
-  "updated_at": "2026-12-20T23:54:12.740Z",
+  "updated_at": "2026-12-21T05:22:58.155Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -49,7 +49,9 @@
       "docs/vm-profile-schema-v2.md — records the native workspace identity contract, legacy revalidation, adjacent persisted-identity scope, and hosted-vs-host reboot/remount qualification limit.",
       "docs/vm-profile-ariadne-runbook.md — preserves owner-reported physical evidence and records the exact public revalidation/resume sequence; no host action or physical acceptance claimed.",
       "docs/vm-profile-schema-v2.md — documents native workspace identity, owner-only legacy baseline establishment, catalog-wide start gate while legacy peer records remain, adjacent identity scope, and unavailable host/Btrfs qualification.",
-      "tests/profile-control-core.test.py::ProfileMappingTests.test_native_workspace_schema_and_parser_reject_same_malformed_vectors — actual Draft 2020-12 validator plus production-parser parity for zero UUID and newline vectors."
+      "tests/profile-control-core.test.py::ProfileMappingTests.test_native_workspace_schema_and_parser_reject_same_malformed_vectors — actual Draft 2020-12 validator plus production-parser parity for zero UUID and newline vectors.",
+      "tests/vm-profile-control.test.py and tests/ci-kvm-system-unit.py — signed shared-control payload inventory includes browser-auth bridge, callback-listener dependency and stage reporter without profile repinning.",
+      "tests/ci-kvm-host-dependencies.test.py::HostAptSetupTests.test_unsafe_opt_identity_and_failed_or_unverified_repair_fail_before_apt — unsafe /opt permission repair refuses on self-hosted runners before chmod or package setup; repair remains limited to the GitHub-hosted disposable KVM runner."
     ],
     "cases": [
       "2026-12-19 decision C.9 accepts only virtiofsd 1.13.2 and 1.15.0 for this correction, explicitly preserves host packages, prefers justified ranges/capability checks elsewhere, and reuses the existing signed shared-root construction/probe/publication/recovery path. This is a bounded immediate decision, not completion of the cross-cutting inventory or runtime lifecycle policy.",
@@ -66,7 +68,12 @@
       "Sol Medium approved exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1. This is source review, not host qualification.",
       "./scripts/validate --serial PASS on exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1 (workers=1, 247.988s). Local/offline results only; no hosted or physical job was dispatched.",
       "Lifecycle boundary: native named-profile workspace mappings do not persist live device/inode/mount IDs. Legacy peer records are unresolved and globally block named-profile export/start until individually owner-revalidated; fixed-singleton and protected artifact/journal identity formats remain out of scope.",
-      "Qualification remains pending for actual Btrfs and persistent-host reboot/remount. Disposable guest reboot and mocked Btrfs ioctl tests do not satisfy those criteria; no acceptance status was promoted."
+      "Qualification remains pending for actual Btrfs and persistent-host reboot/remount. Disposable guest reboot and mocked Btrfs ioctl tests do not satisfy those criteria; no acceptance status was promoted.",
+      "2026-12-21 post-acceptance upgrade intent: after named-profile acceptance under #67, evaluate a newer OpenCode release promptly; do not upgrade or repin during current acceptance. Keep current explicit runtime pins unchanged. Any later upgrade requires upstream release/auth review, refreshed artifact digest, bridge/fixture alignment where protocol changes, credential-free KVM and local-OpenSSH regressions, and owner-approved qualification. This is deferred intent only; no version change or acceptance promotion.",
+      "2026-12-21 runner-prerequisite review finding: /opt group/world-write repair is now gated on GitHub-hosted runner provenance; self-hosted/local runners fail closed without mutation. Existing /opt ancestry policy in production is unchanged. Targeted tests pass; final serial validation remains pending.",
+      "2026-12-21 final candidate validation: ./scripts/validate --serial PASS, workers=1, elapsed=225.211s, source HEAD d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba; runner setup tests and ticket-store checks pass. /opt mutation remains gated to GitHub-hosted disposable runners; no hosted dispatch, self-host mutation, or acceptance promotion.",
+      "2026-12-21 final source re-review found no blocker in the shared stop-route change. Serial validation after recording this review is pending; the /opt repair guard remains limited to disposable GitHub-hosted runners. No owner-run hosted dispatch or self-hosted mutation occurred.",
+      "Supersedes the pending-validation note above: after Sol's final source review, ./scripts/validate --serial passed on 2026-12-21 (workers=1, elapsed=223.361s, source HEAD d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba). Ticket status and acceptance statuses remain unchanged."
     ]
   },
   "models_used": [],
