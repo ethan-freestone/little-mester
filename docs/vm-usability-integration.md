@@ -1314,14 +1314,18 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm prepare-dependencies [production|acceptance|system-install] # existing global host prerequisite
 ```
 
-Named-profile `auth` requires the selected VM to be active and uses the browser
-auth bridge from that profile's pinned runtime, its own SSH port, private
-identity and pinned known-hosts file. The public wrapper passes only the
-validated desktop-session endpoints needed by the portal; the fixed helper
-revalidates those paths and drops to the enrolled owner before starting the
-bridge. Temporary auth material stays in the owner's private runtime directory
-and is removed only after the bridge's cleanup checks. This adds the route, not
-evidence of successful provider authentication or a provider/model call.
+Named-profile `auth` requires the selected VM to be active and uses that
+profile's own SSH port, private identity, and pinned known-hosts file. The fixed
+root helper stages those profile-specific SSH artifacts, verifies the signed
+shared browser bridge and callback-listener assets, and holds the profile and
+runtime leases while the owner-side wrapper runs the bridge. The bridge runs
+directly in the invoking owner's process with its original desktop environment;
+desktop session variables are not forwarded through sudo. Only `TERM` remains
+in the profile sudoers environment allowlist for SSH/TUI. Temporary auth
+material stays in the owner's private runtime directory and is removed only
+after cleanup is proved; otherwise private evidence is preserved. This adds the
+route, not evidence of successful provider authentication or a provider/model
+call.
 
 Bootstrap and helper update are explicit trust transitions, not profile
 operations. The root bootstrap runner is taken from the exact signed artifact
