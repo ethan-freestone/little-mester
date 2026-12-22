@@ -450,10 +450,12 @@ of `lm-vm-control`; interactive routes pass only operation-specific
 wildcards only in those three route-specific
 argument positions; strict helper validation rejects other arguments. No rule
 grants a shell or `SETENV`. A group-scoped `env_keep` allowlist carries only
-`TERM`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`,
-`WAYLAND_DISPLAY`, and `XAUTHORITY`; the public wrapper filters these and the
-fixed helper revalidates each endpoint before the browser bridge uses it. The
-helper also has a separate fixed internal systemd-only `singleton-start-guard`
+`TERM` for SSH/TUI. Named-profile browser authentication does not pass desktop
+variables through sudo: the public wrapper runs the signed shared bridge in the
+invoking owner's process and original desktop environment, while the fixed
+helper stages the selected profile's pinned SSH identity/known-host material,
+verifies the shared bridge assets, holds the lifecycle/runtime leases, and
+checks cleanup. The helper also has a separate fixed internal systemd-only `singleton-start-guard`
 mode named literally in the artifact-owned
 drop-in, plus a fixed `profile-unit-stop` mode named by generated profile units;
 neither is available through the sudoers rule or owner request schema.
