@@ -23,12 +23,19 @@ The checks protect separate invariants:
 - `lock-descriptors` preserves the approved lifecycle and runtime-update locks
   across exec.
 
-The adapter passes the builder's list directly to `os.execve()`. Its
-close-on-exec pipe reports successful exec before `_verify_native_adapter_process()`
-checks that same child PID and before systemd MainPID notification. Upstream
-virtiofsd 1.15.0 later forks in its namespace sandbox, but that happens after
-this exec and does not by itself explain a mismatch in the checked parent PID's
-argv. No local reproduction has established the owner's differing token yet.
+The adapter passes the builder's list directly to `os.execve()`. EOF on its
+close-on-exec pipe is not a procfs-readiness barrier: Linux closes CLOEXEC
+descriptors in `begin_new_exec()` before `exec_mmap()` installs the new mm, and
+ELF later initializes argv/environment boundaries in `create_elf_tables()`.
+During that interval `/proc/PID/exe` can still identify the inherited adapter
+image; after the new mm is installed, `/proc/PID/cmdline` and `/proc/PID/environ`
+can still return zero bytes. The verifier now waits only for those incomplete
+observations, under the existing 12-second startup deadline, and transfers
+MainPID only after exact argv and every existing identity/isolation predicate
+pass. A NUL-only cmdline read or any non-empty argument mismatch is still a
+refusal. Upstream virtiofsd 1.15.0 later forks in its namespace sandbox, but
+that happens after this exec and does not by itself explain a mismatch in the
+checked parent PID's argv. Source: Linux [`begin_new_exec()` in `fs/exec.c`](https://github.com/torvalds/linux/blob/master/fs/exec.c), [`get_mm_cmdline()` and `environ_read()` in `fs/proc/base.c`](https://github.com/torvalds/linux/blob/master/fs/proc/base.c), and [`create_elf_tables()` in `fs/binfmt_elf.c`](https://github.com/torvalds/linux/blob/master/fs/binfmt_elf.c).
 
 ## One-profile reproduction
 
@@ -70,6 +77,9 @@ differing argument index, the expected and observed token (or `null` when that
 vector ended), and both vector lengths. The observed token is capped at 128
 characters and marked if truncated. This is the bounded detail needed to
 identify the exact normal-sized argument mismatch; it does not relax acceptance.
+Persistent raw-empty cmdline observations also refuse at the startup deadline
+and report an empty observed vector; transient empty reads are not logged as
+policy failures. A non-empty mismatch is refused immediately.
 For other stages, report the fixed stage and, only for a snapshot-read failure,
 its normalized errno. Keep the generic refusal and original journal intact. A
 stage identifies the observed failed check; it does not by itself establish

@@ -584,12 +584,14 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                 abort.assert_called_once_with(123)
             elif refuse_process:
                 self.assertEqual(events, ["listener-verified", "release"])
-                verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+                verify.assert_called_once_with(
+                    123, service=service, maps=maps, lock_fds=(3,), deadline=mock.ANY)
                 notify.assert_not_called()
                 abort.assert_called_once_with(123)
             else:
                 self.assertEqual(events, ["listener-verified", "release"])
-                verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+                verify.assert_called_once_with(
+                    123, service=service, maps=maps, lock_fds=(3,), deadline=mock.ANY)
                 notify.assert_called_once()
                 self.assertEqual(notify.call_args.args[:2], (123, "test.service"))
                 self.assertIn(mock.call(workspace.signal.SIGCHLD, workspace.signal.SIG_DFL),
@@ -607,6 +609,9 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
         pid = 123
         proc = proc_root / str(pid)
         proc.mkdir(parents=True)
+        parent_proc = proc_root / "self"
+        parent_proc.mkdir()
+        (parent_proc / "exe").symlink_to("/proc/self/exe")
         expected_argv = workspace.build_virtiofsd_argv()
         runtime_executable = root / "runtime-virtiofsd"
         runtime_executable.write_bytes(b"signed-runtime-executable")
@@ -645,7 +650,8 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                 uid_map="0 901 1\n1000 1000 1\n",
                 gid_map="0 902 1\n1000 1000 1\n1001 27 1\n"))
 
-    def _invoke(self, fixture, *, failing_stage=None, read_error=None):
+    def _invoke(self, fixture, *, failing_stage=None, read_error=None,
+                observation_wait=None, change_executable_after_status=False):
         real_stat = os.stat
         real_read_bytes = pathlib.Path.read_bytes
         real_read_text = pathlib.Path.read_text
@@ -680,8 +686,12 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
             return maybe_fail(path, "bytes", real_read_bytes)
 
         def patched_read_text(path, *args, **kwargs):
-            return maybe_fail(path, "text", lambda item: real_read_text(
+            result = maybe_fail(path, "text", lambda item: real_read_text(
                 item, *args, **kwargs))
+            if change_executable_after_status and path == fixture.proc / "status":
+                (fixture.proc / "exe").unlink()
+                (fixture.proc / "exe").symlink_to(fixture.alternate_executable)
+            return result
 
         def patched_fstat(fd):
             if failing_stage == "read-parent-lock-descriptors" and fd == fixture.lock_fd:
@@ -700,10 +710,14 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(
                 pathlib.Path, "read_text", autospec=True, side_effect=patched_read_text))
             stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=patched_fstat))
+            if observation_wait is not None:
+                stack.enter_context(mock.patch.object(
+                    workspace, "_wait_native_adapter_observation", new=observation_wait))
             try:
                 workspace._verify_native_adapter_process(
                     fixture.pid, service=fixture.service, maps=fixture.maps,
-                    lock_fds=(fixture.lock_fd,))
+                    lock_fds=(fixture.lock_fd,),
+                    deadline=workspace.time.monotonic() + 12.0)
             except workspace.Refused as error:
                 return error, output.getvalue()
         return None, output.getvalue()
@@ -715,6 +729,163 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                 error, output = self._invoke(fixture)
                 self.assertIsNone(error)
                 self.assertEqual(output, "")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_empty_cmdline_transitions_to_exact_argv_before_deadline(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"")
+                waits = []
+
+                def complete_exec(deadline):
+                    waits.append(deadline)
+                    (fixture.proc / "cmdline").write_bytes(
+                        b"\0".join(value.encode() for value in fixture.expected_argv) + b"\0")
+                    return True
+
+                error, output = self._invoke(fixture, observation_wait=complete_exec)
+                self.assertIsNone(error)
+                self.assertEqual(output, "")
+                self.assertEqual(len(waits), 1)
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_persistent_empty_cmdline_refuses_at_the_observation_deadline(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"")
+                waits = []
+
+                def keep_incomplete(deadline):
+                    waits.append(deadline)
+                    return len(waits) < 3
+
+                error, output = self._invoke(fixture, observation_wait=keep_incomplete)
+                self.assertIsNotNone(error)
+                self.assertEqual(len(waits), 3)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["stage"], "argv")
+                self.assertEqual(records[0]["argv_difference"]["observed_count"], 0)
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_nonempty_invalid_argv_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"/other/virtiofsd\0")
+                wait = mock.Mock(return_value=True)
+                error, output = self._invoke(fixture, observation_wait=wait)
+                self.assertIsNotNone(error)
+                wait.assert_not_called()
+                self.assertEqual(workspace_diagnostics(output)[0]["stage"], "argv")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_nul_only_cmdline_is_invalid_not_an_empty_proc_observation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"\0")
+                wait = mock.Mock(return_value=True)
+                error, output = self._invoke(fixture, observation_wait=wait)
+                self.assertIsNotNone(error)
+                wait.assert_not_called()
+                records = workspace_diagnostics(output)
+                self.assertEqual(records[0]["stage"], "argv")
+                self.assertEqual(records[0]["argv_difference"]["observed_count"], 1)
+                self.assertEqual(records[0]["argv_difference"]["observed"], "")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_inherited_preexec_image_is_retried_until_exec_switches_image(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "exe").unlink()
+                (fixture.proc / "exe").symlink_to("/proc/self/exe")
+                (fixture.proc / "cmdline").write_bytes(b"old-adapter-command\0")
+                waits = []
+
+                def complete_exec(deadline):
+                    waits.append(deadline)
+                    (fixture.proc / "exe").unlink()
+                    (fixture.proc / "exe").symlink_to(fixture.runtime_executable)
+                    (fixture.proc / "cmdline").write_bytes(
+                        b"\0".join(value.encode() for value in fixture.expected_argv) + b"\0")
+                    return True
+
+                error, output = self._invoke(fixture, observation_wait=complete_exec)
+                self.assertIsNone(error)
+                self.assertEqual(output, "")
+                self.assertEqual(len(waits), 1)
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_empty_environment_is_retried_until_notify_socket_absence_is_observable(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "environ").write_bytes(b"")
+                waits = []
+
+                def complete_environment(deadline):
+                    waits.append(deadline)
+                    (fixture.proc / "environ").write_bytes(
+                        b"PATH=/usr/bin\0LANG=C\0LC_ALL=C\0")
+                    return True
+
+                error, output = self._invoke(fixture, observation_wait=complete_environment)
+                self.assertIsNone(error)
+                self.assertEqual(output, "")
+                self.assertEqual(len(waits), 1)
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_process_disappearance_during_observation_refuses_handoff(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"")
+
+                def terminate_child(deadline):
+                    fixture.proc.rename(fixture.proc.with_name("exited"))
+                    return True
+
+                error, output = self._invoke(fixture, observation_wait=terminate_child)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual((records[0]["stage"], records[0]["errno"]),
+                                 ("read-executable", errno.ENOENT))
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_expired_startup_deadline_never_sends_mainpid_or_ready(self):
+        with (mock.patch.object(workspace.time, "monotonic", return_value=12.0),
+              mock.patch.dict(workspace.os.environ,
+                              {"NOTIFY_SOCKET": "/run/test-notify"}),
+              mock.patch.object(workspace.socket, "socket") as notify_socket):
+            with self.assertRaisesRegex(
+                    workspace.Refused, "MainPID acknowledgement timed out"):
+                workspace._notify_mainpid(123, "test.service", deadline=12.0)
+        notify_socket.assert_not_called()
+
+    def test_executable_identity_change_during_verification_refuses_handoff(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                error, output = self._invoke(
+                    fixture, change_executable_after_status=True)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual((records[0]["stage"], records[0]["errno"]),
+                                 ("executable", None))
             finally:
                 os.close(fixture.lock_fd)
 
@@ -864,6 +1035,7 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
             ("read-setgroups", "text", "setgroups"),
             ("read-user-namespace", None, "ns/user"),
             ("read-executable", None, "exe"),
+            ("read-parent-executable", None, "parent-executable"),
             ("read-lock-descriptors", None, "fd"),
             ("read-runtime-executable", None, "runtime"),
             ("read-parent-cgroup", "bytes", "parent-cgroup"),
@@ -876,8 +1048,11 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                 try:
                     if (method is None and target in {
                             "cmdline", "status", "environ", "cgroup", "uid_map",
-                            "gid_map", "setgroups", "ns/user", "exe", "fd"}):
+                            "gid_map", "setgroups", "ns/user", "exe", "fd",
+                            "parent-executable"}):
                         path = fixture.proc / target
+                        if target == "parent-executable":
+                            path = fixture.proc_root / "self" / "exe"
                         if target == "fd":
                             path = path / str(fixture.lock_fd)
                         path.unlink()
@@ -892,9 +1067,11 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                     self.assertEqual(len(records), 1)
                     self.assertEqual((records[0]["kind"], records[0]["stage"],
                                       records[0]["errno"]),
-                                     ("adapter-verification", expected, errno.EACCES
-                                      if method is not None or expected.startswith("read-parent-")
-                                      else errno.ENOENT))
+                                      ("adapter-verification", expected, errno.EACCES
+                                       if (method is not None
+                                           or (expected.startswith("read-parent-")
+                                               and expected != "read-parent-executable"))
+                                       else errno.ENOENT))
                     self.assertEqual(records[0]["error"],
                                      "EACCES" if records[0]["errno"] == errno.EACCES else "ENOENT")
                     self.assertNotIn("private proc canary", output)

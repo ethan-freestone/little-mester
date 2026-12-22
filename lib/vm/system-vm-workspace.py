@@ -174,11 +174,12 @@ WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES = frozenset((
 WORKSPACE_DIAGNOSTIC_ADAPTER_STAGES = frozenset((
     "read-cmdline", "read-status", "read-environment", "read-cgroup",
     "read-uid-map", "read-gid-map", "read-setgroups", "read-user-namespace",
-    "read-executable", "read-lock-descriptors", "read-runtime-executable",
+    "read-executable", "read-parent-executable", "read-lock-descriptors",
+    "read-runtime-executable",
     "read-parent-cgroup", "read-parent-lock-descriptors", "read-parent-user-namespace",
     "argv", "uid", "gid", "supplementary-groups", "notify-socket",
     "uid-map", "gid-map", "setgroups", "cgroup", "user-namespace",
-    "executable", "lock-descriptors", "unknown",
+    "executable", "lock-descriptors", "startup-deadline", "unknown",
 ))
 WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
@@ -2643,6 +2644,8 @@ def _reap_aborted_native_adapter_child(child_pid: int) -> int | None:
 
 
 def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise Refused("workspace systemd MainPID acknowledgement timed out")
     address = os.environ.get("NOTIFY_SOCKET", "")
     if not address or address[0] not in ("/", "@"):
         raise Refused("workspace bootstrap requires its systemd notify socket")
@@ -2733,13 +2736,29 @@ def _report_native_adapter_verification_failure(
         pass
 
 
+def _wait_native_adapter_observation(deadline: float) -> bool:
+    """Wait briefly only after procfs reports incomplete exec evidence."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    time.sleep(min(0.01, remaining))
+    return time.monotonic() < deadline
+
+
 def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
                                    maps: WorkspaceIdentityMaps,
-                                   lock_fds: tuple[int, ...]) -> None:
-    """Verify phase-invariant exec identity before transferring systemd MainPID.
+                                   lock_fds: tuple[int, ...],
+                                   deadline: float) -> None:
+    """Verify complete exec identity before transferring systemd MainPID.
 
     virtiofsd 1.13.2 may close its listener in the native parent during setup;
     exact listener identity is proved at the stopped pre-release gate instead.
+
+    Linux closes CLOEXEC descriptors in begin_new_exec() before exec_mmap()
+    switches the process to its new mm. ELF initializes the argv/environment
+    bounds later in create_elf_tables(), so the close-on-exec pipe can become
+    readable while /proc still exposes the inherited image or empty startup
+    evidence. Only those observable incomplete states are retried.
     """
     proc = PROC_ROOT / str(pid)
 
@@ -2756,36 +2775,85 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
         raise Refused(
             "native virtiofsd did not inherit the expected daemon identity, namespace, and lifecycle")
 
-    argv = snapshot("read-cmdline", lambda: [
-        os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg])
-    status = snapshot("read-status", lambda: dict(
-        line.split(":", 1) for line in (proc / "status").read_text().splitlines()
-        if ":" in line))
-    environment = snapshot("read-environment", lambda: (proc / "environ").read_bytes())
-    cgroup = snapshot("read-cgroup", lambda: (proc / "cgroup").read_bytes())
-    uid_map = snapshot("read-uid-map", lambda: (proc / "uid_map").read_text().split())
-    gid_map = snapshot("read-gid-map", lambda: (proc / "gid_map").read_text().split())
-    setgroups = snapshot("read-setgroups", lambda: (proc / "setgroups").read_text().strip())
-    user_namespace = snapshot("read-user-namespace", lambda: os.stat(proc / "ns/user"))
-    process_executable = snapshot("read-executable", lambda: os.stat(proc / "exe"))
-    inherited_locks = snapshot("read-lock-descriptors", lambda: [
-        os.stat(proc / "fd" / str(fd)) for fd in lock_fds])
-    expected_executable = snapshot(
-        "read-runtime-executable", lambda: os.stat(RUNTIME_VIRTIOFSD))
-    current_cgroup = snapshot(
-        "read-parent-cgroup", lambda: pathlib.Path("/proc/self/cgroup").read_bytes())
-    expected_locks = snapshot("read-parent-lock-descriptors", lambda: [
-        os.fstat(fd) for fd in lock_fds])
-
     expected_argv = build_virtiofsd_argv()
-    if argv != expected_argv:
-        refuse("argv", argv_difference=_native_adapter_argv_difference(expected_argv, argv))
+    parent_executable = snapshot(
+        "read-parent-executable", lambda: os.stat(PROC_ROOT / "self" / "exe"))
+    parent_executable_identity = (parent_executable.st_dev, parent_executable.st_ino)
+    expected_image_observed = False
+
+    while True:
+        if time.monotonic() >= deadline:
+            refuse("startup-deadline")
+        expected_executable = snapshot(
+            "read-runtime-executable", lambda: os.stat(RUNTIME_VIRTIOFSD))
+        expected_executable_identity = (expected_executable.st_dev, expected_executable.st_ino)
+        process_executable = snapshot("read-executable", lambda: os.stat(proc / "exe"))
+        process_executable_identity = (process_executable.st_dev, process_executable.st_ino)
+
+        # CLOEXEC runs before exec_mmap(). Until the new mm is installed, this
+        # child still exposes the parent's executable and argv/environment.
+        if (process_executable_identity == parent_executable_identity
+                and process_executable_identity != expected_executable_identity):
+            if expected_image_observed or not _wait_native_adapter_observation(deadline):
+                refuse("executable")
+            continue
+        if process_executable_identity == expected_executable_identity:
+            expected_image_observed = True
+
+        raw_cmdline = snapshot("read-cmdline", lambda: (proc / "cmdline").read_bytes())
+        if not raw_cmdline:
+            # A raw empty read is different from a NUL-only vector that merely
+            # parses to []. The latter is a real, invalid argument vector.
+            if process_executable_identity != expected_executable_identity:
+                refuse("argv", argv_difference=_native_adapter_argv_difference(
+                    expected_argv, []))
+            if _wait_native_adapter_observation(deadline):
+                continue
+            refuse("argv", argv_difference=_native_adapter_argv_difference(
+                expected_argv, []))
+        raw_arguments = raw_cmdline.split(b"\0")
+        if raw_arguments[-1] == b"":
+            raw_arguments.pop()
+        argv = [os.fsdecode(arg) for arg in raw_arguments]
+        if argv != expected_argv:
+            refuse("argv", argv_difference=_native_adapter_argv_difference(
+                expected_argv, argv))
+
+        status = snapshot("read-status", lambda: dict(
+            line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+            if ":" in line))
+        environment = snapshot("read-environment", lambda: (proc / "environ").read_bytes())
+        environment_complete = bool(environment)
+        if not environment_complete and process_executable_identity == expected_executable_identity:
+            # create_elf_tables() publishes argv bounds before all env strings
+            # are copied, so environ can briefly be empty after cmdline is valid.
+            if _wait_native_adapter_observation(deadline):
+                continue
+            refuse("notify-socket")
+
+        cgroup = snapshot("read-cgroup", lambda: (proc / "cgroup").read_bytes())
+        uid_map = snapshot("read-uid-map", lambda: (proc / "uid_map").read_text().split())
+        gid_map = snapshot("read-gid-map", lambda: (proc / "gid_map").read_text().split())
+        setgroups = snapshot("read-setgroups", lambda: (proc / "setgroups").read_text().strip())
+        user_namespace = snapshot("read-user-namespace", lambda: os.stat(proc / "ns/user"))
+        inherited_locks = snapshot("read-lock-descriptors", lambda: [
+            os.stat(proc / "fd" / str(fd)) for fd in lock_fds])
+        current_cgroup = snapshot(
+            "read-parent-cgroup", lambda: pathlib.Path("/proc/self/cgroup").read_bytes())
+        expected_locks = snapshot("read-parent-lock-descriptors", lambda: [
+            os.fstat(fd) for fd in lock_fds])
+        parent_user_namespace = snapshot(
+            "read-parent-user-namespace", lambda: os.stat("/proc/self/ns/user"))
+        break
+
     if status.get("Uid", "").split() != [str(service.pw_uid)] * 4:
         refuse("uid")
     if status.get("Gid", "").split() != [str(service.pw_gid)] * 4:
         refuse("gid")
     if status.get("Groups", "").split():
         refuse("supplementary-groups")
+    if not environment_complete:
+        refuse("notify-socket")
     if b"NOTIFY_SOCKET=" in environment:
         refuse("notify-socket")
     if uid_map != maps.uid_map.split():
@@ -2796,16 +2864,19 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
         refuse("setgroups")
     if cgroup != current_cgroup:
         refuse("cgroup")
-    parent_user_namespace = snapshot(
-        "read-parent-user-namespace", lambda: os.stat("/proc/self/ns/user"))
     if user_namespace.st_ino == parent_user_namespace.st_ino:
         refuse("user-namespace")
-    if ((process_executable.st_dev, process_executable.st_ino)
-            != (expected_executable.st_dev, expected_executable.st_ino)):
+    if process_executable_identity != expected_executable_identity:
         refuse("executable")
     if any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
            for actual, expected in zip(inherited_locks, expected_locks)):
         refuse("lock-descriptors")
+    final_executable = snapshot("read-executable", lambda: os.stat(proc / "exe"))
+    if ((final_executable.st_dev, final_executable.st_ino)
+            != process_executable_identity):
+        refuse("executable")
+    if time.monotonic() >= deadline:
+        refuse("startup-deadline")
 
 
 def _verify_native_adapter_listener(pid: int, *,
@@ -2996,7 +3067,8 @@ def _bootstrap_workspace_native(*, shared_dir: pathlib.Path, socket_dir: pathlib
         if os.read(exec_r, 1):
             raise Refused("native virtiofsd failed before completing exec")
         _verify_native_adapter_process(
-            child, service=service, maps=maps, lock_fds=lock_fds)
+            child, service=service, maps=maps, lock_fds=lock_fds,
+            deadline=deadline)
         _notify_mainpid(child, unit, deadline)
         handed_off = True
     finally:
