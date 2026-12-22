@@ -21,6 +21,7 @@ import pathlib
 import pty
 import pwd
 import re
+import secrets
 import select
 import shlex
 import signal
@@ -3426,6 +3427,23 @@ def create_profile_workspace_persistence_marker(
         raise ProfileWorkspaceCoherenceError(
             "guest-created workspace persistence marker was not immediately visible on host")
     return path
+
+
+def new_profile_disk_persistence_marker(*, purpose: str) -> tuple[str, str]:
+    """Allocate exact marker identity before any guest-side creation can partially fail."""
+    if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", purpose) is None:
+        raise RuntimeError("profile disk-persistence marker purpose is invalid")
+    marker = f".lm-system-accept-{purpose}-{secrets.token_hex(16)}"
+    value = f"{purpose}-{secrets.token_hex(32)}"
+    return marker, value
+
+
+def create_profile_disk_persistence_marker(
+        instance, marker: str, value: str, *, phase: str) -> None:
+    """Create one pre-registered marker on the selected guest disk."""
+    profile_guest_exec(
+        instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+            "create", marker, value), phase=phase)
 
 
 def profile_workspace_export_absence_command(filename: str) -> str:
@@ -7521,9 +7539,8 @@ def qualify_public_historical_control_installation() -> None:
 
 def qualify_profile_control_recovery(
         instance, env: dict[str, str], workspace_marker: pathlib.Path | None,
-        workspace_token: str | None, disk_marker: str | None,
-        disk_value: str | None) -> None:
-    """Verify current signed update repairs a reporter loss without profile drift."""
+        workspace_token: str | None) -> None:
+    """Verify signed-update recovery and same-disk persistence without profile drift."""
     global PROFILE_STARTED, PROFILE_QUALIFICATION_PHASE
     current_helper = (REPO / "lib/vm/profile-control.py").read_bytes()
     unit_names = CONTROL._profile_unit_names(instance)
@@ -7531,6 +7548,7 @@ def qualify_profile_control_recovery(
     mapping_before = json.loads(
         SINGLETON_CI.protected_file_bytes(mapping_path, limit=1024 * 1024))
     disk_before = SINGLETON_CI.protected_path_lstat(instance.disk)
+    recovery_disk_marker: tuple[str, str] | None = None
     require(disk_before is not None and stat.S_ISREG(disk_before["mode"]),
             "recovery fixture has no protected profile disk")
 
@@ -7571,6 +7589,11 @@ def qualify_profile_control_recovery(
         for unit in unit_names:
             require(SINGLETON_CI.service_state(unit).get("ActiveState") == "active",
                     f"current control did not start the exact recovery fixture: {unit}")
+        recovery_disk_marker = new_profile_disk_persistence_marker(
+            purpose="control-recovery")
+        create_profile_disk_persistence_marker(
+            instance, *recovery_disk_marker,
+            phase="profile_control_recovery_disk_persistence_create")
 
         reporter_info = SINGLETON_CI.protected_path_lstat(PROFILE_STAGE_REPORTER)
         require(reporter_info is not None and stat.S_ISREG(reporter_info["mode"])
@@ -7608,11 +7631,18 @@ def qualify_profile_control_recovery(
         run([str(REPO / "lab"), "vm", "profile", "up", instance.name],
             timeout=1050, env=env, capture_diagnostics=True)
         PROFILE_STARTED = True
-        if disk_marker is not None and disk_value is not None:
-            profile_guest_exec(
-                instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
-                    "verify", disk_marker, disk_value),
-                phase="profile_control_recovery_disk_persistence")
+        if recovery_disk_marker is None:
+            raise RuntimeError("control recovery disk-persistence marker was not created")
+        recovery_marker, recovery_value = recovery_disk_marker
+        profile_guest_exec(
+            instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                "verify", recovery_marker, recovery_value),
+            phase="profile_control_recovery_disk_persistence")
+        profile_guest_exec(
+            instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                "remove", recovery_marker, recovery_value),
+            phase="profile_control_recovery_disk_persistence_remove")
+        recovery_disk_marker = None
         if workspace_marker is not None and workspace_token is not None:
             verify_profile_workspace_readback(instance, workspace_marker, workspace_token)
         run([str(REPO / "lab"), "vm", "profile", "down", instance.name],
@@ -7632,10 +7662,30 @@ def qualify_profile_control_recovery(
         print("profile_control_recovery=PASS historical_receipt_transition=true "
               "optional_reporter_down=true signed_update=true "
               "runtime_workspace_disk_preserved=true "
-              f"disk_marker_verified={str(disk_marker is not None).lower()} "
+              "disk_marker_verified=true "
               f"workspace_marker_verified={str(workspace_marker is not None).lower()}",
               flush=True)
     finally:
+        if recovery_disk_marker is not None:
+            try:
+                states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
+                if not all(state.get("ActiveState") == "active" for state in states):
+                    start_result = run(
+                        [str(REPO / "lab"), "vm", "profile", "up", instance.name],
+                        timeout=1050, check=False, env=env, capture_diagnostics=True)
+                    require(start_result.returncode == 0,
+                            "cleanup could not restart the exact profile for marker removal")
+                    PROFILE_STARTED = True
+                marker, value = recovery_disk_marker
+                profile_guest_exec(
+                    instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                        "remove-if-present", marker, value),
+                    phase="profile_control_recovery_disk_persistence_cleanup")
+                recovery_disk_marker = None
+            except BaseException as error:  # noqa: BLE001 - preserve exact teardown attempt
+                detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
+                print("profile_control_recovery_marker_cleanup=FAIL "
+                      f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
         try:
             restore_candidate_control()
         except BaseException as error:  # noqa: BLE001 - report cleanup without hiding qualification failure
@@ -8201,9 +8251,7 @@ def qualification_enrolled(*, service_only: bool = False) -> None:
         workspace_marker if workspace_coherence_failure is None
         and workspace_persistence_post_failure is None else None,
         workspace_token if workspace_coherence_failure is None
-        and workspace_persistence_post_failure is None else None,
-        persistence_marker if disk_persistence_created else None,
-        persistence_value if disk_persistence_created else None)
+        and workspace_persistence_post_failure is None else None)
 
     finish_profile_functional_acceptance(profile_functional_started)
     qualify_public_profile_control_teardown(

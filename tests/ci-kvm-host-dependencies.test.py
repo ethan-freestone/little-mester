@@ -237,6 +237,52 @@ exit "${FAKE_APT_EXIT_STATUS:-0}"
             unit_contract.index("ci-kvm-host-dependencies.sh update"),
             unit_contract.index("--bootstrap-profile-control"))
 
+    def test_unit_contract_fetches_history_and_isolates_bootstrap_from_fixtures(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        unit_contract = workflow.split("  vm-unit-contract:", 1)[1].split(
+            "  # ── 4.", 1)[0]
+        self.assertIn("fetch-depth: 0", unit_contract)
+        self.assertIn("LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'", unit_contract)
+        self.assertLess(
+            unit_contract.index("scripts/validate python-tests"),
+            unit_contract.index("--bootstrap-profile-control"))
+        self.assertLess(
+            unit_contract.index("--bootstrap-profile-control"),
+            unit_contract.index("ProcessScanTests -v"))
+
+    def test_python_validation_runs_every_suite_and_scopes_scanner_deferral(self):
+        fake_python = self.bin / "fake-python"
+        run_log = self.root / "python-test-runs"
+        fake_python.write_text("""#!/usr/bin/env bash
+set -u
+printf '%s|%s\\n' "$1" "${LM_DEFER_PRIVILEGED_SCANNER_INSTALL:-unset}" >> "$FAKE_TEST_RUN_LOG"
+if [[ "$1" == */ci-kvm-host-dependencies.test.py ]]; then
+  exit 7
+fi
+exit 0
+""", encoding="utf-8")
+        fake_python.chmod(0o755)
+        environment = os.environ.copy()
+        environment.update({
+            "PYTHON": str(fake_python),
+            "FAKE_TEST_RUN_LOG": str(run_log),
+            "LM_DEFER_PRIVILEGED_SCANNER_INSTALL": "1",
+        })
+        validate = subprocess.run(
+            [str(ROOT / "scripts/validate"), "python-tests"], env=environment,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+        self.assertEqual(validate.returncode, 1)
+        self.assertIn(b"tests/ci-kvm-host-dependencies.test.py (exit 7)", validate.stderr)
+        self.assertIn(b"1 Python suite(s) failed", validate.stderr)
+        runs = run_log.read_text(encoding="utf-8").splitlines()
+        expected = sorted(ROOT.glob("tests/*.test.py"))
+        self.assertEqual([line.split("|", 1)[0] for line in runs],
+                         [str(path) for path in expected])
+        self.assertEqual(
+            [line.split("|", 1)[1] for line in runs],
+            ["1" if path.name == "vm-parent-safety-gate.test.py" else "unset"
+             for path in expected])
+
     def test_native_sudo_policy_checks_stay_in_the_python_and_consuming_profile_lanes(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         profile = workflow.split("  vm-profile-integration:", 1)[1].split(

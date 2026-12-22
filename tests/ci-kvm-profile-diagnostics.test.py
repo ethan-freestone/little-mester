@@ -3154,6 +3154,38 @@ class ProfileRouteJournalDiagnosticTests(unittest.TestCase):
         self.assertIn("additional_route_events_omitted=2", summary)
 
 
+class ProfileControlRecoveryMarkerTests(unittest.TestCase):
+    def test_control_recovery_creates_and_cleans_its_own_disk_marker(self):
+        instance = SimpleNamespace(name="ci-profile")
+        with mock.patch.object(
+                PROFILE.secrets, "token_hex", side_effect=["a" * 32, "b" * 64]):
+            marker_identity = PROFILE.new_profile_disk_persistence_marker(
+                purpose="control-recovery")
+        marker, value = marker_identity
+        self.assertEqual(marker, ".lm-system-accept-control-recovery-" + "a" * 32)
+        self.assertEqual(value, "control-recovery-" + "b" * 64)
+
+        with mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"") as guest_exec:
+            PROFILE.create_profile_disk_persistence_marker(
+                instance, *marker_identity, phase="recovery-marker-create")
+        guest_exec.assert_called_once_with(
+            instance,
+            PROFILE.SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                "create", marker, value),
+            phase="recovery-marker-create")
+
+        recovery = inspect.getsource(PROFILE.qualify_profile_control_recovery)
+        signature = str(inspect.signature(PROFILE.qualify_profile_control_recovery))
+        self.assertNotIn("disk_marker", signature)
+        allocated = recovery.index("recovery_disk_marker = new_profile_disk_persistence_marker")
+        created = recovery.index("create_profile_disk_persistence_marker(", allocated)
+        self.assertLess(allocated, created)
+        self.assertIn('"verify", recovery_marker, recovery_value', recovery)
+        self.assertIn('"remove", recovery_marker, recovery_value', recovery)
+        self.assertIn('"remove-if-present", marker, value', recovery)
+        self.assertIn("profile_control_recovery_disk_persistence_cleanup", recovery)
+
+
 class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):
     def test_export_absence_probe_is_bounded_to_a_safe_workspace_leaf(self):
         command = PROFILE.profile_workspace_export_absence_command(

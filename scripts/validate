@@ -30,6 +30,11 @@ run_bats() {
 run_python_tests() {
   printf '\n==> Complete locally runnable Python unit and contract suites\n'
   local -a tests=()
+  local -a failures=()
+  local defer_privileged_scanner="${LM_DEFER_PRIVILEGED_SCANNER_INSTALL:-0}"
+  if [[ "$defer_privileged_scanner" == '1' ]]; then
+    unset LM_DEFER_PRIVILEGED_SCANNER_INSTALL
+  fi
   mapfile -d '' -t tests < <(find "$ROOT/tests" -maxdepth 1 -type f \
     -name '*.test.py' -print0 | sort -z)
   if ((${#tests[@]} == 0)); then
@@ -44,10 +49,30 @@ run_python_tests() {
   fi
 
   local test
+  local test_status
   for test in "${tests[@]}"; do
     printf '\n--- %s ---\n' "${test#"$ROOT/"}"
-    "$PYTHON" "$test" -v
+    if [[ "$defer_privileged_scanner" == '1' \
+        && "$test" == "$ROOT/tests/vm-parent-safety-gate.test.py" ]]; then
+      if LM_DEFER_PRIVILEGED_SCANNER_INSTALL=1 "$PYTHON" "$test" -v; then
+        continue
+      else
+        test_status=$?
+      fi
+    elif "$PYTHON" "$test" -v; then
+      continue
+    else
+      test_status=$?
+    fi
+    failures+=("${test#"$ROOT/"} (exit ${test_status})")
+    printf 'validate: FAIL suite=%s exit=%s\n' "${test#"$ROOT/"}" "$test_status" >&2
   done
+  if ((${#failures[@]})); then
+    printf '\nvalidate: %s Python suite(s) failed:\n' "${#failures[@]}" >&2
+    printf '  - %s\n' "${failures[@]}" >&2
+    return 1
+  fi
+  printf '\nvalidate: all %s Python suite(s) passed\n' "${#tests[@]}"
 }
 
 run_python_validation() (

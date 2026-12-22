@@ -573,6 +573,9 @@ class ScannerPermissionCategoryUnitTests(unittest.TestCase):
 class ProcessScanTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("LM_DEFER_PRIVILEGED_SCANNER_INSTALL") == "1":
+            raise unittest.SkipTest(
+                "deferred until the exact public profile-control runtime is bootstrapped")
         sudo = "/usr/bin/sudo"
         authorization = _scanner_sudo_run([sudo, "-n", "-v"],
                                           stdin=subprocess.DEVNULL,

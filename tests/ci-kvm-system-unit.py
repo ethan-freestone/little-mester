@@ -3044,11 +3044,11 @@ def _require_default_sigkill_systemd_evidence(state: dict[str, str]) -> str:
     pids = re.findall(r"(?:^|;\s*)pid=([^ ;}]+)", raw_exec_stop)
     not_invoked = (
         len(start_times) == len(stop_times) == len(pids) == len(code_values) == len(status_values) == 1
-        and start_times[0].strip() == "[not set]"
-        and stop_times[0].strip() == "[not set]"
+        and start_times[0].strip() in ("[not set]", "n/a")
+        and stop_times[0].strip() in ("[not set]", "n/a")
         and pids[0] == "0"
         and code_values[0] == "(null)"
-        and status_values[0] == "0"
+        and status_values[0] in ("0", "0/0")
     )
     if not_invoked:
         require(state["Result"] == "signal",

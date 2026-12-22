@@ -4517,6 +4517,12 @@ class LocalGuestCommandTimeoutTests(unittest.TestCase):
                 self.assertEqual(descendant["ppid"], parent["pid"])
                 self.assertEqual(descendant["pgid"], parent["pgid"])
                 self.assertEqual(descendant["sid"], parent["sid"])
+                # GNU timeout signals its process group; allow the asynchronously
+                # delivered SIGKILL to settle before asserting the procfs view.
+                cleanup_deadline = time.monotonic() + 1.0
+                while (time.monotonic() < cleanup_deadline
+                       and any(self.process_is_running(record) for record in records)):
+                    time.sleep(0.02)
                 self.assertEqual([self.process_is_running(record) for record in records],
                                  [False, False])
 

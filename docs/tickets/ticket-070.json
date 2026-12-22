@@ -8,7 +8,7 @@
   "title": "Repository-first VM CLI, pinned profile dispatch, and safe settings UX",
   "objective": "Part of integration ticket #66 and shares a contract with #67. Provide a simple public ./lab vm interface while preserving the separation between source checkout, immutable installed runtime SHA and persistent profile. Also fix the observed installer bytecode defect and make ordinary supported OpenCode settings usable without weakening enforced policy. The shared design baseline is docs/vm-usability-integration.md; profile CLI dispatch uses the fixed helper and pinned runtime while preserving the singleton and global preparation compatibility paths. The fixed #20 singleton is transitional and mutually exclusive with profiles; the original feat/vm-approach development VM remains concurrent and untouched.",
   "created_at": "2026-11-23T23:21:29.454Z",
-  "updated_at": "2026-12-22T01:26:58.112Z",
+  "updated_at": "2026-12-22T03:04:37.293Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -211,7 +211,11 @@
       "Supersedes the older auth test-ledger method/environment description: the owner bridge test is now named test_profile_auth_runs_as_owner_with_changed_gid_while_helper_holds_lease and proves original owner-environment preservation plus primary-GID staging checks despite a changed invoking GID. The root cleanup test separately exercises a syntactically/range-checked SUDO_GID.",
       "Documentation correction: docs/vm-usability-integration.md now states that the owner process runs the signed shared browser bridge with its original desktop environment; the root helper stages only profile-pinned SSH artifacts, verifies shared bridge assets, retains profile/runtime leases and proves cleanup. It no longer describes a pinned-runtime bridge or desktop variables passing through sudo.",
       "Final documentation-only candidate validation status: the full serial suite passed on the immediately preceding code/GID candidate 0ad9cb193d028857dbd51b0281711121b9f86441 (228.404s). After the docs/vm-usability-integration.md wording correction, two serial retries stopped on unrelated intermittent tests: opencode-project-config.test.py::test_standalone_tui_uses_protected_xdg_and_keeps_tmux_session, then vm-systemd.test.py::LocalGuestCommandTimeoutTests.test_generated_gnu_timeout_fixture_and_status_output_have_exact_two_lines. The complete opencode-project-config suite (11 tests) and the exact vm-systemd test passed when rerun alone. No claim that the full serial suite passed after the documentation-only edit; no hosted CI was dispatched.",
-      "Sol documentation re-review caught a second stale env_keep paragraph in docs/vm-usability-integration.md describing six preserved desktop variables and fixed-helper endpoint revalidation. It now documents TERM-only sudo preservation and the owner-process bridge with original desktop environment; a docs search found no remaining stale endpoint-passthrough wording."
+      "Sol documentation re-review caught a second stale env_keep paragraph in docs/vm-usability-integration.md describing six preserved desktop variables and fixed-helper endpoint revalidation. It now documents TERM-only sudo preservation and the owner-process bridge with original desktop environment; a docs search found no remaining stale endpoint-passthrough wording.",
+      "Owner-reported 2026-12-22 on candidate 4886c1a32650f3fe90b50577418e925f5c35ff15: portal authentication worked automatically for Profiles 2 and 3; public Profile 2 accept passed its listed checks; three profiles ran concurrently, two workspace hashes were unchanged, and the 250 ms spinner worked. For Profile 3, the owner used a disposable checkout with --dir and --unsafe-recurse, verified the expected commit in /workspace, and received substantive Luna analysis. This is owner-reported UX/CLI evidence only, not nested-VM qualification; exact-candidate physical reboot remains pending.",
+      "Reported Run #433 / Actions 50948570432 included unit-contract job 157282030104 historical Git-object/protected-path fixture failures, default VM job 157282030082 an ExecStop SIGKILL evidence-format mismatch, and profile job 157282030423 a reused persistence-marker failure. The corrections and final local validation are recorded on #67. No hosted rerun or dispatch was performed.",
+      "2026-12-22: ./scripts/validate --serial PASS on the uncommitted worktree based on source HEAD 4886c1a32650f3fe90b50577418e925f5c35ff15 (workers=1, 230.837s). All 54 Python suites and the other local validation groups passed. The hosted Run #433 failures remain pending owner push/rerun; this local result does not qualify public bootstrap/scanner behavior on hosted CI.",
+      "Superseding the earlier local-validation timing note: ./scripts/validate --serial passed after the final recovery-marker cleanup change on 2026-12-22 (workers=1, 226.507s), on the uncommitted worktree based on source HEAD 4886c1a32650f3fe90b50577418e925f5c35ff15. Sol Medium review found no blockers. Owner-reported CLI/profile outcomes remain distinct from hosted CI, nested-VM, broad owner acceptance and physical reboot qualification."
     ]
   },
   "models_used": [],
@@ -225,6 +229,16 @@
       "timestamp": "2026-12-17T22:49:54.272Z",
       "author": "cli",
       "body": "Additional runbook check: the source docs claim ./lab vm bootstrap [--recover] and ./lab vm control update [--recover], but the actual lab dispatcher usage and branches do not include bootstrap or control; it returns Unknown VM operation. tools/vm-owner-acceptance exposes no bootstrap mode (bootstrap/control are reserved names), and no public owner bootstrap wrapper was found. tools/vm-system-install contains a privileged low-level signed --install-profile-control --bundle ... --signature ... path, not a supported owner workflow. Do not tell the owner to run the documented but unwired commands or bypass signing. If Ariadne is already bootstrapped with the enrolled release key, the profile smoke may proceed; otherwise stop until #70 supplies/tests the signed owner-facing bootstrap/update route and syncs docs."
+    },
+    {
+      "timestamp": "2026-12-22T02:56:36.179Z",
+      "author": "cli",
+      "body": "Recorded the owner's narrow profile/auth/CLI reports and the three reported Run #433 failures. No acceptance criterion was promoted: the hosted rerun is owner-dispatched, and the physical reboot and broader owner-acceptance boundaries remain separate."
+    },
+    {
+      "timestamp": "2026-12-22T03:04:37.293Z",
+      "author": "cli",
+      "body": "Final local serial validation passed and Sol Medium found no source blockers. No hosted rerun was performed; existing acceptance statuses and physical/nested-VM boundaries are unchanged."
     }
   ]
 }
