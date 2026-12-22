@@ -304,10 +304,12 @@ workspace is shared live rather than checked out inside the VM.
   still works with the same flow.
 - **Host metrics routing:** Docker-mode TUI uses the internal Compose service name
   `metrics:19532`; direct-VM TUI uses the fixed guest endpoint `10.0.2.100:19532`, forwarded
-  by QEMU to the host-loopback metrics listener. The launcher selects a fixed `METRICS_MODE`
-  (`docker` or `vm`); the plugin maps only those modes and does not accept workspace-selected
-  URLs. Keep the VM route behind the existing `guestfwd` with `restrict=on`; do not publish a
-  metrics host port or add a direct host/LAN route.
+  by QEMU `guestfwd` to a mode-0600 host Unix socket private to that VM's service identity.
+  Named profiles have distinct sockets and metrics histories, and QEMU startup waits for its
+  own socket to be ready. The launcher selects a fixed `METRICS_MODE` (`docker` or `vm`); the
+  plugin maps only those modes and does not accept workspace-selected URLs. Keep the VM route
+  behind `guestfwd` with `restrict=on`; do not create a host TCP listener or add a direct
+  host/LAN route.
 - **Egress:** QEMU user networking runs with `restrict=on`; the only way out is a host-side
   allowlisting HTTP(S) proxy exposed through `guestfwd` (`10.0.2.100:3128`). Docker, apt,
   npm and pip are configured to use it. This is where `.mester-egress` `allowed_domains`
@@ -338,6 +340,63 @@ workspace is shared live rather than checked out inside the VM.
 
 The trust-boundary diagram and crossing table live in `docs/vm-architecture.md`; the
 engineering invariants are in `docs/tickets/architecture/DECISIONS.md` §K.
+
+---
+
+### C.9 Host dependency compatibility and the shared virtiofs runtime (2026-12-19)
+
+**Decision:** Ordinary supported host upgrades should not routinely break Little
+Mester. Prefer justified version ranges and capability/behavior checks over exact
+host-package version assertions when those checks preserve the required security
+properties. Do not ask users to downgrade or freeze host packages. A precise
+version requirement is justified only when the relevant interface or security
+contract cannot yet be established behaviorally; it must be reviewed and
+qualified, fail closed with an actionable prerequisite diagnostic, and have a
+separately tracked path to reduce unnecessary host-version coupling.
+
+For the immediate shared virtiofs-root correction, accept only host virtiofsd
+outputs `virtiofsd 1.13.2` and `virtiofsd 1.15.0`, after review of both release
+interfaces and confinement behavior. Keep the host package untouched. The
+existing signed shared-root builder must capture the executable's exact ELF
+`PT_INTERP` path in addition to its shared-library dependencies, validate the
+staged daemon by executing it inside the staged root, and publish only after
+that isolated probe and the shared-root verifier pass. In the workspace command,
+explicit `--inode-file-handles=never` overrides 1.15.0's changed default of
+`prefer`; retain namespace sandboxing, default kill-on-violation seccomp, and the
+existing capability, identity, process, socket, and readiness checks. Source
+review is not runtime qualification: both versions still require execution and
+confinement regressions, and hosted/physical-host results must be reported
+separately.
+
+A missing or damaged shared virtiofs root is repaired only by the existing
+explicit `./lab vm control update` transaction. It stages and validates before
+publication, preserves the prior root if staging or validation fails, and uses
+the existing maintenance lease, durable marker/journal, and exact signed
+recovery route. Startup never repairs silently; it names the shared-root
+prerequisite and recommends control update. The operation must not retarget
+profiles or alter their disks, workspaces, trust, runtime pins, or unrelated
+host infrastructure. Do not add a second repair command or installer.
+
+2026-12-20 follow-up: the named-profile workspace adapter and daemon
+compatibility policy are shared
+control-plane assets, not compatibility choices embedded in a profile pin. The
+signed control bundle installs the adapter at a separate path (leaving the
+singleton-owned helper alone) and centralizes daemon validation in the shared
+runtime-root verifier. A profile pinned to `3582061` can therefore use the
+reviewed pair after a control update without changing its runtime SHA or
+persistent state. Schema-2 manifests enumerate protected-asset identities and
+identify their committed transaction receipt. Legacy schema-1 installations
+are replaceable only when exactly one committed journal matches all installed
+candidate bytes; journal `prior` snapshots are not provenance. Missing or
+ambiguous provenance fails closed. This signed receipt reuses the existing
+control journal and transactional updater rather than adding a parallel
+manifest database or installer.
+
+The broader dependency-lifecycle inventory and policy work is deferred to ticket
+#72. Investigate whether the existing signed isolated-root mechanism can manage
+verified private artifacts for dependencies that genuinely need precise control;
+do not create a parallel installer or custom distribution. This deferred work
+does not block the current virtiofs vertical slice.
 
 ---
 

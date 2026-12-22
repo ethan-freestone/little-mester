@@ -111,6 +111,33 @@ counts for production code, tests and documentation, plus the agreed category
 breakdown, and name obsolete implementation paths removed. Do not set arbitrary
 line-count targets or trade away readability, security or correctness.
 
+Provisional cleanup input: compare the four current VM/guest acceptance lanes
+from workflow source before proposing CI consolidation. The transient guest,
+fixed systemd singleton, no-QEMU two-workspace-service, and named-profile KVM
+lanes have overlapping helpers but distinct acceptance boundaries. Candidate
+reuse is limited to plumbing or assertions shown to have identical semantics;
+keep independent runner/failure/cleanup boundaries and do not require contract
+parity for a smaller job count. See the source comparison in
+`docs/vm-usability-integration.md`. This is future #57/M4 planning only, after
+its existing acceptance gates and explicit owner authorization; it authorizes
+no current workflow or architecture change.
+
+Provisional workspace-extensibility direction: Phase 1 preserves future options
+without making the current one-assigned-development-workspace-per-profile
+implementation a permanent `profile = one host directory/mount/service`
+constraint. During owner-authorized #57/M4 consolidation, remove coupling only
+where review finds it unnecessary; Phase 1.5/#61 may consider separate external
+development-repository and Little Mester tickets/workflows/instructions/project
+metadata directories. Phase 2 should account for independently assigned
+resources and host-enforced read-only/read-write permissions for sibling/test
+VMs; a later phase may consider richer contextual resources, multiple mounts,
+or controlled owner-authorized live attach/remove. These placements are
+provisional direction, not feature commitments or current-scope expansion.
+Assignments remain explicit, least-privilege, isolated, and owner-controlled;
+mutable metadata is data, never trusted executable configuration or privileged
+runtime merely because of its location. Trusted executables and runtime remain
+on their separately protected, pinned paths.
+
 Phase 1 completes only after that cleanup, sustained development inside the new
 VM, final acceptance and review; then the owner merges PR #17
 (`feat/vm-approach-3`) into `main`. The new VM becomes the everyday Little

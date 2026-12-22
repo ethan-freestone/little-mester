@@ -36,174 +36,58 @@ desktop_env=()
 script_path=$1
 shift
 
-root="$(/usr/bin/python3 -I - "$script_path" <<'PY'
-import os, pathlib, stat, sys
+# This command is documented for owner use from a protected root-owned install;
+# never invoke lab-vm through sudo or execute its helper from a mutable checkout.
+script_dir=${script_path%/*}
+if [[ "$script_dir" == "$script_path" ]]; then
+  script_dir=.
+fi
 
-def refuse(message):
-    print(f"REFUSED: {message}", file=sys.stderr)
-    raise SystemExit(1)
+# Establish the policy module's trust path in the privileged-mode shell before
+# asking Python to load it. The module performs the complete installation and
+# executable checks; this small fixed gate only protects that first execution.
+trusted_policy_file() {
+  local path=$1 rest component current=/ owner mode
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  [[ "$path" != *$'\n'* && "/$path/" != *"/../"* ]] || return 1
+  rest=${path#/}
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      component=${rest%%/*}
+      rest=${rest#*/}
+    else
+      component=$rest
+      rest=
+    fi
+    [[ -n "$component" && "$component" != . ]] || continue
+    [[ "$component" != .. ]] || return 1
+    current="${current%/}/$component"
+    [[ ! -L "$current" ]] || return 1
+    if [[ -n "$rest" ]]; then
+      [[ -d "$current" ]] || return 1
+    else
+      [[ -f "$current" ]] || return 1
+    fi
+    read -r owner mode < <(/usr/bin/stat -c '%u %a' -- "$current") || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 0022) == 0 )) || return 1
+  done
+}
 
-raw = pathlib.Path(sys.argv[1])
-if not raw.is_absolute():
-    raw = pathlib.Path(os.getcwd()) / raw
-if ".." in raw.parts:
-    refuse("host installation path must not contain parent traversal")
-entry = pathlib.Path(os.path.normpath(raw))
-root = entry.parent
-dependencies = [
-    entry,
-    root / "lib/vm/host-launcher.sh",
-    root / "lib/vm/desktop-session-env.sh",
-    root / "lib/vm/cloud-init.sh",
-    root / "lib/vm/proxy.py",
-    root / "lib/vm/bounded-log.py",
-    root / "lib/vm/executable-policy.py",
-    root / "lib/vm/browser-auth-session.py",
-    root / "lib/vm/callback-listener.py",
-    root / "lib/vm/virtiofs-socket.py",
-    root / "lib/vm/guest-user-dirs.py",
-    root / "lib/vm/parent-session-contract.py",
-    root / "lib/vm/guest-compatibility.py",
-    root / "lib/vm/code-update-transaction.py",
-    root / "lib/vm/parent-state.py",
-    root / "lib/vm/parent-launcher.py",
-    root / "lib/vm/parent-gate.py",
-    root / "lib/vm/parent-supervisor.py",
-    root / "lib/vm/parent-qemu.py",
-    root / "lib/vm/parent-provision.py",
-    root / "lib/vm/system-vm.py",
-    root / "lib/vm/system-vm-workspace.py",
-    root / "lib/vm/system-vm-metrics.py",
-    root / "lib/vm/parent-metrics.py",
-    root / "lib/vm/parent-metrics-collect.py",
-    root / "lib/vm/guest-opencode-preferences.py",
-    root / "lib/vm/system-acceptance.py",
-    root / "lib/vm/host-dependencies.py",
-    root / "lib/vm/guest-bootstrap.py",
-    root / "scripts/parent-readonly-safety-gate.py",
-    root / "tools/vm-owner-acceptance",
-    root / "tools/vm-system-install",
-    root / "systemd/little-mester-vm.service.d/90-code-update-guard.conf",
-    root / "systemd/little-mester-vm-proxy.service.d/90-code-update-guard.conf",
-    root / "systemd/little-mester-vm-workspace.service.d/90-code-update-guard.conf",
-    root / "systemd/little-mester-vm-metrics.service.d/90-code-update-guard.conf",
-    root / "systemd/little-mester-vm.service",
-    root / "systemd/little-mester-vm-proxy.service",
-    root / "systemd/little-mester-vm-workspace.service",
-    root / "systemd/little-mester-vm-metrics.service",
-    root / "sudoers/little-mester-vm",
-    root / "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-    root / "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-    root / "agent/opencode/plugins/host-metrics-tui/package.json",
-    root / "agent/opencode/plugins/host-metrics-tui/tui.tsx",
-    root / "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
-    root / "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
-    root / "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
-    root / "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
-]
-
-# Inspect the original lexical path before resolving anything. A symlink in
-# any installation component is refused even if its current target is trusted.
-facts = {}
-for path in dependencies:
-    current = pathlib.Path(path.anchor)
-    for component in path.parts[1:]:
-        current = current / component
-        try:
-            info = os.lstat(current)
-        except OSError:
-            refuse("incomplete protected host installation")
-        if stat.S_ISLNK(info.st_mode):
-            refuse("protected host installation contains a symlinked path component")
-        facts[current] = info
-
-for path in dependencies:
-    for current in (path, *path.parents):
-        info = facts.get(current)
-        if info is None:
-            info = os.lstat(current)
-        if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            refuse("host installation and every ancestor must be root-owned and not group/world writable")
-        if current == path:
-            if not stat.S_ISREG(info.st_mode):
-                refuse("protected host installation contains a non-regular dependency")
-        elif not stat.S_ISDIR(info.st_mode):
-            refuse("protected host installation path contains a non-directory component")
-
-def validate_bootstrap_executable(raw_tool):
-    """Check every lexical and symlink-target component before bootstrap use."""
-    path = pathlib.Path(raw_tool)
-    if not path.is_absolute():
-        refuse("required protected bootstrap executable path must be absolute")
-
-    components = list(path.parts[1:])
-    current = pathlib.Path("/")
-    try:
-        root_info = os.lstat(current)
-        if (root_info.st_uid != 0
-                or root_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                or not stat.S_ISDIR(root_info.st_mode)):
-            refuse("bootstrap executable and every ancestor must be root-owned and not group/world writable")
-
-        symlink_count = 0
-        while components:
-            component = components.pop(0)
-            if component in ("", "."):
-                continue
-            if component == "..":
-                current = current.parent
-                continue
-
-            candidate = current / component
-            info = os.lstat(candidate)
-            if stat.S_ISLNK(info.st_mode):
-                if info.st_uid != 0:
-                    refuse("bootstrap executable symlink must be root-owned")
-                symlink_count += 1
-                if symlink_count > 40:
-                    refuse("bootstrap executable symlink chain is too deep")
-                target = pathlib.Path(os.readlink(candidate))
-                if target.is_absolute():
-                    current = pathlib.Path("/")
-                    components = list(target.parts[1:]) + components
-                else:
-                    components = list(target.parts) + components
-                continue
-
-            if not components:
-                if (info.st_uid != 0
-                        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                        or not stat.S_ISREG(info.st_mode)
-                        or not os.access(candidate, os.X_OK)):
-                    refuse("required protected bootstrap executable is not executable")
-                return
-
-            if (info.st_uid != 0
-                    or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-                    or not stat.S_ISDIR(info.st_mode)):
-                refuse("bootstrap executable and every ancestor must be root-owned and not group/world writable")
-            current = candidate
-    except OSError:
-        refuse("required protected bootstrap executable is unavailable")
-
-    refuse("required protected bootstrap executable is unavailable")
-
-
-# These fixed bootstrap executables are reached before normal dependency
-# validation. Keep their paths and order fixed; do not discover them via PATH.
-for raw_tool in ("/usr/bin/env", "/usr/bin/bash", "/usr/bin/python3", "/usr/bin/timeout"):
-    validate_bootstrap_executable(raw_tool)
-
-print(root)
-PY
-)"
+policy_path="$script_dir/lib/vm/executable-policy.py"
+if ! trusted_policy_file "$policy_path"; then
+  printf 'REFUSED: host installation policy path is not trusted before execution\n' >&2
+  exit 1
+fi
+root="$(/usr/bin/python3 -I "$policy_path" \
+  validate-host-installation "$script_path")"
 
 export VM_HOST_SCRIPT_ROOT="$root"
 source "$root/lib/vm/desktop-session-env.sh"
 vm_collect_desktop_env "$UID" "/run/user/$UID"
 command="${1:-}"
 [[ -n "$command" ]] || {
-  printf 'Usage: lab-vm preflight [--workspace PATH] | smoke --workspace PATH --model openai/<model-id> | system up|down|status|ssh|auth|tui | parent up [--capacity-gib N] [--expected-disk-device N --expected-disk-inode N] | parent status [--json] | parent inspect | parent retire | parent factory-reset | parent canary-create|canary-check|canary-remove|network-check|tui-state|history-probe|protection-prepare|protection-check|protection-cleanup|auth-check|tui-key | parent ssh | parent auth | parent tui [--continue] | parent stop | parent accept --milestone M2 --repo PATH --model openai/<model-id> | parent recover [--dry-run|--execute] [--json] | parent reconcile [--dry-run|--execute] [--json]\n' >&2
+  printf 'Usage: lab-vm preflight [--workspace-services-only] [--workspace PATH] | smoke --workspace PATH --model openai/<model-id> | system up|down|status|ssh|auth|tui | parent up [--capacity-gib N] [--expected-disk-device N --expected-disk-inode N] | parent status [--json] | parent inspect | parent retire | parent factory-reset | parent canary-create|canary-check|canary-remove|network-check|tui-state|history-probe|protection-prepare|protection-check|protection-cleanup|auth-check|tui-key | parent ssh | parent auth | parent tui [--continue] | parent stop | parent accept --milestone M2 --repo PATH --model openai/<model-id> | parent recover [--dry-run|--execute] [--json] | parent reconcile [--dry-run|--execute] [--json]\n' >&2
   exit 2
 }
 shift

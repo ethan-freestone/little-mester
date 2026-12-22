@@ -8,7 +8,7 @@
   "title": "Make Ctrl+C and Escape reliable through the interactive VM PTY path",
   "objective": "Part of integration ticket #66. Diagnose owner-reported intermittent Ctrl+C/Escape in the complete terminal→public launcher→SSH/PTTY→tmux→OpenCode path, then fix the demonstrated layer without weakening clipboard or host security protections.",
   "created_at": "2026-11-23T23:21:29.447Z",
-  "updated_at": "2026-11-24T12:25:23.843Z",
+  "updated_at": "2026-12-22T02:57:06.060Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -47,8 +47,17 @@
     "created": [],
     "cases": [
       "Owner reports OpenCode TUI is operational on Ariadne but Ctrl+C/Escape behavior is intermittent. Exact failing context/key sequence and underlying cause are not yet established.",
-      "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence."
+      "Sol Medium design review (2026-11-24): PASS at design level for the shared VM profile/runtime/CLI integration baseline in docs/vm-usability-integration.md and docs/systemd-vm.md; owner authorized implementation. This is design approval only, not implementation, test, security, host-validation, acceptance-criterion, or owner-acceptance evidence.",
+      "Owner reports the public TUI opened on Ariadne candidate f2fd388, but Ctrl+Z unexpectedly closes it. This is tracked here as terminal-path evidence; no local reproduction or cause is established, and this iteration does not implement the terminal fix.",
+      "Owner-reported 2026-12-22: Ctrl+Shift+C, used for terminal copy, conflicts with the OpenCode TUI exit-dialog behavior. Record this as a terminal/PTY usability symptom under #69; the responsible layer, reproducibility matrix and correct fix are not established. Do not infer that clipboard handling or exit-dialog behavior has been corrected, and do not weaken clipboard/security protections."
     ]
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-22T02:57:06.060Z",
+      "author": "cli",
+      "body": "Added the owner-reported Ctrl+Shift+C copy/exit-dialog conflict to the existing terminal/PTY work. It remains an unresolved symptom; no fix or source-level cause is claimed."
+    }
+  ]
 }

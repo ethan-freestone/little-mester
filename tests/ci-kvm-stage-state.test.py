@@ -59,12 +59,12 @@ class StateTests(unittest.TestCase):
         overlay.write_text("original", encoding="utf-8")
         info = os.stat(overlay)
         state.update({
-            "image": str(work / "noble.img"), "seed": str(work / "seed.iso"),
+            "image": str(work / "resolute.img"), "seed": str(work / "seed.iso"),
             "overlay": str(overlay), "serial_log": str(work / "serial.log"),
             "private_key": str(work / "id_ed25519"), "known_hosts": str(work / "known_hosts"),
             "overlay_dev": info.st_dev, "overlay_ino": info.st_ino,
         })
-        for name in ("noble.img", "seed.iso", "serial.log", "id_ed25519", "known_hosts"):
+        for name in ("resolute.img", "seed.iso", "serial.log", "id_ed25519", "known_hosts"):
             (work / name).write_text("private fixture", encoding="utf-8")
             (work / name).chmod(0o600)
         STATE.write_state(self.run_dir, state)
@@ -102,6 +102,22 @@ class StateTests(unittest.TestCase):
         self.args.stage = "boot"
         with self.assertRaisesRegex(STATE.StateError, "prerequisite prepare"):
             STATE.validate_context(state, self.args)
+
+    def test_restricted_reboot_and_oauth_keep_the_stage_prerequisite_sequence(self):
+        STATE.init(self.args)
+        state = STATE.read_state(self.run_dir)
+        self.args.stage = "restricted-reboot-persistence"
+        with self.assertRaisesRegex(STATE.StateError, "prerequisite config-tmux"):
+            STATE.validate_context(state, self.args)
+        state["stage_results"] = {"config-tmux": {"status": 0}}
+        STATE.validate_context(state, self.args)
+
+        self.args.stage = "synthetic-oauth"
+        with self.assertRaisesRegex(
+                STATE.StateError, "prerequisite restricted-reboot-persistence"):
+            STATE.validate_context(state, self.args)
+        state["stage_results"]["restricted-reboot-persistence"] = {"status": 0}
+        STATE.validate_context(state, self.args)
 
     def test_initialization_accepts_approved_budget_and_rejects_overbound(self):
         self.args.overall_seconds = 2400
