@@ -1038,11 +1038,19 @@ class RequestTests(unittest.TestCase):
 
 
 class RuntimeInventoryTests(unittest.TestCase):
-    def make_runtime(self, parent: pathlib.Path, sha: str) -> tuple[pathlib.Path, str]:
+    def make_runtime(self, parent: pathlib.Path, sha: str, *,
+                     inventory: dict[str, int] | None = None) -> tuple[pathlib.Path, str]:
         root = parent / sha
         root.mkdir(mode=0o755)
+        inventory = CONTROL.PROFILE_RUNTIME_FILES if inventory is None else inventory
         file_rows = []
-        for relative, mode in sorted(CONTROL.PROFILE_RUNTIME_FILES.items()):
+        directories = {
+            str(parent_path)
+            for relative in inventory
+            for parent_path in pathlib.PurePosixPath(relative).parents
+            if str(parent_path) != "."
+        }
+        for relative, mode in sorted(inventory.items()):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
             path.parent.chmod(0o755)
@@ -1054,7 +1062,7 @@ class RuntimeInventoryTests(unittest.TestCase):
                 "git_mode": "100755" if mode == 0o755 else "100644",
                 "sha256": hashlib.sha256(payload).hexdigest(),
             })
-        for relative in CONTROL.PROFILE_RUNTIME_DIRECTORIES:
+        for relative in directories:
             (root / relative).chmod(0o755)
         manifest = {
             "schema_version": 1,
@@ -1071,6 +1079,33 @@ class RuntimeInventoryTests(unittest.TestCase):
         manifest_path.chmod(0o444)
         root.chmod(0o755)
         return root, hashlib.sha256(payload).hexdigest()
+
+    def test_base_era_preference_helper_inventory_is_accepted_by_startup_lease(self):
+        sha = "e" * 40
+        legacy_inventory = CONTROL._runtime_install_inventory()["legacy-preferences"]
+        self.assertIn("lib/vm/guest-opencode-preferences.py", legacy_inventory)
+        self.assertNotIn("lib/vm/guest-opencode-preferences.py", CONTROL.PROFILE_RUNTIME_FILES)
+        with tempfile.TemporaryDirectory(prefix="lm-legacy-preferences-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            tree, manifest_digest = self.make_runtime(
+                runtime_root, sha, inventory=legacy_inventory)
+            instance = SimpleNamespace(kind="profile", runtime_sha=sha)
+            mapping = {"runtime": {"sha": sha, "manifest_sha256": manifest_digest}}
+            lease_fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+            lifecycle = object()
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_take_sha_lock", return_value=lease_fd),
+                  mock.patch.object(CONTROL, "_system_vm", return_value=lifecycle),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                with CONTROL._system_vm_lease(instance, mapping) as selected:
+                    self.assertIs(selected, lifecycle)
+
+                unexpected = tree / "lib/vm/unlisted.py"
+                unexpected.write_text("unexpected\n", encoding="ascii")
+                with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
+                    CONTROL._runtime_manifest(sha)
 
     def root_owned_stats(self, root: pathlib.Path):
         real_stat, real_fstat = os.stat, os.fstat
@@ -6888,6 +6923,53 @@ class BootstrapRecoveryAndOptionalParentTests(unittest.TestCase):
 
 
 class RuntimeArchiveInstallTests(unittest.TestCase):
+    def test_fixed_helper_accepts_exact_base_era_runtime_archive(self):
+        base_sha = "720e9f4a3b8ae6e2addff2f03ce539434e3e8bfc"
+        files = OWNER_ACCEPTANCE.candidate_runtime_commit(ROOT, base_sha)
+        self.assertIn("lib/vm/guest-opencode-preferences.py", files)
+        archive_bytes = OWNER_ACCEPTANCE.runtime_archive_from_git(ROOT, base_sha)
+        proof = OWNER_ACCEPTANCE.runtime_git_proof(ROOT, base_sha, files)
+        inventory_tests = RuntimeInventoryTests(
+            "test_runtime_manifest_walks_exact_tree_and_binds_api_compatibility")
+
+        with tempfile.TemporaryDirectory(prefix="runtime-archive-legacy-settings-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "v3"
+            runtime_root.mkdir(mode=0o755)
+            lock_fds = []
+            lock_requests = []
+
+            def take_sha_lock(_sha, *, exclusive, create):
+                self.assertTrue(create)
+                lock_requests.append(exclusive)
+                fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+                lock_fds.append(fd)
+                return fd
+
+            try:
+                with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                      mock.patch.object(CONTROL, "_safe_root_dir"),
+                      mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                      mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha_lock),
+                      mock.patch.object(CONTROL.os, "fchown"),
+                      inventory_tests.root_owned_stats(runtime_root)[0],
+                      inventory_tests.root_owned_stats(runtime_root)[1]):
+                    CONTROL._install_runtime_archive(base_sha, archive_bytes, proof)
+
+                manifest_path = runtime_root / base_sha / "manifest.json"
+                manifest = json.loads(manifest_path.read_bytes())
+                self.assertEqual({row["path"] for row in manifest["files"]}, set(files))
+                self.assertIn(
+                    "lib/vm/guest-opencode-preferences.py",
+                    {row["path"] for row in manifest["files"]},
+                )
+                self.assertEqual(lock_requests, [False, True])
+            finally:
+                for fd in lock_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
     def test_git_commit_tree_proof_binds_each_archive_blob_and_rejects_tampering(self):
         with two_commit_runtime_repository() as (repo, sha, head_sha):
             self.assertNotEqual(sha, head_sha)
@@ -7052,6 +7134,36 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0,
             st_nlink=1, st_dev=12, st_ino=13)
         return owner_uid, old_sha, new_sha, mapping, core, info
+
+    def test_runtime_update_accepts_base_era_preference_helper_pin(self):
+        owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
+        inventory_tests = RuntimeInventoryTests(
+            "test_runtime_manifest_walks_exact_tree_and_binds_api_compatibility")
+        legacy_inventory = CONTROL._runtime_install_inventory()["legacy-preferences"]
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-legacy-update-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "v3"
+            runtime_root.mkdir()
+            _old_tree, old_manifest = inventory_tests.make_runtime(
+                runtime_root, old_sha, inventory=legacy_inventory)
+            _new_tree, new_manifest = inventory_tests.make_runtime(runtime_root, new_sha)
+            mapping["runtime"]["manifest_sha256"] = old_manifest
+            with (
+                mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
+                mock.patch.object(CONTROL.os, "lstat", return_value=info),
+                inventory_tests.root_owned_stats(runtime_root)[0],
+                inventory_tests.root_owned_stats(runtime_root)[1],
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                CONTROL._update_profile_runtime("dev", new_sha, owner_uid)
+
+        core.atomic_write_mapping.assert_called_once()
+        updated = core.atomic_write_mapping.call_args.args[1]
+        self.assertEqual(updated["runtime"]["sha"], new_sha)
+        self.assertEqual(updated["runtime"]["manifest_sha256"], new_manifest)
 
     def test_compatible_update_changes_only_the_runtime_pin_atomically(self):
         owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()

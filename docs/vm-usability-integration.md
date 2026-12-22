@@ -517,9 +517,8 @@ whose helper-owned `ExecStop` invokes only the bounded QMP `quit` for
 that exact profile unit/MainPID/socket and waits for the verified QEMU process
 to exit; this stop path remains usable if the pinned runtime tree is damaged.
 `status`, install/create/reset/remove, profile display, inventory and prune are
-handled by the helper. For `ssh`,
-`auth`, `tui`, guest-level `verify`/`accept`, and supported guest settings, it
-resolves and verifies the profile manifest, then executes one fixed entrypoint
+handled by the helper. For `ssh`, `auth`, `tui`, and guest-level `verify`/`accept`,
+it resolves and verifies the profile manifest, then executes one fixed entrypoint
 from that exact `/opt/little-mester/v3/<SHA>` tree with an allowlisted operation
 enum, sanitized environment and bounded typed context passed over a private
 file descriptor. Python entrypoints use fixed `/usr/bin/python3 -B -I` (`-B`
@@ -1743,9 +1742,16 @@ candidate behavior against each contract and preserve meaningful negative tests.
 - `verify` is read-only. `accept` is an explicitly authorized owner operation;
   neither fabricates provider authentication nor treats local mocks as host
   acceptance. Both resolve the selected profile's pinned runtime.
-- Profile preference UX may change only supported ordinary preferences. It may
-  not override root-enforced permissions, plugins, providers/network policy,
-  sharing, or other protected configuration.
+- OpenCode owns ordinary profile-local CLI/TUI preferences in
+  `~/.config/opencode/cli.json`; do not add a Little Mester settings command or
+  setting-key allowlist. The protected launcher keeps required integrations and
+  enforced server policy in root-managed assets and continues to disable
+  workspace/project config. Settings, authentication, sessions and state remain
+  on each profile's persistent guest disk.
+- Guest profiles previously using the retired preference helper retain
+  `~/.local/state/opencode/preferences.json` untouched, but its model/theme
+  values are not auto-imported. An owner may reselect them in OpenCode; no
+  automatic migration is claimed.
 
 This is an additive profile-aware façade. Keep the legacy `feat/vm-approach`
 VM and its existing commands/state as a separate fallback; do not silently
@@ -1761,7 +1767,7 @@ parallel streams.
 | Ticket | Primary ownership | Shared seam / restriction |
 |---|---|---|
 | #67 profiles | Fixed root-owned control helper and protocol v1; common signed bootstrap/update transaction; authoritative mappings; manifest/inventory/prune; profile accounts, units, locks, paths and lifecycle; profile-aware runtime support and tests. Owns the four manifest-owned guard drop-ins on fixed-singleton component units and profile/singleton unit-state admission. | Runtime operations execute only from a profile-pinned `/opt/<SHA>` install. The singleton base units, `/usr/lib` runtime, disk and credentials are not replaced. The guards affect only the fixed singleton; they must not gate or alter `feat/vm-approach`. Do not edit public `lab` grammar; provide the fixed helper protocol to #70. Coordinate PTY and metrics seams with #69/#68. |
-| #70 CLI/settings | `lab` public grammar and request construction for the fixed helper; common cross-distro bootstrap/update entrypoints and safe preference UX; explicit preservation of `./lab vm prepare-dependencies`; legacy `lab-vm`/`tools/vm-owner-acceptance` compatibility dispatch; exact artifact allowlists in both `lib/vm/system-acceptance.py` and `tools/vm-system-install` update/rollback verification; generated-bytecode root fix plus install/provision/verify regressions. | No profile metadata/lifecycle/GC policy here. Profile commands never load checkout lifecycle code. Preserve singleton as explicit `./lab vm system ...`; the existing global host-dependency command remains separate. Native package managers install dependencies only; the signed common artifact bootstraps/updates the helper and guards, while the fixed helper installs immutable SHA runtimes from committed Git trees. |
+| #70 CLI/settings | `lab` public grammar and request construction for the fixed helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; legacy `lab-vm`/`tools/vm-owner-acceptance` compatibility dispatch; exact artifact allowlists in both `lib/vm/system-acceptance.py` and `tools/vm-system-install` update/rollback verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. No profile metadata/lifecycle/GC policy here. Profile commands never load checkout lifecycle code. Preserve singleton as explicit `./lab vm system ...`; the existing global host-dependency command remains separate. Native package managers install dependencies only; the signed common artifact bootstraps/updates the helper and guards, while the fixed helper installs immutable SHA runtimes from committed Git trees. |
 | #69 terminal | Shared fixed-system/profile TUI SSH/PTy helper and actual interactive regressions; document observed key semantics. | Request JSON is consumed before interactive I/O; helper then reopens `/dev/tty`, restores it to fd 0/1/2, and `exec`s the pinned client in the existing foreground process group. Require TTY on all three streams. The typed context contains only a resolved fixed loopback port, canonical profile key/known-host paths, and validated TERM; no caller argv or remote command. Use fixed SSH options, `-tt`, `EscapeChar=none`, no forwarding, strict pinned host key, and fixed `/usr/local/bin/lm-opencode`. Preserve stdin bytes, output, resize/SIGWINCH, Ctrl+C, and exact SSH exit status; no JSON is mixed into TUI output. Disconnect leaves the guest tmux session. SSH private key is generated atomically at its canonical protected path and never staged to `/tmp` or workspace. Do not edit `system-vm.py`; #67 owns the profile call site and #70 public routing. |
 | #68 metrics | Host collector availability projection and TUI sensor-specific rendering; fixture, history, stale/error and renderer tests. | Keep the canonical collector contract in `parent-metrics.py`. `/metrics` returns exact `{source,run_id,sequence,timestamp,cpu,memory,gpu,availability,temperatures}`; `run_id` is new per service process and `sequence` increases once per completed collection attempt. Identical cached payloads keep the same sequence. `/history?n=60` returns completed samples `{run_id,sequence,timestamp,gpu_util,vram_pct,gpu_temp,availability}`; unavailable readings and VRAM with no valid denominator are `null`, never zero, and a repeated request does not append a duplicate sample. `availability` has exactly `cpu`, `memory`, `gpus`, `temperatures`, each `available` or a collector code (`no_device`, `no_sensors`, `unsupported`, `permission_denied`, `timeout`, `collector_failed`, `malformed`). Unavailable CPU/memory/temperatures are `null`; unavailable GPU is `[]` with its reason. Server sets `Cache-Control: no-store`; client requests with `cache:"no-store"`. #67 owns per-profile service/history state, unit, runtime port file and QEMU guestfwd binding. TUI polls every 500 ms, preserves null chart gaps and renders unavailable values as `—`. A valid response refreshes freshness only when `(run_id,sequence)` advances; same-sequence cached responses, HTTP errors and malformed payloads do not. Use guest-monotonic `performance.now()` receipt time and mark retained last-known values stale after 2 seconds without a newer valid sample. No new host listener or transport. |
 | #66 integration | Contract, evidence ledger, common-base integration and final cross-stream verification. | No stream changes `feat/vm-approach-3`, pushes, merges, performs Ariadne operations, or reports owner acceptance without supplied evidence. |

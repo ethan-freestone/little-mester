@@ -1293,7 +1293,6 @@ class SystemdPolicyTests(unittest.TestCase):
             "systemd/little-mester-vm.service",
             "lib/vm/system-vm-workspace.py", "systemd/little-mester-vm-workspace.service",
             "systemd/little-mester-vm-metrics.service",
-            "lib/vm/guest-opencode-preferences.py",
             "lib/vm/system-vm-metrics.py", "lib/vm/parent-metrics.py",
             "lib/vm/parent-metrics-collect.py",
             "agent/opencode/plugins/host-metrics-tui/package.json",
@@ -1327,7 +1326,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/system-vm-workspace.py": ("/usr/lib/little-mester-vm/system-vm-workspace.py"', installer)
         self.assertIn('"lib/vm/system-vm-metrics.py":', installer)
         self.assertIn('"lib/vm/parent-metrics-collect.py":', installer)
-        self.assertIn('"lib/vm/guest-opencode-preferences.py":', installer)
+        self.assertNotIn('"lib/vm/guest-opencode-preferences.py":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/tui.tsx":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/metrics-state.js":', installer)
@@ -3675,9 +3674,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.js", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-state.js", files)
-        self.assertIn("/etc/opencode/opencode-model.json", files)
-        model_config = json.loads(files["/etc/opencode/opencode-model.json"]["content"])
-        self.assertEqual(model_config["model"], "{env:LM_OPENCODE_MODEL}")
+        self.assertNotIn("/etc/opencode/opencode-model.json", files)
         provision = files["/usr/local/sbin/mester-v3-provision"]["content"]
         self.assertIn("docker-ce-rootless-extras", provision)
         self.assertIn("dockerd-rootless-setuptool.sh install", provision)
@@ -3709,7 +3706,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertEqual(embedded_bootstrap["permissions"], "0755")
         self.assertIn("prepare-auth", files["/usr/local/bin/lm-opencode"]["content"])
         self.assertIn("cd /workspace", files["/usr/local/bin/lm-opencode"]["content"])
-        self.assertIn("lm-guest-opencode-preferences.py model", files["/usr/local/libexec/lm-opencode"]["content"])
+        self.assertIn("XDG_CONFIG_HOME=/home/mester/.config",
+                      files["/usr/local/libexec/lm-opencode"]["content"])
         self.assertIn("workspace /workspace virtiofs", provision)
         self.assertNotIn("/home/mester/workspace", provision)
         system_source = (ROOT / "lib/vm/system-vm.py").read_text()
@@ -4058,8 +4056,6 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             metrics_plugin_dir = installed / "host-metrics-tui"
             metrics_plugin_dir.mkdir()
             shutil.copyfile(ROOT / "lib/vm/guest-user-dirs.py", installed / "guest-user-dirs.py")
-            shutil.copyfile(ROOT / "lib/vm/guest-opencode-preferences.py",
-                            installed / "guest-opencode-preferences.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
             shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
                             installed / "cloud-init-status.py")

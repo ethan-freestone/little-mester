@@ -336,9 +336,9 @@ After command-level acceptance, the owner must separately:
    running state from `verify`/`profiles show`.
 2. Complete the real provider sign-in flow and verify one expected model
    response. Do not record credentials, tokens, prompts or model output.
-3. Change an ordinary supported setting and verify persistence after restart,
-   without weakening enforced permissions, plugins, provider/network policy or
-   workspace sharing.
+3. Change a native OpenCode CLI/TUI setting through `Ctrl+P` → **Open
+   settings**, then verify `~/.config/opencode/cli.json` persists across a
+   profile restart. Do not change root-managed policy or workspace isolation.
 4. Check useful host metrics and exercise the TUI. The automated acceptance TUI
    probe submits no prompt and makes no model call.
 5. Confirm the original `feat/vm-approach` development VM remains unchanged and

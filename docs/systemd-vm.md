@@ -178,16 +178,27 @@ missing, conflicting, malformed, unsupported, or unavailable evidence fails
 closed. These observations do not establish a root cause for a mismatch and
 are not an exhaustive validation of all effective systemd policy.
 
-Inside the guest shell (`./lab vm ssh`), safe per-user model/theme settings are
-available without editing protected OpenCode configuration:
+OpenCode's native CLI/TUI settings are available in the guest. Press `Ctrl+P`
+and select **Open settings**, or edit the profile-local
+`~/.config/opencode/cli.json`. OpenCode writes the file with mode `0600`; it is
+stored on the persistent guest disk and is independent for each profile.
 
-```sh
-python3 -I /usr/local/libexec/lm-guest-opencode-preferences.py set \
-  --model openai/<model-id> --theme dark
-```
+The protected launcher keeps `XDG_CONFIG_HOME` in that guest user's home so
+these writes succeed. It still supplies the required exit-confirm (and, for the
+system VM, host-metrics) TUI integrations and their protected keybindings via
+`OPENCODE_CLI_CONFIG_CONTENT`, points server configuration at the root-owned
+`/etc/opencode/opencode.json`, and keeps
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`. This does not add a Little Mester settings
+command or a preference-key allowlist. OpenCode's normal global plugin discovery
+remains available inside the guest; those plugins run as `mester` and can access
+guest-visible files and the assigned workspace. The VM remains the host-isolation
+boundary; project/workspace configuration remains disabled.
 
-Only `model` and `theme` are accepted. Restart the OpenCode TUI to apply them;
-permissions, plugins, networking, and project-config policy remain protected.
+On guests previously using the retired Little Mester preference helper, the old
+`~/.local/state/opencode/preferences.json` file is left untouched but is not
+automatically imported. Re-select any old theme/model preference through
+OpenCode; the legacy file remains on disk for owner inspection or a future
+explicit migration.
 
 The proxy is a separate `lm-vm-proxy` service. Its bounded TCP readiness probe
 must pass before QEMU starts; losing the proxy stops the VM unit. QEMU shutdown

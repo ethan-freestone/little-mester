@@ -52,12 +52,10 @@ def expected_inventory(workspace_path: str = SYSTEM_WORKSPACE) -> dict[str, dict
          "permission": {"edit": "ask", "bash": "ask"}},
         separators=(",", ":"),
     ).encode("utf-8")
-    model_config = contract.PROTECTED_CONFIG_MODEL.encode("utf-8")
     payloads = {
         **{path: data for path, (data, _mode) in assets.items()},
         **plugin_assets,
         "/etc/opencode/opencode.json": protected_config,
-        "/etc/opencode/opencode-model.json": model_config,
         "/etc/profile.d/little-mester-parent.sh": (
             "export HTTP_PROXY=http://10.0.2.100:3128\n"
             "export HTTPS_PROXY=http://10.0.2.100:3128\n"
@@ -80,7 +78,6 @@ def expected_inventory(workspace_path: str = SYSTEM_WORKSPACE) -> dict[str, dict
     modes = {path: int(mode, 8) for path, (_data, mode) in assets.items()}
     modes.update({path: 0o644 for path in plugin_assets})
     modes["/etc/opencode/opencode.json"] = 0o644
-    modes["/etc/opencode/opencode-model.json"] = 0o644
     modes.update({
         "/etc/profile.d/little-mester-parent.sh": 0o644,
         "/etc/apt/apt.conf.d/90little-mester-parent-proxy": 0o644,

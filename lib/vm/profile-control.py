@@ -158,7 +158,6 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/guest-compatibility.py": 0o644,
     "lib/vm/parent-session-contract.py": 0o644,
     "lib/vm/parent-guest-probes.py": 0o644,
-    "lib/vm/guest-opencode-preferences.py": 0o644,
     "lib/vm/executable-policy.py": 0o644,
     "lib/vm/vm-stage-reporting.py": 0o644,
     "lib/vm/proxy.py": 0o644,
@@ -211,6 +210,11 @@ PROFILE_RUNTIME_FILES = {
     "systemd-tmpfiles/little-mester-vm-control.conf": 0o644,
     "sudoers/little-mester-vm": 0o444,
     "sudoers/little-mester-vm-profile-control": 0o444,
+}
+LEGACY_PROFILE_RUNTIME_FILES = {
+    # Runtime API 2 deployments before native OpenCode settings included this
+    # now-retired preference helper. Accept it only in exact legacy inventories.
+    "lib/vm/guest-opencode-preferences.py": 0o644,
 }
 SHARED_RUNTIME_ROOT_API = 1
 PROFILE_RUNTIME_DIRECTORIES = tuple(sorted({
@@ -1058,26 +1062,17 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                 <= manifest["control_helper_api_max"]
                 or not isinstance(manifest["files"], list)):
             raise Refused("pinned profile runtime manager manifest has an unsupported schema")
-        expected_paths = sorted(PROFILE_RUNTIME_FILES)
-        # Preserve exact existing SHA manifests; never repin an older profile.
-        legacy_without_root_verifier = sorted(
-            set(PROFILE_RUNTIME_FILES) - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
-        legacy_without_code_lock = sorted(
-            set(PROFILE_RUNTIME_FILES) - {"lib/vm/vm-code-lock.py"})
-        legacy_without_tui_acceptance = sorted(
-            set(PROFILE_RUNTIME_FILES) - {"lib/vm/tui-acceptance.py"})
-        legacy_without_tui_and_root_verifier = sorted(
-            set(PROFILE_RUNTIME_FILES) - {
-                "lib/vm/tui-acceptance.py", "lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"})
-        legacy_without_tui_and_code_lock = sorted(
-            set(PROFILE_RUNTIME_FILES) - {"lib/vm/tui-acceptance.py", "lib/vm/vm-code-lock.py"})
-        if (all(type(row) is dict and type(row.get("path")) is str
-                for row in manifest["files"])
-                and sorted(row["path"] for row in manifest["files"])
-                in (legacy_without_root_verifier, legacy_without_code_lock,
-                    legacy_without_tui_acceptance, legacy_without_tui_and_root_verifier,
-                    legacy_without_tui_and_code_lock)):
-            expected_paths = sorted(row["path"] for row in manifest["files"])
+        if not all(type(row) is dict and type(row.get("path")) is str
+                   for row in manifest["files"]):
+            raise Refused("pinned profile runtime file inventory is malformed")
+        manifest_paths = sorted(row["path"] for row in manifest["files"])
+        inventories = _runtime_install_inventory()
+        selected_inventory = next(
+            (inventory for inventory in inventories.values()
+             if manifest_paths == sorted(inventory)), None)
+        if selected_inventory is None:
+            raise Refused("pinned profile runtime file inventory is incomplete or has extras")
+        expected_paths = sorted(selected_inventory)
         file_rows: dict[str, dict] = {}
         normalized_rows = []
         for row in manifest["files"]:
@@ -1088,7 +1083,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                     or not isinstance(row["sha256"], str)
                     or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
                 raise Refused("pinned profile runtime file inventory is malformed")
-            expected_mode = PROFILE_RUNTIME_FILES.get(row["path"])
+            expected_mode = selected_inventory.get(row["path"])
             expected_git_mode = "100755" if expected_mode == 0o755 else "100644"
             if expected_mode is None or row["git_mode"] != expected_git_mode:
                 raise Refused("pinned profile runtime file path or mode differs from policy")
@@ -1165,7 +1160,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                 expected = file_rows.get(relative)
                 if (expected is None or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
                         or info.st_gid != 0
-                        or stat.S_IMODE(info.st_mode) != PROFILE_RUNTIME_FILES[relative]
+                        or stat.S_IMODE(info.st_mode) != selected_inventory[relative]
                         or info.st_nlink != 1 or info.st_size > 4 * 1024 * 1024):
                     raise Refused("pinned profile runtime has an unexpected or unsafe file")
                 try:
@@ -1198,10 +1193,10 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
 
 
 def _runtime_install_inventory() -> dict[str, dict[str, int]]:
-    """Return only complete runtime inventories accepted by this fixed helper."""
+    """Return exact current and explicitly supported historical runtime inventories."""
     current = dict(PROFILE_RUNTIME_FILES)
     paths = set(current)
-    legacy_sets = (
+    historical_sets = (
         paths - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"},
         paths - {"lib/vm/vm-code-lock.py"},
         paths - {"lib/vm/tui-acceptance.py"},
@@ -1210,8 +1205,15 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
         paths - {"lib/vm/tui-acceptance.py", "lib/vm/vm-code-lock.py"},
     )
     inventories = {"current": current}
-    for index, selected in enumerate(legacy_sets):
+    for index, selected in enumerate(historical_sets):
         inventories[f"legacy-{index}"] = {path: current[path] for path in selected}
+    prior = {**current, **LEGACY_PROFILE_RUNTIME_FILES}
+    inventories["legacy-preferences"] = prior
+    for index, selected in enumerate(historical_sets):
+        inventories[f"legacy-preferences-{index}"] = {
+            **{path: current[path] for path in selected},
+            **LEGACY_PROFILE_RUNTIME_FILES,
+        }
     return inventories
 
 
@@ -1221,6 +1223,9 @@ def _verify_existing_runtime_reuse(runtime_sha: str, archive_bytes: bytes,
     """Authenticate a reuse request without staging or mutating an installed tree."""
     _runtime_manifest(runtime_sha, runtime_root=runtime_root)
     inventories = _runtime_install_inventory()
+    allowed_files = {
+        path: mode for inventory in inventories.values() for path, mode in inventory.items()
+    }
     observed_files: dict[str, tuple[int, str, str]] = {}
     observed_directories: set[str] = set()
     policy_source: bytes | None = None
@@ -1233,7 +1238,7 @@ def _verify_existing_runtime_reuse(runtime_sha: str, archive_bytes: bytes,
         raise Refused("profile runtime archive is malformed") from error
     if any(archive_bytes[archive_stream.tell():]):
         raise Refused("profile runtime archive has nonzero trailing data")
-    if not members or len(members) > len(PROFILE_RUNTIME_FILES) * 2:
+    if not members or len(members) > len(allowed_files) * 2:
         raise Refused("profile runtime archive has an invalid member count")
     for member in members:
         name = member.name
@@ -1250,7 +1255,7 @@ def _verify_existing_runtime_reuse(runtime_sha: str, archive_bytes: bytes,
                 raise Refused("profile runtime archive contains an unexpected directory")
             observed_directories.add(name)
             continue
-        expected_mode = PROFILE_RUNTIME_FILES.get(name)
+        expected_mode = allowed_files.get(name)
         expected_git_mode = 0o755 if expected_mode == 0o755 else 0o644
         if (not member.isfile() or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
                 or expected_mode is None or stat.S_IMODE(member.mode) != expected_git_mode
@@ -1573,7 +1578,11 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
         os.fchmod(stage_fd, 0o755)
 
         inventories = _runtime_install_inventory()
-        allowed_paths = set(PROFILE_RUNTIME_FILES)
+        allowed_files = {
+            path: mode for inventory in inventories.values()
+            for path, mode in inventory.items()
+        }
+        allowed_paths = set(allowed_files)
         observed_files: dict[str, tuple[int, str, str]] = {}
         observed_directories: set[str] = set()
         total_size = 0
@@ -1585,7 +1594,7 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
             raise Refused("profile runtime archive is malformed") from error
         if any(archive_bytes[archive_stream.tell():]):
             raise Refused("profile runtime archive has nonzero trailing data")
-        if not members or len(members) > len(PROFILE_RUNTIME_FILES) * 2:
+        if not members or len(members) > len(allowed_files) * 2:
             raise Refused("profile runtime archive has an invalid member count")
         for member in members:
             raw_name = member.name
@@ -1606,7 +1615,7 @@ def _install_runtime_archive(runtime_sha: str, archive_bytes: bytes,
                     raise Refused("profile runtime archive contains an unexpected directory")
                 observed_directories.add(name)
                 continue
-            expected_mode = PROFILE_RUNTIME_FILES.get(name)
+            expected_mode = allowed_files.get(name)
             expected_git_mode = 0o755 if expected_mode == 0o755 else 0o644
             if (name not in allowed_paths or not member.isfile()
                     or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
