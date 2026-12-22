@@ -4828,6 +4828,118 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             INSTALLER._unbootstrap_added_asset_prior(
                 [], target, current_receipt_id="2" * 32)
 
+    def test_unbootstrap_reporter_repair_after_absence_restores_prebootstrap_state(self):
+        target = INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[
+            "lib/vm/vm-stage-reporting.py"][0]
+        original = b"pre-bootstrap optional reporter"
+        signed = b"current signed optional reporter"
+
+        def candidate(payload, mode=0o644):
+            return {
+                "mode": mode, "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "payload": base64.b64encode(payload).decode("ascii"),
+            }
+
+        def prior_state(payload, inode, mode=0o644):
+            return {
+                "dev": 1, "ino": inode, "uid": 0, "gid": 0,
+                "mode": mode, "nlink": 1, "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "content": base64.b64encode(payload).decode("ascii"),
+            }
+
+        def receipt(transaction_id, operation, asset, payload, prior, mode=0o644):
+            path = pathlib.Path(f"/journal/{transaction_id}.json")
+            body = {
+                "schema_version": 1, "owner": "profile-control",
+                "operation": operation, "transaction_id": transaction_id,
+                "candidate_sha": "a" * 40, "artifact_sha256": "b" * 64,
+                "bootstrap_state": ("all-absent" if operation == "bootstrap"
+                                    else "installed"),
+                "phase": "committed",
+                "targets": [{"path": str(asset), "prior": prior,
+                              "candidate": candidate(payload, mode)}],
+            }
+            return path, body
+
+        # The d4 historical bootstrap predates this target. The first current
+        # signed update records the original host file; a later idempotent
+        # signed update leaves the reporter unchanged.
+        historical_bootstrap = receipt(
+            "1" * 32, "bootstrap", INSTALLER.PROFILE_CONTROL_HELPER,
+            b"historical helper", None, mode=0o755)
+        introduction = receipt(
+            "2" * 32, "update", target, signed, prior_state(original, 2))
+        idempotent_update = receipt(
+            "3" * 32, "update", target, signed, prior_state(signed, 3))
+
+        # The fixture removes the optional reporter. The supported signed
+        # repair therefore records an absent prior while restoring signed bytes.
+        repair = receipt("4" * 32, "update", target, signed, None)
+        restored = INSTALLER._unbootstrap_added_asset_prior(
+            [repair, historical_bootstrap, idempotent_update, introduction],
+            target, current_receipt_id="4" * 32)
+
+        self.assertEqual(restored, {
+            "uid": 0, "gid": 0, "mode": 0o644, "size": len(original),
+            "sha256": hashlib.sha256(original).hexdigest(),
+            "content": base64.b64encode(original).decode("ascii"),
+        })
+
+        other_target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
+        other_introduction = receipt(
+            "5" * 32, "update", other_target, signed, prior_state(original, 5))
+        other_idempotent = receipt(
+            "6" * 32, "update", other_target, signed, prior_state(signed, 6))
+        other_repair = receipt("7" * 32, "update", other_target, signed, None)
+        with self.assertRaisesRegex(RuntimeError, "does not reach the current receipt"):
+            INSTALLER._unbootstrap_added_asset_prior(
+                [other_introduction, other_idempotent, other_repair], other_target,
+                current_receipt_id="7" * 32)
+
+    def test_public_teardown_records_each_unbootstrap_command_phase(self):
+        with tempfile.TemporaryDirectory(prefix="public-unbootstrap-phases-") as raw:
+            workspace = pathlib.Path(raw)
+            calls = []
+
+            def public_cli(arguments, **_kwargs):
+                calls.append((list(arguments), CI_PROFILE.PROFILE_QUALIFICATION_PHASE))
+                output = b""
+                if arguments == ["unbootstrap", "--preview"]:
+                    plan = {
+                        "status": "ready", "plan_sha256": "a" * 64,
+                        "actions": [{"path": str(CI_PROFILE.TRUST_KEY),
+                                     "action": "preserve-test-trust"}],
+                    }
+                    output = json.dumps(plan).encode("ascii")
+                return SimpleNamespace(stdout=output)
+
+            def run(argv, **_kwargs):
+                output = ("0:0:700:directory\n0:0:600:regular file\n"
+                          if "/usr/bin/stat" in argv else "")
+                return SimpleNamespace(stdout=output)
+
+            with (mock.patch.object(CI_PROFILE, "PROFILE_QUALIFICATION_PHASE", "before-test"),
+                  mock.patch.object(CI_PROFILE, "run_public_cli_approved",
+                                    side_effect=public_cli),
+                  mock.patch.object(CI_PROFILE, "run", side_effect=run),
+                  mock.patch.object(CI_PROFILE, "_protected_snapshot",
+                                    return_value={"snapshot": "preserved"}),
+                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
+                                    return_value=b"trust"),
+                  mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_path_lstat",
+                                    return_value=None),
+                  mock.patch.object(CI_PROFILE, "verify_profile_host_preparation")):
+                CI_PROFILE.qualify_public_profile_control_teardown(
+                    sha="a" * 40, profile_names=(), workspace_paths=[workspace])
+
+        self.assertEqual(calls, [
+            (["unbootstrap", "--preview"], "profile_unbootstrap_preview"),
+            (["unbootstrap", "--apply"], "profile_unbootstrap_apply"),
+            (["bootstrap"], "profile_public_control_rebootstrap"),
+        ])
+
     def test_unbootstrap_added_control_asset_rejects_disconnected_or_malformed_history(self):
         target = INSTALLER.PROFILE_WORKSPACE_ADAPTER
 
@@ -4944,11 +5056,16 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
                     "content": base64.b64encode(prior_payload).decode("ascii"),
                 })
 
-                ambiguous = receipt("4" * 32, None)
-                with self.assertRaisesRegex(RuntimeError, "receipt history"):
-                    INSTALLER._unbootstrap_added_asset_prior(
-                        [introduced_absent, ambiguous], target,
-                        current_receipt_id="4" * 32)
+                repaired_from_absence = receipt("4" * 32, None)
+                history = [introduced_absent, repaired_from_absence]
+                if target == INSTALLER.PROFILE_CONTROL_BUNDLE_FILES[
+                        "lib/vm/vm-stage-reporting.py"][0]:
+                    self.assertIsNone(INSTALLER._unbootstrap_added_asset_prior(
+                        history, target, current_receipt_id="4" * 32))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "receipt history"):
+                        INSTALLER._unbootstrap_added_asset_prior(
+                            history, target, current_receipt_id="4" * 32)
 
     def test_unbootstrap_added_control_asset_restores_signed_preexisting_prior(self):
         target = INSTALLER.PROFILE_WORKSPACE_ADAPTER

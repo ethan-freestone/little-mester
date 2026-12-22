@@ -3158,7 +3158,14 @@ def _unbootstrap_added_asset_prior(
             start = expected_end
         else:
             start = starts[0]
-            if ends[0] != expected_end:
+            reporter = PROFILE_CONTROL_BUNDLE_FILES[
+                "lib/vm/vm-stage-reporting.py"][0]
+            # The diagnostic-only reporter may be absent when its supported
+            # signed repair begins. That current prior=None is an authorized
+            # boundary, while the older connected trail still authenticates
+            # the exact pre-bootstrap state to restore.
+            signed_reporter_repair = target == reporter and expected_end is None
+            if ends[0] != expected_end and not signed_reporter_repair:
                 refuse("post-bootstrap control asset receipt history does not reach the current receipt")
         reachable = {start}
         pending = [start]

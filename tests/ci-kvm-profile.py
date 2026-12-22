@@ -1048,6 +1048,8 @@ def _protected_snapshot(paths) -> dict[pathlib.Path, tuple[dict[str, int] | None
 def qualify_public_profile_control_teardown(
         *, sha: str, profile_names: tuple[str, ...], workspace_paths: list[pathlib.Path]) -> None:
     """Remove exact disposable profiles, unbootstrap, then publicly rebootstrap."""
+    global PROFILE_QUALIFICATION_PHASE
+    PROFILE_QUALIFICATION_PHASE = "profile_public_control_teardown"
     trust_before = SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096)
     private_identity = pathlib.Path(
         "/etc/little-mester-vm-development/profile-control-ed25519.pem")
@@ -1098,6 +1100,7 @@ def qualify_public_profile_control_teardown(
     require(all(name not in empty_profiles.stdout for name in profile_names),
             "public profile list retained a removed disposable profile")
 
+    PROFILE_QUALIFICATION_PHASE = "profile_unbootstrap_preview"
     preview = run_public_cli_approved(["unbootstrap", "--preview"], timeout=60)
     try:
         text = preview.stdout.decode("utf-8", "replace")
@@ -1112,6 +1115,7 @@ def qualify_public_profile_control_teardown(
                 and action.get("action", "").startswith("preserve-")
                 for action in plan.get("actions", [])),
             "unbootstrap preview does not promise to preserve enrolled development trust")
+    PROFILE_QUALIFICATION_PHASE = "profile_unbootstrap_apply"
     run_public_cli_approved(
         ["unbootstrap", "--apply"], timeout=180,
         required_confirmation="unbootstrap:remove")
@@ -1134,6 +1138,7 @@ def qualify_public_profile_control_teardown(
     print("profile_unbootstrap=PASS profiles_removed=true trust_preserved=true "
           "workspace_and_shared_infrastructure_preserved=true", flush=True)
 
+    PROFILE_QUALIFICATION_PHASE = "profile_public_control_rebootstrap"
     run_public_cli_approved(
         ["bootstrap"], timeout=1800, required_confirmation="bootstrap")
     require(SINGLETON_CI.protected_file_bytes(TRUST_KEY, limit=4096) == trust_before,
