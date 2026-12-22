@@ -644,6 +644,14 @@ class HostedSystemUnitTests(unittest.TestCase):
             "start_time=n/a ; stop_time=n/a ; pid=0 ; code=(null) ; status=0/0")
         self.assertEqual(unit._require_default_sigkill_systemd_evidence(
             {**base, "ExecStop": systemd_unset, "Result": "signal"}), "not-invoked")
+        exact_hosted_not_invoked = (
+            "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I "
+            "/usr/lib/little-mester-vm/system-vm.py qmp-stop $MAINPID ; "
+            "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
+            "code=(null) ; status=0/0 }")
+        self.assertEqual(unit._require_default_sigkill_systemd_evidence(
+            {**base, "ExecStop": exact_hosted_not_invoked, "Result": "signal"}),
+            "not-invoked")
 
         for invalid in (
                 {**base, "Result": "signal", "ControlPID": "112"},
@@ -656,6 +664,7 @@ class HostedSystemUnitTests(unittest.TestCase):
                 {**base, "Result": "timeout"},
                 {**base, "Result": "exit-code", "ExecStop": not_invoked},
                 {**base, "Result": "exit-code", "ExecStop": systemd_unset},
+                {**base, "Result": "exit-code", "ExecStop": exact_hosted_not_invoked},
                 {**base, "Result": "signal", "ExecStop": command.replace("status=2", "status=7")},
                 {**base, "Result": "signal", "ExecStop": command.replace(
                     "qmp-stop $MAINPID", "unexpected $MAINPID")},

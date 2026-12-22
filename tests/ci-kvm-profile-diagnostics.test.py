@@ -3156,14 +3156,15 @@ class ProfileRouteJournalDiagnosticTests(unittest.TestCase):
 
 class ProfileControlRecoveryMarkerTests(unittest.TestCase):
     def test_control_recovery_creates_and_cleans_its_own_disk_marker(self):
-        instance = SimpleNamespace(name="ci-profile")
+        instance = SimpleNamespace(name="ci-profile", owner_uid=os.getuid())
         with mock.patch.object(
-                PROFILE.secrets, "token_hex", side_effect=["a" * 32, "b" * 64]):
+                PROFILE.secrets, "token_hex", side_effect=["a" * 24, "b" * 24]) as token_hex:
             marker_identity = PROFILE.new_profile_disk_persistence_marker(
-                purpose="control-recovery")
+                purpose=PROFILE.PROFILE_CONTROL_RECOVERY_MARKER_PURPOSE)
         marker, value = marker_identity
-        self.assertEqual(marker, ".lm-system-accept-control-recovery-" + "a" * 32)
-        self.assertEqual(value, "control-recovery-" + "b" * 64)
+        self.assertEqual(marker, ".lm-system-accept-recovery-" + "a" * 24)
+        self.assertEqual(value, "recovery-" + "b" * 24)
+        self.assertEqual(token_hex.call_args_list, [mock.call(12), mock.call(12)])
 
         with mock.patch.object(PROFILE, "profile_guest_exec", return_value=b"") as guest_exec:
             PROFILE.create_profile_disk_persistence_marker(
@@ -3174,7 +3175,46 @@ class ProfileControlRecoveryMarkerTests(unittest.TestCase):
                 "create", marker, value),
             phase="recovery-marker-create")
 
+        actions = ("create", "verify", "remove", "remove-if-present")
+        commands = {
+            action: PROFILE.SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+                action, marker, value)
+            for action in actions
+        }
+        for action, command in commands.items():
+            with self.subTest(action=action):
+                self.assertLessEqual(
+                    len(command.encode("utf-8")), PROFILE.PROFILE_GUEST_EXEC_COMMAND_LIMIT)
+        self.assertEqual(max(commands, key=lambda action: len(commands[action])),
+                         "remove-if-present")
         recovery = inspect.getsource(PROFILE.qualify_profile_control_recovery)
+        self.assertIn(
+            "purpose=PROFILE_CONTROL_RECOVERY_MARKER_PURPOSE", recovery)
+        completed = SimpleNamespace(
+            returncode=0, stdout=b"", stderr=b"", output_truncated=False)
+        with mock.patch.object(
+                PROFILE.STAGE_REPORTING, "run_process", return_value=completed) as run_process:
+            for action, command in commands.items():
+                PROFILE._public_profile_guest_exec(instance, command, timeout=45)
+        self.assertEqual(run_process.call_count, len(actions))
+        self.assertEqual([call.args[0][-1] for call in run_process.call_args_list],
+                         list(commands.values()))
+
+        original_phase = PROFILE.PROFILE_QUALIFICATION_PHASE
+        PROFILE.PROFILE_QUALIFICATION_PHASE = "profile_control_recovery_signed_update"
+        try:
+            with mock.patch.object(PROFILE, "_public_profile_guest_exec",
+                                   side_effect=RuntimeError("cleanup transport failure")) as route:
+                with self.assertRaisesRegex(RuntimeError, "cleanup transport failure"):
+                    PROFILE.cleanup_profile_disk_persistence_marker(
+                        instance, marker, value)
+            route.assert_called_once_with(instance, commands["remove-if-present"], timeout=45)
+            self.assertEqual(
+                PROFILE.PROFILE_QUALIFICATION_PHASE,
+                "profile_control_recovery_signed_update")
+        finally:
+            PROFILE.PROFILE_QUALIFICATION_PHASE = original_phase
+
         signature = str(inspect.signature(PROFILE.qualify_profile_control_recovery))
         self.assertNotIn("disk_marker", signature)
         allocated = recovery.index("recovery_disk_marker = new_profile_disk_persistence_marker")
@@ -3182,8 +3222,9 @@ class ProfileControlRecoveryMarkerTests(unittest.TestCase):
         self.assertLess(allocated, created)
         self.assertIn('"verify", recovery_marker, recovery_value', recovery)
         self.assertIn('"remove", recovery_marker, recovery_value', recovery)
-        self.assertIn('"remove-if-present", marker, value', recovery)
-        self.assertIn("profile_control_recovery_disk_persistence_cleanup", recovery)
+        self.assertIn("cleanup_profile_disk_persistence_marker(instance, marker, value)", recovery)
+        self.assertIn("profile_control_recovery_marker_cleanup=FAIL", recovery)
+        self.assertIn("primary_phase={primary_phase}", recovery)
 
 
 class PublicProfileWorkspaceReassignmentTests(unittest.TestCase):

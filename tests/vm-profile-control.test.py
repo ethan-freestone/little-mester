@@ -1614,6 +1614,21 @@ class RuntimeInventoryTests(unittest.TestCase):
                 os.close(unrelated_profile_lease)
 
 class ProfileCatalogRequestTests(unittest.TestCase):
+    TEST_CONTROL_GID = 986
+
+    def setUp(self):
+        real_getgrnam = CONTROL.grp.getgrnam
+
+        def test_getgrnam(name):
+            if name == "lm-vm-control":
+                return SimpleNamespace(
+                    gr_name=name, gr_passwd="x", gr_gid=self.TEST_CONTROL_GID, gr_mem=[])
+            return real_getgrnam(name)
+
+        patcher = mock.patch.object(CONTROL.grp, "getgrnam", side_effect=test_getgrnam)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def read_request(self, payload: bytes) -> dict:
         read_fd, write_fd = os.pipe()
         try:
@@ -5809,6 +5824,8 @@ class ProfileControlUnbootstrapSafetyTests(unittest.TestCase):
             host_sudo = mock.Mock()
             with (mock.patch.object(CI_PROFILE, "PROFILE_PROBE_MARKER_ROOT", marker_root),
                   mock.patch.object(CI_PROFILE.os, "lstat", side_effect=root_metadata),
+                  mock.patch.object(CI_PROFILE.grp, "getgrnam",
+                                    return_value=SimpleNamespace(gr_gid=975)),
                   mock.patch.object(CI_PROFILE.pwd, "getpwnam",
                                     return_value=SimpleNamespace(
                                         pw_uid=322, pw_gid=975, pw_shell="/usr/sbin/nologin",
@@ -11859,7 +11876,16 @@ class SignedBundleTests(unittest.TestCase):
                 INSTALLER._ensure_profile_control_substrate(control_gid)
             return lock_path
 
-        lock = prepare()
+        old_umask = os.umask(0o027)
+        try:
+            with (mock.patch.object(INSTALLER.os, "fchown") as fix_owner,
+                  mock.patch.object(INSTALLER.os, "fchmod") as fix_mode):
+                lock = prepare()
+            fix_owner.assert_called_once()
+            self.assertEqual(fix_owner.call_args.args[1:], (0, control_gid))
+            fix_mode.assert_called_once_with(fix_owner.call_args.args[0], 0o660)
+        finally:
+            os.umask(old_umask)
         self.assertTrue(lock.is_file())
         with self.assertRaisesRegex(RuntimeError, "profile catalog is not empty"):
             prepare(("unexpected",))

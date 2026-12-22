@@ -2294,6 +2294,7 @@ def qualify_profile_guest_timeout(instance) -> None:
 PROFILE_GUEST_EXEC_COMMAND_LIMIT = 3500
 PROFILE_GUEST_EXEC_OUTPUT_LIMIT = 1024 * 1024
 PROFILE_GUEST_EXEC_TIMEOUT_LIMIT = 300
+PROFILE_CONTROL_RECOVERY_MARKER_PURPOSE = "recovery"
 
 
 def _terminate_profile_interactive_ssh(pid: int) -> int | None:
@@ -3433,8 +3434,8 @@ def new_profile_disk_persistence_marker(*, purpose: str) -> tuple[str, str]:
     """Allocate exact marker identity before any guest-side creation can partially fail."""
     if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", purpose) is None:
         raise RuntimeError("profile disk-persistence marker purpose is invalid")
-    marker = f".lm-system-accept-{purpose}-{secrets.token_hex(16)}"
-    value = f"{purpose}-{secrets.token_hex(32)}"
+    marker = f".lm-system-accept-{purpose}-{secrets.token_hex(12)}"
+    value = f"{purpose}-{secrets.token_hex(12)}"
     return marker, value
 
 
@@ -3444,6 +3445,14 @@ def create_profile_disk_persistence_marker(
     profile_guest_exec(
         instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
             "create", marker, value), phase=phase)
+
+
+def cleanup_profile_disk_persistence_marker(
+        instance, marker: str, value: str) -> bytes:
+    """Use the public bounded route without replacing the primary failure phase."""
+    command = SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
+        "remove-if-present", marker, value)
+    return _public_profile_guest_exec(instance, command, timeout=45)
 
 
 def profile_workspace_export_absence_command(filename: str) -> str:
@@ -7590,7 +7599,7 @@ def qualify_profile_control_recovery(
             require(SINGLETON_CI.service_state(unit).get("ActiveState") == "active",
                     f"current control did not start the exact recovery fixture: {unit}")
         recovery_disk_marker = new_profile_disk_persistence_marker(
-            purpose="control-recovery")
+            purpose=PROFILE_CONTROL_RECOVERY_MARKER_PURPOSE)
         create_profile_disk_persistence_marker(
             instance, *recovery_disk_marker,
             phase="profile_control_recovery_disk_persistence_create")
@@ -7667,6 +7676,7 @@ def qualify_profile_control_recovery(
               flush=True)
     finally:
         if recovery_disk_marker is not None:
+            primary_phase = PROFILE_QUALIFICATION_PHASE
             try:
                 states = [SINGLETON_CI.service_state(unit) for unit in unit_names]
                 if not all(state.get("ActiveState") == "active" for state in states):
@@ -7677,14 +7687,13 @@ def qualify_profile_control_recovery(
                             "cleanup could not restart the exact profile for marker removal")
                     PROFILE_STARTED = True
                 marker, value = recovery_disk_marker
-                profile_guest_exec(
-                    instance, SYSTEM_ACCEPTANCE._guest_persistence_marker_command(
-                        "remove-if-present", marker, value),
-                    phase="profile_control_recovery_disk_persistence_cleanup")
+                cleanup_profile_disk_persistence_marker(instance, marker, value)
                 recovery_disk_marker = None
             except BaseException as error:  # noqa: BLE001 - preserve exact teardown attempt
+                PROFILE_QUALIFICATION_PHASE = primary_phase
                 detail = SINGLETON_CI.sanitize_diagnostic_output(str(error))[:500]
                 print("profile_control_recovery_marker_cleanup=FAIL "
+                      f"primary_phase={primary_phase} "
                       f"error={type(error).__name__}: {detail}", file=sys.stderr, flush=True)
         try:
             restore_candidate_control()
