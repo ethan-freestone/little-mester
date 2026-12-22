@@ -2213,8 +2213,16 @@ def _runtime_candidates_from_rows(inventory: dict) -> list[dict]:
                   key=lambda row: row["sha"])
 
 
+def _runtime_prune_confirmation(candidates: list[dict]) -> str:
+    """Bind a bounded confirmation token to the exact ordered prune snapshot."""
+    plan = [[row["sha"], row["allocated_bytes"], row["manifest_sha256"], row["identity"]]
+            for row in candidates]
+    payload = json.dumps(plan, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    digest = hashlib.sha256(b"little-mester-runtime-prune-plan-v1\x00" + payload).hexdigest()
+    return f"DELETE {digest}"
+
+
 def _display_runtime_prune_plan(candidates: list[dict], tty_fd: int) -> str:
-    shas = [row["sha"] for row in candidates]
     lines = ["Eligible immutable runtimes:"]
     if not candidates:
         lines.append("  (none)")
@@ -2223,8 +2231,8 @@ def _display_runtime_prune_plan(candidates: list[dict], tty_fd: int) -> str:
             lines.append(f"  {row['sha']}  {row['allocated_bytes']} bytes")
     total = sum(row["allocated_bytes"] for row in candidates)
     lines.append(f"Total reclaimable: {total} bytes")
-    phrase = "DELETE " + " ".join(shas)
-    lines.append(f"Type exactly to prune this candidate set: {phrase}")
+    phrase = _runtime_prune_confirmation(candidates)
+    lines.append(f"Type exactly to prune this candidate plan: {phrase}")
     payload = ("\n".join(lines) + "\n").encode("ascii")
     view = memoryview(payload)
     while view:

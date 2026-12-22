@@ -151,19 +151,22 @@ recovery route physically.
 
 `./lab vm installations` and `./lab vm prune --dry-run` remain read-only. If a
 historical SHA's volatile coordination lock is missing after reboot, they report
-that runtime unknown/incomplete and do not create the lock; the dry-run can
-therefore show no eligible candidates and zero bytes. This is intentional and
-not a reason to create lock files manually. Only the explicit
+that runtime unknown/incomplete and do not create the lock. The dry-run can
+therefore show fewer eligible candidates and less reclaimable space than apply,
+which may establish missing locks and revalidate those trees. This is intentional
+and not a reason to create lock files manually. Only the explicit
 `./lab vm prune` operation may establish missing locks, and only for unreferenced
 candidate trees under exclusive per-SHA deletion leases. It rechecks the
 protected catalog, exact runtime manifest/inventory, allocated size, and
 generated systemd units/jobs. A mapped active profile is attributed to its
 verified runtime pin; a pending, unmapped, mismatched, unsafe, or otherwise
 ambiguous unit keeps the runtime unknown/busy. Eligible candidates are displayed
-and deletion requires the exact interactive confirmation; changed references,
-identity, size, manifest, or liveness aborts before quarantine. Do not run prune
-just to normalize locks. Actual pruning and physical post-reboot reclamation
-remain unqualified and have not been attempted on Ariadne.
+and deletion requires an interactive `DELETE <plan digest>` confirmation bound
+to their full SHAs and relevant metadata; the full list and reclaimable size
+remain visible. Changed references, identity, size, manifest, or liveness aborts
+before quarantine. Do not run prune just to normalize locks. Actual pruning and
+physical post-reboot reclamation remain unqualified and have not been attempted
+on Ariadne.
 
 ## Shared virtiofs-root prerequisite repair
 

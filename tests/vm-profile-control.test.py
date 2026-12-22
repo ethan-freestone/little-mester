@@ -1388,6 +1388,113 @@ class RuntimeInventoryTests(unittest.TestCase):
             self.assertIn("absent after reboot", row["reason"])
             self.assertEqual(inventory["reclaimable_bytes"], 0)
 
+    def _run_prune_confirmation_case(self, snapshots: list[list[dict]], typed: str):
+        with tempfile.TemporaryDirectory(prefix="lm-runtime-prune-confirmation-") as temporary:
+            root_fds = [os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                        for _ in snapshots]
+            catalog_fds = [os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+                           for _ in snapshots]
+            master_fd, slave_fd = pty.openpty()
+            os.write(master_fd, (typed + "\n").encode("ascii"))
+            real_open = os.open
+
+            def fake_open(path, *args, **kwargs):
+                if os.fspath(path) == "/dev/tty":
+                    return os.dup(slave_fd)
+                return real_open(path, *args, **kwargs)
+
+            snapshot = mock.Mock(side_effect=[
+                (rows, root_fd) for rows, root_fd in zip(snapshots, root_fds)])
+            rename = mock.Mock()
+            try:
+                with (mock.patch.object(CONTROL, "_require_owner"),
+                      mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock",
+                                        side_effect=catalog_fds) as take_catalog,
+                      mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                      mock.patch.object(CONTROL, "_runtime_profile_unit_bindings", return_value={}),
+                      mock.patch.object(CONTROL, "_runtime_prune_snapshot", snapshot),
+                      mock.patch.object(CONTROL, "_rename_noreplace", rename),
+                      mock.patch.object(CONTROL.os, "open", side_effect=fake_open),
+                      self.assertRaises(CONTROL.Refused) as refused):
+                    CONTROL._runtime_prune(os.getuid(), 99)
+                return (str(refused.exception), snapshot.call_count,
+                        take_catalog.call_count, rename)
+            finally:
+                for fd in (*root_fds, *catalog_fds, master_fd, slave_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def test_prune_digest_is_bounded_and_displays_all_large_plan_candidates(self):
+        candidates = [{
+            "sha": f"{number:040x}",
+            "allocated_bytes": number * 4096,
+            "manifest_sha256": f"{number:064x}",
+            "identity": [7, number + 100],
+        } for number in range(18)]
+        displayed = bytearray()
+
+        def capture_write(_fd, payload):
+            displayed.extend(payload)
+            return len(payload)
+
+        with mock.patch.object(CONTROL.os, "write", side_effect=capture_write):
+            token = CONTROL._display_runtime_prune_plan(candidates, 123)
+        self.assertRegex(token, r"^DELETE [0-9a-f]{64}$")
+        self.assertLessEqual(len(token.encode("ascii")), 512)
+        text = displayed.decode("ascii")
+        for row in candidates:
+            self.assertIn(f"  {row['sha']}  {row['allocated_bytes']} bytes", text)
+        self.assertIn(
+            f"Total reclaimable: {sum(row['allocated_bytes'] for row in candidates)} bytes",
+            text)
+
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, token.encode("ascii") + b"\n")
+            os.close(write_fd)
+            write_fd = -1
+            self.assertEqual(CONTROL._read_exact_tty_line(read_fd), token)
+        finally:
+            os.close(read_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+
+        changed = copy.deepcopy(candidates)
+        changed[0]["manifest_sha256"] = "f" * 64
+        self.assertNotEqual(
+            token, CONTROL._runtime_prune_confirmation(changed))
+
+    def test_prune_rejects_incorrect_confirmation_before_locked_rescan(self):
+        candidate = {
+            "sha": "a" * 40, "allocated_bytes": 4096,
+            "manifest_sha256": "b" * 64, "identity": [1, 2],
+        }
+        message, snapshot_count, catalog_count, rename = self._run_prune_confirmation_case(
+            [[candidate]], "DELETE " + "0" * 64)
+        self.assertIn("did not exactly match the displayed candidate set", message)
+        self.assertEqual(snapshot_count, 1)
+        self.assertEqual(catalog_count, 1)
+        rename.assert_not_called()
+
+    def test_prune_rejects_changed_candidate_plan_after_confirmation(self):
+        candidate = {
+            "sha": "a" * 40, "allocated_bytes": 4096,
+            "manifest_sha256": "b" * 64, "identity": [1, 2],
+        }
+        changed = {**candidate, "manifest_sha256": "c" * 64}
+        confirmation = CONTROL._runtime_prune_confirmation([candidate])
+        self.assertNotEqual(
+            confirmation,
+            CONTROL._runtime_prune_confirmation([changed]))
+        message, snapshot_count, catalog_count, rename = self._run_prune_confirmation_case(
+            [[candidate], [changed]], confirmation)
+        self.assertIn("candidate set, size, identity, or manifest changed", message)
+        self.assertEqual(snapshot_count, 2)
+        self.assertEqual(catalog_count, 2)
+        rename.assert_not_called()
+
     def test_generated_active_unit_is_attributed_to_its_verified_runtime_pin(self):
         profile_sha = "b" * 40
         unused_sha = "a" * 40
@@ -1537,15 +1644,16 @@ class RuntimeInventoryTests(unittest.TestCase):
         create_catalog.assert_not_called()
         snapshot.assert_not_called()
 
-    def test_prune_keeps_shared_maintenance_with_live_profile_and_quarantines_only_candidate(self):
-        sha = "e" * 40
+    def test_prune_confirms_18_candidates_and_preserves_referenced_runtime(self):
+        candidate_shas = [f"{number:040x}" for number in range(18)]
+        referenced_sha = "e" * 40
         with tempfile.TemporaryDirectory(prefix="lm-runtime-prune-") as temporary:
             runtime_root = pathlib.Path(temporary) / "runtimes"
             runtime_root.mkdir(mode=0o755)
-            self.make_runtime(runtime_root, sha)
+            for sha in (*candidate_shas, referenced_sha):
+                self.make_runtime(runtime_root, sha)
             lock_root = pathlib.Path(temporary) / "locks"
             lock_root.mkdir()
-            self.assertFalse((lock_root / f"{sha}.lock").exists())
 
             def take_sha(runtime_sha, **_kwargs):
                 self.assertTrue(_kwargs.get("exclusive"))
@@ -1566,7 +1674,6 @@ class RuntimeInventoryTests(unittest.TestCase):
             fcntl.flock(maintenance_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(unrelated_profile_lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
             master_fd, slave_fd = pty.openpty()
-            os.write(master_fd, f"DELETE {sha}\n".encode("ascii"))
             real_open = os.open
 
             def fake_open(path, *args, **kwargs):
@@ -1580,7 +1687,10 @@ class RuntimeInventoryTests(unittest.TestCase):
                       mock.patch.object(CONTROL, "_check_protected_ancestry"),
                       mock.patch.object(CONTROL, "_take_existing_profile_catalog_lock",
                                         side_effect=[catalog_lock, catalog_recheck_lock]),
-                      mock.patch.object(CONTROL, "_profile_catalog_mappings", return_value={}),
+                      mock.patch.object(
+                          CONTROL, "_profile_catalog_mappings",
+                          return_value={"default": {"runtime": {"sha": referenced_sha}}}),
+                      mock.patch.object(CONTROL, "_runtime_profile_unit_bindings", return_value={}),
                       mock.patch.object(CONTROL, "_take_sha_lock", side_effect=take_sha),
                       mock.patch.object(CONTROL, "_runtime_systemd_evidence", return_value=("idle", None)),
                       mock.patch.object(CONTROL.os, "open", side_effect=fake_open),
@@ -1589,10 +1699,25 @@ class RuntimeInventoryTests(unittest.TestCase):
                       mock.patch.object(CONTROL, "_rename_noreplace",
                                         wraps=CONTROL._rename_noreplace),
                       contextlib.redirect_stdout(io.StringIO())):
+                    confirmation_plan = []
+                    for sha in sorted(candidate_shas):
+                        info = os.stat(runtime_root / sha, follow_symlinks=False)
+                        confirmation_plan.append({
+                            "sha": sha,
+                            "allocated_bytes": CONTROL._runtime_allocated_bytes(sha),
+                            "manifest_sha256": CONTROL._runtime_manifest(sha),
+                            "identity": [info.st_dev, info.st_ino],
+                        })
+                    confirmation = CONTROL._runtime_prune_confirmation(confirmation_plan)
+                    self.assertLessEqual(len(confirmation.encode("ascii")), 512)
+                    os.write(master_fd, (confirmation + "\n").encode("ascii"))
                     CONTROL._runtime_prune(os.getuid(), maintenance_lock)
-                self.assertFalse((runtime_root / sha).exists())
-                self.assertEqual(list(runtime_root.iterdir()), [])
-                self.assertTrue((lock_root / f"{sha}.lock").exists())
+                for sha in candidate_shas:
+                    self.assertFalse((runtime_root / sha).exists())
+                    self.assertTrue((lock_root / f"{sha}.lock").exists())
+                self.assertTrue((runtime_root / referenced_sha).is_dir())
+                self.assertFalse((lock_root / f"{referenced_sha}.lock").exists())
+                self.assertEqual({path.name for path in runtime_root.iterdir()}, {referenced_sha})
                 exclusive_probe = os.open(lock_root / "maintenance.lock", os.O_RDWR | os.O_CLOEXEC)
                 try:
                     with self.assertRaises(BlockingIOError):

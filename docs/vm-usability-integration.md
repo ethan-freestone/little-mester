@@ -482,9 +482,10 @@ request accepts arbitrary argv, executable, unit name, environment, `cwd`, SSH
 command or privileged path. The helper canonicalizes workspace/repository paths
 as data and validates ownership, mount identity and overlap before use.
 Destructive confirmation happens inside the fixed helper through `/dev/tty`; it
-prints the effect summary and requires the exact operation/profile or candidate
-SHA confirmation. `--yes` and noninteractive stdin cannot bypass it. Prune's
-confirmation names the complete sorted set; any change on locked rescan aborts
+prints the effect summary and requires the exact operation/profile confirmation
+or a short prune-plan digest. `--yes` and noninteractive stdin cannot bypass it.
+Prune displays the complete sorted candidate list and confirms a digest bound to
+the candidates and their relevant metadata; any change on locked rescan aborts
 and requires a fresh preview.
 
 Ordinary helper requests refuse while a control-transaction marker exists. The
@@ -1063,9 +1064,14 @@ Reference state is `referenced`, `unused`, `unknown/legacy`, or
 is `idle`, `busy`, or `unknown`. Unsafe
 names/types/links are reported as unknown and retained. It never displays
 credentials. `prune --dry-run` is read-only and reports candidates and total
-reclaimable bytes. `prune` requires an interactive TTY and exact confirmation of
-the displayed candidate set; it re-scans and revalidates after confirmation.
-There is no noninteractive `--yes` bypass.
+reclaimable bytes. Because it does not create missing volatile coordination locks
+after a reboot, it may report fewer eligible candidates than an explicit
+`prune`, which may establish those locks and revalidate the trees under them.
+`prune` requires an interactive TTY and a short `DELETE <plan digest>`
+confirmation while still displaying every full candidate SHA and allocated size.
+The digest binds the sorted candidate identities, allocated sizes, manifest
+digests, and filesystem identities; prune re-scans and revalidates after
+confirmation. There is no noninteractive `--yes` bypass.
 
 Pruning is allowed only for an exact SHA-addressed tree with a valid manager
 manifest, zero references in every authoritative profile mapping, no matching
@@ -1144,11 +1150,13 @@ exact generated unit, QEMU executable identity, MainPID/cgroup membership and
 per-profile socket ownership; it never trusts a PID file or accepts a PID/QMP
 command from the caller.
 
-Prune first records and displays one sorted candidate set and total size. After
-the owner confirms that exact snapshot, the helper reacquires the catalog lock
-and rescans. If membership or verified size changed, it aborts and asks the owner
-to preview/confirm again; it never adds a newly eligible SHA to the already
-confirmed set. For each confirmed candidate it rechecks all mappings and unit
+Prune first records and displays one sorted candidate set and total size. The
+short confirmation digest is computed from that ordered set's full SHAs,
+allocated sizes, manifest digests, and filesystem identities. After the owner
+confirms that exact snapshot, the helper reacquires the catalog lock and rescans.
+If membership, size, manifest, identity, or liveness changed, it aborts and asks
+the owner to preview/confirm again; it never adds a newly eligible SHA to the
+already confirmed set. For each confirmed candidate it rechecks all mappings and unit
 states, takes the exclusive SHA lock nonblocking, and atomically renames only
 that runtime directory to a root-owned `.gc-<SHA>-<nonce>` quarantine name on
 the same filesystem. It retains the SHA lock, releases the catalog lock, and
