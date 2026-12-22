@@ -30,6 +30,7 @@ import select
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -4276,52 +4277,6 @@ def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode:
         os.close(fd)
 
 
-def _profile_auth_session_environment(owner: pwd.struct_passwd,
-                                      runtime: pathlib.Path) -> dict[str, str]:
-    """Preserve only a revalidated desktop session surface for the auth bridge."""
-    environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": owner.pw_dir,
-                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
-    term = os.environ.get("TERM", "")
-    if re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term):
-        environment["TERM"] = term
-    runtime_value = os.environ.get("XDG_RUNTIME_DIR", "")
-    if runtime_value == str(runtime):
-        environment["XDG_RUNTIME_DIR"] = runtime_value
-    bus_address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
-    bus = runtime / "bus"
-    try:
-        bus_info = os.lstat(bus)
-    except OSError:
-        bus_info = None
-    if (bus_address == f"unix:path={bus}" and bus_info is not None
-            and stat.S_ISSOCK(bus_info.st_mode) and bus_info.st_uid == owner.pw_uid):
-        environment["DBUS_SESSION_BUS_ADDRESS"] = bus_address
-    display = os.environ.get("DISPLAY", "")
-    if re.fullmatch(r"(?:[A-Za-z0-9._/-]+)?:[0-9]{1,5}(?:\.[0-9]{1,3})?", display):
-        environment["DISPLAY"] = display
-    wayland = os.environ.get("WAYLAND_DISPLAY", "")
-    if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", wayland):
-        try:
-            wayland_info = os.lstat(runtime / wayland)
-        except OSError:
-            wayland_info = None
-        if (wayland_info is not None and stat.S_ISSOCK(wayland_info.st_mode)
-                and wayland_info.st_uid == owner.pw_uid):
-            environment["WAYLAND_DISPLAY"] = wayland
-    authority = os.environ.get("XAUTHORITY", "")
-    if authority.startswith("/"):
-        try:
-            authority_info = os.lstat(authority)
-        except OSError:
-            authority_info = None
-        if (authority_info is not None and stat.S_ISREG(authority_info.st_mode)
-                and not stat.S_ISLNK(authority_info.st_mode)
-                and authority_info.st_uid == owner.pw_uid and authority_info.st_nlink == 1
-                and stat.S_IMODE(authority_info.st_mode) & 0o077 == 0):
-            environment["XAUTHORITY"] = authority
-    return environment
-
-
 def _profile_browser_auth_cleanup_proved(
         run_fd: int, *, owner_uid: int, owner_gid: int) -> bool:
     """Accept only the signed bridge's complete, private shutdown proof."""
@@ -4371,7 +4326,12 @@ def _profile_browser_auth_cleanup_proved(
 
 
 def _profile_browser_auth(mapping: dict, instance) -> int:
-    """Run the pinned profile runtime's existing bounded browser-auth bridge."""
+    """Stage pinned SSH material, then lease the profile while the owner runs auth.
+
+    The fixed helper never enters the desktop session. It writes one bounded
+    handoff record, waits for the owner to start/finish the shared bridge, and
+    retains the profile/runtime locks until it can verify cleanup.
+    """
     owner_uid = mapping["owner_uid"]
     owner = pwd.getpwuid(owner_uid)
     runtime = PROFILE_USER_RUNTIME_ROOT / str(owner_uid)
@@ -4395,7 +4355,8 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
     created: list[tuple[str, int, tuple[int, int]]] = []
     run_fd = control_fd = None
     bridge_invoked = False
-    result = 1
+    result = 0
+    saved_handlers = {}
     try:
         for name in (run_name, control_name):
             try:
@@ -4441,30 +4402,60 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
                 os.close(fd)
         os.fsync(run_fd)
 
-        # Host-side browser supervision is a signed shared-control asset. The
-        # guest executable remains selected by the profile's explicit runtime
-        # pin; repinning must not be required to repair bridge diagnostics.
-        helper_path = _lib_path("browser-auth-session.py")
-        _check_protected_ancestry(helper_path.parent)
-        _require_regular(helper_path, uid=0, gid=0, mode=0o644)
-        bridge = _load_module("profile_control_browser_auth", helper_path)
-        environment = _profile_auth_session_environment(owner, runtime)
-        os.environ.clear()
-        os.environ.update(environment)
-        _drop_privileges(owner, [])
-        bridge_invoked = True
-        result = bridge.main([
-            "--ssh", "/usr/bin/ssh", "--ssh-port", str(instance.ssh_port),
-            "--identity-file", str(run_dir / "identity_file"),
-            "--known-hosts", str(run_dir / "known_hosts"),
-            "--control-socket", str(socket_path),
-            "--ssh-identity", str(run_dir / "ssh_identity"),
-            "--callback-port-file", str(run_dir / "callback_port_file"),
-            "--proof-file", str(run_dir / "proof_file"), "--run-dir", str(run_dir),
-            "--guest-auth-dir", "/tmp/mester-v3-auth-system-vm",
-            "--timeout-seconds", "600", "--output-limit", "65536",
-            "--persistent-parent",
-        ])
+        # Authenticate the exact shared bridge and callback asset before the
+        # owner imports them. The maintenance lease below prevents a signed
+        # update from changing these files until the owner finishes.
+        manifest = _verify_control_manifest(required=True)
+        if manifest is None:
+            raise Refused("signed shared browser-auth assets are unavailable")
+        helper_paths = {
+            "browser-auth-session.py": _lib_path("browser-auth-session.py"),
+            "callback-listener.py": _lib_path("callback-listener.py"),
+        }
+        asset_records = {}
+        for name, path in helper_paths.items():
+            identity_record = manifest["assets"].get(str(path))
+            if (not isinstance(identity_record, dict)
+                    or set(identity_record) != {"mode", "size", "sha256"}
+                    or identity_record["mode"] != 0o644
+                    or type(identity_record["size"]) is not int
+                    or not isinstance(identity_record["sha256"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", identity_record["sha256"]) is None):
+                raise Refused("signed browser-auth asset identity is malformed")
+            asset_records[name] = {
+                "size": identity_record["size"],
+                "sha256": identity_record["sha256"],
+            }
+
+        # A single byte is the explicit handoff. EOF before it means the
+        # owner rejected the response and no bridge was started, so staged
+        # files can be removed without a bridge cleanup proof.
+        for watched in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            saved_handlers[watched] = signal.signal(watched, signal.SIG_IGN)
+        print(json.dumps({
+            "schema_version": 1,
+            "run_name": run_name,
+            "ssh_port": instance.ssh_port,
+            "assets": asset_records,
+        }, sort_keys=True, separators=(",", ":")), flush=True)
+        while True:
+            try:
+                handoff = os.read(0, 1)
+                break
+            except InterruptedError:
+                continue
+        if handoff:
+            if handoff != b"\x01":
+                raise Refused("profile browser-auth owner handoff is malformed")
+            bridge_invoked = True
+            while True:
+                try:
+                    trailing = os.read(0, 1)
+                    break
+                except InterruptedError:
+                    continue
+            if trailing:
+                raise Refused("profile browser-auth owner channel has unexpected data")
     finally:
         cleanup_error = None
         cleanup_proved = False
@@ -4562,6 +4553,8 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
             finally:
                 os.close(fd)
         os.close(runtime_fd)
+        for watched, handler in saved_handlers.items():
+            signal.signal(watched, handler)
         if cleanup_error is not None:
             raise cleanup_error
     return result

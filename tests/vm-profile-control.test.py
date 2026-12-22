@@ -3944,7 +3944,7 @@ server.close()
             self.assertEqual(CONTROL._owner_operation("down", "dev", None, owner.pw_uid), 0)
         self.assertEqual(events, ["stop", "cleanup"])
 
-    def test_profile_auth_uses_signed_shared_bridge_without_repinning(self):
+    def test_profile_auth_handoff_keeps_bridge_for_owner_and_leases_pinned_profile(self):
         owner = pwd.getpwuid(os.getuid())
         sha = "3582061d95434849395acdff9fc1a7b2af05937"
         with tempfile.TemporaryDirectory(prefix="profile-browser-auth-") as temporary:
@@ -3953,7 +3953,6 @@ server.close()
             runtime = user_runtime_root / str(owner.pw_uid)
             runtime.mkdir(parents=True, mode=0o700)
             runtime.chmod(0o700)
-            bus_path = runtime / "bus"
             private = root / "profile-client-key"
             known_hosts = root / "profile-known-hosts"
             private.write_bytes(b"profile private credential bytes\n")
@@ -3973,55 +3972,59 @@ server.close()
             instance = SimpleNamespace(
                 kind="profile", runtime_sha=sha, control_key=private,
                 known_hosts=known_hosts, ssh_port=23456)
-            captured = {}
+            helper_dir = pathlib.Path(CONTROL.__file__).resolve().parent
+            helper_assets = {
+                str(helper_dir / name): {
+                    "mode": 0o644, "size": 123, "sha256": "a" * 64,
+                }
+                for name in ("browser-auth-session.py", "callback-listener.py")
+            }
 
-            def bridge_main(argv):
-                captured["argv"] = argv
-                captured["environment"] = dict(os.environ)
-                proof_path = pathlib.Path(argv[argv.index("--proof-file") + 1])
-                proof_path.write_text(json.dumps({
+            original_read = os.read
+            handoff_reads = 0
+
+            def read_owner_handoff(fd, size):
+                nonlocal handoff_reads
+                if fd != 0:
+                    return original_read(fd, size)
+                handoff_reads += 1
+                if handoff_reads == 1:
+                    return b"\x01"
+                staged = next(runtime.glob("a-*"))
+                proof = staged / "proof_file"
+                proof.write_text(json.dumps({
                     "version": 1,
                     "ssh_stopped": True,
                     "control_socket_absent": True,
                     "listener_verified_closed": True,
                     "cleanup_complete": True,
                 }) + "\n", encoding="utf-8")
-                proof_path.chmod(0o600)
-                return 0
+                proof.chmod(0o600)
+                return b""
 
-            module = SimpleNamespace(main=bridge_main)
-            with socket.socket(socket.AF_UNIX) as owner_bus:
-                owner_bus.bind(str(bus_path))
-                with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
-                      mock.patch.object(CONTROL, "_runtime_root", return_value=root / "runtimes"),
-                      mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                      mock.patch.object(CONTROL, "_require_regular"),
-                      mock.patch.object(CONTROL, "_load_module", return_value=module) as load,
-                      mock.patch.object(CONTROL, "_drop_privileges"),
-                      mock.patch.dict(os.environ, {
-                          "XDG_RUNTIME_DIR": str(runtime),
-                          "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_path}",
-                          "TERM": "xterm-256color",
-                          "UNSAFE_SECRET": "must-not-reach-bridge",
-                      }, clear=True)):
-                    self.assertEqual(CONTROL._profile_browser_auth(mapping, instance), 0)
-                bus_path.unlink()
+            output = io.StringIO()
+            with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  mock.patch.object(CONTROL, "_verify_control_manifest",
+                                    return_value={"assets": helper_assets}),
+                  mock.patch.object(CONTROL.os, "read", side_effect=read_owner_handoff),
+                  mock.patch.object(CONTROL.sys, "stdout", output),
+                  mock.patch.object(CONTROL, "_drop_privileges") as drop_privileges,
+                  mock.patch.dict(os.environ, {"UNSAFE_SECRET": "must-not-reach-root"},
+                                  clear=True)):
+                self.assertEqual(CONTROL._profile_browser_auth(mapping, instance), 0)
+            drop_privileges.assert_not_called()
 
-            selected = pathlib.Path(CONTROL.__file__).resolve().parent / "browser-auth-session.py"
-            load.assert_called_once_with("profile_control_browser_auth", selected)
-            self.assertNotIn(sha, str(selected))
-            argv = captured["argv"]
-            self.assertEqual(argv[argv.index("--ssh-port") + 1], "23456")
-            self.assertEqual(argv[argv.index("--identity-file") + 1],
-                             argv[argv.index("--run-dir") + 1] + "/identity_file")
-            self.assertIn("--persistent-parent", argv)
-            self.assertEqual(captured["environment"]["XDG_RUNTIME_DIR"], str(runtime))
-            self.assertEqual(captured["environment"]["DBUS_SESSION_BUS_ADDRESS"],
-                             f"unix:path={bus_path}")
-            self.assertNotIn("UNSAFE_SECRET", captured["environment"])
+            handoff = json.loads(output.getvalue())
+            self.assertEqual(handoff["schema_version"], 1)
+            self.assertEqual(handoff["ssh_port"], 23456)
+            self.assertRegex(handoff["run_name"], r"^a-[0-9a-f]{24}$")
+            self.assertEqual(set(handoff["assets"]), {
+                "browser-auth-session.py", "callback-listener.py"})
+            self.assertNotIn(sha, output.getvalue())
             self.assertEqual(list(runtime.iterdir()), [])
 
-    def test_profile_auth_preserves_private_evidence_when_bridge_cleanup_is_unproved(self):
+    def test_profile_auth_handoff_preserves_evidence_when_owner_cleanup_is_unproved(self):
         owner = pwd.getpwuid(os.getuid())
         with tempfile.TemporaryDirectory(prefix="pa-") as temporary:
             root = pathlib.Path(temporary)
@@ -4046,44 +4049,38 @@ server.close()
             instance = SimpleNamespace(
                 kind="profile", control_key=private, known_hosts=known_hosts,
                 ssh_port=23456)
-            captured = {}
+            helper_dir = pathlib.Path(CONTROL.__file__).resolve().parent
+            helper_assets = {
+                str(helper_dir / name): {
+                    "mode": 0o644, "size": 123, "sha256": "a" * 64,
+                }
+                for name in ("browser-auth-session.py", "callback-listener.py")
+            }
+            original_read = os.read
+            handoff_reads = 0
 
-            def bridge_main(argv):
-                run_dir = pathlib.Path(argv[argv.index("--run-dir") + 1])
-                captured["run_dir"] = run_dir
-                (run_dir / "ssh_identity").write_text(
-                    '{"pid":123,"start_time":"456","exe":"/usr/bin/ssh"}\n',
-                    encoding="ascii")
-                (run_dir / "ssh_identity").chmod(0o600)
-                (run_dir / "callback_port_file").write_text("1455\n", encoding="ascii")
-                (run_dir / "callback_port_file").chmod(0o600)
-                proof_path = pathlib.Path(argv[argv.index("--proof-file") + 1])
-                proof_path.write_text(json.dumps({
-                    "version": 1,
-                    "ssh_stopped": False,
-                    "control_socket_absent": True,
-                    "listener_verified_closed": False,
-                    "cleanup_complete": False,
-                }) + "\n", encoding="utf-8")
-                proof_path.chmod(0o600)
-                return 78
+            def read_without_cleanup_proof(fd, size):
+                nonlocal handoff_reads
+                if fd != 0:
+                    return original_read(fd, size)
+                handoff_reads += 1
+                return b"\x01" if handoff_reads == 1 else b""
 
+            output = io.StringIO()
             with (mock.patch.object(CONTROL, "PROFILE_USER_RUNTIME_ROOT", user_runtime_root),
-                  mock.patch.object(CONTROL, "_runtime_root", return_value=root / "runtimes"),
                   mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                  mock.patch.object(CONTROL, "_require_regular"),
-                  mock.patch.object(CONTROL, "_load_module",
-                                    return_value=SimpleNamespace(main=bridge_main)),
-                  mock.patch.object(CONTROL, "_drop_privileges"),
+                  mock.patch.object(CONTROL, "_verify_control_manifest",
+                                    return_value={"assets": helper_assets}),
+                  mock.patch.object(CONTROL.os, "read", side_effect=read_without_cleanup_proof),
+                  mock.patch.object(CONTROL.sys, "stdout", output),
                   mock.patch.dict(os.environ, {}, clear=True)):
                 with self.assertRaisesRegex(
                         CONTROL.Refused, "cleanup could not be proved; preserving private evidence"):
                     CONTROL._profile_browser_auth(mapping, instance)
 
-            run_dir = captured["run_dir"]
+            run_dir = next(runtime.glob("a-*"))
             self.assertTrue(run_dir.is_dir())
-            for name in ("identity_file", "known_hosts", "ssh_identity",
-                         "callback_port_file", "proof_file"):
+            for name in ("identity_file", "known_hosts"):
                 self.assertTrue((run_dir / name).is_file(), name)
             self.assertTrue((runtime / run_dir.name).is_dir())
             control_dirs = list(runtime.glob("lmv3-a-*"))
@@ -10554,8 +10551,8 @@ class SignedBundleTests(unittest.TestCase):
 
     def test_operation_scoped_sudoers_rules_parse_with_native_visudo(self):
         expected = (
-            b"# Fixed owner protocol with a narrow validated desktop-session surface for browser auth.\n"
-            b"Defaults:%lm-vm-control env_keep += \"TERM XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY\"\n"
+            b"# Fixed owner protocol preserves only the validated terminal type for SSH/TUI.\n"
+            b"Defaults:%lm-vm-control env_keep += \"TERM\"\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "
             b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
             b"%lm-vm-control ALL=(root) NOPASSWD: "

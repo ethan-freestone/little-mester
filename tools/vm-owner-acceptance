@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Owner-controlled, distro-independent orchestration for the VM v3 gates.
 
-The installed lab-vm remains the authority for executable provenance,
-workspace policy, lifecycle, native browser authentication, and process cleanup.
-This entry point only pins a candidate, sequences those existing gates, and
-stores a small secret-free report. It never performs automatic cleanup.
+Installed helpers remain the authority for executable provenance, protected
+workspace/profile policy, lifecycle, and browser-auth SSH identity. Desktop
+authentication runs in this invoking owner process. This entry point also
+pins candidates, sequences existing acceptance gates, and stores a small
+secret-free report; it never performs automatic VM cleanup.
 """
 
 from __future__ import annotations
@@ -257,6 +258,10 @@ def owner_system_vm(root: pathlib.Path, operation: str, *, approve_lifecycle: bo
 
 
 PROFILE_CONTROL_ENTRY = pathlib.Path("/usr/libexec/little-mester-vm/profile-control")
+PROFILE_AUTH_RUNTIME_ROOT = pathlib.Path("/run/user")
+PROFILE_AUTH_BRIDGE_PATH = pathlib.Path("/usr/lib/little-mester-vm/browser-auth-session.py")
+PROFILE_AUTH_CALLBACK_PATH = pathlib.Path("/usr/lib/little-mester-vm/callback-listener.py")
+PROFILE_AUTH_HANDOFF_LIMIT = 4096
 
 
 def bounded_helper_diagnostic(stderr: bytes) -> str:
@@ -265,6 +270,184 @@ def bounded_helper_diagnostic(stderr: bytes) -> str:
     detail = "".join(character if 0x20 <= ord(character) < 0x7f else " "
                       for character in detail)
     return " ".join(detail.split())[:512]
+
+
+def _profile_auth_reject_duplicate_pairs(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise GateError("BLOCKED", "profile auth handoff contains duplicate JSON keys")
+        record[key] = value
+    return record
+
+
+def load_profile_auth_bridge(asset_records: object):
+    """Load the fixed bridge only after the root helper verifies its signed identity."""
+    paths = {
+        "browser-auth-session.py": PROFILE_AUTH_BRIDGE_PATH,
+        "callback-listener.py": PROFILE_AUTH_CALLBACK_PATH,
+    }
+    if not isinstance(asset_records, dict) or set(asset_records) != set(paths):
+        raise GateError("BLOCKED", "profile auth handoff lacks the exact shared-asset set")
+    for name, path in paths.items():
+        record = asset_records[name]
+        if (not isinstance(record, dict) or set(record) != {"size", "sha256"}
+                or type(record.get("size")) is not int
+                or not 1 <= record["size"] <= 4 * 1024 * 1024
+                or not isinstance(record.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+            raise GateError("BLOCKED", "profile auth shared-asset identity is malformed")
+        check_directory_chain(path.parent, final_uid=0, final_mode=0o755)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as error:
+            raise GateError("BLOCKED", "signed profile auth asset is unavailable") from error
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                    or info.st_size != record["size"]):
+                raise GateError("BLOCKED", "signed profile auth asset metadata changed")
+            digest = hashlib.sha256()
+            remaining = info.st_size
+            while remaining:
+                block = os.read(fd, min(65536, remaining))
+                if not block:
+                    raise GateError("BLOCKED", "signed profile auth asset changed while reading")
+                digest.update(block)
+                remaining -= len(block)
+            if digest.hexdigest() != record["sha256"]:
+                raise GateError("BLOCKED", "signed profile auth asset digest changed")
+            try:
+                current = os.stat(path, follow_symlinks=False)
+            except OSError as error:
+                raise GateError("BLOCKED", "signed profile auth asset path changed") from error
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise GateError("BLOCKED", "signed profile auth asset path changed")
+        finally:
+            os.close(fd)
+
+    spec = importlib.util.spec_from_file_location(
+        f"owner_profile_browser_auth_{uuid.uuid4().hex}", PROFILE_AUTH_BRIDGE_PATH)
+    if spec is None or spec.loader is None:
+        raise GateError("BLOCKED", "shared profile browser-auth bridge could not be loaded")
+    old_bytecode_policy = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = old_bytecode_policy
+    if not callable(getattr(module, "main", None)):
+        raise GateError("BLOCKED", "shared profile browser-auth bridge has no entrypoint")
+    return module
+
+
+def owner_profile_browser_auth(name: str) -> int:
+    """Run the shared browser bridge as the invoking owner, with a protected lease."""
+    owner_uid = os.getuid()
+    if owner_uid <= 0 or os.geteuid() != owner_uid:
+        raise GateError("BLOCKED", "profile browser authentication requires the ordinary host owner")
+
+    helper_environment = clean_env()
+
+    try:
+        process = subprocess.Popen(
+            [SUDO, "-n", str(PROFILE_CONTROL_ENTRY), "interactive", "auth", name],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=helper_environment,
+            close_fds=True)
+    except OSError as error:
+        raise GateError("BLOCKED", "fixed profile auth preparation could not be started") from error
+
+    bridge_error: BaseException | None = None
+    bridge_result: int | None = None
+    helper_result: int | None = None
+    try:
+        if process.stdout is None or process.stdin is None:
+            raise GateError("BLOCKED", "fixed profile auth handoff streams are unavailable")
+        line = process.stdout.readline(PROFILE_AUTH_HANDOFF_LIMIT + 1)
+        if not line:
+            helper_result = process.wait()
+            if helper_result == 0:
+                raise GateError("BLOCKED", "fixed profile auth helper omitted its handoff")
+        else:
+            if (len(line) > PROFILE_AUTH_HANDOFF_LIMIT or not line.endswith(b"\n")):
+                raise GateError("BLOCKED", "fixed profile auth handoff exceeds its fixed bound")
+            try:
+                handoff = json.loads(
+                    line[:-1], object_pairs_hook=_profile_auth_reject_duplicate_pairs)
+            except (UnicodeError, json.JSONDecodeError) as error:
+                raise GateError("BLOCKED", "fixed profile auth handoff is malformed") from error
+            if (not isinstance(handoff, dict)
+                    or set(handoff) != {"schema_version", "run_name", "ssh_port", "assets"}
+                    or type(handoff.get("schema_version")) is not int
+                    or handoff["schema_version"] != 1
+                    or not isinstance(handoff.get("run_name"), str)
+                    or not re.fullmatch(r"a-[0-9a-f]{24}", handoff["run_name"])
+                    or type(handoff.get("ssh_port")) is not int
+                    or not 1 <= handoff["ssh_port"] <= 65535):
+                raise GateError("BLOCKED", "fixed profile auth handoff identity is invalid")
+
+            runtime = PROFILE_AUTH_RUNTIME_ROOT / str(owner_uid)
+            run_dir = runtime / handoff["run_name"]
+            control_dir = runtime / f"lmv3-{handoff['run_name']}"
+            control_socket = control_dir / "auth-control.sock"
+            check_private_runtime_chain(runtime, PROFILE_AUTH_RUNTIME_ROOT, owner_uid)
+            for directory in (run_dir, control_dir):
+                check_private_directory(directory, owner_uid)
+                info = os.lstat(directory)
+                if info.st_gid != os.getgid():
+                    raise GateError("BLOCKED", "profile auth private directory group changed")
+            for file_name in ("identity_file", "known_hosts"):
+                path = run_dir / file_name
+                try:
+                    info = os.lstat(path)
+                except OSError as error:
+                    raise GateError("BLOCKED", "profile auth credential staging is unavailable") from error
+                if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != owner_uid or info.st_gid != os.getgid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                        or not 1 <= info.st_size <= 65536):
+                    raise GateError("BLOCKED", "profile auth credential staging is unsafe")
+
+            bridge = load_profile_auth_bridge(handoff["assets"])
+            process.stdin.write(b"\x01")
+            process.stdin.flush()
+
+            bridge_result = bridge.main([
+                "--ssh", "/usr/bin/ssh", "--ssh-port", str(handoff["ssh_port"]),
+                "--identity-file", str(run_dir / "identity_file"),
+                "--known-hosts", str(run_dir / "known_hosts"),
+                "--control-socket", str(control_socket),
+                "--ssh-identity", str(run_dir / "ssh_identity"),
+                "--callback-port-file", str(run_dir / "callback_port_file"),
+                "--proof-file", str(run_dir / "proof_file"), "--run-dir", str(run_dir),
+                "--guest-auth-dir", "/tmp/mester-v3-auth-system-vm",
+                "--timeout-seconds", "600", "--output-limit", "65536",
+                "--persistent-parent",
+            ])
+            if type(bridge_result) is not int or not 0 <= bridge_result <= 255:
+                raise GateError("BLOCKED", "shared profile browser-auth bridge returned an invalid status")
+    except BaseException as error:
+        bridge_error = error
+    finally:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if helper_result is None:
+            helper_result = process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+    if helper_result:
+        raise GateError("BLOCKED", "fixed profile auth cleanup or lease validation was refused")
+    if bridge_error is not None:
+        raise bridge_error
+    if bridge_result is None:
+        return 0
+    return bridge_result
 
 
 def _installed_profile_pin(name: str) -> str | None:
@@ -561,7 +744,7 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                   reassign: bool = False,
                   guest_command: list[str] | None = None,
                   command_timeout_seconds: int = 300) -> int:
-    """Submit the bounded named-profile protocol to the signed fixed helper."""
+    """Dispatch profile work through the fixed boundary, with auth run as owner."""
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
         raise GateError("BLOCKED", "profile name is outside the fixed grammar")
     reserved = {"system", "profiles", "installations", "prune", "bootstrap", "control",
@@ -664,15 +847,17 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
                           ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > OWNER_PROFILE_CONTROL_REQUEST_LIMIT:
         raise GateError("BLOCKED", "profile control request exceeds its fixed 12 KiB line bound")
-    env = (clean_env(desktop_session=True) if operation == "auth" else clean_env())
+    if operation == "auth":
+        return owner_profile_browser_auth(name)
+    env = clean_env()
     term = os.environ.get("TERM", "")
-    if (operation in ("ssh", "auth", "tui")
+    if (operation in ("ssh", "tui")
             and re.fullmatch(r"[A-Za-z0-9_.+-]{1,64}", term)
             and subprocess.run(["/usr/bin/infocmp", "-1", term],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, check=False).returncode == 0):
         env["TERM"] = term
-    if operation in ("ssh", "auth", "tui"):
+    if operation in ("ssh", "tui"):
         # Interactive traffic must use the caller's inherited terminal. Do not
         # frame JSON on sudo stdin, which is also where queued terminal input
         # would otherwise be consumed.

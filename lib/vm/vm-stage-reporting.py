@@ -112,7 +112,7 @@ _SSH_PUBLIC_KEY = re.compile(
     r"[A-Za-z0-9+/]{32,}={0,2}(?:\s+[^\r\n]+)?"
 )
 _REDACT_LIMIT = 24 * 1024
-TERMINAL_PROGRESS_REFRESH_SECONDS = 1.0
+TERMINAL_PROGRESS_REFRESH_SECONDS = 0.25
 _TERMINAL_SPINNER = ("|", "/", "-", "\\")
 
 

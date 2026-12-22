@@ -259,17 +259,19 @@ class ProcessInputTests(unittest.TestCase):
         state_checks = []
         timer = STAGE_REPORTING.StageTimer(stream=output)
         self.assertFalse(timer.interactive)
+        self.assertEqual(STAGE_REPORTING.TERMINAL_PROGRESS_REFRESH_SECONDS, 0.25)
         started = timer.start_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS)
-        result = STAGE_REPORTING.run_process(
-            [sys.executable, "-c", "import time; time.sleep(0.06)"],
-            timeout=2, capture=True, reporter=timer,
-            stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
-            progress_interval=0.02,
-            elapsed_offset_seconds=60,
-            progress=lambda elapsed: (
-                state_checks.append(elapsed)
-                or {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"}),
-        )
+        with mock.patch.object(STAGE_REPORTING, "TERMINAL_PROGRESS_REFRESH_SECONDS", 0.25):
+            result = STAGE_REPORTING.run_process(
+                [sys.executable, "-c", "import time; time.sleep(0.06)"],
+                timeout=2, capture=True, reporter=timer,
+                stage=STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS,
+                progress_interval=0.02,
+                elapsed_offset_seconds=60,
+                progress=lambda elapsed: (
+                    state_checks.append(elapsed)
+                    or {"waiting_for": "strict guest SSH readiness", "unit_state": "activating"}),
+            )
         timer.end_stage(STAGE_REPORTING.Stage.PROFILE_VM_START_READINESS, started, "PASS")
 
         self.assertEqual(result.returncode, 0)

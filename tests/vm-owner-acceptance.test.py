@@ -236,24 +236,152 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertEqual(options["env"]["TERM"], "xterm-256color")
         self.assertNotIn("SUDO_UID", options["env"])
 
-    def test_profile_auth_uses_desktop_filtered_environment_and_static_interactive_route(self):
-        clean = mock.Mock(return_value={"PATH": acceptance.FIXED_PATH, "HOME": "/nonexistent"})
-        result = subprocess.CompletedProcess([], 0, b"", b"")
-        with (mock.patch.dict(acceptance.os.environ, {"TERM": "xterm-256color"}),
-              mock.patch.object(acceptance, "clean_env", clean),
-              mock.patch.object(acceptance.subprocess, "run",
-                                side_effect=[subprocess.CompletedProcess([], 0), result]) as run):
-            self.assertEqual(acceptance.owner_profile("auth", "dev"), 0)
-        clean.assert_called_once_with(desktop_session=True)
-        self.assertEqual(run.call_count, 2)
-        command, options = run.call_args_list[-1].args[0], run.call_args_list[-1].kwargs
-        self.assertEqual(command, [
-            acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY),
-            "interactive", "auth", "dev"])
-        self.assertNotIn("stdin", options)
-        self.assertNotIn("input", options)
-        self.assertEqual(options["env"]["TERM"], "xterm-256color")
-        self.assertNotIn("SUDO_UID", options["env"])
+    def test_profile_auth_runs_shared_bridge_as_owner_while_fixed_helper_holds_lease(self):
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory(prefix="owner-profile-auth-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            runtime = runtime_root / str(uid)
+            run_name = "a-" + "1" * 24
+            run_dir = runtime / run_name
+            control_dir = runtime / f"lmv3-{run_name}"
+            run_dir.mkdir(parents=True, mode=0o700)
+            control_dir.mkdir(mode=0o700)
+            for name in ("identity_file", "known_hosts"):
+                path = run_dir / name
+                path.write_bytes(b"profile-auth-fixture\n")
+                path.chmod(0o600)
+
+            handoff = {
+                "schema_version": 1,
+                "run_name": run_name,
+                "ssh_port": 23456,
+                "assets": {"verified-by-fixed-helper": True},
+            }
+            marker = {}
+
+            class HelperPipe:
+                def write(self, payload):
+                    marker["payload"] = payload
+                    return len(payload)
+
+                def flush(self):
+                    marker["flushed"] = True
+
+                def close(self):
+                    marker["closed"] = True
+
+            class FakeHelperProcess:
+                def __init__(self):
+                    self.stdin = HelperPipe()
+                    self.stdout = io.BytesIO(
+                        (json.dumps(handoff, separators=(",", ":")) + "\n").encode())
+
+                def wait(self):
+                    marker["waited"] = True
+                    return 0
+
+            clean_calls = []
+
+            def clean_env():
+                clean_calls.append(True)
+                return {"PATH": acceptance.FIXED_PATH, "HOME": "/home/owner"}
+
+            bridge_observation = {}
+
+            def bridge_main(argv):
+                bridge_observation["argv"] = argv
+                bridge_observation["uid"] = os.getuid()
+                bridge_observation["euid"] = os.geteuid()
+                bridge_observation["environment"] = dict(os.environ)
+                return 130
+
+            process = FakeHelperProcess()
+            owner_environment = {
+                "TERM": "xterm-256color",
+                "XDG_RUNTIME_DIR": str(runtime),
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_SESSION_TYPE": "wayland",
+                "OWNER_CONTEXT_MARKER": "preserved",
+            }
+            with (mock.patch.dict(acceptance.os.environ, owner_environment, clear=True),
+                  mock.patch.object(acceptance, "PROFILE_AUTH_RUNTIME_ROOT", runtime_root),
+                  mock.patch.object(acceptance, "clean_env", side_effect=clean_env),
+                  mock.patch.object(acceptance, "load_profile_auth_bridge",
+                                    return_value=SimpleNamespace(main=bridge_main)) as load_bridge,
+                  mock.patch.object(acceptance, "check_private_runtime_chain"),
+                  mock.patch.object(acceptance, "check_private_directory"),
+                  mock.patch.object(acceptance.subprocess, "Popen", return_value=process) as popen):
+                self.assertEqual(acceptance.owner_profile("auth", "dev"), 130)
+
+            self.assertEqual(clean_calls, [True])
+            self.assertEqual(popen.call_args.args[0], [
+                acceptance.SUDO, "-n", str(acceptance.PROFILE_CONTROL_ENTRY),
+                "interactive", "auth", "dev"])
+            self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+            self.assertEqual(popen.call_args.kwargs["stdout"], subprocess.PIPE)
+            self.assertNotIn("XDG_RUNTIME_DIR", popen.call_args.kwargs["env"])
+            self.assertEqual(marker, {"payload": b"\x01", "flushed": True,
+                                      "closed": True, "waited": True})
+            load_bridge.assert_called_once_with(handoff["assets"])
+            self.assertEqual(bridge_observation["uid"], uid)
+            self.assertEqual(bridge_observation["euid"], uid)
+            self.assertEqual(bridge_observation["environment"]["XDG_RUNTIME_DIR"], str(runtime))
+            self.assertEqual(bridge_observation["environment"]["WAYLAND_DISPLAY"], "wayland-0")
+            self.assertEqual(bridge_observation["environment"]["XDG_CURRENT_DESKTOP"], "KDE")
+            self.assertEqual(bridge_observation["environment"]["OWNER_CONTEXT_MARKER"], "preserved")
+            self.assertEqual(bridge_observation["environment"], owner_environment)
+            argv = bridge_observation["argv"]
+            self.assertEqual(argv[argv.index("--ssh-port") + 1], "23456")
+            self.assertEqual(argv[argv.index("--identity-file") + 1],
+                             str(run_dir / "identity_file"))
+            self.assertEqual(argv[argv.index("--known-hosts") + 1],
+                             str(run_dir / "known_hosts"))
+            self.assertIn("--persistent-parent", argv)
+
+    def test_profile_auth_bridge_load_requires_the_root_verified_asset_digest(self):
+        with tempfile.TemporaryDirectory(prefix="owner-auth-assets-") as temporary:
+            root = pathlib.Path(temporary)
+            bridge_path = root / "browser-auth-session.py"
+            callback_path = root / "callback-listener.py"
+            bridge_source = b"def main(argv):\n    return 0\n"
+            callback_source = b"CALLBACK_ASSET = True\n"
+            bridge_path.write_bytes(bridge_source)
+            callback_path.write_bytes(callback_source)
+            bridge_path.chmod(0o644)
+            callback_path.chmod(0o644)
+            identities = {
+                "browser-auth-session.py": {
+                    "size": len(bridge_source),
+                    "sha256": hashlib.sha256(bridge_source).hexdigest(),
+                },
+                "callback-listener.py": {
+                    "size": len(callback_source),
+                    "sha256": hashlib.sha256(callback_source).hexdigest(),
+                },
+            }
+            actual_fstat = os.fstat
+
+            def signed_fstat(fd):
+                observed = actual_fstat(fd)
+                return SimpleNamespace(
+                    st_mode=observed.st_mode, st_uid=0, st_gid=0,
+                    st_nlink=1, st_size=observed.st_size,
+                    st_dev=observed.st_dev, st_ino=observed.st_ino,
+                )
+
+            with (mock.patch.object(acceptance, "PROFILE_AUTH_BRIDGE_PATH", bridge_path),
+                  mock.patch.object(acceptance, "PROFILE_AUTH_CALLBACK_PATH", callback_path),
+                  mock.patch.object(acceptance, "check_directory_chain"),
+                  mock.patch.object(acceptance.os, "fstat", side_effect=signed_fstat)):
+                bridge = acceptance.load_profile_auth_bridge(identities)
+                self.assertEqual(bridge.main([]), 0)
+                tampered = dict(identities)
+                tampered["callback-listener.py"] = {
+                    **identities["callback-listener.py"], "sha256": "0" * 64}
+                with self.assertRaisesRegex(acceptance.GateError, "asset digest changed"):
+                    acceptance.load_profile_auth_bridge(tampered)
 
     def test_protected_sudoers_bytes_are_read_only_and_still_available_for_integrity_check(self):
         expected = b"%lm-vm-control ALL=(root) NOPASSWD: fixed-command\n"

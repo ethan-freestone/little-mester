@@ -289,8 +289,8 @@ PROFILE_MAPPING_ROOT = pathlib.Path("/etc/little-mester-vm/profiles")
 PROFILE_STATE_ROOT = pathlib.Path("/var/lib/little-mester-vm/profiles")
 PROFILE_RUNTIME_ROOT = pathlib.Path("/run/little-mester-vm-profiles")
 PROFILE_CONTROL_SUDOERS_BYTES = (
-    b"# Fixed owner protocol with a narrow validated desktop-session surface for browser auth.\n"
-    b"Defaults:%lm-vm-control env_keep += \"TERM XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XAUTHORITY\"\n"
+    b"# Fixed owner protocol preserves only the validated terminal type for SSH/TUI.\n"
+    b"Defaults:%lm-vm-control env_keep += \"TERM\"\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
     b"/usr/libexec/little-mester-vm/profile-control \"\"\n"
     b"%lm-vm-control ALL=(root) NOPASSWD: "
