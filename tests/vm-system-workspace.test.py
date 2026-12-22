@@ -846,6 +846,37 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
             finally:
                 os.close(fixture.lock_fd)
 
+    def test_persistent_empty_environment_refuses_notify_socket_predicate(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "environ").write_bytes(b"")
+                error, output = self._invoke(
+                    fixture, observation_wait=lambda deadline: False)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["stage"], "notify-socket")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_empty_environment_does_not_preempt_earlier_identity_predicates(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "environ").write_bytes(b"")
+                (fixture.proc / "status").write_text(
+                    "Uid:\t999 999 999 999\nGid:\t902 902 902 902\nGroups:\t\n",
+                    encoding="ascii")
+                error, output = self._invoke(
+                    fixture, observation_wait=lambda deadline: False)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["stage"], "uid")
+            finally:
+                os.close(fixture.lock_fd)
+
     def test_process_disappearance_during_observation_refuses_handoff(self):
         with tempfile.TemporaryDirectory() as raw:
             fixture = self._fixture(pathlib.Path(raw))
@@ -874,6 +905,19 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                     workspace.Refused, "MainPID acknowledgement timed out"):
                 workspace._notify_mainpid(123, "test.service", deadline=12.0)
         notify_socket.assert_not_called()
+
+    def test_deadline_crossing_during_notify_connect_blocks_mainpid_send(self):
+        notify_socket = mock.MagicMock()
+        notify_socket.__enter__.return_value = notify_socket
+        with (mock.patch.object(workspace.time, "monotonic", side_effect=(11.0, 12.0)),
+              mock.patch.dict(workspace.os.environ,
+                              {"NOTIFY_SOCKET": "/run/test-notify"}),
+              mock.patch.object(workspace.socket, "socket", return_value=notify_socket)):
+            with self.assertRaisesRegex(
+                    workspace.Refused, "MainPID acknowledgement timed out"):
+                workspace._notify_mainpid(123, "test.service", deadline=12.0)
+        notify_socket.connect.assert_called_once_with("/run/test-notify")
+        notify_socket.sendall.assert_not_called()
 
     def test_executable_identity_change_during_verification_refuses_handoff(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -79,7 +79,9 @@ characters and marked if truncated. This is the bounded detail needed to
 identify the exact normal-sized argument mismatch; it does not relax acceptance.
 Persistent raw-empty cmdline observations also refuse at the startup deadline
 and report an empty observed vector; transient empty reads are not logged as
-policy failures. A non-empty mismatch is refused immediately.
+policy failures. A non-empty mismatch is refused immediately. Persistent empty
+environment evidence fails the `notify-socket` predicate after earlier identity
+predicates have been evaluated in their existing order.
 For other stages, report the fixed stage and, only for a snapshot-read failure,
 its normalized errno. Keep the generic refusal and original journal intact. A
 stage identifies the observed failed check; it does not by itself establish

@@ -2653,6 +2653,8 @@ def _notify_mainpid(pid: int, unit: str, deadline: float) -> None:
         address = "\0" + address[1:]
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
         notify.connect(address)
+        if time.monotonic() >= deadline:
+            raise Refused("workspace systemd MainPID acknowledgement timed out")
         notify.sendall(f"MAINPID={pid}\nREADY=1".encode("ascii"))
     # Do not exit until PID 1 acknowledges the replacement MainPID. This is a
     # finite barrier against systemd processing our SIGCHLD before the notify
@@ -2829,7 +2831,6 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
             # are copied, so environ can briefly be empty after cmdline is valid.
             if _wait_native_adapter_observation(deadline):
                 continue
-            refuse("notify-socket")
 
         cgroup = snapshot("read-cgroup", lambda: (proc / "cgroup").read_bytes())
         uid_map = snapshot("read-uid-map", lambda: (proc / "uid_map").read_text().split())
