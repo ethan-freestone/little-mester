@@ -170,6 +170,15 @@ WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES = frozenset((
     "release", "release-eof", "release-record", "abort-pidfd-signal",
     "abort-reap", "pidfd-close", "unknown",
 ))
+WORKSPACE_DIAGNOSTIC_ADAPTER_STAGES = frozenset((
+    "read-cmdline", "read-status", "read-environment", "read-cgroup",
+    "read-uid-map", "read-gid-map", "read-setgroups", "read-user-namespace",
+    "read-executable", "read-lock-descriptors", "read-runtime-executable",
+    "read-parent-cgroup", "read-parent-lock-descriptors", "read-parent-user-namespace",
+    "argv", "uid", "gid", "supplementary-groups", "notify-socket",
+    "uid-map", "gid-map", "setgroups", "cgroup", "user-namespace",
+    "executable", "lock-descriptors", "unknown",
+))
 WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS = {
     "unshare-user-namespace": "unshare(CLONE_NEWUSER)",
     "unshare-pid-mount-namespaces": "unshare(CLONE_NEWNS|CLONE_NEWPID)",
@@ -245,6 +254,10 @@ def encode_workspace_diagnostic(kind: str, stage: str,
         operation = None
     elif kind == "pid1-handoff":
         if stage not in WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES:
+            stage = "unknown"
+        operation = None
+    elif kind == "adapter-verification":
+        if stage not in WORKSPACE_DIAGNOSTIC_ADAPTER_STAGES:
             stage = "unknown"
         operation = None
     elif kind == "bootstrap":
@@ -356,6 +369,10 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
         elif kind == "pid1-handoff":
             allowed, expected = WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES, {"version", "kind", "stage", "errno", "error"}
             operation = None
+        elif kind == "adapter-verification":
+            allowed = WORKSPACE_DIAGNOSTIC_ADAPTER_STAGES
+            expected = {"version", "kind", "stage", "errno", "error"}
+            operation = None
         elif kind == "bootstrap":
             allowed = frozenset(WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS)
             expected = {"version", "kind", "stage", "errno", "error", "syscall"}
@@ -446,7 +463,7 @@ def workspace_diagnostic_is_primary(record: dict[str, object]) -> bool:
     """Return whether an event is an initiating failure rather than cleanup."""
     kind = record.get("kind")
     stage = record.get("stage")
-    if kind in {"namespace-lookup", "bootstrap"}:
+    if kind in {"namespace-lookup", "bootstrap", "adapter-verification"}:
         return True
     return kind == "pid1-handoff" and stage not in WORKSPACE_DIAGNOSTIC_CLEANUP_STAGES
 # Filesystem types useful in bounded mount diagnostics. Anything else is
@@ -2618,6 +2635,16 @@ def _parent_map_identity_namespace_child(ready_fd: int, child_pid: int,
     _write_and_verify_namespace_maps(pathlib.Path("/proc") / str(child_pid), maps)
 
 
+def _report_native_adapter_verification_failure(stage: str,
+                                                error_number: int | None = None) -> None:
+    """Emit only the fixed first failed adapter check and an optional errno."""
+    try:
+        print(encode_workspace_diagnostic(
+            "adapter-verification", stage, error_number), file=sys.stderr, flush=True)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
                                    maps: WorkspaceIdentityMaps,
                                    lock_fds: tuple[int, ...]) -> None:
@@ -2627,37 +2654,69 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
     exact listener identity is proved at the stopped pre-release gate instead.
     """
     proc = PROC_ROOT / str(pid)
-    try:
-        argv = [os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg]
-        status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
-                      if ":" in line)
-        environment = (proc / "environ").read_bytes()
-        cgroup = (proc / "cgroup").read_bytes()
-        uid_map = (proc / "uid_map").read_text().split()
-        gid_map = (proc / "gid_map").read_text().split()
-        setgroups = (proc / "setgroups").read_text().strip()
-        user_namespace = os.stat(proc / "ns/user")
-        process_executable = os.stat(proc / "exe")
-        inherited_locks = [os.stat(proc / "fd" / str(fd)) for fd in lock_fds]
-        expected_executable = os.stat(RUNTIME_VIRTIOFSD)
-    except OSError as error:
-        raise Refused("native virtiofsd identity process is unavailable after exec") from error
-    current_cgroup = pathlib.Path("/proc/self/cgroup").read_bytes()
-    expected_locks = [os.fstat(fd) for fd in lock_fds]
-    if (argv != build_virtiofsd_argv()
-            or status.get("Uid", "").split() != [str(service.pw_uid)] * 4
-            or status.get("Gid", "").split() != [str(service.pw_gid)] * 4
-            or status.get("Groups", "").split()
-            or b"NOTIFY_SOCKET=" in environment
-            or uid_map != maps.uid_map.split() or gid_map != maps.gid_map.split()
-            or setgroups != "allow" or cgroup != current_cgroup
-            or user_namespace.st_ino == os.stat("/proc/self/ns/user").st_ino
-            or (process_executable.st_dev, process_executable.st_ino)
-            != (expected_executable.st_dev, expected_executable.st_ino)
-            or any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
-                   for actual, expected in zip(inherited_locks, expected_locks))):
+
+    def snapshot(stage: str, read: Callable[[], object]) -> object:
+        try:
+            return read()
+        except OSError as error:
+            _report_native_adapter_verification_failure(stage, error.errno)
+            raise Refused(
+                "native virtiofsd identity process is unavailable after exec") from error
+
+    def refuse(stage: str) -> None:
+        _report_native_adapter_verification_failure(stage)
         raise Refused(
             "native virtiofsd did not inherit the expected daemon identity, namespace, and lifecycle")
+
+    argv = snapshot("read-cmdline", lambda: [
+        os.fsdecode(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0") if arg])
+    status = snapshot("read-status", lambda: dict(
+        line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+        if ":" in line))
+    environment = snapshot("read-environment", lambda: (proc / "environ").read_bytes())
+    cgroup = snapshot("read-cgroup", lambda: (proc / "cgroup").read_bytes())
+    uid_map = snapshot("read-uid-map", lambda: (proc / "uid_map").read_text().split())
+    gid_map = snapshot("read-gid-map", lambda: (proc / "gid_map").read_text().split())
+    setgroups = snapshot("read-setgroups", lambda: (proc / "setgroups").read_text().strip())
+    user_namespace = snapshot("read-user-namespace", lambda: os.stat(proc / "ns/user"))
+    process_executable = snapshot("read-executable", lambda: os.stat(proc / "exe"))
+    inherited_locks = snapshot("read-lock-descriptors", lambda: [
+        os.stat(proc / "fd" / str(fd)) for fd in lock_fds])
+    expected_executable = snapshot(
+        "read-runtime-executable", lambda: os.stat(RUNTIME_VIRTIOFSD))
+    current_cgroup = snapshot(
+        "read-parent-cgroup", lambda: pathlib.Path("/proc/self/cgroup").read_bytes())
+    expected_locks = snapshot("read-parent-lock-descriptors", lambda: [
+        os.fstat(fd) for fd in lock_fds])
+
+    if argv != build_virtiofsd_argv():
+        refuse("argv")
+    if status.get("Uid", "").split() != [str(service.pw_uid)] * 4:
+        refuse("uid")
+    if status.get("Gid", "").split() != [str(service.pw_gid)] * 4:
+        refuse("gid")
+    if status.get("Groups", "").split():
+        refuse("supplementary-groups")
+    if b"NOTIFY_SOCKET=" in environment:
+        refuse("notify-socket")
+    if uid_map != maps.uid_map.split():
+        refuse("uid-map")
+    if gid_map != maps.gid_map.split():
+        refuse("gid-map")
+    if setgroups != "allow":
+        refuse("setgroups")
+    if cgroup != current_cgroup:
+        refuse("cgroup")
+    parent_user_namespace = snapshot(
+        "read-parent-user-namespace", lambda: os.stat("/proc/self/ns/user"))
+    if user_namespace.st_ino == parent_user_namespace.st_ino:
+        refuse("user-namespace")
+    if ((process_executable.st_dev, process_executable.st_ino)
+            != (expected_executable.st_dev, expected_executable.st_ino)):
+        refuse("executable")
+    if any((actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino)
+           for actual, expected in zip(inherited_locks, expected_locks)):
+        refuse("lock-descriptors")
 
 
 def _verify_native_adapter_listener(pid: int, *,

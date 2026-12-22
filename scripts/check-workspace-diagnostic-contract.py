@@ -13,6 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACT = pathlib.Path("lib/vm/system-vm-workspace.py")
 CI_PARSER = pathlib.Path("tests/ci-kvm-profile.py")
 PRODUCERS = frozenset((
+    "_report_native_adapter_verification_failure",
     "_report_workspace_bootstrap_failure",
 ))
 EMITTER_METHODS = frozenset(("write", "debug", "info", "warning", "error", "exception"))
@@ -252,6 +253,7 @@ def check_repository(root: pathlib.Path) -> list[str]:
     required_registries = {
         "WORKSPACE_DIAGNOSTIC_LOOKUP_STAGES",
         "WORKSPACE_DIAGNOSTIC_HANDOFF_STAGES",
+        "WORKSPACE_DIAGNOSTIC_ADAPTER_STAGES",
         "WORKSPACE_DIAGNOSTIC_BOOTSTRAP_OPERATIONS",
         "WORKSPACE_DIAGNOSTIC_ERRNO_MAX",
         "WORKSPACE_DIAGNOSTIC_JOURNAL_GREP",

@@ -1462,6 +1462,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                 self.WORKSPACE_UNIT, None))
 
     def test_workspace_journal_includes_scoped_sanitized_startup_messages(self):
+        adapter_verification = PROFILE.WORKSPACE_POLICY.encode_workspace_diagnostic(
+            "adapter-verification", "cgroup")
         records = [
             {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
              "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
@@ -1483,6 +1485,9 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
                          "predicate=root-identity state=mismatch errno_class=none "
                          "remaining_predicates_unchecked=21")},
             {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
+             "_SYSTEMD_INVOCATION_ID": self.INVOCATION_ID,
+             "MESSAGE": adapter_verification},
+            {"_SYSTEMD_UNIT": self.WORKSPACE_UNIT,
              "_SYSTEMD_INVOCATION_ID": "c" * 32,
              "MESSAGE": "ignore stale invocation message"},
             {"_SYSTEMD_UNIT": "foreign.service", "MESSAGE": "ignore foreign message"},
@@ -1499,6 +1504,8 @@ class EarlyProfileDiagnosticTests(unittest.TestCase):
         self.assertIn("Main process exited, code=exited, status=1", summary)
         self.assertIn("workspace readiness evidence role=worker predicate=root-identity "
                       "state=mismatch errno_class=none", summary)
+        self.assertIn("failure[1] kind=adapter-verification stage=cgroup "
+                      "errno=none (none)", summary)
         self.assertNotIn("secret-value", summary)
         self.assertNotIn("confidential-client", summary)
         self.assertNotIn("CONFIDENTIAL_CLIENT", summary)

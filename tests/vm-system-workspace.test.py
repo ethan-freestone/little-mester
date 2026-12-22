@@ -467,7 +467,7 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
             stat_call.assert_called_once_with(proc_fd)
 
     def test_production_native_start_writes_maps_then_exec_verifies_and_hands_off(self):
-        def run_bootstrap(refuse_listener: bool):
+        def run_bootstrap(refuse_listener: bool, refuse_process: bool = False):
             owner = SimpleNamespace(pw_name="owner", pw_gid=1000)
             service = SimpleNamespace(pw_uid=901, pw_gid=902)
             maps = workspace.WorkspaceIdentityMaps(
@@ -553,6 +553,10 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(workspace.os, "read", return_value=b""))
                 verify = stack.enter_context(
                     mock.patch.object(workspace, "_verify_native_adapter_process"))
+                if refuse_process:
+                    verify.side_effect = workspace.Refused(
+                        "native virtiofsd did not inherit the expected daemon identity, "
+                        "namespace, and lifecycle")
                 listener_check = stack.enter_context(mock.patch.object(
                     workspace, "_verify_native_adapter_listener", side_effect=verify_listener))
                 notify = stack.enter_context(mock.patch.object(workspace, "_notify_mainpid"))
@@ -563,8 +567,9 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                     socket_dir=pathlib.Path("/run/profile"), owner_uid=1000,
                     socket_uid=1000, socket_gid=400, service_name="lmw-test",
                     device=8, inode=19, lock_fds=(3,), unit="test.service")
-                if refuse_listener:
-                    with self.assertRaisesRegex(workspace.Refused, "listener identity mismatch"):
+                if refuse_listener or refuse_process:
+                    message = "listener identity mismatch" if refuse_listener else "did not inherit"
+                    with self.assertRaisesRegex(workspace.Refused, message):
                         invocation()
                 else:
                     invocation()
@@ -577,6 +582,11 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
                 verify.assert_not_called()
                 notify.assert_not_called()
                 abort.assert_called_once_with(123)
+            elif refuse_process:
+                self.assertEqual(events, ["listener-verified", "release"])
+                verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
+                notify.assert_not_called()
+                abort.assert_called_once_with(123)
             else:
                 self.assertEqual(events, ["listener-verified", "release"])
                 verify.assert_called_once_with(123, service=service, maps=maps, lock_fds=(3,))
@@ -587,6 +597,268 @@ class NativeVirtiofsAdapterTests(unittest.TestCase):
 
         run_bootstrap(refuse_listener=False)
         run_bootstrap(refuse_listener=True)
+        run_bootstrap(refuse_listener=False, refuse_process=True)
+
+
+class NativeAdapterProcessVerificationTests(unittest.TestCase):
+    @staticmethod
+    def _fixture(root: pathlib.Path):
+        proc_root = root / "proc"
+        pid = 123
+        proc = proc_root / str(pid)
+        proc.mkdir(parents=True)
+        expected_argv = workspace.build_virtiofsd_argv()
+        runtime_executable = root / "runtime-virtiofsd"
+        runtime_executable.write_bytes(b"signed-runtime-executable")
+        alternate_executable = root / "other-executable"
+        alternate_executable.write_bytes(b"other-executable")
+        (proc / "cmdline").write_bytes(
+            b"\0".join(value.encode() for value in expected_argv) + b"\0")
+        (proc / "status").write_text(
+            "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nGroups:\t\n",
+            encoding="ascii")
+        (proc / "environ").write_bytes(b"PATH=/usr/bin\0LANG=C\0LC_ALL=C\0")
+        (proc / "cgroup").write_bytes(pathlib.Path("/proc/self/cgroup").read_bytes())
+        (proc / "uid_map").write_text("0 901 1\n1000 1000 1\n", encoding="ascii")
+        (proc / "gid_map").write_text(
+            "0 902 1\n1000 1000 1\n1001 27 1\n", encoding="ascii")
+        (proc / "setgroups").write_text("allow\n", encoding="ascii")
+        namespace = proc / "ns"
+        namespace.mkdir()
+        (namespace / "user").touch()
+        (proc / "exe").symlink_to(runtime_executable)
+        lock_path = root / "approved-lock"
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd_dir = proc / "fd"
+        fd_dir.mkdir()
+        (fd_dir / str(lock_fd)).symlink_to(lock_path)
+        other_lock = root / "other-lock"
+        other_lock.touch()
+        return SimpleNamespace(
+            pid=pid, proc_root=proc_root, proc=proc,
+            runtime_executable=runtime_executable,
+            alternate_executable=alternate_executable,
+            lock_fd=lock_fd, lock_path=lock_path, other_lock=other_lock,
+            expected_argv=expected_argv,
+            service=SimpleNamespace(pw_uid=901, pw_gid=902),
+            maps=SimpleNamespace(
+                uid_map="0 901 1\n1000 1000 1\n",
+                gid_map="0 902 1\n1000 1000 1\n1001 27 1\n"))
+
+    def _invoke(self, fixture, *, failing_stage=None, read_error=None):
+        real_stat = os.stat
+        real_read_bytes = pathlib.Path.read_bytes
+        real_read_text = pathlib.Path.read_text
+        real_fstat = os.fstat
+
+        def patched_stat(path, *args, **kwargs):
+            if os.fspath(path) == "/proc/self/ns/user":
+                if failing_stage == "read-parent-user-namespace":
+                    raise OSError(errno.EACCES, "private namespace canary")
+                child_ns = real_stat(fixture.proc / "ns/user")
+                return SimpleNamespace(
+                    st_ino=child_ns.st_ino if failing_stage == "user-namespace" else -1)
+            return real_stat(path, *args, **kwargs)
+
+        def maybe_fail(path, method, real_method):
+            target = {
+                "read-cmdline": fixture.proc / "cmdline",
+                "read-status": fixture.proc / "status",
+                "read-environment": fixture.proc / "environ",
+                "read-cgroup": fixture.proc / "cgroup",
+                "read-uid-map": fixture.proc / "uid_map",
+                "read-gid-map": fixture.proc / "gid_map",
+                "read-setgroups": fixture.proc / "setgroups",
+                "read-parent-cgroup": pathlib.Path("/proc/self/cgroup"),
+            }.get(failing_stage)
+            if (read_error is not None and target is not None and path == target
+                    and method == read_error):
+                raise OSError(errno.EACCES, "private proc canary")
+            return real_method(path)
+
+        def patched_read_bytes(path):
+            return maybe_fail(path, "bytes", real_read_bytes)
+
+        def patched_read_text(path, *args, **kwargs):
+            return maybe_fail(path, "text", lambda item: real_read_text(
+                item, *args, **kwargs))
+
+        def patched_fstat(fd):
+            if failing_stage == "read-parent-lock-descriptors" and fd == fixture.lock_fd:
+                raise OSError(errno.EACCES, "private descriptor canary")
+            return real_fstat(fd)
+
+        output = io.StringIO()
+        with (contextlib.ExitStack() as stack,
+              contextlib.redirect_stderr(output)):
+            stack.enter_context(mock.patch.object(workspace, "PROC_ROOT", fixture.proc_root))
+            stack.enter_context(mock.patch.object(
+                workspace, "RUNTIME_VIRTIOFSD", fixture.runtime_executable))
+            stack.enter_context(mock.patch.object(workspace.os, "stat", side_effect=patched_stat))
+            stack.enter_context(mock.patch.object(
+                pathlib.Path, "read_bytes", autospec=True, side_effect=patched_read_bytes))
+            stack.enter_context(mock.patch.object(
+                pathlib.Path, "read_text", autospec=True, side_effect=patched_read_text))
+            stack.enter_context(mock.patch.object(workspace.os, "fstat", side_effect=patched_fstat))
+            try:
+                workspace._verify_native_adapter_process(
+                    fixture.pid, service=fixture.service, maps=fixture.maps,
+                    lock_fds=(fixture.lock_fd,))
+            except workspace.Refused as error:
+                return error, output.getvalue()
+        return None, output.getvalue()
+
+    def test_valid_native_adapter_process_still_passes_without_diagnostic(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                error, output = self._invoke(fixture)
+                self.assertIsNone(error)
+                self.assertEqual(output, "")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_each_native_adapter_predicate_reports_only_its_first_failure(self):
+        def mutate(stage, fixture):
+            proc = fixture.proc
+            if stage == "argv":
+                (proc / "cmdline").write_bytes(b"/other/virtiofsd\0")
+            elif stage == "uid":
+                (proc / "status").write_text(
+                    "Uid:\t999 999 999 999\nGid:\t902 902 902 902\nGroups:\t\n",
+                    encoding="ascii")
+            elif stage == "gid":
+                (proc / "status").write_text(
+                    "Uid:\t901 901 901 901\nGid:\t999 999 999 999\nGroups:\t\n",
+                    encoding="ascii")
+            elif stage == "supplementary-groups":
+                (proc / "status").write_text(
+                    "Uid:\t901 901 901 901\nGid:\t902 902 902 902\nGroups:\t27\n",
+                    encoding="ascii")
+            elif stage == "notify-socket":
+                (proc / "environ").write_bytes(b"NOTIFY_SOCKET=/private/notify-canary\0")
+            elif stage == "uid-map":
+                (proc / "uid_map").write_text("0 999 1\n", encoding="ascii")
+            elif stage == "gid-map":
+                (proc / "gid_map").write_text("0 999 1\n", encoding="ascii")
+            elif stage == "setgroups":
+                (proc / "setgroups").write_text("deny\n", encoding="ascii")
+            elif stage == "cgroup":
+                (proc / "cgroup").write_bytes(b"0::/system.slice/other.service\n")
+            elif stage == "user-namespace":
+                (proc / "ns/user").unlink()
+                (proc / "ns/user").symlink_to("/proc/self/ns/user")
+            elif stage == "executable":
+                (proc / "exe").unlink()
+                (proc / "exe").symlink_to(fixture.alternate_executable)
+            elif stage == "lock-descriptors":
+                fd_link = proc / "fd" / str(fixture.lock_fd)
+                fd_link.unlink()
+                fd_link.symlink_to(fixture.other_lock)
+
+        stages = (
+            "argv", "uid", "gid", "supplementary-groups", "notify-socket",
+            "uid-map", "gid-map", "setgroups", "cgroup", "user-namespace",
+            "executable", "lock-descriptors")
+        for expected in stages:
+            with self.subTest(stage=expected), tempfile.TemporaryDirectory() as raw:
+                fixture = self._fixture(pathlib.Path(raw))
+                try:
+                    mutate(expected, fixture)
+                    error, output = self._invoke(fixture, failing_stage=expected)
+                    self.assertIsNotNone(error)
+                    self.assertIn("did not inherit the expected daemon identity", str(error))
+                    records = workspace_diagnostics(output)
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual((records[0]["kind"], records[0]["stage"],
+                                      records[0]["errno"]),
+                                     ("adapter-verification", expected, None))
+                    self.assertNotIn("private/notify-canary", output)
+                    self.assertNotIn("private proc canary", output)
+                    self.assertNotIn("private descriptor canary", output)
+                    self.assertNotIn("/private/", output)
+                finally:
+                    os.close(fixture.lock_fd)
+
+    def test_multiple_native_adapter_failures_report_the_first_in_fixed_order(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"/wrong\0")
+                (fixture.proc / "status").write_text(
+                    "Uid:\t999 999 999 999\nGid:\t902 902 902 902\nGroups:\t\n",
+                    encoding="ascii")
+                error, output = self._invoke(fixture)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual([record["stage"] for record in records], ["argv"])
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_diagnostic_output_failure_does_not_allow_native_adapter_acceptance(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                (fixture.proc / "cmdline").write_bytes(b"/wrong\0")
+                with mock.patch("builtins.print", side_effect=OSError(errno.EIO, "canary")):
+                    error, output = self._invoke(fixture)
+                self.assertIsNotNone(error)
+                self.assertIn("did not inherit the expected daemon identity", str(error))
+                self.assertEqual(output, "")
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_each_native_adapter_snapshot_failure_reports_a_fixed_stage_and_errno(self):
+        read_failures = (
+            ("read-cmdline", "bytes", "cmdline"),
+            ("read-status", "text", "status"),
+            ("read-environment", "bytes", "environ"),
+            ("read-cgroup", "bytes", "cgroup"),
+            ("read-uid-map", "text", "uid_map"),
+            ("read-gid-map", "text", "gid_map"),
+            ("read-setgroups", "text", "setgroups"),
+            ("read-user-namespace", None, "ns/user"),
+            ("read-executable", None, "exe"),
+            ("read-lock-descriptors", None, "fd"),
+            ("read-runtime-executable", None, "runtime"),
+            ("read-parent-cgroup", "bytes", "parent-cgroup"),
+            ("read-parent-lock-descriptors", None, "parent-lock"),
+            ("read-parent-user-namespace", None, "parent-user-namespace"),
+        )
+        for expected, method, target in read_failures:
+            with self.subTest(stage=expected), tempfile.TemporaryDirectory() as raw:
+                fixture = self._fixture(pathlib.Path(raw))
+                try:
+                    if (method is None and target in {
+                            "cmdline", "status", "environ", "cgroup", "uid_map",
+                            "gid_map", "setgroups", "ns/user", "exe", "fd"}):
+                        path = fixture.proc / target
+                        if target == "fd":
+                            path = path / str(fixture.lock_fd)
+                        path.unlink()
+                    elif target == "runtime":
+                        (fixture.proc / "exe").unlink()
+                        (fixture.proc / "exe").symlink_to(fixture.alternate_executable)
+                        fixture.runtime_executable.unlink()
+                    error, output = self._invoke(
+                        fixture, failing_stage=expected, read_error=method)
+                    self.assertIsNotNone(error)
+                    records = workspace_diagnostics(output)
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual((records[0]["kind"], records[0]["stage"],
+                                      records[0]["errno"]),
+                                     ("adapter-verification", expected, errno.EACCES
+                                      if method is not None or expected.startswith("read-parent-")
+                                      else errno.ENOENT))
+                    self.assertEqual(records[0]["error"],
+                                     "EACCES" if records[0]["errno"] == errno.EACCES else "ENOENT")
+                    self.assertNotIn("private proc canary", output)
+                    self.assertNotIn("private namespace canary", output)
+                    self.assertNotIn("private descriptor canary", output)
+                    self.assertNotIn(str(fixture.pid), output)
+                    self.assertNotIn(str(fixture.proc), output)
+                finally:
+                    os.close(fixture.lock_fd)
 
 
 class WorkspaceUnitGroupPolicyTests(unittest.TestCase):
@@ -1862,6 +2134,21 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
                     workspace.BOOTSTRAP_DIAGNOSTIC_LIMIT - len(state_prefix)
                     - len(state_suffix) + 1)})
 
+        adapter = workspace.encode_workspace_diagnostic(
+            "adapter-verification", "uid-map")
+        self.assertEqual(workspace.decode_workspace_diagnostic(adapter), ({
+            "kind": "adapter-verification", "stage": "uid-map",
+            "errno": None, "error": "none",
+        }, True))
+        self.assertTrue(workspace.workspace_diagnostic_is_primary(
+            {"kind": "adapter-verification", "stage": "uid-map"}))
+        unavailable = workspace.encode_workspace_diagnostic(
+            "adapter-verification", "read-status", errno.EACCES)
+        decoded, recognized = workspace.decode_workspace_diagnostic(unavailable)
+        self.assertTrue(recognized)
+        self.assertEqual((decoded["stage"], decoded["errno"], decoded["error"]),
+                         ("read-status", errno.EACCES, "EACCES"))
+
         for raw in (
                 {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION, "kind": "bootstrap",
                  "stage": "unshare-user-namespace", "errno": errno.EPERM,
@@ -1873,6 +2160,12 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
                 {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION, "kind": "bootstrap",
                  "stage": "mount-readonly-procfs", "errno": errno.EPERM,
                  "error": "EPERM", "syscall": "mount", "extra": True},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "private-path",
+                 "errno": None, "error": "none"},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "uid-map",
+                 "errno": errno.EPERM, "error": "EPERM", "extra": "sensitive"},
         ):
             message = workspace.WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
                 raw, separators=(",", ":"), ensure_ascii=True)
