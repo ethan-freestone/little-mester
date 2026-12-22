@@ -4278,7 +4278,7 @@ def _read_profile_auth_artifact(path: pathlib.Path, *, uid: int, gid: int, mode:
 
 
 def _profile_browser_auth_cleanup_proved(
-        run_fd: int, *, owner_uid: int, owner_gid: int) -> bool:
+        run_fd: int, *, owner_uid: int, owner_gids: set[int]) -> bool:
     """Accept only the signed bridge's complete, private shutdown proof."""
     try:
         fd = os.open("proof_file", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -4288,7 +4288,7 @@ def _profile_browser_auth_cleanup_proved(
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
-                or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_gid not in owner_gids or stat.S_IMODE(info.st_mode) != 0o600
                 or info.st_nlink != 1 or info.st_size > 4096):
             return False
         payload = bytearray()
@@ -4325,6 +4325,20 @@ def _profile_browser_auth_cleanup_proved(
     return False
 
 
+def _profile_browser_auth_owner_gids(owner: pwd.struct_passwd) -> set[int]:
+    """Accept private bridge artifacts under the account or invoking sudo GID."""
+    gids = {owner.pw_gid}
+    raw_gid = os.environ.get("SUDO_GID", "")
+    if raw_gid:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})", raw_gid):
+            raise Refused("profile browser-auth invoking group is malformed")
+        gid = int(raw_gid)
+        if gid >= 2**32 - 1:
+            raise Refused("profile browser-auth invoking group is out of range")
+        gids.add(gid)
+    return gids
+
+
 def _profile_browser_auth(mapping: dict, instance) -> int:
     """Stage pinned SSH material, then lease the profile while the owner runs auth.
 
@@ -4334,6 +4348,7 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
     """
     owner_uid = mapping["owner_uid"]
     owner = pwd.getpwuid(owner_uid)
+    owner_gids = _profile_browser_auth_owner_gids(owner)
     runtime = PROFILE_USER_RUNTIME_ROOT / str(owner_uid)
     _check_protected_ancestry(runtime.parent)
     runtime_info = _safe_root_dir(runtime, uid=owner_uid, gid=owner.pw_gid, mode=0o700)
@@ -4462,7 +4477,7 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
         if run_fd is not None:
             if bridge_invoked:
                 cleanup_proved = _profile_browser_auth_cleanup_proved(
-                    run_fd, owner_uid=owner_uid, owner_gid=owner.pw_gid)
+                    run_fd, owner_uid=owner_uid, owner_gids=owner_gids)
                 if cleanup_proved and control_fd is not None:
                     try:
                         cleanup_proved = not os.listdir(control_fd)
@@ -4496,7 +4511,7 @@ def _profile_browser_auth(mapping: dict, instance) -> int:
                             cleanup_proved = False
                             break
                         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
-                                or info.st_gid != owner.pw_gid
+                                or info.st_gid not in owner_gids
                                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                             cleanup_error = Refused(
                                 "profile browser-auth temporary artifact is unsafe; preserving it")

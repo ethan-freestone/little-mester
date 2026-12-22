@@ -236,7 +236,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
         self.assertEqual(options["env"]["TERM"], "xterm-256color")
         self.assertNotIn("SUDO_UID", options["env"])
 
-    def test_profile_auth_runs_shared_bridge_as_owner_while_fixed_helper_holds_lease(self):
+    def test_profile_auth_runs_as_owner_with_changed_gid_while_helper_holds_lease(self):
         uid = os.getuid()
         with tempfile.TemporaryDirectory(prefix="owner-profile-auth-") as temporary:
             runtime_root = pathlib.Path(temporary)
@@ -296,6 +296,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 return 130
 
             process = FakeHelperProcess()
+            account_gid = os.stat(run_dir).st_gid
             owner_environment = {
                 "TERM": "xterm-256color",
                 "XDG_RUNTIME_DIR": str(runtime),
@@ -307,6 +308,9 @@ class OwnerAcceptanceTests(unittest.TestCase):
             }
             with (mock.patch.dict(acceptance.os.environ, owner_environment, clear=True),
                   mock.patch.object(acceptance, "PROFILE_AUTH_RUNTIME_ROOT", runtime_root),
+                  mock.patch.object(acceptance.pwd, "getpwuid",
+                                    return_value=SimpleNamespace(pw_gid=account_gid)),
+                  mock.patch.object(acceptance.os, "getgid", return_value=account_gid + 1),
                   mock.patch.object(acceptance, "clean_env", side_effect=clean_env),
                   mock.patch.object(acceptance, "load_profile_auth_bridge",
                                     return_value=SimpleNamespace(main=bridge_main)) as load_bridge,

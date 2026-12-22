@@ -4086,6 +4086,44 @@ server.close()
             control_dirs = list(runtime.glob("lmv3-a-*"))
             self.assertEqual(len(control_dirs), 1)
 
+    def test_profile_auth_cleanup_accepts_the_invoking_group_for_owner_artifacts(self):
+        owner = pwd.getpwuid(os.getuid())
+        invoking_gid = owner.pw_gid + 1
+        with tempfile.TemporaryDirectory(prefix="profile-auth-gid-") as temporary:
+            run_dir = pathlib.Path(temporary)
+            proof = {
+                "version": 1,
+                "ssh_stopped": True,
+                "control_socket_absent": True,
+                "listener_verified_closed": True,
+                "cleanup_complete": True,
+            }
+            (run_dir / "proof_file").write_text(
+                json.dumps(proof) + "\n", encoding="utf-8")
+            (run_dir / "proof_file").chmod(0o600)
+            run_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                actual_fstat = os.fstat
+
+                def invoking_group_fstat(fd):
+                    info = actual_fstat(fd)
+                    return SimpleNamespace(
+                        st_mode=info.st_mode, st_uid=info.st_uid, st_gid=invoking_gid,
+                        st_nlink=info.st_nlink, st_size=info.st_size)
+
+                with mock.patch.object(CONTROL.os, "fstat", side_effect=invoking_group_fstat):
+                    self.assertFalse(CONTROL._profile_browser_auth_cleanup_proved(
+                        run_fd, owner_uid=owner.pw_uid, owner_gids={owner.pw_gid}))
+                    self.assertTrue(CONTROL._profile_browser_auth_cleanup_proved(
+                        run_fd, owner_uid=owner.pw_uid,
+                        owner_gids={owner.pw_gid, invoking_gid}))
+            finally:
+                os.close(run_fd)
+
+        with mock.patch.dict(CONTROL.os.environ, {"SUDO_GID": str(invoking_gid)}, clear=True):
+            self.assertEqual(CONTROL._profile_browser_auth_owner_gids(owner),
+                             {owner.pw_gid, invoking_gid})
+
     def test_profile_auth_route_requires_active_vm_and_holds_selected_runtime_lease(self):
         owner = pwd.getpwuid(os.getuid())
         prefix = "little-mester-vm-profile-0123456789ab"

@@ -348,6 +348,7 @@ def owner_profile_browser_auth(name: str) -> int:
     owner_uid = os.getuid()
     if owner_uid <= 0 or os.geteuid() != owner_uid:
         raise GateError("BLOCKED", "profile browser authentication requires the ordinary host owner")
+    owner_gid = pwd.getpwuid(owner_uid).pw_gid
 
     helper_environment = clean_env()
 
@@ -396,7 +397,7 @@ def owner_profile_browser_auth(name: str) -> int:
             for directory in (run_dir, control_dir):
                 check_private_directory(directory, owner_uid)
                 info = os.lstat(directory)
-                if info.st_gid != os.getgid():
+                if info.st_gid != owner_gid:
                     raise GateError("BLOCKED", "profile auth private directory group changed")
             for file_name in ("identity_file", "known_hosts"):
                 path = run_dir / file_name
@@ -405,7 +406,7 @@ def owner_profile_browser_auth(name: str) -> int:
                 except OSError as error:
                     raise GateError("BLOCKED", "profile auth credential staging is unavailable") from error
                 if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                        or info.st_uid != owner_uid or info.st_gid != os.getgid()
+                        or info.st_uid != owner_uid or info.st_gid != owner_gid
                         or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                         or not 1 <= info.st_size <= 65536):
                     raise GateError("BLOCKED", "profile auth credential staging is unsafe")
