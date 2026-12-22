@@ -8,8 +8,12 @@ namespace, identity, cgroup, executable, or descriptor policy speculatively.
 
 The checks protect separate invariants:
 
-- `argv` and `executable` pin the daemon invocation and binary to the reviewed,
-  signed runtime.
+- `build_virtiofsd_argv()` supplies the reviewed daemon arguments directly to
+  `os.execve()`; `executable` pins the resulting process to the binary in the
+  signed runtime. The `argv` verifier and readiness scan observe Linux's
+  `/proc/PID/cmdline` representation, which is not itself an immutable exec
+  record. Keep exact argument enforcement until a concrete observed difference
+  establishes whether the representation or the invocation is at fault.
 - `uid`, `gid`, `supplementary-groups`, `uid-map`, `gid-map`, and `setgroups`
   enforce the mapped service identity without inherited group access.
 - `user-namespace` proves the daemon is in the intended user namespace.
@@ -18,6 +22,13 @@ The checks protect separate invariants:
 - `cgroup` keeps the child in the bootstrap service's lifecycle boundary.
 - `lock-descriptors` preserves the approved lifecycle and runtime-update locks
   across exec.
+
+The adapter passes the builder's list directly to `os.execve()`. Its
+close-on-exec pipe reports successful exec before `_verify_native_adapter_process()`
+checks that same child PID and before systemd MainPID notification. Upstream
+virtiofsd 1.15.0 later forks in its namespace sandbox, but that happens after
+this exec and does not by itself explain a mismatch in the checked parent PID's
+argv. No local reproduction has established the owner's differing token yet.
 
 ## One-profile reproduction
 
@@ -54,8 +65,20 @@ sudo /usr/bin/journalctl --boot 0 --unit "$WORKSPACE_UNIT" --no-pager \
   --output=cat --grep='^workspace_diagnostic_v1 ' -n 32
 ```
 
-Report the `adapter-verification` record's fixed `stage` and, only for a
-snapshot-read failure, its normalized errno. Keep the generic refusal and the
-original journal intact. A stage identifies the observed failed check; it does
-not by itself establish causality or authorize relaxing that check. Do not
-repeat starts merely to obtain more output.
+For `stage="argv"`, the record now includes `argv_difference`: the first
+differing argument index, the expected and observed token (or `null` when that
+vector ended), and both vector lengths. The observed token is capped at 128
+characters and marked if truncated. This is the bounded detail needed to
+identify the exact normal-sized argument mismatch; it does not relax acceptance.
+For other stages, report the fixed stage and, only for a snapshot-read failure,
+its normalized errno. Keep the generic refusal and original journal intact. A
+stage identifies the observed failed check; it does not by itself establish
+causality or authorize relaxing that check. Do not repeat starts merely to
+obtain more output.
+
+The arguments are all intentional policy: the inherited listener FD and
+`/workspace` root select the endpoint/export, `--sandbox namespace` retains
+upstream isolation, and the remaining flags pin submount visibility, inode
+handle behavior, and uncached I/O. Do not accept a mismatch wholesale or
+special-case a kernel. If the reported token is truncated, retain the process
+refusal and provide the bounded record; do not retry the start to collect more.

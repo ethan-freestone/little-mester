@@ -158,6 +158,7 @@ WORKSPACE_DIAGNOSTIC_VERSION = 1
 WORKSPACE_DIAGNOSTIC_MAX_BYTES = 8192
 WORKSPACE_DIAGNOSTIC_ERRNO_MAX = 4095
 WORKSPACE_DIAGNOSTIC_ERRNO_NAMES = frozenset(errno.errorcode.values())
+WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX = 128
 WORKSPACE_DIAGNOSTIC_ERROR_TOKENS = frozenset((
     "unavailable", "UNAVAILABLE", "invalid", "OVERSIZED",
     *WORKSPACE_DIAGNOSTIC_ERRNO_NAMES,
@@ -240,9 +241,51 @@ def normalize_workspace_diagnostic_errno(value: object) -> tuple[int | None, str
     return value, errno.errorcode.get(value, "UNKNOWN")
 
 
+def _normalize_workspace_argv_difference(value: object) -> dict[str, object] | None:
+    """Validate the bounded first-token difference from an argv refusal."""
+    fields = {
+        "index", "expected_count", "observed_count", "expected", "observed",
+        "observed_truncated",
+    }
+    if type(value) is not dict or set(value) != fields:
+        return None
+    index = value.get("index")
+    expected_count = value.get("expected_count")
+    observed_count = value.get("observed_count")
+    expected = value.get("expected")
+    observed = value.get("observed")
+    observed_truncated = value.get("observed_truncated")
+    if (type(index) is not int or type(expected_count) is not int
+            or type(observed_count) is not int or type(observed_truncated) is not bool
+            or not 0 <= expected_count <= 2**31 - 1
+            or not 0 <= observed_count <= 2**31 - 1
+            or not 0 <= index <= min(expected_count, observed_count)
+            or index >= max(expected_count, observed_count, 1)):
+        return None
+    if ((expected is not None and (type(expected) is not str
+                                   or len(expected) > WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX))
+            or (observed is not None and (type(observed) is not str
+                                          or len(observed) > WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX))
+            or (expected is None) != (index >= expected_count)
+            or (observed is None) != (index >= observed_count)
+            or expected == observed
+            or (observed_truncated and (
+                observed is None or len(observed) != WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX))):
+        return None
+    return {
+        "index": index,
+        "expected_count": expected_count,
+        "observed_count": observed_count,
+        "expected": expected,
+        "observed": observed,
+        "observed_truncated": observed_truncated,
+    }
+
+
 def encode_workspace_diagnostic(kind: str, stage: str,
                                 error_number: object = None, *,
-                                child_state: dict | None = None) -> str:
+                                child_state: dict | None = None,
+                                argv_difference: dict | None = None) -> str:
     """Encode only registered, bounded, non-sensitive workspace failure facts."""
     if type(kind) is not str:
         kind = ""
@@ -291,6 +334,13 @@ def encode_workspace_diagnostic(kind: str, stage: str,
         if len(state_bytes) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
             raise ValueError("workspace child state exceeds its fixed bound")
         record["child_state"] = child_state
+    if argv_difference is not None:
+        if kind != "adapter-verification" or stage != "argv":
+            raise ValueError("argv difference is not valid for this workspace diagnostic")
+        normalized_difference = _normalize_workspace_argv_difference(argv_difference)
+        if normalized_difference is None:
+            raise ValueError("workspace argv difference is malformed")
+        record["argv_difference"] = normalized_difference
     message = WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
         record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     if len(message.encode("ascii")) > WORKSPACE_DIAGNOSTIC_MAX_BYTES:
@@ -381,11 +431,16 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
             return None, True
         fields = _workspace_diagnostic_errno_fields(value.get("errno"), value.get("error"))
         has_child_state = "child_state" in value
+        has_argv_difference = "argv_difference" in value
         expected_keys = expected
         if has_child_state:
             if kind != "bootstrap" or stage != "mount-readonly-procfs":
                 return None, True
             expected_keys = expected | {"child_state"}
+        if has_argv_difference:
+            if kind != "adapter-verification" or stage != "argv":
+                return None, True
+            expected_keys = expected_keys | {"argv_difference"}
         if (set(value) != expected_keys or stage not in allowed or fields is None
                 or (operation is not None and value.get("syscall") != operation)):
             return None, True
@@ -402,6 +457,12 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
                 return None, True
             if len(child_state_bytes) > BOOTSTRAP_DIAGNOSTIC_LIMIT:
                 return None, True
+        argv_difference = None
+        if has_argv_difference:
+            argv_difference = _normalize_workspace_argv_difference(
+                value.get("argv_difference"))
+            if argv_difference is None:
+                return None, True
         result: dict[str, object] = {
             "kind": kind, "stage": stage, "errno": fields[0], "error": fields[1],
         }
@@ -409,6 +470,8 @@ def decode_workspace_diagnostic(message: object) -> tuple[dict[str, object] | No
             result["syscall"] = operation
         if has_child_state:
             result["child_state"] = _workspace_diagnostic_without_nspid(child_state)
+        if has_argv_difference:
+            result["argv_difference"] = argv_difference
         return result, True
 
     lookup = WORKSPACE_DIAGNOSTIC_LEGACY_LOOKUP_RE.fullmatch(message)
@@ -2635,12 +2698,37 @@ def _parent_map_identity_namespace_child(ready_fd: int, child_pid: int,
     _write_and_verify_namespace_maps(pathlib.Path("/proc") / str(child_pid), maps)
 
 
-def _report_native_adapter_verification_failure(stage: str,
-                                                error_number: int | None = None) -> None:
-    """Emit only the fixed first failed adapter check and an optional errno."""
+def _native_adapter_argv_difference(expected: list[str],
+                                    observed: list[str]) -> dict[str, object]:
+    """Return only the first differing argument, with a fixed token bound."""
+    for index in range(max(len(expected), len(observed))):
+        expected_token = expected[index] if index < len(expected) else None
+        observed_token = observed[index] if index < len(observed) else None
+        if expected_token == observed_token:
+            continue
+        truncated = (observed_token is not None
+                     and len(observed_token) > WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX)
+        if truncated:
+            observed_token = observed_token[:WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX]
+        return {
+            "index": index,
+            "expected_count": len(expected),
+            "observed_count": len(observed),
+            "expected": expected_token,
+            "observed": observed_token,
+            "observed_truncated": truncated,
+        }
+    raise ValueError("argv difference requested for equal vectors")
+
+
+def _report_native_adapter_verification_failure(
+        stage: str, error_number: int | None = None, *,
+        argv_difference: dict | None = None) -> None:
+    """Emit the fixed first failed adapter check and optional bounded argv detail."""
     try:
         print(encode_workspace_diagnostic(
-            "adapter-verification", stage, error_number), file=sys.stderr, flush=True)
+            "adapter-verification", stage, error_number,
+            argv_difference=argv_difference), file=sys.stderr, flush=True)
     except (OSError, TypeError, ValueError):
         pass
 
@@ -2663,8 +2751,8 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
             raise Refused(
                 "native virtiofsd identity process is unavailable after exec") from error
 
-    def refuse(stage: str) -> None:
-        _report_native_adapter_verification_failure(stage)
+    def refuse(stage: str, *, argv_difference: dict | None = None) -> None:
+        _report_native_adapter_verification_failure(stage, argv_difference=argv_difference)
         raise Refused(
             "native virtiofsd did not inherit the expected daemon identity, namespace, and lifecycle")
 
@@ -2689,8 +2777,9 @@ def _verify_native_adapter_process(pid: int, *, service: pwd.struct_passwd,
     expected_locks = snapshot("read-parent-lock-descriptors", lambda: [
         os.fstat(fd) for fd in lock_fds])
 
-    if argv != build_virtiofsd_argv():
-        refuse("argv")
+    expected_argv = build_virtiofsd_argv()
+    if argv != expected_argv:
+        refuse("argv", argv_difference=_native_adapter_argv_difference(expected_argv, argv))
     if status.get("Uid", "").split() != [str(service.pw_uid)] * 4:
         refuse("uid")
     if status.get("Gid", "").split() != [str(service.pw_gid)] * 4:

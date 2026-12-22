@@ -780,6 +780,51 @@ class NativeAdapterProcessVerificationTests(unittest.TestCase):
                 finally:
                     os.close(fixture.lock_fd)
 
+    def test_argv_refusal_reports_only_the_bounded_first_argument_difference(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = self._fixture(pathlib.Path(raw))
+            try:
+                observed = list(fixture.expected_argv)
+                mismatch_index = observed.index("--cache=never")
+                observed[mismatch_index] = "--cache=always"
+                (fixture.proc / "cmdline").write_bytes(
+                    b"\0".join(value.encode() for value in observed) + b"\0")
+                error, output = self._invoke(fixture)
+                self.assertIsNotNone(error)
+                records = workspace_diagnostics(output)
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["stage"], "argv")
+                self.assertEqual(records[0]["argv_difference"], {
+                    "index": mismatch_index,
+                    "expected_count": len(fixture.expected_argv),
+                    "observed_count": len(observed),
+                    "expected": "--cache=never",
+                    "observed": "--cache=always",
+                    "observed_truncated": False,
+                })
+                self.assertIn("--cache=never", output)
+                self.assertIn("--cache=always", output)
+            finally:
+                os.close(fixture.lock_fd)
+
+    def test_argv_difference_reports_missing_extra_and_truncated_tokens(self):
+        expected = ["/usr/bin/virtiofsd", "--fd", "64"]
+        self.assertEqual(workspace._native_adapter_argv_difference(
+            expected, expected[:-1]), {
+                "index": 2, "expected_count": 3, "observed_count": 2,
+                "expected": "64", "observed": None, "observed_truncated": False,
+            })
+        self.assertEqual(workspace._native_adapter_argv_difference(
+            expected, expected + ["unexpected"]), {
+                "index": 3, "expected_count": 3, "observed_count": 4,
+                "expected": None, "observed": "unexpected", "observed_truncated": False,
+            })
+        long_token = "x" * (workspace.WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX + 12)
+        difference = workspace._native_adapter_argv_difference(expected, [long_token])
+        self.assertEqual(difference["observed"], long_token[:
+            workspace.WORKSPACE_DIAGNOSTIC_ARGV_TOKEN_MAX])
+        self.assertTrue(difference["observed_truncated"])
+
     def test_multiple_native_adapter_failures_report_the_first_in_fixed_order(self):
         with tempfile.TemporaryDirectory() as raw:
             fixture = self._fixture(pathlib.Path(raw))
@@ -2140,6 +2185,17 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
             "kind": "adapter-verification", "stage": "uid-map",
             "errno": None, "error": "none",
         }, True))
+        argv_difference = {
+            "index": 1, "expected_count": 3, "observed_count": 3,
+            "expected": "--fd", "observed": "--socket-path",
+            "observed_truncated": False,
+        }
+        argv_record = workspace.encode_workspace_diagnostic(
+            "adapter-verification", "argv", argv_difference=argv_difference)
+        self.assertEqual(workspace.decode_workspace_diagnostic(argv_record), ({
+            "kind": "adapter-verification", "stage": "argv",
+            "errno": None, "error": "none", "argv_difference": argv_difference,
+        }, True))
         self.assertTrue(workspace.workspace_diagnostic_is_primary(
             {"kind": "adapter-verification", "stage": "uid-map"}))
         unavailable = workspace.encode_workspace_diagnostic(
@@ -2166,6 +2222,25 @@ class WorkspaceBootstrapChildTests(unittest.TestCase):
                 {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
                  "kind": "adapter-verification", "stage": "uid-map",
                  "errno": errno.EPERM, "error": "EPERM", "extra": "sensitive"},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "argv",
+                 "errno": None, "error": "none",
+                 "argv_difference": {**argv_difference, "index": -1}},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "argv",
+                 "errno": None, "error": "none",
+                 "argv_difference": {**argv_difference, "index": 2,
+                                     "expected_count": 1, "observed_count": 3,
+                                     "expected": None, "observed": "extra"}},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "argv",
+                 "errno": None, "error": "none",
+                 "argv_difference": {**argv_difference, "observed": "x",
+                                     "observed_truncated": True}},
+                {"version": workspace.WORKSPACE_DIAGNOSTIC_VERSION,
+                 "kind": "adapter-verification", "stage": "uid-map",
+                 "errno": None, "error": "none",
+                 "argv_difference": argv_difference},
         ):
             message = workspace.WORKSPACE_DIAGNOSTIC_PREFIX + json.dumps(
                 raw, separators=(",", ":"), ensure_ascii=True)

@@ -7942,12 +7942,89 @@ def _same_instance_descriptor(left, right) -> bool:
                for field in left_fields)
 
 
-def _cleanup_stopped_profile_artifacts(instance) -> None:
-    """Remove only guarded per-profile artifacts after the fixed graph is stopped."""
-    _cleanup_proxy_port_file(instance)
-    _cleanup_workspace_socket(instance)
-    _cleanup_qmp_socket(instance)
-    _cleanup_metrics_socket(instance)
+def _stopped_profile_runtime_directory_absent(instance, path: pathlib.Path) -> bool:
+    """Prove one fixed volatile artifact directory is absent, without creating it."""
+    root = RUNTIME_ROOT
+    profile_root = root / instance.name
+    path = pathlib.Path(path)
+    fixed_runtime_dirs = {
+        pathlib.Path(instance.qmp_runtime),
+        pathlib.Path(instance.proxy_runtime),
+        pathlib.Path(instance.workspace_runtime),
+    }
+    if path not in fixed_runtime_dirs or path.parent != profile_root:
+        raise Refused("profile runtime artifact directory differs from its fixed path")
+
+    parent = root.parent
+    while True:
+        try:
+            parent_info = os.lstat(parent)
+        except OSError as error:
+            raise Refused("profile runtime path ancestry is unavailable") from error
+        if not stat.S_ISDIR(parent_info.st_mode) or stat.S_ISLNK(parent_info.st_mode):
+            raise Refused("profile runtime path ancestry is unsafe")
+        if parent == parent.parent:
+            break
+        parent = parent.parent
+
+    for directory, mode in ((root, 0o755), (profile_root, 0o711)):
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            return True
+        except OSError as error:
+            raise Refused("profile runtime directory cannot be inspected") from error
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != mode):
+            raise Refused("profile runtime directory has unsafe metadata")
+
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        raise Refused("profile runtime artifact directory cannot be inspected") from error
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise Refused("profile runtime artifact path is not a safe directory")
+
+    try:
+        if path == instance.qmp_runtime:
+            user = pwd.getpwnam(instance.vm_user)
+            identities = {(user.pw_uid, user.pw_gid, 0o700)}
+        elif path == instance.proxy_runtime:
+            user = pwd.getpwnam(instance.proxy_user)
+            identities = {(user.pw_uid, user.pw_gid, 0o700)}
+        else:
+            owner = pwd.getpwuid(instance.owner_uid)
+            control_gid = grp.getgrnam("lm-vm-control").gr_gid
+            identities = {(0, control_gid, 0o750),
+                          (owner.pw_uid, instance.vm_gid, 0o2710)}
+    except (KeyError, OSError) as error:
+        raise Refused("profile runtime directory identity is unavailable") from error
+    identity = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    if identity not in identities:
+        raise Refused("profile runtime artifact directory has unsafe metadata")
+    return False
+
+
+def _cleanup_stopped_profile_artifacts(instance, *, allow_missing_runtime: bool = False) -> None:
+    """Remove guarded artifacts after stop, optionally accepting reboot-time absence."""
+    if not allow_missing_runtime:
+        _cleanup_proxy_port_file(instance)
+        _cleanup_workspace_socket(instance)
+        _cleanup_qmp_socket(instance)
+        _cleanup_metrics_socket(instance)
+        return
+    if not _stopped_profile_runtime_directory_absent(instance, instance.proxy_runtime):
+        _cleanup_proxy_port_file(instance)
+    if (instance.workspace_path is not None
+            and not _stopped_profile_runtime_directory_absent(
+                instance, instance.workspace_runtime)):
+        _cleanup_workspace_socket(instance)
+    if not _stopped_profile_runtime_directory_absent(instance, instance.qmp_runtime):
+        _cleanup_qmp_socket(instance)
+        _cleanup_metrics_socket(instance)
 
 
 def _rollback_failed_profile_start(instance, mapping: dict, startup_error: BaseException,
@@ -8288,7 +8365,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
         with _best_effort_timed_stage(
                 timer, reporting.Stage.PROFILE_FINAL_CLEANUP
                 if reporting is not None else None):
-            _cleanup_stopped_profile_artifacts(instance)
+            _cleanup_stopped_profile_artifacts(instance, allow_missing_runtime=True)
         print(f"Named profile {name} is stopped; persistent state was retained.")
         return 0
     if operation == "exec":

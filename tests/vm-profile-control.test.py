@@ -3872,6 +3872,9 @@ server.close()
     def test_profile_down_uses_the_shared_full_dependency_stop_transaction(self):
         owner = pwd.getpwuid(os.getuid())
         instance = SimpleNamespace(
+            name="dev", proxy_runtime=pathlib.Path("/tmp/dev-proxy-runtime"),
+            qmp_runtime=pathlib.Path("/tmp/dev-vm-runtime"),
+            workspace_runtime=pathlib.Path("/tmp/dev-workspace-runtime"),
             vm_unit="little-mester-vm-profile-0123456789ab.service",
             proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
             workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
@@ -3895,7 +3898,9 @@ server.close()
               mock.patch.object(CONTROL, "_runtime_manifest",
                                 side_effect=AssertionError("down touched the runtime tree")),
               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
-                                side_effect=lambda _instance: events.append("stop") or 0) as stop,
+                                 side_effect=lambda _instance: events.append("stop") or 0) as stop,
+              mock.patch.object(CONTROL, "_stopped_profile_runtime_directory_absent",
+                                return_value=False),
               mock.patch.object(CONTROL, "_cleanup_proxy_port_file") as cleanup,
               mock.patch.object(CONTROL, "_cleanup_qmp_socket"),
               mock.patch.object(CONTROL, "_cleanup_metrics_socket",
@@ -3905,6 +3910,71 @@ server.close()
         stop.assert_called_once_with(instance)
         cleanup.assert_called_once_with(instance)
         self.assertLess(events.index("stop"), events.index("metrics-cleanup"))
+
+    def test_assigned_stopped_profile_down_is_idempotent_before_runtime_recreation(self):
+        owner = pwd.getpwuid(os.getuid())
+        name = "ariadne-test-3"
+        with tempfile.TemporaryDirectory(prefix="profile-down-after-reboot-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "run-profile-root"
+            profile_root = runtime_root / name
+            instance = SimpleNamespace(
+                name=name, owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                vm_user="not-created-vm-account", proxy_user="not-created-proxy-account",
+                vm_unit="little-mester-vm-profile-0123456789ab.service",
+                proxy_unit="little-mester-vm-profile-0123456789ab-proxy.service",
+                workspace_unit="little-mester-vm-profile-0123456789ab-workspace.service",
+                metrics_unit="little-mester-vm-profile-0123456789ab-metrics.service",
+                proxy_runtime=profile_root / "proxy",
+                proxy_port_file=profile_root / "proxy" / "port",
+                proxy_port=22324,
+                qmp_runtime=profile_root / "vm",
+                qmp_socket=profile_root / "vm" / "qmp.sock",
+                metrics_socket=profile_root / "vm" / "metrics.sock",
+                workspace_runtime=profile_root / "workspace",
+                workspace_socket=profile_root / "workspace" / "virtiofs.sock",
+                workspace_path=pathlib.Path("/srv/assigned-workspace"))
+            mapping = {"runtime": {"sha": "a" * 40},
+                       "workspace": {"path": "/srv/assigned-workspace"}}
+            stop = mock.Mock(return_value=0)
+            with (mock.patch.object(CONTROL, "RUNTIME_ROOT", runtime_root),
+                  mock.patch.object(CONTROL, "_require_owner"),
+                  mock.patch.object(CONTROL, "_take_profile_operation_lock",
+                                    side_effect=lambda _name: os.open(
+                                        os.devnull, os.O_RDONLY)),
+                  mock.patch.object(CONTROL, "_load_profile",
+                                    return_value=(None, mapping, instance)),
+                  mock.patch.object(CONTROL, "_stop_profile_systemd_units", stop),
+                  mock.patch.object(CONTROL, "_optional_stage_reporting", return_value=(None, None)),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(
+                    CONTROL._owner_operation("down", name, None, owner.pw_uid), 0)
+            stop.assert_called_once_with(instance)
+            self.assertFalse(runtime_root.exists())
+
+    def test_stopped_profile_runtime_absence_does_not_mask_unsafe_or_inaccessible_root(self):
+        owner = pwd.getpwuid(os.getuid())
+        name = "ariadne-test-3"
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-state-") as temporary:
+            runtime_root = pathlib.Path(temporary) / "run-profile-root"
+            profile_root = runtime_root / name
+            instance = SimpleNamespace(
+                name=name, owner_uid=owner.pw_uid, vm_gid=owner.pw_gid,
+                vm_user="not-created-vm-account", proxy_user="not-created-proxy-account",
+                qmp_runtime=profile_root / "vm", proxy_runtime=profile_root / "proxy",
+                workspace_runtime=profile_root / "workspace")
+            runtime_root.mkdir(mode=0o700)
+            with (mock.patch.object(CONTROL, "RUNTIME_ROOT", runtime_root),
+                  self.assertRaisesRegex(CONTROL.Refused, "unsafe metadata")):
+                CONTROL._stopped_profile_runtime_directory_absent(
+                    instance, instance.workspace_runtime)
+
+            runtime_root.rmdir()
+            with (mock.patch.object(CONTROL, "RUNTIME_ROOT", runtime_root),
+                  mock.patch.object(CONTROL.os, "lstat",
+                                    side_effect=PermissionError("permission canary")),
+                  self.assertRaisesRegex(CONTROL.Refused, "ancestry is unavailable")):
+                CONTROL._stopped_profile_runtime_directory_absent(
+                    instance, instance.workspace_runtime)
 
     def test_profile_down_preserves_metrics_evidence_when_full_stop_fails(self):
         owner = pwd.getpwuid(os.getuid())
@@ -3952,7 +4022,8 @@ server.close()
               mock.patch.object(CONTROL, "_stop_profile_systemd_units",
                                 side_effect=lambda _instance: events.append("stop") or 0),
               mock.patch.object(CONTROL, "_cleanup_stopped_profile_artifacts",
-                                side_effect=lambda _instance: events.append("cleanup")),
+                                 side_effect=lambda _instance, **_kwargs:
+                                 events.append("cleanup")),
               mock.patch.object(CONTROL, "_stage_reporting",
                                 side_effect=CONTROL.Refused("reporter unavailable")),
               mock.patch.object(CONTROL, "_stage_reporting_warning")):
