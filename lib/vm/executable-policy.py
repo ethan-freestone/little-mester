@@ -50,7 +50,6 @@ HOST_INSTALLATION_DEPENDENCIES = (
     "lib/vm/system-vm-metrics.py",
     "lib/vm/parent-metrics.py",
     "lib/vm/parent-metrics-collect.py",
-    "lib/vm/guest-opencode-preferences.py",
     "lib/vm/system-acceptance.py",
     "lib/vm/tui-acceptance.py",
     "lib/vm/host-dependencies.py",

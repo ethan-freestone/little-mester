@@ -1293,7 +1293,6 @@ class SystemdPolicyTests(unittest.TestCase):
             "systemd/little-mester-vm.service",
             "lib/vm/system-vm-workspace.py", "systemd/little-mester-vm-workspace.service",
             "systemd/little-mester-vm-metrics.service",
-            "lib/vm/guest-opencode-preferences.py",
             "lib/vm/system-vm-metrics.py", "lib/vm/parent-metrics.py",
             "lib/vm/parent-metrics-collect.py",
             "agent/opencode/plugins/host-metrics-tui/package.json",
@@ -1327,7 +1326,7 @@ class SystemdPolicyTests(unittest.TestCase):
         self.assertIn('"lib/vm/system-vm-workspace.py": ("/usr/lib/little-mester-vm/system-vm-workspace.py"', installer)
         self.assertIn('"lib/vm/system-vm-metrics.py":', installer)
         self.assertIn('"lib/vm/parent-metrics-collect.py":', installer)
-        self.assertIn('"lib/vm/guest-opencode-preferences.py":', installer)
+        self.assertNotIn('"lib/vm/guest-opencode-preferences.py":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/tui.tsx":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js":', installer)
         self.assertIn('"agent/opencode/plugins/host-metrics-tui/metrics-state.js":', installer)
@@ -2016,16 +2015,45 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             root = pathlib.Path(raw)
             shutil.copyfile(ROOT / "lab", root / "lab")
             (root / "lab").chmod(0o700)
+            git_environment = os.environ.copy()
+            for key in tuple(git_environment):
+                if key.startswith("GIT_"):
+                    git_environment.pop(key)
+            git_environment.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            })
+            subprocess.run(
+                ["/usr/bin/git", "init", "--quiet", "--template=/dev/null", str(root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, env=git_environment, check=True)
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(root),
+                 "-c", "user.name=vm-cli-test-fixture",
+                 "-c", "user.email=vm-cli-test-fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty",
+                 "-m", "VM CLI test fixture"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, env=git_environment, check=True)
+            fixture_sha = subprocess.check_output(
+                ["/usr/bin/git", "-C", str(root), "rev-parse", "HEAD"],
+                text=True, env=git_environment).strip()
+            run_arguments = list(arguments)
+            if "--sha" in run_arguments:
+                sha_index = run_arguments.index("--sha")
+                if sha_index + 1 >= len(run_arguments):
+                    self.fail("fixture invocation omitted a value after --sha")
+                run_arguments[sha_index + 1] = fixture_sha
             tools = root / "tools"
             tools.mkdir()
             capture = root / "calls.jsonl"
             stub = tools / "vm-owner-acceptance"
             shutil.copyfile(ROOT / "tests/fixtures/profile-owner-exec-cli.py", stub)
             stub.chmod(0o700)
-            environment = os.environ.copy()
+            environment = git_environment.copy()
             environment["CAPTURE_PATH"] = str(capture)
             result = subprocess.run(
-                [str(root / "lab"), *arguments], stdin=subprocess.DEVNULL,
+                [str(root / "lab"), *run_arguments], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
                 timeout=10, check=False)
             calls = ([json.loads(line) for line in capture.read_text().splitlines()]
@@ -2069,6 +2097,17 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                     ["--prepare-dependencies", "production"],
                     ["--profile-operation", "auth", "--profile-name", profile],
                 ])
+
+    def test_named_profile_update_uses_update_only_host_dependencies(self):
+        result, calls = self.invoke_lab(
+            ["vm", "--profile", "upgrade-test", "--sha", "fixture", "update"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertRegex(calls[1][5], r"^[0-9a-f]{40}$")
+        self.assertEqual(calls[0], ["--prepare-dependencies", "profile-update"])
+        self.assertEqual(calls[1][:7], [
+            "--profile-operation", "update", "--profile-name", "upgrade-test",
+            "--sha", calls[1][5], "--repo",
+        ])
 
     def test_public_exec_keeps_preflight_diagnostics_off_guest_stdout(self):
         for arguments in (
@@ -3675,9 +3714,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.js", files)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-state.js", files)
-        self.assertIn("/etc/opencode/opencode-model.json", files)
-        model_config = json.loads(files["/etc/opencode/opencode-model.json"]["content"])
-        self.assertEqual(model_config["model"], "{env:LM_OPENCODE_MODEL}")
+        self.assertNotIn("/etc/opencode/opencode-model.json", files)
         provision = files["/usr/local/sbin/mester-v3-provision"]["content"]
         self.assertIn("docker-ce-rootless-extras", provision)
         self.assertIn("dockerd-rootless-setuptool.sh install", provision)
@@ -3709,7 +3746,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertEqual(embedded_bootstrap["permissions"], "0755")
         self.assertIn("prepare-auth", files["/usr/local/bin/lm-opencode"]["content"])
         self.assertIn("cd /workspace", files["/usr/local/bin/lm-opencode"]["content"])
-        self.assertIn("lm-guest-opencode-preferences.py model", files["/usr/local/libexec/lm-opencode"]["content"])
+        self.assertIn("XDG_CONFIG_HOME=/home/mester/.config",
+                      files["/usr/local/libexec/lm-opencode"]["content"])
         self.assertIn("workspace /workspace virtiofs", provision)
         self.assertNotIn("/home/mester/workspace", provision)
         system_source = (ROOT / "lib/vm/system-vm.py").read_text()
@@ -4058,8 +4096,6 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             metrics_plugin_dir = installed / "host-metrics-tui"
             metrics_plugin_dir.mkdir()
             shutil.copyfile(ROOT / "lib/vm/guest-user-dirs.py", installed / "guest-user-dirs.py")
-            shutil.copyfile(ROOT / "lib/vm/guest-opencode-preferences.py",
-                            installed / "guest-opencode-preferences.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
             shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
                             installed / "cloud-init-status.py")

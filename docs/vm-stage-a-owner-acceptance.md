@@ -132,10 +132,14 @@ restart the currently running parent VM.
 
 ## Other Stage A implementation decisions
 
-- **Preferences:** retain immutable root-owned security configuration. Store a
-  mode-0600 user preference document with a strict allowlist (model and theme only). The protected launcher validates and composes it with
-  security policy; user config cannot add plugins, alter permissions, change networking,
-  enable project config, or replace protected settings.
+- **Preferences:** OpenCode owns ordinary CLI/TUI preferences in its native
+  profile-local `~/.config/opencode/cli.json`; do not add a Little Mester
+  settings command or a key allowlist. Keep the required integrations and
+  enforced server policy in root-managed launcher/config assets. The protected
+  launcher sets `XDG_CONFIG_HOME` to the guest user's persistent home and keeps
+  `OPENCODE_DISABLE_PROJECT_CONFIG=1`, so writable global preferences do not
+  enable workspace-controlled configuration. Each VM profile's guest disk
+  keeps its own config, credentials, sessions and state.
 - **OAuth:** preserve the bounded SSH/callback design and exact localhost callback
   allowlist. Add ordered host browser/portal handling, manual full-URL presentation, and
   Wayland/X11 clipboard fallback only after URL validation. Never place URLs, codes, or

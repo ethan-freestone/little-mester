@@ -29,7 +29,7 @@ SYSTEM_UNITS = (UNIT, PROXY_UNIT, WORKSPACE_UNIT, METRICS_UNIT)
 SYSTEM_RUNTIME_ASSETS = (
     "system-vm.py", "cloud-init-status.py", "guest-compatibility.py",
     "system-vm-workspace.py", "system-vm-metrics.py", "parent-metrics.py",
-    "parent-metrics-collect.py", "guest-opencode-preferences.py",
+    "parent-metrics-collect.py",
     "guest-bootstrap.py", "host-metrics-contract.py",
     "parent-qemu.py", "parent-provision.py",
     "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",

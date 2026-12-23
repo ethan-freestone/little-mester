@@ -665,12 +665,12 @@ plugin loading and must not be used to register plugins or keybinds.
 - https://opencode.ai/v2/docs/cli/config (every `cli.json` setting)
 - https://opencode.ai/v2/docs/build/plugins/migrate-v1 (what changed from v1)
 
-### J.2 Where config lives in the container
+### J.2 Where config lives in the legacy agent container
 
 - **Server config** (`opencode.json`: providers, models, permissions): baked to `/etc/opencode/opencode/opencode.json`, selected by `OPENCODE_CONFIG`. This works. Local models appear.
 - **CLI/TUI config** (`cli.json`, plugin list): supplied by the `OPENCODE_CLI_CONFIG_CONTENT` env var in the Dockerfile.
 - **Plugin files**: baked to `/etc/opencode/plugins/<plugin-name>/`.
-- **Never put OpenCode config or plugins under `/home/agent` or `~/.config/opencode`.** `/home/agent` is a tmpfs (see A.4), so anything copied there at build time is hidden at runtime. Observed when we tried it: local models disappeared. The tmpfs shadowing is the likely cause.
+- **For this legacy agent container only, do not bake OpenCode config or plugins under `/home/agent` or `~/.config/opencode`.** `/home/agent` is a tmpfs (see A.4), so anything copied there at build time is hidden at runtime. This container-specific rule does not apply to persistent VM profiles, where v2.2.5's native `cli.json` must be user-writable under the guest user's XDG config directory.
 - Check that `compose.yaml` does not override or unset `OPENCODE_CONFIG` or `OPENCODE_CLI_CONFIG_CONTENT`.
 
 Dockerfile:
@@ -1169,3 +1169,43 @@ standalone TUI through a pty and asserts Ctrl+D is inert, `yq` types with the di
 opens the dialog, Esc/N/Ctrl+C cancel without exiting, and q exits. It passed on OpenCode 2.1.4 in
 the agent container; the run is recorded on ticket #37. The image must be rebuilt/restarted for the
 baked `/etc/opencode` copy to replace any stale running copy.
+
+### J.11 Native settings in persistent VM profiles
+
+OpenCode v2.2.5 reads and writes CLI/TUI settings at
+`$XDG_CONFIG_HOME/opencode/cli.json`. The protected guest runner sets
+`XDG_CONFIG_HOME=/home/mester/.config`, so ordinary settings edited through
+`Ctrl+P` → **Open settings** persist on the guest disk, independently for each
+profile. OpenCode owns that file; no Little Mester settings command or
+CLI-setting allowlist is used.
+
+The runner still points server configuration at root-owned
+`/etc/opencode/opencode.json`, overlays the immutable required TUI plugin and
+exit-protection keybindings through `OPENCODE_CLI_CONFIG_CONTENT`, and retains
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`. The writable global settings path does not
+re-enable workspace config. OpenCode's global plugin-directory discovery remains
+active inside the guest; workspace/project plugin discovery stays disabled. A
+profile user's global plugin can execute as that guest user and access the
+profile's guest-visible files and assigned workspace; this stays within the VM
+boundary and does not establish host-root access. Treat the guest disk as
+accessible to code the guest user installs.
+
+The retired Little Mester helper's
+`~/.local/state/opencode/preferences.json` is left untouched on existing guests,
+but its old model/theme values are not automatically imported. Owners may
+reselect them through OpenCode; no migration is claimed.
+
+**Pinned-binary evidence.** Before the change, OpenCode 2.2.5 was launched in a
+PTY with the protected `/etc` XDG path. Changing Theme opened **Failed to update
+CLI config**, and `/etc/opencode/cli.json` was not created. The regression
+`ProjectConfigIsolationTests.test_native_tui_settings_persist_in_user_config_with_protected_exit_plugin`
+changes a setting with a writable user XDG path, verifies mode-0600 `cli.json`
+content without launcher-owned plugins/keybindings, and confirms the protected
+exit dialog still opens. This is local pinned-binary evidence only, not guest,
+hosted, or physical owner acceptance.
+
+The separate `ProjectConfigIsolationTests.test_writable_xdg_config_discovers_and_executes_global_plugin`
+probe confirms global plugin-directory discovery directly: a plugin placed in
+the writable profile XDG config directory executes as the guest user without an
+explicit plugin-list entry. This is intentional guest-local extensibility, not a
+host isolation guarantee.

@@ -1401,11 +1401,11 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 runner = protected["/usr/local/libexec/lm-opencode"]["content"]
                 auth_launcher = protected["/usr/local/libexec/lm-opencode-auth"]["content"]
                 guest_helper = protected["/usr/local/libexec/lm-guest-user-dirs.py"]["content"]
-                preferences_helper = protected["/usr/local/libexec/lm-guest-opencode-preferences.py"]["content"]
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", profile)
                 self.assertIn("little-mester-exit-confirm", profile)
                 self.assertIn("tmux new-session -A -s little-mester-opencode", launcher)
-                self.assertIn("XDG_CONFIG_HOME=/etc", runner)
+                self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", runner)
+                self.assertNotIn("XDG_CONFIG_HOME=/etc", runner)
                 self.assertIn("OPENCODE_CONFIG=/etc/opencode/opencode.json", runner)
                 self.assertIn("HTTP_PROXY=http://10.0.2.100:3128", runner)
                 self.assertIn("HTTPS_PROXY=http://10.0.2.100:3128", runner)
@@ -1415,10 +1415,10 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 self.assertIn("auth login openai --method chatgpt-browser", auth_launcher)
                 self.assertIn("TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux", launcher)
                 self.assertEqual(guest_helper.encode(), (ROOT / "lib/vm/guest-user-dirs.py").read_bytes())
-                self.assertEqual(preferences_helper.encode(),
-                                 (ROOT / "lib/vm/guest-opencode-preferences.py").read_bytes())
-                self.assertIn("lm-guest-opencode-preferences.py config", runner)
-                self.assertIn("lm-guest-opencode-preferences.py model", runner)
+                self.assertIn("little-mester-exit-confirm", runner)
+                self.assertIn("little-mester-host-metrics-tui", runner)
+                self.assertNotIn("guest-opencode-preferences.py", runner)
+                self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", auth_launcher)
                 cli_export = next(line for line in profile.splitlines()
                                   if line.startswith("export OPENCODE_CLI_CONFIG_CONTENT="))
                 cli_content = json.loads(cli_export.split("=", 1)[1].strip("'"))

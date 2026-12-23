@@ -171,7 +171,7 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
         self.assertEqual(expected["/workspace"].get("kind"), "mount")
         serialized = json.dumps(expected, sort_keys=True)
         self.assertIn("/etc/opencode/opencode.json", serialized)
-        self.assertIn("/etc/opencode/opencode-model.json", serialized)
+        self.assertNotIn("/etc/opencode/opencode-model.json", serialized)
         self.assertIn("/etc/opencode/plugins/little-mester-exit-confirm/", serialized)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/", serialized)
         self.assertIn("/usr/local/lib/node_modules/@opencode/cli/package.json", serialized)

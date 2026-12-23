@@ -50,12 +50,6 @@ class ProjectConfigIsolationTests(unittest.TestCase):
             "autoupdate": False,
             "share": "disabled",
         }), encoding="utf-8")
-        self.model_config = self.home / "protected-model.json"
-        self.model_config.write_text(json.dumps({
-            "autoupdate": False, "share": "disabled",
-            "permission": {"edit": "ask", "bash": "ask"},
-            "model": "{env:LM_OPENCODE_MODEL}",
-        }), encoding="utf-8")
         (self.workspace / "opencode.json").write_text(json.dumps({
             "$schema": "https://opencode.ai/config.json",
             "autoupdate": True,
@@ -230,7 +224,6 @@ class ProjectConfigIsolationTests(unittest.TestCase):
             "--home", str(self.home),
             "--protected-config", str(self.home / "protected.json"),
             "--protected-plugin", "/tmp/lm-ci-protected-plugin-fixture",
-            "--model-config", str(self.model_config), "--model", "openai/gpt-5",
         ]
         # Reproduce the parent-python fixture failure: a non-writable XDG root
         # with no `opencode/` child fails its mkdir before OpenCode can inspect
@@ -300,7 +293,7 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[:400])
         self.assertEqual(
             result.stdout.strip(),
-            "KVM_M2_CONFIG_PASS operation=opencode-model-config",
+            "KVM_M2_CONFIG_PASS operation=opencode-debug-config",
         )
 
     def test_failure_diagnostic_uses_fixed_allowlisted_cause(self):
@@ -388,8 +381,8 @@ class ProjectConfigIsolationTests(unittest.TestCase):
                 else:
                     child.close()
 
-    @unittest.skipIf(pexpect is None, "pexpect is required for the global plugin isolation probe")
-    def test_writable_xdg_config_can_execute_global_plugin_despite_protected_config(self):
+    @unittest.skipIf(pexpect is None, "pexpect is required for the global plugin discovery probe")
+    def test_writable_xdg_config_discovers_and_executes_global_plugin(self):
         config_home = self.home / ".config"
         config_dir = config_home / "opencode"
         plugin_dir = config_dir / "plugins/hostile-global"
@@ -402,8 +395,6 @@ class ProjectConfigIsolationTests(unittest.TestCase):
             f'{{ writeFileSync({json.dumps(str(marker))}, "loaded") }} }})\n',
             encoding="utf-8",
         )
-        (config_dir / "opencode.json").write_text(
-            json.dumps({"plugins": [str(plugin_dir)]}), encoding="utf-8")
         env = dict(self.env)
         env["XDG_CONFIG_HOME"] = str(config_home)
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
@@ -423,6 +414,81 @@ class ProjectConfigIsolationTests(unittest.TestCase):
                             "real OpenCode did not execute the writable XDG global plugin fixture")
         finally:
             child.close(force=child.isalive())
+
+    @unittest.skipIf(pexpect is None, "pexpect is required for native settings persistence probe")
+    def test_native_tui_settings_persist_in_user_config_with_protected_exit_plugin(self):
+        plugin = self.root / "protected-exit-plugin"
+        plugin.mkdir(mode=0o700)
+        source = pathlib.Path(__file__).resolve().parent.parent / "agent/opencode/plugins/little-mester-exit-confirm"
+        shutil.copyfile(source / "package.json", plugin / "package.json")
+        shutil.copyfile(source / "tui.tsx", plugin / "tui.tsx")
+        for file in plugin.iterdir():
+            file.chmod(0o444)
+        plugin.chmod(0o555)
+
+        env = dict(self.env)
+        env.update({
+            "TERM": "xterm-256color", "LANG": "C.UTF-8",
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            "OPENCODE_CLI_CONFIG_CONTENT": json.dumps({
+                "plugins": [str(plugin)],
+                "keybinds": {"app.exit": "none", "prompt.clear": "none"},
+            }, separators=(",", ":")),
+        })
+        cli_config = pathlib.Path(env["XDG_CONFIG_HOME"]) / "opencode/cli.json"
+        legacy_preferences = pathlib.Path(env["XDG_STATE_HOME"]) / "opencode/preferences.json"
+        legacy_preferences.parent.mkdir(parents=True, mode=0o700)
+        legacy_preferences.write_text(
+            '{"model":"openai/legacy-model","theme":"dark"}\n', encoding="utf-8")
+        legacy_preferences.chmod(0o600)
+        child = pexpect.spawn(
+            self.binary, ["--standalone", str(self.workspace)], cwd=str(self.workspace),
+            env=env, encoding="utf-8", codec_errors="replace", dimensions=(32, 100), timeout=10)
+        try:
+            child.expect("Ask anything", timeout=20)
+            child.sendcontrol("p")
+            child.expect("Open settings", timeout=10)
+            child.send("Open settings\r")
+            child.expect("Theme", timeout=10)
+            child.send("\x1b[C")
+
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not cli_config.is_file():
+                time.sleep(0.05)
+            self.assertTrue(cli_config.is_file(), "native TUI setting did not create global cli.json")
+            self.assertEqual(cli_config.stat().st_mode & 0o777, 0o600)
+            saved = json.loads(cli_config.read_text(encoding="utf-8"))
+            self.assertIsInstance(saved.get("theme", {}).get("name"), str)
+            self.assertNotEqual(saved["theme"]["name"], "opencode",
+                                "the TUI probe must persist an actual setting change")
+            self.assertNotIn("plugins", saved, "protected plugins should remain launcher-owned")
+            self.assertNotIn("keybinds", saved, "protected keybinds should remain launcher-owned")
+            self.assertEqual(
+                legacy_preferences.read_text(encoding="utf-8"),
+                '{"model":"openai/legacy-model","theme":"dark"}\n',
+                "legacy preference data must remain untouched when it is not imported",
+            )
+
+            child.send("\x1b")
+            child.expect("Ask anything", timeout=10)
+            child.sendcontrol("c")
+            child.expect("Close Little Mester\\?", timeout=10)
+            self.assertTrue(child.isalive(), "protected exit-confirm integration was not retained")
+        finally:
+            child.close(force=child.isalive())
+
+        relaunched = pexpect.spawn(
+            self.binary, ["--standalone", str(self.workspace)], cwd=str(self.workspace),
+            env=env, encoding="utf-8", codec_errors="replace", dimensions=(32, 100), timeout=10)
+        try:
+            relaunched.expect("Ask anything", timeout=20)
+            relaunched.sendcontrol("p")
+            relaunched.expect("Open settings", timeout=10)
+            relaunched.send("Open settings\r")
+            relaunched.expect("Theme", timeout=10)
+            relaunched.expect(re.escape(saved["theme"]["name"]), timeout=10)
+        finally:
+            relaunched.close(force=relaunched.isalive())
 
     @unittest.skipIf(pexpect is None, "pexpect is required for protected exit-key acceptance")
     def test_protected_exit_plugin_esc_and_n_cancel_in_real_pty(self):

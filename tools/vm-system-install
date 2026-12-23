@@ -55,8 +55,6 @@ FILES = {
     "lib/vm/system-vm-metrics.py": ("/usr/lib/little-mester-vm/system-vm-metrics.py", 0o644),
     "lib/vm/parent-metrics.py": ("/usr/lib/little-mester-vm/parent-metrics.py", 0o644),
     "lib/vm/parent-metrics-collect.py": ("/usr/lib/little-mester-vm/parent-metrics-collect.py", 0o644),
-    "lib/vm/guest-opencode-preferences.py":
-        ("/usr/lib/little-mester-vm/guest-opencode-preferences.py", 0o644),
     "agent/opencode/plugins/host-metrics-tui/package.json":
         ("/usr/lib/little-mester-vm/host-metrics-tui/package.json", 0o644),
     "agent/opencode/plugins/host-metrics-tui/tui.tsx":
@@ -148,7 +146,6 @@ UPDATE_ADDITIONALS = frozenset({
     "lib/vm/parent-metrics.py",
     "lib/vm/parent-metrics-collect.py",
     "lib/vm/guest-compatibility.py",
-    "lib/vm/guest-opencode-preferences.py",
     "lib/vm/guest-bootstrap.py",
     "lib/vm/host-metrics-contract.py",
     "lib/vm/parent-guest-probes.py",
@@ -186,7 +183,6 @@ PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "lib/vm/parent-session-contract.py",
     "lib/vm/parent-guest-probes.py",
     "lib/vm/guest-compatibility.py",
-    "lib/vm/guest-opencode-preferences.py",
     "lib/vm/guest-bootstrap.py",
     "lib/vm/host-metrics-contract.py",
     "lib/vm/proxy.py",

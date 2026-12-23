@@ -65,8 +65,16 @@ PRODUCTION_REQUIREMENTS = (
         Requirement("systemd system manager", capability="systemd-manager"),
 )
 
+PROFILE_UPDATE_REQUIREMENTS = (
+    *PRODUCTION_REQUIREMENTS,
+    Requirement("Python libguestfs for offline profile updates", module="guestfs", packages=(
+        ("apt", "python3-guestfs"), ("pacman", "python-libguestfs"))),
+)
+
+
 REQUIREMENTS = {
     "production": PRODUCTION_REQUIREMENTS,
+    "profile-update": PROFILE_UPDATE_REQUIREMENTS,
     "acceptance": (
         # Acceptance adds its tests/tools without making pexpect a normal runtime dependency.
         *PRODUCTION_REQUIREMENTS,

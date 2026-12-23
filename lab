@@ -290,7 +290,7 @@ Usage:
   ./lab vm profiles {list|show NAME}
   ./lab vm installations | prune [--dry-run]
   ./lab vm system {up|down|status|ssh|auth|tui|verify|accept}
-  ./lab vm prepare-dependencies [production|acceptance|system-install]
+  ./lab vm prepare-dependencies [production|profile-update|acceptance|system-install]
 
 The profile selector defaults to "default". verify is read-only; accept
 requires an interactive typed owner confirmation and may start/stop/restart
@@ -318,7 +318,7 @@ VM_HELP
       if [[ "$vm_operation" == "prepare-dependencies" ]]; then
         [[ "$vm_profile_explicit" == 0 && "$vm_candidate_sha_explicit" == 0 ]] || { echo "--profile and --sha are not valid with prepare-dependencies" >&2; exit 2; }
         scope="${1:-production}"
-        [[ $# -eq 1 ]] || { echo "Usage: ./lab vm prepare-dependencies [production|acceptance|system-install]" >&2; exit 2; }
+        [[ $# -eq 1 ]] || { echo "Usage: ./lab vm prepare-dependencies [production|profile-update|acceptance|system-install]" >&2; exit 2; }
         exec "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$scope"
       fi
       if [[ "$vm_operation" == "installations" ]]; then
@@ -487,10 +487,12 @@ VM_HELP
               "$vm_operation" == ssh || "$vm_operation" == auth || \
               "$vm_operation" == tui || \
               "$vm_operation" == exec ]]; then
+          dependency_scope=production
+          [[ "$vm_operation" != update ]] || dependency_scope=profile-update
           if [[ "$vm_operation" == exec ]]; then
-            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production >&2
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$dependency_scope" >&2
           else
-            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies production
+            "$LAB_DIR/tools/vm-owner-acceptance" --prepare-dependencies "$dependency_scope"
           fi
         fi
         profile_args=(--profile-operation "$vm_operation" --profile-name "$vm_profile")
@@ -751,7 +753,7 @@ HELPTEXT
       echo "  ./lab vm [--profile NAME] {install|up|down|status|verify|accept|ssh|tui|exec|reset|remove}"
       echo "  ./lab vm profiles {list|show NAME} | installations | prune [--dry-run]"
       echo "  ./lab vm system {up|down|status|ssh|auth|tui|verify|accept}"
-      echo "  ./lab vm prepare-dependencies [production|acceptance|system-install]"
+      echo "  ./lab vm prepare-dependencies [production|profile-update|acceptance|system-install]"
       echo "  ./lab restart-llama [--cache] | tune [--analyse] | ai-analyze [OPTIONS]"
       echo
       echo "Flags (before path):"

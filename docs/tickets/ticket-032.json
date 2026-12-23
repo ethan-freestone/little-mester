@@ -8,7 +8,7 @@
   "title": "User-defined draft pipeline",
   "objective": "Implement a user-defined draft concept that the engine can put through a pair use-case-gathering mode and project management mode to turn into a full ticket tree of Little Mester tickets ready for development",
   "created_at": "2026-10-26T16:01:00.042Z",
-  "updated_at": "2026-10-26T18:01:24.157Z",
+  "updated_at": "2026-12-22T20:58:19.104Z",
   "models_used": [],
   "acceptance_criteria": [
     {
@@ -41,5 +41,12 @@
     ],
     "created": [],
     "cases": []
-  }
+  },
+  "comments": [
+    {
+      "timestamp": "2026-12-22T20:58:19.104Z",
+      "author": "assistant",
+      "body": "Planning disposition recorded 2026-12-22: this existing draft remains a distinct, unimplemented ticket. Reconcile its useful scope into the Phase 1.5C local-first project-management workstream under #61 when that work approaches; do not treat this comment as authorization to implement it during Phase 1 or as a new Phase 1 acceptance gate. Preserve this ticket and its history until that later reconciliation."
+    }
+  ]
 }
