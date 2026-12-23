@@ -1320,7 +1320,7 @@ rejected; there is no hidden current-profile selection. The shared baseline is:
 ./lab vm prune --dry-run
 ./lab vm prune
 ./lab vm system up|down|status|ssh|auth|tui|verify|accept  # existing singleton
-./lab vm prepare-dependencies [production|acceptance|system-install] # existing global host prerequisite
+./lab vm prepare-dependencies [production|profile-update|acceptance|system-install] # existing global host prerequisite
 ```
 
 Named-profile `auth` requires the selected VM to be active and uses that
@@ -1742,6 +1742,41 @@ candidate behavior against each contract and preserve meaningful negative tests.
 - `verify` is read-only. `accept` is an explicitly authorized owner operation;
   neither fabricates provider authentication nor treats local mocks as host
   acceptance. Both resolve the selected profile's pinned runtime.
+- An explicit compatible runtime update still requires a stopped profile. For a
+  provisioned profile it verifies the exact old and target runtime launcher
+  payloads, then uses the network-disabled Python libguestfs API directly (no
+  guest command execution and no host mount) through the ordinary profile disk
+  pathname after validating protected ancestry, profile/VM directory ownership
+  and mode, disk identity and backing contract. Existing exclusive lifecycle
+  locks and the inactive/zero-MainPID/empty-cgroup check exclude supported
+  concurrent service starts. The documented legacy `lm-vm` parent exception
+  remains accepted only at its non-writable `0750` mode; the dedicated VM UID
+  has no login shell or supplementary groups, and the VM unit's writable path
+  is the disk file, not its parent directory. These guarantees exclude a guest
+  or profile owner replacing the pathname; this is not a defense against an
+  already-authorized host root administrator or an unconfined process launched
+  under the dedicated VM UID. It replaces only
+  `/usr/local/libexec/lm-opencode` and `/usr/local/libexec/lm-opencode-auth`.
+  The two exact `f189e5d` launcher
+  digests are accepted only as migration inputs, including for a profile whose
+  mapping was already advanced to the settings runtime; the fixed API caller
+  writes and verifies the target bytes before the runtime pin is committed.
+  Its only guest filesystem operations are bounded metadata/read/write, mode
+  and owner setting, rename, and deletion of verified interrupted temporary
+  files beside those launchers. Startup's
+  guest-compatibility check remains exact and fail-closed. Workspace, user
+  settings, authentication, sessions, disk identity and all other guest files
+  are preserved. If offline update or pin publication fails, no success is
+  reported; keep the profile stopped and retry the same update. Python
+  libguestfs is isolated to the `profile-update` dependency scope, prepared
+  with `./lab vm prepare-dependencies profile-update`; ordinary production
+  preparation and non-update profile operations do not require it. The apt
+  and pacman mappings install `python3-guestfs` and `python-libguestfs`,
+  respectively, with appliance dependencies supplied by those packages. A
+  missing-binding refusal names the preparation command and package mappings.
+  Repeating update with the profile's already-pinned SHA runs the same bounded
+  launcher repair without rewriting the runtime mapping, so it can repair stale
+  guest bytes left by an earlier pin-only update.
 - OpenCode owns ordinary profile-local CLI/TUI preferences in
   `~/.config/opencode/cli.json`; do not add a Little Mester settings command or
   setting-key allowlist. The protected launcher keeps required integrations and

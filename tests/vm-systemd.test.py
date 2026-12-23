@@ -2015,6 +2015,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             root = pathlib.Path(raw)
             shutil.copyfile(ROOT / "lab", root / "lab")
             (root / "lab").chmod(0o700)
+            (root / ".git").write_text((ROOT / ".git").read_text(encoding="utf-8"),
+                                       encoding="utf-8")
             tools = root / "tools"
             tools.mkdir()
             capture = root / "calls.jsonl"
@@ -2068,6 +2070,18 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                     ["--prepare-dependencies", "production"],
                     ["--profile-operation", "auth", "--profile-name", profile],
                 ])
+
+    def test_named_profile_update_uses_update_only_host_dependencies(self):
+        sha = subprocess.check_output(
+            ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+        result, calls = self.invoke_lab(
+            ["vm", "--profile", "upgrade-test", "--sha", sha, "update"])
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(calls[0], ["--prepare-dependencies", "profile-update"])
+        self.assertEqual(calls[1][:7], [
+            "--profile-operation", "update", "--profile-name", "upgrade-test",
+            "--sha", sha, "--repo",
+        ])
 
     def test_public_exec_keeps_preflight_diagnostics_off_guest_stdout(self):
         for arguments in (

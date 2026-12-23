@@ -230,7 +230,23 @@ PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
-
+PROFILE_UPDATABLE_GUEST_LAUNCHERS = {
+    "/usr/local/libexec/lm-opencode": 0o755,
+    "/usr/local/libexec/lm-opencode-auth": 0o755,
+}
+# The native-settings runtime was published after profiles had already been
+# updated from the older runtime without refreshing these guest files. These
+# exact bytes are migration inputs only: the update below replaces them with
+# the target runtime's bytes, and the normal guest compatibility gate remains
+# strict about the target digest.
+PROFILE_LEGACY_GUEST_LAUNCHER_SHA256 = {
+    "/usr/local/libexec/lm-opencode": frozenset({
+        "825dbe81e525b65e59b1a04e1227c1899dd3e8864742b7750cf184b6128d4406",
+    }),
+    "/usr/local/libexec/lm-opencode-auth": frozenset({
+        "ec7ff3511847eebd8e309067a19ad407280c9eccbb3e62fdbdf077a45321d67a",
+    }),
+}
 
 class Refused(RuntimeError):
     """A host/profile identity or lifecycle check failed closed."""
@@ -8467,8 +8483,326 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     raise Refused("unsupported named profile owner operation")
 
 
+def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
+                                   manifest_sha256: str) -> dict[str, tuple[bytes, str]]:
+    """Read the two fixed launcher payloads from one fully verified runtime."""
+    instance = dataclasses.replace(profile_instance, runtime_sha=runtime_sha)
+    path, source = _runtime_module_source(
+        instance, "lib/vm/parent-session-contract.py", manifest_sha256)
+    module_name = f"profile_control_guest_launchers_{runtime_sha}"
+    loader = _VerifiedRuntimeSourceLoader(module_name, path, source)
+    spec = importlib.util.spec_from_file_location(module_name, path, loader=loader)
+    if spec is None:
+        raise Refused("pinned guest session contract could not be loaded for runtime update")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        loader.exec_module(module)
+        asset_builder = getattr(module, "assets_for_workspace", None)
+        if not callable(asset_builder):
+            raise Refused("pinned guest session contract omits managed launcher assets")
+        assets = asset_builder("/workspace")
+    except Refused:
+        raise
+    except BaseException as error:
+        raise Refused("pinned guest session contract could not derive launcher assets") from error
+    if type(assets) is not dict:
+        raise Refused("pinned guest session contract returned malformed launcher assets")
+    result: dict[str, tuple[bytes, str]] = {}
+    for asset_path, expected_mode in PROFILE_UPDATABLE_GUEST_LAUNCHERS.items():
+        item = assets.get(asset_path)
+        if (type(item) is not tuple or len(item) != 2
+                or not isinstance(item[0], bytes)
+                or item[1] != f"{expected_mode:04o}"
+                or not 1 <= len(item[0]) <= 64 * 1024):
+            raise Refused("pinned guest session contract has an unsupported launcher payload")
+        result[asset_path] = item
+    return result
+
+
+def _guestfs_stat(handle, path: str) -> dict[str, int]:
+    """Return a validated libguestfs stat record for one exact guest path."""
+    try:
+        value = handle.lstatns(path)
+    except Exception as error:
+        raise Refused("managed guest launcher path is unavailable") from error
+    fields = ("st_dev", "st_mode", "st_nlink", "st_uid", "st_gid", "st_size", "st_ino")
+    if (type(value) is not dict
+            or any(type(value.get(field)) is not int for field in fields)):
+        raise Refused("libguestfs returned malformed file metadata")
+    return value
+
+
+def _guestfs_read_regular_file(handle, path: str, info: dict[str, int], *,
+                               expected_mode: int, max_bytes: int) -> bytes:
+    if (not stat.S_ISREG(info["st_mode"]) or info["st_nlink"] != 1
+            or (info["st_uid"], info["st_gid"]) != (0, 0)
+            or stat.S_IMODE(info["st_mode"]) != expected_mode
+            or not 0 <= info["st_size"] <= max_bytes):
+        raise Refused("managed guest launcher has unsafe type, owner, mode, links, or size")
+    try:
+        content = handle.read_file(path)
+    except Exception as error:
+        raise Refused("managed guest launcher could not be read") from error
+    if not isinstance(content, bytes) or len(content) != info["st_size"]:
+        raise Refused("managed guest launcher changed while it was read")
+    return content
+
+
+def _guestfs_file_exists(handle, path: str) -> bool:
+    try:
+        if handle.is_symlink(path):
+            raise Refused("managed guest update staging path is a symlink")
+        return bool(handle.exists(path))
+    except Refused:
+        raise
+    except Exception as error:
+        raise Refused("managed guest update staging path could not be inspected") from error
+
+
+def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str]],
+                                  new_assets: dict[str, tuple[bytes, str]]) -> None:
+    """Replace only fixed launcher files using direct libguestfs file APIs."""
+    for directory in ("/", "/usr", "/usr/local", "/usr/local/libexec"):
+        info = _guestfs_stat(handle, directory)
+        if (not stat.S_ISDIR(info["st_mode"]) or (info["st_uid"], info["st_gid"]) != (0, 0)
+                or info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise Refused("managed guest launcher directory has unsafe metadata")
+
+    observed: dict[str, tuple[dict[str, int], str, bytes, str, str]] = {}
+    stale_temporaries: list[str] = []
+    for path, expected_mode in PROFILE_UPDATABLE_GUEST_LAUNCHERS.items():
+        old = old_assets.get(path)
+        new = new_assets.get(path)
+        if (type(old) is not tuple or len(old) != 2 or type(new) is not tuple
+                or len(new) != 2 or not isinstance(old[0], bytes)
+                or not isinstance(new[0], bytes)
+                or old[1] != f"{expected_mode:04o}"
+                or new[1] != f"{expected_mode:04o}"
+                or not 1 <= len(old[0]) <= 64 * 1024
+                or not 1 <= len(new[0]) <= 64 * 1024):
+            raise Refused("compatible runtime does not declare the exact managed launcher set")
+        info = _guestfs_stat(handle, path)
+        content = _guestfs_read_regular_file(
+            handle, path, info, expected_mode=expected_mode, max_bytes=64 * 1024)
+        current_digest = hashlib.sha256(content).hexdigest()
+        new_digest = hashlib.sha256(new[0]).hexdigest()
+        accepted = {hashlib.sha256(old[0]).hexdigest(), new_digest,
+                    *PROFILE_LEGACY_GUEST_LAUNCHER_SHA256[path]}
+        if current_digest not in accepted:
+            raise Refused("current launcher bytes are not a supported migration source")
+        temporary = path + ".lm-profile-update"
+        if _guestfs_file_exists(handle, temporary):
+            temporary_info = _guestfs_stat(handle, temporary)
+            temporary_mode = stat.S_IMODE(temporary_info["st_mode"])
+            if temporary_mode not in (0o600, expected_mode):
+                raise Refused("existing temporary launcher has an unsafe mode")
+            temporary_content = _guestfs_read_regular_file(
+                handle, temporary, temporary_info,
+                expected_mode=temporary_mode, max_bytes=64 * 1024)
+            if not new[0].startswith(temporary_content):
+                raise Refused("existing temporary launcher is not an interrupted exact-target write")
+            stale_temporaries.append(temporary)
+        observed[path] = (info, current_digest, new[0], new_digest, temporary)
+
+    # Complete all target and temporary-file preflight before changing anything.
+    for temporary in stale_temporaries:
+        try:
+            handle.rm(temporary)
+        except Exception as error:
+            raise Refused("interrupted managed launcher staging could not be removed safely") from error
+
+    for path, (original_info, current_digest, new_content, new_digest, temporary) in observed.items():
+        if current_digest == new_digest:
+            continue
+        if _guestfs_file_exists(handle, temporary):
+            raise Refused("managed launcher temporary path appeared after preflight")
+        try:
+            handle.write(temporary, new_content)
+            temporary_info = _guestfs_stat(handle, temporary)
+            _guestfs_read_regular_file(
+                handle, temporary, temporary_info, expected_mode=0o600,
+                max_bytes=64 * 1024)
+            handle.chown(0, 0, temporary)
+            handle.chmod(PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], temporary)
+            temporary_info = _guestfs_stat(handle, temporary)
+            staged = _guestfs_read_regular_file(
+                handle, temporary, temporary_info,
+                expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], max_bytes=64 * 1024)
+            if staged != new_content:
+                raise Refused("temporary launcher content failed exact verification")
+
+            current_info = _guestfs_stat(handle, path)
+            current = _guestfs_read_regular_file(
+                handle, path, current_info,
+                expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], max_bytes=64 * 1024)
+            if ((current_info["st_dev"], current_info["st_ino"])
+                    != (original_info.get("st_dev"), original_info["st_ino"])
+                    or hashlib.sha256(current).hexdigest() != current_digest):
+                raise Refused("managed launcher changed after complete preflight")
+            handle.rename(temporary, path)
+        except Refused:
+            raise
+        except Exception as error:
+            raise Refused("managed launcher replacement failed safely") from error
+
+    for path, (_info, _current_digest, _content, new_digest, _temporary) in observed.items():
+        info = _guestfs_stat(handle, path)
+        content = _guestfs_read_regular_file(
+            handle, path, info, expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path],
+            max_bytes=64 * 1024)
+        if hashlib.sha256(content).hexdigest() != new_digest:
+            raise Refused("target launcher bytes failed post-update verification")
+
+
+def _guestfs_mount_managed_launcher_files(handle) -> None:
+    roots = handle.inspect_os()
+    if not isinstance(roots, (list, tuple)) or len(roots) != 1:
+        raise Refused("profile disk does not contain one supported Linux guest root")
+    root_device = roots[0]
+    if (not isinstance(root_device, str)
+            or handle.inspect_get_type(root_device) != "linux"):
+        raise Refused("profile disk does not contain one supported Linux guest root")
+    mountpoints = handle.inspect_get_mountpoints(root_device)
+    if type(mountpoints) is not dict or mountpoints.get("/") != root_device:
+        raise Refused("profile guest root mountpoint could not be verified")
+    needed = {"/", "/usr", "/usr/local", "/usr/local/libexec"}
+    selected = []
+    for mountpoint, device in mountpoints.items():
+        if mountpoint not in needed:
+            continue
+        if (not isinstance(device, str)
+                or re.fullmatch(r"/dev/[A-Za-z0-9_.!:+/-]{1,255}", device) is None
+                or any(part == ".." for part in device.split("/"))):
+            raise Refused("profile guest has an unsafe managed-launcher filesystem mapping")
+        selected.append((mountpoint, device))
+    if not any(mountpoint == "/" for mountpoint, _device in selected):
+        raise Refused("profile guest root filesystem is unavailable")
+    for mountpoint, device in sorted(selected, key=lambda item: len(item[0])):
+        try:
+            handle.mount(device, mountpoint)
+        except Exception as error:
+            raise Refused("managed launcher filesystem could not be mounted safely") from error
+
+
+def _profile_guest_launcher_update(instance, mapping: dict,
+                                   old_manifest_sha256: str,
+                                   runtime_sha: str,
+                                   new_manifest_sha256: str) -> None:
+    """Replace only the two managed launchers inside the stopped guest disk."""
+    old_assets = _runtime_guest_launcher_assets(
+        instance, instance.runtime_sha, old_manifest_sha256)
+    new_assets = _runtime_guest_launcher_assets(
+        instance, runtime_sha, new_manifest_sha256)
+    with _provision(instance, expected_manifest_sha256=old_manifest_sha256,
+                    base_sha256=mapping["base"]["source_sha256"]) as provision:
+        policy = _load_module(
+            f"profile_control_executable_policy_{instance.runtime_sha}",
+            _lib_path("executable-policy.py", instance))
+        try:
+            qemu_img = str(policy.validate_executable("/usr/bin/qemu-img"))
+        except (OSError, ValueError) as error:
+            raise Refused(
+                "safe offline guest launcher update requires protected qemu-img") from error
+
+        # The disk pathname is derived from the protected profile mapping. Its
+        # root-owned profile ancestors, service-owned 0700 VM directory, and
+        # stopped/empty service cgroup are the supported trust boundary: the
+        # guest and profile owner cannot replace this pathname during update.
+        # The historical parent may be owned by lm-vm at 0750, which is
+        # accepted by _check_protected_ancestry but grants no directory write.
+        _check_protected_ancestry(instance.state_root)
+        _safe_root_dir(instance.state_root, mode=0o711)
+        _safe_root_dir(instance.vm_state, uid=instance.vm_uid,
+                       gid=instance.vm_gid, mode=0o700)
+
+        disk_path = instance.disk
+        try:
+            path_info = os.lstat(disk_path)
+            disk_fd = os.open(disk_path, os.O_RDWR | os.O_NOFOLLOW
+                              | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as error:
+            raise Refused("profile disk is unavailable for managed guest launcher update") from error
+        try:
+            disk_info = os.fstat(disk_fd)
+            if (not stat.S_ISREG(disk_info.st_mode) or disk_info.st_nlink != 1
+                    or disk_info.st_uid != instance.vm_uid
+                    or disk_info.st_gid != instance.vm_gid
+                    or stat.S_IMODE(disk_info.st_mode) != 0o600
+                    or (disk_info.st_dev, disk_info.st_ino)
+                    != (path_info.st_dev, path_info.st_ino)):
+                raise Refused("profile disk identity is unsafe before managed guest update")
+
+            def verify_overlay() -> None:
+                try:
+                    current = os.stat(disk_path, follow_symlinks=False)
+                except OSError as error:
+                    raise Refused(
+                        "profile disk path changed during managed guest update") from error
+                if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                        or current.st_uid != instance.vm_uid
+                        or current.st_gid != instance.vm_gid
+                        or stat.S_IMODE(current.st_mode) != 0o600
+                        or (current.st_dev, current.st_ino)
+                        != (disk_info.st_dev, disk_info.st_ino)):
+                    raise Refused("profile disk identity changed during managed guest update")
+                try:
+                    result = subprocess.run(
+                        [qemu_img, "info", "--output=json", "-f", "qcow2",
+                         str(disk_path)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, check=False, timeout=30)
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise Refused("profile disk geometry could not be verified for update") from error
+                if result.returncode != 0:
+                    raise Refused("profile disk geometry could not be verified for update")
+                try:
+                    info = json.loads(result.stdout)
+                    provision.validate_profile_overlay_info(
+                        info, expected_base=str(instance.base_path))
+                except (UnicodeError, json.JSONDecodeError, TypeError,
+                        provision.Refused) as error:
+                    raise Refused("profile disk backing contract is unsafe for guest update") from error
+
+            verify_overlay()
+            try:
+                guestfs = importlib.import_module("guestfs")
+            except (ImportError, OSError) as error:
+                raise Refused(
+                    "offline profile update requires Python libguestfs; run "
+                    "./lab vm prepare-dependencies profile-update "
+                    "(Ubuntu: python3-guestfs; Arch/CachyOS: python-libguestfs)") from error
+            try:
+                verify_overlay()
+                handle = guestfs.GuestFS(python_return_dict=True, environment=False)
+                try:
+                    handle.set_backend("direct")
+                    handle.set_network(False)
+                    handle.add_drive_opts(
+                        str(disk_path), format="qcow2", readonly=0)
+                    handle.launch()
+                    handle.umask(0o077)
+                    _guestfs_mount_managed_launcher_files(handle)
+                    _sync_profile_guest_launchers(handle, old_assets, new_assets)
+                    handle.sync()
+                    handle.umount_all()
+                    handle.shutdown()
+                finally:
+                    handle.close()
+            except Refused:
+                raise
+            except Exception as error:
+                raise Refused(
+                    "offline managed guest launcher update failed; profile pin was not changed; "
+                    "keep the profile stopped and retry the same update. If host "
+                    "libguestfs/appliance prerequisites are missing, run "
+                    "./lab vm prepare-dependencies profile-update") from error
+            verify_overlay()
+        finally:
+            os.close(disk_fd)
+
+
 def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> None:
-    """Atomically retarget a stopped profile when both runtimes share its API contract."""
+    """Retarget a stopped compatible profile after syncing its managed launchers."""
     if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
         raise Refused("profile runtime update requires a complete lowercase commit SHA")
     core = _core()
@@ -8480,14 +8814,25 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
     if mapping["state"] not in ("ready", "unprovisioned"):
         raise Refused("profile runtime update refuses an incomplete lifecycle transaction")
     if mapping["runtime"]["sha"] == runtime_sha:
-        _runtime_manifest(runtime_sha)
-        print(f"Profile {name} already uses runtime {runtime_sha}; no profile state changed.")
+        current_manifest = _runtime_manifest(runtime_sha)
+        if current_manifest != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("profile's currently pinned runtime manifest changed; refusing repair")
+        if mapping["state"] == "ready":
+            _require_profile_units_stopped(instance)
+            _profile_guest_launcher_update(
+                instance, mapping, current_manifest, runtime_sha, current_manifest)
+            print(f"Profile {name} already uses runtime {runtime_sha}; "
+                  "managed guest launchers were synchronized and verified.")
+        else:
+            print(f"Profile {name} already uses runtime {runtime_sha}; no profile state changed.")
         return
 
     # The signed helper accepts only runtime API 2 and profile mapping schema 2.
     # A candidate outside this exact compatibility contract is rejected by the
-    # runtime manifest verifier before the mapping is touched. There are no
-    # implicit disk/configuration migrations in a runtime update.
+    # runtime manifest verifier before the mapping is touched. The only guest
+    # mutation in this compatibility update is the two root-managed OpenCode
+    # launchers; user configuration, workspace, auth, sessions and all other
+    # guest files are outside the fixed updater's allowlist.
     old_manifest = _runtime_manifest(mapping["runtime"]["sha"])
     if old_manifest != mapping["runtime"]["manifest_sha256"]:
         raise Refused("profile's currently pinned runtime manifest changed; refusing update")
@@ -8507,6 +8852,10 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise Refused("profile mapping has unsafe identity before runtime update")
 
+    if mapping["state"] == "ready":
+        _profile_guest_launcher_update(
+            instance, mapping, old_manifest, runtime_sha, new_manifest)
+
     updated = json.loads(json.dumps(mapping))
     updated["runtime"]["sha"] = runtime_sha
     updated["runtime"]["manifest_sha256"] = new_manifest
@@ -8514,9 +8863,13 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
         core.atomic_write_mapping(
             mapping_path, updated, expected_existing=(info.st_dev, info.st_ino))
     except (core.Refused, OSError) as error:
+        if mapping["state"] == "ready":
+            raise Refused(
+                "managed guest launchers were synchronized but the runtime pin could not be committed; "
+                "keep the profile stopped and retry the same update") from error
         raise Refused("profile runtime update could not be atomically committed") from error
     print(f"Updated profile {name} runtime {mapping['runtime']['sha']} -> {runtime_sha}; "
-          "disk, workspace, configuration, and authentication state were retained.")
+          "persistent user state was retained and managed guest launchers were verified.")
 
 
 def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,

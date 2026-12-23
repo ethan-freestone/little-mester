@@ -3473,7 +3473,8 @@ def parser() -> argparse.ArgumentParser:
                    help="explicitly replace a stopped profile workspace assignment")
     p.add_argument("--profile-command-timeout", type=int,
                    help=argparse.SUPPRESS)
-    p.add_argument("--prepare-dependencies", choices=("production", "acceptance", "system-install"),
+    p.add_argument("--prepare-dependencies", choices=("production", "profile-update",
+                                                       "acceptance", "system-install"),
                    help="check host requirements and, with separate approval, install supported missing packages")
     p.add_argument("--approve-system-vm-lifecycle", action="store_true",
                    help="explicitly authorize system VM lifecycle acceptance")

@@ -90,7 +90,7 @@ acceptance/runtime path; it does not implement a second VM controller:
 ```sh
 ./lab vm up --dir PATH [--unsafe-recurse] [--reassign]
 ./lab vm down|status|ssh|auth|tui|verify|accept
-./lab vm prepare-dependencies production|acceptance|system-install
+./lab vm prepare-dependencies production|profile-update|acceptance|system-install
 ```
 
 The existing shared host capability checker currently supports apt on Ubuntu
@@ -199,6 +199,52 @@ On guests previously using the retired Little Mester preference helper, the old
 automatically imported. Re-select any old theme/model preference through
 OpenCode; the legacy file remains on disk for owner inspection or a future
 explicit migration.
+
+### Existing-profile runtime updates
+
+An explicit named-profile `update` still requires the profile's units to be
+stopped. After checking both runtime manifests and the profile disk's exact
+qcow2 backing contract, the helper uses the network-disabled Python libguestfs
+API directly; it does not mount the image on the host or run a guest command.
+Before using the ordinary disk pathname, the helper verifies the root-controlled
+profile ancestry (including the supported legacy `lm-vm`-owned `0750` state
+parent), the root-owned `0711` profile state directory, the dedicated VM-owned
+`0700` directory, and the VM-owned single-link `0600` disk. Updates hold the
+existing exclusive lifecycle locks and require inactive units, no unit jobs,
+zero service MainPIDs and empty service cgroups. The VM account is a dedicated
+`nologin` identity; its unit uses `ProtectSystem=strict` and grants write access
+to the disk file, not its containing directory. Thus the guest and profile
+owner cannot replace the host disk pathname during a supported update. This
+does not attempt to defend against an already-authorized host root administrator
+or an independently launched process with the dedicated VM UID.
+The fixed API caller checks file type, ownership, mode, links and exact source
+digests, then atomically replaces and verifies the two target launcher files.
+The launcher digests from the pre-settings `f189e5d` runtime are recognized
+only as source bytes to replace; they are not treated as compatible by startup
+verification.
+This also repairs a profile whose runtime mapping already names the settings
+runtime but whose disk still contains those older launcher bytes.
+Repeating `update --sha` with the profile's current SHA performs this repair
+without rewriting the runtime mapping.
+
+The runtime pin is committed only after launcher synchronization succeeds. The
+disk, workspace assignment, user settings, authentication, sessions and other
+guest files are retained. If guest update or pin publication fails, the helper
+does not report success; leave the profile stopped and retry the same explicit
+update so an interrupted per-file replacement can be completed. The Python
+libguestfs binding is an update-only host dependency, prepared with
+`./lab vm prepare-dependencies profile-update`; ordinary `production`
+preparation and startup, shutdown, TUI, authentication and other non-update
+operations do not require it. The supported apt mapping installs
+`python3-guestfs`; the pacman mapping installs `python-libguestfs` (their
+package dependencies provide the appliance runtime, including supermin where
+required). If the binding is missing when an update reaches the fixed helper,
+the refusal names the preparation command and both package mappings.
+Interrupted fixed-name staging files are recoverable only when they are
+root-owned, regular, single-link files containing a prefix of the exact target
+launcher; links or unrelated contents are refused. The fixed singleton's
+code-only updater remains host-only and does not use this profile guest-asset
+path.
 
 The proxy is a separate `lm-vm-proxy` service. Its bounded TCP readiness probe
 must pass before QEMU starts; losing the proxy stops the VM unit. QEMU shutdown

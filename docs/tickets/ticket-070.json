@@ -8,7 +8,7 @@
   "title": "Repository-first VM CLI, pinned profile dispatch, and safe settings UX",
   "objective": "Part of integration ticket #66 and shares a contract with #67. Provide a simple public ./lab vm interface while preserving the separation between source checkout, immutable installed runtime SHA and persistent profile. Also fix the observed installer bytecode defect and make ordinary supported OpenCode settings usable without weakening enforced policy. The shared design baseline is docs/vm-usability-integration.md; profile CLI dispatch uses the fixed helper and pinned runtime while preserving the singleton and global preparation compatibility paths. The fixed #20 singleton is transitional and mutually exclusive with profiles; the original feat/vm-approach development VM remains concurrent and untouched.",
   "created_at": "2026-11-23T23:21:29.454Z",
-  "updated_at": "2026-12-22T21:01:39.786Z",
+  "updated_at": "2026-12-23T02:34:19.567Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -17,7 +17,7 @@
     },
     {
       "id": "A2",
-      "text": "A new profile install defaults to the committed full HEAD SHA; explicit --sha selects any exact locally available commit. The owner packages only allowlisted Git blobs and a bounded commit/tree proof, and the fixed helper verifies proof and archive bytes before install or reuse. The profile pins that immutable runtime; later profile commands use the recorded SHA. Checkout changes have no implicit upgrade effect. Explicit update requires --sha, a stopped profile, and compatible fixed helper/runtime APIs; it changes only the protected pin and preserves persistent profile state without guest/disk migration.",
+      "text": "A new profile install defaults to the committed full HEAD SHA; explicit --sha selects any exact locally available commit. The owner packages only allowlisted Git blobs and a bounded commit/tree proof, and the fixed helper verifies proof and archive bytes before install or reuse. The profile pins that immutable runtime; later profile commands use the recorded SHA. Checkout changes have no implicit upgrade effect. Explicit update requires --sha, a stopped profile, and compatible fixed helper/runtime APIs. For provisioned profiles, it uses the network-disabled bounded offline updater to synchronize only the two root-managed OpenCode launchers, including when the requested SHA is already pinned; a changed pin is committed only after exact target launcher bytes are verified. Persistent disk identity, workspace, user configuration, authentication, sessions, and all other guest state are retained. Unknown launcher bytes fail closed without pin publication; no general guest command or user-state/disk migration is performed.",
       "status": "test-created",
       "note": "Local CLI/owner/helper contract tests cover explicit locally available non-HEAD commits, exact Git proof binding, proof-required immutable reuse, pinned dispatch, explicit update SHA, stopped-profile requirement, state preservation and API mismatch refusal. Technical/host validation and physical owner acceptance remain outstanding."
     },
@@ -137,7 +137,21 @@
       "tests/opencode-project-config.test.py::ProjectConfigIsolationTests.test_writable_xdg_config_discovers_and_executes_global_plugin",
       "tests/vm-profile-control.test.py::RuntimeArchiveInstallTests.test_fixed_helper_accepts_exact_base_era_runtime_archive",
       "tests/vm-profile-control.test.py::RuntimeInventoryTests.test_base_era_preference_helper_inventory_is_accepted_by_startup_lease",
-      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_runtime_update_accepts_base_era_preference_helper_pin"
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_runtime_update_accepts_base_era_preference_helper_pin",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_historical_f189_to_native_settings_upgrade_replaces_guest_launchers_and_retains_state",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_unknown_guest_launcher_bytes_refuse_without_pin_or_launcher_changes",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_managed_guest_launcher_failure_keeps_old_runtime_pin",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_compatible_update_syncs_launchers_before_atomic_runtime_pin",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_interrupted_exact_target_launcher_temporary_is_recovered",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_unsafe_or_unrecognized_launcher_temporaries_refuse_before_writes",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_unrecognized_profile_disk_hardlink_refuses_without_writes",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_default_profile_same_pin_repairs_exact_f189_guest_assets",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_unsafe_vm_directory_refuses_before_guest_attachment_or_pin",
+      "tests/vm-profile-control.test.py::ProfileStateParentTests.test_profile_ancestry_accepts_nonwritable_legacy_lm_vm_parent",
+      "tests/vm-host-dependencies.test.py::HostDependencyTests.test_libguestfs_is_available_only_in_profile_update_scope",
+      "tests/vm-host-dependencies.test.py::HostDependencyTests.test_profile_update_dependency_scope_is_publicly_selectable",
+      "tests/vm-systemd.test.py::ProfileGuestExecCliTests.test_named_profile_update_uses_update_only_host_dependencies",
+      "tests/vm-profile-control.test.py::ProfileRuntimeUpdateTests.test_missing_libguestfs_refusal_names_update_only_dependency_preparation"
     ],
     "cases": [
       "Owner reports install generated lib/vm/__pycache__/code-update-transaction.cpython-314.pyc inside the pinned SHA tree; immutable verification refused the tree. Owner manually removed the generated file and startup succeeded. This is a known defect to fix at source, not a supported workaround.",
@@ -235,7 +249,24 @@
       "Final source compatibility correction: the fixed helper now recognizes only exact current and explicitly supported historical runtime inventories, including base-era manifests carrying lib/vm/guest-opencode-preferences.py. Regression coverage installs and verifies the actual base commit archive, accepts it through the startup lifecycle lease, rejects an unlisted extra file, and validates the old pin before a compatible runtime update. Focused profile-control (312 passed, 6 skipped), install-smoke (8 passed), guest-compatibility (19 passed), and native-settings (2 passed) suites passed.",
       "2026-12-22 final-code local validation: ./scripts/validate --serial PASS on the worktree based on source HEAD 720e9f4a3b8ae6e2addff2f03ce539434e3e8bfc (workers=1, elapsed 276.651s); all 54 Python suites and Node/ticket, hygiene and workflow groups passed. This run preceded only the separate future Phase 1.5 planning amendment and its ticket-store updates. No hosted CI, guest lifecycle, or owner VM acceptance is claimed.",
       "Final exact-candidate Sol Medium re-review is pending after correcting the legacy profile runtime inventory blocker; the previous REQUEST CHANGES review is not approval of this corrected candidate.",
-      "Superseding the pending-review note: Sol Medium exact-candidate source/security review APPROVED candidate fingerprint 920e4c394261779abb51ec6bd022ebd9b39afb060a22332ef53926e1ca998da7 (base HEAD 720e9f4a3b8ae6e2addff2f03ce539434e3e8bfc). The prior blocker on base-era helper-bearing runtime manifests is corrected with exact historical inventories and archive/start/update regressions. No concrete blockers remained. Review was source-only; no hosted CI, real guest lifecycle, or owner acceptance is claimed. This ledger-only update changes the candidate fingerprint and is not represented as part of the reviewed fingerprint above."
+      "Superseding the pending-review note: Sol Medium exact-candidate source/security review APPROVED candidate fingerprint 920e4c394261779abb51ec6bd022ebd9b39afb060a22332ef53926e1ca998da7 (base HEAD 720e9f4a3b8ae6e2addff2f03ce539434e3e8bfc). The prior blocker on base-era helper-bearing runtime manifests is corrected with exact historical inventories and archive/start/update regressions. No concrete blockers remained. Review was source-only; no hosted CI, real guest lifecycle, or owner acceptance is claimed. This ledger-only update changes the candidate fingerprint and is not represented as part of the reviewed fingerprint above.",
+      "The exact historical f189e5d launcher fixture is replaced with target-runtime bytes before the changed runtime pin is atomically published; settings, auth, sessions, workspace and disk identity remain retained in the mock fixture.",
+      "An update using the already-pinned settings SHA repairs exact historical launcher bytes without rewriting the runtime mapping; unrecognized launcher bytes fail before any launcher or pin write.",
+      "Regression harness executes the exact embedded offline updater against a synthetic fixture filesystem; no production profile disk or real virt-customize guest was used.",
+      "Correction validation and exact-candidate Sol review remain pending; no owner profile operation or acceptance status is claimed.",
+      "2026-12-23 final local serial validation: ./scripts/validate --serial PASS on the worktree based on source HEAD f1ca06bbd3278add60645a28eb87db652baecbd0 (workers=1, elapsed 242.417s); all 54 Python suites, Bats, Node/ticket, ShellCheck, Python compile/Ruff/mypy, extensionless checks, workflow validation and ticket-store validation passed. No guest disk, owner profile, hosted dispatch or Ariadne acceptance was exercised.",
+      "The exact libguestfs Python API path is tested against a synthetic filesystem adapter; it explicitly disables network, selects the direct backend, and uses only inspection, mount, metadata/read/write, rename, remove, sync and shutdown APIs. No virt-customize, guest shell, or host mount is invoked.",
+      "A root-owned single-link interrupted temp containing a prefix of the exact target bytes is safely removed/retried; symlink, hardlink, and unrelated-content staging objects fail before launcher or pin writes.",
+      "Local fixtures preserve settings, auth, sessions, workspace bytes and runtime mapping on refused source/temp objects; no real guest disk or owner profile was used.",
+      "2026-12-23 direct-libguestfs candidate: ./scripts/validate --serial PASS on source HEAD f1ca06bbd3278add60645a28eb87db652baecbd0 (workers=1, elapsed 274.023s); 54 Python suites, Bats, Node/ticket, ShellCheck, compile/Ruff/mypy, extensionless checks, workflow validation and ticket-store validation passed (1023 audit entries at validation time). Local synthetic tests only; no guest disk, hosted dispatch, or owner acceptance.",
+      "QEMU info and libguestfs attachment use the already-open profile disk inode via its proc-fd path. A synthetic path swap immediately before GuestFS.add_drive_opts still attaches the original inode, leaves the replacement file untouched, and prevents runtime-pin publication.",
+      "2026-12-23 post-descriptor-bind validation: ./scripts/validate --serial PASS after QEMU and libguestfs were bound to the held profile-disk descriptor and pathname-swap regression was added. All Python/Bats/Node/ticket/hygiene checks passed; synthetic fixtures only, no guest disk or owner acceptance.",
+      "Correction to the prior proc-fd attachment entry: libguestfs may canonicalize proc-fd paths before QEMU opens them. QEMU/libguestfs now use a root-private same-filesystem hard link accepted only after matching the opened disk descriptor; the synthetic adapter resolves the path before swapping the original pathname. Interrupted links recover only by exact inode match; unknown links refuse. A synthetic qcow2 hard-link/backing-info smoke check passed.",
+      "The simplified production path uses the ordinary validated profile disk pathname only after protected ancestry, the legacy non-writable lm-vm:0750 parent rule, root-owned profile state, dedicated VM-owned 0700 directory and single-link 0600 disk checks. The inactive/no-jobs/zero-MainPID/empty-cgroup gate and exclusive lifecycle locks precede guestfs; the service unit exposes the disk file, not its directory, as writable under ProtectSystem=strict.",
+      "The default named profile same-SHA fixture exercises repair of exact historical f189e5d launcher bytes without rewriting the mapping; interrupted launcher temporaries remain exact-target prefix recoverable and unknown guest bytes/unsafe temp objects fail closed.",
+      "Real libguestfs binding/appliance is absent from this worktree host and host installation was not authorized. No real disk/profile acceptance is claimed; use a disposable named profile on a qualified host or the authorized owner retest after publication.",
+      "The public named-profile update route selects profile-update host preparation; production-only auth and exec routes remain unchanged. Guestfs module/package requirements exist only in profile-update; Ubuntu/apt uses python3-guestfs and Arch/CachyOS/pacman uses python-libguestfs. The update helper refusal names the preparation command and package mappings.",
+      "Ledger supersession: prior experimental disk descriptor/private-hard-link/path-replacement tests are historical and were removed with that machinery after the agreed trust-boundary review. Current tests assert protected ancestry, legacy lm-vm:0750 support, owner 0700 VM directory, single-link disk, lifecycle gates and ordinary pathname attachment."
     ]
   },
   "models_used": [],
@@ -259,6 +290,61 @@
       "timestamp": "2026-12-22T03:04:37.293Z",
       "author": "cli",
       "body": "Final local serial validation passed and Sol Medium found no source blockers. No hosted rerun was performed; existing acceptance statuses and physical/nested-VM boundaries are unchanged."
+    },
+    {
+      "timestamp": "2026-12-22T23:55:17.436Z",
+      "author": "cli",
+      "body": "Corrected the existing-profile runtime update gap: a stopped provisioned profile now replaces only the two managed OpenCode launcher files offline before changing its pin; repeating update with the current SHA repairs a stale guest launcher set without rewriting the mapping. The two exact f189e5d digests are migration inputs only, while startup compatibility remains strict. Focused profile-control and host-dependency suites pass locally; full serial validation and Sol review of the final candidate remain pending. No stopped/default profile or Ariadne disk was operated on."
+    },
+    {
+      "timestamp": "2026-12-23T00:08:37.604Z",
+      "author": "cli",
+      "body": "Final correction candidate passed ./scripts/validate --serial (workers=1, 242.417s) and the checked-in ticket store validated. The regression uses a historical f189e5d fixture and executes the exact embedded updater against a synthetic filesystem only. Sol exact-candidate review is now requested; no owner/guest acceptance is claimed."
+    },
+    {
+      "timestamp": "2026-12-23T00:29:52.362Z",
+      "author": "cli",
+      "body": "Sol review of the earlier virt-customize candidate requested changes because that tool had guest-side implicit writes and unsafe run-command logfile behavior. Replaced it with the fixed network-disabled Python libguestfs API, removed all guest script execution/staging, and added regressions for safely recoverable interrupted temp files plus symlink/hardlink/unrecognized temp refusal. Focused suites and hygiene pass; full serial validation and exact-candidate re-review remain pending. No real guest disk, owner profile, default profile, or Ariadne was operated on."
+    },
+    {
+      "timestamp": "2026-12-23T00:37:28.461Z",
+      "author": "cli",
+      "body": "Direct Python libguestfs correction passed the complete serial validator (workers=1, 274.023s); focused profile-control is 318 tests (6 skipped) and host-dependencies is 34 tests. Ticket-store revalidation after this ledger update and exact-candidate Sol review are pending. No real profile disk, default profile, owner credentials, or Ariadne was used."
+    },
+    {
+      "timestamp": "2026-12-23T00:45:57.887Z",
+      "author": "cli",
+      "body": "Sol identified a disk pathname replacement race after the previous exact-candidate review. QEMU image checks and libguestfs are now bound to the opened descriptor, with pathname identity checked before and after; the synthetic race regression passes and no replacement image is modified or pinned. Full serial validation and the next exact-candidate review are pending. No real profile disk was used."
+    },
+    {
+      "timestamp": "2026-12-23T00:51:51.644Z",
+      "author": "cli",
+      "body": "Sol re-review is requested for the descriptor-bound candidate. QEMU image checks and libguestfs now use /proc/<pid>/fd/<fd> for the validated open disk inode, while pathname identity is rechecked before attachment and after the offline update. The synthetic swap regression confirms the replacement image is not attached or changed and the runtime pin remains unchanged. No real profile, default profile, owner credentials, or Ariadne was used."
+    },
+    {
+      "timestamp": "2026-12-23T01:03:48.694Z",
+      "author": "cli",
+      "body": "Sol review found proc-fd pathname canonicalization could reopen a replaceable path. Replaced it with a same-filesystem root-private hard link, verified against the held descriptor before attachment, plus safe recovery of only exact interrupted links and refusal of unknown links. The race regression now models canonicalization before pathname replacement. Focused profile-control suite passes (321 tests, 6 skipped); full serial validation and exact-candidate re-review are pending. No guest disk or owner profile was used."
+    },
+    {
+      "timestamp": "2026-12-23T02:01:08.762Z",
+      "author": "cli",
+      "body": "Adopted Sol planning: under the supported threat model, the owner and guest cannot replace the host disk pathname; the service UID is dedicated/nologin, the QEMU unit is sandboxed and stopped/empty before update, and lifecycle locks serialize cooperating starts/updates. Removed private hard-link, proc-fd attachment and stale-link recovery machinery; added explicit protected-directory checks and tests for the documented legacy parent and disk-only systemd writable path. Offline update remains limited to the two managed launchers with target verification before pin publication. No host packages, default profile, Ariadne or real guest disk were touched. The host lacks Python libguestfs/supermin, and no host install was authorized; real production-path acceptance remains pending."
+    },
+    {
+      "timestamp": "2026-12-23T02:21:39.050Z",
+      "author": "cli",
+      "body": "2026-12-23 serial validation PASS on the uncommitted candidate based on source HEAD f1ca06bbd3278add60645a28eb87db652baecbd0, workers=1, elapsed 237.718s. All 54 Python suites, Node/ticket, Bats and hygiene checks passed; ticket store had 1028 audit entries and 71 ledgers. No real libguestfs attachment, system package change, default-profile/Ariadne operation or physical acceptance was performed; real disposable-profile acceptance remains pending."
+    },
+    {
+      "timestamp": "2026-12-23T02:30:51.153Z",
+      "author": "cli",
+      "body": "Sol exact-worktree review APPROVE, no blocking findings, on HEAD f1ca06bbd3278add60645a28eb87db652baecbd0 plus candidate worktree fingerprint 3137128856fc2301bc8020f3627366eeec3f36578190e38196a1adef684400e2. Sol identified stale test-ledger names from the superseded private attachment design; corrected the same-pin reference and removed the two deleted attachment/link tests. This review is source/offline only; no real libguestfs attachment was exercised."
+    },
+    {
+      "timestamp": "2026-12-23T02:34:19.566Z",
+      "author": "cli",
+      "body": "Ticket test-ledger cleanup completed: removed obsolete descriptor/private-attachment entries and the superseded alias for same-pin repair, retaining one current reference to test_default_profile_same_pin_repairs_exact_f189_guest_assets. Historical narrative entries remain historical and are not treated as present test inventory."
     }
   ]
 }

@@ -164,7 +164,16 @@ workstreams:
   explicit profile-pinned runtime updates that preserve compatible guest state,
   safe rollback/recovery and a more approachable everyday maintenance
   experience; refine the Docker workflow as part of this independent
-  workstream.
+  workstream. The current compatibility repair uses Python libguestfs plus its
+  appliance runtime (including supermin where required), so it adds host package
+  preparation and cross-distribution package/binding/appliance maintenance, as
+  well as an offline disk-edit path to validate and support. It is isolated to
+  explicit profile updates, not ordinary startup or use. During consolidation,
+  assess whether separately supplied immutable managed guest components can be
+  selected or mounted alongside mutable persistent profile state; if so, normal
+  Little Mester runtime updates may no longer need offline disk editing. This is
+  a consolidation/Phase 1.5B opportunity only, not a guest-provisioning redesign
+  or part of the current launcher-compatibility correction.
 - **1.5C — Local-first project management.** Develop the existing ticket engine
   into a lightweight, visually polished project-management application for
   human developers and AI agents. It should work independently of VM

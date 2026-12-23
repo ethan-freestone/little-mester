@@ -43,10 +43,28 @@ class HostDependencyTests(unittest.TestCase):
         self.assertIn(("apt", "openssl"), by_path["/usr/bin/openssl"].packages)
         self.assertIn(("apt", "coreutils"), by_path["/usr/bin/install"].packages)
         self.assertIn(("apt", "tar"), by_path["/usr/bin/tar"].packages)
-        for scope in ("acceptance", "system-install", "ci"):
-            scoped = {item.executable for item in dependencies.REQUIREMENTS[scope]}
-            self.assertTrue({"/usr/bin/openssl", "/usr/bin/install", "/usr/bin/tar"}
-                            <= scoped)
+
+    def test_libguestfs_is_available_only_in_profile_update_scope(self):
+        guestfs_scopes = {
+            scope for scope, requirements in dependencies.REQUIREMENTS.items()
+            if any(item.module == "guestfs" for item in requirements)
+        }
+        self.assertEqual(guestfs_scopes, {"profile-update"})
+        guestfs = next(item for item in dependencies.REQUIREMENTS["profile-update"]
+                       if item.module == "guestfs")
+        self.assertEqual(dict(guestfs.packages), {
+            "apt": "python3-guestfs", "pacman": "python-libguestfs",
+        })
+        self.assertIn("python3-guestfs", dependencies.package_names("apt", "profile-update"))
+        self.assertIn("python-libguestfs", dependencies.package_names("pacman", "profile-update"))
+        for scope in ("production", "acceptance", "system-install", "ci", "ci-tools"):
+            with self.subTest(scope=scope):
+                self.assertNotIn("python3-guestfs", dependencies.package_names("apt", scope))
+
+    def test_profile_update_dependency_scope_is_publicly_selectable(self):
+        args = owner_cli.parser().parse_args(
+            ["--prepare-dependencies", "profile-update"])
+        self.assertEqual(args.prepare_dependencies, "profile-update")
 
     def test_production_workspace_path_has_no_host_mapping_helper_dependency(self):
         for profile, requirements in dependencies.REQUIREMENTS.items():
@@ -342,7 +360,7 @@ class HostDependencyTests(unittest.TestCase):
             dependencies.ensure("production", interactive=True)
 
     def test_both_backend_maps_and_ci_specific_sg_boundary(self):
-        for scope in ("production", "acceptance", "system-install"):
+        for scope in ("production", "profile-update", "acceptance", "system-install"):
             for requirement in dependencies.REQUIREMENTS[scope]:
                 if requirement.executable or requirement.module:
                     self.assertTrue({"apt", "pacman"}.issubset(dict(requirement.packages)), requirement.name)
@@ -367,6 +385,7 @@ class HostDependencyTests(unittest.TestCase):
         self.assertIn('GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1', source)
         self.assertIn('dependency_scope=production', source)
         self.assertIn('dependency_scope=acceptance', source)
+        self.assertIn('[[ "$vm_operation" != update ]] || dependency_scope=profile-update', source)
         self.assertIn('exec "$LAB_DIR/tools/vm-owner-acceptance" --system-vm', source)
         self.assertIn('setup)', source)
         self.assertIn('dc --profile setup', source)

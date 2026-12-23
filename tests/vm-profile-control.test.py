@@ -54,6 +54,8 @@ def load(name: str, path: pathlib.Path):
 
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
 SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
+SESSION_CONTRACT = load(
+    "test_profile_guest_session_contract", ROOT / "lib/vm/parent-session-contract.py")
 SYSTEM_WORKSPACE = load(
     "test_profile_control_system_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 INSTALLER = load("test_vm_system_install", ROOT / "tools/vm-system-install")
@@ -2406,6 +2408,12 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         self.assertIn(
             f"ReadWritePaths={instance.disk} {instance.qmp_runtime} {readiness} "
             f"{CONTROL.CODE_LOCK} {CONTROL.CONTROL_LOCK_ROOT}\n", unit)
+        self.assertIn("ProtectSystem=strict\n", unit)
+        write_paths = next(line.partition("=")[2].split()
+                           for line in unit.splitlines()
+                           if line.startswith("ReadWritePaths="))
+        self.assertIn(str(instance.disk), write_paths)
+        self.assertNotIn(str(instance.vm_state), write_paths)
         self.assertIn(f"MemoryMax={CONTROL._profile_cgroup_cap_bytes(instance)}\n", unit)
         self.assertIn("TimeoutStartSec=16min\nTimeoutStopSec=25s\n", unit)
 
@@ -7135,6 +7143,324 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             st_nlink=1, st_dev=12, st_ino=13)
         return owner_uid, old_sha, new_sha, mapping, core, info
 
+    @staticmethod
+    def legacy_launcher_assets() -> tuple[str, dict[str, tuple[bytes, str]]]:
+        fixture = json.loads(
+            (ROOT / "tests/fixtures/profile-guest-launchers-f189e5df.json")
+            .read_text(encoding="ascii"))
+        assets = {}
+        for path, row in fixture["assets"].items():
+            content = base64.b64decode(row["content_b64"], validate=True)
+            if hashlib.sha256(content).hexdigest() != row["sha256"]:
+                raise AssertionError(f"historical launcher fixture digest mismatch: {path}")
+            assets[path] = (content, row["mode"])
+        return fixture["runtime_sha"], assets
+
+    def run_guest_asset_upgrade(self, old_sha: str, new_sha: str,
+                                old_assets: dict[str, tuple[bytes, str]],
+                                new_assets: dict[str, tuple[bytes, str]], *,
+                                guest_disk_assets: dict[str, tuple[bytes, str]] | None = None,
+                                guest_extra_files: dict[str, tuple[bytes, str]] | None = None,
+                                guest_symlinks: dict[str, str] | None = None,
+                                guest_hardlinks: dict[str, str] | None = None,
+                                profile_name: str = "dev",
+                                unrecognized_disk_hardlink: bool = False,
+                                unsafe_vm_directory: bool = False,
+                                guestfs_unavailable: bool = False,
+                                expected_refusal: str | None = None,
+                                expect_failure: bool = False
+                                ) -> tuple[dict, object]:
+        owner_uid, _fixture_old, _fixture_new, mapping, core, mapping_info = self.update_fixture()
+        mapping["name"] = profile_name
+        mapping["runtime"]["sha"] = old_sha
+        mapping["runtime"]["manifest_sha256"] = "c" * 64
+        if guest_disk_assets is None:
+            guest_disk_assets = old_assets
+        with tempfile.TemporaryDirectory(prefix="profile-guest-launcher-upgrade-") as raw:
+            root = pathlib.Path(raw)
+            guest_root = root / "guest-root"
+            guest_root.mkdir(mode=0o700)
+            asset_dir = guest_root / "usr/local/libexec"
+            asset_dir.mkdir(parents=True, mode=0o755)
+            for directory in (guest_root / "usr", guest_root / "usr/local", asset_dir):
+                directory.chmod(0o755)
+            for path, (content, mode) in guest_disk_assets.items():
+                target = guest_root / path.lstrip("/")
+                target.write_bytes(content)
+                target.chmod(int(mode, 8))
+            temporary_paths = []
+            for path, (content, mode) in (guest_extra_files or {}).items():
+                target = guest_root / path.lstrip("/")
+                target.write_bytes(content)
+                target.chmod(int(mode, 8))
+                temporary_paths.append(target)
+            for path, target_path in (guest_symlinks or {}).items():
+                link = guest_root / path.lstrip("/")
+                link.symlink_to(target_path)
+                temporary_paths.append(link)
+            for path, target_path in (guest_hardlinks or {}).items():
+                link = guest_root / path.lstrip("/")
+                os.link(guest_root / target_path.lstrip("/"), link)
+                temporary_paths.append(link)
+
+            retained = {
+                "home/mester/.config/opencode/cli.json": b'{"theme":"dark"}\n',
+                "home/mester/.local/share/opencode/auth.json": b"retained auth bytes\n",
+                "home/mester/.local/share/opencode/sessions/session.db": b"retained session bytes\n",
+                "workspace/project/README.md": b"retained workspace bytes\n",
+            }
+            for relative, content in retained.items():
+                path = guest_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path.write_bytes(content)
+                path.chmod(0o600)
+
+            disk = root / "disk.qcow2"
+            disk.write_bytes(b"synthetic profile overlay identity")
+            disk.chmod(0o600)
+            protected_root = root / "protected-state"
+            protected_root.mkdir(mode=0o700)
+            profile_state = protected_root / profile_name
+            profile_state.mkdir(mode=0o711)
+            vm_state = profile_state / "vm"
+            vm_state.mkdir(mode=0o700)
+            if unrecognized_disk_hardlink:
+                os.link(disk, root / "unrecognized-disk-link", follow_symlinks=False)
+            original_disk_info = os.stat(disk)
+            instance = SimpleNamespace(
+                kind="profile", name=profile_name, runtime_sha=old_sha, vm_uid=owner_uid,
+                vm_gid=os.getgid(), disk=disk, base_path=root / "base.qcow2",
+                state_root=profile_state, vm_state=vm_state)
+            core.load_mapping.return_value = (mapping, instance)
+            runtime_assets = mock.Mock(
+                side_effect=lambda _instance, sha, _manifest:
+                old_assets if sha == old_sha else new_assets)
+            provision = SimpleNamespace(
+                Refused=CONTROL.Refused,
+                validate_profile_overlay_info=mock.Mock())
+            policy = SimpleNamespace(validate_executable=lambda path: pathlib.Path(path))
+            mapping_path = pathlib.Path("/tmp/profile-update-test") / profile_name / "profile.json"
+            real_lstat = os.lstat
+            update_events = []
+            security_events = []
+            guestfs_handles = []
+            core.atomic_write_mapping.side_effect = lambda *_args, **_kwargs: update_events.append("pin")
+
+            class FakeGuestFS:
+                def __init__(self, **kwargs):
+                    self.kwargs = kwargs
+                    self.mounts = []
+                    guestfs_handles.append(self)
+                    security_events.append(("guestfs",))
+
+                def set_backend(self, backend):
+                    self.backend = backend
+
+                def set_network(self, enabled):
+                    self.network = enabled
+
+                def add_drive_opts(self, path, **kwargs):
+                    self.drive = (path, kwargs)
+                    self.canonical_path = os.path.realpath(path)
+                    self.attached_info = os.stat(self.canonical_path)
+
+                def launch(self):
+                    self.launched = True
+
+                def umask(self, mode):
+                    self.file_umask = mode
+
+                def inspect_os(self):
+                    return ["/dev/sda1"]
+
+                def inspect_get_type(self, _root):
+                    return "linux"
+
+                def inspect_get_mountpoints(self, root_device):
+                    return {"/": root_device}
+
+                def mount(self, device, mountpoint):
+                    self.mounts.append((device, mountpoint))
+
+                def _path(self, path):
+                    return guest_root / path.lstrip("/")
+
+                def lstatns(self, path):
+                    info = os.lstat(self._path(path))
+                    return {
+                        "st_dev": info.st_dev, "st_ino": info.st_ino,
+                        "st_mode": info.st_mode, "st_nlink": info.st_nlink,
+                        "st_uid": 0, "st_gid": 0, "st_size": info.st_size,
+                    }
+
+                def read_file(self, path):
+                    return self._path(path).read_bytes()
+
+                def is_symlink(self, path):
+                    return self._path(path).is_symlink()
+
+                def exists(self, path):
+                    return os.path.lexists(self._path(path))
+
+                def rm(self, path):
+                    self._path(path).unlink()
+
+                def write(self, path, content):
+                    self._path(path).write_bytes(content)
+                    self._path(path).chmod(0o600)
+
+                def chown(self, _uid, _gid, _path):
+                    return None
+
+                def chmod(self, mode, path):
+                    self._path(path).chmod(mode)
+
+                def rename(self, source, destination):
+                    os.replace(self._path(source), self._path(destination))
+
+                def sync(self):
+                    update_events.append("guest-update")
+
+                def umount_all(self):
+                    return None
+
+                def shutdown(self):
+                    return None
+
+                def close(self):
+                    return None
+
+            guestfs_module = SimpleNamespace(GuestFS=FakeGuestFS)
+
+            def fake_lstat(path, *args, **kwargs):
+                if pathlib.Path(path) == mapping_path:
+                    return mapping_info
+                return real_lstat(path, *args, **kwargs)
+
+            def fake_run(argv, **_kwargs):
+                if argv[0] != "/usr/bin/qemu-img":
+                    self.fail(f"unexpected guest update subprocess: {argv!r}")
+                self.assertEqual(os.stat(argv[-1]).st_ino, original_disk_info.st_ino)
+                return subprocess.CompletedProcess(argv, 0, b'{"format":"qcow2"}', b"")
+
+            def fake_safe_root(path, **kwargs):
+                security_events.append(("directory", pathlib.Path(path), kwargs))
+                if unsafe_vm_directory and pathlib.Path(path) == vm_state:
+                    raise CONTROL.Refused("synthetic unsafe VM directory")
+
+            def record_stopped(_instance):
+                security_events.append(("stopped",))
+
+            patchers = (
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_runtime_manifest",
+                                  side_effect=["c" * 64, "f" * 64]),
+                mock.patch.object(CONTROL, "_require_profile_units_stopped",
+                                  side_effect=record_stopped),
+                mock.patch.object(CONTROL, "_check_protected_ancestry",
+                                  side_effect=lambda path: security_events.append(
+                                      ("ancestry", pathlib.Path(path)))),
+                mock.patch.object(CONTROL, "_safe_root_dir", side_effect=fake_safe_root),
+                mock.patch.object(CONTROL, "_runtime_guest_launcher_assets", runtime_assets),
+                mock.patch.object(CONTROL, "_provision",
+                                  return_value=contextlib.nullcontext(provision)),
+                mock.patch.object(CONTROL, "_lib_path", return_value=pathlib.Path("/usr/libexec/executable-policy.py")),
+                mock.patch.object(CONTROL, "_load_module", return_value=policy),
+                mock.patch.object(CONTROL.importlib, "import_module",
+                                  return_value=guestfs_module,
+                                  side_effect=(ImportError("guestfs missing")
+                                               if guestfs_unavailable else None)),
+                mock.patch.object(CONTROL.os, "lstat", side_effect=fake_lstat),
+                mock.patch.object(CONTROL.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(CONTROL, "MAPPING_ROOT", mapping_path.parent.parent),
+                contextlib.redirect_stdout(io.StringIO()),
+            )
+            with contextlib.ExitStack() as stack:
+                for patcher in patchers:
+                    stack.enter_context(patcher)
+                if expect_failure:
+                    with self.assertRaises(CONTROL.Refused) as refused:
+                        CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
+                    if expected_refusal:
+                        self.assertIn(expected_refusal, str(refused.exception))
+                else:
+                    CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
+
+            if not guestfs_handles:
+                self.assertTrue(expect_failure, "guestfs was not reached on a successful update")
+                core.atomic_write_mapping.assert_not_called()
+                self.assertEqual(update_events, [])
+                self.assertEqual(security_events, [
+                    ("stopped",),
+                    ("ancestry", profile_state),
+                    ("directory", profile_state, {"mode": 0o711}),
+                    ("directory", vm_state, {
+                        "uid": owner_uid, "gid": os.getgid(), "mode": 0o700,
+                    }),
+                ])
+                for path, (content, _mode) in guest_disk_assets.items():
+                    self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
+                self.assertEqual(
+                    {relative: (guest_root / relative).read_bytes()
+                     for relative in retained}, retained)
+                return mapping, core
+
+            handle = guestfs_handles[0]
+            self.assertEqual(handle.kwargs, {
+                "python_return_dict": True, "environment": False,
+            })
+            self.assertEqual(handle.backend, "direct")
+            self.assertFalse(handle.network)
+            self.assertTrue(handle.launched)
+            self.assertEqual(handle.file_umask, 0o077)
+            self.assertEqual(handle.mounts, [("/dev/sda1", "/")])
+            self.assertEqual(handle.attached_info.st_ino, original_disk_info.st_ino)
+            self.assertEqual(handle.drive[0], str(disk))
+            self.assertEqual(handle.canonical_path, str(disk))
+            self.assertEqual(security_events[:5], [
+                ("stopped",),
+                ("ancestry", profile_state),
+                ("directory", profile_state, {"mode": 0o711}),
+                ("directory", vm_state, {
+                    "uid": owner_uid, "gid": os.getgid(), "mode": 0o700,
+                }),
+                ("guestfs",),
+            ])
+
+            if expect_failure:
+                core.atomic_write_mapping.assert_not_called()
+                self.assertEqual(update_events, [])
+                for path, (content, _mode) in guest_disk_assets.items():
+                    self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
+                self.assertEqual(
+                    {relative: (guest_root / relative).read_bytes()
+                     for relative in retained}, retained)
+                return mapping, core
+
+            expected_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+            for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS:
+                content = (guest_root / path.lstrip("/")).read_bytes()
+                self.assertEqual(content, expected_assets[path][0])
+                if guest_disk_assets[path][0] != expected_assets[path][0]:
+                    self.assertNotEqual(content, guest_disk_assets[path][0])
+            self.assertEqual(
+                {relative: (guest_root / relative).read_bytes()
+                 for relative in retained}, retained)
+            if old_sha == new_sha:
+                core.atomic_write_mapping.assert_not_called()
+                target_manifest = "c" * 64
+                self.assertEqual(update_events, ["guest-update"])
+            else:
+                core.atomic_write_mapping.assert_called_once()
+                updated = core.atomic_write_mapping.call_args.args[1]
+                self.assertEqual(updated["runtime"]["sha"], new_sha)
+                self.assertEqual(updated["runtime"]["manifest_sha256"], "f" * 64)
+                target_manifest = "f" * 64
+                self.assertEqual(update_events, ["guest-update", "pin"])
+            runtime_assets.assert_any_call(mock.ANY, old_sha, "c" * 64)
+            runtime_assets.assert_any_call(mock.ANY, new_sha, target_manifest)
+            return mapping, core
+
     def test_runtime_update_accepts_base_era_preference_helper_pin(self):
         owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
         inventory_tests = RuntimeInventoryTests(
@@ -7149,10 +7475,11 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             mapping["runtime"]["manifest_sha256"] = old_manifest
             with (
                 mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
-                mock.patch.object(CONTROL, "_check_protected_ancestry"),
-                mock.patch.object(CONTROL, "_core", return_value=core),
-                mock.patch.object(CONTROL, "_require_profile_units_stopped"),
-                mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
+                 mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                 mock.patch.object(CONTROL, "_core", return_value=core),
+                 mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                 mock.patch.object(CONTROL, "_profile_guest_launcher_update") as guest_update,
+                 mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
                 mock.patch.object(CONTROL.os, "lstat", return_value=info),
                 inventory_tests.root_owned_stats(runtime_root)[0],
                 inventory_tests.root_owned_stats(runtime_root)[1],
@@ -7164,18 +7491,21 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         updated = core.atomic_write_mapping.call_args.args[1]
         self.assertEqual(updated["runtime"]["sha"], new_sha)
         self.assertEqual(updated["runtime"]["manifest_sha256"], new_manifest)
+        guest_update.assert_called_once_with(
+            mock.ANY, mapping, old_manifest, new_sha, new_manifest)
 
-    def test_compatible_update_changes_only_the_runtime_pin_atomically(self):
+    def test_compatible_update_syncs_launchers_before_atomic_runtime_pin(self):
         owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
         original = json.loads(json.dumps(mapping))
         old_manifest, new_manifest = "c" * 64, "f" * 64
         with tempfile.TemporaryDirectory(prefix="profile-runtime-update-") as temporary:
             with (
                 mock.patch.object(CONTROL, "_core", return_value=core),
-                mock.patch.object(CONTROL, "_runtime_manifest",
-                                  side_effect=[old_manifest, new_manifest]) as manifest,
-                mock.patch.object(CONTROL, "_require_profile_units_stopped") as stopped,
-                mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
+                 mock.patch.object(CONTROL, "_runtime_manifest",
+                                   side_effect=[old_manifest, new_manifest]) as manifest,
+                 mock.patch.object(CONTROL, "_require_profile_units_stopped") as stopped,
+                 mock.patch.object(CONTROL, "_profile_guest_launcher_update") as guest_update,
+                 mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
                 mock.patch.object(CONTROL.os, "lstat", return_value=info),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
@@ -7192,6 +7522,127 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             pathlib.Path(temporary) / "dev" / "profile.json", expected,
             expected_existing=(info.st_dev, info.st_ino))
         self.assertEqual(mapping, original)
+        guest_update.assert_called_once_with(
+            mock.ANY, original, old_manifest, new_sha, new_manifest)
+
+    def test_historical_f189_to_native_settings_upgrade_replaces_guest_launchers_and_retains_state(self):
+        historical_sha, historical_assets = self.legacy_launcher_assets()
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        mapping, core = self.run_guest_asset_upgrade(
+            historical_sha, settings_sha, historical_assets, selected)
+        self.assertEqual(mapping["runtime"]["sha"], historical_sha)
+        core.atomic_write_mapping.assert_called_once()
+
+    def test_default_profile_same_pin_repairs_exact_f189_guest_assets(self):
+        historical_sha, historical_assets = self.legacy_launcher_assets()
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            guest_disk_assets=historical_assets, profile_name="default")
+        self.assertEqual(mapping["runtime"]["sha"], settings_sha)
+        self.assertEqual(set(historical_assets), set(selected))
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_missing_libguestfs_refusal_names_update_only_dependency_preparation(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        _mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            guestfs_unavailable=True,
+            expected_refusal="./lab vm prepare-dependencies profile-update",
+            expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_unknown_guest_launcher_bytes_refuse_without_pin_or_launcher_changes(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        modified = dict(selected)
+        path = next(iter(modified))
+        _content, mode = modified[path]
+        modified[path] = (b"unrecognized guest launcher bytes\n", mode)
+        _mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            guest_disk_assets=modified, expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_interrupted_exact_target_launcher_temporary_is_recovered(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        launcher = "/usr/local/libexec/lm-opencode"
+        temporary = launcher + ".lm-profile-update"
+        _mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            guest_extra_files={temporary: (selected[launcher][0][:23], "0600")})
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_unsafe_or_unrecognized_launcher_temporaries_refuse_before_writes(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        launcher = "/usr/local/libexec/lm-opencode"
+        temporary = launcher + ".lm-profile-update"
+        cases = (
+            {"guest_extra_files": {temporary: (b"unrelated", "0600")}},
+            {"guest_extra_files": {temporary: (selected[launcher][0][:12], "0400")}},
+            {"guest_symlinks": {temporary: "/etc/passwd"}},
+            {"guest_hardlinks": {temporary: launcher}},
+        )
+        for options in cases:
+            with self.subTest(options=tuple(options)):
+                _mapping, core = self.run_guest_asset_upgrade(
+                    settings_sha, settings_sha, selected, selected,
+                    expect_failure=True, **options)
+                core.atomic_write_mapping.assert_not_called()
+
+    def test_unsafe_vm_directory_refuses_before_guest_attachment_or_pin(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        _mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            unsafe_vm_directory=True, expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_unrecognized_profile_disk_hardlink_refuses_without_writes(self):
+        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
+        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        selected = {path: settings_assets[path]
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+        _mapping, core = self.run_guest_asset_upgrade(
+            settings_sha, settings_sha, selected, selected,
+            unrecognized_disk_hardlink=True, expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_managed_guest_launcher_failure_keeps_old_runtime_pin(self):
+        owner_uid, _old_sha, new_sha, _mapping, core, info = self.update_fixture()
+        with tempfile.TemporaryDirectory(prefix="profile-runtime-guest-fail-") as temporary:
+            with (
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_runtime_manifest",
+                                  side_effect=["c" * 64, "f" * 64]),
+                mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                mock.patch.object(CONTROL, "_profile_guest_launcher_update",
+                                  side_effect=CONTROL.Refused("offline update failed")),
+                mock.patch.object(CONTROL, "MAPPING_ROOT", pathlib.Path(temporary)),
+                mock.patch.object(CONTROL.os, "lstat", return_value=info),
+                self.assertRaisesRegex(CONTROL.Refused, "offline update failed"),
+            ):
+                CONTROL._update_profile_runtime("dev", new_sha, owner_uid)
+        core.atomic_write_mapping.assert_not_called()
 
     def test_runtime_update_refuses_incompatible_or_active_profile_without_writes(self):
         for reason in ("api", "active", "candidate"):
@@ -10229,6 +10680,32 @@ class ProfileStateParentTests(unittest.TestCase):
               mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
               mock.patch.object(CONTROL.pwd, "getpwnam", side_effect=KeyError("lm-vm"))):
             CONTROL._check_protected_ancestry(pathlib.Path("/var/lib/little-mester-vm"))
+
+    def test_profile_ancestry_accepts_nonwritable_legacy_lm_vm_parent(self):
+        expected_group = SimpleNamespace(gr_gid=998)
+        legacy_account = SimpleNamespace(pw_uid=997)
+        components = {
+            pathlib.Path("/"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                st_uid=0, st_gid=0),
+            pathlib.Path("/var"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                   st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o755,
+                                                       st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib/little-mester-vm"): SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o750, st_uid=legacy_account.pw_uid,
+                st_gid=expected_group.gr_gid),
+            pathlib.Path("/var/lib/little-mester-vm/profiles"): SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o711, st_uid=0, st_gid=0),
+            pathlib.Path("/var/lib/little-mester-vm/profiles/dev"): SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o711, st_uid=0, st_gid=0),
+        }
+
+        with (mock.patch.object(CONTROL.os, "lstat",
+                                side_effect=lambda path: components[pathlib.Path(path)]),
+              mock.patch.object(CONTROL.grp, "getgrnam", return_value=expected_group),
+              mock.patch.object(CONTROL.pwd, "getpwnam", return_value=legacy_account)):
+            CONTROL._check_protected_ancestry(
+                pathlib.Path("/var/lib/little-mester-vm/profiles/dev"))
 
     def test_state_parent_rejects_wrong_owner_group_type_and_mode(self):
         expected_group = SimpleNamespace(gr_gid=998)

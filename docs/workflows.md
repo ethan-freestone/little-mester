@@ -18,6 +18,22 @@ Every change follows four stages. No stage is skipped or reordered.
 
 If a stage blocks you, you do not skip ahead. You write down *why* in the doc and move to the next blocker. Blocks get their own tickets.
 
+### Roles and proportionality
+
+For nontrivial development, the owner defines the objective and requirements;
+Sol investigates the architecture, trust boundaries, alternatives and a small
+acceptance plan; Luna implements that agreed plan; Sol independently reviews
+the actual candidate; and the owner accepts the result and authorizes any
+publication or merge. Keep planning, tests and review proportional: a small,
+obvious localized fix does not need an extensive planning cycle.
+
+Sol's plan must separate security invariants from mutable guest configuration,
+compatibility requirements and incidental implementation assumptions. If
+review finds a fundamental design flaw, return to planning and simplify or
+replace the design rather than accumulating defensive machinery by default.
+Do not duplicate this general workflow in tickets; tickets record the specific
+objective, acceptance evidence and remaining gates.
+
 ## Workflow execution (shared primitives; not a new ticket state machine)
 
 Ticket lifecycle and work execution are distinct. Ticket statuses (`draft`, `active`,
@@ -48,11 +64,12 @@ Use these primitives for a bounded task:
    evidence classes. Preserve evidence and user state; do not run unauthorized host,
    account, cleanup, or deployment actions.
 5. **Review and integrate.** Security-sensitive source requires independent security
-   review of the exact committed source SHA, regardless of local tests or CI. A material
-   source change after review requires appropriate renewed review. Resolve findings,
-   record provenance (branch, source SHA, reviewer/model, review result, test commands
-   and results), then make documentation/ticket bookkeeping commits separately where
-   required. Re-check the working tree after the last modification.
+   review of the exact candidate identity (a source SHA or an exact worktree fingerprint)
+   before acceptance, regardless of local tests or CI. A material source change after
+   review requires appropriate renewed review. Resolve findings, validate, and commit
+   only after the agreed review gate; ensure the committed source matches the reviewed
+   candidate. Record provenance and evidence, then re-check the working tree after the
+   last modification.
 6. **Accept and hand off.** Owner-only runtime actions require explicit authorization.
    Preserve diagnostics and retained evidence unless cleanup is authorized. Report the
    final HEAD, exact reviewed source SHA, diff from that SHA to final HEAD, literal
