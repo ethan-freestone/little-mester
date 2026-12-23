@@ -2015,18 +2015,45 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             root = pathlib.Path(raw)
             shutil.copyfile(ROOT / "lab", root / "lab")
             (root / "lab").chmod(0o700)
-            (root / ".git").write_text((ROOT / ".git").read_text(encoding="utf-8"),
-                                       encoding="utf-8")
+            git_environment = os.environ.copy()
+            for key in tuple(git_environment):
+                if key.startswith("GIT_"):
+                    git_environment.pop(key)
+            git_environment.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            })
+            subprocess.run(
+                ["/usr/bin/git", "init", "--quiet", "--template=/dev/null", str(root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, env=git_environment, check=True)
+            subprocess.run(
+                ["/usr/bin/git", "-C", str(root),
+                 "-c", "user.name=vm-cli-test-fixture",
+                 "-c", "user.email=vm-cli-test-fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty",
+                 "-m", "VM CLI test fixture"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, env=git_environment, check=True)
+            fixture_sha = subprocess.check_output(
+                ["/usr/bin/git", "-C", str(root), "rev-parse", "HEAD"],
+                text=True, env=git_environment).strip()
+            run_arguments = list(arguments)
+            if "--sha" in run_arguments:
+                sha_index = run_arguments.index("--sha")
+                if sha_index + 1 >= len(run_arguments):
+                    self.fail("fixture invocation omitted a value after --sha")
+                run_arguments[sha_index + 1] = fixture_sha
             tools = root / "tools"
             tools.mkdir()
             capture = root / "calls.jsonl"
             stub = tools / "vm-owner-acceptance"
             shutil.copyfile(ROOT / "tests/fixtures/profile-owner-exec-cli.py", stub)
             stub.chmod(0o700)
-            environment = os.environ.copy()
+            environment = git_environment.copy()
             environment["CAPTURE_PATH"] = str(capture)
             result = subprocess.run(
-                [str(root / "lab"), *arguments], stdin=subprocess.DEVNULL,
+                [str(root / "lab"), *run_arguments], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
                 timeout=10, check=False)
             calls = ([json.loads(line) for line in capture.read_text().splitlines()]
@@ -2072,15 +2099,14 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                 ])
 
     def test_named_profile_update_uses_update_only_host_dependencies(self):
-        sha = subprocess.check_output(
-            ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
         result, calls = self.invoke_lab(
-            ["vm", "--profile", "upgrade-test", "--sha", sha, "update"])
+            ["vm", "--profile", "upgrade-test", "--sha", "fixture", "update"])
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertRegex(calls[1][5], r"^[0-9a-f]{40}$")
         self.assertEqual(calls[0], ["--prepare-dependencies", "profile-update"])
         self.assertEqual(calls[1][:7], [
             "--profile-operation", "update", "--profile-name", "upgrade-test",
-            "--sha", sha, "--repo",
+            "--sha", calls[1][5], "--repo",
         ])
 
     def test_public_exec_keeps_preflight_diagnostics_off_guest_stdout(self):
