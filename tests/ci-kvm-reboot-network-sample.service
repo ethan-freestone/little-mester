@@ -1,0 +1,14 @@
+[Unit]
+Description=Bounded non-gating CI guest network and SSH observations
+After=systemd-networkd.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/lm-ci-kvm-reboot-network-sample
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=50s
+RuntimeMaxSec=50s
+
+[Install]
+WantedBy=multi-user.target

@@ -31,6 +31,39 @@ runner_temp="${RUNNER_TEMP:-}"
   printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=invalid_RUNNER_TEMP\n' "$phase" >&2
   exit 2
 }
+
+opt_metadata="$(sudo -n /usr/bin/stat -c '%u:%g:%a:%F' -- /opt 2>/dev/null)" || {
+  printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=opt_metadata_unavailable\n' "$phase" >&2
+  exit 2
+}
+IFS=: read -r opt_uid _opt_gid opt_mode opt_kind <<<"$opt_metadata"
+[[ "$opt_uid" == 0 && "$opt_kind" == directory && "$opt_mode" =~ ^[0-7]{1,4}$ ]] || {
+  printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=unsafe_opt_metadata\n' "$phase" >&2
+  exit 2
+}
+if (( (8#$opt_mode & 022) != 0 )); then
+  # The stock ubuntu-26.04 GitHub-hosted KVM jobs are disposable. Never make
+  # this host-wide ancestry repair on self-hosted or local runners.
+  [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] || {
+    printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=unsafe_opt_requires_disposable_runner\n' "$phase" >&2
+    exit 2
+  }
+  sudo -n /usr/bin/chmod go-w -- /opt 2>/dev/null || {
+    printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=opt_permissions_not_repaired\n' "$phase" >&2
+    exit 2
+  }
+  opt_metadata="$(sudo -n /usr/bin/stat -c '%u:%g:%a:%F' -- /opt 2>/dev/null)" || {
+    printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=opt_metadata_unavailable_after_repair\n' "$phase" >&2
+    exit 2
+  }
+  IFS=: read -r opt_uid _opt_gid opt_mode opt_kind <<<"$opt_metadata"
+  [[ "$opt_uid" == 0 && "$opt_kind" == directory && "$opt_mode" =~ ^[0-7]{1,4}$ ]] \
+    && (( (8#$opt_mode & 022) == 0 )) || {
+      printf 'HOST_APT_SETUP_FAIL phase=%s exit_status=2 reason=unsafe_opt_metadata_after_repair\n' "$phase" >&2
+      exit 2
+    }
+fi
+
 log="$(mktemp "$runner_temp/little-mester-kvm-apt-$phase.XXXXXX")"
 trap 'rm -f -- "$log"' EXIT
 
@@ -54,6 +87,16 @@ set -e
 duration_seconds=$((SECONDS - started))
 
 if (( exit_status == 0 )); then
+  if [[ "$phase" == install ]]; then
+    qemu_version="$(/usr/bin/qemu-system-x86_64 --version | sed -n '1p')"
+    libslirp_version="$(/usr/bin/dpkg-query -W -f='${Version}' libslirp0)"
+    [[ -n "$qemu_version" && -n "$libslirp_version" ]] || {
+      printf 'HOST_APT_SETUP_FAIL phase=install exit_status=2 reason=runtime_version_unavailable\n' >&2
+      exit 2
+    }
+    printf 'HOST_VM_RUNTIME_VERSIONS qemu=%s libslirp0=%s\n' \
+      "$qemu_version" "$libslirp_version"
+  fi
   printf 'HOST_APT_SETUP_PASS phase=%s duration_seconds=%s exit_status=0\n' \
     "$phase" "$duration_seconds"
   exit 0

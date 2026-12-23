@@ -11,6 +11,8 @@ import stat
 
 
 GUEST_HELPER = pathlib.Path(__file__).with_name("guest-user-dirs.py").read_bytes()
+CLOUD_INIT_STATUS_HELPER = pathlib.Path(__file__).with_name("cloud-init-status.py").read_bytes()
+PARENT_GUEST_PROBES_HELPER = pathlib.Path(__file__).with_name("parent-guest-probes.py").read_bytes()
 
 TUI_LAUNCHER_TEMPLATE = b"""#!/bin/sh
 set -eu
@@ -38,19 +40,12 @@ TUI_LAUNCHER = TUI_LAUNCHER_TEMPLATE.replace(b"@WORKSPACE@", DEFAULT_WORKSPACE.e
 
 OPENCODE_RUNNER = b"""#!/bin/sh
 set -eu
-export XDG_CONFIG_HOME=/etc
-PREFERRED_MODEL=$(/usr/bin/python3 -I /usr/local/libexec/lm-guest-opencode-preferences.py model)
-if [ -n "$PREFERRED_MODEL" ]; then
-  OPENCODE_CONFIG=/etc/opencode/opencode-model.json
-  export LM_OPENCODE_MODEL="$PREFERRED_MODEL"
-else
-  OPENCODE_CONFIG=/etc/opencode/opencode.json
-  unset LM_OPENCODE_MODEL
-fi
+export XDG_CONFIG_HOME=/home/mester/.config
+OPENCODE_CONFIG=/etc/opencode/opencode.json
 if [ -r /etc/opencode/plugins/little-mester-host-metrics-tui/package.json ]; then
-  OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-guest-opencode-preferences.py config --host-metrics)
+  OPENCODE_CLI_CONFIG_CONTENT='{"plugins":["/etc/opencode/plugins/little-mester-exit-confirm","/etc/opencode/plugins/little-mester-host-metrics-tui"],"keybinds":{"app.exit":"none","prompt.clear":"none"}}'
 else
-  OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-guest-opencode-preferences.py config)
+  OPENCODE_CLI_CONFIG_CONTENT='{"plugins":["/etc/opencode/plugins/little-mester-exit-confirm"],"keybinds":{"app.exit":"none","prompt.clear":"none"}}'
 fi
 export OPENCODE_CONFIG OPENCODE_CLI_CONFIG_CONTENT
 export METRICS_MODE=vm
@@ -71,9 +66,8 @@ exec /usr/local/bin/opencode --standalone "$@"
 AUTH_LAUNCHER = b"""#!/bin/sh
 set -eu
 /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-auth
-OPENCODE_CLI_CONFIG_CONTENT=$(/usr/bin/python3 -I /usr/local/libexec/lm-guest-opencode-preferences.py config)
 umask 077
-exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin TERM=xterm-256color LANG=C.UTF-8 XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/home/mester/.config OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_SHARE=1 OPENCODE_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 SENTRY_DSN= OTEL_EXPORTER_OTLP_ENDPOINT= OTEL_EXPORTER_OTLP_HEADERS= HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100 OPENCODE_CLI_CONFIG_CONTENT="$OPENCODE_CLI_CONFIG_CONTENT" /usr/local/bin/opencode auth login openai --method chatgpt-browser
+exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin TERM=xterm-256color LANG=C.UTF-8 XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/home/mester/.config OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_SHARE=1 OPENCODE_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 SENTRY_DSN= OTEL_EXPORTER_OTLP_ENDPOINT= OTEL_EXPORTER_OTLP_HEADERS= HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100 /usr/local/bin/opencode auth login openai --method chatgpt-browser
 """
 
 
@@ -82,8 +76,10 @@ ASSETS = {
     "/usr/local/libexec/lm-opencode": (OPENCODE_RUNNER, "0755"),
     "/usr/local/libexec/lm-opencode-auth": (AUTH_LAUNCHER, "0755"),
     "/usr/local/libexec/lm-guest-user-dirs.py": (GUEST_HELPER, "0644"),
-    "/usr/local/libexec/lm-guest-opencode-preferences.py":
-        (pathlib.Path(__file__).with_name("guest-opencode-preferences.py").read_bytes(), "0644"),
+    "/usr/local/libexec/mester-vm-cloud-init-status.py":
+        (CLOUD_INIT_STATUS_HELPER, "0644"),
+    "/usr/local/libexec/lm-parent-guest-probes.py":
+        (PARENT_GUEST_PROBES_HELPER, "0644"),
 }
 
 INSTALL_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -101,14 +97,9 @@ PROTECTED_PLUGIN_ASSETS = {
 METRICS_PLUGIN_ASSETS = {
     f"/etc/opencode/plugins/little-mester-host-metrics-tui/{name}":
         (METRICS_PLUGIN_ROOT / name).read_bytes()
-    for name in ("package.json", "tui.tsx", "metrics-endpoint.js", "metrics-endpoint.d.ts")
+    for name in ("package.json", "tui.tsx", "metrics-endpoint.js", "metrics-endpoint.d.ts",
+                 "metrics-state.js", "metrics-state.d.ts")
 }
-PROTECTED_CONFIG_MODEL = json.dumps({
-    "autoupdate": False,
-    "share": "disabled",
-    "permission": {"edit": "ask", "bash": "ask"},
-    "model": "{env:LM_OPENCODE_MODEL}",
-}, separators=(",", ":"))
 ASSET_SHA256 = {
     path: hashlib.sha256(content).hexdigest()
     for path, (content, _) in ASSETS.items()
@@ -133,8 +124,6 @@ def readiness_checks(*, include_opencode: bool = True,
                for path, (content, _mode) in workspace_assets.items()}
     digests.update({path: digest for path, digest in ASSET_SHA256.items()
                     if path != "/usr/local/bin/lm-opencode"})
-    digests["/etc/opencode/opencode-model.json"] = hashlib.sha256(
-        PROTECTED_CONFIG_MODEL.encode("utf-8")).hexdigest()
     digests.update({path: hashlib.sha256(content).hexdigest()
                     for path, content in PROTECTED_PLUGIN_ASSETS.items()})
     if workspace_path == SYSTEM_WORKSPACE:
@@ -188,6 +177,8 @@ def add_protected_session(data: dict, *, host_private: str, host_public: str,
             ("tui.tsx", "/etc/opencode/plugins/little-mester-host-metrics-tui/tui.tsx"),
             ("metrics-endpoint.js", "/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.js"),
             ("metrics-endpoint.d.ts", "/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-endpoint.d.ts"),
+            ("metrics-state.js", "/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-state.js"),
+            ("metrics-state.d.ts", "/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-state.d.ts"),
         ))
     for name, destination in plugin_destinations:
         source_root = (METRICS_PLUGIN_ROOT if "host-metrics-tui" in destination else PLUGIN_ROOT)
@@ -218,9 +209,7 @@ def add_protected_session(data: dict, *, host_private: str, host_public: str,
              'Acquire::https::Proxy "http://10.0.2.100:3128";\n'},
              {"path": "/etc/opencode/opencode.json", "owner": "root:root", "permissions": "0644",
               "content": protected_config},
-             {"path": "/etc/opencode/opencode-model.json", "owner": "root:root",
-              "permissions": "0644", "content": PROTECTED_CONFIG_MODEL},
-            {"path": "/etc/profile.d/little-mester-opencode.sh", "owner": "root:root",
+             {"path": "/etc/profile.d/little-mester-opencode.sh", "owner": "root:root",
              "permissions": "0644", "content": "export OPENCODE_CONFIG=/etc/opencode/opencode.json\n"
              f"export OPENCODE_CLI_CONFIG_CONTENT='{cli_config}'\n"
              "export OPENCODE_DISABLE_PROJECT_CONFIG=1\n"},

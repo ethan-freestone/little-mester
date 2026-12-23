@@ -35,6 +35,12 @@ PRODUCTION_REQUIREMENTS = (
             ("apt", "python3"), ("pacman", "python"))),
         Requirement("Git candidate pinning", "/usr/bin/git", packages=(
             ("apt", "git"), ("pacman", "git"))),
+        Requirement("Ed25519 signature verifier", "/usr/bin/openssl", packages=(
+            ("apt", "openssl"), ("pacman", "openssl"))),
+        Requirement("fixed artifact staging utility", "/usr/bin/install", packages=(
+            ("apt", "coreutils"), ("pacman", "coreutils"))),
+        Requirement("fixed artifact reader", "/usr/bin/tar", packages=(
+            ("apt", "tar"), ("pacman", "tar"))),
         Requirement("curl", "/usr/bin/curl", packages=(
             ("apt", "curl"), ("pacman", "curl"))),
         Requirement("QEMU image utility", "/usr/bin/qemu-img", packages=(
@@ -43,8 +49,6 @@ PRODUCTION_REQUIREMENTS = (
             ("apt", "qemu-system-x86"), ("pacman", "qemu-desktop"))),
         Requirement("virtiofs daemon", capability="virtiofsd", packages=(
             ("apt", "virtiofsd"), ("pacman", "virtiofsd"))),
-        Requirement("user namespace ID mapping helpers", capability="uidmap", packages=(
-            ("apt", "uidmap"), ("pacman", "shadow"))),
         Requirement("ISO creator", "/usr/bin/genisoimage", packages=(
             ("apt", "genisoimage"), ("pacman", "cdrtools"))),
         Requirement("SSH client", "/usr/bin/ssh", packages=(
@@ -61,8 +65,16 @@ PRODUCTION_REQUIREMENTS = (
         Requirement("systemd system manager", capability="systemd-manager"),
 )
 
+PROFILE_UPDATE_REQUIREMENTS = (
+    *PRODUCTION_REQUIREMENTS,
+    Requirement("Python libguestfs for offline profile updates", module="guestfs", packages=(
+        ("apt", "python3-guestfs"), ("pacman", "python-libguestfs"))),
+)
+
+
 REQUIREMENTS = {
     "production": PRODUCTION_REQUIREMENTS,
+    "profile-update": PROFILE_UPDATE_REQUIREMENTS,
     "acceptance": (
         # Acceptance adds its tests/tools without making pexpect a normal runtime dependency.
         *PRODUCTION_REQUIREMENTS,
@@ -105,10 +117,14 @@ REQUIREMENTS = {
     "ci-tools": (
         Requirement("Python pexpect module", module="pexpect", packages=(
             ("apt", "python3-pexpect"),)),
+        Requirement("QEMU x86_64", "/usr/bin/qemu-system-x86_64", packages=(
+            ("apt", "qemu-system-x86"),)),
         Requirement("socket inspection", "/usr/bin/ss", packages=(
             ("apt", "iproute2"),)),
         Requirement("OpenSSH server", packages=(
             ("apt", "openssh-server"),)),
+        Requirement("virtiofs daemon", packages=(
+            ("apt", "virtiofsd"),)),
         Requirement("terminal capability compiler", "/usr/bin/infocmp", packages=(
             ("apt", "ncurses-bin"),)),
     ),
@@ -155,12 +171,6 @@ def _capability(requirement: Requirement) -> tuple[bool, str]:
             if _executable(path):
                 return True, path
         return False, "virtiofsd must exist at one of the fixed supported paths"
-    if requirement.capability == "uidmap":
-        missing_helpers = [path for path in ("/usr/bin/newuidmap", "/usr/bin/newgidmap")
-                           if not _executable(path)]
-        if missing_helpers:
-            return False, "required namespace mapping helpers are unavailable: " + ", ".join(missing_helpers)
-        return True, "/usr/bin/newuidmap and /usr/bin/newgidmap"
     if requirement.capability == "systemd-manager":
         if not pathlib.Path("/run/systemd/system").is_dir() or not _executable("/usr/bin/systemctl"):
             return False, "responsive systemd system manager"

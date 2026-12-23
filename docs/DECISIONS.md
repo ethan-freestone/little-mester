@@ -304,10 +304,12 @@ workspace is shared live rather than checked out inside the VM.
   still works with the same flow.
 - **Host metrics routing:** Docker-mode TUI uses the internal Compose service name
   `metrics:19532`; direct-VM TUI uses the fixed guest endpoint `10.0.2.100:19532`, forwarded
-  by QEMU to the host-loopback metrics listener. The launcher selects a fixed `METRICS_MODE`
-  (`docker` or `vm`); the plugin maps only those modes and does not accept workspace-selected
-  URLs. Keep the VM route behind the existing `guestfwd` with `restrict=on`; do not publish a
-  metrics host port or add a direct host/LAN route.
+  by QEMU `guestfwd` to a mode-0600 host Unix socket private to that VM's service identity.
+  Named profiles have distinct sockets and metrics histories, and QEMU startup waits for its
+  own socket to be ready. The launcher selects a fixed `METRICS_MODE` (`docker` or `vm`); the
+  plugin maps only those modes and does not accept workspace-selected URLs. Keep the VM route
+  behind `guestfwd` with `restrict=on`; do not create a host TCP listener or add a direct
+  host/LAN route.
 - **Egress:** QEMU user networking runs with `restrict=on`; the only way out is a host-side
   allowlisting HTTP(S) proxy exposed through `guestfwd` (`10.0.2.100:3128`). Docker, apt,
   npm and pip are configured to use it. This is where `.mester-egress` `allowed_domains`
@@ -338,6 +340,63 @@ workspace is shared live rather than checked out inside the VM.
 
 The trust-boundary diagram and crossing table live in `docs/vm-architecture.md`; the
 engineering invariants are in `docs/tickets/architecture/DECISIONS.md` §K.
+
+---
+
+### C.9 Host dependency compatibility and the shared virtiofs runtime (2026-12-19)
+
+**Decision:** Ordinary supported host upgrades should not routinely break Little
+Mester. Prefer justified version ranges and capability/behavior checks over exact
+host-package version assertions when those checks preserve the required security
+properties. Do not ask users to downgrade or freeze host packages. A precise
+version requirement is justified only when the relevant interface or security
+contract cannot yet be established behaviorally; it must be reviewed and
+qualified, fail closed with an actionable prerequisite diagnostic, and have a
+separately tracked path to reduce unnecessary host-version coupling.
+
+For the immediate shared virtiofs-root correction, accept only host virtiofsd
+outputs `virtiofsd 1.13.2` and `virtiofsd 1.15.0`, after review of both release
+interfaces and confinement behavior. Keep the host package untouched. The
+existing signed shared-root builder must capture the executable's exact ELF
+`PT_INTERP` path in addition to its shared-library dependencies, validate the
+staged daemon by executing it inside the staged root, and publish only after
+that isolated probe and the shared-root verifier pass. In the workspace command,
+explicit `--inode-file-handles=never` overrides 1.15.0's changed default of
+`prefer`; retain namespace sandboxing, default kill-on-violation seccomp, and the
+existing capability, identity, process, socket, and readiness checks. Source
+review is not runtime qualification: both versions still require execution and
+confinement regressions, and hosted/physical-host results must be reported
+separately.
+
+A missing or damaged shared virtiofs root is repaired only by the existing
+explicit `./lab vm control update` transaction. It stages and validates before
+publication, preserves the prior root if staging or validation fails, and uses
+the existing maintenance lease, durable marker/journal, and exact signed
+recovery route. Startup never repairs silently; it names the shared-root
+prerequisite and recommends control update. The operation must not retarget
+profiles or alter their disks, workspaces, trust, runtime pins, or unrelated
+host infrastructure. Do not add a second repair command or installer.
+
+2026-12-20 follow-up: the named-profile workspace adapter and daemon
+compatibility policy are shared
+control-plane assets, not compatibility choices embedded in a profile pin. The
+signed control bundle installs the adapter at a separate path (leaving the
+singleton-owned helper alone) and centralizes daemon validation in the shared
+runtime-root verifier. A profile pinned to `3582061` can therefore use the
+reviewed pair after a control update without changing its runtime SHA or
+persistent state. Schema-2 manifests enumerate protected-asset identities and
+identify their committed transaction receipt. Legacy schema-1 installations
+are replaceable only when exactly one committed journal matches all installed
+candidate bytes; journal `prior` snapshots are not provenance. Missing or
+ambiguous provenance fails closed. This signed receipt reuses the existing
+control journal and transactional updater rather than adding a parallel
+manifest database or installer.
+
+The broader dependency-lifecycle inventory and policy work is deferred to ticket
+#72. Investigate whether the existing signed isolated-root mechanism can manage
+verified private artifacts for dependencies that genuinely need precise control;
+do not create a parallel installer or custom distribution. This deferred work
+does not block the current virtiofs vertical slice.
 
 ---
 
@@ -606,12 +665,12 @@ plugin loading and must not be used to register plugins or keybinds.
 - https://opencode.ai/v2/docs/cli/config (every `cli.json` setting)
 - https://opencode.ai/v2/docs/build/plugins/migrate-v1 (what changed from v1)
 
-### J.2 Where config lives in the container
+### J.2 Where config lives in the legacy agent container
 
 - **Server config** (`opencode.json`: providers, models, permissions): baked to `/etc/opencode/opencode/opencode.json`, selected by `OPENCODE_CONFIG`. This works. Local models appear.
 - **CLI/TUI config** (`cli.json`, plugin list): supplied by the `OPENCODE_CLI_CONFIG_CONTENT` env var in the Dockerfile.
 - **Plugin files**: baked to `/etc/opencode/plugins/<plugin-name>/`.
-- **Never put OpenCode config or plugins under `/home/agent` or `~/.config/opencode`.** `/home/agent` is a tmpfs (see A.4), so anything copied there at build time is hidden at runtime. Observed when we tried it: local models disappeared. The tmpfs shadowing is the likely cause.
+- **For this legacy agent container only, do not bake OpenCode config or plugins under `/home/agent` or `~/.config/opencode`.** `/home/agent` is a tmpfs (see A.4), so anything copied there at build time is hidden at runtime. This container-specific rule does not apply to persistent VM profiles, where v2.2.5's native `cli.json` must be user-writable under the guest user's XDG config directory.
 - Check that `compose.yaml` does not override or unset `OPENCODE_CONFIG` or `OPENCODE_CLI_CONFIG_CONTENT`.
 
 Dockerfile:
@@ -1110,3 +1169,43 @@ standalone TUI through a pty and asserts Ctrl+D is inert, `yq` types with the di
 opens the dialog, Esc/N/Ctrl+C cancel without exiting, and q exits. It passed on OpenCode 2.1.4 in
 the agent container; the run is recorded on ticket #37. The image must be rebuilt/restarted for the
 baked `/etc/opencode` copy to replace any stale running copy.
+
+### J.11 Native settings in persistent VM profiles
+
+OpenCode v2.2.5 reads and writes CLI/TUI settings at
+`$XDG_CONFIG_HOME/opencode/cli.json`. The protected guest runner sets
+`XDG_CONFIG_HOME=/home/mester/.config`, so ordinary settings edited through
+`Ctrl+P` → **Open settings** persist on the guest disk, independently for each
+profile. OpenCode owns that file; no Little Mester settings command or
+CLI-setting allowlist is used.
+
+The runner still points server configuration at root-owned
+`/etc/opencode/opencode.json`, overlays the immutable required TUI plugin and
+exit-protection keybindings through `OPENCODE_CLI_CONFIG_CONTENT`, and retains
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`. The writable global settings path does not
+re-enable workspace config. OpenCode's global plugin-directory discovery remains
+active inside the guest; workspace/project plugin discovery stays disabled. A
+profile user's global plugin can execute as that guest user and access the
+profile's guest-visible files and assigned workspace; this stays within the VM
+boundary and does not establish host-root access. Treat the guest disk as
+accessible to code the guest user installs.
+
+The retired Little Mester helper's
+`~/.local/state/opencode/preferences.json` is left untouched on existing guests,
+but its old model/theme values are not automatically imported. Owners may
+reselect them through OpenCode; no migration is claimed.
+
+**Pinned-binary evidence.** Before the change, OpenCode 2.2.5 was launched in a
+PTY with the protected `/etc` XDG path. Changing Theme opened **Failed to update
+CLI config**, and `/etc/opencode/cli.json` was not created. The regression
+`ProjectConfigIsolationTests.test_native_tui_settings_persist_in_user_config_with_protected_exit_plugin`
+changes a setting with a writable user XDG path, verifies mode-0600 `cli.json`
+content without launcher-owned plugins/keybindings, and confirms the protected
+exit dialog still opens. This is local pinned-binary evidence only, not guest,
+hosted, or physical owner acceptance.
+
+The separate `ProjectConfigIsolationTests.test_writable_xdg_config_discovers_and_executes_global_plugin`
+probe confirms global plugin-directory discovery directly: a plugin placed in
+the writable profile XDG config directory executes as the guest user without an
+explicit plugin-list entry. This is intentional guest-local extensibility, not a
+host isolation guarantee.

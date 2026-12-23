@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates GitHub-hosted Ubuntu 26.04 GA and rejects this
+# valid hosted-runner label. Remove this compatibility entry when the pinned
+# actionlint version recognizes ubuntu-26.04 natively.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

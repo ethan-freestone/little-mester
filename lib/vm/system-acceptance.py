@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-import os
-import contextlib
-import datetime
-import pathlib
 import grp
+import hashlib
 import importlib.util
 import ipaddress
 import json
+import os
+import pathlib
 import pwd
 import re
 import shlex
@@ -22,12 +21,20 @@ import tempfile
 import time
 import uuid
 
-
 UNIT = "little-mester-vm.service"
 PROXY_UNIT = "little-mester-vm-proxy.service"
 WORKSPACE_UNIT = "little-mester-vm-workspace.service"
 METRICS_UNIT = "little-mester-vm-metrics.service"
 SYSTEM_UNITS = (UNIT, PROXY_UNIT, WORKSPACE_UNIT, METRICS_UNIT)
+SYSTEM_RUNTIME_ASSETS = (
+    "system-vm.py", "cloud-init-status.py", "guest-compatibility.py",
+    "system-vm-workspace.py", "system-vm-metrics.py", "parent-metrics.py",
+    "parent-metrics-collect.py",
+    "guest-bootstrap.py", "host-metrics-contract.py",
+    "parent-qemu.py", "parent-provision.py",
+    "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
+    "browser-auth-session.py", "callback-listener.py",
+)
 _POLICY_DIAGNOSTIC_LIMIT = 4096
 _EFFECTIVE_COMMAND_PROPERTIES = frozenset({
     "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
@@ -37,8 +44,8 @@ _EFFECTIVE_DIAGNOSTIC_PROPERTIES = frozenset({
     "User", "Group", "ProtectSystem", "NoNewPrivileges", "DevicePolicy",
     "NeedDaemonReload", "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop",
     "ExecStopPost", "Requires", "BindsTo", "SupplementaryGroups", "ProtectHome",
-    "NoExecPaths", "ExecPaths", "ReadWritePaths", "BindPaths",
-    "RestrictAddressFamilies",
+    "NoExecPaths", "ExecPaths", "ReadWritePaths", "BindPaths", "BindReadOnlyPaths",
+    "RestrictAddressFamilies", "RuntimeDirectory", "TimeoutStartUSec", "UMask",
 })
 _FIXED_FRAGMENT_PATHS = {
     UNIT: "/etc/systemd/system/little-mester-vm.service",
@@ -51,114 +58,98 @@ _FIXED_GUARD_PATHS = {
     for unit in SYSTEM_UNITS
 }
 _WORKSPACE_DROPIN_PATH = "/etc/systemd/system/little-mester-vm-workspace.service.d/20-workspace.conf"
+_CONTROL_MANIFEST_PATH = "/usr/libexec/little-mester-vm/control-manifest.json"
+_PROFILE_CONTROL_HELPER = "/usr/libexec/little-mester-vm/profile-control"
+_PROFILE_GUARD_PATHS = {
+    unit: f"/etc/systemd/system/{unit}.d/95-profile-exclusion.conf"
+    for unit in SYSTEM_UNITS
+}
 CONFIG = pathlib.Path("/etc/little-mester-vm")
 DISK = "/var/lib/little-mester-vm/disk.qcow2"
 GUEST_PERSISTENCE_STATE = "/home/mester/.local/state"
-GUEST_PERSISTENCE_MARKER_SCRIPT = r'''import os, stat, sys
+GUEST_PERSISTENCE_MARKER_SCRIPT = r'''import os,stat,sys
 ROOT_PATH = "/"
 SYSFS_ROOT = "/sys"
-action, name, expected = sys.argv[1:4]
-if "/" in name or name in ("", ".", ".."):
-    raise SystemExit("invalid persistence marker name")
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-root_fd = os.open(ROOT_PATH, flags)
-fds = [root_fd]
+action,name,expected=sys.argv[1:4]
+def require(value,reason):
+ if not value: raise SystemExit(reason)
+require("/" not in name and name not in ("",".",".."),"name")
+uid=os.getuid()
+flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+fds=[os.open(ROOT_PATH,flags)]
 try:
-    for component in ("home", "mester", ".local", "state"):
-        fd = os.open(component, flags, dir_fd=fds[-1])
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise SystemExit("persistence directory component is not a directory")
-        if component == "home" and stat.S_IMODE(info.st_mode) & 0o022:
-            raise SystemExit("guest home parent is group or world writable")
-        if component == "mester" and info.st_uid != os.getuid():
-            raise SystemExit("guest home owner mismatch")
-        if component == "mester" and stat.S_IMODE(info.st_mode) & 0o022:
-            raise SystemExit("guest home is group or world writable")
-        if component in (".local", "state") and (
-            info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
-        ):
-            raise SystemExit("private guest state ownership or mode mismatch")
-        fds.append(fd)
-    state_fd = fds[-1]
-    root_info = os.fstat(root_fd)
-    state_info = os.fstat(state_fd)
-
-    def mount_id(fd):
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
-            for line in stream:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
-        raise SystemExit("mount identity unavailable")
-
-    root_mount_id = mount_id(root_fd)
-    if mount_id(state_fd) != root_mount_id or state_info.st_dev != root_info.st_dev:
-        raise SystemExit("guest state is not on the root mount")
-    mount_types = {}
-    with open("/proc/self/mountinfo", encoding="ascii") as stream:
-        for line in stream:
-            fields = line.split()
-            dash = fields.index("-")
-            mount_types[int(fields[0])] = fields[dash + 1]
-    if root_mount_id not in mount_types or mount_types[root_mount_id] == "virtiofs":
-        raise SystemExit("guest root mount identity/type unavailable or virtiofs")
-
-    major, minor = os.major(root_info.st_dev), os.minor(root_info.st_dev)
-    block = os.path.realpath(f"{SYSFS_ROOT}/dev/block/{major}:{minor}")
-    if not os.path.exists(block):
-        raise SystemExit("guest root block topology unavailable")
-    if os.path.exists(os.path.join(block, "partition")):
-        block = os.path.dirname(block)
-    driver = os.path.realpath(os.path.join(block, "device", "driver"))
-    if os.path.basename(driver) != "virtio_blk":
-        raise SystemExit("guest root is not backed by virtio_blk")
-
-    if action == "create":
-        marker_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o600, dir_fd=state_fd)
-        try:
-            info = os.fstat(marker_fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != state_info.st_dev
-                    or mount_id(marker_fd) != root_mount_id):
-                raise SystemExit("new persistence marker identity mismatch")
-            data = expected.encode("ascii")
-            if os.write(marker_fd, data) != len(data):
-                raise SystemExit("short persistence marker write")
-            os.fsync(marker_fd)
-        finally:
-            os.close(marker_fd)
-    elif action in ("verify", "remove"):
-        marker_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=state_fd)
-        try:
-            info = os.fstat(marker_fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_dev != state_info.st_dev
-                    or mount_id(marker_fd) != root_mount_id):
-                raise SystemExit("persistence marker identity mismatch")
-            if os.read(marker_fd, 256) != expected.encode("ascii"):
-                raise SystemExit("persistence marker content mismatch")
-        finally:
-            os.close(marker_fd)
-        if action == "remove":
-            current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
-            if (current.st_dev != info.st_dev or current.st_ino != info.st_ino
-                    or not stat.S_ISREG(current.st_mode)):
-                raise SystemExit("persistence marker changed before removal")
-            os.unlink(name, dir_fd=state_fd)
-            os.fsync(state_fd)
-    else:
-        raise SystemExit("invalid persistence marker action")
+ for component in ("home","mester",".local","state"):
+  fd=os.open(component,flags,dir_fd=fds[-1]); info=os.fstat(fd); mode=stat.S_IMODE(info.st_mode)
+  require(stat.S_ISDIR(info.st_mode),"dir_type")
+  if component=="home": require(not mode&0o022,"mode")
+  elif component=="mester": require(info.st_uid==uid and not mode&0o022,"home_id")
+  elif component in (".local","state"):
+   require(info.st_uid==uid and mode==0o700,"state_id")
+  fds.append(fd)
+ root_fd,state_fd=fds[0],fds[-1]
+ root_info,state_info=os.fstat(root_fd),os.fstat(state_fd)
+ def mount_id(fd):
+  with open("/proc/self/fdinfo/%d"%fd,encoding="ascii") as stream:
+   for line in stream:
+    if line.startswith("mnt_id:"): return int(line.split()[1])
+  raise SystemExit("mnt_id")
+ root_mount_id=mount_id(root_fd)
+ require(mount_id(state_fd)==root_mount_id and state_info.st_dev==root_info.st_dev,"mount")
+ mount_type=None
+ with open("/proc/self/mountinfo",encoding="ascii") as stream:
+  for line in stream:
+   fields=line.split()
+   if fields and fields[0]==str(root_mount_id):
+    mount_type=line.split(" - ",1)[1].split()[0]; break
+  require(mount_type is not None and mount_type!="virtiofs","fs")
+ major,minor=os.major(root_info.st_dev),os.minor(root_info.st_dev)
+ block=os.path.realpath(SYSFS_ROOT+"/dev/block/%d:%d"%(major,minor))
+ require(os.path.exists(block),"block")
+ if os.path.exists(os.path.join(block,"partition")): block=os.path.dirname(block)
+ driver=os.path.realpath(os.path.join(block,"device","driver"))
+ require(os.path.basename(driver)=="virtio_blk","driver")
+ def valid_marker(fd):
+  info=os.fstat(fd)
+  return (stat.S_ISREG(info.st_mode) and info.st_uid==uid
+          and stat.S_IMODE(info.st_mode)==0o600 and info.st_dev==state_info.st_dev
+          and mount_id(fd)==root_mount_id)
+ if action=="create":
+  marker_fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=state_fd)
+  try:
+   require(valid_marker(marker_fd),"new_id")
+   view=memoryview(expected.encode("ascii"))
+   while view:
+    count=os.write(marker_fd,view); require(count>0,"short_write"); view=view[count:]
+   os.fsync(marker_fd)
+  finally: os.close(marker_fd)
+  os.fsync(state_fd)
+ elif action in ("verify","remove","remove-if-present"):
+  try:
+   marker_fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=state_fd)
+  except FileNotFoundError:
+   if action=="remove-if-present": raise SystemExit(0)
+   raise
+  try:
+   info=os.fstat(marker_fd)
+   require(valid_marker(marker_fd),"id")
+   content=os.read(marker_fd,len(expected)+1)
+   data=expected.encode("ascii")
+   require(content==data or action=="remove-if-present" and data.startswith(content),"marker_content")
+  finally: os.close(marker_fd)
+  if action in ("remove","remove-if-present"):
+   current=os.stat(name,dir_fd=state_fd,follow_symlinks=False)
+   require((current.st_dev,current.st_ino)==(info.st_dev,info.st_ino)
+            and stat.S_ISREG(current.st_mode),"changed")
+   os.unlink(name,dir_fd=state_fd); os.fsync(state_fd)
+ else: raise SystemExit("action")
 finally:
-    for fd in reversed(fds):
-        os.close(fd)
+ for fd in reversed(fds): os.close(fd)
 '''
 
 
 def _guest_persistence_marker_command(action: str, marker: str, expected: str) -> str:
     """Validate guest root storage and operate on one marker via verified dirfds."""
-    if action not in {"create", "verify", "remove"}:
+    if action not in {"create", "verify", "remove", "remove-if-present"}:
         raise ValueError("invalid guest persistence marker action")
     if pathlib.PurePosixPath(marker).name != marker or not marker.startswith(".lm-system-accept-"):
         raise ValueError("invalid guest persistence marker name")
@@ -168,6 +159,18 @@ def _guest_persistence_marker_command(action: str, marker: str, expected: str) -
 
 class AcceptanceError(RuntimeError):
     safe_report_message = True
+
+
+class ProfileStateUnavailable(AcceptanceError):
+    """The fixed verifier refused a failed/transitional selected service state."""
+
+
+class WorkspaceNoSyncCoherenceError(AcceptanceError):
+    """A completed no-sync fixture did not retain the expected bytes."""
+
+
+class WorkspaceNoSyncSecurityError(AcceptanceError):
+    """A no-sync fixture violated its fixed type, identity, or confinement."""
 
 
 class EffectivePropertiesError(AcceptanceError):
@@ -226,10 +229,24 @@ def _safe_effective_observation(property_name: str, value: str) -> str:
                 f"entries={len(value.split())}")
     if property_name in ("Requires", "BindsTo"):
         return f"dependency-list mismatch;entries={len(value.split())}"
-    if property_name in ("ExecPaths", "ReadWritePaths"):
+    if property_name in ("ExecPaths", "ReadWritePaths", "ReadOnlyPaths"):
         return f"path-list mismatch;entries={len(value.split())}"
-    if property_name == "BindPaths":
-        return f"bind-list mismatch;fields={len(value.split(':'))}"
+    if property_name == "RuntimeDirectory":
+        if value == "little-mester-vm-metrics":
+            return "private-metrics-runtime"
+        if value == (
+                "little-mester-vm-workspace little-mester-vm-workspace-share "
+                "little-mester-vm-workspace-staging"):
+            return "workspace-runtime-directories"
+        return "unexpected"
+    if property_name == "RuntimeDirectoryMode":
+        return value if value == "0700" else "unexpected"
+    if property_name == "TimeoutStartUSec":
+        return value if value == "45s" else "unexpected"
+    if property_name in ("BindPaths", "BindReadOnlyPaths"):
+        entries = value.split()
+        return (f"bind-list mismatch;entries={len(entries)};"
+                f"fields={','.join(str(len(item.split(':'))) for item in entries[:8]) or '0'}")
     return "<unrecognized>"
 
 
@@ -337,7 +354,8 @@ def _maintenance_condition_state(conditions, marker: str) -> str:
     return "present"
 
 
-def _effective_maintenance_condition(unit: str) -> str:
+def effective_maintenance_condition(unit: str) -> str:
+    """Return the canonical state of the effective negated maintenance condition."""
     manager = "org.freedesktop.systemd1"
     manager_path = "/org/freedesktop/systemd1"
     try:
@@ -447,99 +465,37 @@ def _render_effective_policy_mismatches(mismatches: list[dict[str, str]]) -> str
     return rendered
 
 
+_STAGE_REPORTING_SPEC = importlib.util.spec_from_file_location(
+    "system_acceptance_stage_reporting", pathlib.Path(__file__).with_name("vm-stage-reporting.py"))
+if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
+    raise RuntimeError("shared VM stage reporter is unavailable")
+_STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
+_STAGE_REPORTING_SPEC.loader.exec_module(_STAGE_REPORTING)
+StageTimer = _STAGE_REPORTING.StageTimer
+Stage = _STAGE_REPORTING.Stage
+_TUI_ACCEPTANCE_SPEC = importlib.util.spec_from_file_location(
+    "system_acceptance_tui", pathlib.Path(__file__).with_name("tui-acceptance.py"))
+if _TUI_ACCEPTANCE_SPEC is None or _TUI_ACCEPTANCE_SPEC.loader is None:
+    raise RuntimeError("shared VM TUI acceptance is unavailable")
+_TUI_ACCEPTANCE = importlib.util.module_from_spec(_TUI_ACCEPTANCE_SPEC)
+_TUI_ACCEPTANCE_SPEC.loader.exec_module(_TUI_ACCEPTANCE)
 _DIAGNOSTIC_OUTPUT_LIMIT = 1200
-_SENSITIVE_OUTPUT_LINE = re.compile(
-    r"(?i)(auth|permission denied|publickey|private key|identity|password|token|secret|"
-    r"credential|bearer|authorization|ssh.agent|host key)"
-)
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
-_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
-    re.IGNORECASE | re.DOTALL,
-)
-_URL_CREDENTIALS = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
-_BEARER_CREDENTIAL = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
-_GITHUB_TOKEN = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{10,}\b")
-_GITHUB_FINE_GRAINED_TOKEN = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
-
-_TIMED_STAGE_LABELS = frozenset({
-    "initial_vm_start_readiness", "acceptance_checks", "clean_vm_shutdown",
-    "same_disk_restart_readiness", "forced_stop_recovery", "final_cleanup",
-    "candidate_install", "fresh_provisioning", "image_download_checksum",
-    "image_conversion_resize", "cloud_seed_generation", "guest_readiness_ssh",
-    "network_boundaries", "persistence_fixture", "host_metrics_transport",
-    "direct_egress_blocked", "opencode_tui",
-})
-
-
-class StageTimer:
-    """Emit bounded, secret-free, flushed stage timing records."""
-
-    def __init__(self, stream=None, *, wall_clock=None, monotonic=None):
-        self.stream = sys.stdout if stream is None else stream
-        self.wall_clock = (wall_clock if wall_clock is not None else
-                           lambda: datetime.datetime.now(datetime.timezone.utc))
-        self.monotonic = time.monotonic if monotonic is None else monotonic
-
-    @contextlib.contextmanager
-    def timed_stage(self, label: str):
-        if label not in _TIMED_STAGE_LABELS:
-            raise ValueError("stage label is not allowlisted")
-        started = self.monotonic()
-        self._emit("START", label, self.wall_clock())
-        outcome = "PASS"
-        try:
-            yield
-        except BaseException:
-            outcome = "FAIL"
-            raise
-        finally:
-            elapsed_ms = max(0, round((self.monotonic() - started) * 1000))
-            try:
-                self._emit("END", label, self.wall_clock(),
-                           elapsed_ms=elapsed_ms, outcome=outcome)
-            except BaseException:
-                # Timing must never replace an operation's original failure.
-                if outcome == "PASS":
-                    raise
-
-    def _emit(self, event: str, label: str, timestamp: datetime.datetime, **extra) -> None:
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise ValueError("stage clock must return a timezone-aware timestamp")
-        timestamp = timestamp.astimezone(datetime.timezone.utc)
-        record = {"event": event, "label": label,
-                  "timestamp": timestamp.isoformat().replace("+00:00", "Z"), **extra}
-        self.stream.write("system_vm_stage=" + json.dumps(record, separators=(",", ":")) + "\n")
-        self.stream.flush()
 
 
 def _safe_output(value: bytes | str | None) -> str:
-    if not value:
-        return ""
-    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
-    text = _ANSI_ESCAPE.sub("", text)
-    text = _CONTROL_CHARS.sub("", text)
-    text = _PRIVATE_KEY_BLOCK.sub("[private-key-redacted]", text)
-    text = _URL_CREDENTIALS.sub(r"\1[credentials-redacted]@", text)
-    text = _BEARER_CREDENTIAL.sub("Bearer [redacted]", text)
-    text = _GITHUB_TOKEN.sub("[github-token-redacted]", text)
-    text = _GITHUB_FINE_GRAINED_TOKEN.sub("[github-token-redacted]", text)
-    lines = [line.strip() for line in text.splitlines()
-             if line.strip() and not _SENSITIVE_OUTPUT_LINE.search(line)]
-    joined = "\n".join(lines)
-    return joined[:_DIAGNOSTIC_OUTPUT_LIMIT] + (
-        "…[truncated]" if len(joined) > _DIAGNOSTIC_OUTPUT_LIMIT else "")
+    return _STAGE_REPORTING.sanitize_output(value, limit=_DIAGNOSTIC_OUTPUT_LIMIT)
 
 
 def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
-        operation: str = "fixed acceptance command") -> subprocess.CompletedProcess:
+        operation: str = "fixed acceptance command", stream: bool = False,
+        reporter=None, stage: Stage | None = None, progress_interval: float = 0,
+        progress=None) -> subprocess.CompletedProcess:
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE if capture else None,
-                                stderr=subprocess.PIPE if capture else None,
-                                timeout=timeout, check=False,
-                                env={**os.environ, "LC_ALL": "C"})
+        result = _STAGE_REPORTING.run_process(
+            argv, timeout=timeout, capture=capture, stream=stream,
+            output_limit=256 * 1024, reporter=reporter, stage=stage,
+            operation=operation, progress_interval=progress_interval,
+            progress=progress, env={**os.environ, "LC_ALL": "C"})
     except subprocess.TimeoutExpired as error:
         output = _safe_output(error.stderr)
         detail = f"; stderr={output}" if output else ""
@@ -551,14 +507,61 @@ def run(argv: list[str], *, timeout: float = 30, capture: bool = True,
         output = _safe_output(result.stderr)
         detail = f"; stderr={output}" if output else ""
         raise AcceptanceError(f"{operation} failed (exit={result.returncode}){detail}")
+    if capture and result.output_truncated:
+        raise AcceptanceError(f"{operation} exceeded the bounded output capture")
     return result
 
 
 def service_state(unit: str, *, timeout: float = 30) -> dict[str, str]:
     result = run(["/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState",
-                  "--property=ActiveState", "--property=MainPID", "--property=Result", unit],
+                  "--property=ActiveState", "--property=SubState", "--property=MainPID",
+                  "--property=Result", unit],
                  timeout=timeout)
     return dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+
+
+def _lifecycle_progress(units: tuple[str, ...]):
+    """Return bounded state fields for the shared subprocess progress reporter."""
+    field_names = ("vm_state", "proxy_state", "workspace_state", "metrics_state")
+    last_journal = [-30.0]
+
+    def collect(elapsed: float) -> dict[str, object]:
+        fields: dict[str, object] = {"phase": "systemd-start"}
+        for index, unit in enumerate(units):
+            name = field_names[index] if index < len(field_names) else f"unit_{index}_state"
+            try:
+                state = service_state(unit, timeout=1)
+                fields[name] = (state.get("ActiveState", "unknown") + "/"
+                                + state.get("SubState", "unknown"))
+                if index == 0:
+                    fields["main_pid"] = int(state.get("MainPID", "0"))
+            except (AcceptanceError, OSError, ValueError):
+                fields[name] = "unavailable"
+        if elapsed - last_journal[0] >= 30:
+            last_journal[0] = elapsed
+            try:
+                journal = run(
+                    ["/usr/bin/journalctl", "--no-pager", "-n", "60", "-o", "cat",
+                     *[argument for unit in units for argument in ("-u", unit)]],
+                    timeout=2, operation="read_guest_readiness_progress")
+                for line in reversed(journal.stdout.decode("utf-8", "replace").splitlines()):
+                    if not line.startswith("system_vm_stage="):
+                        continue
+                    try:
+                        record = json.loads(line.partition("=")[2])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if (record.get("event") == "PROGRESS"
+                            and record.get("label") == "guest_readiness_ssh"):
+                        fields["guest_phase"] = record.get("phase", "unknown")
+                        fields["guest_attempts"] = record.get("attempts", 0)
+                        fields["guest_last"] = record.get("last", "unknown")
+                        break
+            except (AcceptanceError, OSError, ValueError, subprocess.SubprocessError):
+                fields["guest_phase"] = "journal-unavailable"
+        return fields
+
+    return collect
 
 
 def _verify_workspace_daemon_privileges() -> None:
@@ -577,8 +580,8 @@ def _verify_workspace_daemon_privileges() -> None:
         if ":" in line:
             key, value = line.split(":", 1)
             values[key] = value.strip()
-    if values.get("NoNewPrivs") != "0":
-        raise AcceptanceError("workspace daemon has effective NoNewPrivs set; virtiofsd ID mapping cannot work")
+    if values.get("NoNewPrivs") != "1":
+        raise AcceptanceError("workspace daemon does not retain the required NoNewPrivs confinement")
 
 
 def _effective_argv(value: str) -> tuple[str, str]:
@@ -652,9 +655,9 @@ def _mark(progress, name: str, **evidence) -> None:
 
 
 def render_workspace_unit_template(payload: bytes, *, owner: str, owner_group: str) -> bytes:
-    """Render the exact fixed owner identity in both workspace unit positions."""
-    markers = ((b"@LM_VM_OWNER@", owner, 2),
-               (b"@LM_VM_OWNER_GROUP@", owner_group, 1))
+    """Render the owner argument; the finite bootstrap itself runs as root."""
+    markers = ((b"@LM_VM_OWNER@", owner, 1),
+               (b"@LM_VM_OWNER_GROUP@", owner_group, 0))
     for marker, value, count in markers:
         if payload.count(marker) != count:
             raise AcceptanceError("candidate workspace unit identity marker is ambiguous")
@@ -666,7 +669,69 @@ def render_workspace_unit_template(payload: bytes, *, owner: str, owner_group: s
     return payload
 
 
-def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str, str]]:
+def _unit_directive_value(unit_text: str, name: str) -> str:
+    """Read one unambiguous fixed directive from a shipped unit template."""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+        raise AcceptanceError("candidate systemd directive name is invalid")
+    prefix = f"{name}="
+    values = [line[len(prefix):] for line in unit_text.splitlines()
+              if line.startswith(prefix)]
+    if len(values) != 1 or not values[0]:
+        raise AcceptanceError(f"candidate workspace unit has no unique {name} directive")
+    return values[0]
+
+
+def _control_manifest_guard_state() -> bool:
+    """Use the signed root helper's single manifest/receipt verifier."""
+    manifest_path = pathlib.Path(_CONTROL_MANIFEST_PATH)
+    try:
+        os.lstat(manifest_path)
+    except FileNotFoundError:
+        if any(pathlib.Path(path).exists() or pathlib.Path(path).is_symlink()
+               for path in _PROFILE_GUARD_PATHS.values()):
+            raise AcceptanceError("profile exclusion guard exists without its signed manifest")
+        return False
+    except OSError as error:
+        raise AcceptanceError("profile exclusion manifest is unsafe or unavailable") from error
+    result = run(
+        ["/usr/bin/sudo", "-n", _PROFILE_CONTROL_HELPER, "verify-control-manifest"],
+        timeout=30, operation="verify signed profile-control manifest and receipt")
+    if result.stdout != b"control_manifest=verified\n":
+        raise AcceptanceError("profile exclusion manifest verifier returned invalid state")
+    return True
+
+
+def _optional_workspace_assignment(workspace_policy, *, uid: int,
+                                   required: bool):
+    """Allow only a truly absent assignment for static, stopped layout checks."""
+    try:
+        os.lstat(workspace_policy.ASSIGNMENT)
+    except FileNotFoundError:
+        if required:
+            raise AcceptanceError(
+                "owner acceptance requires an explicit fixed-system workspace assignment")
+        return None
+    except OSError as error:
+        raise AcceptanceError("workspace assignment cannot be inspected safely") from error
+    try:
+        return workspace_policy.read_assignment(workspace_policy.ASSIGNMENT, uid=uid)
+    except (workspace_policy.Refused, OSError) as error:
+        raise AcceptanceError("workspace assignment is unavailable or invalid") from error
+
+
+def _load_workspace_policy(root: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(
+        "verify_system_vm_workspace", root / "lib/vm/system-vm-workspace.py")
+    if spec is None or spec.loader is None:
+        raise AcceptanceError("workspace assignment verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def verify(root: pathlib.Path, progress=None, *,
+           require_workspace: bool = False) -> tuple[dict[str, str], dict[str, str]]:
     """Read-only verification: never starts, stops, installs, or repairs anything."""
     manager = run(["/usr/bin/systemctl", "show", "--property=Version", "--value"], timeout=5)
     if not manager.stdout.strip():
@@ -685,11 +750,7 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
         raise AcceptanceError("all fixed production systemd units must already be loaded")
     # Validate the immutable installed runtime and protected disk identity without mutation.
     runtime = pathlib.Path("/usr/lib/little-mester-vm")
-    for name in ("system-vm.py", "guest-compatibility.py", "system-vm-workspace.py", "system-vm-metrics.py",
-                 "parent-metrics.py", "parent-metrics-collect.py", "guest-opencode-preferences.py",
-                 "guest-bootstrap.py", "parent-qemu.py", "parent-provision.py",
-                 "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
-                 "browser-auth-session.py", "callback-listener.py"):
+    for name in SYSTEM_RUNTIME_ASSETS:
         path = runtime / name
         info = os.lstat(path)
         if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
@@ -742,21 +803,18 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
                 or stat.S_IMODE(info.st_mode) != 0o644 or target.read_bytes() != source.read_bytes()):
             raise AcceptanceError(f"deployed OpenCode plugin differs from candidate: {name}")
-    for name in ("package.json", "tui.tsx", "metrics-endpoint.js", "metrics-endpoint.d.ts"):
+    for name in ("package.json", "tui.tsx", "metrics-endpoint.js", "metrics-endpoint.d.ts",
+                 "metrics-state.js", "metrics-state.d.ts"):
         source = root / "agent/opencode/plugins/host-metrics-tui" / name
         target = runtime / "host-metrics-tui" / name
         info = os.lstat(target)
         if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != 0
                 or stat.S_IMODE(info.st_mode) != 0o644 or target.read_bytes() != source.read_bytes()):
             raise AcceptanceError(f"deployed host metrics plugin differs from candidate: {name}")
-    workspace_spec = importlib.util.spec_from_file_location(
-        "verify_system_vm_workspace", root / "lib/vm/system-vm-workspace.py")
-    if workspace_spec is None or workspace_spec.loader is None:
-        raise AcceptanceError("workspace assignment verifier is unavailable")
-    workspace_policy = importlib.util.module_from_spec(workspace_spec)
-    sys.modules[workspace_spec.name] = workspace_policy
-    workspace_spec.loader.exec_module(workspace_policy)
-    assignment = workspace_policy.read_assignment(workspace_policy.ASSIGNMENT, uid=os.getuid())
+    workspace_policy = _load_workspace_policy(root)
+    assignment = _optional_workspace_assignment(
+        workspace_policy, uid=os.getuid(), required=require_workspace)
+    profile_guard_installed = _control_manifest_guard_state()
     properties = {}
     property_errors = {}
     for unit in SYSTEM_UNITS:
@@ -768,7 +826,10 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
                        "--property=ExecStartPre", "--property=ExecStartPost", "--property=ExecStop",
                        "--property=ExecStopPost", "--property=ProtectHome",
                        "--property=RestrictAddressFamilies", "--property=ReadWritePaths",
-                       "--property=BindPaths",
+                       "--property=ReadOnlyPaths", "--property=RuntimeDirectory",
+                        "--property=RuntimeDirectoryMode", "--property=TimeoutStartUSec",
+                        "--property=UMask",
+                       "--property=BindPaths", "--property=BindReadOnlyPaths",
                        "--property=Requires", "--property=BindsTo", "--property=After",
                        "--property=SupplementaryGroups",
                        "--property=NoExecPaths", "--property=ExecPaths",
@@ -782,47 +843,54 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
     proxy_properties = properties[PROXY_UNIT]
     workspace_properties = properties[WORKSPACE_UNIT]
     metrics_properties = properties[METRICS_UNIT]
-    qemu_spec = importlib.util.spec_from_file_location(
-        "candidate_parent_qemu", root / "lib/vm/parent-qemu.py")
-    if qemu_spec is None or qemu_spec.loader is None:
-        raise AcceptanceError("candidate QEMU argument builder is unavailable")
-    qemu = importlib.util.module_from_spec(qemu_spec)
-    qemu_spec.loader.exec_module(qemu)
-    expected_qemu = qemu.build_system_qemu_argv(
-        executable="/usr/bin/qemu-system-x86_64", disk_path=DISK,
-        seed_iso="/var/lib/little-mester-vm/seed.iso", ssh_port=22222,
-        proxy_port=32128, qmp_socket="/run/little-mester-vm/qmp.sock",
-        vm_name="little-mester-system-vm",
-        virtiofs_socket="/run/little-mester-vm-workspace/virtiofs.sock")
     helper = ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py",
               "locked-service"]
     expected_qemu_command = [*helper, "qemu"]
     expected_proxy = [*helper, "proxy"]
-    owner_account = pwd.getpwuid(assignment.uid)
+    owner_account = pwd.getpwuid(os.getuid() if assignment is None else assignment.uid)
     owner_name = owner_account.pw_name
     expected_workspace = [*helper, "workspace", f"--owner={owner_name}"]
     expected_metrics = [*helper, "metrics"]
+    workspace_unit_template = (root / "systemd/little-mester-vm-workspace.service").read_text(
+        encoding="utf-8")
+    workspace_runtime_directories = _unit_directive_value(
+        workspace_unit_template, "RuntimeDirectory")
+    workspace_start_timeout = _unit_directive_value(
+        workspace_unit_template, "TimeoutStartSec")
+    workspace_start_post = shlex.split(_unit_directive_value(
+        workspace_unit_template, "ExecStartPost"))
     guard_command = ["/usr/bin/flock", "--shared", "--nonblock",
                      "/etc/little-mester-vm/code-update.lock", "/usr/bin/true"]
+    profile_guard_command = ["/usr/bin/python3", "-I", _PROFILE_CONTROL_HELPER,
+                             "singleton-start-guard"]
+    expected_pre = (["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "check"],
+                    guard_command)
+    expected_component_pre = (guard_command,)
+    if profile_guard_installed:
+        expected_pre = (*expected_pre, profile_guard_command)
+        expected_component_pre = (*expected_component_pre, profile_guard_command)
     expected_unit_commands = {
         "ExecStart": expected_qemu_command,
-        "ExecStartPre": (["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "check"],
-                          guard_command),
+        "ExecStartPre": expected_pre,
         "ExecStartPost": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "guest-ready"],
         "ExecStop": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "qmp-stop", "$MAINPID"],
     }
     expected_proxy_commands = {
         "ExecStart": expected_proxy,
-        "ExecStartPre": (guard_command,),
+        "ExecStartPre": expected_component_pre,
         "ExecStartPost": ["/usr/bin/python3", "-I", "/usr/lib/little-mester-vm/system-vm.py", "proxy-ready"],
     }
     expected_workspace_commands = {
         "ExecStart": expected_workspace,
-        "ExecStartPre": (guard_command,),
-        "ExecStartPost": ["/usr/bin/python3", "-I",
-                          "/usr/lib/little-mester-vm/system-vm-workspace.py", "socket-permissions"],
+        "ExecStartPre": expected_component_pre,
+        "ExecStartPost": workspace_start_post,
     }
-    expected_metrics_commands = {"ExecStart": expected_metrics, "ExecStartPre": (guard_command,)}
+    expected_metrics_commands = {
+        "ExecStart": expected_metrics,
+        "ExecStartPre": expected_component_pre,
+        "ExecStartPost": ["/usr/bin/python3", "-I",
+                          "/usr/lib/little-mester-vm/system-vm.py", "metrics-ready"],
+    }
 
     expected_dropins = {
         UNIT: "/etc/systemd/system/little-mester-vm.service.d/90-code-update-guard.conf",
@@ -835,7 +903,7 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
     condition_states = {}
     for unit in SYSTEM_UNITS:
         try:
-            condition_states[unit] = _effective_maintenance_condition(unit)
+            condition_states[unit] = effective_maintenance_condition(unit)
         except (AcceptanceError, ValueError, UnicodeError, TypeError):
             condition_states[unit] = "malformed/unsupported"
 
@@ -857,15 +925,14 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
         compare(unit, "FragmentPath", "fixed fragment path",
                 unit_values.get("FragmentPath", ""),
                 unit_values.get("FragmentPath") == _FIXED_FRAGMENT_PATHS[unit])
-        if unit == WORKSPACE_UNIT:
-            expected_workspace_dropins = {workspace_dropin, expected_dropins[unit]}
-            compare(unit, "DropInPaths", "exact assignment and guard drop-ins",
-                    unit_values.get("DropInPaths", ""),
-                    set(unit_values.get("DropInPaths", "").split()) == expected_workspace_dropins)
-        else:
-            compare(unit, "DropInPaths", "contains fixed guard drop-in",
-                    unit_values.get("DropInPaths", ""),
-                    expected_dropins[unit] in unit_values.get("DropInPaths", "").split())
+        expected_unit_dropins = {expected_dropins[unit]}
+        if profile_guard_installed:
+            expected_unit_dropins.add(_PROFILE_GUARD_PATHS[unit])
+        if unit == WORKSPACE_UNIT and assignment is not None:
+            expected_unit_dropins.add(workspace_dropin)
+        compare(unit, "DropInPaths", "exact manifest-bound drop-in set",
+                unit_values.get("DropInPaths", ""),
+                set(unit_values.get("DropInPaths", "").split()) == expected_unit_dropins)
         compare(unit, "Conditions", "effective negated maintenance-marker condition",
                 condition_states[unit], condition_states[unit] == "present")
         compare(unit, "NeedDaemonReload", "no", unit_values.get("NeedDaemonReload", ""),
@@ -906,6 +973,10 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
             compare(UNIT, property_name, "includes proxy/workspace/metrics", observed, matches)
         observed = vm_properties.get("ExecStopPost", "")
         compare(UNIT, "ExecStopPost", "empty or -", observed, observed in ("", "-"))
+        read_only = set(vm_properties.get("ReadOnlyPaths", "").split())
+        compare(UNIT, "ReadOnlyPaths", "includes private metrics socket directory",
+                vm_properties.get("ReadOnlyPaths", ""),
+                "/run/little-mester-vm-metrics" in read_only)
 
     if PROXY_UNIT in unit_properties:
         for name, expected in (("User", "lm-vm-proxy"), ("Group", "lm-vm-proxy"),
@@ -917,15 +988,20 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
             compare(PROXY_UNIT, name, "empty or -", observed, observed in ("", "-"))
 
     if WORKSPACE_UNIT in unit_properties:
-        workspace_group = grp.getgrgid(owner_account.pw_gid).gr_name
         workspace_checks = (
-            ("User", owner_name, workspace_properties.get("User", "") == owner_name),
-            ("Group", workspace_group, workspace_properties.get("Group", "") == workspace_group),
-            ("SupplementaryGroups", "includes lm-vm-control",
-             "lm-vm-control" in workspace_properties.get("SupplementaryGroups", "")),
+            ("User", "root bootstrap",
+             workspace_properties.get("User", "") in ("", "root", "0")),
+            ("Group", "lm-vm-control",
+             workspace_properties.get("Group", "") == "lm-vm-control"),
+            ("SupplementaryGroups", "empty",
+             not workspace_properties.get("SupplementaryGroups", "").split()),
             ("ProtectHome", "tmpfs", workspace_properties.get("ProtectHome") == "tmpfs"),
             ("ProtectSystem", "strict", workspace_properties.get("ProtectSystem") == "strict"),
-            ("NoNewPrivileges", "no", workspace_properties.get("NoNewPrivileges") == "no"),
+            ("BindReadOnlyPaths", "fixed read-only recursive runtime root",
+             workspace_policy.effective_bind_paths_match(
+                 workspace_properties.get("BindReadOnlyPaths", ""),
+                 [(workspace_policy.RUNTIME_ROOT, workspace_policy.RUNTIME_ROOT)])),
+            ("NoNewPrivileges", "yes", workspace_properties.get("NoNewPrivileges") == "yes"),
             ("NoExecPaths", "/", workspace_properties.get("NoExecPaths") == "/"),
             ("ExecPaths", "includes fixed executable paths",
              all(path in workspace_properties.get("ExecPaths", "")
@@ -936,33 +1012,70 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
         for property_name, expected, matches in workspace_checks:
             compare(WORKSPACE_UNIT, property_name, expected,
                     workspace_properties.get(property_name, ""), matches)
+        compare(WORKSPACE_UNIT, "RuntimeDirectory", "candidate workspace runtime directories",
+                workspace_properties.get("RuntimeDirectory", ""),
+                workspace_properties.get("RuntimeDirectory", "") == workspace_runtime_directories)
+        compare(WORKSPACE_UNIT, "TimeoutStartUSec", "candidate workspace startup timeout",
+                workspace_properties.get("TimeoutStartUSec", ""),
+                workspace_properties.get("TimeoutStartUSec", "") == workspace_start_timeout)
         bind_value = workspace_properties.get("BindPaths", "")
-        bind_matches = workspace_policy.effective_bind_paths_match(
-            bind_value, assignment.path, workspace_policy.SHARE_DIR)
-        compare(WORKSPACE_UNIT, "BindPaths", "assigned source to fixed share (rbind)",
-                bind_value, bind_matches)
+        if assignment is None:
+            bind_matches = bind_value in ("", "-")
+            compare(WORKSPACE_UNIT, "BindPaths", "no workspace bind without an assignment",
+                    bind_value, bind_matches)
+            if states[2].get("ActiveState") != "inactive":
+                compare(WORKSPACE_UNIT, "ActiveState", "inactive without an assignment",
+                        states[2].get("ActiveState", ""), False)
+        else:
+            bind_matches = workspace_policy.effective_bind_paths_match(
+                bind_value, [(assignment.path, workspace_policy.SHARE_DIR)])
+            compare(WORKSPACE_UNIT, "BindPaths", "assigned source to fixed share (rbind)",
+                    bind_value, bind_matches)
 
     if METRICS_UNIT in unit_properties:
         for name, expected in (("User", "lm-vm"), ("Group", "lm-vm"),
                                ("ProtectSystem", "strict"), ("NoNewPrivileges", "yes"),
-                               ("DevicePolicy", "closed"),
-                               ("RestrictAddressFamilies", "AF_INET")):
+                                ("DevicePolicy", "closed"),
+                                ("RuntimeDirectory", "little-mester-vm-metrics"),
+                                ("RuntimeDirectoryMode", "0700"),
+                                ("UMask", "0177")):
             observed = metrics_properties.get(name, "")
             compare(METRICS_UNIT, name, expected, observed, observed == expected)
+        families = set(metrics_properties.get("RestrictAddressFamilies", "").split())
+        compare(METRICS_UNIT, "RestrictAddressFamilies", "AF_UNIX",
+                metrics_properties.get("RestrictAddressFamilies", ""),
+                families == {"AF_UNIX"})
+        read_write = set(metrics_properties.get("ReadWritePaths", "").split())
+        compare(METRICS_UNIT, "ReadWritePaths", "includes its private metrics runtime",
+                metrics_properties.get("ReadWritePaths", ""),
+                "/run/little-mester-vm-metrics" in read_write)
 
     dropin = pathlib.Path(workspace_dropin)
-    try:
-        dropin_info = os.lstat(dropin)
-        dropin_matches = (stat.S_ISREG(dropin_info.st_mode) and not stat.S_ISLNK(dropin_info.st_mode)
-                          and dropin_info.st_uid == 0 and stat.S_IMODE(dropin_info.st_mode) == 0o644
-                          and dropin_info.st_nlink == 1
-                          and dropin.read_bytes()
-                          == workspace_policy._systemd_bind_path(assignment.path).encode("utf-8"))
-    except OSError:
-        dropin_matches = False
+    if assignment is None:
+        try:
+            os.lstat(dropin)
+        except FileNotFoundError:
+            dropin_matches = True
+        except OSError:
+            dropin_matches = False
+        else:
+            dropin_matches = False
+    else:
+        try:
+            dropin_info = os.lstat(dropin)
+            dropin_matches = (stat.S_ISREG(dropin_info.st_mode)
+                              and not stat.S_ISLNK(dropin_info.st_mode)
+                              and dropin_info.st_uid == 0
+                              and stat.S_IMODE(dropin_info.st_mode) == 0o644
+                              and dropin_info.st_nlink == 1
+                              and dropin.read_bytes()
+                              == workspace_policy._systemd_bind_path(assignment.path).encode("utf-8"))
+        except OSError:
+            dropin_matches = False
     if not dropin_matches:
         compare(WORKSPACE_UNIT, "BindPaths", "exact protected assignment drop-in",
-                "unavailable or differs from assigned bind", False)
+                "unexpected, unavailable, or differs from assignment",
+                False)
 
     if mismatches:
         raise AcceptanceError(
@@ -970,7 +1083,7 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
             + _render_effective_policy_mismatches(mismatches))
     metrics_service = service_state(METRICS_UNIT)
     if metrics_service.get("ActiveState") == "active":
-        _metrics_loopback_check()
+        _metrics_socket_check(service_unit=METRICS_UNIT)
     identity = disk_identity()
     _mark(progress, "deployed_candidate_verification",
           initial_vm_state=states[0], initial_proxy_state=states[1],
@@ -978,6 +1091,96 @@ def verify(root: pathlib.Path, progress=None) -> tuple[dict[str, str], dict[str,
     print("system_vm_gate=deployed_candidate_verification:PASS")
     print(f"system_vm_verify=PASS disk_device={identity[0]} disk_inode={identity[1]}")
     return states[0], states[1]
+
+
+def accept_workspace(root: pathlib.Path, progress=None) -> int:
+    """Qualify the production workspace service without starting the VM or guest."""
+    verify(root, progress=progress, require_workspace=True)
+    before = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+    active = [before[unit].get("ActiveState") == "active" for unit in SYSTEM_UNITS]
+    if all(active):
+        if any(int(before[unit].get("MainPID", "0")) <= 1 for unit in SYSTEM_UNITS):
+            raise AcceptanceError("active workspace lifecycle has an invalid MainPID")
+        started_here = False
+        workspace_pid = before[WORKSPACE_UNIT]["MainPID"]
+    elif not any(active) and all(
+            before[unit].get("ActiveState") == "inactive"
+            and before[unit].get("MainPID") == "0" for unit in SYSTEM_UNITS):
+        started_here = True
+        workspace_pid = None
+    else:
+        raise AcceptanceError(
+            "fixed VM lifecycle state is mixed or failed; preserving all services")
+
+    workspace_policy = _load_workspace_policy(root)
+    failure: BaseException | None = None
+    cleanup_failure: BaseException | None = None
+    try:
+        if started_here:
+            run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", WORKSPACE_UNIT],
+                timeout=60, operation="start isolated workspace unit")
+            workspace = _wait_active(WORKSPACE_UNIT, timeout=45,
+                                     operation="wait for isolated workspace readiness")
+            workspace_pid = workspace.get("MainPID")
+            if workspace_pid is None or int(workspace_pid) <= 1:
+                raise AcceptanceError("workspace service entered active state without its daemon PID")
+
+        # Type=notify startup's root ExecStartPost has already proved namespace
+        # confinement and the single-client accept loop. Never connect-probe it.
+        _verify_workspace_daemon_privileges()
+        workspace_policy.verify_service_socket()
+        checked = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+        for unit in SYSTEM_UNITS:
+            expected = (("active", workspace_pid) if unit == WORKSPACE_UNIT and started_here
+                        else (before[unit].get("ActiveState"), before[unit].get("MainPID")))
+            observed = (checked[unit].get("ActiveState"), checked[unit].get("MainPID"))
+            if observed != expected:
+                raise AcceptanceError(
+                    f"workspace qualification changed the service state: {unit}")
+    except BaseException as error:
+        failure = error
+    finally:
+        if started_here:
+            try:
+                run(["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", WORKSPACE_UNIT],
+                    timeout=30, operation="stop isolated workspace unit")
+                final = {unit: service_state(unit) for unit in SYSTEM_UNITS}
+                for unit in SYSTEM_UNITS:
+                    state = final[unit]
+                    if (state.get("ActiveState") not in ("inactive", "failed")
+                            or state.get("MainPID") != "0"):
+                        raise AcceptanceError(
+                            f"workspace-only cleanup left a unit active: {unit}")
+                for unit in (UNIT, PROXY_UNIT, METRICS_UNIT):
+                    if ((final[unit].get("ActiveState"), final[unit].get("MainPID"))
+                            != (before[unit].get("ActiveState"), before[unit].get("MainPID"))):
+                        raise AcceptanceError(
+                            f"workspace-only cleanup changed an unrelated unit: {unit}")
+                try:
+                    os.lstat(workspace_policy.SOCKET)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise AcceptanceError(
+                        "workspace socket remains after unit-only cleanup; preserving it")
+                if failure is None and final[WORKSPACE_UNIT].get("ActiveState") != "inactive":
+                    raise AcceptanceError("workspace unit did not return to inactive state")
+            except BaseException as error:
+                cleanup_failure = error
+
+    if cleanup_failure is not None:
+        raise AcceptanceError(
+            "workspace-only qualification could not prove safe service cleanup") from cleanup_failure
+    if failure is not None:
+        raise failure
+    final_workspace = service_state(WORKSPACE_UNIT)
+    _mark(progress, "workspace_unit_qualification",
+          workspace_unit_state=final_workspace,
+          started_for_qualification=started_here,
+          final_vm_state=service_state(UNIT), final_proxy_state=service_state(PROXY_UNIT))
+    print("system_vm_gate=workspace_unit_qualification:PASS")
+    print(f"system_vm_workspace_accept=PASS started_for_qualification={str(started_here).lower()}")
+    return 0
 
 
 def _wait_active(unit: str, timeout: int = 900, *,
@@ -993,46 +1196,276 @@ def _wait_active(unit: str, timeout: int = 900, *,
     raise AcceptanceError(f"{operation}: production unit readiness timed out after {timeout}s")
 
 
-def _network_checks(vm: dict[str, str]) -> None:
+def _network_checks(vm: dict[str, str], *, ssh_port: int = 22222,
+                    proxy_port: int = 32128, metrics_port: int = 32129,
+                    metrics_socket: str = "/run/little-mester-vm-metrics/metrics.sock",
+                    metrics_user: str = "lm-vm",
+                    metrics_unit: str = METRICS_UNIT,
+                    proxy_unit: str = PROXY_UNIT,
+                    state_reader=service_state) -> None:
     pid = int(vm["MainPID"])
     argv = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-    if b"restrict=on" not in argv or b"hostfwd=tcp:127.0.0.1:22222-:22" not in argv:
+    required = (
+        b"restrict=on",
+        f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22".encode("ascii"),
+        f"guestfwd=tcp:10.0.2.100:3128-cmd:socat - TCP:127.0.0.1:{proxy_port}".encode("ascii"),
+        f"guestfwd=tcp:10.0.2.100:19532-cmd:socat - UNIX-CONNECT:{metrics_socket}".encode("ascii"),
+    )
+    if any(value not in argv for value in required):
         raise AcceptanceError("QEMU network restrictions or loopback SSH forwarding differ")
-    proxy = service_state(PROXY_UNIT)
+    proxy = state_reader(proxy_unit)
     if proxy.get("ActiveState") != "active" or int(proxy.get("MainPID", "0")) <= 1:
         raise AcceptanceError("restricted egress proxy is not active")
-    with socket.create_connection(("127.0.0.1", 32128), timeout=2):
+    with socket.create_connection(("127.0.0.1", proxy_port), timeout=2):
         pass
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
-    if (b"127.0.0.1:32128" not in listeners or b"0.0.0.0:32128" in listeners
-            or b"[::]:32128" in listeners):
+    if (f"127.0.0.1:{ssh_port}".encode("ascii") not in listeners
+            or f"0.0.0.0:{ssh_port}".encode("ascii") in listeners
+            or f"[::]:{ssh_port}".encode("ascii") in listeners
+            or f"*:{ssh_port}".encode("ascii") in listeners):
+        raise AcceptanceError("guest SSH forwarding is not bound exclusively to IPv4 loopback")
+    if (f"127.0.0.1:{proxy_port}".encode("ascii") not in listeners
+            or f"0.0.0.0:{proxy_port}".encode("ascii") in listeners
+            or f"[::]:{proxy_port}".encode("ascii") in listeners
+            or f"*:{proxy_port}".encode("ascii") in listeners):
         raise AcceptanceError("proxy listener is not loopback-only")
-    _metrics_loopback_check()
+    _metrics_socket_check(metrics_socket, reserved_port=metrics_port,
+                          service_user=metrics_user, service_unit=metrics_unit,
+                          state_reader=state_reader)
 
 
-def _metrics_loopback_check() -> None:
+def _metrics_socket_check(path: str = "/run/little-mester-vm-metrics/metrics.sock", *,
+                          reserved_port: int = 32129,
+                          service_user: str = "lm-vm",
+                          service_unit: str = METRICS_UNIT,
+                          state_reader=service_state) -> None:
+    """Require successful production socket readiness without crossing its DAC boundary.
+
+    The private metrics unit's ExecStartPost validates the socket type, owner,
+    group, mode, link count, and live Unix connection as the service identity
+    (or through the fixed root profile helper). An unprivileged owner/CI caller
+    cannot lstat through the intentionally 0700 runtime directory, so acceptance
+    consumes systemd's active-main-process result instead of bypassing that
+    boundary with broader permissions.
+    """
+    try:
+        groups = ",".join(str(group) for group in sorted(set(os.getgroups()))) or "-"
+    except OSError:
+        groups = "unavailable"
+    caller = (f"uid={os.getuid()} euid={os.geteuid()} gid={os.getgid()} "
+              f"egid={os.getegid()} groups={groups}")
+    try:
+        pwd.getpwnam(service_user)
+        state = state_reader(service_unit)
+        main_pid = int(state.get("MainPID", "0"))
+    except (OSError, KeyError, ValueError) as error:
+        raise AcceptanceError(
+            f"private host metrics socket is unavailable: unit={service_unit!r} "
+            f"socket={path!r} caller[{caller}]") from error
+    if (state.get("ActiveState") != "active" or main_pid <= 1
+            or state.get("Result") != "success"):
+        raise AcceptanceError(
+            f"private metrics readiness check has not passed: unit={service_unit!r} "
+            f"socket={path!r} caller[{caller}]")
     listeners = run(["/usr/bin/ss", "-H", "-ltn"]).stdout
-    if (b"127.0.0.1:32129" not in listeners
-            or b"0.0.0.0:32129" in listeners
-            or b"[::]:32129" in listeners
-            or b"*:32129" in listeners):
-        raise AcceptanceError("host metrics listener is not bound exclusively to IPv4 loopback")
+    if any(len(fields := line.split()) >= 4
+           and fields[3].rsplit(":", 1)[-1] == str(reserved_port)
+           for line in listeners.decode("ascii", "replace").splitlines()):
+        raise AcceptanceError("host metrics history unexpectedly has a cross-profile TCP listener")
+
+
+def host_metrics_contract_command() -> str:
+    """Run the protected, checked-in guest metrics contract CLI."""
+    return ("/usr/bin/python3 -I "
+            "/usr/local/libexec/mester-vm-host-metrics-contract.py")
+
+
+
+def direct_egress_blocked_command() -> str:
+    """Return a bounded fixed guest probe for direct Internet bypass."""
+    return ("python3 -c 'import socket; s=socket.socket(); s.settimeout(2); "
+            "r=s.connect_ex((\"1.1.1.1\",443)); s.close(); assert r != 0'")
+
+
+def guest_workspace_write_close_command(name: str, expected: str) -> str:
+    """Create one exact workspace fixture in the guest and close without syncing."""
+    if (type(name) is not str or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) is None
+            or name in (".", "..") or type(expected) is not str
+            or not expected or len(expected.encode("ascii", "strict")) > 256):
+        raise ValueError("workspace fixture name or content is outside its fixed bound")
+    script = (
+        "import os,stat\n"
+        f"path='/workspace/{name}'\n"
+        "fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " if not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 or stat.S_IMODE(st.st_mode)!=0o600:\n"
+        "  raise PermissionError('unsafe guest workspace fixture identity')\n"
+        f" view=memoryview({expected!r}.encode('ascii'))\n"
+        " while view:\n"
+        "  count=os.write(fd,view)\n"
+        "  if count<=0: raise OSError('workspace fixture write made no progress')\n"
+        "  view=view[count:]\n"
+        "finally: os.close(fd)\n"
+    )
+    return "python3 -I -c " + shlex.quote(script)
+
+
+def guest_workspace_read_assert_command(name: str, expected: str) -> str:
+    """Open a fresh guest workspace FD and assert exact fixture identity/content."""
+    if (type(name) is not str or re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) is None
+            or name in (".", "..") or type(expected) is not str
+            or not expected or len(expected.encode("ascii", "strict")) > 256):
+        raise ValueError("workspace fixture name or content is outside its fixed bound")
+    script = (
+        "import os,stat\n"
+        f"path='/workspace/{name}'\n"
+        "fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+        "try:\n"
+        " st=os.fstat(fd)\n"
+        " data=os.read(fd,257)\n"
+        " if not stat.S_ISREG(st.st_mode) or st.st_uid!=1000 or st.st_gid!=1000 or stat.S_IMODE(st.st_mode)!=0o600:\n"
+        "  raise PermissionError('unsafe guest workspace fixture identity')\n"
+        f" if data!={expected!r}.encode('ascii'): raise RuntimeError('workspace fixture content mismatch')\n"
+        "finally: os.close(fd)\n"
+    )
+    return "python3 -I -c " + shlex.quote(script)
+
+
+def _workspace_host_file_identity(path: pathlib.Path, *, owner_uid: int,
+                                  owner_gid: int, expected: bytes) -> tuple[int, int]:
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+            or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1):
+        raise WorkspaceNoSyncSecurityError(
+            "workspace no-sync fixture has unsafe host metadata")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != owner_uid
+                or opened.st_gid != owner_gid or stat.S_IMODE(opened.st_mode) != 0o600
+                or opened.st_nlink != 1):
+            raise WorkspaceNoSyncSecurityError(
+                "workspace no-sync fixture host identity changed")
+        if os.read(fd, 257) != expected:
+            raise WorkspaceNoSyncCoherenceError(
+                "workspace no-sync fixture host readback differed")
+    finally:
+        os.close(fd)
+    return info.st_dev, info.st_ino
+
+
+def _workspace_immediate_no_sync_guest_exec(
+        context: object, command: str, *, operation: str) -> None:
+    if context is not None:
+        raise ValueError("singleton workspace probe does not accept guest context")
+    _guest_ssh(command, operation=operation)
+
+
+def workspace_immediate_no_sync_probe(workspace: pathlib.Path, *, owner_uid: int,
+                                      owner_gid: int, guest_exec=None,
+                                      guest_context: object = None) -> None:
+    """Prove both write/close/new-open directions without fsync or retry."""
+    if guest_exec is None:
+        if guest_context is not None:
+            raise ValueError("guest context requires an explicit workspace executor")
+        guest_exec = _workspace_immediate_no_sync_guest_exec
+    workspace = pathlib.Path(workspace)
+    host_name = ".lm-workspace-host-" + uuid.uuid4().hex
+    guest_name = ".lm-workspace-guest-" + uuid.uuid4().hex
+    host_path, guest_path = workspace / host_name, workspace / guest_name
+    host_data = ("host-no-sync-" + uuid.uuid4().hex).encode("ascii")
+    guest_data_text = "guest-no-sync-" + uuid.uuid4().hex
+    guest_data = guest_data_text.encode("ascii")
+    identities: dict[pathlib.Path, tuple[int, int]] = {}
+    expected_contents = {host_path: host_data, guest_path: guest_data}
+    primary: BaseException | None = None
+    try:
+        fd = os.open(host_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchown(fd, -1, owner_gid)
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid
+                    or info.st_gid != owner_gid or stat.S_IMODE(info.st_mode) != 0o600):
+                raise WorkspaceNoSyncSecurityError(
+                    "workspace no-sync host fixture identity was unsafe")
+            identities[host_path] = (info.st_dev, info.st_ino)
+            view = memoryview(host_data)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise WorkspaceNoSyncCoherenceError(
+                        "workspace no-sync host write made no progress")
+                view = view[count:]
+        finally:
+            os.close(fd)
+        _workspace_host_file_identity(
+            host_path, owner_uid=owner_uid, owner_gid=owner_gid, expected=host_data)
+        guest_exec(
+            guest_context,
+            guest_workspace_read_assert_command(host_name, host_data.decode("ascii")),
+            operation="verify_workspace_host_write_close_without_sync")
+
+        guest_exec(
+            guest_context, guest_workspace_write_close_command(guest_name, guest_data_text),
+            operation="verify_workspace_guest_write_close_without_sync")
+        identities[guest_path] = _workspace_host_file_identity(
+            guest_path, owner_uid=owner_uid, owner_gid=owner_gid, expected=guest_data)
+    except BaseException as error:
+        primary = error
+
+    cleanup_errors = []
+    for path in (host_path, guest_path):
+        try:
+            current = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            cleanup_errors.append(type(error).__name__)
+            continue
+        identity = identities.get(path)
+        if identity is None:
+            try:
+                identity = _workspace_host_file_identity(
+                    path, owner_uid=owner_uid, owner_gid=owner_gid,
+                    expected=expected_contents[path])
+                identities[path] = identity
+            except FileNotFoundError:
+                continue
+            except (OSError, AcceptanceError) as error:
+                cleanup_errors.append(type(error).__name__)
+                continue
+        if (identity is None or not stat.S_ISREG(current.st_mode)
+                or current.st_uid != owner_uid or current.st_gid != owner_gid
+                or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
+                or (current.st_dev, current.st_ino) != identity):
+            cleanup_errors.append("identity-mismatch")
+            continue
+        try:
+            os.unlink(path)
+        except OSError as error:
+            cleanup_errors.append(type(error).__name__)
+    if primary is not None:
+        if cleanup_errors and hasattr(primary, "add_note"):
+            primary.add_note("workspace no-sync fixture cleanup was incomplete")
+        raise primary
+    if cleanup_errors:
+        raise AcceptanceError("workspace no-sync fixture cleanup could not be verified")
+
+
+def verify_workspace_immediate_no_sync(workspace: pathlib.Path, *, owner_uid: int,
+                                       owner_gid: int) -> None:
+    """Run the shared no-sync probe through the singleton guest SSH route."""
+    workspace_immediate_no_sync_probe(
+        workspace, owner_uid=owner_uid, owner_gid=owner_gid)
 
 
 def _host_metrics_check() -> None:
-    command = (
-        "python3 -I -c 'import http.client,json,urllib.request; "
-        "u=\"http://10.0.2.100:19532/metrics\"; r=urllib.request.urlopen(u,timeout=3); "
-        "b=r.read(16385); assert len(b)<=16384; d=json.loads(b); "
-        "assert set(d)=={\"source\",\"timestamp\",\"cpu\",\"memory\",\"gpu\",\"availability\",\"temperatures\"}; "
-        "assert d[\"source\"]==\"host\" and isinstance(d[\"gpu\"],list); "
-        "assert set(d[\"availability\"])=={\"cpu\",\"memory\",\"gpus\",\"temperatures\"}; "
-        "allowed={\"available\",\"unsupported\",\"no_device\",\"no_sensors\",\"timeout\","
-        "\"permission_denied\",\"collector_failed\",\"malformed\"}; "
-        "assert all(v in allowed for v in d[\"availability\"].values()); "
-        "c=http.client.HTTPConnection(\"10.0.2.100\",19532,timeout=3); "
-        "c.request(\"POST\",\"/metrics\"); p=c.getresponse(); assert p.status==405; c.close()'")
-    _guest_ssh(command, operation="verify_host_metrics_transport")
+    _guest_ssh(host_metrics_contract_command(), operation="verify_host_metrics_transport")
 
 
 def _guest_ssh(command: str, *, timeout: int = 30,
@@ -1060,24 +1493,11 @@ def _guest_ssh(command: str, *, timeout: int = 30,
 
 def _tui_check(root: pathlib.Path) -> None:
     try:
-        import pexpect
-    except ImportError as error:
-        raise AcceptanceError("python3-pexpect is required for the OpenCode TUI acceptance check") from error
-    child = pexpect.spawn(str(root / "lab-vm"), ["system", "tui"],
-                          env={**os.environ, "TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"},
-                          encoding=None, timeout=90, dimensions=(32, 100))
-    try:
-        child.expect(b"Ask anything", timeout=90)
-        child.sendcontrol("c")
-        child.expect(b"Close Little Mester?", timeout=10)
-        child.send(b"q")
-        child.expect(pexpect.EOF, timeout=20)
-        child.close()
-        if child.exitstatus != 0 or child.signalstatus is not None:
-            raise AcceptanceError("OpenCode TUI did not close cleanly")
-    finally:
-        if child.isalive():
-            child.close(force=True)
+        _TUI_ACCEPTANCE.qualify_tui(
+            [str(root / "lab-vm"), "system", "tui"],
+            {**os.environ, "TERM": "xterm-256color", "LM_VM_TERM_VALIDATED": "1"})
+    except _TUI_ACCEPTANCE.TuiAcceptanceError as error:
+        raise AcceptanceError(str(error)) from error
 
 
 def _lifecycle_preflight(root: pathlib.Path) -> None:
@@ -1104,13 +1524,27 @@ def _lifecycle_preflight(root: pathlib.Path) -> None:
             raise AcceptanceError(f"fixed SSH credential asset is not safely deployed: {path.name}")
 
 
-def _proxy_policy_checks() -> None:
-    path = pathlib.Path("/usr/lib/little-mester-vm/proxy.py")
+def _proxy_policy_checks(proxy_path: pathlib.Path | None = None) -> None:
+    path = (pathlib.Path("/usr/lib/little-mester-vm/proxy.py")
+            if proxy_path is None else pathlib.Path(proxy_path))
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise AcceptanceError("deployed egress policy module is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1):
+        raise AcceptanceError("deployed egress policy module has unsafe metadata")
     spec = importlib.util.spec_from_file_location("installed_vm_proxy_policy", path)
     if spec is None or spec.loader is None:
         raise AcceptanceError("deployed egress policy module is unavailable")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
     blocked = module.host_networks()
     for address in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fc00::1"):
         if module._is_allowed_public_destination(ipaddress.ip_address(address), blocked):
@@ -1212,10 +1646,15 @@ def _require_normal_stop(timeout: int = 30) -> None:
 
 def accept(root: pathlib.Path, progress=None) -> int:
     timer = StageTimer()
-    initial_vm, initial_proxy = verify(root, progress=progress)
+    initial_vm, initial_proxy = verify(root, progress=progress, require_workspace=True)
     vm_running = _initial_running_state(initial_vm, initial_proxy)
     sys.dont_write_bytecode = True
     _lifecycle_preflight(root)
+    workspace_policy = _load_workspace_policy(root)
+    workspace_assignment = _optional_workspace_assignment(
+        workspace_policy, uid=os.getuid(), required=True)
+    if workspace_assignment is None:
+        raise AcceptanceError("owner acceptance requires its verified workspace assignment")
     _proxy_policy_checks()
     before_disk = disk_identity()
     _mark(progress, "preflight", initial_vm_running=vm_running,
@@ -1230,8 +1669,11 @@ def accept(root: pathlib.Path, progress=None) -> int:
     stage = "guest_readiness_ssh"
     operation = "start_initial_vm"
     try:
-        with timer.timed_stage("initial_vm_start_readiness"):
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005, operation=operation)
+        with timer.timed_stage(Stage.INITIAL_VM_START_READINESS):
+            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
+                operation=operation, capture=False, stream=True, reporter=timer,
+                stage=Stage.INITIAL_VM_START_READINESS, progress_interval=15,
+                progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_initial_guest_readiness"
             first = _wait_active(UNIT, operation=operation)
             _verify_workspace_daemon_privileges()
@@ -1244,37 +1686,44 @@ def accept(root: pathlib.Path, progress=None) -> int:
         if duplicate.get("MainPID") != first.get("MainPID"):
             raise AcceptanceError("duplicate start replaced the active QEMU MainPID")
         operation = "verify_initial_network_boundaries"
-        with timer.timed_stage("network_boundaries"):
+        with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
             _network_checks(first)
         _mark(progress, "network_boundaries")
         print("system_vm_gate=network_boundaries:PASS")
         stage = "host_metrics_transport"
         operation = "verify_host_metrics_transport"
-        with timer.timed_stage("host_metrics_transport"):
+        with timer.timed_stage(Stage.HOST_METRICS_TRANSPORT):
             _host_metrics_check()
         _mark(progress, "host_metrics_transport")
         print("system_vm_gate=host_metrics_transport:PASS source=host")
+        stage = "workspace_immediate_coherence"
+        operation = "verify_workspace_write_close_without_sync"
+        with timer.timed_stage(Stage.WORKSPACE_IMMEDIATE_COHERENCE):
+            verify_workspace_immediate_no_sync(
+                workspace_assignment.path, owner_uid=workspace_assignment.uid,
+                owner_gid=pwd.getpwuid(workspace_assignment.uid).pw_gid)
+        _mark(progress, "workspace_immediate_coherence")
+        print("system_vm_gate=workspace_immediate_coherence:PASS sync_before_observation=not_requested")
         stage = "persistence_fixture"
         operation = "create_and_verify_persistence_marker"
-        with timer.timed_stage("persistence_fixture"):
+        with timer.timed_stage(Stage.PERSISTENCE_FIXTURE):
             _guest_ssh(_guest_persistence_marker_command("create", marker, expected),
                        operation=operation)
         stage = "direct_egress_blocked"
         operation = "verify_direct_egress_is_blocked"
-        with timer.timed_stage("direct_egress_blocked"):
-            _guest_ssh("python3 -c 'import socket; s=socket.socket(); s.settimeout(2); "
-                       "r=s.connect_ex((\"1.1.1.1\",443)); s.close(); assert r != 0'",
+        with timer.timed_stage(Stage.DIRECT_EGRESS_BLOCKED):
+            _guest_ssh(direct_egress_blocked_command(),
                        operation=operation)
         _mark(progress, "direct_egress_blocked")
         print("system_vm_gate=direct_egress_blocked:PASS")
         stage = "opencode_tui"
         operation = "exercise_opencode_tui"
-        with timer.timed_stage("opencode_tui"):
+        with timer.timed_stage(Stage.OPENCODE_TUI):
             _tui_check(root)
         _mark(progress, "opencode_tui")
         print("system_vm_gate=opencode_tui:PASS")
         stage = "same_disk_persistence"
-        with timer.timed_stage("clean_vm_shutdown"):
+        with timer.timed_stage(Stage.CLEAN_VM_SHUTDOWN):
             operation = "stop_vm_cleanly_before_restart"
             run([str(root / "lab-vm"), "system", "down"], timeout=60, operation=operation)
             operation = "verify_clean_vm_shutdown"
@@ -1282,9 +1731,12 @@ def accept(root: pathlib.Path, progress=None) -> int:
             operation = "verify_disk_identity_after_shutdown"
             if disk_identity() != before_disk:
                 raise AcceptanceError("fixed disk identity changed during shutdown")
-        with timer.timed_stage("same_disk_restart_readiness"):
+        with timer.timed_stage(Stage.SAME_DISK_RESTART_READINESS):
             operation = "restart_vm_on_same_disk"
-            run([str(root / "lab-vm"), "system", "up"], timeout=1005, operation=operation)
+            run([str(root / "lab-vm"), "system", "up"], timeout=1005,
+                operation=operation, capture=False, stream=True, reporter=timer,
+                stage=Stage.SAME_DISK_RESTART_READINESS, progress_interval=15,
+                progress=_lifecycle_progress(SYSTEM_UNITS))
             operation = "wait_for_restarted_guest_readiness"
             restarted = _wait_active(UNIT, operation=operation)
             operation = "verify_disk_identity_after_restart"
@@ -1297,7 +1749,7 @@ def accept(root: pathlib.Path, progress=None) -> int:
             _guest_ssh(_guest_persistence_marker_command("remove", marker, expected),
                        operation=operation)
             operation = "verify_restarted_network_boundaries"
-            with timer.timed_stage("network_boundaries"):
+            with timer.timed_stage(Stage.NETWORK_BOUNDARIES):
                 _network_checks(restarted)
         _mark(progress, "same_disk_persistence")
         _mark(progress, "final_vm_state", final_vm_state=restarted,
@@ -1361,6 +1813,339 @@ def accept(root: pathlib.Path, progress=None) -> int:
                   restored_vm_state=restored[0], restored_proxy_state=restored[1])
         except BaseException:
             # State restoration succeeded; a report write failure cannot undo it.
+            pass
+        if isinstance(failure, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise AcceptanceError(
+            f"{stage}/{operation} failed ({type(failure).__name__}: {reason})") from failure
+
+
+def _profile_target_identity(target: dict) -> tuple:
+    """Return the immutable selected-profile context carried by the fixed helper."""
+    required = {"schema_version", "name", "owner_uid", "runtime", "units", "services",
+                "ports", "metrics_socket", "metrics_user", "disk", "workspace"}
+    if (not isinstance(target, dict) or set(target) != required
+            or type(target.get("schema_version")) is not int
+            or target["schema_version"] != 1):
+        raise AcceptanceError("fixed profile verification returned an unsupported target schema")
+    name = target.get("name")
+    runtime = target.get("runtime")
+    if (not isinstance(name, str) or re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) is None
+            or type(target.get("owner_uid")) is not int or target["owner_uid"] <= 0
+            or not isinstance(runtime, dict)
+            or set(runtime) != {"sha", "manifest_sha256"}
+            or re.fullmatch(r"[0-9a-f]{40}", runtime.get("sha", "")) is None
+            or re.fullmatch(r"[0-9a-f]{64}", runtime.get("manifest_sha256", "")) is None):
+        raise AcceptanceError("fixed profile verification returned an invalid profile/runtime identity")
+    roles = ("vm", "proxy", "workspace", "metrics")
+    units = target.get("units")
+    services = target.get("services")
+    ports = target.get("ports")
+    disk = target.get("disk")
+    workspace = target.get("workspace")
+    if (not isinstance(units, dict) or set(units) != set(roles)
+            or not isinstance(services, dict) or set(services) != set(roles)
+            or not isinstance(ports, dict) or set(ports) != {"ssh", "proxy", "metrics"}
+            or not isinstance(disk, dict) or set(disk) != {"device", "inode"}):
+        raise AcceptanceError("fixed profile verification returned incomplete lifecycle context")
+    vm = units["vm"]
+    match = re.fullmatch(r"(little-mester-vm-profile-[0-9a-f]{12})\.service", vm) \
+        if isinstance(vm, str) else None
+    if match is None or units != {
+            "vm": match.group(1) + ".service",
+            "proxy": match.group(1) + "-proxy.service",
+            "workspace": match.group(1) + "-workspace.service",
+            "metrics": match.group(1) + "-metrics.service"}:
+        raise AcceptanceError("fixed profile verification returned mismatched systemd units")
+    if (any(type(ports.get(key)) is not int for key in ports)
+            or ports["proxy"] != ports["ssh"] + 1
+            or ports["metrics"] != ports["ssh"] + 2
+            or not 22223 <= ports["ssh"] <= 23220
+            or (ports["ssh"] - 22223) % 3):
+        raise AcceptanceError("fixed profile verification returned invalid reserved ports")
+    if (any(type(disk.get(key)) is not int or disk[key] <= 0 for key in disk)
+            or target["metrics_socket"] != (
+                f"/run/little-mester-vm-profiles/{name}/vm/metrics.sock")
+            or not isinstance(target.get("metrics_user"), str)
+            or re.fullmatch(r"lmv-[0-9a-f]{12}", target["metrics_user"]) is None):
+        raise AcceptanceError("fixed profile verification returned invalid runtime paths")
+    if workspace is not None:
+        if (not isinstance(workspace, dict)
+                or set(workspace) != {"path", "device", "inode", "mount_id",
+                                      "owner_uid", "owner_gid"}
+                or not isinstance(workspace.get("path"), str)
+                or not pathlib.PurePosixPath(workspace["path"]).is_absolute()
+                or any(type(workspace.get(key)) is not int or workspace[key] <= 0
+                       for key in ("device", "inode", "mount_id", "owner_uid", "owner_gid"))
+                or workspace["owner_uid"] != target["owner_uid"]):
+            raise AcceptanceError("fixed profile verification returned invalid workspace identity")
+    for role in roles:
+        service = services[role]
+        if (not isinstance(service, dict) or service.get("LoadState") != "loaded"
+                or service.get("ActiveState") not in ("active", "inactive")
+                or not isinstance(service.get("MainPID"), str)
+                or not service["MainPID"].isdigit()):
+            raise AcceptanceError("fixed profile verification returned invalid unit state")
+    return (name, target["owner_uid"], runtime["sha"], runtime["manifest_sha256"],
+            tuple(sorted(units.items())), tuple(sorted(ports.items())),
+            target["metrics_socket"], target["metrics_user"],
+            tuple(sorted(disk.items())),
+            None if workspace is None else tuple(sorted(workspace.items())))
+
+
+def _profile_running(target: dict) -> bool:
+    states = [target["services"][role]["ActiveState"]
+              for role in ("vm", "proxy", "workspace", "metrics")]
+    if all(state == "active" for state in states):
+        return True
+    if all(state == "inactive" for state in states):
+        return False
+    raise ProfileStateUnavailable(
+        "profile services are not in one stable all-active or all-inactive state")
+
+
+def accept_profile(target: dict, *, verify_target, lifecycle, guest_exec,
+                   tui_argv: list[str], tui_env: dict[str, str], progress=None) -> dict:
+    """Run shared owner qualification primitives against one installed profile.
+
+    The fixed root helper supplies the target identity. Lifecycle and guest
+    commands are callbacks to the public profile interface; TUI qualification
+    uses the shared bounded PTY implementation. No checkout lifecycle code runs
+    as root, and this routine never changes the profile's pinned runtime.
+    """
+    initial_identity = _profile_target_identity(target)
+    if target["workspace"] is None:
+        raise AcceptanceError("profile acceptance requires a verified workspace assignment")
+    if (not isinstance(tui_argv, list) or not tui_argv
+            or not isinstance(tui_env, dict)
+            or any(not isinstance(key, str) or not isinstance(value, str)
+                   or "\0" in key or "\0" in value for key, value in tui_env.items())):
+        raise AcceptanceError("profile acceptance has no public TUI route")
+    initial = verify_target()
+    if _profile_target_identity(initial) != initial_identity:
+        raise AcceptanceError("profile identity changed before acceptance began")
+    initially_running = _profile_running(initial)
+    workspace = initial["workspace"]
+    before_disk = dict(initial["disk"])
+    marker = ".lm-system-accept-" + uuid.uuid4().hex
+    expected = "profile-owner-acceptance-" + uuid.uuid4().hex
+    marker_maybe_created = False
+    stage = "preflight"
+    operation = "verify_selected_profile"
+
+    def current_target() -> dict:
+        observed = verify_target()
+        if _profile_target_identity(observed) != initial_identity:
+            raise AcceptanceError("selected profile identity changed during acceptance")
+        return observed
+
+    def require_running() -> dict:
+        observed = current_target()
+        if not _profile_running(observed):
+            raise AcceptanceError("selected profile did not reach its fully active service state")
+        if observed["disk"] != before_disk:
+            raise AcceptanceError("selected profile disk identity changed during acceptance")
+        return observed
+
+    def execute(command: str, *, timeout: int, label: str) -> None:
+        result = guest_exec(command, timeout=timeout, operation=label)
+        if type(result) is int and result != 0:
+            raise AcceptanceError(f"profile guest operation failed: {label} (exit={result})")
+
+    def network_checks(observed: dict) -> None:
+        services = observed["services"]
+        state_by_unit = {observed["units"][role]: services[role]
+                         for role in ("vm", "proxy", "workspace", "metrics")}
+        _network_checks(
+            services["vm"], ssh_port=observed["ports"]["ssh"],
+            proxy_port=observed["ports"]["proxy"],
+            metrics_port=observed["ports"]["metrics"],
+            metrics_socket=observed["metrics_socket"],
+            metrics_user=observed["metrics_user"],
+            metrics_unit=observed["units"]["metrics"],
+            proxy_unit=observed["units"]["proxy"],
+            state_reader=lambda unit: state_by_unit[unit])
+
+    def restore_initial_state() -> str:
+        def settle_after_state_refusal() -> tuple[dict | None, bool]:
+            # The fixed verifier intentionally rejects failed/transitional units.
+            # Public down has its own bounded unit-graph and terminal-state checks;
+            # use it only for that explicit refusal, never for identity/integrity
+            # errors, then re-verify the selected target where possible.
+            lifecycle("down")
+            try:
+                observed = current_target()
+                _profile_running(observed)
+                return observed, False
+            except ProfileStateUnavailable:
+                # Public down proved a terminal stopped state (inactive or failed,
+                # with no MainPID). Keep that proof when failed units remain failed.
+                return None, True
+
+        try:
+            observed = current_target()
+            running = _profile_running(observed)
+            stopped_by_public_down = False
+        except ProfileStateUnavailable:
+            observed, stopped_by_public_down = settle_after_state_refusal()
+            running = False if stopped_by_public_down else _profile_running(observed)
+        marker_cleanup_error = None
+        if marker_maybe_created:
+            try:
+                if not running:
+                    lifecycle("up")
+                    observed = require_running()
+                    running = True
+                    stopped_by_public_down = False
+                execute(_guest_persistence_marker_command("remove-if-present", marker, expected),
+                        timeout=30, label="remove_persistence_marker_after_failure")
+            except BaseException as error:
+                # The marker may not have been created if its create request failed.
+                # Do not skip lifecycle restoration if its guarded cleanup fails.
+                marker_cleanup_error = error
+        try:
+            observed = current_target()
+            running = _profile_running(observed)
+            stopped_by_public_down = False
+        except ProfileStateUnavailable:
+            observed, stopped_by_public_down = settle_after_state_refusal()
+            running = False
+        if initially_running and not running:
+            lifecycle("up")
+            observed = require_running()
+            running = True
+            stopped_by_public_down = False
+        elif not initially_running and not stopped_by_public_down and running:
+            lifecycle("down")
+            try:
+                observed = current_target()
+                running = _profile_running(observed)
+                stopped_by_public_down = False
+            except ProfileStateUnavailable:
+                observed = None
+                running = False
+                stopped_by_public_down = True
+        if initially_running:
+            restored = current_target()
+            if not _profile_running(restored):
+                raise AcceptanceError("profile acceptance could not restore the initial running state")
+        elif not stopped_by_public_down:
+            restored = current_target()
+            if _profile_running(restored):
+                raise AcceptanceError("profile acceptance could not restore the initial stopped state")
+        if marker_cleanup_error is not None:
+            raise AcceptanceError(
+                "profile lifecycle was restored but persistence marker cleanup could not be verified") \
+                from marker_cleanup_error
+        return "RUNNING" if initially_running else "STOPPED"
+
+    try:
+        _mark(progress, "profile_verification", runtime_sha=initial["runtime"]["sha"],
+              disk_identity=before_disk,
+              workspace_identity={key: workspace[key] for key in (
+                  "device", "inode", "mount_id", "owner_uid", "owner_gid")})
+        _mark(progress, "preflight", initial_state=("RUNNING" if initially_running else "STOPPED"))
+        stage, operation = "preflight", "verify_selected_runtime_proxy_policy"
+        _proxy_policy_checks(pathlib.Path(__file__).with_name("proxy.py"))
+        _mark(progress, "proxy_private_target_policy")
+        stage, operation = "guest_readiness_ssh", "verify_public_profile_guest_exec"
+        if not initially_running:
+            operation = "start_selected_profile"
+            lifecycle("up")
+        observed = require_running()
+        execute("true", timeout=30, label="verify_strict_host_key_pinned_ssh")
+        _mark(progress, "guest_readiness_ssh")
+
+        stage, operation = "network_boundaries", "verify_profile_network_restrictions"
+        network_checks(observed)
+        _mark(progress, "network_boundaries")
+
+        stage, operation = "host_metrics_transport", "verify_guest_host_metrics_contract"
+        execute(host_metrics_contract_command(), timeout=30,
+                label="verify_guest_host_metrics_contract")
+        _mark(progress, "host_metrics_transport")
+
+        stage, operation = "workspace_immediate_coherence", "verify_workspace_write_close_without_sync"
+        def workspace_exec(_context, command, *, operation):
+            execute(command, timeout=30, label=operation)
+        workspace_immediate_no_sync_probe(
+            pathlib.Path(workspace["path"]), owner_uid=workspace["owner_uid"],
+            owner_gid=workspace["owner_gid"], guest_exec=workspace_exec)
+        _mark(progress, "workspace_immediate_coherence")
+
+        stage, operation = "persistence_fixture", "create_guest_persistence_marker"
+        marker_maybe_created = True
+        execute(_guest_persistence_marker_command("create", marker, expected),
+                timeout=30, label=operation)
+        _mark(progress, "persistence_fixture")
+
+        stage, operation = "direct_egress_blocked", "verify_direct_guest_egress_is_blocked"
+        execute(direct_egress_blocked_command(), timeout=30, label=operation)
+        _mark(progress, "direct_egress_blocked")
+
+        stage, operation = "opencode_tui", "qualify_public_profile_tui"
+        try:
+            _TUI_ACCEPTANCE.qualify_tui(
+                tui_argv, tui_env)
+        except _TUI_ACCEPTANCE.TuiAcceptanceError as error:
+            raise AcceptanceError(str(error)) from error
+        _mark(progress, "opencode_tui", model_calls=0)
+
+        stage, operation = "same_disk_persistence", "stop_profile_for_same_disk_restart"
+        lifecycle("down")
+        stopped = current_target()
+        if _profile_running(stopped) or stopped["disk"] != before_disk:
+            raise AcceptanceError("profile did not stop on the same persistent disk identity")
+        operation = "restart_profile_on_same_disk"
+        lifecycle("up")
+        restarted = require_running()
+        operation = "verify_persistence_marker_after_restart"
+        execute(_guest_persistence_marker_command("verify", marker, expected),
+                timeout=30, label=operation)
+        operation = "remove_persistence_marker"
+        execute(_guest_persistence_marker_command("remove", marker, expected),
+                timeout=30, label=operation)
+        marker_maybe_created = False
+        network_checks(restarted)
+        _mark(progress, "same_disk_persistence", disk_identity=before_disk)
+        _mark(progress, "final_profile_state", final_state="RUNNING",
+              runtime_sha=initial["runtime"]["sha"], disk_identity=before_disk,
+              restoration_outcome="NOT_REQUIRED_SUCCESS_PROFILE_LEFT_RUNNING")
+        print(f"profile_accept=PASS name={initial['name']} "
+              f"runtime_sha={initial['runtime']['sha']} final=RUNNING")
+        return {"profile": initial["name"], "runtime_sha": initial["runtime"]["sha"],
+                "disk_identity": before_disk, "final_state": "RUNNING"}
+    except BaseException as failure:
+        if isinstance(failure, AcceptanceError):
+            reason = str(failure)
+        elif isinstance(failure, subprocess.TimeoutExpired):
+            reason = f"command timed out after {failure.timeout}s; captured output omitted"
+        elif isinstance(failure, OSError):
+            reason = f"{type(failure).__name__}: {failure.strerror or 'operation failed'}"
+        else:
+            reason = "exception detail omitted to avoid recording guest or terminal output"
+        try:
+            _mark(progress, "failure_diagnostic", failure_diagnostic={
+                "stage": stage, "operation": operation,
+                "exception_type": type(failure).__name__, "reason": reason[:1600]})
+        except BaseException:
+            pass
+        try:
+            restored = restore_initial_state()
+        except BaseException as restore_error:
+            try:
+                _mark(progress, "restoration", restoration_outcome="FAIL",
+                      restoration_error=type(restore_error).__name__)
+            except BaseException:
+                pass
+            raise AcceptanceError(
+                f"{stage}/{operation} failed ({type(failure).__name__}: {reason}); "
+                f"initial profile state could not be restored ({type(restore_error).__name__})") \
+                from restore_error
+        try:
+            _mark(progress, "restoration", restoration_outcome="PASS",
+                  restored_profile_state=restored)
+        except BaseException:
             pass
         if isinstance(failure, (KeyboardInterrupt, SystemExit)):
             raise

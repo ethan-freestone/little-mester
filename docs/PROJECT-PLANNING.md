@@ -111,21 +111,109 @@ counts for production code, tests and documentation, plus the agreed category
 breakdown, and name obsolete implementation paths removed. Do not set arbitrary
 line-count targets or trade away readability, security or correctness.
 
+Phase 1 consolidation keeps ticket reconciliation, comment maintenance, audit
+validation and response-size improvements proportionate to the existing engine.
+It does not implement or prototype the replacement project-management
+application described under future Phase 1.5C; that work is not a Phase 1
+acceptance gate.
+
+Provisional cleanup input: compare the four current VM/guest acceptance lanes
+from workflow source before proposing CI consolidation. The transient guest,
+fixed systemd singleton, no-QEMU two-workspace-service, and named-profile KVM
+lanes have overlapping helpers but distinct acceptance boundaries. Candidate
+reuse is limited to plumbing or assertions shown to have identical semantics;
+keep independent runner/failure/cleanup boundaries and do not require contract
+parity for a smaller job count. See the source comparison in
+`docs/vm-usability-integration.md`. This is future #57/M4 planning only, after
+its existing acceptance gates and explicit owner authorization; it authorizes
+no current workflow or architecture change.
+
+Provisional workspace-extensibility direction: Phase 1 preserves future options
+without making the current one-assigned-development-workspace-per-profile
+implementation a permanent `profile = one host directory/mount/service`
+constraint. During owner-authorized #57/M4 consolidation, remove coupling only
+where review finds it unnecessary; Phase 1.5/#61 may consider separate external
+development-repository and Little Mester tickets/workflows/instructions/project
+metadata directories. Phase 2 should account for independently assigned
+resources and host-enforced read-only/read-write permissions for sibling/test
+VMs; a later phase may consider richer contextual resources, multiple mounts,
+or controlled owner-authorized live attach/remove. These placements are
+provisional direction, not feature commitments or current-scope expansion.
+Assignments remain explicit, least-privilege, isolated, and owner-controlled;
+mutable metadata is data, never trusted executable configuration or privileged
+runtime merely because of its location. Trusted executables and runtime remain
+on their separately protected, pinned paths.
+
 Phase 1 completes only after that cleanup, sustained development inside the new
 VM, final acceptance and review; then the owner merges PR #17
 (`feat/vm-approach-3`) into `main`. The new VM becomes the everyday Little
 Mester development environment.
 
-### Phase 1.5 — Local inference and everyday VM maintenance
+### Phase 1.5 — Local inference, VM maintenance and local-first project management
 
 Profiles, multiple persistent environments, runtime pinning and the improved
-CLI have been brought forward into #21; do not duplicate them. The remaining
-focus is local inference through suitable backends (including llama.cpp or
-Ollama), model compatibility/configuration/selection, inference performance,
-GPU sharing across concurrent profiles, and sensible CPU/memory/GPU allocation.
-Also provide an explicit way to update a profile's pinned runtime while
-preserving compatible guest state, with safe rollback/recovery and a refined
-everyday maintenance experience. Develop this phase inside the new VM.
+CLI have been brought forward into #21; do not duplicate them. Phase 1.5 is
+future work after Phase 1 completion and has three independently deliverable
+workstreams:
+
+- **1.5A — Local inference and resource management.** Retain the existing
+  direction: suitable local backends (including llama.cpp or Ollama), model
+  compatibility/configuration/selection, practical inference performance, GPU
+  sharing across concurrent profiles, and sensible CPU/memory/GPU allocation.
+- **1.5B — Everyday VM maintenance, recovery and Docker refinement.** Retain
+  explicit profile-pinned runtime updates that preserve compatible guest state,
+  safe rollback/recovery and a more approachable everyday maintenance
+  experience; refine the Docker workflow as part of this independent
+  workstream. The current compatibility repair uses Python libguestfs plus its
+  appliance runtime (including supermin where required), so it adds host package
+  preparation and cross-distribution package/binding/appliance maintenance, as
+  well as an offline disk-edit path to validate and support. It is isolated to
+  explicit profile updates, not ordinary startup or use. During consolidation,
+  assess whether separately supplied immutable managed guest components can be
+  selected or mounted alongside mutable persistent profile state; if so, normal
+  Little Mester runtime updates may no longer need offline disk editing. This is
+  a consolidation/Phase 1.5B opportunity only, not a guest-provisioning redesign
+  or part of the current launcher-compatibility correction.
+- **1.5C — Local-first project management.** Develop the existing ticket engine
+  into a lightweight, visually polished project-management application for
+  human developers and AI agents. It should work independently of VM
+  infrastructure and OpenCode while integrating naturally with both.
+
+For 1.5C, portable, versioned JSON records remain authoritative and recoverable
+through Git without a separate database backup. Databases, search indexes and
+caches are disposable and reconstructable; evaluate SQLite before heavier
+infrastructure and avoid requiring an externally administered project server.
+Support repository-embedded project metadata and separately assigned Git-backed
+metadata repositories, with multiple checkouts, VM profiles and agents
+collaborating without conflicting authoritative stores. Make unpublished
+project state visible in an approachable publication/synchronization workflow.
+
+The planned experience covers multiple projects, boards, roadmaps, plans,
+phases, milestones and tickets; priorities, labels, assignments, dependencies
+and blocked work; individually statused acceptance criteria; test results,
+qualification evidence and PR/commit associations; human/agent activity,
+comments and execution history; and useful search, filters and progress
+dashboards. Keep current actionable state separate from historical commentary,
+execution records, evidence and audit history. Routine MCP responses should be
+token-efficient rather than returning enormous ticket histories.
+
+Use one shared application engine through a polished standalone web interface,
+MCP tools for OpenCode and other agents, and a CLI. Explore native OpenCode
+integration without making the product depend on OpenCode; preserve the option
+of future IDE integrations. Before implementation, evaluate Taskwondo,
+Taskboard, Kanban MCP, OpenProject and Plane. Reuse suitable components where
+they fit, but retain the Git-backed JSON authority requirement. Preserve and
+migrate existing ticket IDs, criteria, comments, evidence and meaningful
+history. On a fresh machine, published Git-backed records must reconstruct the
+complete experience without a database restore or external application server;
+concurrent collaboration, integrity, portability, performance and efficient
+context retrieval are also explicit acceptance considerations.
+
+Do not choose a frontend framework, database, record layout or third-party
+application at roadmap stage. Refine detailed design and acceptance when 1.5C
+approaches, and reconcile existing ticket-engine ideas then instead of creating
+dozens of speculative implementation tickets now. Develop Phase 1.5 inside the
+new VM where appropriate, without making 1.5C dependent on VM infrastructure.
 
 ### Phase 2 — Disposable test VM orchestration
 

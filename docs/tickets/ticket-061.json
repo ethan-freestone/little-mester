@@ -5,10 +5,10 @@
   "area": "vm-v3",
   "type": "improvement",
   "status": "draft",
-  "title": "Phase 1.5 — Local inference and VM maintenance",
-  "objective": "After the Phase 1 cleanup and final acceptance/merge of feat/vm-approach-3, use the new VM to develop the remaining Phase 1.5 direction: local inference through appropriate backends; model compatibility, configuration, selection and performance; CPU, memory and GPU allocation/sharing across concurrent profiles; explicit profile-pinned runtime revision updates that preserve compatible persistent guest state; safe rollback/recovery; and an improved everyday VM maintenance experience. Profiles, multiple persistent environments, immutable SHA runtime pinning/inventory/pruning, and the simplified developer CLI were brought forward into #21 and must not be duplicated. This is roadmap direction; refine detailed acceptance against actual VM usage when Phase 1.5 approaches.",
+  "title": "Phase 1.5 — Local inference, VM maintenance, and local-first project management",
+  "objective": "After Phase 1 completion, use three independently deliverable Phase 1.5 workstreams: 1.5A local inference and resource management (appropriate backends, compatibility/configuration/selection, performance, and CPU/memory/GPU allocation/sharing); 1.5B everyday VM maintenance, recovery, pinned-runtime update/rollback, and Docker refinement; and 1.5C local-first project management developed from the existing ticket engine. Preserve #21-delivered profiles, persistent environments, immutable runtime install/inventory/pruning, and improved CLI without duplication. 1.5C is a lightweight project-management application for people and AI agents, independently usable of VM infrastructure and OpenCode while integrating naturally with both. Its authoritative portable, versioned JSON records are recoverable through Git; derived stores are disposable/rebuildable, and it avoids an externally administered server. Refine detailed acceptance for 1.5C when implementation approaches. This remains future Phase 1.5 direction, not Phase 1 scope.",
   "created_at": "2026-11-13T21:51:36.011Z",
-  "updated_at": "2026-11-24T14:32:21.225Z",
+  "updated_at": "2026-12-22T20:58:19.078Z",
   "acceptance_criteria": [
     {
       "id": "A1",
@@ -29,6 +29,16 @@
       "id": "A4",
       "text": "Allow an explicit profile-pinned runtime revision update while preserving compatible persistent guest state, with safe rollback/recovery and an approachable maintenance workflow.",
       "status": "pending"
+    },
+    {
+      "id": "A5",
+      "text": "After Phase 1, deliver 1.5C as an owner-agreed local-first project-management application built from the existing ticket engine. Portable, versioned JSON records remain authoritative and Git-recoverable; derived indexes and caches are disposable and reconstructable. The shared application engine supports human and agent workflows through standalone web, MCP, and CLI interfaces, without depending on OpenCode, VM infrastructure, or an externally administered project server. Preserve and migrate existing ticket identities, acceptance criteria, comments, evidence, and meaningful history; evaluate suitable open-source applications before implementation and refine detailed design when this workstream approaches.",
+      "status": "pending"
+    },
+    {
+      "id": "A6",
+      "text": "On a fresh machine, published Git-backed project records reconstruct the complete project-management experience without restoring a separate database backup. Acceptance also considers concurrent collaboration across checkouts, profiles, and agents; authoritative-store integrity; portability; performance; and efficient retrieval of current actionable state separately from historical commentary, execution, evidence, and audit records.",
+      "status": "pending"
     }
   ],
   "tests": {
@@ -36,5 +46,22 @@
     "created": [],
     "cases": []
   },
-  "models_used": []
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-12T14:14:23.666Z",
+      "author": "cli",
+      "body": "Roadmap boundary note (2026-12-12): profiles, independent persistent environments, immutable SHA runtime pinning/inventory/pruning, and the current profile admission foundation were brought forward into #21; Phase 1.5 should not recreate them. Refine the remaining local-inference, practical performance, CPU/memory/GPU sharing, and explicit pinned-runtime update/recovery work from actual use after Phase 1 cleanup and acceptance. The owner-supplied #391 VM lifecycle timings are not an inference or resource-allocation benchmark. This comment is provisional direction only and changes no criterion or implementation scope."
+    },
+    {
+      "timestamp": "2026-12-12T14:39:33.231Z",
+      "author": "cli",
+      "body": "Provisional Phase 1.5 architecture direction (2026-12-12): consider separate directories for external development repositories and Little Mester tickets/workflows/instructions/project metadata, rather than making one assigned workspace the permanent profile architecture. This is deferred after current Phase 1 scope; no feature is committed. Any future contextual resources require explicit owner-controlled assignment, isolation, least privilege, and independent host-enforced read-only/read-write permissions; controlled attach/remove may be considered later. Mutable metadata remains data, never trusted executable configuration or privileged runtime by location. See docs/PROJECT-PLANNING.md and docs/vm-usability-integration.md. No acceptance criterion/status or current scope changed."
+    },
+    {
+      "timestamp": "2026-12-22T20:58:19.078Z",
+      "author": "assistant",
+      "body": "Owner-approved roadmap amendment recorded 2026-12-22: Phase 1.5 is organized as 1.5A local inference and resource management; 1.5B everyday VM maintenance, recovery and Docker refinement; and 1.5C local-first project management. Retain the existing local inference/model compatibility/configuration/selection/performance, resource allocation/sharing, and pinned-runtime update/rollback/recovery objectives. For 1.5C, provide multiple projects, boards, roadmaps, plans, phases, milestones and tickets; priorities, labels, assignment, dependencies and blocked work; per-criterion acceptance status; test/qualification evidence and PR/commit links; human/agent activity, comments and execution history; search, filters and progress dashboards. Keep current actionable state separate from historical discussion, execution records, evidence and audit history, and keep routine MCP responses token-efficient. Use versioned Git-recoverable JSON as authority, with disposable rebuildable indexes/caches; evaluate SQLite before heavier services. Support embedded or separately assigned Git-backed project metadata, visible unpublished state, and collaboration across checkouts/profiles/agents without conflicting authoritative stores. Provide a standalone web application and shared engine through MCP and CLI; explore native OpenCode integration without depending on it and retain future IDE options. Evaluate Taskwondo, Taskboard, Kanban MCP, OpenProject and Plane, reusing components only where they preserve Git-backed JSON authority. Preserve/migrate stable IDs, criteria, comments, evidence and meaningful history. The fresh-machine reconstruction requirement and collaboration, integrity, portability, performance and context-efficiency concerns are acceptance considerations. No frontend, schema, database or vendor is selected now; refine detailed acceptance when 1.5C approaches and do not create many speculative tickets. Phase 1 consolidation remains proportionate ticket reconciliation, comments maintenance, audit validation and response-size improvements only; no replacement application implementation, prototype, or Phase 1 gate is authorized."
+    }
+  ]
 }
