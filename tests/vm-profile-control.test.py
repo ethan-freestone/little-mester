@@ -7257,8 +7257,12 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             source_plugin_root.mkdir()
             target_plugin_root.mkdir()
             for name, relative in plugin_files.items():
-                (source_plugin_root / name).write_bytes(git_asset(source_sha, relative))
-                (target_plugin_root / name).write_bytes(candidate_plugin[name])
+                source_path = source_plugin_root / name
+                target_path = target_plugin_root / name
+                source_path.write_bytes(git_asset(source_sha, relative))
+                target_path.write_bytes(candidate_plugin[name])
+                source_path.chmod(0o644)
+                target_path.chmod(0o644)
 
             source_contract = render_contract(source_plugin_root)
             target_contract = render_contract(target_plugin_root)
