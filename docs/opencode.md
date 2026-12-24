@@ -313,6 +313,11 @@ remain available. A profile can opt back in by setting the native `mouse`
 boolean in `cli.json`; the default composer omits that field when the user has
 set it. This does not add guest clipboard writes or change tmux clipboard policy.
 
+The protected launcher also disables tmux's status bar only on the fixed
+`little-mester-opencode` session. It reapplies the setting before every attach,
+including when reusing an existing session; unrelated sessions on the same tmux
+server retain their own status setting.
+
 Profiles created with the retired Little Mester preference helper keep
 `~/.local/state/opencode/preferences.json` untouched, but its model/theme values
 are not imported automatically. Re-select old preferences in OpenCode if
