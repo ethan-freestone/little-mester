@@ -154,8 +154,8 @@ def main():
         tracking_enabled = any(
             sequence in driver.buffer for sequence in
             ("\x1b[?1000h", "\x1b[?1002h", "\x1b[?1003h", "\x1b[?1006h"))
-        failures.append(not check("default mouse setting leaves selection to terminal",
-                                  not tracking_enabled))
+        failures.append(not check("default mouse setting keeps OpenCode mouse interactions enabled",
+                                  tracking_enabled))
 
         driver.child.setwinsize(44, 132)
         driver.wait(0.3)
@@ -211,6 +211,14 @@ def main():
             ("\x1b[?1000h", "\x1b[?1002h", "\x1b[?1003h", "\x1b[?1006h"))
         failures.append(not check("explicit native mouse setting preserves OpenCode capture",
                                   tracking_enabled))
+        driver.close()
+
+        driver = Driver(home, {"mouse": False})
+        tracking_enabled = any(
+            sequence in driver.buffer for sequence in
+            ("\x1b[?1000h", "\x1b[?1002h", "\x1b[?1003h", "\x1b[?1006h"))
+        failures.append(not check("explicit native mouse false releases capture",
+                                  not tracking_enabled))
         driver.close()
 
         driver = Driver(home)

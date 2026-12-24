@@ -20,7 +20,7 @@ class OpenCodeCliConfigTests(unittest.TestCase):
         config = config_helper.build_cli_config(user_config=pathlib.Path("/missing/cli.json"))
         self.assertEqual(config["keybinds"], {
             "app.exit": "none", "prompt.clear": "none", "terminal_suspend": "none"})
-        self.assertIs(config["mouse"], False)
+        self.assertNotIn("mouse", config)
         self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN])
 
     def test_explicit_native_suspend_binding_remains_user_overridable(self):

@@ -306,12 +306,14 @@ exit-confirmation bindings or other settings. Existing profiles receive the
 launcher/config-composer asset through the normal qualified profile runtime
 update; no separate updater or configuration rewrite is used.
 
-OpenCode mouse capture is also disabled by default so the terminal emulator can
-own ordinary mouse text selection and host-side copy. This intentionally gives
-up OpenCode's mouse-driven TUI interactions; keyboard navigation and scrolling
-remain available. A profile can opt back in by setting the native `mouse`
-boolean in `cli.json`; the default composer omits that field when the user has
-set it. This does not add guest clipboard writes or change tmux clipboard policy.
+OpenCode's native mouse capture remains enabled by default, preserving clickable
+session headers and other mouse-driven TUI interactions. To select transcript
+text without disabling those interactions, hold **Shift** while dragging so the
+terminal emulator owns the selection, then use the terminal's normal copy
+shortcut. Paste with **Ctrl+Shift+V**. Shift-drag is terminal-dependent; no
+mouse interception or clipboard bridge is added. An explicit native `mouse`
+boolean in `cli.json` remains authoritative, and this default adds no guest
+clipboard writes or changes to tmux clipboard policy.
 
 The protected launcher also disables tmux's status bar only on the fixed
 `little-mester-opencode` session. It reapplies the setting before every attach,

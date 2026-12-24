@@ -42,11 +42,9 @@ def build_cli_config(*, user_config: pathlib.Path = CONFIG_PATH, host_metrics: b
         "plugins": [EXIT_PLUGIN, *([METRICS_PLUGIN] if host_metrics else [])],
         "keybinds": keybinds,
     }
-    # OpenCode's mouse capture prevents the terminal emulator from owning
-    # ordinary text selection. Keep it off by default so host copy works; an
-    # explicit native cli.json value remains authoritative and user-controlled.
-    if "mouse" not in user:
-        config["mouse"] = False
+    # Leave mouse unset so OpenCode's native default keeps mouse-driven TUI
+    # interactions enabled. Users can still set native mouse true or false in
+    # cli.json; this overlay must not override either choice.
     return config
 
 
