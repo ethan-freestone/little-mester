@@ -3,8 +3,8 @@
 
 This launches a private OpenCode v2.2.5 TUI and the plugin from this checkout.
 Each confirmation path gets a fresh process so a failed transition cannot
-contaminate later assertions. The plugin emits a test-only readiness toast when
-the verifier sets LM_EXIT_CONFIRM_TEST_READY=1.
+contaminate later assertions. Before any scenario, the verifier proves the
+plugin is ready through its production Ctrl+C-open / Esc-cancel behavior.
 
 Usage:
     python3 scripts/verify-exit-confirm.py [repo-root]
@@ -37,7 +37,6 @@ CONFIG_HELPER = importlib.util.module_from_spec(CONFIG_SPEC)
 CONFIG_SPEC.loader.exec_module(CONFIG_HELPER)
 
 DIALOG_TEXT = "Close Little Mester?"
-READY_TEXT = "LM_EXIT_CONFIRM_TEST_READY"
 PROMPT_TEXT = "ask anything"
 MAX_BUFFER_CHARS = 256 * 1024
 
@@ -77,11 +76,11 @@ class Driver:
             "COLORTERM": "truecolor",
             "OPENCODE_CONFIG": server_config,
             "OPENCODE_CLI_CONFIG_CONTENT": json.dumps(cli_config),
-            "LM_EXIT_CONFIRM_TEST_READY": "1",
         })
         self.log_path = os.path.join(home, "pty.log")
         self.log = open(self.log_path, "w", encoding="utf-8")  # noqa: SIM115
         self.buffer = ""
+        self.mouse_tracking_enabled = False
         self.child = pexpect.spawn(
             OPENCODE_BINARY,
             ["--standalone", workspace],
@@ -131,9 +130,23 @@ class Driver:
 
     def wait_for_ready(self) -> None:
         self.wait_until(
-            lambda: READY_TEXT in self.buffer and PROMPT_TEXT in self.buffer.lower(),
+            lambda: PROMPT_TEXT in self.buffer.lower(),
             timeout=30,
-            expected="repository plugin readiness marker and OpenCode prompt",
+            expected="OpenCode prompt before production plugin readiness probe",
+        )
+        self.mouse_tracking_enabled = mouse_tracking_enabled(self.buffer)
+        # This is not a test-only signal: it proves the checkout plugin's
+        # production command registration is active and the dialog is usable.
+        # Cancel it before the scenario so each test starts from a known state.
+        self.buffer = ""
+        self.ctrl("c")
+        self.wait_for_text(DIALOG_TEXT)
+        self.buffer = ""
+        self.send("\x1b")
+        self.wait_until(
+            lambda: PROMPT_TEXT in self.buffer.lower(),
+            timeout=10,
+            expected="prompt restored after production readiness-probe cancellation",
         )
 
     def send(self, text: str) -> None:
@@ -204,7 +217,7 @@ def main() -> int:
     failures = []
 
     def basics(driver: Driver) -> None:
-        if not mouse_tracking_enabled(driver.buffer):
+        if not driver.mouse_tracking_enabled:
             raise VerificationFailure(driver.diagnostic("default OpenCode mouse tracking"))
         driver.child.setwinsize(44, 132)
         if driver.child.getwinsize() != (44, 132):
@@ -231,14 +244,14 @@ def main() -> int:
     failures.append(not run_case("default mouse tracking, resize, input, Ctrl+D, Ctrl+Z and CSI-u", basics))
 
     def check_mouse_enabled(driver: Driver) -> None:
-        if not mouse_tracking_enabled(driver.buffer):
+        if not driver.mouse_tracking_enabled:
             raise VerificationFailure(driver.diagnostic("explicit native mouse=true tracking"))
 
     failures.append(not run_case("explicit native mouse=true preserves OpenCode capture",
                                  check_mouse_enabled, native_cli_config={"mouse": True}))
 
     def check_mouse_disabled(driver: Driver) -> None:
-        if mouse_tracking_enabled(driver.buffer):
+        if driver.mouse_tracking_enabled:
             raise VerificationFailure(driver.diagnostic("explicit native mouse=false releases capture"))
 
     failures.append(not run_case("explicit native mouse=false releases capture",

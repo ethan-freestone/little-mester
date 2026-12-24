@@ -7200,6 +7200,94 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             for row in rendered["write_files"]
         }
 
+    def test_421bb16_to_candidate_contract_is_supported_by_scoped_update(self):
+        source_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        candidate_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        self.assertRegex(candidate_sha, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(source_sha, candidate_sha)
+
+        contract_path = "lib/vm/parent-session-contract.py"
+        source_contract_code = subprocess.check_output(
+            ["git", "show", f"{source_sha}:{contract_path}"], cwd=ROOT)
+        candidate_contract_code = (ROOT / contract_path).read_bytes()
+        self.assertEqual(
+            source_contract_code, candidate_contract_code,
+            "candidate changed the protected-session renderer; this comparison "
+            "must be reviewed before claiming the source-to-candidate transition")
+
+        def git_asset(revision: str, relative: str) -> bytes:
+            return subprocess.check_output(
+                ["git", "show", f"{revision}:{relative}"], cwd=ROOT)
+
+        plugin_files = {
+            "package.json": "agent/opencode/plugins/little-mester-exit-confirm/package.json",
+            "tui.tsx": "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+        }
+        candidate_plugin = {
+            name: git_asset(candidate_sha, relative)
+            for name, relative in plugin_files.items()
+        }
+        for name, relative in plugin_files.items():
+            self.assertEqual((ROOT / relative).read_bytes(), candidate_plugin[name],
+                             f"candidate working tree differs from committed plugin {name}")
+
+        def render_contract(plugin_root: pathlib.Path) -> dict[str, tuple[bytes, str, str]]:
+            previous_root = SESSION_CONTRACT.PLUGIN_ROOT
+            try:
+                SESSION_CONTRACT.PLUGIN_ROOT = plugin_root
+                rendered = SESSION_CONTRACT.add_protected_session(
+                    {"write_files": []}, host_private="migration-placeholder-private",
+                    host_public="ssh-ed25519 AAAA migration-placeholder",
+                    control_public="ssh-ed25519 AAAA migration-placeholder",
+                    workspace_path="/workspace")
+            finally:
+                SESSION_CONTRACT.PLUGIN_ROOT = previous_root
+            result = {}
+            for row in rendered["write_files"]:
+                payload = (base64.b64decode(row["content"], validate=True)
+                           if row.get("encoding") == "b64"
+                           else row["content"].encode("utf-8"))
+                result[row["path"]] = (payload, row["owner"], row["permissions"])
+            return result
+
+        with tempfile.TemporaryDirectory(prefix="profile-421-candidate-contract-") as raw:
+            source_plugin_root = pathlib.Path(raw) / "source-plugin"
+            target_plugin_root = pathlib.Path(raw) / "candidate-plugin"
+            source_plugin_root.mkdir()
+            target_plugin_root.mkdir()
+            for name, relative in plugin_files.items():
+                (source_plugin_root / name).write_bytes(git_asset(source_sha, relative))
+                (target_plugin_root / name).write_bytes(candidate_plugin[name])
+
+            source_contract = render_contract(source_plugin_root)
+            target_contract = render_contract(target_plugin_root)
+
+        self.assertEqual(set(source_contract), set(target_contract))
+        writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
+        source_out_of_scope = {path: row for path, row in source_contract.items()
+                               if path not in writable}
+        candidate_out_of_scope = {path: row for path, row in target_contract.items()
+                                  if path not in writable}
+        self.assertEqual(source_out_of_scope, candidate_out_of_scope)
+        plugin_path = "/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx"
+        self.assertEqual(source_contract[plugin_path], target_contract[plugin_path])
+
+        source_writable = {path: (content, mode)
+                           for path, (content, _owner, mode) in source_contract.items()
+                           if path in writable}
+        candidate_writable = {path: (content, mode)
+                              for path, (content, _owner, mode) in target_contract.items()
+                              if path in writable}
+        mapping, core = self.run_guest_asset_upgrade(
+            source_sha, candidate_sha, source_writable, candidate_writable,
+            old_contract_override=source_contract,
+            new_contract_override=target_contract)
+        self.assertEqual(mapping["runtime"]["sha"], source_sha)
+        core.atomic_write_mapping.assert_called_once()
+        updated = core.atomic_write_mapping.call_args.args[1]
+        self.assertEqual(updated["runtime"]["sha"], candidate_sha)
+
     @classmethod
     def full_contract_with_payloads(
             cls, payloads: dict[str, tuple[bytes, str]]) -> dict[str, tuple[bytes, str, str]]:
