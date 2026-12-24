@@ -1046,13 +1046,73 @@ ssh_guest '/usr/bin/python3 -I /usr/local/libexec/lm-ci-opencode-config-check --
 ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux new-session -d -s little-mester-opencode-unrelated /bin/sleep 300 && TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux set-option -t little-mester-opencode-unrelated status on && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode-unrelated status)" = on'
 capture_tui_probe startup 8 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 # shellcheck disable=SC2016
-ssh_guest 'test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600 && test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600 && test "$(stat -c %a /home/mester/.local/share/opencode)" = 700 && test ! -e /etc/opencode/service.json && TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux has-session -t little-mester-opencode && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0 && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode status)" = off && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode-unrelated status)" = on && managed_pid=$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_pid}") && test "$(cat "/proc/$managed_pid/comm")" = opencode && for required_env in OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100; do grep -zFxq "$required_env" "/proc/$managed_pid/environ" || exit 1; done'
+ssh_guest 'set -eu
+check() {
+  check_name=$1
+  shift
+  if "$@"; then
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
+  else
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
+    exit 1
+  fi
+}
+tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
+check auth-db-mode test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600
+check auth-file-mode test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600
+check opencode-data-dir-mode test "$(stat -c %a /home/mester/.local/share/opencode)" = 700
+check legacy-service-file-absent test ! -e /etc/opencode/service.json
+check managed-session-present tmux_cmd has-session -t little-mester-opencode
+check managed-pane-live test "$(tmux_cmd display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0
+check managed-session-status-hidden test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = off
+check unrelated-session-status-visible test "$(tmux_cmd show-options -A -v -t little-mester-opencode-unrelated status)" = on
+if ! managed_pid=$(tmux_cmd display-message -p -t little-mester-opencode:0.0 "#{pane_pid}"); then
+  printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=FAIL\\n" >&2
+  exit 1
+fi
+case "$managed_pid" in
+  ""|*[!0-9]*) printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=FAIL\\n" >&2; exit 1 ;;
+  *) printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=PASS\\n" ;;
+esac
+check managed-pane-process test "$(cat "/proc/$managed_pid/comm")" = opencode
+for required_env in OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100; do
+  env_name=${required_env%%=*}
+  check "managed-env-$env_name" grep -zFxq -- "$required_env" "/proc/$managed_pid/environ"
+done'
 pane_before="$(ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_id}:#{pane_pid}"')"
-ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux set-option -t little-mester-opencode status on && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode status)" = on'
+ssh_guest 'set -eu
+check() {
+  check_name=$1
+  shift
+  if "$@"; then
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
+  else
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
+    exit 1
+  fi
+}
+tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
+check managed-session-status-canary-on tmux_cmd set-option -t little-mester-opencode status on
+check managed-session-status-canary-visible test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = on'
 capture_tui_probe reattach 4 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 pane_after="$(ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_id}:#{pane_pid}"')"
-[[ "$pane_before" == "$pane_after" ]] || fail 'tmux reattachment did not preserve the live OpenCode pane identity'
-ssh_guest 'test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode status)" = off && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode-unrelated status)" = on && TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux kill-session -t little-mester-opencode-unrelated'
+[[ "$pane_before" == "$pane_after" ]] \
+  || fail "KVM_MANAGED_ENV_ASSERT name=reattach-pane-identity result=FAIL before=$pane_before after=$pane_after"
+ssh_guest 'set -eu
+check() {
+  check_name=$1
+  shift
+  if "$@"; then
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
+  else
+    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
+    exit 1
+  fi
+}
+tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
+check managed-session-status-hidden-after-reattach test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = off
+check unrelated-session-status-visible-after-reattach test "$(tmux_cmd show-options -A -v -t little-mester-opencode-unrelated status)" = on
+check unrelated-test-session-cleanup tmux_cmd kill-session -t little-mester-opencode-unrelated'
 printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode 2.2.5, protected config, tmux TUI process and persistent workspace fixture\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field persistence_content_sha256 --value "$persistence_content_sha256" \

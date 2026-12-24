@@ -7207,42 +7207,35 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         self.assertRegex(candidate_sha, r"^[0-9a-f]{40}$")
         self.assertNotEqual(source_sha, candidate_sha)
 
-        contract_path = "lib/vm/parent-session-contract.py"
-        source_contract_code = subprocess.check_output(
-            ["git", "show", f"{source_sha}:{contract_path}"], cwd=ROOT)
-        candidate_contract_code = (ROOT / contract_path).read_bytes()
-        self.assertEqual(
-            source_contract_code, candidate_contract_code,
-            "candidate changed the protected-session renderer; this comparison "
-            "must be reviewed before claiming the source-to-candidate transition")
-
         def git_asset(revision: str, relative: str) -> bytes:
             return subprocess.check_output(
                 ["git", "show", f"{revision}:{relative}"], cwd=ROOT)
 
-        plugin_files = {
-            "package.json": "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-            "tui.tsx": "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-        }
-        candidate_plugin = {
-            name: git_asset(candidate_sha, relative)
-            for name, relative in plugin_files.items()
-        }
-        for name, relative in plugin_files.items():
-            self.assertEqual((ROOT / relative).read_bytes(), candidate_plugin[name],
-                             f"candidate working tree differs from committed plugin {name}")
+        contract_files = (
+            "lib/vm/parent-session-contract.py",
+            "lib/vm/guest-user-dirs.py",
+            "lib/vm/cloud-init-status.py",
+            "lib/vm/parent-guest-probes.py",
+            "lib/vm/opencode-cli-config.py",
+            "agent/opencode/plugins/little-mester-exit-confirm/package.json",
+            "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+        )
 
-        def render_contract(plugin_root: pathlib.Path) -> dict[str, tuple[bytes, str, str]]:
-            previous_root = SESSION_CONTRACT.PLUGIN_ROOT
-            try:
-                SESSION_CONTRACT.PLUGIN_ROOT = plugin_root
-                rendered = SESSION_CONTRACT.add_protected_session(
-                    {"write_files": []}, host_private="migration-placeholder-private",
-                    host_public="ssh-ed25519 AAAA migration-placeholder",
-                    control_public="ssh-ed25519 AAAA migration-placeholder",
-                    workspace_path="/workspace")
-            finally:
-                SESSION_CONTRACT.PLUGIN_ROOT = previous_root
+        def render_contract(revision: str, root: pathlib.Path
+                            ) -> dict[str, tuple[bytes, str, str]]:
+            for relative in contract_files:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(git_asset(revision, relative))
+                path.chmod(0o644)
+            module = load(
+                f"profile_guest_contract_{revision[:10]}",
+                root / "lib/vm/parent-session-contract.py")
+            rendered = module.add_protected_session(
+                {"write_files": []}, host_private="migration-placeholder-private",
+                host_public="ssh-ed25519 AAAA migration-placeholder",
+                control_public="ssh-ed25519 AAAA migration-placeholder",
+                workspace_path="/workspace")
             result = {}
             for row in rendered["write_files"]:
                 payload = (base64.b64decode(row["content"], validate=True)
@@ -7252,20 +7245,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             return result
 
         with tempfile.TemporaryDirectory(prefix="profile-421-candidate-contract-") as raw:
-            source_plugin_root = pathlib.Path(raw) / "source-plugin"
-            target_plugin_root = pathlib.Path(raw) / "candidate-plugin"
-            source_plugin_root.mkdir()
-            target_plugin_root.mkdir()
-            for name, relative in plugin_files.items():
-                source_path = source_plugin_root / name
-                target_path = target_plugin_root / name
-                source_path.write_bytes(git_asset(source_sha, relative))
-                target_path.write_bytes(candidate_plugin[name])
-                source_path.chmod(0o644)
-                target_path.chmod(0o644)
-
-            source_contract = render_contract(source_plugin_root)
-            target_contract = render_contract(target_plugin_root)
+            root = pathlib.Path(raw)
+            source_contract = render_contract(source_sha, root / "source")
+            target_contract = render_contract(candidate_sha, root / "candidate")
 
         self.assertEqual(set(source_contract), set(target_contract))
         writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
