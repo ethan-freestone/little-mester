@@ -108,6 +108,16 @@ export default Plugin.define({
       ],
     }))
 
+    // The real-binary PTY verifier opts into a readiness toast so it can wait
+    // for this plugin's setup, rather than guessing from TUI startup timing.
+    if (process.env.LM_EXIT_CONFIRM_TEST_READY === "1") {
+      context.ui.toast.show({
+        message: "LM_EXIT_CONFIRM_TEST_READY",
+        variant: "success",
+        duration: 60_000,
+      })
+    }
+
     return () => {
       active = false
       context.ui.dialog.clear()
