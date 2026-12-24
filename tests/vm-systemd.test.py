@@ -3778,7 +3778,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertNotIn("--host-metrics", legacy_launcher)
         legacy_profile = next(item["content"] for item in legacy["write_files"]
                               if item.get("path") == "/etc/profile.d/little-mester-opencode.sh")
-        self.assertNotIn("host-metrics-tui", legacy_profile)
+        self.assertIn("if [ -r /etc/opencode/plugins/little-mester-host-metrics-tui/package.json ]",
+                      legacy_profile)
         with self.assertRaises(ValueError):
             bootstrap.build_foundation(name="bad/name", uid=1000, ssh_key="key",
                                        workspace="disk", helper="/usr/local/libexec/lm-guest-user-dirs.py")
@@ -4103,6 +4104,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                             installed / "parent-guest-probes.py")
             shutil.copyfile(ROOT / "lib/vm/parent-session-contract.py",
                             installed / "parent-session-contract.py")
+            shutil.copyfile(ROOT / "lib/vm/opencode-cli-config.py",
+                            installed / "opencode-cli-config.py")
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
             shutil.copyfile(source_plugins / "package.json", plugin_dir / "package.json")
             shutil.copyfile(source_plugins / "tui.tsx", plugin_dir / "tui.tsx")

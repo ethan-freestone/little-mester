@@ -298,6 +298,28 @@ guest user and access the profile's guest-visible files and assigned workspace.
 This remains within the VM boundary; it is not evidence of host-root access or a
 reason to treat a profile's guest disk as safe from code the guest user installs.
 
+Little Mester defaults OpenCode's native `terminal_suspend` keybinding to
+`none` so Ctrl+Z cannot suspend the remote TUI. The default is added only when
+the profile's native `cli.json` has no explicit `keybinds.terminal_suspend`;
+users can retain or restore a binding there without changing the protected
+exit-confirmation bindings or other settings. Existing profiles receive the
+launcher/config-composer asset through the normal qualified profile runtime
+update; no separate updater or configuration rewrite is used.
+
+OpenCode's native mouse capture remains enabled by default, preserving clickable
+session headers and other mouse-driven TUI interactions. To select transcript
+text without disabling those interactions, hold **Shift** while dragging so the
+terminal emulator owns the selection, then use the terminal's normal copy
+shortcut. Paste with **Ctrl+Shift+V**. Shift-drag is terminal-dependent; no
+mouse interception or clipboard bridge is added. An explicit native `mouse`
+boolean in `cli.json` remains authoritative, and this default adds no guest
+clipboard writes or changes to tmux clipboard policy.
+
+The protected launcher also disables tmux's status bar only on the fixed
+`little-mester-opencode` session. It reapplies the setting before every attach,
+including when reusing an existing session; unrelated sessions on the same tmux
+server retain their own status setting.
+
 Profiles created with the retired Little Mester preference helper keep
 `~/.local/state/opencode/preferences.json` untouched, but its model/theme values
 are not imported automatically. Re-select old preferences in OpenCode if

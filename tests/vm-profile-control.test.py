@@ -7156,18 +7156,158 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             assets[path] = (content, row["mode"])
         return fixture["runtime_sha"], assets
 
+    @staticmethod
+    def native_settings_runtime_assets() -> tuple[str, dict[str, tuple[bytes, str]]]:
+        fixture = json.loads(
+            (ROOT / "tests/fixtures/profile-guest-assets-fd3962c5.json")
+            .read_text(encoding="ascii"))
+        assets = {}
+        for path, row in fixture["assets"].items():
+            content = base64.b64decode(row["content_b64"], validate=True)
+            if hashlib.sha256(content).hexdigest() != row["sha256"]:
+                raise AssertionError(f"historical runtime asset digest mismatch: {path}")
+            assets[path] = (content, row["mode"])
+        return fixture["runtime_sha"], assets
+
+    @staticmethod
+    def current_managed_guest_assets() -> dict[str, tuple[bytes, str]]:
+        rendered = SESSION_CONTRACT.add_protected_session(
+            {"write_files": []}, host_private="migration-placeholder-private",
+            host_public="ssh-ed25519 AAAA migration-placeholder",
+            control_public="ssh-ed25519 AAAA migration-placeholder",
+            workspace_path="/workspace")
+        result = {
+            row["path"]: (row["content"].encode("utf-8"), row["permissions"])
+            for row in rendered["write_files"]
+            if row.get("path") in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS
+        }
+        if set(result) != set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS):
+            raise AssertionError("candidate guest contract omits a bounded managed update asset")
+        return result
+
+    @staticmethod
+    def current_full_guest_contract() -> dict[str, tuple[bytes, str, str]]:
+        rendered = SESSION_CONTRACT.add_protected_session(
+            {"write_files": []}, host_private="migration-placeholder-private",
+            host_public="ssh-ed25519 AAAA migration-placeholder",
+            control_public="ssh-ed25519 AAAA migration-placeholder",
+            workspace_path="/workspace")
+        return {
+            row["path"]: (
+                (base64.b64decode(row["content"], validate=True)
+                 if row.get("encoding") == "b64" else row["content"].encode("utf-8")),
+                row["owner"], row["permissions"])
+            for row in rendered["write_files"]
+        }
+
+    def test_421bb16_to_candidate_contract_is_supported_by_scoped_update(self):
+        source_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        candidate_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        self.assertRegex(candidate_sha, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(source_sha, candidate_sha)
+
+        def git_asset(revision: str, relative: str) -> bytes:
+            return subprocess.check_output(
+                ["git", "show", f"{revision}:{relative}"], cwd=ROOT)
+
+        contract_files = (
+            "lib/vm/parent-session-contract.py",
+            "lib/vm/guest-user-dirs.py",
+            "lib/vm/cloud-init-status.py",
+            "lib/vm/parent-guest-probes.py",
+            "lib/vm/opencode-cli-config.py",
+            "agent/opencode/plugins/little-mester-exit-confirm/package.json",
+            "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+            "agent/opencode/plugins/host-metrics-tui/package.json",
+            "agent/opencode/plugins/host-metrics-tui/tui.tsx",
+            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
+            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
+            "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
+            "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
+        )
+
+        def render_contract(revision: str, root: pathlib.Path
+                            ) -> dict[str, tuple[bytes, str, str]]:
+            for relative in contract_files:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(git_asset(revision, relative))
+                path.chmod(0o644)
+            module = load(
+                f"profile_guest_contract_{revision[:10]}",
+                root / "lib/vm/parent-session-contract.py")
+            rendered = module.add_protected_session(
+                {"write_files": []}, host_private="migration-placeholder-private",
+                host_public="ssh-ed25519 AAAA migration-placeholder",
+                control_public="ssh-ed25519 AAAA migration-placeholder",
+                workspace_path="/workspace")
+            result = {}
+            for row in rendered["write_files"]:
+                payload = (base64.b64decode(row["content"], validate=True)
+                           if row.get("encoding") == "b64"
+                           else row["content"].encode("utf-8"))
+                result[row["path"]] = (payload, row["owner"], row["permissions"])
+            return result
+
+        with tempfile.TemporaryDirectory(prefix="profile-421-candidate-contract-") as raw:
+            root = pathlib.Path(raw)
+            source_contract = render_contract(source_sha, root / "source")
+            target_contract = render_contract(candidate_sha, root / "candidate")
+
+        self.assertEqual(set(source_contract), set(target_contract))
+        writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
+        source_out_of_scope = {path: row for path, row in source_contract.items()
+                               if path not in writable}
+        candidate_out_of_scope = {path: row for path, row in target_contract.items()
+                                  if path not in writable}
+        self.assertEqual(source_out_of_scope, candidate_out_of_scope)
+        plugin_path = "/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx"
+        self.assertEqual(source_contract[plugin_path], target_contract[plugin_path])
+
+        source_writable = {path: (content, mode)
+                           for path, (content, _owner, mode) in source_contract.items()
+                           if path in writable}
+        candidate_writable = {path: (content, mode)
+                              for path, (content, _owner, mode) in target_contract.items()
+                              if path in writable}
+        mapping, core = self.run_guest_asset_upgrade(
+            source_sha, candidate_sha, source_writable, candidate_writable,
+            old_contract_override=source_contract,
+            new_contract_override=target_contract)
+        self.assertEqual(mapping["runtime"]["sha"], source_sha)
+        core.atomic_write_mapping.assert_called_once()
+        updated = core.atomic_write_mapping.call_args.args[1]
+        self.assertEqual(updated["runtime"]["sha"], candidate_sha)
+
+    @classmethod
+    def full_contract_with_payloads(
+            cls, payloads: dict[str, tuple[bytes, str]]) -> dict[str, tuple[bytes, str, str]]:
+        contract = cls.current_full_guest_contract()
+        for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
+            contract.pop(path, None)
+        for path, (content, mode) in payloads.items():
+            contract[path] = (content, "root:root", mode)
+        return contract
+
     def run_guest_asset_upgrade(self, old_sha: str, new_sha: str,
                                 old_assets: dict[str, tuple[bytes, str]],
                                 new_assets: dict[str, tuple[bytes, str]], *,
                                 guest_disk_assets: dict[str, tuple[bytes, str]] | None = None,
-                                guest_extra_files: dict[str, tuple[bytes, str]] | None = None,
-                                guest_symlinks: dict[str, str] | None = None,
-                                guest_hardlinks: dict[str, str] | None = None,
+                                 guest_extra_files: dict[str, tuple[bytes, str]] | None = None,
+                                 guest_symlinks: dict[str, str] | None = None,
+                                 guest_hardlinks: dict[str, str] | None = None,
+                                 guest_directories: set[str] | None = None,
                                 profile_name: str = "dev",
                                 unrecognized_disk_hardlink: bool = False,
-                                unsafe_vm_directory: bool = False,
-                                guestfs_unavailable: bool = False,
-                                expected_refusal: str | None = None,
+                                 unsafe_vm_directory: bool = False,
+                                 guestfs_unavailable: bool = False,
+                                 fail_rename_once_after: int | None = None,
+                                 retry_same_pin_after_failure: bool = False,
+                                 old_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 new_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 guest_disk_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 expected_refusal: str | None = None,
                                 expect_failure: bool = False
                                 ) -> tuple[dict, object]:
         owner_uid, _fixture_old, _fixture_new, mapping, core, mapping_info = self.update_fixture()
@@ -7180,14 +7320,22 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             root = pathlib.Path(raw)
             guest_root = root / "guest-root"
             guest_root.mkdir(mode=0o700)
-            asset_dir = guest_root / "usr/local/libexec"
-            asset_dir.mkdir(parents=True, mode=0o755)
-            for directory in (guest_root / "usr", guest_root / "usr/local", asset_dir):
-                directory.chmod(0o755)
-            for path, (content, mode) in guest_disk_assets.items():
+            source_contract = old_contract_override or self.full_contract_with_payloads(old_assets)
+            target_contract = new_contract_override or self.full_contract_with_payloads(new_assets)
+            disk_assets = dict(guest_disk_contract_override or source_contract)
+            for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
+                disk_assets.pop(path, None)
+            disk_assets.update({path: (content, "root:root", mode)
+                                for path, (content, mode) in guest_disk_assets.items()})
+            for path, (content, owner, mode) in disk_assets.items():
+                target = guest_root / path.lstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                 target = guest_root / path.lstrip("/")
                 target.write_bytes(content)
                 target.chmod(int(mode, 8))
+            for directory in guest_root.rglob("*"):
+                if directory.is_dir():
+                    directory.chmod(0o755)
             temporary_paths = []
             for path, (content, mode) in (guest_extra_files or {}).items():
                 target = guest_root / path.lstrip("/")
@@ -7202,6 +7350,8 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 link = guest_root / path.lstrip("/")
                 os.link(guest_root / target_path.lstrip("/"), link)
                 temporary_paths.append(link)
+            for path in guest_directories or set():
+                (guest_root / path.lstrip("/")).mkdir()
 
             retained = {
                 "home/mester/.config/opencode/cli.json": b'{"theme":"dark"}\n',
@@ -7214,6 +7364,25 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 path.write_bytes(content)
                 path.chmod(0o600)
+
+            def guest_snapshot() -> dict[str, tuple]:
+                snapshot = {}
+                for path in sorted(guest_root.rglob("*")):
+                    info = os.lstat(path)
+                    relative = str(path.relative_to(guest_root))
+                    if stat.S_ISREG(info.st_mode):
+                        detail = ("file", path.read_bytes(), stat.S_IMODE(info.st_mode),
+                                  info.st_nlink)
+                    elif stat.S_ISDIR(info.st_mode):
+                        detail = ("directory", stat.S_IMODE(info.st_mode))
+                    elif stat.S_ISLNK(info.st_mode):
+                        detail = ("symlink", os.readlink(path))
+                    else:
+                        detail = ("other", info.st_mode)
+                    snapshot[relative] = detail
+                return snapshot
+
+            initial_guest_snapshot = guest_snapshot()
 
             disk = root / "disk.qcow2"
             disk.write_bytes(b"synthetic profile overlay identity")
@@ -7234,7 +7403,8 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             core.load_mapping.return_value = (mapping, instance)
             runtime_assets = mock.Mock(
                 side_effect=lambda _instance, sha, _manifest:
-                old_assets if sha == old_sha else new_assets)
+                (old_contract_override or source_contract)
+                if sha == old_sha else (new_contract_override or target_contract))
             provision = SimpleNamespace(
                 Refused=CONTROL.Refused,
                 validate_profile_overlay_info=mock.Mock())
@@ -7244,6 +7414,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             update_events = []
             security_events = []
             guestfs_handles = []
+            rename_state = [0, fail_rename_once_after]
             core.atomic_write_mapping.side_effect = lambda *_args, **_kwargs: update_events.append("pin")
 
             class FakeGuestFS:
@@ -7316,6 +7487,10 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                     self._path(path).chmod(mode)
 
                 def rename(self, source, destination):
+                    rename_state[0] += 1
+                    if rename_state[1] == rename_state[0]:
+                        rename_state[1] = None
+                        raise OSError("synthetic interrupted managed asset replacement")
                     os.replace(self._path(source), self._path(destination))
 
                 def sync(self):
@@ -7354,7 +7529,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             patchers = (
                 mock.patch.object(CONTROL, "_core", return_value=core),
                 mock.patch.object(CONTROL, "_runtime_manifest",
-                                  side_effect=["c" * 64, "f" * 64]),
+                                  side_effect=lambda sha: "c" * 64 if sha == old_sha else "f" * 64),
                 mock.patch.object(CONTROL, "_require_profile_units_stopped",
                                   side_effect=record_stopped),
                 mock.patch.object(CONTROL, "_check_protected_ancestry",
@@ -7383,6 +7558,13 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                         CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
                     if expected_refusal:
                         self.assertIn(expected_refusal, str(refused.exception))
+                elif retry_same_pin_after_failure:
+                    with self.assertRaisesRegex(
+                            CONTROL.Refused, "managed guest asset replacement failed safely"):
+                        CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
+                    core.atomic_write_mapping.assert_not_called()
+                    self.assertEqual(mapping["runtime"]["sha"], new_sha)
+                    CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
                 else:
                     CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
 
@@ -7390,14 +7572,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 self.assertTrue(expect_failure, "guestfs was not reached on a successful update")
                 core.atomic_write_mapping.assert_not_called()
                 self.assertEqual(update_events, [])
-                self.assertEqual(security_events, [
-                    ("stopped",),
-                    ("ancestry", profile_state),
-                    ("directory", profile_state, {"mode": 0o711}),
-                    ("directory", vm_state, {
-                        "uid": owner_uid, "gid": os.getgid(), "mode": 0o700,
-                    }),
-                ])
+                self.assertEqual(guest_snapshot(), initial_guest_snapshot)
+                self.assertEqual(security_events[0], ("stopped",))
+                self.assertNotIn(("guestfs",), security_events)
                 for path, (content, _mode) in guest_disk_assets.items():
                     self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
                 self.assertEqual(
@@ -7430,6 +7607,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             if expect_failure:
                 core.atomic_write_mapping.assert_not_called()
                 self.assertEqual(update_events, [])
+                self.assertEqual(guest_snapshot(), initial_guest_snapshot)
                 for path, (content, _mode) in guest_disk_assets.items():
                     self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
                 self.assertEqual(
@@ -7437,11 +7615,23 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                      for relative in retained}, retained)
                 return mapping, core
 
-            expected_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
-            for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS:
+            expected_assets = {
+                path: (asset[0], asset[2])
+                for path, asset in target_contract.items()
+                if path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS
+            }
+            for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
                 content = (guest_root / path.lstrip("/")).read_bytes()
                 self.assertEqual(content, expected_assets[path][0])
-                if guest_disk_assets[path][0] != expected_assets[path][0]:
+                guest_info = handle.lstatns(path)
+                self.assertEqual((guest_info["st_uid"], guest_info["st_gid"]), (0, 0))
+                self.assertEqual(guest_info["st_nlink"], 1)
+                self.assertTrue(stat.S_ISREG(guest_info["st_mode"]))
+                self.assertEqual(guest_info["st_size"], len(expected_assets[path][0]))
+                self.assertEqual(stat.S_IMODE(os.stat(
+                    guest_root / path.lstrip("/")).st_mode),
+                    CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS[path])
+                if path in guest_disk_assets and guest_disk_assets[path][0] != expected_assets[path][0]:
                     self.assertNotEqual(content, guest_disk_assets[path][0])
             self.assertEqual(
                 {relative: (guest_root / relative).read_bytes()
@@ -7525,35 +7715,155 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         guest_update.assert_called_once_with(
             mock.ANY, original, old_manifest, new_sha, new_manifest)
 
-    def test_historical_f189_to_native_settings_upgrade_replaces_guest_launchers_and_retains_state(self):
-        historical_sha, historical_assets = self.legacy_launcher_assets()
-        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
-        selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+    def test_fd3962_native_settings_runtime_migrates_all_managed_guest_assets(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        self.assertNotIn("/usr/local/libexec/lm-opencode-cli-config.py", historical_assets)
         mapping, core = self.run_guest_asset_upgrade(
-            historical_sha, settings_sha, historical_assets, selected)
+            historical_sha, candidate_sha, historical_assets, selected)
         self.assertEqual(mapping["runtime"]["sha"], historical_sha)
         core.atomic_write_mapping.assert_called_once()
 
-    def test_default_profile_same_pin_repairs_exact_f189_guest_assets(self):
-        historical_sha, historical_assets = self.legacy_launcher_assets()
-        settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
-        selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+    def test_already_pinned_candidate_repairs_partially_migrated_guest_assets(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        # Model a guest where the runner and auth launcher reached the target,
+        # but the profile script and bin launcher remain historical and the
+        # newly introduced helper has not been created yet.
+        partially_migrated = dict(historical_assets)
+        for path in ("/usr/local/libexec/lm-opencode",
+                     "/usr/local/libexec/lm-opencode-auth"):
+            partially_migrated[path] = selected[path]
         mapping, core = self.run_guest_asset_upgrade(
-            settings_sha, settings_sha, selected, selected,
-            guest_disk_assets=historical_assets, profile_name="default")
-        self.assertEqual(mapping["runtime"]["sha"], settings_sha)
-        self.assertEqual(set(historical_assets), set(selected))
+            candidate_sha, candidate_sha, selected, selected,
+            guest_disk_assets=partially_migrated, profile_name="default")
+        self.assertEqual(mapping["runtime"]["sha"], candidate_sha)
         core.atomic_write_mapping.assert_not_called()
+
+    def test_interrupted_partial_asset_migration_retries_same_pinned_candidate(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        partially_migrated = dict(historical_assets)
+        partially_migrated["/usr/local/libexec/lm-opencode-auth"] = selected[
+            "/usr/local/libexec/lm-opencode-auth"]
+        _mapping, core = self.run_guest_asset_upgrade(
+            candidate_sha, candidate_sha, selected, selected,
+            guest_disk_assets=partially_migrated,
+            fail_rename_once_after=2,
+            retry_same_pin_after_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_new_config_helper_is_created_only_when_absent_or_already_exact(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        helper = "/usr/local/libexec/lm-opencode-cli-config.py"
+        self.assertNotIn(helper, historical_assets)
+        wrong = dict(historical_assets)
+        wrong[helper] = (b"unexpected pre-existing helper\n", "0644")
+        _mapping, core = self.run_guest_asset_upgrade(
+            candidate_sha, candidate_sha, selected, selected,
+            guest_disk_assets=wrong, expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+        _mapping, core = self.run_guest_asset_upgrade(
+            historical_sha, candidate_sha, historical_assets, selected)
+        core.atomic_write_mapping.assert_called_once()
+
+    def test_new_helper_symlink_hardlink_directory_and_wrong_mode_refuse(self):
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        helper = "/usr/local/libexec/lm-opencode-cli-config.py"
+        cases = (
+            {"guest_symlinks": {helper: "/etc/passwd"}},
+            {"guest_hardlinks": {helper: "/usr/local/libexec/lm-opencode"}},
+            {"guest_directories": {helper}},
+            {"guest_extra_files": {helper: (selected[helper][0], "0600")}},
+        )
+        for options in cases:
+            with self.subTest(options=tuple(options)):
+                _mapping, core = self.run_guest_asset_upgrade(
+                    candidate_sha, candidate_sha, selected, selected,
+                    guest_disk_assets={path: asset for path, asset in selected.items()
+                                       if path != helper},
+                    expect_failure=True, **options)
+                core.atomic_write_mapping.assert_not_called()
+
+    def test_missing_existing_managed_asset_refuses_before_runtime_pin(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        missing = dict(historical_assets)
+        del missing["/etc/profile.d/little-mester-opencode.sh"]
+        _mapping, core = self.run_guest_asset_upgrade(
+            historical_sha, candidate_sha, historical_assets, selected,
+            guest_disk_assets=missing, expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_out_of_scope_contract_changes_additions_and_removals_refuse_preflight(self):
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        payloads = self.current_managed_guest_assets()
+        baseline = self.full_contract_with_payloads(payloads)
+        path = "/etc/opencode/opencode.json"
+        cases = {}
+        changed = dict(baseline)
+        content, owner, mode = changed[path]
+        changed[path] = (content + b" ", owner, mode)
+        cases["changed"] = changed
+        added = dict(baseline)
+        added["/etc/little-mester-future-managed.conf"] = (b"managed\n", "root:root", "0644")
+        cases["added"] = added
+        removed = dict(baseline)
+        del removed["/etc/apt/apt.conf.d/90little-mester-parent-proxy"]
+        cases["removed"] = removed
+        for case, target_contract in cases.items():
+            with self.subTest(case=case):
+                _mapping, core = self.run_guest_asset_upgrade(
+                    old_sha, new_sha, payloads, payloads,
+                    old_contract_override=baseline,
+                    new_contract_override=target_contract,
+                    expect_failure=True)
+                core.atomic_write_mapping.assert_not_called()
+
+    def test_same_pin_recovery_refuses_out_of_scope_guest_drift_without_writes(self):
+        candidate_sha = "c" * 40
+        payloads = self.current_managed_guest_assets()
+        target_contract = self.full_contract_with_payloads(payloads)
+        drifted_guest = dict(target_contract)
+        path = "/etc/opencode/opencode.json"
+        content, owner, mode = drifted_guest[path]
+        drifted_guest[path] = (content + b" unexpected", owner, mode)
+        _mapping, core = self.run_guest_asset_upgrade(
+            candidate_sha, candidate_sha, payloads, payloads,
+            old_contract_override=target_contract,
+            new_contract_override=target_contract,
+            guest_disk_contract_override=drifted_guest,
+            expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_future_in_scope_contract_change_is_migrated_and_published(self):
+        old_sha = "d" * 40
+        new_sha = "e" * 40
+        old_payloads = self.current_managed_guest_assets()
+        new_payloads = dict(old_payloads)
+        path = "/usr/local/libexec/lm-opencode-auth"
+        new_payloads[path] = (old_payloads[path][0] + b"# future in-scope change\n", "0755")
+        old_contract = self.full_contract_with_payloads(old_payloads)
+        new_contract = self.full_contract_with_payloads(new_payloads)
+        _mapping, core = self.run_guest_asset_upgrade(
+            old_sha, new_sha, old_payloads, new_payloads,
+            old_contract_override=old_contract,
+            new_contract_override=new_contract)
+        core.atomic_write_mapping.assert_called_once()
 
     def test_missing_libguestfs_refusal_names_update_only_dependency_preparation(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         _mapping, core = self.run_guest_asset_upgrade(
             settings_sha, settings_sha, selected, selected,
             guestfs_unavailable=True,
@@ -7563,9 +7873,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
     def test_unknown_guest_launcher_bytes_refuse_without_pin_or_launcher_changes(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         modified = dict(selected)
         path = next(iter(modified))
         _content, mode = modified[path]
@@ -7577,9 +7887,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
     def test_interrupted_exact_target_launcher_temporary_is_recovered(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         launcher = "/usr/local/libexec/lm-opencode"
         temporary = launcher + ".lm-profile-update"
         _mapping, core = self.run_guest_asset_upgrade(
@@ -7589,9 +7899,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
     def test_unsafe_or_unrecognized_launcher_temporaries_refuse_before_writes(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         launcher = "/usr/local/libexec/lm-opencode"
         temporary = launcher + ".lm-profile-update"
         cases = (
@@ -7609,9 +7919,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
     def test_unsafe_vm_directory_refuses_before_guest_attachment_or_pin(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         _mapping, core = self.run_guest_asset_upgrade(
             settings_sha, settings_sha, selected, selected,
             unsafe_vm_directory=True, expect_failure=True)
@@ -7619,9 +7929,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
     def test_unrecognized_profile_disk_hardlink_refuses_without_writes(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"
-        settings_assets = SESSION_CONTRACT.assets_for_workspace("/workspace")
+        settings_assets = self.current_managed_guest_assets()
         selected = {path: settings_assets[path]
-                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_LAUNCHERS}
+                    for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS}
         _mapping, core = self.run_guest_asset_upgrade(
             settings_sha, settings_sha, selected, selected,
             unrecognized_disk_hardlink=True, expect_failure=True)

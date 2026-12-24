@@ -22,10 +22,8 @@ class NativeOpenCodeSettingsContractTests(unittest.TestCase):
         self.assertNotIn("XDG_CONFIG_HOME=/etc", runner)
         self.assertIn("OPENCODE_CONFIG=/etc/opencode/opencode.json", runner)
         self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", runner)
-        self.assertIn("little-mester-exit-confirm", runner)
         self.assertIn("little-mester-host-metrics-tui", runner)
-        self.assertIn('"app.exit":"none"', runner)
-        self.assertIn('"prompt.clear":"none"', runner)
+        self.assertIn("lm-opencode-cli-config.py", runner)
         self.assertNotIn("lm-guest-opencode-preferences.py", runner)
         self.assertNotIn("LM_OPENCODE_MODEL", runner)
 
@@ -43,12 +41,9 @@ class NativeOpenCodeSettingsContractTests(unittest.TestCase):
         self.assertNotIn("/usr/local/libexec/lm-guest-opencode-preferences.py", files)
 
         profile = files["/etc/profile.d/little-mester-opencode.sh"]["content"]
-        lines = [line for line in profile.splitlines()
-                 if line.startswith("export OPENCODE_CLI_CONFIG_CONTENT=")]
-        self.assertEqual(len(lines), 1)
-        inline = json.loads(lines[0].split("=", 1)[1].strip("'"))
-        self.assertEqual(inline["plugins"], ["/etc/opencode/plugins/little-mester-exit-confirm"])
-        self.assertEqual(inline["keybinds"], {"app.exit": "none", "prompt.clear": "none"})
+        self.assertIn("lm-opencode-cli-config.py", profile)
+        helper = files["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
+        self.assertIn('"terminal_suspend" not in user_keybinds', helper)
 
 
 if __name__ == "__main__":

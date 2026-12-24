@@ -74,6 +74,8 @@ jobs:
         env:
           LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'
         run: scripts/validate python-tests
+      - name: Run pinned OpenCode real-PTY terminal regressions
+        run: python3 scripts/verify-exit-confirm.py
       - name: Bootstrap exact disposable profile runtime for privileged scanner tests
         run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control
       - name: Run privileged scanner tests against the public bootstrap runtime
