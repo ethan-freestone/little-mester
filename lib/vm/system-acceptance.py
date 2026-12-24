@@ -32,7 +32,7 @@ SYSTEM_RUNTIME_ASSETS = (
     "parent-metrics-collect.py",
     "guest-bootstrap.py", "host-metrics-contract.py",
     "parent-qemu.py", "parent-provision.py",
-    "parent-session-contract.py", "guest-user-dirs.py", "proxy.py",
+    "parent-session-contract.py", "opencode-cli-config.py", "guest-user-dirs.py", "proxy.py",
     "browser-auth-session.py", "callback-listener.py",
 )
 _POLICY_DIAGNOSTIC_LIMIT = 4096

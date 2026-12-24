@@ -1402,7 +1402,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 auth_launcher = protected["/usr/local/libexec/lm-opencode-auth"]["content"]
                 guest_helper = protected["/usr/local/libexec/lm-guest-user-dirs.py"]["content"]
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", profile)
-                self.assertIn("little-mester-exit-confirm", profile)
+                self.assertIn("lm-opencode-cli-config.py", profile)
                 self.assertIn("tmux new-session -A -s little-mester-opencode", launcher)
                 self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", runner)
                 self.assertNotIn("XDG_CONFIG_HOME=/etc", runner)
@@ -1415,14 +1415,13 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 self.assertIn("auth login openai --method chatgpt-browser", auth_launcher)
                 self.assertIn("TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux", launcher)
                 self.assertEqual(guest_helper.encode(), (ROOT / "lib/vm/guest-user-dirs.py").read_bytes())
-                self.assertIn("little-mester-exit-confirm", runner)
+                self.assertIn("lm-opencode-cli-config.py", runner)
                 self.assertIn("little-mester-host-metrics-tui", runner)
                 self.assertNotIn("guest-opencode-preferences.py", runner)
                 self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", auth_launcher)
-                cli_export = next(line for line in profile.splitlines()
-                                  if line.startswith("export OPENCODE_CLI_CONFIG_CONTENT="))
-                cli_content = json.loads(cli_export.split("=", 1)[1].strip("'"))
-                self.assertEqual(cli_content["keybinds"], {"app.exit": "none", "prompt.clear": "none"})
+                self.assertIn("lm-opencode-cli-config.py", profile)
+                cli_helper = protected["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
+                self.assertEqual(cli_helper.encode(), (ROOT / "lib/vm/opencode-cli-config.py").read_bytes())
                 self.assertIn("test \"$(opencode --version)\" = 'opencode v2.2.5'",
                               config["runcmd"][0][-1])
                 self.assertIn("guest-user-dirs.py prepare-opencode 1000",

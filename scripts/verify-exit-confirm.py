@@ -21,7 +21,9 @@ private server config and overrides the CLI plugin list/keybinds.
 """
 
 import json
+import importlib.util
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -38,20 +40,28 @@ PLUGIN = os.path.join(ROOT, "agent", "opencode", "plugins", "little-mester-exit-
 
 DIALOG_TEXT = "Close Little Mester?"
 OPENCODE_BINARY = None
-CLI_CONFIG = {
-    "plugins": [PLUGIN],
-    "keybinds": {"app.exit": "none", "prompt.clear": "none"},
-}
+CONFIG_HELPER_PATH = os.path.join(ROOT, "lib", "vm", "opencode-cli-config.py")
+CONFIG_SPEC = importlib.util.spec_from_file_location("opencode_cli_config", CONFIG_HELPER_PATH)
+CONFIG_HELPER = importlib.util.module_from_spec(CONFIG_SPEC)
+CONFIG_SPEC.loader.exec_module(CONFIG_HELPER)
 
 
 class Driver:
-    def __init__(self, home):
+    def __init__(self, home, native_cli_config=None):
         workspace = os.path.join(home, "workspace")
         server_config = os.path.join(home, "opencode.json")
         with open(server_config, "w", encoding="utf-8") as stream:
             json.dump({"$schema": "https://opencode.ai/config.json",
                        "autoupdate": False, "share": "disabled"}, stream)
         os.chmod(server_config, 0o600)
+        config_dir = os.path.join(home, ".config", "opencode")
+        os.makedirs(config_dir, mode=0o700, exist_ok=True)
+        native_path = os.path.join(config_dir, "cli.json")
+        with open(native_path, "w", encoding="utf-8") as stream:
+            json.dump(native_cli_config or {}, stream)
+        os.chmod(native_path, 0o600)
+        cli_config = CONFIG_HELPER.build_cli_config(
+            user_config=pathlib.Path(native_path))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         env.update(
             {
@@ -63,7 +73,7 @@ class Driver:
                 "TERM": "xterm-256color",
                 "COLORTERM": "truecolor",
                 "OPENCODE_CONFIG": server_config,
-                "OPENCODE_CLI_CONFIG_CONTENT": json.dumps(CLI_CONFIG),
+                "OPENCODE_CLI_CONFIG_CONTENT": json.dumps(cli_config),
             }
         )
         self.child = pexpect.spawn(
@@ -141,6 +151,16 @@ def main():
     try:
         driver = Driver(home)
         failures.append(not check("TUI started", driver.alive()))
+        tracking_enabled = any(
+            sequence in driver.buffer for sequence in
+            ("\x1b[?1000h", "\x1b[?1002h", "\x1b[?1003h", "\x1b[?1006h"))
+        failures.append(not check("default mouse setting leaves selection to terminal",
+                                  not tracking_enabled))
+
+        driver.child.setwinsize(44, 132)
+        driver.wait(0.3)
+        failures.append(not check("PTY resize is applied", driver.alive()
+                                  and driver.child.getwinsize() == (44, 132)))
 
         driver.ctrl("d")
         failures.append(not check("Ctrl+D does not exit", driver.alive()))
@@ -148,6 +168,17 @@ def main():
         driver.buffer = ""
         driver.send("yq")
         failures.append(not check("yq types with the dialog closed", driver.alive() and "yq" in driver.buffer))
+
+        # CSI-u can carry Ctrl+Shift+C distinctly from Ctrl+C. This verifies
+        # the plugin does not consume that modifier combination when delivered
+        # distinctly; a host emulator may instead intercept it for copying.
+        driver.buffer = ""
+        driver.send("\x1b[99;6u")
+        failures.append(not check("distinct Ctrl+Shift+C does not open exit dialog",
+                                  driver.alive() and not driver.dialog_visible()))
+        driver.send("\x1b[118;6u")
+        failures.append(not check("distinct Ctrl+Shift+V does not open exit dialog",
+                                  driver.alive() and not driver.dialog_visible()))
 
         driver.buffer = ""
         driver.ctrl("c")
@@ -174,11 +205,25 @@ def main():
         failures.append(not check("Y confirms and exits", not driver.alive()))
         driver.close()
 
+        driver = Driver(home, {"mouse": True})
+        tracking_enabled = any(
+            sequence in driver.buffer for sequence in
+            ("\x1b[?1000h", "\x1b[?1002h", "\x1b[?1003h", "\x1b[?1006h"))
+        failures.append(not check("explicit native mouse setting preserves OpenCode capture",
+                                  tracking_enabled))
+        driver.close()
+
         driver = Driver(home)
         driver.ctrl("c")
         driver.send("Q")
         time.sleep(1.5)
         failures.append(not check("Q confirms and exits", not driver.alive()))
+
+        driver = Driver(home)
+        driver.buffer = ""
+        driver.ctrl("z")
+        driver.send("zprobe")
+        failures.append(not check("Ctrl+Z leaves TUI responsive", driver.alive() and "zprobe" in driver.buffer))
     finally:
         if driver:
             driver.close()

@@ -157,6 +157,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/guest-user-dirs.py": 0o644,
     "lib/vm/guest-compatibility.py": 0o644,
     "lib/vm/parent-session-contract.py": 0o644,
+    "lib/vm/opencode-cli-config.py": 0o644,
     "lib/vm/parent-guest-probes.py": 0o644,
     "lib/vm/executable-policy.py": 0o644,
     "lib/vm/vm-stage-reporting.py": 0o644,
@@ -1225,6 +1226,17 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
         inventories[f"legacy-{index}"] = {path: current[path] for path in selected}
     prior = {**current, **LEGACY_PROFILE_RUNTIME_FILES}
     inventories["legacy-preferences"] = prior
+    # Older native-settings runtimes have the protected launcher but do not
+    # ship the CLI-config composer introduced for the user-overridable suspend
+    # default. Keep those exact archives eligible for normal runtime migration.
+    legacy_cli_config = {
+        path: mode for path, mode in current.items()
+        if path != "lib/vm/opencode-cli-config.py"
+    }
+    inventories["legacy-native-settings"] = legacy_cli_config
+    inventories["legacy-native-settings-preferences"] = {
+        **legacy_cli_config, **LEGACY_PROFILE_RUNTIME_FILES,
+    }
     for index, selected in enumerate(historical_sets):
         inventories[f"legacy-preferences-{index}"] = {
             **{path: current[path] for path in selected},

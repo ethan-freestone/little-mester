@@ -27,6 +27,7 @@ HOST_INSTALLATION_DEPENDENCIES = (
     "lib/vm/virtiofs-socket.py",
     "lib/vm/guest-user-dirs.py",
     "lib/vm/parent-session-contract.py",
+    "lib/vm/opencode-cli-config.py",
     "lib/vm/parent-guest-probes.py",
     "lib/vm/guest-compatibility.py",
     "lib/vm/code-update-transaction.py",

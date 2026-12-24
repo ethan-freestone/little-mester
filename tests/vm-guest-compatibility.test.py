@@ -174,6 +174,12 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
         self.assertNotIn("/etc/opencode/opencode-model.json", serialized)
         self.assertIn("/etc/opencode/plugins/little-mester-exit-confirm/", serialized)
         self.assertIn("/etc/opencode/plugins/little-mester-host-metrics-tui/", serialized)
+        self.assertIn("/usr/local/libexec/lm-opencode-cli-config.py", expected)
+        profile_script = expected["/etc/profile.d/little-mester-opencode.sh"]
+        self.assertEqual(profile_script["sha256"], hashlib.sha256(
+            ("export OPENCODE_CONFIG=/etc/opencode/opencode.json\n"
+             + compatibility._contract_module().PROFILE_CLI_CONFIG_SCRIPT
+             + "export OPENCODE_DISABLE_PROJECT_CONFIG=1\n").encode()).hexdigest())
         self.assertIn("/usr/local/lib/node_modules/@opencode/cli/package.json", serialized)
         self.assertEqual(expected[compatibility.OPENCODE_PACKAGE_JSON]["version"], "2.2.5")
         self.assertNotIn("/home/mester/.local/state/opencode/preferences.json", serialized)
