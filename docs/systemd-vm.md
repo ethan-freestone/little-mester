@@ -217,18 +217,24 @@ to the disk file, not its containing directory. Thus the guest and profile
 owner cannot replace the host disk pathname during a supported update. This
 does not attempt to defend against an already-authorized host root administrator
 or an independently launched process with the dedicated VM UID.
-The fixed API caller checks file type, ownership, mode, links and exact source
-digests, then atomically replaces and verifies the two target launcher files.
-The launcher digests from the pre-settings `f189e5d` runtime are recognized
-only as source bytes to replace; they are not treated as compatible by startup
-verification.
-This also repairs a profile whose runtime mapping already names the settings
-runtime but whose disk still contains those older launcher bytes.
-Repeating `update --sha` with the profile's current SHA performs this repair
-without rewriting the runtime mapping.
+The fixed API caller derives the bounded managed-asset payloads from each
+verified runtime's existing guest contract and updates only the profile shell
+configuration, OpenCode launcher, runner, auth launcher, and CLI-config helper.
+It checks file type, root ownership, mode, links, size, and exact source/target
+digests before atomically replacing and verifying every target asset. Exact
+approved historical launcher bytes are migration inputs only, never accepted by
+startup compatibility. The target CLI-config helper may be installed when it
+is absent in the historical contract and guest; an unexpected existing file,
+link, directory, or contents are refused.
 
-The runtime pin is committed only after launcher synchronization succeeds. The
-disk, workspace assignment, user settings, authentication, sessions and other
+This also repairs a profile whose runtime mapping already names the target
+runtime but whose disk contains a partially migrated mix of approved historical
+and target bytes. Repeating `update --sha` with the profile's current SHA
+performs this repair without rewriting the runtime mapping.
+
+The runtime pin is committed only after all managed-asset synchronization and
+post-write verification succeeds. The disk, workspace assignment, user settings,
+authentication, sessions and other
 guest files are retained. If guest update or pin publication fails, the helper
 does not report success; leave the profile stopped and retry the same explicit
 update so an interrupted per-file replacement can be completed. The Python

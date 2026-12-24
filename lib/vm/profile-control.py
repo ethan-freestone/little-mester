@@ -231,22 +231,39 @@ PROFILE_VIRTIOFS_ROOT_MANIFEST = pathlib.Path(
     "/usr/lib/little-mester-vm/virtiofs-root/manifest.json")
 PROFILE_VIRTIOFS_ROOT_RECIPE_SHA256 = (
     "d646d2730c278a3f21b0cd1e8bc8206d25fab14744c2552cbcfbc94041d52c97")
-PROFILE_UPDATABLE_GUEST_LAUNCHERS = {
+# Exact writable destination boundary. Payload bytes/modes are derived from the
+# source and target runtimes' existing add_protected_session contract; this map
+# is only the narrow safety allowlist, not a second source of asset contents.
+PROFILE_UPDATABLE_GUEST_ASSETS = {
+    "/etc/profile.d/little-mester-opencode.sh": 0o644,
+    "/usr/local/bin/lm-opencode": 0o755,
     "/usr/local/libexec/lm-opencode": 0o755,
     "/usr/local/libexec/lm-opencode-auth": 0o755,
+    "/usr/local/libexec/lm-opencode-cli-config.py": 0o644,
 }
 # The native-settings runtime was published after profiles had already been
 # updated from the older runtime without refreshing these guest files. These
 # exact bytes are migration inputs only: the update below replaces them with
 # the target runtime's bytes, and the normal guest compatibility gate remains
 # strict about the target digest.
-PROFILE_LEGACY_GUEST_LAUNCHER_SHA256 = {
+PROFILE_LEGACY_GUEST_ASSET_SHA256 = {
+    # Exact payloads rendered by the last native-settings runtime before the
+    # terminal candidate. They allow same-pin recovery after a guest-only
+    # partial migration; arbitrary historical or user bytes are never accepted.
+    "/etc/profile.d/little-mester-opencode.sh": frozenset({
+        "3167868698e247e64c9f377d20940610ffd82d0bced55e56cdd2c14f5470559e",
+    }),
+    "/usr/local/bin/lm-opencode": frozenset({
+        "fbebbbcd215c4e42d8d197472cc56c004f9472d42d873dbbb0d161d3beb9f1fc",
+    }),
     "/usr/local/libexec/lm-opencode": frozenset({
         "825dbe81e525b65e59b1a04e1227c1899dd3e8864742b7750cf184b6128d4406",
+        "0478d4301b6224f69eff3ced0aa3141cb31ba21c66ff62f9eae873aeb2c5c9e5",
     }),
     "/usr/local/libexec/lm-opencode-auth": frozenset({
         "ec7ff3511847eebd8e309067a19ad407280c9eccbb3e62fdbdf077a45321d67a",
     }),
+    "/usr/local/libexec/lm-opencode-cli-config.py": frozenset(),
 }
 
 class Refused(RuntimeError):
@@ -8497,7 +8514,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
 
 def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
                                    manifest_sha256: str) -> dict[str, tuple[bytes, str]]:
-    """Read the two fixed launcher payloads from one fully verified runtime."""
+    """Read the bounded guest-update payloads from a verified runtime contract."""
     instance = dataclasses.replace(profile_instance, runtime_sha=runtime_sha)
     path, source = _runtime_module_source(
         instance, "lib/vm/parent-session-contract.py", manifest_sha256)
@@ -8509,25 +8526,44 @@ def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
     module = importlib.util.module_from_spec(spec)
     try:
         loader.exec_module(module)
-        asset_builder = getattr(module, "assets_for_workspace", None)
+        asset_builder = getattr(module, "add_protected_session", None)
         if not callable(asset_builder):
-            raise Refused("pinned guest session contract omits managed launcher assets")
-        assets = asset_builder("/workspace")
+            raise Refused("pinned guest session contract omits managed asset contract")
+        rendered = asset_builder(
+            {"write_files": []}, host_private="migration-placeholder-private",
+            host_public="ssh-ed25519 AAAA migration-placeholder",
+            control_public="ssh-ed25519 AAAA migration-placeholder",
+            workspace_path="/workspace")
     except Refused:
         raise
     except BaseException as error:
-        raise Refused("pinned guest session contract could not derive launcher assets") from error
-    if type(assets) is not dict:
-        raise Refused("pinned guest session contract returned malformed launcher assets")
+        raise Refused("pinned guest session contract could not derive managed assets") from error
+    if (type(rendered) is not dict or type(rendered.get("write_files")) is not list):
+        raise Refused("pinned guest session contract returned malformed managed assets")
     result: dict[str, tuple[bytes, str]] = {}
-    for asset_path, expected_mode in PROFILE_UPDATABLE_GUEST_LAUNCHERS.items():
-        item = assets.get(asset_path)
-        if (type(item) is not tuple or len(item) != 2
-                or not isinstance(item[0], bytes)
-                or item[1] != f"{expected_mode:04o}"
-                or not 1 <= len(item[0]) <= 64 * 1024):
-            raise Refused("pinned guest session contract has an unsupported launcher payload")
-        result[asset_path] = item
+    for row in rendered["write_files"]:
+        if type(row) is not dict:
+            raise Refused("pinned guest session contract returned a malformed asset entry")
+        asset_path = row.get("path")
+        if not isinstance(asset_path, str):
+            raise Refused("pinned guest session contract returned an invalid asset path")
+        if asset_path not in PROFILE_UPDATABLE_GUEST_ASSETS:
+            continue
+        expected_mode = PROFILE_UPDATABLE_GUEST_ASSETS[asset_path]
+        if asset_path in result:
+            raise Refused("pinned guest session contract duplicates a managed asset")
+        content = row.get("content")
+        if (row.get("owner") != "root:root"
+                or row.get("permissions") != f"{expected_mode:04o}"
+                or type(content) is not str):
+            raise Refused("pinned guest session contract has unsupported managed asset metadata")
+        try:
+            payload = content.encode("utf-8", errors="strict")
+        except UnicodeError as error:
+            raise Refused("pinned guest session contract has invalid managed asset text") from error
+        if not 1 <= len(payload) <= 64 * 1024:
+            raise Refused("pinned guest session contract has an unsupported managed asset size")
+        result[asset_path] = (payload, f"{expected_mode:04o}")
     return result
 
 
@@ -8573,35 +8609,55 @@ def _guestfs_file_exists(handle, path: str) -> bool:
 
 def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str]],
                                   new_assets: dict[str, tuple[bytes, str]]) -> None:
-    """Replace only fixed launcher files using direct libguestfs file APIs."""
-    for directory in ("/", "/usr", "/usr/local", "/usr/local/libexec"):
+    """Replace only contract-derived guest assets using direct libguestfs APIs."""
+    helper_path = "/usr/local/libexec/lm-opencode-cli-config.py"
+    if (set(new_assets) != set(PROFILE_UPDATABLE_GUEST_ASSETS)
+            or set(old_assets) not in (
+                set(PROFILE_UPDATABLE_GUEST_ASSETS),
+                set(PROFILE_UPDATABLE_GUEST_ASSETS) - {helper_path})):
+        raise Refused("compatible runtimes do not declare the exact managed asset set")
+    directories = {"/"}
+    for path in PROFILE_UPDATABLE_GUEST_ASSETS:
+        parent = pathlib.PurePosixPath(path).parent
+        while str(parent) not in (".", "/"):
+            directories.add(str(parent))
+            parent = parent.parent
+    for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
         info = _guestfs_stat(handle, directory)
         if (not stat.S_ISDIR(info["st_mode"]) or (info["st_uid"], info["st_gid"]) != (0, 0)
                 or info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
-            raise Refused("managed guest launcher directory has unsafe metadata")
+            raise Refused("managed guest asset directory has unsafe metadata")
 
-    observed: dict[str, tuple[dict[str, int], str, bytes, str, str]] = {}
+    observed: dict[str, tuple[dict[str, int] | None, str | None, bytes, str, str]] = {}
     stale_temporaries: list[str] = []
-    for path, expected_mode in PROFILE_UPDATABLE_GUEST_LAUNCHERS.items():
+    for path, expected_mode in PROFILE_UPDATABLE_GUEST_ASSETS.items():
         old = old_assets.get(path)
         new = new_assets.get(path)
-        if (type(old) is not tuple or len(old) != 2 or type(new) is not tuple
-                or len(new) != 2 or not isinstance(old[0], bytes)
-                or not isinstance(new[0], bytes)
-                or old[1] != f"{expected_mode:04o}"
-                or new[1] != f"{expected_mode:04o}"
-                or not 1 <= len(old[0]) <= 64 * 1024
-                or not 1 <= len(new[0]) <= 64 * 1024):
-            raise Refused("compatible runtime does not declare the exact managed launcher set")
-        info = _guestfs_stat(handle, path)
-        content = _guestfs_read_regular_file(
-            handle, path, info, expected_mode=expected_mode, max_bytes=64 * 1024)
-        current_digest = hashlib.sha256(content).hexdigest()
+        if new is None or not isinstance(new[0], bytes) \
+                or new[1] != f"{expected_mode:04o}" \
+                or not 1 <= len(new[0]) <= 64 * 1024:
+            raise Refused("compatible runtime does not declare the exact managed asset set")
+        if old is None:
+            if path != helper_path:
+                raise Refused("compatible runtime omits a required historical managed asset")
+        elif (not isinstance(old[0], bytes) or old[1] != f"{expected_mode:04o}"
+              or not 1 <= len(old[0]) <= 64 * 1024):
+            raise Refused("compatible runtime has malformed historical managed asset data")
+        exists = _guestfs_file_exists(handle, path)
+        asset_info: dict[str, int] | None = _guestfs_stat(handle, path) if exists else None
+        if not exists and path != helper_path:
+            raise Refused("managed guest asset is missing from its supported source state")
+        content = (_guestfs_read_regular_file(
+            handle, path, asset_info, expected_mode=expected_mode, max_bytes=64 * 1024)
+            if asset_info is not None else None)
+        current_digest: str | None = (
+            hashlib.sha256(content).hexdigest() if content is not None else None)
         new_digest = hashlib.sha256(new[0]).hexdigest()
-        accepted = {hashlib.sha256(old[0]).hexdigest(), new_digest,
-                    *PROFILE_LEGACY_GUEST_LAUNCHER_SHA256[path]}
-        if current_digest not in accepted:
-            raise Refused("current launcher bytes are not a supported migration source")
+        accepted = {new_digest, *PROFILE_LEGACY_GUEST_ASSET_SHA256[path]}
+        if old is not None:
+            accepted.add(hashlib.sha256(old[0]).hexdigest())
+        if current_digest is not None and current_digest not in accepted:
+            raise Refused("current managed guest asset bytes are not a supported migration source")
         temporary = path + ".lm-profile-update"
         if _guestfs_file_exists(handle, temporary):
             temporary_info = _guestfs_stat(handle, temporary)
@@ -8612,16 +8668,16 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
                 handle, temporary, temporary_info,
                 expected_mode=temporary_mode, max_bytes=64 * 1024)
             if not new[0].startswith(temporary_content):
-                raise Refused("existing temporary launcher is not an interrupted exact-target write")
+                raise Refused("existing temporary asset is not an interrupted exact-target write")
             stale_temporaries.append(temporary)
-        observed[path] = (info, current_digest, new[0], new_digest, temporary)
+        observed[path] = (asset_info, current_digest, new[0], new_digest, temporary)
 
     # Complete all target and temporary-file preflight before changing anything.
     for temporary in stale_temporaries:
         try:
             handle.rm(temporary)
         except Exception as error:
-            raise Refused("interrupted managed launcher staging could not be removed safely") from error
+            raise Refused("interrupted managed asset staging could not be removed safely") from error
 
     for path, (original_info, current_digest, new_content, new_digest, temporary) in observed.items():
         if current_digest == new_digest:
@@ -8635,35 +8691,40 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
                 handle, temporary, temporary_info, expected_mode=0o600,
                 max_bytes=64 * 1024)
             handle.chown(0, 0, temporary)
-            handle.chmod(PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], temporary)
+            handle.chmod(PROFILE_UPDATABLE_GUEST_ASSETS[path], temporary)
             temporary_info = _guestfs_stat(handle, temporary)
             staged = _guestfs_read_regular_file(
                 handle, temporary, temporary_info,
-                expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], max_bytes=64 * 1024)
+                expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path], max_bytes=64 * 1024)
             if staged != new_content:
-                raise Refused("temporary launcher content failed exact verification")
+                raise Refused("temporary asset content failed exact verification")
 
-            current_info = _guestfs_stat(handle, path)
-            current = _guestfs_read_regular_file(
-                handle, path, current_info,
-                expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path], max_bytes=64 * 1024)
-            if ((current_info["st_dev"], current_info["st_ino"])
-                    != (original_info.get("st_dev"), original_info["st_ino"])
-                    or hashlib.sha256(current).hexdigest() != current_digest):
-                raise Refused("managed launcher changed after complete preflight")
+            current_exists = _guestfs_file_exists(handle, path)
+            if original_info is None:
+                if current_exists:
+                    raise Refused("new managed asset appeared after complete preflight")
+            else:
+                current_info = _guestfs_stat(handle, path)
+                current = _guestfs_read_regular_file(
+                    handle, path, current_info,
+                    expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path], max_bytes=64 * 1024)
+                if ((current_info["st_dev"], current_info["st_ino"])
+                        != (original_info.get("st_dev"), original_info["st_ino"])
+                        or hashlib.sha256(current).hexdigest() != current_digest):
+                    raise Refused("managed asset changed after complete preflight")
             handle.rename(temporary, path)
         except Refused:
             raise
         except Exception as error:
-            raise Refused("managed launcher replacement failed safely") from error
+            raise Refused("managed guest asset replacement failed safely") from error
 
     for path, (_info, _current_digest, _content, new_digest, _temporary) in observed.items():
         info = _guestfs_stat(handle, path)
         content = _guestfs_read_regular_file(
-            handle, path, info, expected_mode=PROFILE_UPDATABLE_GUEST_LAUNCHERS[path],
+            handle, path, info, expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path],
             max_bytes=64 * 1024)
         if hashlib.sha256(content).hexdigest() != new_digest:
-            raise Refused("target launcher bytes failed post-update verification")
+            raise Refused("target managed asset bytes failed post-update verification")
 
 
 def _guestfs_mount_managed_launcher_files(handle) -> None:
@@ -8677,7 +8738,10 @@ def _guestfs_mount_managed_launcher_files(handle) -> None:
     mountpoints = handle.inspect_get_mountpoints(root_device)
     if type(mountpoints) is not dict or mountpoints.get("/") != root_device:
         raise Refused("profile guest root mountpoint could not be verified")
-    needed = {"/", "/usr", "/usr/local", "/usr/local/libexec"}
+    needed = {
+        "/", "/etc", "/etc/profile.d", "/usr", "/usr/local",
+        "/usr/local/bin", "/usr/local/libexec",
+    }
     selected = []
     for mountpoint, device in mountpoints.items():
         if mountpoint not in needed:
@@ -8693,14 +8757,14 @@ def _guestfs_mount_managed_launcher_files(handle) -> None:
         try:
             handle.mount(device, mountpoint)
         except Exception as error:
-            raise Refused("managed launcher filesystem could not be mounted safely") from error
+            raise Refused("managed asset filesystem could not be mounted safely") from error
 
 
 def _profile_guest_launcher_update(instance, mapping: dict,
                                    old_manifest_sha256: str,
                                    runtime_sha: str,
                                    new_manifest_sha256: str) -> None:
-    """Replace only the two managed launchers inside the stopped guest disk."""
+    """Replace only bounded managed guest assets inside the stopped disk."""
     old_assets = _runtime_guest_launcher_assets(
         instance, instance.runtime_sha, old_manifest_sha256)
     new_assets = _runtime_guest_launcher_assets(
@@ -8834,7 +8898,7 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
             _profile_guest_launcher_update(
                 instance, mapping, current_manifest, runtime_sha, current_manifest)
             print(f"Profile {name} already uses runtime {runtime_sha}; "
-                  "managed guest launchers were synchronized and verified.")
+                  "managed guest assets were synchronized and verified.")
         else:
             print(f"Profile {name} already uses runtime {runtime_sha}; no profile state changed.")
         return
@@ -8842,9 +8906,9 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
     # The signed helper accepts only runtime API 2 and profile mapping schema 2.
     # A candidate outside this exact compatibility contract is rejected by the
     # runtime manifest verifier before the mapping is touched. The only guest
-    # mutation in this compatibility update is the two root-managed OpenCode
-    # launchers; user configuration, workspace, auth, sessions and all other
-    # guest files are outside the fixed updater's allowlist.
+    # mutation in this compatibility update is the exact contract-derived set
+    # of root-managed OpenCode guest assets; user configuration, workspace,
+    # auth, sessions and all other guest files remain outside the allowlist.
     old_manifest = _runtime_manifest(mapping["runtime"]["sha"])
     if old_manifest != mapping["runtime"]["manifest_sha256"]:
         raise Refused("profile's currently pinned runtime manifest changed; refusing update")
@@ -8877,11 +8941,11 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
     except (core.Refused, OSError) as error:
         if mapping["state"] == "ready":
             raise Refused(
-                "managed guest launchers were synchronized but the runtime pin could not be committed; "
+                "managed guest assets were synchronized but the runtime pin could not be committed; "
                 "keep the profile stopped and retry the same update") from error
         raise Refused("profile runtime update could not be atomically committed") from error
     print(f"Updated profile {name} runtime {mapping['runtime']['sha']} -> {runtime_sha}; "
-          "persistent user state was retained and managed guest launchers were verified.")
+          "persistent user state was retained and managed guest assets were verified.")
 
 
 def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,

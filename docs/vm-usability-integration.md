@@ -38,16 +38,19 @@ workspace, validated fail-closed, and changed atomically.
 An explicit `update --sha <SHA>` is implemented separately from profile install
 and control-artifact update. It accepts only a stopped profile and a candidate
 runtime whose manifest declares the fixed helper/runtime API contract; it
-atomically changes only the runtime SHA and manifest digest in protected profile
-metadata. Disk, workspace, configuration, authentication and other profile
-state are retained. There is no disk/configuration migration; API-incompatible
-candidates refuse without changing the mapping. This compatibility rule has
-focused local contract tests but still needs technical/host validation. Repeating
-`install` on a profile already pinned to another SHA refuses rather than acting
-as an implicit update. Missing, unsafe, or incomplete runtime references fail
-closed for operations that execute runtime code. Fixed-helper safety operations
-(`status`, `down`, `reset`, `remove`, and profile display) may still operate from
-valid protected profile metadata when the pinned runtime is damaged or missing.
+syncs the bounded contract-derived managed guest launcher/config assets through
+the stopped profile's offline libguestfs path, then atomically changes only the
+runtime SHA and manifest digest in protected profile metadata. Disk, workspace,
+user configuration, authentication, sessions and other profile state are
+retained. Unsafe or unknown asset contents, and API-incompatible candidates,
+refuse without changing the mapping. Repeating `update --sha` for the current
+pin repairs an interrupted or partial managed-asset migration without rewriting
+the mapping. `install` on a profile already pinned to another SHA refuses rather
+than acting as an implicit update. Missing, unsafe, or incomplete runtime
+references fail closed for operations that execute runtime code. Fixed-helper
+safety operations (`status`, `down`, `reset`, `remove`, and profile display) may
+still operate from valid protected profile metadata when the pinned runtime is
+damaged or missing.
 
 The fixed host control plane is one small, root-owned helper at
 `/usr/libexec/little-mester-vm/profile-control`, with an explicit protocol
