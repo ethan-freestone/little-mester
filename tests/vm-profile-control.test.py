@@ -7219,6 +7219,12 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             "lib/vm/opencode-cli-config.py",
             "agent/opencode/plugins/little-mester-exit-confirm/package.json",
             "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+            "agent/opencode/plugins/host-metrics-tui/package.json",
+            "agent/opencode/plugins/host-metrics-tui/tui.tsx",
+            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
+            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
+            "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
+            "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
         )
 
         def render_contract(revision: str, root: pathlib.Path
