@@ -8513,8 +8513,9 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
 
 
 def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
-                                   manifest_sha256: str) -> dict[str, tuple[bytes, str]]:
-    """Read the bounded guest-update payloads from a verified runtime contract."""
+                                   manifest_sha256: str
+                                   ) -> dict[str, tuple[bytes, str, str]]:
+    """Read every normalized managed guest asset from a verified runtime contract."""
     instance = dataclasses.replace(profile_instance, runtime_sha=runtime_sha)
     path, source = _runtime_module_source(
         instance, "lib/vm/parent-session-contract.py", manifest_sha256)
@@ -8540,31 +8541,89 @@ def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
         raise Refused("pinned guest session contract could not derive managed assets") from error
     if (type(rendered) is not dict or type(rendered.get("write_files")) is not list):
         raise Refused("pinned guest session contract returned malformed managed assets")
-    result: dict[str, tuple[bytes, str]] = {}
+    result: dict[str, tuple[bytes, str, str]] = {}
     for row in rendered["write_files"]:
         if type(row) is not dict:
             raise Refused("pinned guest session contract returned a malformed asset entry")
         asset_path = row.get("path")
-        if not isinstance(asset_path, str):
+        if (not isinstance(asset_path, str) or not asset_path.startswith("/")
+                or "\x00" in asset_path
+                or str(pathlib.PurePosixPath(asset_path)) != asset_path
+                or ".." in pathlib.PurePosixPath(asset_path).parts):
             raise Refused("pinned guest session contract returned an invalid asset path")
-        if asset_path not in PROFILE_UPDATABLE_GUEST_ASSETS:
-            continue
-        expected_mode = PROFILE_UPDATABLE_GUEST_ASSETS[asset_path]
         if asset_path in result:
             raise Refused("pinned guest session contract duplicates a managed asset")
+        owner = row.get("owner")
+        mode = row.get("permissions")
         content = row.get("content")
-        if (row.get("owner") != "root:root"
-                or row.get("permissions") != f"{expected_mode:04o}"
+        if (not isinstance(owner, str) or re.fullmatch(r"[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+", owner) is None
+                or not isinstance(mode, str) or re.fullmatch(r"0[0-7]{3}", mode) is None
                 or type(content) is not str):
             raise Refused("pinned guest session contract has unsupported managed asset metadata")
         try:
-            payload = content.encode("utf-8", errors="strict")
+            if row.get("encoding") == "b64":
+                payload = base64.b64decode(content, validate=True)
+            elif row.get("encoding") is None:
+                payload = content.encode("utf-8", errors="strict")
+            else:
+                raise Refused("pinned guest session contract has unsupported asset encoding")
         except UnicodeError as error:
             raise Refused("pinned guest session contract has invalid managed asset text") from error
-        if not 1 <= len(payload) <= 64 * 1024:
+        except ValueError as error:
+            raise Refused("pinned guest session contract has invalid base64 asset content") from error
+        if not 1 <= len(payload) <= 1024 * 1024:
             raise Refused("pinned guest session contract has an unsupported managed asset size")
-        result[asset_path] = (payload, f"{expected_mode:04o}")
+        result[asset_path] = (payload, owner, mode)
     return result
+
+
+def _runtime_guest_launcher_payloads(
+        contract: dict[str, tuple[bytes, str, str]], *,
+        allow_missing_cli_helper: bool = False) -> dict[str, tuple[bytes, str]]:
+    """Select payloads only within the fixed writable guest-asset boundary."""
+    result: dict[str, tuple[bytes, str]] = {}
+    for path, expected_mode in PROFILE_UPDATABLE_GUEST_ASSETS.items():
+        asset = contract.get(path)
+        if (asset is None and allow_missing_cli_helper
+                and path == "/usr/local/libexec/lm-opencode-cli-config.py"):
+            continue
+        if (asset is None or asset[1] != "root:root"
+                or asset[2] != f"{expected_mode:04o}"
+                or not 1 <= len(asset[0]) <= 64 * 1024):
+            raise Refused("verified runtime omits or changes a supported writable guest asset")
+        result[path] = (asset[0], asset[2])
+    return result
+
+
+def _verify_profile_guest_out_of_scope_assets(
+        handle, contract: dict[str, tuple[bytes, str, str]]) -> None:
+    """Require every non-writable managed asset to match the target contract."""
+    checked_directories: set[str] = set()
+    for path, (expected_content, owner, mode_text) in contract.items():
+        if path in PROFILE_UPDATABLE_GUEST_ASSETS:
+            continue
+        if owner != "root:root":
+            raise Refused("out-of-scope managed guest asset has unsupported ownership")
+        parent = pathlib.PurePosixPath(path).parent
+        parents = []
+        while str(parent) not in (".", "/"):
+            parents.append(str(parent))
+            parent = parent.parent
+        for directory in reversed(parents):
+            if directory in checked_directories:
+                continue
+            directory_info = _guestfs_stat(handle, directory)
+            if (not stat.S_ISDIR(directory_info["st_mode"])
+                    or (directory_info["st_uid"], directory_info["st_gid"]) != (0, 0)
+                    or directory_info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
+                raise Refused("out-of-scope managed guest asset directory is unsafe")
+            checked_directories.add(directory)
+        mode = int(mode_text, 8)
+        info = _guestfs_stat(handle, path)
+        content = _guestfs_read_regular_file(
+            handle, path, info, expected_mode=mode, max_bytes=1024 * 1024)
+        if content != expected_content:
+            raise Refused("out-of-scope managed guest asset differs from target contract")
 
 
 def _guestfs_stat(handle, path: str) -> dict[str, int]:
@@ -8765,10 +8824,21 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                                    runtime_sha: str,
                                    new_manifest_sha256: str) -> None:
     """Replace only bounded managed guest assets inside the stopped disk."""
-    old_assets = _runtime_guest_launcher_assets(
+    old_contract = _runtime_guest_launcher_assets(
         instance, instance.runtime_sha, old_manifest_sha256)
-    new_assets = _runtime_guest_launcher_assets(
+    new_contract = _runtime_guest_launcher_assets(
         instance, runtime_sha, new_manifest_sha256)
+    writable_paths = set(PROFILE_UPDATABLE_GUEST_ASSETS)
+    old_out_of_scope = {path: asset for path, asset in old_contract.items()
+                        if path not in writable_paths}
+    new_out_of_scope = {path: asset for path, asset in new_contract.items()
+                        if path not in writable_paths}
+    if old_out_of_scope != new_out_of_scope:
+        raise Refused(
+            "runtime update changes managed guest assets outside the supported writable scope")
+    old_assets = _runtime_guest_launcher_payloads(
+        old_contract, allow_missing_cli_helper=True)
+    new_assets = _runtime_guest_launcher_payloads(new_contract)
     with _provision(instance, expected_manifest_sha256=old_manifest_sha256,
                     base_sha256=mapping["base"]["source_sha256"]) as provision:
         policy = _load_module(
@@ -8858,6 +8928,7 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                     handle.launch()
                     handle.umask(0o077)
                     _guestfs_mount_managed_launcher_files(handle)
+                    _verify_profile_guest_out_of_scope_assets(handle, new_contract)
                     _sync_profile_guest_launchers(handle, old_assets, new_assets)
                     handle.sync()
                     handle.umount_all()

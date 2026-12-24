@@ -7185,6 +7185,31 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             raise AssertionError("candidate guest contract omits a bounded managed update asset")
         return result
 
+    @staticmethod
+    def current_full_guest_contract() -> dict[str, tuple[bytes, str, str]]:
+        rendered = SESSION_CONTRACT.add_protected_session(
+            {"write_files": []}, host_private="migration-placeholder-private",
+            host_public="ssh-ed25519 AAAA migration-placeholder",
+            control_public="ssh-ed25519 AAAA migration-placeholder",
+            workspace_path="/workspace")
+        return {
+            row["path"]: (
+                (base64.b64decode(row["content"], validate=True)
+                 if row.get("encoding") == "b64" else row["content"].encode("utf-8")),
+                row["owner"], row["permissions"])
+            for row in rendered["write_files"]
+        }
+
+    @classmethod
+    def full_contract_with_payloads(
+            cls, payloads: dict[str, tuple[bytes, str]]) -> dict[str, tuple[bytes, str, str]]:
+        contract = cls.current_full_guest_contract()
+        for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
+            contract.pop(path, None)
+        for path, (content, mode) in payloads.items():
+            contract[path] = (content, "root:root", mode)
+        return contract
+
     def run_guest_asset_upgrade(self, old_sha: str, new_sha: str,
                                 old_assets: dict[str, tuple[bytes, str]],
                                 new_assets: dict[str, tuple[bytes, str]], *,
@@ -7199,6 +7224,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                                  guestfs_unavailable: bool = False,
                                  fail_rename_once_after: int | None = None,
                                  retry_same_pin_after_failure: bool = False,
+                                 old_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 new_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 guest_disk_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
                                  expected_refusal: str | None = None,
                                 expect_failure: bool = False
                                 ) -> tuple[dict, object]:
@@ -7212,18 +7240,22 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             root = pathlib.Path(raw)
             guest_root = root / "guest-root"
             guest_root.mkdir(mode=0o700)
-            (guest_root / "etc/profile.d").mkdir(parents=True, mode=0o755)
-            (guest_root / "usr/local/bin").mkdir(parents=True, mode=0o755)
-            asset_dir = guest_root / "usr/local/libexec"
-            asset_dir.mkdir(parents=True, mode=0o755)
-            for directory in (
-                    guest_root / "etc", guest_root / "etc/profile.d", guest_root / "usr",
-                    guest_root / "usr/local", guest_root / "usr/local/bin", asset_dir):
-                directory.chmod(0o755)
-            for path, (content, mode) in guest_disk_assets.items():
+            source_contract = old_contract_override or self.full_contract_with_payloads(old_assets)
+            target_contract = new_contract_override or self.full_contract_with_payloads(new_assets)
+            disk_assets = dict(guest_disk_contract_override or source_contract)
+            for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
+                disk_assets.pop(path, None)
+            disk_assets.update({path: (content, "root:root", mode)
+                                for path, (content, mode) in guest_disk_assets.items()})
+            for path, (content, owner, mode) in disk_assets.items():
+                target = guest_root / path.lstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                 target = guest_root / path.lstrip("/")
                 target.write_bytes(content)
                 target.chmod(int(mode, 8))
+            for directory in guest_root.rglob("*"):
+                if directory.is_dir():
+                    directory.chmod(0o755)
             temporary_paths = []
             for path, (content, mode) in (guest_extra_files or {}).items():
                 target = guest_root / path.lstrip("/")
@@ -7253,6 +7285,25 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 path.write_bytes(content)
                 path.chmod(0o600)
 
+            def guest_snapshot() -> dict[str, tuple]:
+                snapshot = {}
+                for path in sorted(guest_root.rglob("*")):
+                    info = os.lstat(path)
+                    relative = str(path.relative_to(guest_root))
+                    if stat.S_ISREG(info.st_mode):
+                        detail = ("file", path.read_bytes(), stat.S_IMODE(info.st_mode),
+                                  info.st_nlink)
+                    elif stat.S_ISDIR(info.st_mode):
+                        detail = ("directory", stat.S_IMODE(info.st_mode))
+                    elif stat.S_ISLNK(info.st_mode):
+                        detail = ("symlink", os.readlink(path))
+                    else:
+                        detail = ("other", info.st_mode)
+                    snapshot[relative] = detail
+                return snapshot
+
+            initial_guest_snapshot = guest_snapshot()
+
             disk = root / "disk.qcow2"
             disk.write_bytes(b"synthetic profile overlay identity")
             disk.chmod(0o600)
@@ -7272,7 +7323,8 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             core.load_mapping.return_value = (mapping, instance)
             runtime_assets = mock.Mock(
                 side_effect=lambda _instance, sha, _manifest:
-                old_assets if sha == old_sha else new_assets)
+                (old_contract_override or source_contract)
+                if sha == old_sha else (new_contract_override or target_contract))
             provision = SimpleNamespace(
                 Refused=CONTROL.Refused,
                 validate_profile_overlay_info=mock.Mock())
@@ -7440,14 +7492,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 self.assertTrue(expect_failure, "guestfs was not reached on a successful update")
                 core.atomic_write_mapping.assert_not_called()
                 self.assertEqual(update_events, [])
-                self.assertEqual(security_events, [
-                    ("stopped",),
-                    ("ancestry", profile_state),
-                    ("directory", profile_state, {"mode": 0o711}),
-                    ("directory", vm_state, {
-                        "uid": owner_uid, "gid": os.getgid(), "mode": 0o700,
-                    }),
-                ])
+                self.assertEqual(guest_snapshot(), initial_guest_snapshot)
+                self.assertEqual(security_events[0], ("stopped",))
+                self.assertNotIn(("guestfs",), security_events)
                 for path, (content, _mode) in guest_disk_assets.items():
                     self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
                 self.assertEqual(
@@ -7480,6 +7527,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             if expect_failure:
                 core.atomic_write_mapping.assert_not_called()
                 self.assertEqual(update_events, [])
+                self.assertEqual(guest_snapshot(), initial_guest_snapshot)
                 for path, (content, _mode) in guest_disk_assets.items():
                     self.assertEqual((guest_root / path.lstrip("/")).read_bytes(), content)
                 self.assertEqual(
@@ -7487,7 +7535,11 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                      for relative in retained}, retained)
                 return mapping, core
 
-            expected_assets = self.current_managed_guest_assets()
+            expected_assets = {
+                path: (asset[0], asset[2])
+                for path, asset in target_contract.items()
+                if path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS
+            }
             for path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
                 content = (guest_root / path.lstrip("/")).read_bytes()
                 self.assertEqual(content, expected_assets[path][0])
@@ -7669,6 +7721,63 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             historical_sha, candidate_sha, historical_assets, selected,
             guest_disk_assets=missing, expect_failure=True)
         core.atomic_write_mapping.assert_not_called()
+
+    def test_out_of_scope_contract_changes_additions_and_removals_refuse_preflight(self):
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        payloads = self.current_managed_guest_assets()
+        baseline = self.full_contract_with_payloads(payloads)
+        path = "/etc/opencode/opencode.json"
+        cases = {}
+        changed = dict(baseline)
+        content, owner, mode = changed[path]
+        changed[path] = (content + b" ", owner, mode)
+        cases["changed"] = changed
+        added = dict(baseline)
+        added["/etc/little-mester-future-managed.conf"] = (b"managed\n", "root:root", "0644")
+        cases["added"] = added
+        removed = dict(baseline)
+        del removed["/etc/apt/apt.conf.d/90little-mester-parent-proxy"]
+        cases["removed"] = removed
+        for case, target_contract in cases.items():
+            with self.subTest(case=case):
+                _mapping, core = self.run_guest_asset_upgrade(
+                    old_sha, new_sha, payloads, payloads,
+                    old_contract_override=baseline,
+                    new_contract_override=target_contract,
+                    expect_failure=True)
+                core.atomic_write_mapping.assert_not_called()
+
+    def test_same_pin_recovery_refuses_out_of_scope_guest_drift_without_writes(self):
+        candidate_sha = "c" * 40
+        payloads = self.current_managed_guest_assets()
+        target_contract = self.full_contract_with_payloads(payloads)
+        drifted_guest = dict(target_contract)
+        path = "/etc/opencode/opencode.json"
+        content, owner, mode = drifted_guest[path]
+        drifted_guest[path] = (content + b" unexpected", owner, mode)
+        _mapping, core = self.run_guest_asset_upgrade(
+            candidate_sha, candidate_sha, payloads, payloads,
+            old_contract_override=target_contract,
+            new_contract_override=target_contract,
+            guest_disk_contract_override=drifted_guest,
+            expect_failure=True)
+        core.atomic_write_mapping.assert_not_called()
+
+    def test_future_in_scope_contract_change_is_migrated_and_published(self):
+        old_sha = "d" * 40
+        new_sha = "e" * 40
+        old_payloads = self.current_managed_guest_assets()
+        new_payloads = dict(old_payloads)
+        path = "/usr/local/libexec/lm-opencode-auth"
+        new_payloads[path] = (old_payloads[path][0] + b"# future in-scope change\n", "0755")
+        old_contract = self.full_contract_with_payloads(old_payloads)
+        new_contract = self.full_contract_with_payloads(new_payloads)
+        _mapping, core = self.run_guest_asset_upgrade(
+            old_sha, new_sha, old_payloads, new_payloads,
+            old_contract_override=old_contract,
+            new_contract_override=new_contract)
+        core.atomic_write_mapping.assert_called_once()
 
     def test_missing_libguestfs_refusal_names_update_only_dependency_preparation(self):
         settings_sha = "f1ca06bbd3278add60645a28eb87db652baecbd0"

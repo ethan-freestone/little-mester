@@ -217,8 +217,10 @@ to the disk file, not its containing directory. Thus the guest and profile
 owner cannot replace the host disk pathname during a supported update. This
 does not attempt to defend against an already-authorized host root administrator
 or an independently launched process with the dedicated VM UID.
-The fixed API caller derives the bounded managed-asset payloads from each
-verified runtime's existing guest contract and updates only the profile shell
+The fixed API caller derives normalized asset inventories from each verified
+runtime's complete guest contract. It refuses any changed, added, or removed
+managed asset outside the bounded writable scope before opening the guest disk.
+It then updates only the profile shell
 configuration, OpenCode launcher, runner, auth launcher, and CLI-config helper.
 It checks file type, root ownership, mode, links, size, and exact source/target
 digests before atomically replacing and verifying every target asset. Exact
@@ -229,8 +231,11 @@ link, directory, or contents are refused.
 
 This also repairs a profile whose runtime mapping already names the target
 runtime but whose disk contains a partially migrated mix of approved historical
-and target bytes. Repeating `update --sha` with the profile's current SHA
-performs this repair without rewriting the runtime mapping.
+and target bytes. For both changed-pin updates and same-pin recovery, every
+out-of-scope managed guest asset must already match the target contract's exact
+content and metadata; the updater does not repair those files. Repeating
+`update --sha` with the profile's current SHA performs writable-scope repair
+without rewriting the runtime mapping.
 
 The runtime pin is committed only after all managed-asset synchronization and
 post-write verification succeeds. The disk, workspace assignment, user settings,
