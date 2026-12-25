@@ -236,10 +236,29 @@ def main() -> int:
             raise VerificationFailure(driver.diagnostic("Ctrl+Shift+C/V do not open exit dialog"))
         driver.buffer = ""
         driver.ctrl("z")
-        driver.send("zprobe")
-        driver.wait_for_text("zprobe")
-        if not driver.alive():
-            raise VerificationFailure(driver.diagnostic("TUI remains responsive after Ctrl+Z"))
+        # Do not use echoed text as proof of life: a suspended TUI can restore
+        # terminal echo while leaving the PTY process alive. The production
+        # exit-confirm plugin must still receive Ctrl+C and render its dialog.
+        driver.ctrl("c")
+        driver.wait_until(
+            lambda: DIALOG_TEXT in driver.buffer,
+            timeout=5,
+            expected="exit-confirm dialog remains interactive after Ctrl+Z",
+        )
+        driver.buffer = ""
+        driver.send("\x1b")
+        time.sleep(0.2)
+        driver.ctrl("u")
+        time.sleep(0.2)
+        driver.buffer = ""
+        driver.ctrl("c")
+        driver.wait_until(
+            lambda: DIALOG_TEXT in driver.buffer,
+            timeout=5,
+            expected="exit-confirm plugin remains responsive after Ctrl+Z dialog cancellation",
+        )
+        driver.buffer = ""
+        driver.send("\x1b")
 
     failures.append(not run_case("default mouse tracking, resize, input, Ctrl+D, Ctrl+Z and CSI-u", basics))
 

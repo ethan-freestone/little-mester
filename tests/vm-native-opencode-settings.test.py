@@ -43,7 +43,7 @@ class NativeOpenCodeSettingsContractTests(unittest.TestCase):
         profile = files["/etc/profile.d/little-mester-opencode.sh"]["content"]
         self.assertIn("lm-opencode-cli-config.py", profile)
         helper = files["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
-        self.assertIn('"terminal_suspend" not in user_keybinds', helper)
+        self.assertIn('"terminal.suspend" not in user_keybinds', helper)
 
 
 if __name__ == "__main__":

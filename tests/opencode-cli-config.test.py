@@ -19,7 +19,7 @@ class OpenCodeCliConfigTests(unittest.TestCase):
     def test_suspend_is_disabled_by_default_without_changing_protected_bindings(self):
         config = config_helper.build_cli_config(user_config=pathlib.Path("/missing/cli.json"))
         self.assertEqual(config["keybinds"], {
-            "app.exit": "none", "prompt.clear": "none", "terminal_suspend": "none"})
+            "app.exit": "none", "prompt.clear": "none", "terminal.suspend": "none"})
         self.assertNotIn("mouse", config)
         self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN])
 
@@ -29,10 +29,10 @@ class OpenCodeCliConfigTests(unittest.TestCase):
             path.write_text(json.dumps({
                 "theme": {"name": "dark"},
                 "mouse": True,
-                "keybinds": {"terminal_suspend": "ctrl+z", "session_new": "ctrl+n"},
+                "keybinds": {"terminal.suspend": "ctrl+z", "session_new": "ctrl+n"},
             }), encoding="utf-8")
             config = config_helper.build_cli_config(user_config=path, host_metrics=True)
-        self.assertNotIn("terminal_suspend", config["keybinds"])
+        self.assertNotIn("terminal.suspend", config["keybinds"])
         self.assertNotIn("mouse", config)
         self.assertNotIn("session_new", config["keybinds"])
         self.assertEqual(config["keybinds"]["app.exit"], "none")

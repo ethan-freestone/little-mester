@@ -298,9 +298,9 @@ guest user and access the profile's guest-visible files and assigned workspace.
 This remains within the VM boundary; it is not evidence of host-root access or a
 reason to treat a profile's guest disk as safe from code the guest user installs.
 
-Little Mester defaults OpenCode's native `terminal_suspend` keybinding to
+Little Mester defaults OpenCode's native `terminal.suspend` keybinding to
 `none` so Ctrl+Z cannot suspend the remote TUI. The default is added only when
-the profile's native `cli.json` has no explicit `keybinds.terminal_suspend`;
+the profile's native `cli.json` has no explicit `keybinds.terminal.suspend`;
 users can retain or restore a binding there without changing the protected
 exit-confirmation bindings or other settings. Existing profiles receive the
 launcher/config-composer asset through the normal qualified profile runtime

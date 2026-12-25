@@ -35,8 +35,8 @@ def build_cli_config(*, user_config: pathlib.Path = CONFIG_PATH, host_metrics: b
     keybinds = {"app.exit": "none", "prompt.clear": "none"}
     # This is an overridable usability default, not protected policy. Leave the
     # key out of the environment overlay whenever the native user file defines it.
-    if "terminal_suspend" not in user_keybinds:
-        keybinds["terminal_suspend"] = "none"
+    if "terminal.suspend" not in user_keybinds:
+        keybinds["terminal.suspend"] = "none"
 
     config = {
         "plugins": [EXIT_PLUGIN, *([METRICS_PLUGIN] if host_metrics else [])],

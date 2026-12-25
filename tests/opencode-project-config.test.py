@@ -24,6 +24,11 @@ CHECK_PATH = pathlib.Path(__file__).with_name("ci-opencode-config-check.py")
 CHECK_SPEC = importlib.util.spec_from_file_location("ci_opencode_config_check", CHECK_PATH)
 CONFIG_CHECK = importlib.util.module_from_spec(CHECK_SPEC)
 CHECK_SPEC.loader.exec_module(CONFIG_CHECK)
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CLI_CONFIG_SPEC = importlib.util.spec_from_file_location(
+    "opencode_cli_config", ROOT / "lib/vm/opencode-cli-config.py")
+CLI_CONFIG_HELPER = importlib.util.module_from_spec(CLI_CONFIG_SPEC)
+CLI_CONFIG_SPEC.loader.exec_module(CLI_CONFIG_HELPER)
 
 
 class ProjectConfigIsolationTests(unittest.TestCase):
@@ -545,6 +550,8 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         config_home = self.root / "protected-xdg"
         config_dir = config_home / "opencode"
         config_dir.mkdir(parents=True, mode=0o700)
+        native_cli_config = config_dir / "cli.json"
+        native_cli_config.write_text("{}", encoding="utf-8")
         protected_config = config_dir / "opencode.json"
         protected_config.write_text(json.dumps({"share": "disabled", "autoupdate": False}),
                                     encoding="utf-8")
@@ -569,6 +576,8 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         approved_plugin.chmod(0o555)
         config_dir.chmod(0o555)
         config_home.chmod(0o555)
+
+        native_cli_config.chmod(0o444)
 
         # Keep a hostile user-global plugin in the ordinary home config path.
         # The protected runner points XDG_CONFIG_HOME elsewhere and must not load it.
@@ -604,11 +613,14 @@ class ProjectConfigIsolationTests(unittest.TestCase):
             "XDG_CACHE_HOME": str(cache_home),
             "OPENCODE_CONFIG": str(protected_config),
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-            "OPENCODE_CLI_CONFIG_CONTENT": json.dumps({
-                "plugins": [str(approved_plugin)],
-                "keybinds": {"app.exit": "none", "prompt.clear": "none"},
-            }, separators=(",", ":")),
         }
+        cli_config = CLI_CONFIG_HELPER.build_cli_config(user_config=native_cli_config)
+        cli_config["plugins"] = [
+            str(approved_plugin),
+            str(ROOT / "agent/opencode/plugins/little-mester-exit-confirm"),
+        ]
+        self.assertEqual(cli_config["keybinds"].get("terminal.suspend"), "none")
+        env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps(cli_config, separators=(",", ":"))
         infocmp = shutil.which("infocmp")
         self.assertIsNotNone(infocmp, "the smoke-compatible TERM validator requires infocmp")
         terminfo = subprocess.run(
@@ -654,6 +666,10 @@ class ProjectConfigIsolationTests(unittest.TestCase):
                     self.binary, "--standalone", str(self.workspace))
         self.assertEqual(start.returncode, 0, start.stderr)
         try:
+            status_off = run("set-option", "-t", session, "status", "off")
+            self.assertEqual(status_off.returncode, 0, status_off.stderr)
+            status_value = run("show-options", "-A", "-v", "-t", session, "status")
+            self.assertEqual(status_value.stdout.strip(), "off")
             child_pid = ""
             for _ in range(100):
                 pane_state = run("display-message", "-p", "-t", f"{session}:0.0",
@@ -664,13 +680,22 @@ class ProjectConfigIsolationTests(unittest.TestCase):
                 time.sleep(0.1)
             self.assertTrue(child_pid, "standalone TUI process did not remain live in tmux")
 
-            for _ in range(2):
+            for attach_index in range(2):
                 attached = pexpect.spawn(
                     tmux, ["-f", "/dev/null", "attach-session", "-t", session],
                     env=tmux_env, encoding="utf-8", codec_errors="replace",
                     dimensions=(32, 100), timeout=10)
                 try:
                     attached.expect("Ask anything", timeout=15)
+                    if attach_index == 0:
+                        attached.sendcontrol("z")
+                        attached.send("z-suspend-probe")
+                        attached.expect("z-suspend-probe", timeout=5)
+                        attached.sendcontrol("u")
+                        attached.sendcontrol("c")
+                        attached.expect("Close Little Mester\\?", timeout=5)
+                        attached.send("\x1b")
+                        attached.expect("Ask anything", timeout=5)
                     attached.sendcontrol("b")
                     attached.send("d")
                     attached.expect(pexpect.EOF, timeout=5)
