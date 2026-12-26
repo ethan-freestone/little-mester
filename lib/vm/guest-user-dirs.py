@@ -275,26 +275,6 @@ def prepare_auth_store_at(home_fd: int, uid: int, gid: int) -> None:
             os.close(parent_fd)
             parent_fd = child_fd
 
-        try:
-            tmux_info = os.stat("tmux", dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            try:
-                os.mkdir("tmux", 0o700, dir_fd=parent_fd)
-            except FileExistsError:
-                pass
-            tmux_info = os.stat("tmux", dir_fd=parent_fd, follow_symlinks=False)
-        if (not stat.S_ISDIR(tmux_info.st_mode)
-                or (tmux_info.st_uid, tmux_info.st_gid) != (uid, gid)):
-            raise Refusal("private tmux socket directory has unsafe type or ownership")
-        tmux_fd = os.open("tmux", DIR_FLAGS, dir_fd=parent_fd)
-        tmux_opened = os.fstat(tmux_fd)
-        if ((tmux_info.st_dev, tmux_info.st_ino) != (tmux_opened.st_dev, tmux_opened.st_ino)
-                or (tmux_opened.st_uid, tmux_opened.st_gid) != (uid, gid)):
-            os.close(tmux_fd)
-            raise Refusal("private tmux socket directory changed while opening")
-        os.fchmod(tmux_fd, 0o700)
-        os.close(tmux_fd)
-
         # OpenCode 2.2.5 stores provider credentials in its SQLite data DB;
         # auth.json remains a legacy migration input. Tighten the DB and all
         # SQLite sidecars without parsing, truncating, or rewriting bytes.

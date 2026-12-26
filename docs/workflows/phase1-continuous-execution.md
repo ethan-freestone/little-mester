@@ -99,7 +99,7 @@ review, commit, or ticket update. Do not invent a new architecture to route arou
 For M1, unverified qemu-img inherited-FD/QEMU fdset/locking behavior blocks only enabling or
 claiming real parent disk launch and owner VM acceptance; it does not block offline lifecycle,
 status/readiness, shutdown, SSH, guest config, or tests that preserve the launch-disabled gate.
-For #55, reuse settled 2.2.5 probes and continue protected configuration/tmux wiring and
+For #55, reuse settled 2.2.5 probes and continue protected configuration/native-service wiring and
 offline tests without claiming live guest behavior. For #56, continue the already approved
 schema, scheduler, collector, restricted receiver/ACK, stale snapshot and display work with
 bounded offline tests; hardware timing/accuracy remains pending the owner NVIDIA probe.
@@ -120,7 +120,7 @@ Progress toward these three demonstrations in order:
    Default workspace is guest-disk-backed, with no implicit virtiofs export.
    Confirm whether virtiofsd serves any other parent-launch requirement before omitting it.
 2. **M2 real OpenCode:** after M1 integration, provision pinned 2.2.5 and protected assets,
-   support SSH/TUI and tmux reattachment, and prove configuration, credentials and session
+   support SSH/TUI and native-service reconnect, and prove configuration, credentials and session
    history survive ordinary stop/up. Provisioning must not erase credentials. Reuse existing
    compatibility probes; do not repeat settled investigations without contradictory live
    guest evidence. New egress requires owner approval.
@@ -139,7 +139,7 @@ Keep these gates ordered; do not begin B0/B1 implementation while A1 is failing.
   Local tests and source review do not substitute for this evidence.
 - **B0 (mandatory after A1):** compare smoke, hosted CI and persistent-parent implementations;
   consolidate each safe overlap into independently executable, offline-testable primitives for
-  provisioning/directory validation, process identity/signalling/shutdown, PTY/tmux, bounded
+provisioning/directory validation, process identity/signalling/shutdown, PTY/service, bounded
   diagnostics and result reporting. For every identified overlap, record that it is consolidated,
   intentionally separate with its security rationale, or deferred with its dependency. Preserve
   smoke and the full hosted real-KVM baseline. Do not wrap duplicate implementations, create a

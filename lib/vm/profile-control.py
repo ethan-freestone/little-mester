@@ -240,7 +240,14 @@ PROFILE_UPDATABLE_GUEST_ASSETS = {
     "/usr/local/libexec/lm-opencode": 0o755,
     "/usr/local/libexec/lm-opencode-auth": 0o755,
     "/usr/local/libexec/lm-opencode-cli-config.py": 0o644,
+    "/usr/local/libexec/lm-guest-user-dirs.py": 0o644,
+    "/usr/local/libexec/lm-parent-guest-probes.py": 0o644,
 }
+PROFILE_OPTIONAL_OLD_GUEST_ASSETS = frozenset({
+    "/usr/local/libexec/lm-opencode-cli-config.py",
+    "/usr/local/libexec/lm-guest-user-dirs.py",
+    "/usr/local/libexec/lm-parent-guest-probes.py",
+})
 # The native-settings runtime was published after profiles had already been
 # updated from the older runtime without refreshing these guest files. These
 # exact bytes are migration inputs only: the update below replaces them with
@@ -264,6 +271,8 @@ PROFILE_LEGACY_GUEST_ASSET_SHA256 = {
         "ec7ff3511847eebd8e309067a19ad407280c9eccbb3e62fdbdf077a45321d67a",
     }),
     "/usr/local/libexec/lm-opencode-cli-config.py": frozenset(),
+    "/usr/local/libexec/lm-guest-user-dirs.py": frozenset(),
+    "/usr/local/libexec/lm-parent-guest-probes.py": frozenset(),
 }
 
 class Refused(RuntimeError):
@@ -8579,13 +8588,12 @@ def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
 
 def _runtime_guest_launcher_payloads(
         contract: dict[str, tuple[bytes, str, str]], *,
-        allow_missing_cli_helper: bool = False) -> dict[str, tuple[bytes, str]]:
+        allow_missing_paths: frozenset[str] = frozenset()) -> dict[str, tuple[bytes, str]]:
     """Select payloads only within the fixed writable guest-asset boundary."""
     result: dict[str, tuple[bytes, str]] = {}
     for path, expected_mode in PROFILE_UPDATABLE_GUEST_ASSETS.items():
         asset = contract.get(path)
-        if (asset is None and allow_missing_cli_helper
-                and path == "/usr/local/libexec/lm-opencode-cli-config.py"):
+        if asset is None and path in allow_missing_paths:
             continue
         if (asset is None or asset[1] != "root:root"
                 or asset[2] != f"{expected_mode:04o}"
@@ -8669,11 +8677,12 @@ def _guestfs_file_exists(handle, path: str) -> bool:
 def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str]],
                                   new_assets: dict[str, tuple[bytes, str]]) -> None:
     """Replace only contract-derived guest assets using direct libguestfs APIs."""
-    helper_path = "/usr/local/libexec/lm-opencode-cli-config.py"
-    if (set(new_assets) != set(PROFILE_UPDATABLE_GUEST_ASSETS)
-            or set(old_assets) not in (
-                set(PROFILE_UPDATABLE_GUEST_ASSETS),
-                set(PROFILE_UPDATABLE_GUEST_ASSETS) - {helper_path})):
+    new_paths = set(new_assets)
+    old_paths = set(old_assets)
+    missing_old = set(PROFILE_UPDATABLE_GUEST_ASSETS) - old_paths
+    if (new_paths != set(PROFILE_UPDATABLE_GUEST_ASSETS)
+            or not old_paths <= set(PROFILE_UPDATABLE_GUEST_ASSETS)
+            or not missing_old <= PROFILE_OPTIONAL_OLD_GUEST_ASSETS):
         raise Refused("compatible runtimes do not declare the exact managed asset set")
     directories = {"/"}
     for path in PROFILE_UPDATABLE_GUEST_ASSETS:
@@ -8697,14 +8706,14 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
                 or not 1 <= len(new[0]) <= 64 * 1024:
             raise Refused("compatible runtime does not declare the exact managed asset set")
         if old is None:
-            if path != helper_path:
+            if path not in PROFILE_OPTIONAL_OLD_GUEST_ASSETS:
                 raise Refused("compatible runtime omits a required historical managed asset")
         elif (not isinstance(old[0], bytes) or old[1] != f"{expected_mode:04o}"
               or not 1 <= len(old[0]) <= 64 * 1024):
             raise Refused("compatible runtime has malformed historical managed asset data")
         exists = _guestfs_file_exists(handle, path)
         asset_info: dict[str, int] | None = _guestfs_stat(handle, path) if exists else None
-        if not exists and path != helper_path:
+        if not exists and (old is not None or path not in PROFILE_OPTIONAL_OLD_GUEST_ASSETS):
             raise Refused("managed guest asset is missing from its supported source state")
         content = (_guestfs_read_regular_file(
             handle, path, asset_info, expected_mode=expected_mode, max_bytes=64 * 1024)
@@ -8837,7 +8846,7 @@ def _profile_guest_launcher_update(instance, mapping: dict,
         raise Refused(
             "runtime update changes managed guest assets outside the supported writable scope")
     old_assets = _runtime_guest_launcher_payloads(
-        old_contract, allow_missing_cli_helper=True)
+        old_contract, allow_missing_paths=PROFILE_OPTIONAL_OLD_GUEST_ASSETS)
     new_assets = _runtime_guest_launcher_payloads(new_contract)
     with _provision(instance, expected_manifest_sha256=old_manifest_sha256,
                     base_sha256=mapping["base"]["source_sha256"]) as provision:

@@ -276,12 +276,9 @@ class GuestUserDirectoryTests(unittest.TestCase):
         self.assertEqual(os.WEXITSTATUS(status), 0)
         store = self.home / ".local/share/opencode"
         self.assertTrue(store.is_dir())
-        self.assertEqual({path.name for path in store.iterdir()}, {"tmux"},
-                         "prepare-auth must not require or create credentials")
+        self.assertEqual(list(store.iterdir()), [],
+                         "prepare-auth must not require credentials or create terminal state")
         self.assertEqual(store.stat().st_mode & 0o777, 0o700)
-        tmux_dir = store / "tmux"
-        self.assertTrue(tmux_dir.is_dir())
-        self.assertEqual(tmux_dir.stat().st_mode & 0o777, 0o700)
 
     def test_auth_store_repair_preserves_existing_credentials_and_tightens_modes(self):
         store = self.home / ".local/share/opencode"

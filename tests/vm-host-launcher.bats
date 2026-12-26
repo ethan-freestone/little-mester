@@ -414,7 +414,7 @@ assert 'timeout-minutes: 45' in production_job
 staged_invocations = [
     'bash tests/ci-kvm-stage.sh --stage prepare --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"',
-    'bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"',
+    'bash tests/ci-kvm-stage.sh --stage config-service --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage synthetic-oauth --run-dir "$LM_CI_STATE_DIR"',
     'bash tests/ci-kvm-stage.sh --stage cleanup --run-dir "$LM_CI_STATE_DIR"',
@@ -446,7 +446,7 @@ assert 'stage_results' in state and 'deadline_monotonic' in state
 assert 'primary_status=$?' in text and 'cleanup_failed=0' in text
 assert 'status=$primary_status' in text and 'elif (( cleanup_failed )); then' in text
 assert '::group::KVM_STAGE_START' in text
-for stage in ('prepare', 'boot', 'config-tmux', 'restricted-reboot-persistence', 'synthetic-oauth'):
+for stage in ('prepare', 'boot', 'config-service', 'restricted-reboot-persistence', 'synthetic-oauth'):
     assert f'stage_start {stage} ' in text
 assert 'qemu_identity_matches || fail' in text
 assert 'verify_overlay_identity || fail' in text
@@ -464,7 +464,7 @@ assert '"resize_rootfs": True' in text
 assert 'df -B1 --output=size,used,avail /' in text and 'df --output=itotal,iused,iavail /' in text
 assert 'KVM_GUEST_STORAGE_PREFLIGHT_FAIL' in text and 'KVM_GUEST_PROVISION_FAIL' in text
 boot_text = text.split('if [[ "$requested_stage" == boot ]]; then', 1)[1].split(
-    'if [[ "$requested_stage" == "config-tmux" ]]; then', 1)[0]
+    'if [[ "$requested_stage" == "config-service" ]]; then', 1)[0]
 assert boot_text.index('KVM_GUEST_PROVISION_FAIL') < boot_text.index('Cloud-init v\\..* finished at ')
 assert boot_text.index('KVM_GUEST_PROVISION_FAIL') < boot_text.index('if [[ -s "$known_hosts" ]]')
 assert '"ssh_deletekeys": True' in text
@@ -519,8 +519,8 @@ assert 'ambient.err' in opencode_readiness_text and 'protected.err' in opencode_
 assert 'include_opencode=False' in text
 assert '/usr/local/libexec/lm-ci-opencode-readiness' in text
 assert 'opencode_readiness = root / "lib/vm/opencode-readiness.sh"' in text
-assert 'test -x /usr/local/bin/opencode && tmux -V' in text
-assert 'test "$(/usr/local/bin/opencode --version)"' not in text
+assert "ssh_guest 'test -x /usr/local/bin/opencode'" in text
+assert 'tmux -V' not in text
 assert 'apt-get install -y --no-install-recommends' in text
 assert 'ci_kvm_stage_runtime_seconds' in text
 assert 'ssh-keyscan' not in text

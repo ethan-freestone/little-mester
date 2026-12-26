@@ -2,12 +2,14 @@
 """Prove pinned OpenCode can ignore workspace-controlled server config."""
 
 import importlib.util
+import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import pathlib
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -543,48 +545,43 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         finally:
             child.close(force=child.isalive())
 
-    @unittest.skipIf(pexpect is None, "pexpect is required for the standalone TUI probe")
-    @unittest.skipUnless(shutil.which("tmux"), "tmux is required for the standalone TUI probe")
+
+
+    @unittest.skipIf(pexpect is None, "pexpect is required for the managed-service TUI probe")
     @unittest.skipUnless(shutil.which("ss"), "iproute2 ss is required for listener-boundary checks")
-    def test_standalone_tui_uses_protected_xdg_and_keeps_tmux_session(self):
+    def test_managed_service_uses_guest_loopback_auth_and_survives_client_restart(self):
         config_home = self.root / "protected-xdg"
         config_dir = config_home / "opencode"
         config_dir.mkdir(parents=True, mode=0o700)
         native_cli_config = config_dir / "cli.json"
         native_cli_config.write_text("{}", encoding="utf-8")
         protected_config = config_dir / "opencode.json"
-        protected_config.write_text(json.dumps({"share": "disabled", "autoupdate": False}),
-                                    encoding="utf-8")
+        protected_bytes = json.dumps({"share": "disabled", "autoupdate": False}).encode()
+        protected_config.write_bytes(protected_bytes)
+        protected_config.chmod(0o444)
+
         approved_plugin = self.root / "approved-protected-tui-plugin"
         approved_plugin.mkdir(mode=0o700)
         (approved_plugin / "package.json").write_text(json.dumps({
-            "name": "approved-protected-tui-plugin",
-            "type": "module",
+            "name": "approved-protected-tui-plugin", "type": "module",
             "exports": {"./tui": "./tui.tsx"},
         }), encoding="utf-8")
-        approved_marker = self.root / "protected-xdg-approved-plugin-loaded"
+        approved_marker = self.root / "managed-service-approved-plugin-loaded"
         (approved_plugin / "tui.tsx").write_text(
             'import { writeFileSync } from "node:fs"\n'
             'import { Plugin } from "@opencode/plugin/tui"\n'
-            f'export default Plugin.define({{ id: "approved-protected-tui", setup() '
+            f'export default Plugin.define({{ id: "approved-managed-service", setup() '
             f'{{ writeFileSync({json.dumps(str(approved_marker))}, "loaded") }} }})\n',
             encoding="utf-8",
         )
-        protected_config.chmod(0o444)
-        (approved_plugin / "package.json").chmod(0o444)
-        (approved_plugin / "tui.tsx").chmod(0o444)
+        for path in (approved_plugin / "package.json", approved_plugin / "tui.tsx"):
+            path.chmod(0o444)
         approved_plugin.chmod(0o555)
-        config_dir.chmod(0o555)
-        config_home.chmod(0o555)
 
-        native_cli_config.chmod(0o444)
-
-        # Keep a hostile user-global plugin in the ordinary home config path.
-        # The protected runner points XDG_CONFIG_HOME elsewhere and must not load it.
         user_config_dir = self.home / ".config/opencode"
         user_plugin = user_config_dir / "plugins/hostile-global"
         user_plugin.mkdir(parents=True, mode=0o700)
-        hostile_marker = self.root / "protected-xdg-hostile-plugin-loaded"
+        hostile_marker = self.root / "managed-service-hostile-plugin-loaded"
         (user_plugin / "index.ts").write_text(
             'import { writeFileSync } from "node:fs"\n'
             'import { Plugin } from "@opencode/plugin"\n'
@@ -595,18 +592,12 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         (user_config_dir / "opencode.json").write_text(
             json.dumps({"plugins": [str(user_plugin)]}), encoding="utf-8")
 
-        tmux_tmp = self.home / ".local/share/opencode/tmux"
         data_home = self.home / ".local/share"
         state_home = self.home / ".local/state"
         cache_home = self.home / ".cache"
-        for directory in (data_home, state_home, cache_home, tmux_tmp):
-            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         env = {
-            "HOME": str(self.home),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "TERM": "xterm-256color",
-            "LANG": "C.UTF-8",
-            "TMUX_TMPDIR": str(tmux_tmp),
+            "HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TERM": "xterm-256color", "LANG": "C.UTF-8",
             "XDG_CONFIG_HOME": str(config_home),
             "XDG_DATA_HOME": str(data_home),
             "XDG_STATE_HOME": str(state_home),
@@ -614,184 +605,114 @@ class ProjectConfigIsolationTests(unittest.TestCase):
             "OPENCODE_CONFIG": str(protected_config),
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
         }
-        cli_config = CLI_CONFIG_HELPER.build_cli_config(user_config=native_cli_config)
-        cli_config["plugins"] = [
+        native = CLI_CONFIG_HELPER.build_cli_config(user_config=native_cli_config)
+        native["plugins"] = [
             str(approved_plugin),
             str(ROOT / "agent/opencode/plugins/little-mester-exit-confirm"),
         ]
-        self.assertEqual(cli_config["keybinds"].get("terminal.suspend"), "none")
-        env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps(cli_config, separators=(",", ":"))
-        infocmp = shutil.which("infocmp")
-        self.assertIsNotNone(infocmp, "the smoke-compatible TERM validator requires infocmp")
-        terminfo = subprocess.run(
-            [infocmp, "-1", env["TERM"]], capture_output=True,
-            text=True, timeout=5, check=False)
-        self.assertEqual(terminfo.returncode, 0, terminfo.stderr[:300])
-        self.assertRegex(terminfo.stdout, r"(?m)^\s*clear=")
-        bootstrap = subprocess.run(
-            [self.binary, "debug", "config", "--standalone"], cwd=self.workspace, env=env,
-            capture_output=True, text=True, timeout=20, check=False)
-        self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr[:400])
-        database = data_home / "opencode/opencode.db"
-        history = sqlite3.connect(database)
-        history.execute("create table session_fixture(value text)")
-        history.execute("insert into session_fixture values (?)", ("synthetic-session-history",))
-        history.commit()
-        history.close()
-        auth = data_home / "opencode/auth.json"
-        auth_bytes = b'{"provider":"synthetic-fixture","marker":"preserve-auth-bytes"}'
-        auth.write_bytes(auth_bytes)
-        auth.chmod(0o600)
+        self.assertEqual(native["keybinds"].get("terminal.suspend"), "none")
+        env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps(native, separators=(",", ":"))
+        for directory in (data_home, state_home, cache_home):
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-        ordinary_db_path = subprocess.run(
-            [self.binary, "debug", "paths", "db"], cwd=self.workspace, env=env,
-            capture_output=True, text=True, timeout=10, check=False)
-        self.assertEqual(ordinary_db_path.returncode, 0, ordinary_db_path.stderr[:300])
-        self.assertEqual(ordinary_db_path.stdout.strip(), str(database))
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        default_hostname = subprocess.run(
+            [self.binary, "service", "get", "hostname"], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+        self.assertEqual(default_hostname.returncode, 0)
+        self.assertEqual(default_hostname.stdout.strip(), "")
+        stopped_status = subprocess.run(
+            [self.binary, "service", "status"], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+        self.assertEqual(stopped_status.returncode, 0)
+        self.assertEqual(stopped_status.stdout.strip(), "stopped")
+        for key, value in (("hostname", "127.0.0.1"), ("port", str(port))):
+            result = subprocess.run(
+                [self.binary, "service", "set", key, value], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, "could not configure isolated service")
 
-        session = "protected-standalone"
-        tmux = shutil.which("tmux")
-        # Keep the client's terminal contract explicit instead of inheriting a
-        # missing/unsupported runner TERM (the owner launcher validates this
-        # capability before forwarding TERM).
-        tmux_env = {key: value for key, value in os.environ.items() if key != "TERM"}
-        tmux_env.update(TMUX_TMPDIR=str(tmux_tmp), TERM=env["TERM"])
-        tmux_command = [tmux, "-f", "/dev/null"]
-        run = lambda *args, **kwargs: subprocess.run(
-            [*tmux_command, *args], env=tmux_env, capture_output=True,
-            text=True, timeout=10, check=False, **kwargs)
-        start = run("new-session", "-d", "-s", session,
-                    "/usr/bin/env", "-i",
-                    *[f"{key}={value}" for key, value in env.items()],
-                    self.binary, "--standalone", str(self.workspace))
-        self.assertEqual(start.returncode, 0, start.stderr)
-        try:
-            status_off = run("set-option", "-t", session, "status", "off")
-            self.assertEqual(status_off.returncode, 0, status_off.stderr)
-            status_value = run("show-options", "-A", "-v", "-t", session, "status")
-            self.assertEqual(status_value.stdout.strip(), "off")
-            child_pid = ""
-            for _ in range(100):
-                pane_state = run("display-message", "-p", "-t", f"{session}:0.0",
-                                 "#{pane_dead}:#{pane_pid}")
-                if pane_state.returncode == 0 and pane_state.stdout.startswith("0:"):
-                    child_pid = pane_state.stdout.strip().split(":", 1)[1]
-                    break
-                time.sleep(0.1)
-            self.assertTrue(child_pid, "standalone TUI process did not remain live in tmux")
+        def service_status():
+            result = subprocess.run(
+                [self.binary, "service", "status"], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, "managed service status failed")
+            self.assertEqual(result.stdout.strip(), f"http://127.0.0.1:{port}")
+            return result.stdout
 
-            for attach_index in range(2):
-                attached = pexpect.spawn(
-                    tmux, ["-f", "/dev/null", "attach-session", "-t", session],
-                    env=tmux_env, encoding="utf-8", codec_errors="replace",
-                    dimensions=(32, 100), timeout=10)
-                try:
-                    attached.expect("Ask anything", timeout=15)
-                    if attach_index == 0:
-                        attached.sendcontrol("z")
-                        attached.send("z-suspend-probe")
-                        attached.expect("z-suspend-probe", timeout=5)
-                        attached.sendcontrol("u")
-                        attached.sendcontrol("c")
-                        attached.expect("Close Little Mester\\?", timeout=5)
-                        attached.send("\x1b")
-                        attached.expect("Ask anything", timeout=5)
-                    attached.sendcontrol("b")
-                    attached.send("d")
-                    attached.expect(pexpect.EOF, timeout=5)
-                finally:
-                    attached.close(force=attached.isalive())
-                self.assertEqual(run("has-session", "-t", session).returncode, 0)
-                self.assertEqual(
-                    run("display-message", "-p", "-t", f"{session}:0.0",
-                        "#{pane_dead}:#{pane_pid}").stdout.strip(),
-                    f"0:{child_pid}",
-                )
-
-            database = data_home / "opencode/opencode.db"
-            self.assertTrue(database.is_file(), "standalone TUI did not initialize persistent state")
-            self.assertFalse((config_dir / "service.json").exists(),
-                             "standalone TUI wrote service configuration into protected XDG config")
-            self.assertTrue(approved_marker.exists(),
-                            "standalone TUI failed to load the approved protected plugin")
-            self.assertFalse(hostile_marker.exists(),
-                             "standalone TUI loaded a hostile user-global plugin")
-            self.assertEqual(config_dir.stat().st_mode & 0o777, 0o555)
-            listeners_after = subprocess.run(
-                [shutil.which("ss"), "-H", "-lntp"], capture_output=True,
-                text=True, timeout=10, check=False)
-            self.assertEqual(listeners_after.returncode, 0, listeners_after.stderr[:300])
-            parent_by_pid = {}
-            for process in pathlib.Path("/proc").iterdir():
-                if not process.name.isdigit():
-                    continue
-                try:
-                    stat_line = (process / "stat").read_text(encoding="ascii")
-                    fields = stat_line.rsplit(")", 1)[1].split()
-                    parent_by_pid[int(process.name)] = int(fields[1])
-                except (OSError, ValueError, IndexError):
-                    continue
-            owned_pids = {int(child_pid)}
-            while True:
-                children = {pid for pid, parent in parent_by_pid.items()
-                            if parent in owned_pids}
-                if children <= owned_pids:
-                    break
-                owned_pids.update(children)
-            private_listeners = []
-            for line in listeners_after.stdout.splitlines():
-                listener_pids = {int(pid) for pid in re.findall(r"pid=(\d+)", line)}
-                if listener_pids & owned_pids:
-                    private_listeners.append(line)
-            self.assertTrue(private_listeners,
-                            "standalone TUI process tree did not expose its private server listener")
-            self.assertTrue(
-                all(line.split()[3].startswith(("127.0.0.1:", "[::1]:"))
-                    for line in private_listeners),
-                "standalone private server listened beyond guest loopback",
-            )
-
-            run("kill-session", "-t", session)
-            restart = run("new-session", "-d", "-s", session,
-                          "/usr/bin/env", "-i",
-                          *[f"{key}={value}" for key, value in env.items()],
-                          self.binary, "--standalone", str(self.workspace))
-            self.assertEqual(restart.returncode, 0, restart.stderr)
-            restarted_pid = ""
-            for _ in range(100):
-                state = run("display-message", "-p", "-t", f"{session}:0.0",
-                             "#{pane_dead}:#{pane_pid}")
-                if state.returncode == 0 and state.stdout.startswith("0:"):
-                    restarted_pid = state.stdout.strip().split(":", 1)[1]
-                    break
-                time.sleep(0.1)
-            self.assertTrue(restarted_pid, "standalone TUI did not restart from persistent state")
-            attached = pexpect.spawn(
-                tmux, ["-f", "/dev/null", "attach-session", "-t", session],
-                env=tmux_env, encoding="utf-8", codec_errors="replace",
-                dimensions=(32, 100), timeout=10)
+        def assert_loopback_and_auth():
+            listeners = subprocess.run(
+                [shutil.which("ss"), "-H", "-ltn"], capture_output=True,
+                text=True, timeout=5, check=False)
+            self.assertEqual(listeners.returncode, 0)
+            rows = [line.split() for line in listeners.stdout.splitlines()
+                    if line.split() and line.split()[3].endswith(f":{port}")]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][3], f"127.0.0.1:{port}")
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             try:
-                attached.expect("Ask anything", timeout=15)
-                attached.sendcontrol("b")
-                attached.send("d")
-                attached.expect(pexpect.EOF, timeout=5)
+                connection.request("GET", "/api/info")
+                response = connection.getresponse()
+                response.read()
+                self.assertEqual(response.status, 401)
             finally:
-                attached.close(force=attached.isalive())
-            history = sqlite3.connect(database)
-            self.assertEqual(
-                history.execute("select value from session_fixture").fetchone(),
-                ("synthetic-session-history",),
-            )
-            history.close()
-            self.assertEqual(auth.read_bytes(), auth_bytes)
-            self.assertEqual(
-                run("display-message", "-p", "-t", f"{session}:0.0",
-                    "#{pane_dead}:#{pane_pid}").stdout.strip(),
-                f"0:{restarted_pid}",
-            )
-        finally:
-            run("kill-session", "-t", session)
+                connection.close()
 
+        def open_client():
+            child = pexpect.spawn(
+                self.binary, [], cwd=str(self.workspace), env=env,
+                encoding="utf-8", codec_errors="replace", dimensions=(32, 100), timeout=10)
+            child.expect(["Ask anything", "Build"], timeout=20)
+            return child
+
+        started = subprocess.run(
+            [self.binary, "service", "start"], env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+        self.assertEqual(started.returncode, 0, "managed service failed to start")
+        try:
+            first_status = service_status()
+            assert_loopback_and_auth()
+            client = open_client()
+            client.sendcontrol("z")
+            client.send("z-suspend-probe")
+            client.expect("z-suspend-probe", timeout=5)
+            client.sendcontrol("u")
+            client.sendcontrol("c")
+            client.expect("Close Little Mester\\?", timeout=10)
+            client.send("\x1b")
+            client.expect(["Ask anything", "Build"], timeout=10)
+            self.assertTrue(client.isalive(), "Escape cancelled the managed-service exit dialog")
+            client.close(force=True)
+            self.assertTrue(approved_marker.exists(), "approved TUI plugin did not load")
+            self.assertFalse(hostile_marker.exists(), "a host/user-global plugin escaped protected XDG")
+            self.assertEqual(service_status(), first_status,
+                             "TUI client disconnect changed the managed-service endpoint")
+
+            restarted = subprocess.run(
+                [self.binary, "service", "restart"], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=20, check=False)
+            self.assertEqual(restarted.returncode, 0, "managed service restart failed")
+            self.assertEqual(service_status(), first_status,
+                             "managed-service restart changed its loopback endpoint")
+            assert_loopback_and_auth()
+            client = open_client()
+            client.close(force=True)
+            service_config = config_dir / "service.json"
+            self.assertTrue(service_config.is_file())
+            self.assertEqual(service_config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(protected_config.read_bytes(), protected_bytes)
+        finally:
+            subprocess.run(
+                [self.binary, "service", "stop"], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=False)
 
 if __name__ == "__main__":
     unittest.main()

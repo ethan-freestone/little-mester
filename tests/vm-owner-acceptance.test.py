@@ -1407,7 +1407,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "/usr/local/lib/node_modules/@opencode/cli/bin/opencode": {
                 "type": "file", "uid": 0, "gid": 0, "mode": "0755", "sha256": "1" * 64,
             },
-            "/usr/bin/tmux": {"type": "file", "uid": 0, "mode": "0755"},
         })
         parent_status = {"status": "RUNNING", "run_id": "a" * 32,
                          "supervisor_pid": 1234,
@@ -2067,7 +2066,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 "update_share_positive_control_accepted",
                 "hostile_fixture_is_expected_negative_control",
                 "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
-                "hostile_plugin_not_executed", "runtime_cwd_is_workspace",
+                "hostile_plugin_not_executed", "managed_service_process_unique",
                 "runtime_project_config_disabled", "runtime_config_path_protected",
                 "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
                 "runtime_sharing_disabled", "runtime_telemetry_optout", "runtime_error_reporting_off",
@@ -2102,7 +2101,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 if args[0] in ("recover", "reconcile"):
                     return None, {"action": "none", "status": "STOPPED"}
                 if args[0] == "inspect":
-                    return None, {"/home/mester/.local/share/opencode/tmux": {"socket_count": 0}}
+                    return None, {"service_loopback": True, "session_count": 1}
                 self.fail(f"unexpected parent JSON operation: {args}")
 
             def parent_command(_root, *args, **_kwargs):
@@ -2115,14 +2114,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                     b"REFUSED: live supervisor or lifecycle operation owns the parent lock" if blocked else b"")
 
             def wait_tui(_root, predicate, timeout=8.0):
-                states = (
-                    {"session_count": 1, "target_count": 1, "exit_dialog_visible": False,
-                     "attached_clients": 0, "size": "107x43"},
-                    {"session_count": 1, "target_count": 1, "exit_dialog_visible": True,
-                     "attached_clients": 0, "size": "107x43"},
-                    {"session_count": 0, "target_count": 0, "exit_dialog_visible": False,
-                     "attached_clients": 0, "size": "107x43"},
-                )
+                states = ({"service_loopback": True, "session_count": 1, "target_count": 1},)
                 return next(state for state in states if predicate(state))
 
             with contextlib.ExitStack() as stack:
@@ -2146,9 +2138,6 @@ class OwnerAcceptanceTests(unittest.TestCase):
                         "attempt_id": "20261116T220000Z-" + "4" * 32,
                         "factory_reset_attempt_id": "20261116T220000Z-" + "4" * 32,
                         "disk_identity": {"device": 1, "inode": 22}}}),
-                    (acceptance, "_exercise_simultaneous_attach_and_resize", {"return_value": {
-                        "session_count": 1, "resize": "103x41", "simultaneous_attach": True}}),
-                    (acceptance, "_tui_key", {}),
                     (acceptance, "_wait_tui", {"side_effect": wait_tui}),
                     (acceptance, "_probe_history", {"side_effect": (
                         {"first_response_persisted": True, "session_id_sha256": "d" * 64},
@@ -2262,62 +2251,15 @@ class OwnerAcceptanceTests(unittest.TestCase):
             self.assertEqual(report["gates"]["fresh_provision"], "BLOCKED")
             self.assertIn("M2_OWNER_ACCEPTANCE_FAIL", output.getvalue())
 
-    def test_simultaneous_attach_drives_two_clients_and_delivers_resize_signal(self):
-        class FakeClient:
-            def __init__(self):
-                self.returncode = None
-                self.signals = []
-
-            def poll(self):
-                return self.returncode
-
-            def wait(self, timeout=None):
-                self.returncode = 0
-                return 0
-
-            def send_signal(self, value):
-                self.signals.append(value)
-
-            def terminate(self):
-                self.returncode = -15
-
-            def kill(self):
-                self.returncode = -9
-
-        clients = []
-
-        def popen(*_args, **_kwargs):
-            client = FakeClient()
-            clients.append(client)
-            return client
-
-        states = (
-            {"attached_clients": 1, "session_count": 1, "target_count": 1},
-            {"attached_clients": 2, "session_count": 1, "target_count": 1},
-            {"size": "107x43", "session_count": 1},
-            {"attached_clients": 1, "session_count": 1},
-            {"attached_clients": 0, "session_count": 1},
-        )
-        observed_sizes = []
-        ioctl = acceptance.fcntl.ioctl
-
-        def record_ioctl(fd, request, payload):
-            if request == acceptance.termios.TIOCSWINSZ:
-                observed_sizes.append(struct.unpack("HHHH", payload)[:2])
-            return ioctl(fd, request, payload)
-
-        with (
-            mock.patch.object(acceptance.subprocess, "Popen", side_effect=popen),
-            mock.patch.object(acceptance, "clean_env", return_value={}),
-            mock.patch.object(acceptance, "_wait_tui", side_effect=states),
-            mock.patch.object(acceptance.fcntl, "ioctl", side_effect=record_ioctl),
-        ):
-            result = acceptance._exercise_simultaneous_attach_and_resize(ROOT)
-        self.assertEqual(result["session_count"], 1)
-        self.assertTrue(result["simultaneous_attach"])
-        self.assertEqual(len(clients), 2)
-        self.assertEqual(clients[1].signals, [acceptance.signal.SIGWINCH])
-        self.assertEqual(observed_sizes, [(37, 91), (41, 103), (43, 107)])
+    def test_native_service_state_requires_guest_loopback(self):
+        state = {"status": "OK", "service_loopback": True, "session_count": 1,
+                 "target_count": 1}
+        with mock.patch.object(acceptance, "_parent_json", return_value=(None, state)):
+            self.assertEqual(acceptance._tui_state(ROOT), state)
+        state["service_loopback"] = False
+        with mock.patch.object(acceptance, "_parent_json", return_value=(None, state)):
+            with self.assertRaisesRegex(acceptance.GateError, "not guest-loopback"):
+                acceptance._tui_state(ROOT)
 
     def test_parent_acceptance_requires_explicit_source_repository(self):
         with self.assertRaises(SystemExit):

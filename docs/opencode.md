@@ -313,12 +313,12 @@ terminal emulator owns the selection, then use the terminal's normal copy
 shortcut. Paste with **Ctrl+Shift+V**. Shift-drag is terminal-dependent; no
 mouse interception or clipboard bridge is added. An explicit native `mouse`
 boolean in `cli.json` remains authoritative, and this default adds no guest
-clipboard writes or changes to tmux clipboard policy.
+clipboard writes or changes to guest clipboard policy.
 
-The protected launcher also disables tmux's status bar only on the fixed
-`little-mester-opencode` session. It reapplies the setting before every attach,
-including when reusing an existing session; unrelated sessions on the same tmux
-server retain their own status setting.
+The protected launcher uses OpenCode's guest-local managed service and starts a
+normal TUI client over the existing SSH PTY. OpenCode owns reconnectable session
+state; there is no managed tmux session or status bar. The service remains on
+guest loopback and is not exposed through host forwarding.
 
 Profiles created with the retired Little Mester preference helper keep
 `~/.local/state/opencode/preferences.json` untouched, but its model/theme values

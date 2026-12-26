@@ -90,7 +90,7 @@ class ParentGuestProbeTests(unittest.TestCase):
         self.assertIn(b"CONNECT example.com:443", public.request)
         self.assertIn(b"CONNECT 127.0.0.1:80", private.request)
 
-    def test_terminal_and_tmux_probes_use_fixed_argv_and_bounded_outputs(self):
+    def test_terminal_probe_uses_fixed_argv_and_bounded_outputs(self):
         terminfo = subprocess.CompletedProcess([], 0, b"clear=\\E[H\\E[2J,\n", b"")
         clear = subprocess.CompletedProcess([], 0, b"\x1b[H\x1b[2J", b"")
         with mock.patch.object(PROBES.subprocess, "run", side_effect=(terminfo, clear)) as run:
@@ -100,23 +100,42 @@ class ParentGuestProbeTests(unittest.TestCase):
                          ["/usr/bin/infocmp", "-1", "xterm-256color"])
         self.assertEqual(run.call_args_list[1].args[0], ["/usr/bin/clear"])
 
-        version = subprocess.CompletedProcess([], 0, b"tmux 3.4\n", b"")
-        sessions = subprocess.CompletedProcess(
-            [], 0, b"little-mester-opencode|1|100x30\n", b"")
-        pane = subprocess.CompletedProcess([], 0, b"Close Little Mester?\n", b"")
-        with mock.patch.object(PROBES.subprocess, "run", side_effect=(version, sessions, pane)) as run:
-            state = PROBES.tui_state()
-        self.assertEqual(state["status"], "OK")
-        self.assertEqual(state["target_count"], 1)
-        self.assertTrue(state["exit_dialog_visible"])
-        self.assertEqual(run.call_args_list[2].args[0][:4],
-                         ["/usr/bin/tmux", "capture-pane", "-p", "-S"])
 
-        key_result = subprocess.CompletedProcess([], 0, b"", b"")
-        with mock.patch.object(PROBES.subprocess, "run", return_value=key_result) as run:
-            self.assertEqual(PROBES.tui_key("escape"), 0)
-        self.assertEqual(run.call_args.args[0][-1], "Escape")
-        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+    def test_tui_state_reports_only_loopback_service_and_session_count(self):
+        with tempfile.TemporaryDirectory(prefix="parent-service-state-") as temporary:
+            database = pathlib.Path(temporary) / "opencode.db"
+            connection = sqlite3.connect(database)
+            connection.execute("create table session_message(session_id text, type text)")
+            connection.execute("insert into session_message values (?, ?)", ("fixture-session", "user"))
+            connection.commit()
+            connection.close()
+            response = subprocess.CompletedProcess(
+                [], 0, b"OpenCode service running at http://127.0.0.1:49374\n", b"")
+            with (mock.patch.object(PROBES, "OPENCODE_DB", database),
+                  mock.patch.object(PROBES.subprocess, "run", return_value=response) as run):
+                state = PROBES.tui_state()
+            self.assertEqual(state, {"status": "OK", "service_loopback": True,
+                                     "session_count": 1, "target_count": 1})
+            self.assertEqual(run.call_args.args[0],
+                             ["/usr/local/bin/opencode", "service", "status"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 5)
+
+    def test_tui_state_rejects_extra_or_malformed_service_endpoints(self):
+        bad_statuses = (
+            b"OpenCode service running at http://127.0.0.1:49374 "
+            b"http://10.0.2.2:49374\n",
+            b"OpenCode service running at http://127.0.0.1:49374 unexpected\n",
+            b"OpenCode service running at http://127.0.0.1:65536\n",
+            b"OpenCode service running at http://127.0.0.1:0\n",
+        )
+        for status_output in bad_statuses:
+            with self.subTest(status_output=status_output):
+                response = subprocess.CompletedProcess([], 0, status_output, b"")
+                with (mock.patch.object(PROBES, "OPENCODE_DB", pathlib.Path("/missing/db")),
+                      mock.patch.object(PROBES.subprocess, "run", return_value=response)):
+                    state = PROBES.tui_state()
+                self.assertEqual(state["status"], "UNAVAILABLE")
+                self.assertIs(state["service_loopback"], False)
 
     def test_protection_prepare_creates_only_fixed_owned_negative_control(self):
         with tempfile.TemporaryDirectory(prefix="parent-protection-prepare-") as temporary:
@@ -202,10 +221,20 @@ class ParentGuestProbeTests(unittest.TestCase):
                 "OTEL_TRACES_EXPORTER=none\0OTEL_LOGS_EXPORTER=none\0"
                 "OTEL_METRICS_EXPORTER=none\0SENTRY_DSN=\0")
             real_read_bytes = pathlib.Path.read_bytes
+            real_read_text = pathlib.Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if str(path) == "/proc/4242/comm":
+                    return "opencode\n"
+                if str(path) == "/proc/4242/status":
+                    return f"Name:\topencode\nUid:\t{PROBES.GUEST_UID}\t{PROBES.GUEST_UID}\t{PROBES.GUEST_UID}\t{PROBES.GUEST_UID}\n"
+                return real_read_text(path, *args, **kwargs)
 
             def read_bytes(path):
                 if str(path) == "/proc/4242/environ":
                     return process_environment.encode()
+                if str(path) == "/proc/4242/cmdline":
+                    return b"/usr/local/bin/opencode\0serve\0--service\0"
                 return real_read_bytes(path)
 
             realpath = os.path.realpath
@@ -215,17 +244,27 @@ class ParentGuestProbeTests(unittest.TestCase):
                     return str(workspace)
                 return realpath(path)
 
+            real_iterdir = pathlib.Path.iterdir
+
+            def iterdir(path):
+                if str(path) == "/proc":
+                    return iter((pathlib.Path("/proc/4242"),))
+                return real_iterdir(path)
+
             with (mock.patch.object(PROBES.subprocess, "run", side_effect=fake_run),
                   mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
                                     side_effect=read_bytes),
-                  mock.patch.object(PROBES.os.path, "realpath", side_effect=fake_realpath)):
+                  mock.patch.object(pathlib.Path, "read_text", autospec=True,
+                                    side_effect=read_text),
+                  mock.patch.object(pathlib.Path, "iterdir", autospec=True,
+                                    side_effect=iterdir)):
                 result = PROBES.protection_check(workspace=workspace)
 
             for key in (
                 "project_config_ignored", "protected_update_disabled", "protected_share_disabled",
                 "update_share_positive_control_accepted", "hostile_fixture_is_expected_negative_control",
                 "share_command_absent_from_pinned_runtime", "hostile_plugin_not_executed",
-                "runtime_cwd_is_workspace", "runtime_project_config_disabled",
+                "runtime_project_config_disabled", "managed_service_process_unique",
                 "runtime_config_path_protected", "runtime_plugin_config_protected",
                 "runtime_autoupdate_disabled", "runtime_sharing_disabled", "runtime_telemetry_optout",
                 "runtime_error_reporting_off", "runtime_otel_sdk_disabled",

@@ -2500,7 +2500,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             self.assertEqual(argv, [owner.SUDO, "-n", str(owner.PROFILE_CONTROL_ENTRY)])
             process = real_popen(["/bin/sleep", "30"], **kwargs)
             children.append(process)
-            owner.fcntl.fcntl(process.stdin.fileno(), owner.fcntl.F_SETPIPE_SZ, 4096)
+            fcntl.fcntl(process.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
             return process
 
         source = SimpleNamespace(fileno=lambda: input_fd)

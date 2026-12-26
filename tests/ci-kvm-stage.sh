@@ -15,7 +15,7 @@ while (($#)); do
   esac
 done
 case "$requested_stage" in
-  prepare|boot|config-tmux|restricted-reboot-persistence|synthetic-oauth|cleanup) ;;
+  prepare|boot|config-service|restricted-reboot-persistence|synthetic-oauth|cleanup) ;;
   *) printf 'KVM_TRIAL_FAIL: --stage is required and must name a supported operation\n' >&2; exit 2 ;;
 esac
 if [[ "$requested_stage" == cleanup && ! -e "$state_dir" && ! -L "$state_dir" ]]; then
@@ -423,7 +423,7 @@ stage_start() {
   case "$1" in
     prepare) stage_report_ref=TRANSIENT_PREPARE ;;
     boot) stage_report_ref=TRANSIENT_BOOT ;;
-    config-tmux) stage_report_ref=TRANSIENT_CONFIG_TMUX ;;
+    config-service) stage_report_ref=TRANSIENT_CONFIG_SERVICE ;;
     restricted-reboot-persistence) stage_report_ref=TRANSIENT_RESTRICTED_REBOOT_PERSISTENCE ;;
     synthetic-oauth) stage_report_ref=TRANSIENT_SYNTHETIC_OAUTH ;;
     cleanup) stage_report_ref=TRANSIENT_CLEANUP ;;
@@ -762,7 +762,7 @@ if (( block_total < min_root_total_bytes || block_available < min_root_bytes || 
 fi
 export DEBIAN_FRONTEND=noninteractive
 guest_stage apt-update apt-get update || exit $?
-guest_stage apt-install apt-get install -y --no-install-recommends tmux nodejs npm ca-certificates || exit $?
+guest_stage apt-install apt-get install -y --no-install-recommends nodejs npm ca-certificates || exit $?
 guest_stage opencode-install npm install --global @opencode/cli@2.2.5 || exit $?
 guest_stage workspace-user-dirs install -d -o mester -g mester -m 0700 /home/mester/workspace || exit $?
 guest_stage opencode-user-dirs /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 || exit $?
@@ -1009,7 +1009,7 @@ stage_end boot
 exit 0
 fi
 
-if [[ "$requested_stage" == config-tmux ]]; then
+if [[ "$requested_stage" == config-service ]]; then
 guest_cloud_init_status_command="$(build_guest_cloud_init_status_command)"
 guest_asset_checks="$(python3 - <<'PY'
 import importlib.util, pathlib
@@ -1022,9 +1022,9 @@ print("test -x /usr/local/libexec/lm-ci-opencode-readiness || exit 44; "
       + module.readiness_checks(include_opencode=False))
 PY
 )"
-stage_start config-tmux 180
+stage_start config-service 180
 ssh_guest "$guest_cloud_init_status_command >/dev/null 2>&1 || exit 41; $guest_asset_checks"
-ssh_guest 'test -x /usr/local/bin/opencode && tmux -V >/dev/null'
+ssh_guest 'test -x /usr/local/bin/opencode'
 ssh_guest 'test "$(stat -c %u:%a /etc/opencode/opencode.json)" = "0:644" && grep -Fq "\"share\":\"disabled\"" /etc/opencode/opencode.json'
 # Initialize the disposable OpenCode DB with the pinned CLI before adding the
 # test-only history table; a nonempty DB without its session schema is refused.
@@ -1041,84 +1041,26 @@ run_persistence_create
 run_persistence_proof initial-creation ''
 ssh_guest 'printf unsafe-target-preserved > /tmp/lm-auth-unsafe-target && ln -s /tmp/lm-auth-unsafe-target /home/mester/.local/share/opencode/opencode.db-wal; if /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-auth >/dev/null 2>&1; then exit 1; fi; test "$(cat /tmp/lm-auth-unsafe-target)" = unsafe-target-preserved; rm /home/mester/.local/share/opencode/opencode.db-wal'
 ssh_guest '/usr/bin/python3 -I /usr/local/libexec/lm-ci-opencode-config-check --workspace /home/mester/workspace --home /home/mester --protected-config /etc/opencode/opencode.json --protected-plugin /etc/opencode/plugins/little-mester-exit-confirm --xdg-config-home /home/mester/.config' 50
-# Keep an unrelated visible session on the same tmux server so the production
-# launch regression proves that status is scoped to the OpenCode session.
-ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux new-session -d -s little-mester-opencode-unrelated /bin/sleep 300 && TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux set-option -t little-mester-opencode-unrelated status on && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux show-options -A -v -t little-mester-opencode-unrelated status)" = on'
 capture_tui_probe startup 8 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
-# shellcheck disable=SC2016
+# The managed OpenCode service owns backend state across client PTY disconnects.
+# Probe only the reported loopback endpoint and unauthenticated challenge; never
+# print or fetch the generated service password in CI diagnostics.
 ssh_guest 'set -eu
-check() {
-  check_name=$1
-  shift
-  if "$@"; then
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
-  else
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
-    exit 1
-  fi
-}
-tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
-check auth-db-mode test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600
-check auth-file-mode test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600
-check opencode-data-dir-mode test "$(stat -c %a /home/mester/.local/share/opencode)" = 700
-check legacy-service-file-absent test ! -e /etc/opencode/service.json
-check managed-session-present tmux_cmd has-session -t little-mester-opencode
-check managed-pane-live test "$(tmux_cmd display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0
-check managed-session-status-hidden test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = off
-check unrelated-session-status-visible test "$(tmux_cmd show-options -A -v -t little-mester-opencode-unrelated status)" = on
-if ! managed_pid=$(tmux_cmd display-message -p -t little-mester-opencode:0.0 "#{pane_pid}"); then
-  printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=FAIL\\n" >&2
-  exit 1
-fi
-case "$managed_pid" in
-  ""|*[!0-9]*) printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=FAIL\\n" >&2; exit 1 ;;
-  *) printf "KVM_MANAGED_ENV_ASSERT name=managed-pane-pid result=PASS\\n" ;;
-esac
-check managed-pane-process test "$(cat "/proc/$managed_pid/comm")" = opencode
-for required_env in OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100; do
-  env_name=${required_env%%=*}
-  check "managed-env-$env_name" grep -zFxq -- "$required_env" "/proc/$managed_pid/environ"
-done'
-pane_before="$(ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_id}:#{pane_pid}"')"
-ssh_guest 'set -eu
-check() {
-  check_name=$1
-  shift
-  if "$@"; then
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
-  else
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
-    exit 1
-  fi
-}
-tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
-check managed-session-status-canary-on tmux_cmd set-option -t little-mester-opencode status on
-check managed-session-status-canary-visible test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = on'
+service_status=$(/usr/local/bin/opencode service status)
+service_url=$(printf "%s\\n" "$service_status" | grep -Eo "http://127[.]0[.]0[.]1:[0-9]+" | head -n 1)
+test -n "$service_url"
+/usr/bin/python3 -c '\''import http.client,sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); c=http.client.HTTPConnection(u.hostname,u.port,timeout=3); c.request("GET","/api/info"); r=c.getresponse(); r.read(); c.close(); sys.exit(0 if r.status == 401 else 1)'\'' "$service_url"
+test "$(stat -c %a /home/mester/.config/opencode/service.json)" = 600
+test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600
+test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600'
 capture_tui_probe reattach 4 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
-pane_after="$(ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_id}:#{pane_pid}"')"
-[[ "$pane_before" == "$pane_after" ]] \
-  || fail "KVM_MANAGED_ENV_ASSERT name=reattach-pane-identity result=FAIL before=$pane_before after=$pane_after"
-ssh_guest 'set -eu
-check() {
-  check_name=$1
-  shift
-  if "$@"; then
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=PASS\\n" "$check_name"
-  else
-    printf "KVM_MANAGED_ENV_ASSERT name=%s result=FAIL\\n" "$check_name" >&2
-    exit 1
-  fi
-}
-tmux_cmd() { TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux "$@"; }
-check managed-session-status-hidden-after-reattach test "$(tmux_cmd show-options -A -v -t little-mester-opencode status)" = off
-check unrelated-session-status-visible-after-reattach test "$(tmux_cmd show-options -A -v -t little-mester-opencode-unrelated status)" = on
-check unrelated-test-session-cleanup tmux_cmd kill-session -t little-mester-opencode-unrelated'
-printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode 2.2.5, protected config, tmux TUI process and persistent workspace fixture\n'
+ssh_guest '/usr/local/bin/opencode service status | grep -Eq "http://127[.]0[.]0[.]1:[0-9]+"'
+printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode 2.2.5, protected config, native managed service and persistent workspace fixture\\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field persistence_content_sha256 --value "$persistence_content_sha256" \
   --field persistence_mount_sha256 --value "$persist_mount_sha256" \
   || fail 'could not persist guest persistence fingerprints'
-stage_end config-tmux
+stage_end config-service
 exit 0
 fi
 
@@ -1126,8 +1068,8 @@ if [[ "$requested_stage" == restricted-reboot-persistence ]]; then
 stage_start restricted-reboot-persistence 90
 
 # Reboot the same writable overlay to prove guest-disk durability without
-# copying or reinitializing the VM disk. The in-memory tmux socket is expected
-# to be recreated; the session/workspace files remain on the persistent disk.
+# copying or reinitializing the VM disk. The native service starts on the next
+# protected client launch; session/workspace files remain on the persistent disk.
 run_persistence_flush
 run_persistence_proof pre-reboot "$persist_mount_sha256"
 capture_reboot_observer_setup_status
@@ -1194,7 +1136,7 @@ done
 run_persistence_proof post-reboot "$persist_mount_sha256"
 ssh_guest 'test "$(cat /home/mester/.local/share/opencode/auth.json)" = "{\"provider\":\"synthetic-fixture\",\"marker\":\"preserve-auth-bytes\"}" && test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600 && python3 -c '\''import sqlite3; db=sqlite3.connect("/home/mester/.local/share/opencode/opencode.db"); assert db.execute("select value from session_fixture").fetchone() == ("synthetic-session-history",); db.close()'\'''
 capture_tui_probe reboot 8 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
-ssh_guest 'TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux has-session -t little-mester-opencode && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_dead}")" = 0 && test "$(TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux tmux display-message -p -t little-mester-opencode:0.0 "#{pane_current_path}")" = /home/mester/workspace'
+ssh_guest '/usr/local/bin/opencode service status | grep -Eq "http://127[.]0[.]0[.]1:[0-9]+"'
 printf 'KVM_PERSISTENCE_PASS: synthetic OpenCode DB/auth fixtures, workspace data, and TUI recreation survived disposable guest reboot\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field qemu_mode --value restricted-restart \

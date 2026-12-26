@@ -101,8 +101,8 @@ def validate_context(state: dict, args: argparse.Namespace) -> None:
         fail("absolute monotonic overall deadline is missing")
     prerequisites = {
         "boot": ("prepare",),
-        "config-tmux": ("boot",),
-        "restricted-reboot-persistence": ("config-tmux",),
+        "config-service": ("boot",),
+        "restricted-reboot-persistence": ("config-service",),
         "synthetic-oauth": ("restricted-reboot-persistence",),
     }
     for previous in prerequisites.get(getattr(args, "stage", ""), ()):

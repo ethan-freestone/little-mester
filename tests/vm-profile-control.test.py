@@ -7200,12 +7200,15 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             for row in rendered["write_files"]
         }
 
-    def test_421bb16_to_candidate_contract_is_supported_by_scoped_update(self):
-        source_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+    def test_managed_tmux_runtime_to_candidate_contracts_use_scoped_update(self):
         candidate_sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            ["git", "write-tree"], cwd=ROOT, text=True).strip()
         self.assertRegex(candidate_sha, r"^[0-9a-f]{40}$")
-        self.assertNotEqual(source_sha, candidate_sha)
+        source_shas = (
+            "930be61ec2707b6d8d29c3aaf7f639fc171c4177",
+            "421bb1655a3ddac3c8772ba8a482ab155740b9c7",
+        )
+        self.assertNotIn(candidate_sha, source_shas)
 
         def git_asset(revision: str, relative: str) -> bytes:
             return subprocess.check_output(
@@ -7250,35 +7253,38 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 result[row["path"]] = (payload, row["owner"], row["permissions"])
             return result
 
-        with tempfile.TemporaryDirectory(prefix="profile-421-candidate-contract-") as raw:
-            root = pathlib.Path(raw)
-            source_contract = render_contract(source_sha, root / "source")
-            target_contract = render_contract(candidate_sha, root / "candidate")
+        for source_sha in source_shas:
+            with self.subTest(source_runtime=source_sha), \
+                    tempfile.TemporaryDirectory(
+                        prefix=f"profile-{source_sha[:8]}-candidate-contract-") as raw:
+                root = pathlib.Path(raw)
+                source_contract = render_contract(source_sha, root / "source")
+                target_contract = render_contract(candidate_sha, root / "candidate")
 
-        self.assertEqual(set(source_contract), set(target_contract))
-        writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
-        source_out_of_scope = {path: row for path, row in source_contract.items()
-                               if path not in writable}
-        candidate_out_of_scope = {path: row for path, row in target_contract.items()
-                                  if path not in writable}
-        self.assertEqual(source_out_of_scope, candidate_out_of_scope)
-        plugin_path = "/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx"
-        self.assertEqual(source_contract[plugin_path], target_contract[plugin_path])
+                self.assertEqual(set(source_contract), set(target_contract))
+                writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
+                source_out_of_scope = {path: row for path, row in source_contract.items()
+                                       if path not in writable}
+                candidate_out_of_scope = {path: row for path, row in target_contract.items()
+                                          if path not in writable}
+                self.assertEqual(source_out_of_scope, candidate_out_of_scope)
+                plugin_path = "/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx"
+                self.assertEqual(source_contract[plugin_path], target_contract[plugin_path])
 
-        source_writable = {path: (content, mode)
-                           for path, (content, _owner, mode) in source_contract.items()
-                           if path in writable}
-        candidate_writable = {path: (content, mode)
-                              for path, (content, _owner, mode) in target_contract.items()
-                              if path in writable}
-        mapping, core = self.run_guest_asset_upgrade(
-            source_sha, candidate_sha, source_writable, candidate_writable,
-            old_contract_override=source_contract,
-            new_contract_override=target_contract)
-        self.assertEqual(mapping["runtime"]["sha"], source_sha)
-        core.atomic_write_mapping.assert_called_once()
-        updated = core.atomic_write_mapping.call_args.args[1]
-        self.assertEqual(updated["runtime"]["sha"], candidate_sha)
+                source_writable = {path: (content, mode)
+                                   for path, (content, _owner, mode) in source_contract.items()
+                                   if path in writable}
+                candidate_writable = {path: (content, mode)
+                                      for path, (content, _owner, mode) in target_contract.items()
+                                      if path in writable}
+                mapping, core = self.run_guest_asset_upgrade(
+                    source_sha, candidate_sha, source_writable, candidate_writable,
+                    old_contract_override=source_contract,
+                    new_contract_override=target_contract)
+                self.assertEqual(mapping["runtime"]["sha"], source_sha)
+                core.atomic_write_mapping.assert_called_once()
+                updated = core.atomic_write_mapping.call_args.args[1]
+                self.assertEqual(updated["runtime"]["sha"], candidate_sha)
 
     @classmethod
     def full_contract_with_payloads(
@@ -7563,7 +7569,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                             CONTROL.Refused, "managed guest asset replacement failed safely"):
                         CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
                     core.atomic_write_mapping.assert_not_called()
-                    self.assertEqual(mapping["runtime"]["sha"], new_sha)
+                    self.assertEqual(mapping["runtime"]["sha"], old_sha)
                     CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
                 else:
                     CONTROL._update_profile_runtime(profile_name, new_sha, owner_uid)
@@ -7725,7 +7731,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         self.assertEqual(mapping["runtime"]["sha"], historical_sha)
         core.atomic_write_mapping.assert_called_once()
 
-    def test_already_pinned_candidate_repairs_partially_migrated_guest_assets(self):
+    def test_supported_old_runtime_repairs_partially_migrated_guest_assets(self):
         historical_sha, historical_assets = self.native_settings_runtime_assets()
         candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
         selected = self.current_managed_guest_assets()
@@ -7734,13 +7740,15 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         # newly introduced helper has not been created yet.
         partially_migrated = dict(historical_assets)
         for path in ("/usr/local/libexec/lm-opencode",
-                     "/usr/local/libexec/lm-opencode-auth"):
+                     "/usr/local/libexec/lm-opencode-auth",
+                     "/usr/local/libexec/lm-guest-user-dirs.py",
+                     "/usr/local/libexec/lm-parent-guest-probes.py"):
             partially_migrated[path] = selected[path]
         mapping, core = self.run_guest_asset_upgrade(
-            candidate_sha, candidate_sha, selected, selected,
+            historical_sha, candidate_sha, historical_assets, selected,
             guest_disk_assets=partially_migrated, profile_name="default")
-        self.assertEqual(mapping["runtime"]["sha"], candidate_sha)
-        core.atomic_write_mapping.assert_not_called()
+        self.assertEqual(mapping["runtime"]["sha"], historical_sha)
+        core.atomic_write_mapping.assert_called_once()
 
     def test_interrupted_partial_asset_migration_retries_same_pinned_candidate(self):
         historical_sha, historical_assets = self.native_settings_runtime_assets()
@@ -7749,12 +7757,16 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         partially_migrated = dict(historical_assets)
         partially_migrated["/usr/local/libexec/lm-opencode-auth"] = selected[
             "/usr/local/libexec/lm-opencode-auth"]
+        partially_migrated["/usr/local/libexec/lm-guest-user-dirs.py"] = selected[
+            "/usr/local/libexec/lm-guest-user-dirs.py"]
+        partially_migrated["/usr/local/libexec/lm-parent-guest-probes.py"] = selected[
+            "/usr/local/libexec/lm-parent-guest-probes.py"]
         _mapping, core = self.run_guest_asset_upgrade(
-            candidate_sha, candidate_sha, selected, selected,
+            historical_sha, candidate_sha, historical_assets, selected,
             guest_disk_assets=partially_migrated,
             fail_rename_once_after=2,
             retry_same_pin_after_failure=True)
-        core.atomic_write_mapping.assert_not_called()
+        core.atomic_write_mapping.assert_called_once()
 
     def test_new_config_helper_is_created_only_when_absent_or_already_exact(self):
         historical_sha, historical_assets = self.native_settings_runtime_assets()
@@ -7771,6 +7783,19 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         _mapping, core = self.run_guest_asset_upgrade(
             historical_sha, candidate_sha, historical_assets, selected)
         core.atomic_write_mapping.assert_called_once()
+
+    def test_optional_old_guest_asset_is_not_recreated_when_declared_by_source_contract(self):
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        selected = self.current_managed_guest_assets()
+        for path in CONTROL.PROFILE_OPTIONAL_OLD_GUEST_ASSETS:
+            with self.subTest(path=path):
+                missing = dict(selected)
+                del missing[path]
+                _mapping, core = self.run_guest_asset_upgrade(
+                    old_sha, new_sha, selected, selected,
+                    guest_disk_assets=missing, expect_failure=True)
+                core.atomic_write_mapping.assert_not_called()
 
     def test_new_helper_symlink_hardlink_directory_and_wrong_mode_refuse(self):
         candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"

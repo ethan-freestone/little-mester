@@ -160,9 +160,9 @@ jobs:
       - name: Provision transient cloud-init guest and prove SSH readiness
         timeout-minutes: 18
         run: bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"
-      - name: Verify protected OpenCode config, TUI, and tmux
+      - name: Verify protected OpenCode config, TUI, and native service
         timeout-minutes: 5
-        run: bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"
+        run: bash tests/ci-kvm-stage.sh --stage config-service --run-dir "$LM_CI_STATE_DIR"
       - name: Verify restricted reboot and persistence
         timeout-minutes: 5
         run: bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"

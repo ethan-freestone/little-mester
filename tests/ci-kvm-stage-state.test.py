@@ -68,7 +68,7 @@ class StateTests(unittest.TestCase):
             (work / name).write_text("private fixture", encoding="utf-8")
             (work / name).chmod(0o600)
         STATE.write_state(self.run_dir, state)
-        self.args.stage = "config-tmux"
+        self.args.stage = "config-service"
         state["stage_results"] = {"prepare": {"status": 0}, "boot": {"status": 0}}
         STATE.write_state(self.run_dir, state)
         STATE.validate_context(STATE.read_state(self.run_dir), self.args)
@@ -107,9 +107,9 @@ class StateTests(unittest.TestCase):
         STATE.init(self.args)
         state = STATE.read_state(self.run_dir)
         self.args.stage = "restricted-reboot-persistence"
-        with self.assertRaisesRegex(STATE.StateError, "prerequisite config-tmux"):
+        with self.assertRaisesRegex(STATE.StateError, "prerequisite config-service"):
             STATE.validate_context(state, self.args)
-        state["stage_results"] = {"config-tmux": {"status": 0}}
+        state["stage_results"] = {"config-service": {"status": 0}}
         STATE.validate_context(state, self.args)
 
         self.args.stage = "synthetic-oauth"

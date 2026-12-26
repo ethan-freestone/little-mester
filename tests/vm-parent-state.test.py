@@ -70,8 +70,6 @@ class ParentStateTests(unittest.TestCase):
             parent_state.parent_models_probe_command("openai/gpt-test")))
         self.assertTrue(parent_state._allowed_term_probe(
             parent_state.parent_term_probe_command("xterm-256color")))
-        self.assertTrue(parent_state._allowed_tui_key(
-            parent_state.parent_tui_key_command("escape")))
 
     def test_lab_vm_has_a_distinct_factory_reset_dispatch(self):
         source = (ROOT / "lab-vm").read_text(encoding="utf-8")

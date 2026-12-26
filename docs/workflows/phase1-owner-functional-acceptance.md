@@ -11,7 +11,8 @@ and do not improvise recovery.
 ## Already covered by automated evidence
 
 The hosted run establishes disposable real-KVM boot, strict SSH, protected
-OpenCode configuration and startup, tmux attach/reattach, synthetic workspace
+OpenCode configuration and startup, native-service client reconnect,
+synthetic workspace
 and OpenCode-state persistence across reboot, a **sampled** restricted-egress
 check, and synthetic OAuth outcomes through the real bridge. These checks do
 not establish owner-parent behavior, real provider access, or real credentials.
@@ -27,9 +28,10 @@ reserved for acceptance:
    [`parent-lifecycle-acceptance.md`](../parent-lifecycle-acceptance.md). Confirm
    the intended VM and original disk; do not proceed on an identity mismatch.
 2. **Workspace and TUI (#54/#55):** verify the initial workspace and working
-   directory are the intended project root. Attach, disconnect, and reattach
-   tmux; make a harmless edit in a disposable test file and verify it in the
-   same workspace. Exercise the exit-confirmation keys and cancellation/confirm
+    directory are the intended project root. Attach, disconnect the SSH TUI
+    client, and reconnect with `opencode --continue`; make a harmless edit in a
+    disposable test file and verify it in the same workspace. Exercise the
+    exit-confirmation keys and cancellation/confirm
    paths; verify ordinary shell commands execute and output returns.
 3. **Real authentication and model (#55):** use the normal protected OpenCode
    TUI/browser flow with the owner's approved account. Confirm successful

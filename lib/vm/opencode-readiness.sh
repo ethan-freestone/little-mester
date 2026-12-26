@@ -74,7 +74,7 @@ fi
 # the separate synthetic credential-store integration below.
 if run_version "$diagnostic_dir/protected.out" "$diagnostic_dir/protected.err" \
     /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin \
-    TERM=xterm-256color LANG=C.UTF-8 TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux \
+    TERM=xterm-256color LANG=C.UTF-8 \
     XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/etc \
     OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 \
     HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 \
