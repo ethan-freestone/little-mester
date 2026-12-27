@@ -12,6 +12,7 @@ import sys
 CONFIG_PATH = pathlib.Path("/home/mester/.config/opencode/cli.json")
 EXIT_PLUGIN = "/etc/opencode/plugins/little-mester-exit-confirm"
 METRICS_PLUGIN = "/etc/opencode/plugins/little-mester-host-metrics-tui"
+LOGO_PLUGIN = "/etc/opencode/plugins/little-mester-logo"
 
 
 def build_cli_config(*, user_config: pathlib.Path = CONFIG_PATH, host_metrics: bool = False) -> dict:
@@ -39,7 +40,7 @@ def build_cli_config(*, user_config: pathlib.Path = CONFIG_PATH, host_metrics: b
         keybinds["terminal.suspend"] = "none"
 
     config = {
-        "plugins": [EXIT_PLUGIN, *([METRICS_PLUGIN] if host_metrics else [])],
+        "plugins": [EXIT_PLUGIN, LOGO_PLUGIN, *([METRICS_PLUGIN] if host_metrics else [])],
         "keybinds": keybinds,
     }
     # Leave mouse unset so OpenCode's native default keeps mouse-driven TUI

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import pathlib
 import stat
@@ -28,6 +29,17 @@ exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin TERM=${
 """
 DEFAULT_WORKSPACE = "/home/mester/workspace"
 SYSTEM_WORKSPACE = "/workspace"
+
+_VERSION_PATH = pathlib.Path(__file__).with_name("opencode-version.py")
+_VERSION_SPEC = importlib.util.spec_from_file_location(
+    "parent_contract_opencode_version", _VERSION_PATH)
+if _VERSION_SPEC is None or _VERSION_SPEC.loader is None:
+    raise RuntimeError("supported OpenCode version policy is unavailable")
+_VERSION_POLICY = importlib.util.module_from_spec(_VERSION_SPEC)
+_VERSION_SPEC.loader.exec_module(_VERSION_POLICY)
+SUPPORTED_OPENCODE_VERSION = _VERSION_POLICY.SUPPORTED_VERSION
+EXPECTED_OPENCODE_EXECUTABLE_OUTPUT = _VERSION_POLICY.EXPECTED_EXECUTABLE_OUTPUT
+OPENCODE_PACKAGE_SPEC = _VERSION_POLICY.PACKAGE_SPEC
 
 
 def assets_for_workspace(workspace_path: str = DEFAULT_WORKSPACE) -> dict:
@@ -109,6 +121,7 @@ exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin TERM=xterm-256color L
 
 
 ASSETS = {
+    "/usr/local/libexec/opencode-version.py": (_VERSION_PATH.read_bytes(), "0644"),
     "/usr/local/bin/lm-opencode": (TUI_LAUNCHER, "0755"),
     "/usr/local/libexec/lm-opencode": (OPENCODE_RUNNER, "0755"),
     "/usr/local/libexec/lm-opencode-auth": (AUTH_LAUNCHER, "0755"),
@@ -128,6 +141,9 @@ PLUGIN_ROOT = (_SOURCE_PLUGIN_ROOT if _SOURCE_PLUGIN_ROOT.is_dir()
 _SOURCE_METRICS_PLUGIN_ROOT = INSTALL_ROOT / "agent/opencode/plugins/host-metrics-tui"
 METRICS_PLUGIN_ROOT = (_SOURCE_METRICS_PLUGIN_ROOT if _SOURCE_METRICS_PLUGIN_ROOT.is_dir()
                        else pathlib.Path(__file__).with_name("host-metrics-tui"))
+_SOURCE_LOGO_PLUGIN_ROOT = INSTALL_ROOT / "agent/opencode/plugins/little-mester-logo"
+LOGO_PLUGIN_ROOT = (_SOURCE_LOGO_PLUGIN_ROOT if _SOURCE_LOGO_PLUGIN_ROOT.is_dir()
+                    else pathlib.Path(__file__).with_name("little-mester-logo"))
 PROTECTED_PLUGIN_ASSETS = {
     f"/etc/opencode/plugins/little-mester-exit-confirm/{name}":
         (PLUGIN_ROOT / name).read_bytes()
@@ -139,13 +155,18 @@ METRICS_PLUGIN_ASSETS = {
     for name in ("package.json", "tui.tsx", "metrics-endpoint.js", "metrics-endpoint.d.ts",
                  "metrics-state.js", "metrics-state.d.ts")
 }
+LOGO_PLUGIN_ASSETS = {
+    f"/etc/opencode/plugins/little-mester-logo/{name}":
+        (LOGO_PLUGIN_ROOT / name).read_bytes()
+    for name in ("package.json", "tui.tsx")
+}
 ASSET_SHA256 = {
     path: hashlib.sha256(content).hexdigest()
     for path, (content, _) in ASSETS.items()
 }
 ASSET_SHA256.update({
     path: hashlib.sha256(content).hexdigest()
-    for path, content in PROTECTED_PLUGIN_ASSETS.items()
+    for path, content in {**PROTECTED_PLUGIN_ASSETS, **LOGO_PLUGIN_ASSETS}.items()
 })
 
 
@@ -156,7 +177,7 @@ def readiness_checks(*, include_opencode: bool = True,
         checks.extend([
             "if [ ! -x /usr/local/bin/opencode ]; then printf '%s\\n' 'KVM_M2_READINESS_FAIL check=opencode-executable path=/usr/local/bin/opencode'; exit 44; fi",
             "opencode_version=$(/usr/local/bin/opencode --version 2>/dev/null) || { printf '%s\\n' 'KVM_M2_READINESS_FAIL check=opencode-version-command'; exit 44; }",
-            "if [ \"$opencode_version\" != 'opencode v2.2.5' ]; then printf '%s\\n' 'KVM_M2_READINESS_FAIL check=opencode-version expected=opencode-v2.2.5'; exit 44; fi",
+            f"if [ \"$opencode_version\" != '{EXPECTED_OPENCODE_EXECUTABLE_OUTPUT}' ]; then printf '%s\\n' 'KVM_M2_READINESS_FAIL check=opencode-version expected=opencode-v{SUPPORTED_OPENCODE_VERSION}'; exit 44; fi",
         ])
     workspace_assets = assets_for_workspace(workspace_path)
     digests = {path: hashlib.sha256(content).hexdigest()
@@ -164,7 +185,8 @@ def readiness_checks(*, include_opencode: bool = True,
     digests.update({path: digest for path, digest in ASSET_SHA256.items()
                     if path != "/usr/local/bin/lm-opencode"})
     digests.update({path: hashlib.sha256(content).hexdigest()
-                    for path, content in PROTECTED_PLUGIN_ASSETS.items()})
+                    for path, content in {**PROTECTED_PLUGIN_ASSETS,
+                                          **LOGO_PLUGIN_ASSETS}.items()})
     if workspace_path == SYSTEM_WORKSPACE:
         digests.update({path: hashlib.sha256(content).hexdigest()
                         for path, content in METRICS_PLUGIN_ASSETS.items()})
@@ -209,6 +231,8 @@ def add_protected_session(data: dict, *, host_private: str, host_public: str,
     plugin_destinations = [
         ("package.json", "/etc/opencode/plugins/little-mester-exit-confirm/package.json"),
         ("tui.tsx", "/etc/opencode/plugins/little-mester-exit-confirm/tui.tsx"),
+        ("package.json", "/etc/opencode/plugins/little-mester-logo/package.json"),
+        ("tui.tsx", "/etc/opencode/plugins/little-mester-logo/tui.tsx"),
     ]
     if workspace_path == SYSTEM_WORKSPACE:
         plugin_destinations.extend((
@@ -220,7 +244,9 @@ def add_protected_session(data: dict, *, host_private: str, host_public: str,
             ("metrics-state.d.ts", "/etc/opencode/plugins/little-mester-host-metrics-tui/metrics-state.d.ts"),
         ))
     for name, destination in plugin_destinations:
-        source_root = (METRICS_PLUGIN_ROOT if "host-metrics-tui" in destination else PLUGIN_ROOT)
+        source_root = (METRICS_PLUGIN_ROOT if "host-metrics-tui" in destination
+                       else LOGO_PLUGIN_ROOT if "little-mester-logo" in destination
+                       else PLUGIN_ROOT)
         source = source_root / name
         payload = source.read_bytes()
         info = source.lstat()

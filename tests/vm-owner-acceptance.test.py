@@ -1357,7 +1357,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
             "update_share_positive_control_accepted": True,
             "hostile_fixture_is_expected_negative_control": True,
             "share_command_absent_from_pinned_runtime": True,
-            "runtime_is_pinned_v225": True,
+            "runtime_opencode_version_supported": True,
             "runtime_autoupdate_disabled": True,
             "runtime_sharing_disabled": True,
             "runtime_telemetry_optout": True,
@@ -1398,13 +1398,14 @@ class OwnerAcceptanceTests(unittest.TestCase):
         }
         inventory.update({
             "/usr/local/bin/opencode": {
-                "type": "symlink", "target": "../lib/node_modules/@opencode/cli/bin/opencode",
+                "type": "symlink", "target": "../lib/node_modules/@opencode/cli/bin/opencode.exe",
                 "uid": 0, "gid": 0, "mode": "0777",
             },
             "/usr/local/lib/node_modules/@opencode/cli/package.json": {
-                "type": "file", "uid": 0, "gid": 0, "mode": "0644", "version": "2.2.5",
+                "type": "file", "uid": 0, "gid": 0, "mode": "0644",
+                "version": acceptance.OPENCODE_VERSION_POLICY.SUPPORTED_VERSION,
             },
-            "/usr/local/lib/node_modules/@opencode/cli/bin/opencode": {
+            "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe": {
                 "type": "file", "uid": 0, "gid": 0, "mode": "0755", "sha256": "1" * 64,
             },
         })
@@ -1761,16 +1762,27 @@ class OwnerAcceptanceTests(unittest.TestCase):
 
     def test_existing_runtime_update_routes_proof_through_fixed_helper(self):
         pinned, target_sha = "a" * 40, "b" * 40
-        with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=pinned),
-              mock.patch.object(acceptance, "install_candidate") as install,
-              mock.patch.object(acceptance, "verify_install") as verify,
-              mock.patch.object(acceptance.subprocess, "run", return_value=(
-                  subprocess.CompletedProcess([], 0, b"", b"")))):
-            self.assertEqual(acceptance.owner_profile(
-                "update", "ci-profile", repository=ROOT, sha=target_sha,
-                sha_explicit=True), 0)
+        with tempfile.TemporaryDirectory(prefix="profile-artifact-test-") as temporary:
+            artifact = pathlib.Path(temporary) / "artifact.tgz"
+            artifact.write_bytes(b"verified stream")
+            with (mock.patch.object(acceptance, "_installed_profile_pin", return_value=pinned),
+                  mock.patch.object(acceptance, "install_candidate",
+                                    return_value=pathlib.Path(temporary)) as install,
+                  mock.patch.object(acceptance, "verify_install") as verify,
+                  mock.patch.object(acceptance, "download_managed_component_artifacts",
+                                    return_value=([artifact], pathlib.Path(temporary))),
+                  mock.patch.object(acceptance, "send_profile_update_stream",
+                                    return_value=0) as stream,
+                  mock.patch.object(acceptance, "cleanup_managed_component_artifacts")):
+                self.assertEqual(acceptance.owner_profile(
+                    "update", "ci-profile", repository=ROOT, sha=target_sha,
+                    sha_explicit=True), 0)
         install.assert_called_once_with(ROOT, target_sha)
         verify.assert_not_called()
+        stream.assert_called_once()
+        payload = json.loads(stream.call_args.args[0])
+        self.assertEqual(payload["operation"], "update")
+        self.assertEqual(payload["artifact_sizes"], [len(b"verified stream")])
 
     def test_profile_install_refuses_custom_runtime_prefix(self):
         sha = "d" * 40
@@ -2065,7 +2077,7 @@ class OwnerAcceptanceTests(unittest.TestCase):
                 "protected_share_disabled", "runtime_config_sharing_disabled",
                 "update_share_positive_control_accepted",
                 "hostile_fixture_is_expected_negative_control",
-                "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
+                "share_command_absent_from_pinned_runtime", "runtime_opencode_version_supported",
                 "hostile_plugin_not_executed", "managed_service_process_unique",
                 "runtime_project_config_disabled", "runtime_config_path_protected",
                 "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
@@ -2128,7 +2140,9 @@ class OwnerAcceptanceTests(unittest.TestCase):
                     (acceptance, "verify_install", {"return_value": pathlib.Path("/protected/install")}),
                     (acceptance, "installed_preflight", {}),
                     (acceptance, "inspect_live_parent", {"return_value": {
-                        "m2_contract_compatible": True, "guest_opencode_version": "opencode v2.2.5",
+                        "m2_contract_compatible": True,
+                        "guest_opencode_version":
+                            acceptance.OPENCODE_VERSION_POLICY.EXPECTED_EXECUTABLE_OUTPUT,
                         "guest_assets": {"protected": "verified"}}}),
                     (acceptance, "_parent_json", {"side_effect": parent_json}),
                     (acceptance, "_parent_ok", {"side_effect": lambda _root, *args, **_kwargs: (

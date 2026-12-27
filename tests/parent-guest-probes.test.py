@@ -28,6 +28,25 @@ SPEC.loader.exec_module(PROBES)
 
 
 class ParentGuestProbeTests(unittest.TestCase):
+    def test_guest_inventory_includes_runtime_policy_logo_and_managed_package_layout(self):
+        inspected = []
+
+        def missing(path):
+            inspected.append(path)
+            raise FileNotFoundError(path)
+
+        with mock.patch.object(PROBES.os, "lstat", side_effect=missing):
+            PROBES.inspect_guest()
+        required = {
+            "/usr/local/libexec/opencode-version.py",
+            "/etc/opencode/plugins/little-mester-logo/package.json",
+            "/etc/opencode/plugins/little-mester-logo/tui.tsx",
+            "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe",
+            "/usr/local/lib/node_modules/@opencode/cli-linux-x64/bin/opencode",
+            "/usr/local/lib/node_modules/@opencode/cli-linux-x64-baseline/bin/opencode",
+        }
+        self.assertTrue(required.issubset(set(inspected)))
+
     def test_model_probe_reports_presence_without_echoing_model_identifier(self):
         result = subprocess.CompletedProcess(
             ["opencode"], 0, b"openai/gpt-test\nopenai/other\n", b"")
@@ -206,13 +225,17 @@ class ParentGuestProbeTests(unittest.TestCase):
                     return subprocess.CompletedProcess(
                         argv, 0, b"SUBCOMMANDS\n  auth      Authentication\n  session   Session\n", b"")
                 if argv[1:] == ["--version"]:
-                    return subprocess.CompletedProcess(argv, 0, b"opencode v2.2.5\n", b"")
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        f"{PROBES.OPENCODE_VERSION_POLICY.EXPECTED_EXECUTABLE_OUTPUT}\n".encode(),
+                        b"")
                 self.fail(f"unexpected protected configuration probe: {argv}")
 
             process_environment = (
                 "OPENCODE_DISABLE_PROJECT_CONFIG=1\0OPENCODE_CONFIG=/etc/opencode/opencode.json\0"
                 "OPENCODE_CLI_CONFIG_CONTENT=" + json.dumps({
-                    "plugins": ["/etc/opencode/plugins/little-mester-exit-confirm"],
+                    "plugins": ["/etc/opencode/plugins/little-mester-exit-confirm",
+                                "/etc/opencode/plugins/little-mester-logo"],
                     "keybinds": {"app.exit": "none", "prompt.clear": "none"},
                 }, separators=(",", ":")) + "\0"
                 "OPENCODE_DISABLE_AUTOUPDATE=1\0OPENCODE_DISABLE_SHARE=1\0"
@@ -269,7 +292,7 @@ class ParentGuestProbeTests(unittest.TestCase):
                 "runtime_autoupdate_disabled", "runtime_sharing_disabled", "runtime_telemetry_optout",
                 "runtime_error_reporting_off", "runtime_otel_sdk_disabled",
                 "runtime_otel_exporters_disabled", "runtime_otlp_exporter_absent",
-                "runtime_is_pinned_v225",
+                "runtime_opencode_version_supported",
             ):
                 self.assertTrue(result[key], key)
             self.assertFalse(result["hostile_fixture_cleaned_after_probe"])

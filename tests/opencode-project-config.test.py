@@ -41,7 +41,7 @@ class ProjectConfigIsolationTests(unittest.TestCase):
         if cls.binary is None:
             raise unittest.SkipTest("pinned OpenCode test binary is unavailable")
         cls.expected_version = os.environ.get(
-            "LM_OPENCODE_TEST_EXPECTED_VERSION", "2.2.5")
+            "LM_OPENCODE_TEST_EXPECTED_VERSION", "2.6.7")
         version = subprocess.run([cls.binary, "--version"], check=False,
                                  capture_output=True, text=True, timeout=5,
                                  env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})

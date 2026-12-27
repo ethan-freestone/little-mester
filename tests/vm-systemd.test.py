@@ -3700,6 +3700,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("/usr/local/bin/lm-opencode", files)
         self.assertIn("/usr/local/libexec/lm-opencode-auth", files)
         self.assertIn("/usr/local/libexec/lm-guest-user-dirs.py", files)
+        self.assertIn("/usr/local/libexec/opencode-version.py", files)
+        self.assertIn("/etc/opencode/plugins/little-mester-logo/tui.tsx", files)
         cloud_init_status = files[bootstrap.CLOUD_INIT_STATUS_HELPER]
         self.assertEqual(cloud_init_status["owner"], "root:root")
         self.assertEqual(cloud_init_status["permissions"], "0644")
@@ -3720,7 +3722,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         self.assertIn("dockerd-rootless-setuptool.sh install", provision)
         self.assertIn("prepare 1000", provision)
         self.assertIn("prepare 1000", provision)
-        self.assertIn("@opencode/cli@2.2.5", provision)
+        self.assertIn(bootstrap._opencode_version_policy().PACKAGE_SPEC, provision)
         self.assertIn(
             "apt-get install -y ca-certificates coreutils coreutils-from-uutils curl uidmap",
             provision)
@@ -3811,7 +3813,7 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         for provision in (smoke_script, system_script):
             with self.subTest(provision="shared npm install"):
                 self.assertLess(
-                    provision.index("npm install --global @opencode/cli@2.2.5"),
+                    provision.index(f"npm install --global {bootstrap._opencode_version_policy().PACKAGE_SPEC}"),
                     provision.index(package_json_normalization))
         self.assertIn("guest-bootstrap.py\" smoke-cloud-init", (ROOT / "lib/vm/cloud-init.sh").read_text())
         self.assertIn("apt-get install -y docker-ce docker-ce-cli containerd.io", smoke_script)
@@ -3860,7 +3862,9 @@ class ProfileGuestExecCliTests(unittest.TestCase):
     def test_opencode_package_json_normalization_sets_0644_idempotently(self):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vm-opencode-package-") as temporary:
             target = pathlib.Path(temporary) / "package.json"
-            target.write_text('{"version":"2.2.5"}\n', encoding="utf-8")
+            target.write_text(
+                json.dumps({"version": bootstrap._opencode_version_policy().SUPPORTED_VERSION}) + "\n",
+                encoding="utf-8")
             target.chmod(0o755)
             inspected = [
                 mock.Mock(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0),
@@ -3879,7 +3883,9 @@ class ProfileGuestExecCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="vm-opencode-package-") as temporary:
             root = pathlib.Path(temporary)
             target = root / "package.json"
-            target.write_text('{"version":"2.2.5"}\n', encoding="utf-8")
+            target.write_text(
+                json.dumps({"version": bootstrap._opencode_version_policy().SUPPORTED_VERSION}) + "\n",
+                encoding="utf-8")
             target.chmod(0o755)
 
             symlink = root / "package-link.json"
@@ -4096,6 +4102,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             plugin_dir.mkdir(parents=True)
             metrics_plugin_dir = installed / "host-metrics-tui"
             metrics_plugin_dir.mkdir()
+            logo_plugin_dir = installed / "little-mester-logo"
+            logo_plugin_dir.mkdir()
             shutil.copyfile(ROOT / "lib/vm/guest-user-dirs.py", installed / "guest-user-dirs.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
             shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
@@ -4104,6 +4112,8 @@ class ProfileGuestExecCliTests(unittest.TestCase):
                             installed / "parent-guest-probes.py")
             shutil.copyfile(ROOT / "lib/vm/parent-session-contract.py",
                             installed / "parent-session-contract.py")
+            shutil.copyfile(ROOT / "lib/vm/opencode-version.py",
+                            installed / "opencode-version.py")
             shutil.copyfile(ROOT / "lib/vm/opencode-cli-config.py",
                             installed / "opencode-cli-config.py")
             source_plugins = ROOT / "agent/opencode/plugins/little-mester-exit-confirm"
@@ -4116,9 +4126,14 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             shutil.copyfile(source_metrics_plugin / "metrics-endpoint.d.ts", metrics_plugin_dir / "metrics-endpoint.d.ts")
             shutil.copyfile(source_metrics_plugin / "metrics-state.js", metrics_plugin_dir / "metrics-state.js")
             shutil.copyfile(source_metrics_plugin / "metrics-state.d.ts", metrics_plugin_dir / "metrics-state.d.ts")
+            source_logo_plugin = ROOT / "agent/opencode/plugins/little-mester-logo"
+            shutil.copyfile(source_logo_plugin / "package.json", logo_plugin_dir / "package.json")
+            shutil.copyfile(source_logo_plugin / "tui.tsx", logo_plugin_dir / "tui.tsx")
             (plugin_dir / "package.json").chmod(0o644)
             (plugin_dir / "tui.tsx").chmod(0o644)
             for asset in metrics_plugin_dir.iterdir():
+                asset.chmod(0o644)
+            for asset in logo_plugin_dir.iterdir():
                 asset.chmod(0o644)
             installed_contract = load("installed_parent_session_contract",
                                       installed / "parent-session-contract.py")

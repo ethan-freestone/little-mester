@@ -645,8 +645,12 @@ LM_CI_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" \
 LM_CI_PUBLIC_KEY="$(<"$key.pub")" \
 LM_CI_NETWORK_CONFIG="$tmp/network-config" \
 python3 - <<'PY' >"$tmp/user-data"
-import base64, importlib.util, json, os, pathlib
+import base64, importlib.util, json, os, pathlib, runpy
 root = pathlib.Path(os.environ["LM_CI_REPO"])
+version_policy = runpy.run_path(str(root / "lib/vm/opencode-version.py"))
+package_spec = version_policy["PACKAGE_SPEC"]
+expected_output = version_policy["EXPECTED_EXECUTABLE_OUTPUT"]
+version = version_policy["SUPPORTED_VERSION"]
 spec = importlib.util.spec_from_file_location("session_contract", root / "lib/vm/parent-session-contract.py")
 contract = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(contract)
@@ -656,9 +660,12 @@ files.extend({"path": path, "owner": "root:root", "permissions": mode, "encoding
                "content": base64.b64encode(content).decode("ascii")}
               for path, (content, mode) in contract.ASSETS.items())
 opencode_readiness = root / "lib/vm/opencode-readiness.sh"
+readiness_content = opencode_readiness.read_text(encoding="utf-8")
+readiness_content = readiness_content.replace("@EXPECTED_OPENCODE_EXECUTABLE_OUTPUT@", expected_output)
+readiness_content = readiness_content.replace("@SUPPORTED_OPENCODE_VERSION@", version)
 files.append({"path": "/usr/local/libexec/lm-ci-opencode-readiness", "owner": "root:root",
               "permissions": "0755", "encoding": "b64",
-              "content": base64.b64encode(opencode_readiness.read_bytes()).decode("ascii")})
+              "content": base64.b64encode(readiness_content.encode("utf-8")).decode("ascii")})
 reboot_sample = root / "tests/ci-kvm-reboot-network-sample.sh"
 reboot_sample_unit = root / "tests/ci-kvm-reboot-network-sample.service"
 files.extend((
@@ -763,7 +770,7 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 guest_stage apt-update apt-get update || exit $?
 guest_stage apt-install apt-get install -y --no-install-recommends nodejs npm ca-certificates || exit $?
-guest_stage opencode-install npm install --global @opencode/cli@2.2.5 || exit $?
+guest_stage opencode-install npm install --global @OPENCODE_PACKAGE_SPEC@ || exit $?
 guest_stage workspace-user-dirs install -d -o mester -g mester -m 0700 /home/mester/workspace || exit $?
 guest_stage opencode-user-dirs /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 || exit $?
 # cloud-init's ssh module generates keys in its init stage, before runcmd.
@@ -806,6 +813,8 @@ printf 'KVM_GUEST_REBOOT_OBSERVER_SETUP status=%s\n' "$reboot_observer_setup_sta
 printf ready > /var/tmp/lm-kvm-trial-ready
 printf 'KVM_GUEST_PROVISION_DONE exit=0\n'
 '''
+install_command = install_command.replace("@OPENCODE_PACKAGE_SPEC@", package_spec)
+install_command = install_command.replace("@SUPPORTED_OPENCODE_VERSION@", version)
 network = {
     # QEMU's restricted restart intentionally has no external egress. Keep the
     # test NIC on IPv4 DHCP and do not wait for DHCPv6/router advertisements;
@@ -1055,7 +1064,7 @@ test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600
 test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600'
 capture_tui_probe reattach 4 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 ssh_guest '/usr/local/bin/opencode service status | grep -Eq "http://127[.]0[.]0[.]1:[0-9]+"'
-printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode 2.2.5, protected config, native managed service and persistent workspace fixture\\n'
+printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode @SUPPORTED_OPENCODE_VERSION@, protected config, native managed service and persistent workspace fixture\\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field persistence_content_sha256 --value "$persistence_content_sha256" \
   --field persistence_mount_sha256 --value "$persist_mount_sha256" \

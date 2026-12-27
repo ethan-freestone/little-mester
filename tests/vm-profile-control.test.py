@@ -51,6 +51,10 @@ def load(name: str, path: pathlib.Path):
     return module
 
 
+OPENCODE_VERSION_POLICY = load(
+    "test_profile_opencode_version", ROOT / "lib/vm/opencode-version.py")
+
+
 HISTORICAL_SOURCES = load(
     "test_historical_source_fixtures", ROOT / "tests/historical-source-fixtures.py")
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
@@ -7311,10 +7315,14 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                         prefix=f"profile-{source_sha[:8]}-candidate-contract-") as raw:
                 root = pathlib.Path(raw)
                 source_contract = render_contract(source_sha, root / "source")
-                target_contract = render_contract(candidate_sha, root / "candidate")
+                # The candidate is this worktree, not the branch tip used by the
+                # immutable historical fixtures above.
+                target_contract = self.current_full_guest_contract()
 
-                self.assertEqual(set(source_contract), set(target_contract))
                 writable = set(CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS)
+                self.assertLessEqual(set(source_contract) - writable,
+                                     set(target_contract) - writable)
+                self.assertLessEqual(set(target_contract) - set(source_contract), writable)
                 source_out_of_scope = {path: row for path, row in source_contract.items()
                                        if path not in writable}
                 candidate_out_of_scope = {path: row for path, row in target_contract.items()
@@ -7365,6 +7373,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                                  old_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
                                  new_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
                                  guest_disk_contract_override: dict[str, tuple[bytes, str, str]] | None = None,
+                                 opencode_package_version: str | None = None,
                                  expected_refusal: str | None = None,
                                 expect_failure: bool = False
                                 ) -> tuple[dict, object]:
@@ -7391,6 +7400,15 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 target = guest_root / path.lstrip("/")
                 target.write_bytes(content)
                 target.chmod(int(mode, 8))
+            package_version = (OPENCODE_VERSION_POLICY.SUPPORTED_VERSION
+                               if opencode_package_version is None
+                               else opencode_package_version)
+            package_path = guest_root / "usr/local/lib/node_modules/@opencode/cli/package.json"
+            package_path.parent.mkdir(parents=True, exist_ok=True)
+            package_path.write_text(json.dumps({
+                "name": "@opencode/cli", "version": package_version,
+            }), encoding="utf-8")
+            package_path.chmod(0o644)
             for directory in guest_root.rglob("*"):
                 if directory.is_dir():
                     directory.chmod(0o755)
@@ -7530,6 +7548,9 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
                 def exists(self, path):
                     return os.path.lexists(self._path(path))
+
+                def mkdir(self, path):
+                    self._path(path).mkdir(mode=0o755)
 
                 def rm(self, path):
                     self._path(path).unlink()
@@ -7740,7 +7761,10 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         self.assertEqual(updated["runtime"]["sha"], new_sha)
         self.assertEqual(updated["runtime"]["manifest_sha256"], new_manifest)
         guest_update.assert_called_once_with(
-            mock.ANY, mapping, old_manifest, new_sha, new_manifest)
+            mock.ANY, mapping, old_manifest, new_sha, new_manifest,
+            source_runtime_sha=old_sha, component_target=None,
+            component_files=None, source_component_version=None,
+            before_mutation=None)
 
     def test_compatible_update_syncs_launchers_before_atomic_runtime_pin(self):
         owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
@@ -7771,7 +7795,136 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             expected_existing=(info.st_dev, info.st_ino))
         self.assertEqual(mapping, original)
         guest_update.assert_called_once_with(
-            mock.ANY, original, old_manifest, new_sha, new_manifest)
+            mock.ANY, original, old_manifest, new_sha, new_manifest,
+            source_runtime_sha=old_sha, component_target=None,
+            component_files=None, source_component_version=None,
+            before_mutation=None)
+
+    def test_managed_component_gate_precedes_disk_mutation_and_pin_publishes_last(self):
+        owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
+        inventory_tests = RuntimeInventoryTests(
+            "test_runtime_manifest_walks_exact_tree_and_binds_api_compatibility")
+        old_manifest, new_manifest = "c" * 64, "f" * 64
+        instance = SimpleNamespace(vm_state="/unused", name="dev")
+        target_component = {
+            "version": "2.6.7", "artifacts": [
+                {"integrity": "sha512-" + "A" * 86 + "=="}],
+        }
+        events = []
+
+        def guest_update(_instance, _mapping, _old_manifest, _sha, _new_manifest, **kwargs):
+            kwargs["before_mutation"]("2.2.5", info)
+            events.append("guest-mutation")
+
+        def write_gate(_instance, _record):
+            events.append("startup-gate")
+
+        def publish_pin(*_args, **_kwargs):
+            events.append("runtime-pin")
+
+        core.atomic_write_mapping.side_effect = publish_pin
+        with tempfile.TemporaryDirectory(prefix="managed-update-transaction-") as temporary:
+            mapping_root = pathlib.Path(temporary)
+            profile_path = mapping_root / "dev" / "profile.json"
+            profile_path.parent.mkdir(mode=0o700)
+            profile_path.write_text("{}", encoding="ascii")
+            profile_path.chmod(0o600)
+            real_lstat = os.lstat
+
+            def profile_lstat(path, *args, **kwargs):
+                return info if pathlib.Path(path) == profile_path else real_lstat(
+                    path, *args, **kwargs)
+
+            with (
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_load_profile", return_value=(core, mapping, instance)),
+                mock.patch.object(CONTROL, "_runtime_manifest",
+                                  side_effect=[old_manifest, new_manifest]),
+                mock.patch.object(CONTROL, "_read_profile_update_pending", return_value=None),
+                mock.patch.object(CONTROL, "_runtime_guest_launcher_assets", return_value={}),
+                mock.patch.object(CONTROL, "_runtime_guest_launcher_payloads",
+                                  return_value={"/usr/local/libexec/opencode-version.py":
+                                                (b"verified-contract", "0644")}),
+                mock.patch.object(CONTROL, "_managed_component_contract_from_version_asset",
+                                  return_value=target_component),
+                mock.patch.object(CONTROL, "_inspect_managed_component_artifacts",
+                                  return_value={"verified": True}),
+                mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                mock.patch.object(CONTROL, "_profile_guest_launcher_update",
+                                  side_effect=guest_update),
+                mock.patch.object(CONTROL, "_write_profile_update_pending",
+                                  side_effect=write_gate),
+                mock.patch.object(CONTROL, "_clear_profile_update_pending",
+                                  side_effect=lambda *_args: events.append("clear-gate")),
+                mock.patch.object(CONTROL, "MAPPING_ROOT", mapping_root),
+                mock.patch.object(CONTROL.os, "lstat", side_effect=profile_lstat),
+                inventory_tests.root_owned_stats(mapping_root)[0],
+                inventory_tests.root_owned_stats(mapping_root)[1],
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                CONTROL._update_profile_runtime("dev", new_sha, owner_uid,
+                                                managed_artifacts=[])
+        self.assertEqual(events, ["startup-gate", "guest-mutation", "runtime-pin", "clear-gate"])
+
+    def test_pin_publication_failure_retains_durable_startup_gate(self):
+        owner_uid, old_sha, new_sha, mapping, core, info = self.update_fixture()
+        inventory_tests = RuntimeInventoryTests(
+            "test_runtime_manifest_walks_exact_tree_and_binds_api_compatibility")
+        old_manifest, new_manifest = "c" * 64, "f" * 64
+        instance = SimpleNamespace(vm_state="/unused", name="dev")
+        target_component = {
+            "version": "2.6.7", "artifacts": [
+                {"integrity": "sha512-" + "A" * 86 + "=="}],
+        }
+        gates = []
+
+        def guest_update(_instance, _mapping, _old_manifest, _sha, _new_manifest, **kwargs):
+            kwargs["before_mutation"]("2.2.5", info)
+
+        core.atomic_write_mapping.side_effect = OSError("pin publication interrupted")
+        with tempfile.TemporaryDirectory(prefix="managed-update-pin-failure-") as temporary:
+            mapping_root = pathlib.Path(temporary)
+            profile_path = mapping_root / "dev" / "profile.json"
+            profile_path.parent.mkdir(mode=0o700)
+            profile_path.write_text("{}", encoding="ascii")
+            profile_path.chmod(0o600)
+            real_lstat = os.lstat
+
+            def profile_lstat(path, *args, **kwargs):
+                return info if pathlib.Path(path) == profile_path else real_lstat(
+                    path, *args, **kwargs)
+
+            with (
+                mock.patch.object(CONTROL, "_core", return_value=core),
+                mock.patch.object(CONTROL, "_load_profile", return_value=(core, mapping, instance)),
+                mock.patch.object(CONTROL, "_runtime_manifest",
+                                  side_effect=[old_manifest, new_manifest]),
+                mock.patch.object(CONTROL, "_read_profile_update_pending", return_value=None),
+                mock.patch.object(CONTROL, "_runtime_guest_launcher_assets", return_value={}),
+                mock.patch.object(CONTROL, "_runtime_guest_launcher_payloads",
+                                  return_value={"/usr/local/libexec/opencode-version.py":
+                                                (b"verified-contract", "0644")}),
+                mock.patch.object(CONTROL, "_managed_component_contract_from_version_asset",
+                                  return_value=target_component),
+                mock.patch.object(CONTROL, "_inspect_managed_component_artifacts",
+                                  return_value={"verified": True}),
+                mock.patch.object(CONTROL, "_require_profile_units_stopped"),
+                mock.patch.object(CONTROL, "_profile_guest_launcher_update",
+                                  side_effect=guest_update),
+                mock.patch.object(CONTROL, "_write_profile_update_pending",
+                                  side_effect=lambda *_args: gates.append("durable")),
+                mock.patch.object(CONTROL, "_clear_profile_update_pending") as clear_gate,
+                mock.patch.object(CONTROL, "MAPPING_ROOT", mapping_root),
+                mock.patch.object(CONTROL.os, "lstat", side_effect=profile_lstat),
+                inventory_tests.root_owned_stats(mapping_root)[0],
+                inventory_tests.root_owned_stats(mapping_root)[1],
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaisesRegex(CONTROL.Refused, "startup remains blocked"):
+                    CONTROL._update_profile_runtime("dev", new_sha, owner_uid,
+                                                    managed_artifacts=[])
+        self.assertEqual(gates, ["durable"])
+        clear_gate.assert_not_called()
 
     def test_fd3962_native_settings_runtime_migrates_all_managed_guest_assets(self):
         historical_sha, historical_assets = self.native_settings_runtime_assets()
@@ -7782,6 +7935,17 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             historical_sha, candidate_sha, historical_assets, selected)
         self.assertEqual(mapping["runtime"]["sha"], historical_sha)
         core.atomic_write_mapping.assert_called_once()
+
+    def test_profile_runtime_update_refuses_legacy_opencode_package_without_mutation(self):
+        historical_sha, historical_assets = self.native_settings_runtime_assets()
+        candidate_sha = "421bb1655a3ddac3c8772ba8a482ab155740b9c7"
+        selected = self.current_managed_guest_assets()
+        mapping, core = self.run_guest_asset_upgrade(
+            historical_sha, candidate_sha, historical_assets, selected,
+            opencode_package_version="2.2.5", expect_failure=True,
+            expected_refusal="installed package does not match the target runtime version")
+        self.assertEqual(mapping["runtime"]["sha"], historical_sha)
+        core.atomic_write_mapping.assert_not_called()
 
     def test_supported_old_runtime_repairs_partially_migrated_guest_assets(self):
         historical_sha, historical_assets = self.native_settings_runtime_assets()

@@ -68,8 +68,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends --no-upgrade --no-remove "${packages[@]}"
       - name: Install pinned OpenCode for real-binary config and TUI regressions
         run: |
-          sudo npm install --global @opencode/cli@2.2.5
-          test "$(opencode --version)" = 'opencode v2.2.5'
+          opencode_package_spec="$(python3 -c 'import runpy; print(runpy.run_path("lib/vm/opencode-version.py")["PACKAGE_SPEC"])')"
+          expected_opencode="$(python3 -c 'import runpy; print(runpy.run_path("lib/vm/opencode-version.py")["EXPECTED_EXECUTABLE_OUTPUT"])')"
+          sudo npm install --global "$opencode_package_spec"
+          test "$(opencode --version)" = "$expected_opencode"
       - name: Run complete locally runnable Python unit and contract suites
         env:
           LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'

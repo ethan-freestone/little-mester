@@ -21,7 +21,7 @@ class OpenCodeCliConfigTests(unittest.TestCase):
         self.assertEqual(config["keybinds"], {
             "app.exit": "none", "prompt.clear": "none", "terminal.suspend": "none"})
         self.assertNotIn("mouse", config)
-        self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN])
+        self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN, config_helper.LOGO_PLUGIN])
 
     def test_explicit_native_suspend_binding_remains_user_overridable(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -36,7 +36,9 @@ class OpenCodeCliConfigTests(unittest.TestCase):
         self.assertNotIn("mouse", config)
         self.assertNotIn("session_new", config["keybinds"])
         self.assertEqual(config["keybinds"]["app.exit"], "none")
-        self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN, config_helper.METRICS_PLUGIN])
+        self.assertEqual(config["plugins"], [config_helper.EXIT_PLUGIN,
+                                               config_helper.LOGO_PLUGIN,
+                                               config_helper.METRICS_PLUGIN])
 
     def test_explicit_mouse_false_is_also_preserved(self):
         with tempfile.TemporaryDirectory() as temp:

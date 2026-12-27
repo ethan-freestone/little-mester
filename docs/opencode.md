@@ -258,24 +258,40 @@ to the canary text. Record the terminal profile and observed result on #55. This
 does not know which terminal/profile the owner uses, so its protection and residual behavior
 remain unverified until that check is returned.
 
-### J.13 OpenCode version policy for M2
+### J.13 OpenCode version policy and 2.6.7 candidate
 
-OpenCode `2.2.5` remains the approved reproducible M2 baseline. Do not install upstream latest
-into the M2 acceptance environment while launch, storage and lifecycle failures are being
-resolved; doing so would change the runtime under test. This is a temporary compatibility
-baseline, not a permanent version ceiling.
+OpenCode `2.6.7` is the proposed next stable candidate, not yet a promoted
+production runtime. Managed-service persistence, full metrics/auth qualification,
+hosted KVM and physical-owner acceptance remain separate gates. The exact
+version and npm artifact integrity policy is centralized in
+`lib/vm/opencode-version.py`; no floating `latest` install is permitted.
 
-After M2, a separate version-promotion and persistent-disk upgrade design must establish:
+Fresh guest provisioning verifies the npm wrapper and both Linux x64 package
+artifact SRI values before installing 2.6.7. Compatibility/readiness probes and
+owner acceptance require the exact output `opencode v2.6.7`. The complete
+runtime TUI plugin contract (exit confirmation, footer logo, and host metrics
+where available) must be exercised against that binary before promotion.
 
-- one authoritative approved-version reference and CI/runtime parity against it;
-- a non-blocking compatibility lane that tracks upstream latest without changing acceptance;
-- automated compatibility detection for CLI, plugin, TUI, auth, storage and database changes;
-- reviewed promotion, backup, migration, rollback and owner-approval procedures; and
-- non-destructive upgrades for already-provisioned persistent disks.
+The current offline profile update only synchronizes protected launcher assets;
+it does not install a new OpenCode npm package. It refuses to commit a runtime
+pin when the guest package version does not match the target. Existing 2.2.5
+persistent profiles therefore remain unsupported for this promotion until a
+reviewed package migration/rollback design preserves disk identity, credentials,
+database/history, settings, plugins and workspace. Do not treat launcher update,
+pin change, or disk recreation as that migration.
 
-New installations may default to the latest **approved and tested** version only after that
-upgrade mechanism exists. Until then, retain the approved M2 baseline and refuse incompatible
-existing-parent assets without replacing or resetting persistent state.
+The candidate upgrade investigation found no documented native setting for
+changing the TUI dialogue background. OpenCode themes configure semantic colors,
+and TUI plugins can render documented slots, but a global dialogue-background
+override is not established as supported; keep the dialog's native theme tokens
+and do not add a private renderer patch.
+
+Official OpenCode documentation distinguishes Anthropic API-key authentication
+from Claude Agent. Claude subscription use is documented through an installed
+Claude Code login (`claude auth login`) consumed by the Claude Agent integration;
+that does not establish subscription-backed native Anthropic-provider OAuth in
+OpenCode 2.6.7. This candidate does not claim or add that path. Exact 2.6.7
+Claude subscription behavior remains unverified.
 
 ### J.14 Native settings in persistent VM profiles
 

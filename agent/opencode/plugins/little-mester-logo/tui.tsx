@@ -31,7 +31,7 @@ export default Plugin.define({
       // "home.logo" does not exist as a real slot yet (the slot doesn't exist in OpenCode's
       // v2 slot registry). If upstream adds it later, swap the line above for:
       //   replace: "home.logo"
-      prepend: "home.footer",
+      append: "home.footer",
       render: () => (
         <box flexDirection="column">
           {LOGO_LINES.map((line, i) => (

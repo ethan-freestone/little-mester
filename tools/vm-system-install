@@ -67,7 +67,12 @@ FILES = {
         ("/usr/lib/little-mester-vm/host-metrics-tui/metrics-state.js", 0o644),
     "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts":
         ("/usr/lib/little-mester-vm/host-metrics-tui/metrics-state.d.ts", 0o644),
+    "agent/opencode/plugins/little-mester-logo/package.json":
+        ("/usr/lib/little-mester-vm/little-mester-logo/package.json", 0o644),
+    "agent/opencode/plugins/little-mester-logo/tui.tsx":
+        ("/usr/lib/little-mester-vm/little-mester-logo/tui.tsx", 0o644),
     "lib/vm/guest-bootstrap.py": ("/usr/lib/little-mester-vm/guest-bootstrap.py", 0o644),
+    "lib/vm/opencode-version.py": ("/usr/lib/little-mester-vm/opencode-version.py", 0o644),
     "lib/vm/host-metrics-contract.py":
         ("/usr/lib/little-mester-vm/host-metrics-contract.py", 0o644),
     "lib/vm/parent-qemu.py": ("/usr/lib/little-mester-vm/parent-qemu.py", 0o644),
@@ -91,6 +96,7 @@ FILES = {
 }
 DIRS = ("/usr/lib/little-mester-vm", "/usr/lib/little-mester-vm/plugins",
          "/usr/lib/little-mester-vm/host-metrics-tui",
+          "/usr/lib/little-mester-vm/little-mester-logo",
          "/etc/little-mester-vm", "/etc/systemd/system/little-mester-vm-workspace.service.d",
          "/etc/systemd/system/little-mester-vm.service.d",
          "/etc/systemd/system/little-mester-vm-proxy.service.d",
@@ -148,6 +154,7 @@ UPDATE_ADDITIONALS = frozenset({
     "lib/vm/parent-metrics-collect.py",
     "lib/vm/guest-compatibility.py",
     "lib/vm/guest-bootstrap.py",
+    "lib/vm/opencode-version.py",
     "lib/vm/host-metrics-contract.py",
     "lib/vm/parent-guest-probes.py",
     "lib/vm/opencode-cli-config.py",
@@ -157,6 +164,8 @@ UPDATE_ADDITIONALS = frozenset({
     "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
     "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
     "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
+    "agent/opencode/plugins/little-mester-logo/package.json",
+    "agent/opencode/plugins/little-mester-logo/tui.tsx",
 })
 PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "lib/vm/runtime-root.py",
@@ -187,6 +196,7 @@ PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "lib/vm/parent-guest-probes.py",
     "lib/vm/guest-compatibility.py",
     "lib/vm/guest-bootstrap.py",
+    "lib/vm/opencode-version.py",
     "lib/vm/host-metrics-contract.py",
     "lib/vm/proxy.py",
     "lib/vm/browser-auth-session.py",
@@ -199,6 +209,8 @@ PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
     "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
     "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
+    "agent/opencode/plugins/little-mester-logo/package.json",
+    "agent/opencode/plugins/little-mester-logo/tui.tsx",
 })
 PROTECTED_PARENTS = (
     "/usr/lib", "/etc/systemd/system", "/etc/sudoers.d", "/etc", "/var/lib",
