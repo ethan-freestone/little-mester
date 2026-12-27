@@ -47,6 +47,8 @@ class NativeReadinessFixture(SimpleNamespace):
 
 workspace = load("system_vm_workspace", ROOT / "lib/vm/system-vm-workspace.py")
 qemu = load("parent_qemu_workspace", ROOT / "lib/vm/parent-qemu.py")
+HISTORICAL_SOURCES = load(
+    "test_workspace_historical_source_fixtures", ROOT / "tests/historical-source-fixtures.py")
 
 
 def workspace_diagnostics(output):
@@ -198,11 +200,9 @@ class WorkspaceIdentityMapTests(unittest.TestCase):
                 workspace.verify_service_socket()
 
     def test_3582061_pinned_policy_is_superseded_only_by_shared_control_adapter(self):
-        pinned_source = subprocess.run(
-            ["/usr/bin/git", "-C", str(ROOT), "show",
-             "3582061d95434849395acdff9fc1a7b2af05937f:lib/vm/system-vm-workspace.py"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            check=True, text=True).stdout
+        pinned_source = HISTORICAL_SOURCES.load_source_fixture(
+            "3582061d95434849395acdff9fc1a7b2af05937f")[
+                "lib/vm/system-vm-workspace.py"][0].decode("utf-8")
         self.assertIn('REVIEWED_VIRTIOFSD_VERSIONS = frozenset(("virtiofsd 1.13.2",))',
                       pinned_source)
         self.assertNotIn("REVIEWED_VIRTIOFSD_VERSIONS",
