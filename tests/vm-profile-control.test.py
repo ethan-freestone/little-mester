@@ -40,6 +40,32 @@ EXPECTED_BOOTSTRAP_CAP_NAMES = (
     "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
     "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
 
+PROFILE_GUEST_CONTRACT_SOURCE_FILES = (
+    "lib/vm/parent-session-contract.py",
+    "lib/vm/guest-user-dirs.py",
+    "lib/vm/cloud-init-status.py",
+    "lib/vm/parent-guest-probes.py",
+    "lib/vm/opencode-cli-config.py",
+    "agent/opencode/plugins/little-mester-exit-confirm/package.json",
+    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
+    "agent/opencode/plugins/host-metrics-tui/package.json",
+    "agent/opencode/plugins/host-metrics-tui/tui.tsx",
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
+    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
+    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
+)
+PROFILE_GUEST_CONTRACT_SOURCES = {
+    "930be61ec2707b6d8d29c3aaf7f639fc171c4177": {
+        "tree_sha": "46c93e91f32a8e8a270553f3bed1cc6b296a1f03",
+        "fixture": "profile-guest-contract-source-930be61e.json",
+    },
+    "421bb1655a3ddac3c8772ba8a482ab155740b9c7": {
+        "tree_sha": "29ca677ad1d27f40343bdeae504d3acab9391d1c",
+        "fixture": "profile-guest-contract-source-421bb165.json",
+    },
+}
+
 
 def load(name: str, path: pathlib.Path):
     spec = importlib.util.spec_from_file_location(
@@ -50,6 +76,55 @@ def load(name: str, path: pathlib.Path):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def decode_profile_guest_contract_source(runtime_sha: str, fixture: dict) -> dict[str, bytes]:
+    """Validate an immutable historical source fixture and return its exact bytes."""
+    expected = PROFILE_GUEST_CONTRACT_SOURCES.get(runtime_sha)
+    if expected is None:
+        raise ValueError(f"unsupported historical guest contract source: {runtime_sha}")
+    if not isinstance(fixture, dict) or set(fixture) != {
+            "schema_version", "runtime_sha", "tree_sha", "files"}:
+        raise ValueError("historical guest contract fixture has an invalid manifest shape")
+    if fixture["schema_version"] != 1 or fixture["runtime_sha"] != runtime_sha:
+        raise ValueError("historical guest contract fixture runtime identity mismatch")
+    if fixture["tree_sha"] != expected["tree_sha"]:
+        raise ValueError("historical guest contract fixture tree identity mismatch")
+    rows = fixture["files"]
+    if not isinstance(rows, dict) or set(rows) != set(PROFILE_GUEST_CONTRACT_SOURCE_FILES):
+        raise ValueError("historical guest contract fixture path inventory mismatch")
+
+    decoded = {}
+    for relative in PROFILE_GUEST_CONTRACT_SOURCE_FILES:
+        row = rows[relative]
+        if not isinstance(row, dict) or set(row) != {
+                "git_mode", "git_blob_sha", "size", "sha256", "content_b64"}:
+            raise ValueError(f"historical guest contract fixture entry is invalid: {relative}")
+        if row["git_mode"] != "100644":
+            raise ValueError(f"historical guest contract fixture mode mismatch: {relative}")
+        try:
+            content = base64.b64decode(row["content_b64"], validate=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"historical guest contract fixture encoding is invalid: {relative}") from exc
+        if row["size"] != len(content):
+            raise ValueError(f"historical guest contract fixture size mismatch: {relative}")
+        if hashlib.sha256(content).hexdigest() != row["sha256"]:
+            raise ValueError(f"historical guest contract fixture digest mismatch: {relative}")
+        blob_sha = hashlib.sha1(
+            b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+        if blob_sha != row["git_blob_sha"]:
+            raise ValueError(f"historical guest contract fixture Git blob mismatch: {relative}")
+        decoded[relative] = content
+    return decoded
+
+
+def load_profile_guest_contract_source(runtime_sha: str) -> dict[str, bytes]:
+    expected = PROFILE_GUEST_CONTRACT_SOURCES.get(runtime_sha)
+    if expected is None:
+        raise ValueError(f"unsupported historical guest contract source: {runtime_sha}")
+    fixture_path = ROOT / "tests/fixtures" / expected["fixture"]
+    fixture = json.loads(fixture_path.read_text(encoding="ascii"))
+    return decode_profile_guest_contract_source(runtime_sha, fixture)
 
 
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
@@ -7210,32 +7285,54 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         )
         self.assertNotIn(candidate_sha, source_shas)
 
+        for source_sha in source_shas:
+            with self.subTest(fixture_source=source_sha):
+                source = load_profile_guest_contract_source(source_sha)
+                self.assertEqual(set(source), set(PROFILE_GUEST_CONTRACT_SOURCE_FILES))
+
+        source_sha = source_shas[0]
+        fixture_path = ROOT / "tests/fixtures" / PROFILE_GUEST_CONTRACT_SOURCES[
+            source_sha]["fixture"]
+        fixture = json.loads(fixture_path.read_text(encoding="ascii"))
+        invalid_fixtures = []
+        changed_bytes = copy.deepcopy(fixture)
+        path = PROFILE_GUEST_CONTRACT_SOURCE_FILES[0]
+        content = base64.b64decode(changed_bytes["files"][path]["content_b64"])
+        changed_bytes["files"][path]["content_b64"] = base64.b64encode(
+            content + b"\n").decode("ascii")
+        changed_bytes["files"][path]["size"] = len(content) + 1
+        invalid_fixtures.append(("digest", changed_bytes))
+        wrong_blob = copy.deepcopy(fixture)
+        wrong_blob["files"][path]["git_blob_sha"] = "0" * 40
+        invalid_fixtures.append(("Git blob", wrong_blob))
+        missing_path = copy.deepcopy(fixture)
+        del missing_path["files"][path]
+        invalid_fixtures.append(("path inventory", missing_path))
+        extra_path = copy.deepcopy(fixture)
+        extra_path["files"]["../unexpected"] = extra_path["files"][path]
+        invalid_fixtures.append(("path inventory", extra_path))
+        wrong_tree = copy.deepcopy(fixture)
+        wrong_tree["tree_sha"] = "0" * 40
+        invalid_fixtures.append(("tree identity", wrong_tree))
+        for expected_error, invalid_fixture in invalid_fixtures:
+            with self.subTest(invalid_fixture=expected_error), self.assertRaisesRegex(
+                    ValueError, expected_error):
+                decode_profile_guest_contract_source(source_sha, invalid_fixture)
+
         def git_asset(revision: str, relative: str) -> bytes:
             return subprocess.check_output(
                 ["git", "show", f"{revision}:{relative}"], cwd=ROOT)
 
-        contract_files = (
-            "lib/vm/parent-session-contract.py",
-            "lib/vm/guest-user-dirs.py",
-            "lib/vm/cloud-init-status.py",
-            "lib/vm/parent-guest-probes.py",
-            "lib/vm/opencode-cli-config.py",
-            "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-            "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-            "agent/opencode/plugins/host-metrics-tui/package.json",
-            "agent/opencode/plugins/host-metrics-tui/tui.tsx",
-            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
-            "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
-            "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
-            "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
-        )
-
         def render_contract(revision: str, root: pathlib.Path
                             ) -> dict[str, tuple[bytes, str, str]]:
-            for relative in contract_files:
+            historical_sources = (load_profile_guest_contract_source(revision)
+                                  if revision in PROFILE_GUEST_CONTRACT_SOURCES else None)
+            for relative in PROFILE_GUEST_CONTRACT_SOURCE_FILES:
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(git_asset(revision, relative))
+                content = (historical_sources[relative] if historical_sources is not None
+                           else git_asset(revision, relative))
+                path.write_bytes(content)
                 path.chmod(0o644)
             module = load(
                 f"profile_guest_contract_{revision[:10]}",
