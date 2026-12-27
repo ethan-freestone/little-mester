@@ -40,33 +40,6 @@ EXPECTED_BOOTSTRAP_CAP_NAMES = (
     "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID "
     "CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_MKNOD CAP_SETFCAP")
 
-PROFILE_GUEST_CONTRACT_SOURCE_FILES = (
-    "lib/vm/parent-session-contract.py",
-    "lib/vm/guest-user-dirs.py",
-    "lib/vm/cloud-init-status.py",
-    "lib/vm/parent-guest-probes.py",
-    "lib/vm/opencode-cli-config.py",
-    "agent/opencode/plugins/little-mester-exit-confirm/package.json",
-    "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx",
-    "agent/opencode/plugins/host-metrics-tui/package.json",
-    "agent/opencode/plugins/host-metrics-tui/tui.tsx",
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
-    "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.d.ts",
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.js",
-    "agent/opencode/plugins/host-metrics-tui/metrics-state.d.ts",
-)
-PROFILE_GUEST_CONTRACT_SOURCES = {
-    "930be61ec2707b6d8d29c3aaf7f639fc171c4177": {
-        "tree_sha": "46c93e91f32a8e8a270553f3bed1cc6b296a1f03",
-        "fixture": "profile-guest-contract-source-930be61e.json",
-    },
-    "421bb1655a3ddac3c8772ba8a482ab155740b9c7": {
-        "tree_sha": "29ca677ad1d27f40343bdeae504d3acab9391d1c",
-        "fixture": "profile-guest-contract-source-421bb165.json",
-    },
-}
-
-
 def load(name: str, path: pathlib.Path):
     spec = importlib.util.spec_from_file_location(
         name, path, loader=importlib.machinery.SourceFileLoader(name, str(path)))
@@ -78,55 +51,8 @@ def load(name: str, path: pathlib.Path):
     return module
 
 
-def decode_profile_guest_contract_source(runtime_sha: str, fixture: dict) -> dict[str, bytes]:
-    """Validate an immutable historical source fixture and return its exact bytes."""
-    expected = PROFILE_GUEST_CONTRACT_SOURCES.get(runtime_sha)
-    if expected is None:
-        raise ValueError(f"unsupported historical guest contract source: {runtime_sha}")
-    if not isinstance(fixture, dict) or set(fixture) != {
-            "schema_version", "runtime_sha", "tree_sha", "files"}:
-        raise ValueError("historical guest contract fixture has an invalid manifest shape")
-    if fixture["schema_version"] != 1 or fixture["runtime_sha"] != runtime_sha:
-        raise ValueError("historical guest contract fixture runtime identity mismatch")
-    if fixture["tree_sha"] != expected["tree_sha"]:
-        raise ValueError("historical guest contract fixture tree identity mismatch")
-    rows = fixture["files"]
-    if not isinstance(rows, dict) or set(rows) != set(PROFILE_GUEST_CONTRACT_SOURCE_FILES):
-        raise ValueError("historical guest contract fixture path inventory mismatch")
-
-    decoded = {}
-    for relative in PROFILE_GUEST_CONTRACT_SOURCE_FILES:
-        row = rows[relative]
-        if not isinstance(row, dict) or set(row) != {
-                "git_mode", "git_blob_sha", "size", "sha256", "content_b64"}:
-            raise ValueError(f"historical guest contract fixture entry is invalid: {relative}")
-        if row["git_mode"] != "100644":
-            raise ValueError(f"historical guest contract fixture mode mismatch: {relative}")
-        try:
-            content = base64.b64decode(row["content_b64"], validate=True)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"historical guest contract fixture encoding is invalid: {relative}") from exc
-        if row["size"] != len(content):
-            raise ValueError(f"historical guest contract fixture size mismatch: {relative}")
-        if hashlib.sha256(content).hexdigest() != row["sha256"]:
-            raise ValueError(f"historical guest contract fixture digest mismatch: {relative}")
-        blob_sha = hashlib.sha1(
-            b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
-        if blob_sha != row["git_blob_sha"]:
-            raise ValueError(f"historical guest contract fixture Git blob mismatch: {relative}")
-        decoded[relative] = content
-    return decoded
-
-
-def load_profile_guest_contract_source(runtime_sha: str) -> dict[str, bytes]:
-    expected = PROFILE_GUEST_CONTRACT_SOURCES.get(runtime_sha)
-    if expected is None:
-        raise ValueError(f"unsupported historical guest contract source: {runtime_sha}")
-    fixture_path = ROOT / "tests/fixtures" / expected["fixture"]
-    fixture = json.loads(fixture_path.read_text(encoding="ascii"))
-    return decode_profile_guest_contract_source(runtime_sha, fixture)
-
-
+HISTORICAL_SOURCES = load(
+    "test_historical_source_fixtures", ROOT / "tests/historical-source-fixtures.py")
 CONTROL = load("test_profile_control", ROOT / "lib/vm/profile-control.py")
 SYSTEM_VM = load("test_profile_control_system_vm", ROOT / "lib/vm/system-vm.py")
 SESSION_CONTRACT = load(
@@ -348,14 +274,10 @@ def root_owned_fixture_metadata(directory: pathlib.Path, layouts, overrides=None
 
 
 class SystemAcceptanceControlManifestTests(unittest.TestCase):
-    def test_historical_public_bootstrap_fixture_uses_exact_worktree_and_persisted_receipt(self):
+    def test_historical_public_bootstrap_fixture_preserves_pinned_sha_and_receipt(self):
         historical_sha = CI_PROFILE.PROFILE_CONTROL_RECOVERY_BASE_SHA
-        helper_result = subprocess.run(
-            ["/usr/bin/git", "-C", str(ROOT), "show",
-             f"{historical_sha}:lib/vm/profile-control.py"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=30, check=True)
-        helper_bytes = helper_result.stdout
+        historical_sources = HISTORICAL_SOURCES.load_source_fixture(historical_sha)
+        helper_bytes = historical_sources["lib/vm/profile-control.py"][0]
         current_paths = {
             str(path) for path in INSTALLER._fixed_control_target_paths()
             if path != INSTALLER.PROFILE_CONTROL_MANIFEST
@@ -418,15 +340,29 @@ class SystemAcceptanceControlManifestTests(unittest.TestCase):
             self.assertEqual(kwargs["required_confirmation"], "bootstrap")
             lab_path = kwargs["lab_path"]
             self.assertEqual(lab_path.name, "lab")
-            actual = subprocess.run(
-                ["/usr/bin/git", "-C", str(lab_path.parent), "rev-parse", "--verify",
-                 "HEAD^{commit}"], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            self.assertEqual(actual.stdout.decode("ascii").strip(), historical_sha)
+            self.assertTrue(lab_path.is_file())
             return subprocess.CompletedProcess([str(lab_path), "vm", "bootstrap"], 0, b"", b"")
+
+        # Keep this orchestration regression independent of optional historical
+        # Git objects. The KVM qualification separately exercises the real d4
+        # worktree and public bootstrap against its archived commit.
+        def historical_git(argv, **_kwargs):
+            if "worktree" in argv and "add" in argv:
+                checkout = pathlib.Path(argv[-2])
+                checkout.mkdir(parents=True)
+                (checkout / "lab").write_text("fixture public CLI\n", encoding="ascii")
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, historical_sha + "\n", "")
+            if "worktree" in argv and "remove" in argv:
+                shutil.rmtree(pathlib.Path(argv[-1]))
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise AssertionError(f"unexpected historical Git command: {argv}")
 
         with tempfile.TemporaryDirectory(prefix="historical-profile-bootstrap-") as temporary:
             with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temporary}),
+                  mock.patch.object(CI_PROFILE, "run", side_effect=historical_git),
                   mock.patch.object(CI_PROFILE, "run_public_cli_approved",
                                     side_effect=public_bootstrap) as public_cli,
                   mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
@@ -7287,16 +7223,18 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
         for source_sha in source_shas:
             with self.subTest(fixture_source=source_sha):
-                source = load_profile_guest_contract_source(source_sha)
-                self.assertEqual(set(source), set(PROFILE_GUEST_CONTRACT_SOURCE_FILES))
+                source = HISTORICAL_SOURCES.load_source_fixture(source_sha)
+                self.assertEqual(
+                    set(source),
+                    set(HISTORICAL_SOURCES.HISTORICAL_SOURCE_FIXTURES[source_sha]["files"]))
 
         source_sha = source_shas[0]
-        fixture_path = ROOT / "tests/fixtures" / PROFILE_GUEST_CONTRACT_SOURCES[
+        fixture_path = ROOT / "tests/fixtures" / HISTORICAL_SOURCES.HISTORICAL_SOURCE_FIXTURES[
             source_sha]["fixture"]
         fixture = json.loads(fixture_path.read_text(encoding="ascii"))
         invalid_fixtures = []
         changed_bytes = copy.deepcopy(fixture)
-        path = PROFILE_GUEST_CONTRACT_SOURCE_FILES[0]
+        path = HISTORICAL_SOURCES.HISTORICAL_SOURCE_FIXTURES[source_sha]["files"][0]
         content = base64.b64decode(changed_bytes["files"][path]["content_b64"])
         changed_bytes["files"][path]["content_b64"] = base64.b64encode(
             content + b"\n").decode("ascii")
@@ -7317,7 +7255,7 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
         for expected_error, invalid_fixture in invalid_fixtures:
             with self.subTest(invalid_fixture=expected_error), self.assertRaisesRegex(
                     ValueError, expected_error):
-                decode_profile_guest_contract_source(source_sha, invalid_fixture)
+                HISTORICAL_SOURCES.decode_source_fixture(source_sha, invalid_fixture)
 
         def git_asset(revision: str, relative: str) -> bytes:
             return subprocess.check_output(
@@ -7325,15 +7263,19 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
 
         def render_contract(revision: str, root: pathlib.Path
                             ) -> dict[str, tuple[bytes, str, str]]:
-            historical_sources = (load_profile_guest_contract_source(revision)
-                                  if revision in PROFILE_GUEST_CONTRACT_SOURCES else None)
-            for relative in PROFILE_GUEST_CONTRACT_SOURCE_FILES:
+            historical_sources = (HISTORICAL_SOURCES.load_source_fixture(revision)
+                                  if revision in HISTORICAL_SOURCES.HISTORICAL_SOURCE_FIXTURES
+                                  else None)
+            files = (HISTORICAL_SOURCES.HISTORICAL_SOURCE_FIXTURES[revision]["files"]
+                     if historical_sources is not None
+                     else HISTORICAL_SOURCES.PROFILE_GUEST_CONTRACT_FILES)
+            for relative in files:
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
-                content = (historical_sources[relative] if historical_sources is not None
-                           else git_asset(revision, relative))
+                content, mode = (historical_sources[relative] if historical_sources is not None
+                                 else (git_asset(revision, relative), 0o644))
                 path.write_bytes(content)
-                path.chmod(0o644)
+                path.chmod(mode)
             module = load(
                 f"profile_guest_contract_{revision[:10]}",
                 root / "lib/vm/parent-session-contract.py")
@@ -12069,16 +12011,12 @@ class SignedBundleTests(unittest.TestCase):
 
     def test_d4_signed_receipt_migrates_exact_historical_bundle_additions(self):
         historical_sha = "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba"
-
-        def git_blob(revision, relative):
-            return subprocess.run(
-                ["/usr/bin/git", "-C", str(ROOT), "show", f"{revision}:{relative}"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=30, check=True).stdout
+        historical_sources = HISTORICAL_SOURCES.load_source_fixture(historical_sha)
 
         historical_installer_path = self.directory / "historical-vm-system-install.py"
         historical_installer_path.write_bytes(
-            git_blob(historical_sha, "tools/vm-system-install"))
+            historical_sources["tools/vm-system-install"][0])
+        historical_installer_path.chmod(historical_sources["tools/vm-system-install"][1])
         historical_spec = importlib.util.spec_from_file_location(
             "d4_vm_system_install_fixture", historical_installer_path)
         historical_installer = importlib.util.module_from_spec(historical_spec)
@@ -12088,7 +12026,7 @@ class SignedBundleTests(unittest.TestCase):
         runtime_root = self.directory / "v3"
         historical_root = runtime_root / historical_sha
         historical_payloads = {
-            relative: git_blob(historical_sha, relative)
+            relative: historical_sources[relative][0]
             for relative in historical_installer.PROFILE_CONTROL_BUNDLE_FILES
         }
         with mock.patch.object(historical_installer, "_control_target_state", return_value=None):
@@ -12105,7 +12043,7 @@ class SignedBundleTests(unittest.TestCase):
         self.assertEqual(historical_manifest["schema_version"], 2)
 
         source_assets = {
-            relative: git_blob(historical_sha, relative)
+            relative: historical_sources[relative][0]
             for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
         }
         browser_relative = "lib/vm/browser-auth-session.py"
@@ -12446,12 +12384,12 @@ class SignedBundleTests(unittest.TestCase):
 
     def test_production_update_authenticates_legacy_receipt_repairs_root_and_preserves_profile(self):
         old_sha = "3582061d95434849395acdff9fc1a7b2af05937f"
+        historical_sources = HISTORICAL_SOURCES.load_source_fixture(old_sha)
 
         def git_blob(revision, relative):
-            return subprocess.run(
-                ["/usr/bin/git", "-C", str(ROOT), "show", f"{revision}:{relative}"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                check=True).stdout
+            if revision != old_sha:
+                raise AssertionError("historical fixture requested an unexpected runtime")
+            return historical_sources[relative][0]
 
         host = self.directory / "host"
         lib = host / "usr/lib/little-mester-vm"
