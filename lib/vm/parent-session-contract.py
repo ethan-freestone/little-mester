@@ -24,26 +24,7 @@ fi
 /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-auth
 umask 077
 cd @WORKSPACE@
-exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin TERM=${TERM:-xterm-256color} LANG=C.UTF-8 TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/home/mester/.config OPENCODE_CONFIG=/etc/opencode/opencode.json OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_SHARE=1 OPENCODE_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 SENTRY_DSN= OTEL_EXPORTER_OTLP_ENDPOINT= OTEL_EXPORTER_OTLP_HEADERS= HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 http_proxy=http://10.0.2.100:3128 https_proxy=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1,10.0.2.100 no_proxy=localhost,127.0.0.1,10.0.2.100 /bin/sh -c '
-set -eu
-tmux=/usr/bin/tmux
-session_name=little-mester-opencode
-find_session_id() {
-  "$tmux" list-sessions -F "#{session_name} #{session_id}" 2>/dev/null \
-    | /usr/bin/awk -v session="$session_name" "\\$1 == session { print \\$2; exit }"
-}
-session_id=$(find_session_id)
-if [ -z "$session_id" ]; then
-  if ! "$tmux" new-session -d -s "$session_name" /usr/local/libexec/lm-opencode "$@" >/dev/null 2>&1; then
-    session_id=$(find_session_id)
-    [ -n "$session_id" ] || exit 1
-  fi
-fi
-session_id=$(find_session_id)
-[ -n "$session_id" ] || exit 1
-"$tmux" set-option -t "$session_id" status off
-exec "$tmux" attach-session -t "$session_id"
-' lm-opencode-launcher "$@"
+exec /usr/bin/env -i HOME=/home/mester PATH=/usr/local/bin:/usr/bin:/bin TERM=${TERM:-xterm-256color} LANG=C.UTF-8 XDG_DATA_HOME=/home/mester/.local/share XDG_CONFIG_HOME=/home/mester/.config /usr/local/libexec/lm-opencode "$@"
 """
 DEFAULT_WORKSPACE = "/home/mester/workspace"
 SYSTEM_WORKSPACE = "/workspace"
@@ -94,11 +75,29 @@ export OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_SHARE=1 OPENCODE_DISABLE_T
 export DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 OTEL_SDK_DISABLED=true
 export OTEL_TRACES_EXPORTER=none OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none
 export SENTRY_DSN= OTEL_EXPORTER_OTLP_ENDPOINT= OTEL_EXPORTER_OTLP_HEADERS=
+service_hostname=$(/usr/local/bin/opencode service get hostname) || exit 78
+case "$service_hostname" in ""|127.0.0.1) ;; *) printf '%s\\n' 'REFUSED: OpenCode service hostname must remain guest-loopback' >&2; exit 78 ;; esac
+service_status_is_loopback() {
+  case "$1" in
+    stopped) return 0 ;;
+    http://127.0.0.1:*)
+      service_port=${1#http://127.0.0.1:}
+      case "$service_port" in ''|*[!0-9]*|??????*) return 1 ;; esac
+      [ "$service_port" -ge 1 ] && [ "$service_port" -le 65535 ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+service_status=$(/usr/local/bin/opencode service status) || exit 78
+service_status_is_loopback "$service_status" || {
+  printf '%s\\n' 'REFUSED: OpenCode service is not guest-loopback' >&2
+  exit 78
+}
 if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != '--continue' ]; }; then
   printf '%s\\n' 'REFUSED: unsupported protected OpenCode session mode' >&2
   exit 64
 fi
-exec /usr/local/bin/opencode --standalone "$@"
+exec /usr/local/bin/opencode "$@"
 """
 
 AUTH_LAUNCHER = b"""#!/bin/sh
@@ -152,7 +151,7 @@ ASSET_SHA256.update({
 
 def readiness_checks(*, include_opencode: bool = True,
                      workspace_path: str = DEFAULT_WORKSPACE) -> str:
-    checks = ["test -x /usr/bin/tmux || exit 42", "test -x /usr/local/bin/lm-opencode || exit 43"]
+    checks = ["test -x /usr/local/bin/lm-opencode || exit 43"]
     if include_opencode:
         checks.extend([
             "if [ ! -x /usr/local/bin/opencode ]; then printf '%s\\n' 'KVM_M2_READINESS_FAIL check=opencode-executable path=/usr/local/bin/opencode'; exit 44; fi",

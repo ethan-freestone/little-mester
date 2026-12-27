@@ -710,7 +710,7 @@ def build_legacy_parent_base(*, name: str, uid: int, ssh_key: str) -> dict:
                    "groups": ["users"], "shell": "/bin/bash", "lock_passwd": True,
                    "ssh_authorized_keys": [ssh_key]}],
         "groups": ["mester"], "write_files": [],
-        "packages": ["tmux", "nodejs", "npm"],
+        "packages": ["nodejs", "npm"],
         "runcmd": [["bash", "-lc", "install -d -o mester -g mester -m 0750 /home/mester/workspace && "
                     "/usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 && "
                     "npm install --global @opencode/cli@2.2.5 && "

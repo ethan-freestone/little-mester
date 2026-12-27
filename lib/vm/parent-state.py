@@ -168,21 +168,6 @@ def _allowed_models_probe(command: str) -> bool:
             and re.fullmatch(r"openai/[A-Za-z0-9._-]{1,100}", arguments[0]) is not None)
 
 
-_TUI_KEY_MAP = {"ctrl-c": "C-c", "escape": "Escape", "n": "n",
-                "ctrl-d": "C-d", "y": "y", "q": "q"}
-
-
-def parent_tui_key_command(key: str) -> str:
-    if key not in _TUI_KEY_MAP:
-        raise Refused("unsupported protected TUI key probe")
-    return _parent_guest_probe_command("tui-key", key)
-
-
-def _allowed_tui_key(command: str) -> bool:
-    arguments = _parent_guest_probe_arguments(command, "tui-key")
-    return arguments is not None and len(arguments) == 1 and arguments[0] in _TUI_KEY_MAP
-
-
 DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -2180,7 +2165,6 @@ def parent_ssh_plan(*, home: str | os.PathLike | None = None,
                 PARENT_TUI_STATE_COMMAND, PARENT_PROTECTION_PREPARE_COMMAND,
                 PARENT_PROTECTION_CHECK_COMMAND, PARENT_PROTECTION_CLEANUP_COMMAND,
                 PARENT_AUTH_CHECK_COMMAND) and not _allowed_history_probe(remote_command or "") \
-                    and not _allowed_tui_key(remote_command or "") \
                     and not _allowed_models_probe(remote_command or "") \
                     and not _allowed_term_probe(remote_command or "") \
                     and remote_command != PARENT_TELEMETRY_BEHAVIOR_COMMAND):
@@ -3067,14 +3051,13 @@ def stop_exec_transition(identity: dict, *, term_grace_ms: int = 5000, settle_ms
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("status", "recover", "reconcile", "stop", "ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "tui-key", "models-check", "term-check", "telemetry-check"))
+    parser.add_argument("command", choices=("status", "recover", "reconcile", "stop", "ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "models-check", "term-check", "telemetry-check"))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--continue", action="store_true", dest="continue_session")
     parser.add_argument("--token")
     parser.add_argument("--prior-token")
     parser.add_argument("--model")
     parser.add_argument("--term")
-    parser.add_argument("--key")
     recovery_mode = parser.add_mutually_exclusive_group()
     recovery_mode.add_argument("--dry-run", action="store_true", help="preview recovery (the default)")
     recovery_mode.add_argument("--execute", action="store_true",
@@ -3084,7 +3067,7 @@ def main() -> int:
         parser.error("--dry-run/--execute is only valid with recover/reconcile")
     if args.continue_session and args.command != "tui":
         parser.error("--continue is only valid with tui")
-    if args.command in ("ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "tui-key", "models-check", "term-check", "telemetry-check") and args.json:
+    if args.command in ("ssh", "auth", "tui", "inspect", "retire", "factory-reset", "canary-create", "canary-check", "canary-remove", "network-check", "tui-state", "history-probe", "protection-prepare", "protection-check", "protection-cleanup", "auth-check", "models-check", "term-check", "telemetry-check") and args.json:
         parser.error("--json is not valid with interactive/fixed remote parent commands")
     if args.command == "history-probe":
         if not args.token or not args.model:
@@ -3099,11 +3082,6 @@ def main() -> int:
         parser.error("--token/--prior-token/--model are only valid with history-probe or models-check")
     if args.command != "term-check" and args.term:
         parser.error("--term is only valid with term-check")
-    if args.command == "tui-key":
-        if args.key not in _TUI_KEY_MAP:
-            parser.error("tui-key requires a supported --key")
-    elif args.key:
-        parser.error("--key is only valid with tui-key")
     try:
         fixed_commands = {
             "inspect": PARENT_INSPECT_COMMAND,
@@ -3118,8 +3096,6 @@ def main() -> int:
             "auth-check": PARENT_AUTH_CHECK_COMMAND,
             "telemetry-check": PARENT_TELEMETRY_BEHAVIOR_COMMAND,
         }
-        if args.command == "tui-key":
-            fixed_commands[args.command] = parent_tui_key_command(args.key)
         if args.command == "history-probe":
             fixed_commands[args.command] = parent_history_probe_command(
                 args.token, args.model, args.prior_token)

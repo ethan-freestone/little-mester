@@ -42,8 +42,6 @@ HOSTILE_CONFIG_BYTES = (HOSTILE_CONFIG + "\n").encode()
 HOSTILE_PLUGIN_BYTES = HOSTILE_PLUGIN.encode()
 HOSTILE_CONFIG_SHA256 = hashlib.sha256(HOSTILE_CONFIG_BYTES).hexdigest()
 HOSTILE_PLUGIN_SHA256 = hashlib.sha256(HOSTILE_PLUGIN_BYTES).hexdigest()
-TUI_KEY_MAP = {"ctrl-c": "C-c", "escape": "Escape", "n": "n",
-               "ctrl-d": "C-d", "y": "y", "q": "q"}
 
 
 def _emit(value: object) -> None:
@@ -58,7 +56,7 @@ def _require(condition: bool, code: int) -> None:
 def inspect_guest() -> dict[str, object]:
     paths = (
         "/usr/local/bin/lm-opencode", "/usr/local/libexec/lm-opencode",
-        "/usr/local/bin/opencode", "/usr/bin/tmux",
+        "/usr/local/bin/opencode",
         "/usr/local/libexec/lm-opencode-auth", "/usr/local/libexec/lm-guest-user-dirs.py",
         "/etc/opencode/opencode.json", "/usr/local/lib/node_modules/@opencode/cli/package.json",
         "/usr/local/lib/node_modules/@opencode/cli/bin/opencode",
@@ -108,27 +106,6 @@ def inspect_guest() -> dict[str, object]:
         except OSError:
             output[raw_path] = {"type": "unreadable"}
 
-    tmux_path = pathlib.Path("/home/mester/.local/share/opencode/tmux")
-    try:
-        root = os.lstat(tmux_path)
-        count = 0
-        if stat.S_ISDIR(root.st_mode) and root.st_uid == GUEST_UID and not stat.S_ISLNK(root.st_mode):
-            for base, dirs, files in os.walk(tmux_path, followlinks=False):
-                if str(base)[len(str(tmux_path)):].count("/") >= 2:
-                    dirs[:] = []
-                for name in files:
-                    try:
-                        item = os.lstat(os.path.join(base, name))
-                        if stat.S_ISSOCK(item.st_mode) and item.st_uid == GUEST_UID:
-                            count += 1
-                    except OSError:
-                        pass
-        output[str(tmux_path)] = {
-            "type": "directory", "uid": root.st_uid, "gid": root.st_gid,
-            "mode": format(stat.S_IMODE(root.st_mode), "04o"), "socket_count": count,
-        }
-    except FileNotFoundError:
-        output[str(tmux_path)] = {"type": "missing", "socket_count": 0}
     return output
 
 
@@ -465,46 +442,44 @@ def term_probe(term: str) -> dict[str, object]:
 
 
 def tui_state() -> dict[str, object]:
-    env = {"HOME": "/home/mester",
-           "TMUX_TMPDIR": "/home/mester/.local/share/opencode/tmux",
-           "PATH": "/usr/bin:/bin"}
-    version = subprocess.run(["/usr/bin/tmux", "-V"], env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=5, check=False)
-    sessions = subprocess.run(
-        ["/usr/bin/tmux", "list-sessions", "-F",
-         "#{session_name}|#{session_attached}|#{window_width}x#{window_height}"],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=5, check=False)
-    no_server = sessions.returncode == 1 and b"no server running" in sessions.stderr.lower()
-    lines = sessions.stdout.decode("utf-8", "replace").splitlines() if sessions.returncode == 0 else []
-    matches = [line.split("|") for line in lines if line.startswith("little-mester-opencode|")]
-    capture = (subprocess.run(
-        ["/usr/bin/tmux", "capture-pane", "-p", "-S", "-100", "-t", "little-mester-opencode"],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=5, check=False) if len(matches) == 1 else None)
-    status = "OK" if version.returncode == 0 and (sessions.returncode == 0 or no_server) else "UNAVAILABLE"
-    if len(matches) == 1 and (capture is None or capture.returncode != 0):
-        status = "UNAVAILABLE"
-    pane = capture.stdout.decode("utf-8", "replace") if capture and capture.returncode == 0 else ""
-    return {
-        "status": status, "session_count": len(lines), "target_count": len(matches),
-        "attached_clients": int(matches[0][1]) if len(matches) == 1 else None,
-        "size": matches[0][2] if len(matches) == 1 else None,
-        "exit_dialog_visible": "Close Little Mester?" in pane,
+    env = {
+        "HOME": "/home/mester", "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_DATA_HOME": "/home/mester/.local/share",
+        "XDG_CONFIG_HOME": "/home/mester/.config",
+        "OPENCODE_CONFIG": "/etc/opencode/opencode.json",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
     }
-
-
-def tui_key(key: str) -> int:
-    _require(key in TUI_KEY_MAP, 64)
-    env = {"HOME": "/home/mester",
-           "TMUX_TMPDIR": "/home/mester/.local/share/opencode/tmux",
-           "PATH": "/usr/bin:/bin"}
-    result = subprocess.run(
-        ["/usr/bin/tmux", "send-keys", "-t", "little-mester-opencode", TUI_KEY_MAP[key]],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, timeout=5, check=False)
-    return result.returncode
+    service = subprocess.run(
+        ["/usr/local/bin/opencode", "service", "status"], env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=5, check=False)
+    status_output = service.stdout.decode("utf-8", "replace").strip() \
+        if service.returncode == 0 else ""
+    endpoint_match = re.fullmatch(
+        r"OpenCode service running at http://127\.0\.0\.1:([1-9][0-9]{0,4})",
+        status_output)
+    loopback = (endpoint_match is not None
+                and 1 <= int(endpoint_match.group(1)) <= 65535)
+    session_count = 0
+    if OPENCODE_DB.exists():
+        try:
+            connection = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=2)
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                session_count = connection.execute(
+                    "SELECT count(DISTINCT session_id) FROM session_message "
+                    "WHERE type='user'"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return {"status": "UNAVAILABLE", "service_loopback": loopback,
+                    "session_count": None, "target_count": None}
+    status = "OK" if service.returncode == 0 and loopback else "UNAVAILABLE"
+    return {
+        "status": status, "service_loopback": loopback,
+        "session_count": session_count, "target_count": int(session_count > 0),
+    }
 
 
 def _workspace_fd(workspace: pathlib.Path) -> int:
@@ -668,23 +643,30 @@ def protection_check(*, workspace: pathlib.Path = WORKSPACE) -> dict[str, object
         except (UnicodeError, json.JSONDecodeError, AttributeError):
             pass
 
-    tmux_env = {"HOME": env["HOME"],
-                "TMUX_TMPDIR": str(workspace.parent / ".local/share/opencode/tmux"),
-                "PATH": "/usr/bin:/bin"}
-    panes = subprocess.run(
-        ["/usr/bin/tmux", "list-panes", "-t", "little-mester-opencode", "-F", "#{pane_pid}"],
-        env=tmux_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, timeout=5, check=False)
-    pids = panes.stdout.decode("ascii", "replace").splitlines() if panes.returncode == 0 else []
     process_env: dict[str, str] = {}
-    cwd = ""
-    if len(pids) == 1 and pids[0].isdigit():
+    service_pids = []
+    for process in pathlib.Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
         try:
-            raw = pathlib.Path("/proc") / pids[0] / "environ"
+            if (process / "comm").read_text(encoding="ascii").strip() != "opencode":
+                continue
+            argv = (process / "cmdline").read_bytes().split(b"\0")
+            if b"serve" not in argv or b"--service" not in argv:
+                continue
+            status = (process / "status").read_text(encoding="ascii")
+            uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
+            if int(uid_line.split()[1]) != GUEST_UID:
+                continue
+            service_pids.append(process)
+        except (FileNotFoundError, PermissionError, StopIteration, ValueError):
+            continue
+    if len(service_pids) == 1:
+        try:
+            raw = service_pids[0] / "environ"
             process_env = dict(
                 item.split("=", 1) for item in raw.read_bytes().decode("utf-8", "replace").split("\0")
                 if "=" in item)
-            cwd = os.path.realpath(f"/proc/{pids[0]}/cwd")
         except OSError:
             pass
     expected_cli = {"plugins": ["/etc/opencode/plugins/little-mester-exit-confirm"],
@@ -728,7 +710,7 @@ def protection_check(*, workspace: pathlib.Path = WORKSPACE) -> dict[str, object
         "share_command_absent_from_pinned_runtime": share_help.returncode == 0 and "share" not in subcommands,
         "pinned_runtime_version": version_text,
         "hostile_plugin_not_executed": not os.path.exists(workspace / HOSTILE_MARKER),
-        "runtime_cwd_is_workspace": cwd == str(workspace),
+        "managed_service_process_unique": len(service_pids) == 1,
         "runtime_project_config_disabled": process_env.get("OPENCODE_DISABLE_PROJECT_CONFIG") == "1",
         "runtime_config_path_protected": process_env.get("OPENCODE_CONFIG") == "/etc/opencode/opencode.json",
         "runtime_plugin_config_protected": process_env.get("OPENCODE_CLI_CONFIG_CONTENT")
@@ -838,8 +820,6 @@ def main(arguments: list[str] | None = None) -> int:
         _emit(term_probe(values[0]))
     elif operation == "tui-state" and not values:
         _emit(tui_state())
-    elif operation == "tui-key" and len(values) == 1:
-        return tui_key(values[0])
     elif operation == "protection-prepare" and not values:
         _emit(protection_prepare())
     elif operation == "protection-check" and not values:
