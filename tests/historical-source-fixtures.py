@@ -28,16 +28,19 @@ PROFILE_GUEST_CONTRACT_FILES = (
 HISTORICAL_SOURCE_FIXTURES = {
     "930be61ec2707b6d8d29c3aaf7f639fc171c4177": {
         "tree_sha": "46c93e91f32a8e8a270553f3bed1cc6b296a1f03",
+        "manifest_sha256": "b51bc2e1500d9e8d4412932277cbc968758fd504e7edcfc61fdaf8c02651681a",
         "fixture": "profile-guest-contract-source-930be61e.json",
         "files": PROFILE_GUEST_CONTRACT_FILES,
     },
     "421bb1655a3ddac3c8772ba8a482ab155740b9c7": {
         "tree_sha": "29ca677ad1d27f40343bdeae504d3acab9391d1c",
+        "manifest_sha256": "63bc5eb03bd8fdde518d43ddffe1843e7bdca60b3b4c8a261c61fad66c7c3bed",
         "fixture": "profile-guest-contract-source-421bb165.json",
         "files": PROFILE_GUEST_CONTRACT_FILES,
     },
     "d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba": {
         "tree_sha": "17728cd93a4aa6ce8c0eee1a89c17cfd7f13620d",
+        "manifest_sha256": "8a8cf028dd6cf1ce152749b6ba08c8038a06fdd56a4ced6fb0faafc1f83cf8ca",
         "fixture": "historical-control-source-d4e41a1b.json",
         "files": (
             "lib/vm/profile-control-core.py",
@@ -61,6 +64,7 @@ HISTORICAL_SOURCE_FIXTURES = {
     },
     "3582061d95434849395acdff9fc1a7b2af05937f": {
         "tree_sha": "8ed1f8f3cbf36b741a4b78494c5973ea2c78d721",
+        "manifest_sha256": "2bfa5b93ab00294218b67d84df46ef6d61f1a4ff48f020677e8e363e957cdbc1",
         "fixture": "historical-control-source-3582061d.json",
         "files": (
             "lib/vm/profile-control-core.py",
@@ -92,6 +96,9 @@ def decode_source_fixture(runtime_sha: str, fixture: dict) -> dict[str, tuple[by
         raise ValueError("historical source fixture has an invalid manifest shape")
     if fixture["schema_version"] != 1 or fixture["runtime_sha"] != runtime_sha:
         raise ValueError("historical source fixture runtime identity mismatch")
+    canonical = json.dumps(fixture, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if hashlib.sha256(canonical).hexdigest() != expected["manifest_sha256"]:
+        raise ValueError("historical source fixture manifest digest mismatch")
     if fixture["tree_sha"] != expected["tree_sha"]:
         raise ValueError("historical source fixture tree identity mismatch")
     rows = fixture["files"]

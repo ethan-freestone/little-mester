@@ -7244,18 +7244,27 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
             content + b"\n").decode("ascii")
         changed_bytes["files"][path]["size"] = len(content) + 1
         invalid_fixtures.append(("digest", changed_bytes))
+        changed_self_declared = copy.deepcopy(changed_bytes)
+        changed_content = base64.b64decode(
+            changed_self_declared["files"][path]["content_b64"], validate=True)
+        changed_self_declared["files"][path]["sha256"] = hashlib.sha256(
+            changed_content).hexdigest()
+        changed_self_declared["files"][path]["git_blob_sha"] = hashlib.sha1(
+            b"blob " + str(len(changed_content)).encode("ascii") + b"\0" +
+            changed_content).hexdigest()
+        invalid_fixtures.append(("manifest digest", changed_self_declared))
         wrong_blob = copy.deepcopy(fixture)
         wrong_blob["files"][path]["git_blob_sha"] = "0" * 40
-        invalid_fixtures.append(("Git blob", wrong_blob))
+        invalid_fixtures.append(("manifest digest", wrong_blob))
         missing_path = copy.deepcopy(fixture)
         del missing_path["files"][path]
-        invalid_fixtures.append(("path inventory", missing_path))
+        invalid_fixtures.append(("manifest digest", missing_path))
         extra_path = copy.deepcopy(fixture)
         extra_path["files"]["../unexpected"] = extra_path["files"][path]
-        invalid_fixtures.append(("path inventory", extra_path))
+        invalid_fixtures.append(("manifest digest", extra_path))
         wrong_tree = copy.deepcopy(fixture)
         wrong_tree["tree_sha"] = "0" * 40
-        invalid_fixtures.append(("tree identity", wrong_tree))
+        invalid_fixtures.append(("manifest digest", wrong_tree))
         for expected_error, invalid_fixture in invalid_fixtures:
             with self.subTest(invalid_fixture=expected_error), self.assertRaisesRegex(
                     ValueError, expected_error):
