@@ -38,16 +38,22 @@ workspace, validated fail-closed, and changed atomically.
 An explicit `update --sha <SHA>` is implemented separately from profile install
 and control-artifact update. It accepts only a stopped profile and a candidate
 runtime whose manifest declares the fixed helper/runtime API contract; it
-atomically changes only the runtime SHA and manifest digest in protected profile
-metadata. Disk, workspace, configuration, authentication and other profile
-state are retained. There is no disk/configuration migration; API-incompatible
-candidates refuse without changing the mapping. This compatibility rule has
-focused local contract tests but still needs technical/host validation. Repeating
-`install` on a profile already pinned to another SHA refuses rather than acting
-as an implicit update. Missing, unsafe, or incomplete runtime references fail
-closed for operations that execute runtime code. Fixed-helper safety operations
-(`status`, `down`, `reset`, `remove`, and profile display) may still operate from
-valid protected profile metadata when the pinned runtime is damaged or missing.
+syncs the bounded contract-derived managed guest launcher/config assets through
+the stopped profile's offline libguestfs path, then atomically changes only the
+runtime SHA and manifest digest in protected profile metadata. Disk, workspace,
+user configuration, authentication, sessions and other profile state are
+retained. Complete normalized source and target managed-asset contracts are
+compared: any out-of-scope change, addition, or removal is refused before guest
+mutation. The same-pin repair also verifies actual out-of-scope guest assets
+against the target contract. The explicit five-file write scope is unchanged.
+Unsafe or unknown writable-asset contents, and API-incompatible candidates,
+refuse without changing the mapping. Repeating `update --sha` for the current
+pin repairs an interrupted or partial writable-scope migration without
+rewriting the mapping. `install` on a profile already pinned to another SHA refuses rather
+references fail closed for operations that execute runtime code. Fixed-helper
+safety operations (`status`, `down`, `reset`, `remove`, and profile display) may
+still operate from valid protected profile metadata when the pinned runtime is
+damaged or missing.
 
 The fixed host control plane is one small, root-owned helper at
 `/usr/libexec/little-mester-vm/profile-control`, with an explicit protocol
@@ -539,8 +545,8 @@ terminal-name grammar, and execs fixed `/usr/bin/ssh -F /dev/null -tt` options:
 strict pinned-host verification, `IdentitiesOnly=yes`, `IdentityAgent=none`, no
 password/keyboard-interactive authentication, no agent/X11/local/remote/dynamic
 forwarding, no proxy command/jump, `EscapeChar=none`, and the single fixed guest
-command `/usr/local/bin/lm-opencode`. The guest command attaches to its existing
-tmux session; disconnect does not stop the guest. The host SSH control private
+command `/usr/local/bin/lm-opencode`. The guest command attaches to OpenCode's
+guest-local managed service; disconnect does not stop the backend or guest. The host SSH control private
 key is generated once per profile into its canonical owner-owned `0600` file
 through a unique same-directory temporary name, verified and atomically renamed; partial
 files are cleaned only if their inode matches the operation journal. It is
@@ -1458,7 +1464,8 @@ The four VM/workspace acceptance lanes compared here are separate workflow
 jobs. This is a source comparison, not evidence that any hosted lane passed:
 
 - `transient-qemu-integration` runs `tests/ci-kvm-stage.sh` through prepare,
-  transient guest boot/cloud-init/SSH, config/TUI/tmux, restricted-reboot
+  transient guest boot/cloud-init/SSH, protected config/TUI/service,
+  restricted-reboot
   persistence, synthetic OAuth, and cleanup stages. It uses
   `build_ci_qemu_argv`, a disposable guest disk/seed and a CI-owned QEMU
   lifecycle. Its initial and restricted-restart network modes are not the
@@ -1803,14 +1810,14 @@ parallel streams.
 |---|---|---|
 | #67 profiles | Fixed root-owned control helper and protocol v1; common signed bootstrap/update transaction; authoritative mappings; manifest/inventory/prune; profile accounts, units, locks, paths and lifecycle; profile-aware runtime support and tests. Owns the four manifest-owned guard drop-ins on fixed-singleton component units and profile/singleton unit-state admission. | Runtime operations execute only from a profile-pinned `/opt/<SHA>` install. The singleton base units, `/usr/lib` runtime, disk and credentials are not replaced. The guards affect only the fixed singleton; they must not gate or alter `feat/vm-approach`. Do not edit public `lab` grammar; provide the fixed helper protocol to #70. Coordinate PTY and metrics seams with #69/#68. |
 | #70 CLI/settings | `lab` public grammar and request construction for the fixed helper; common cross-distro bootstrap/update entrypoints; native OpenCode preference persistence; explicit preservation of `./lab vm prepare-dependencies`; legacy `lab-vm`/`tools/vm-owner-acceptance` compatibility dispatch; exact artifact allowlists in both `lib/vm/system-acceptance.py` and `tools/vm-system-install` update/rollback verification; generated-bytecode root fix plus install/provision/verify regressions. | No Little Mester settings command or setting-key allowlist. No profile metadata/lifecycle/GC policy here. Profile commands never load checkout lifecycle code. Preserve singleton as explicit `./lab vm system ...`; the existing global host-dependency command remains separate. Native package managers install dependencies only; the signed common artifact bootstraps/updates the helper and guards, while the fixed helper installs immutable SHA runtimes from committed Git trees. |
-| #69 terminal | Shared fixed-system/profile TUI SSH/PTy helper and actual interactive regressions; document observed key semantics. | Request JSON is consumed before interactive I/O; helper then reopens `/dev/tty`, restores it to fd 0/1/2, and `exec`s the pinned client in the existing foreground process group. Require TTY on all three streams. The typed context contains only a resolved fixed loopback port, canonical profile key/known-host paths, and validated TERM; no caller argv or remote command. Use fixed SSH options, `-tt`, `EscapeChar=none`, no forwarding, strict pinned host key, and fixed `/usr/local/bin/lm-opencode`. Preserve stdin bytes, output, resize/SIGWINCH, Ctrl+C, and exact SSH exit status; no JSON is mixed into TUI output. Disconnect leaves the guest tmux session. SSH private key is generated atomically at its canonical protected path and never staged to `/tmp` or workspace. Do not edit `system-vm.py`; #67 owns the profile call site and #70 public routing. |
+| #69 terminal | Shared fixed-system/profile TUI SSH/PTy helper and actual interactive regressions; document observed key semantics. | Request JSON is consumed before interactive I/O; helper then reopens `/dev/tty`, restores it to fd 0/1/2, and `exec`s the pinned client in the existing foreground process group. Require TTY on all three streams. The typed context contains only a resolved fixed loopback SSH port, canonical profile key/known-host paths, and validated TERM; no caller argv or remote command. Use fixed SSH options, `-tt`, `EscapeChar=none`, no forwarding, strict pinned host key, and fixed `/usr/local/bin/lm-opencode`. Preserve stdin bytes, output, resize/SIGWINCH, Ctrl+C, and exact SSH exit status; no JSON is mixed into TUI output. The client uses OpenCode's guest-local managed service; SSH disconnect does not stop the backend. SSH private key is generated atomically at its canonical protected path and never staged to `/tmp` or workspace. Do not edit `system-vm.py`; #67 owns the profile call site and #70 public routing. |
 | #68 metrics | Host collector availability projection and TUI sensor-specific rendering; fixture, history, stale/error and renderer tests. | Keep the canonical collector contract in `parent-metrics.py`. `/metrics` returns exact `{source,run_id,sequence,timestamp,cpu,memory,gpu,availability,temperatures}`; `run_id` is new per service process and `sequence` increases once per completed collection attempt. Identical cached payloads keep the same sequence. `/history?n=60` returns completed samples `{run_id,sequence,timestamp,gpu_util,vram_pct,gpu_temp,availability}`; unavailable readings and VRAM with no valid denominator are `null`, never zero, and a repeated request does not append a duplicate sample. `availability` has exactly `cpu`, `memory`, `gpus`, `temperatures`, each `available` or a collector code (`no_device`, `no_sensors`, `unsupported`, `permission_denied`, `timeout`, `collector_failed`, `malformed`). Unavailable CPU/memory/temperatures are `null`; unavailable GPU is `[]` with its reason. Server sets `Cache-Control: no-store`; client requests with `cache:"no-store"`. #67 owns per-profile service/history state, unit, runtime port file and QEMU guestfwd binding. TUI polls every 500 ms, preserves null chart gaps and renders unavailable values as `—`. A valid response refreshes freshness only when `(run_id,sequence)` advances; same-sequence cached responses, HTTP errors and malformed payloads do not. Use guest-monotonic `performance.now()` receipt time and mark retained last-known values stale after 2 seconds without a newer valid sample. No new host listener or transport. |
 | #66 integration | Contract, evidence ledger, common-base integration and final cross-stream verification. | No stream changes `feat/vm-approach-3`, pushes, merges, performs Ariadne operations, or reports owner acceptance without supplied evidence. |
 
 Known legacy shared-routing facts: `./lab vm tui` currently flows through `lab` →
 `tools/vm-owner-acceptance --system-vm tui` → `lab-vm system tui` →
 `lib/vm/system-vm.py`, which opens SSH with a forced PTY to the fixed guest
-launcher; the guest launch attaches through tmux. The profile implementation
+ launcher; the guest client uses OpenCode's default guest-local managed service. The profile implementation
 does not use that checkout-SHA dispatch path: the fixed control helper resolves
 the profile, then starts its pinned `/opt/<SHA>` profile entrypoint. For legacy
 `system verify|accept`, keep the existing owner-acceptance candidate/runner

@@ -65,7 +65,7 @@ class Stage(str, enum.Enum):
     PROFILE_FORCED_STOP_RECOVERY_RESTART = "profile_forced_stop_recovery_restart"
     TRANSIENT_PREPARE = "transient_prepare"
     TRANSIENT_BOOT = "transient_boot"
-    TRANSIENT_CONFIG_TMUX = "transient_config_tmux"
+    TRANSIENT_CONFIG_SERVICE = "transient_config_service"
     TRANSIENT_RESTRICTED_REBOOT_PERSISTENCE = "transient_restricted_reboot_persistence"
     TRANSIENT_SYNTHETIC_OAUTH = "transient_synthetic_oauth"
     TRANSIENT_CLEANUP = "transient_cleanup"

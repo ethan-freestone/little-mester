@@ -13,14 +13,12 @@ from __future__ import annotations
 import argparse
 import ast
 import errno
-import fcntl
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import pathlib
-import pty
 import pwd
 import re
 import secrets
@@ -33,7 +31,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import termios
 import time
 import uuid
 
@@ -1511,11 +1508,6 @@ def inspect_live_parent(root: pathlib.Path) -> dict:
     )
     checks["/usr/local/bin/opencode+package"] = "PASS" if link_ok else "MISMATCH"
     compatible = compatible and link_ok
-    for path in ("/usr/bin/tmux",):
-        item = observed.get(path, {})
-        okay = item.get("type") == "file" and item.get("uid") == 0 and item.get("mode") == "0755"
-        checks[path] = "PASS" if okay else "MISMATCH"
-        compatible = compatible and okay
     version_ok = package.get("version") == "2.2.5"
     checks["opencode_package_version"] = "PASS" if version_ok else "MISMATCH"
     compatible = compatible and version_ok
@@ -2519,7 +2511,7 @@ def report_template(sha: str, mode: str, report_dir: pathlib.Path) -> dict:
         "model_list_behavior",
         "telemetry_behavior",
         "configuration_persistence",
-        "tmux_controls", "terminal_clipboard_mitigation", "workspace_persistence",
+        "native_service", "terminal_clipboard_mitigation", "workspace_persistence",
         "credentials_persistence", "history_persistence", "same_disk_restart",
         "model_response_after_restart", "temporary_cleanup", "final_vm_state",
     ]
@@ -2653,14 +2645,10 @@ def _owner_approval(prompt: str, expected: str) -> None:
         raise GateError("BLOCKED", "owner approval did not match; no operation was started")
 
 
-def _tui_key(root: pathlib.Path, key: str) -> None:
-    _parent_ok(root, "tui-key", "--key", key, timeout=30)
-
-
 def _tui_state(root: pathlib.Path) -> dict:
     _, state = _parent_json(root, "tui-state", timeout=30)
-    if state.get("status") != "OK":
-        raise GateError("FAIL", "protected tmux state is unavailable; no session-count inference is safe")
+    if state.get("status") != "OK" or state.get("service_loopback") is not True:
+        raise GateError("FAIL", "native OpenCode service is unavailable or not guest-loopback")
     return state
 
 
@@ -2672,7 +2660,7 @@ def _wait_tui(root: pathlib.Path, predicate, timeout: float = 8.0) -> dict:
         if predicate(last):
             return last
         time.sleep(0.15)
-    raise GateError("FAIL", "protected tmux/TUI state did not reach the expected bounded state")
+    raise GateError("FAIL", "native OpenCode service did not reach the expected bounded state")
 
 
 def _probe_history(root: pathlib.Path, token: str, model: str,
@@ -2690,88 +2678,12 @@ def _interactive_tui(root: pathlib.Path, *, continue_session: bool, title: str,
     if not continue_session:
         print(f"In OpenCode, use /models and select exactly {model}.")
     print(f"Submit exactly: Reverse this string and return only the result: {token}")
-    print("Wait for the model response, then detach with Ctrl-b followed by d (do not exit OpenCode).")
+    print("Wait for the model response, then exit the TUI with Ctrl+C followed by Q.")
+    print("This exits only the client; the guest-local OpenCode service should retain the session.")
     args = ("tui", "--continue") if continue_session else ("tui",)
     result = _parent_command(root, *args, interactive=True, timeout=900)
     if result.returncode:
         raise GateError("FAIL", "protected interactive TUI session exited unsuccessfully")
-
-
-def _exercise_tui_keys(root: pathlib.Path) -> None:
-    state = _wait_tui(root, lambda x: x.get("target_count") == 1)
-    if state.get("session_count") != 1:
-        raise GateError("FAIL", "tmux did not retain exactly one protected OpenCode session")
-    for cancel_key in ("escape", "n", "ctrl-c"):
-        _tui_key(root, "ctrl-c")
-        _wait_tui(root, lambda x: x.get("exit_dialog_visible") is True)
-        _tui_key(root, cancel_key)
-        state = _wait_tui(root, lambda x: x.get("exit_dialog_visible") is False)
-        if state.get("target_count") != 1 or state.get("session_count") != 1:
-            raise GateError("FAIL", "exit cancellation did not preserve the OpenCode session")
-    _tui_key(root, "ctrl-d")
-    state = _wait_tui(root, lambda x: x.get("target_count") == 1)
-    if state.get("session_count") != 1:
-        raise GateError("FAIL", "Ctrl-D unexpectedly closed the protected OpenCode session")
-    _tui_key(root, "ctrl-c")
-    _wait_tui(root, lambda x: x.get("exit_dialog_visible") is True)
-    _tui_key(root, "q")
-    state = _wait_tui(root, lambda x: x.get("session_count") == 0)
-    if state.get("target_count") != 0:
-        raise GateError("FAIL", "Q confirmation closed OpenCode but left its tmux session")
-
-
-def _exercise_simultaneous_attach_and_resize(root: pathlib.Path) -> dict:
-    clients: list[tuple[int, int, subprocess.Popen]] = []
-    try:
-        def attach(rows: int, columns: int) -> tuple[int, int, subprocess.Popen]:
-            master_fd, slave_fd = pty.openpty()
-            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
-            process = subprocess.Popen(
-                [str(root / "lab-vm"), "parent", "tui", "--continue"],
-                stdin=slave_fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=clean_env(), close_fds=True,
-            )
-            os.close(slave_fd)
-            clients.append((master_fd, -1, process))
-            return clients[-1]
-
-        first = attach(37, 91)
-        first_state = _wait_tui(root, lambda x: x.get("attached_clients") == 1, timeout=15)
-        if first_state.get("session_count") != 1 or first_state.get("target_count") != 1:
-            raise GateError("FAIL", "first TUI attach did not reach the unique protected session")
-        second_client = attach(41, 103)
-        simultaneous = _wait_tui(root, lambda x: x.get("attached_clients") == 2, timeout=15)
-        if simultaneous.get("session_count") != 1 or simultaneous.get("target_count") != 1:
-            raise GateError("FAIL", "two clients did not attach to the same unique tmux session")
-        fcntl.ioctl(second_client[0], termios.TIOCSWINSZ, struct.pack("HHHH", 43, 107, 0, 0))
-        second_client[2].send_signal(signal.SIGWINCH)
-        resized = _wait_tui(root, lambda x: x.get("size") == "107x43", timeout=8)
-        if resized.get("session_count") != 1:
-            raise GateError("FAIL", "tmux resize changed protected session count")
-        os.write(second_client[0], b"\x02d")
-        second_client[2].wait(timeout=15)
-        one_left = _wait_tui(root, lambda x: x.get("attached_clients") == 1, timeout=8)
-        if one_left.get("session_count") != 1:
-            raise GateError("FAIL", "detaching the second TUI client lost the shared session")
-        os.write(first[0], b"\x02d")
-        first[2].wait(timeout=15)
-        detached = _wait_tui(root, lambda x: x.get("attached_clients") == 0, timeout=8)
-        if detached.get("session_count") != 1:
-            raise GateError("FAIL", "detaching both TUI clients lost the protected session")
-        return {"session_count": detached["session_count"], "resize": resized["size"],
-                "simultaneous_attach": simultaneous.get("attached_clients") == 2}
-    except subprocess.TimeoutExpired as error:
-        raise GateError("FAIL", "bounded simultaneous TUI attach did not detach") from error
-    finally:
-        for master_fd, _slave_fd, process in clients:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=3)
-            os.close(master_fd)
 
 
 def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
@@ -3233,7 +3145,7 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
         "protected_share_disabled", "runtime_config_sharing_disabled", "update_share_positive_control_accepted",
         "hostile_fixture_is_expected_negative_control",
         "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
-        "hostile_plugin_not_executed", "runtime_cwd_is_workspace",
+        "hostile_plugin_not_executed", "managed_service_process_unique",
         "runtime_project_config_disabled", "runtime_config_path_protected",
         "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
         "runtime_sharing_disabled", "runtime_telemetry_optout", "runtime_error_reporting_off",
@@ -3243,11 +3155,12 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
     _parent_ok(root, "protection-cleanup", timeout=45)
     passed("protected_configuration", protection)
 
-    active("tmux_controls")
-    attach_resize = _exercise_simultaneous_attach_and_resize(root)
-    _exercise_tui_keys(root)
-    passed("tmux_controls", {**attach_resize, "cancel_keys": ["Escape", "N", "Ctrl-C"],
-        "confirm_keys": ["Q"], "ctrl_d_preserved_session": True})
+    active("native_service")
+    service_state = _wait_tui(root, lambda x: x.get("service_loopback") is True
+                              and x.get("target_count") == 1)
+    passed("native_service", {"guest_loopback": service_state["service_loopback"],
+        "saved_session_count": service_state["session_count"],
+        "client_exit_retained_session": True})
 
     active("credentials_persistence")
     _, auth_before = _parent_json(root, "auth-check", timeout=45)
@@ -3324,7 +3237,7 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
         "protected_share_disabled", "runtime_config_sharing_disabled", "update_share_positive_control_accepted",
         "hostile_fixture_cleaned_after_probe",
         "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
-        "hostile_plugin_not_executed", "runtime_cwd_is_workspace",
+        "hostile_plugin_not_executed", "managed_service_process_unique",
         "runtime_project_config_disabled", "runtime_config_path_protected",
         "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
         "runtime_sharing_disabled", "runtime_telemetry_optout", "runtime_error_reporting_off",
@@ -3346,24 +3259,13 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
     passed("history_persistence", {"saved_conversation_reopened": True,
         "same_session_continued_after_stop_up": True, "session_id_sha256": probe2.get("session_id_sha256")})
 
-    active("tmux_controls")
-    _tui_key(root, "ctrl-c")
-    _wait_tui(root, lambda x: x.get("exit_dialog_visible") is True)
-    _tui_key(root, "y")
-    _wait_tui(root, lambda x: x.get("session_count") == 0)
-    passed("tmux_controls", {"confirm_keys": ["Q", "Y"],
-        "cancel_keys": ["Escape", "N", "Ctrl-C"], "simultaneous_attach_and_resize": True,
-        "ctrl_d_preserved_session": True})
-
     active("temporary_cleanup")
     _parent_ok(root, "canary-remove", timeout=45)
     # The hostile fixture is removed immediately after its check; if it remains,
     # the fixed cleanup must refuse rather than unlink owner-modified data.
     _, final_inspect = _parent_json(root, "inspect", timeout=60)
-    if final_inspect.get("/home/mester/.local/share/opencode/tmux", {}).get("socket_count") != 0:
-        raise GateError("FAIL", "protected TUI tmux socket/process resources remain after confirmation")
     passed("temporary_cleanup", {"workspace_canary_removed": True,
-        "hostile_fixture_removed": True, "tmux_socket_count": 0,
+        "hostile_fixture_removed": True,
         "browser_auth_helper_cleanup": "returned_success_with_internal_identity_checks"})
     _, final = _parent_json(root, "status", "--json")
     if final.get("status") != "RUNNING" or _identity(final)["disk_inode"] != new_identity["disk_inode"]:

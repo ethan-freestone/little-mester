@@ -1402,27 +1402,54 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 auth_launcher = protected["/usr/local/libexec/lm-opencode-auth"]["content"]
                 guest_helper = protected["/usr/local/libexec/lm-guest-user-dirs.py"]["content"]
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", profile)
-                self.assertIn("little-mester-exit-confirm", profile)
-                self.assertIn("tmux new-session -A -s little-mester-opencode", launcher)
+                self.assertIn("lm-opencode-cli-config.py", profile)
+                self.assertIn("/usr/local/libexec/lm-opencode \"$@\"", launcher)
+                self.assertNotIn("tmux", launcher)
                 self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", runner)
                 self.assertNotIn("XDG_CONFIG_HOME=/etc", runner)
                 self.assertIn("OPENCODE_CONFIG=/etc/opencode/opencode.json", runner)
                 self.assertIn("HTTP_PROXY=http://10.0.2.100:3128", runner)
                 self.assertIn("HTTPS_PROXY=http://10.0.2.100:3128", runner)
                 self.assertIn("OPENCODE_DISABLE_PROJECT_CONFIG=1", runner)
-                self.assertIn("exec /usr/local/bin/opencode --standalone", runner)
+                self.assertIn("opencode service get hostname", runner)
+                self.assertIn("opencode service status", runner)
+                self.assertIn("service_port=${1#http://127.0.0.1:}", runner)
+                self.assertIn("*[!0-9]*", runner)
+                self.assertIn("guest-loopback", runner)
+                self.assertNotIn("OPENCODE_PASSWORD", runner)
+                self.assertIn("exec /usr/local/bin/opencode \"$@\"", runner)
+                self.assertNotIn("--standalone", runner)
+                guard_start = runner.index("service_status_is_loopback() {")
+                guard_end = runner.index("\n}\n", guard_start) + 2
+                service_guard = runner[guard_start:guard_end]
+                for status in ("stopped", "http://127.0.0.1:1",
+                               "http://127.0.0.1:49374", "http://127.0.0.1:65535"):
+                    with self.subTest(service_status=status):
+                        result = real_run(
+                            ["/bin/sh", "-c", service_guard + '\nservice_status_is_loopback "$1"',
+                             "guard", status], check=False)
+                        self.assertEqual(result.returncode, 0)
+                for status in ("", "running", "http://0.0.0.0:49374",
+                               "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                               "http://127.0.0.1:999999999999",
+                               "http://127.0.0.1:49374 extra",
+                               "http://127.0.0.1:49374\nhttp://0.0.0.0:22"):
+                    with self.subTest(service_status=status):
+                        result = real_run(
+                            ["/bin/sh", "-c", service_guard + '\nservice_status_is_loopback "$1"',
+                             "guard", status], check=False)
+                        self.assertNotEqual(result.returncode, 0)
                 self.assertIn("prepare-auth", auth_launcher)
                 self.assertIn("auth login openai --method chatgpt-browser", auth_launcher)
-                self.assertIn("TMUX_TMPDIR=/home/mester/.local/share/opencode/tmux", launcher)
+                self.assertNotIn("TMUX_TMPDIR", launcher)
                 self.assertEqual(guest_helper.encode(), (ROOT / "lib/vm/guest-user-dirs.py").read_bytes())
-                self.assertIn("little-mester-exit-confirm", runner)
+                self.assertIn("lm-opencode-cli-config.py", runner)
                 self.assertIn("little-mester-host-metrics-tui", runner)
                 self.assertNotIn("guest-opencode-preferences.py", runner)
                 self.assertIn("XDG_CONFIG_HOME=/home/mester/.config", auth_launcher)
-                cli_export = next(line for line in profile.splitlines()
-                                  if line.startswith("export OPENCODE_CLI_CONFIG_CONTENT="))
-                cli_content = json.loads(cli_export.split("=", 1)[1].strip("'"))
-                self.assertEqual(cli_content["keybinds"], {"app.exit": "none", "prompt.clear": "none"})
+                self.assertIn("lm-opencode-cli-config.py", profile)
+                cli_helper = protected["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
+                self.assertEqual(cli_helper.encode(), (ROOT / "lib/vm/opencode-cli-config.py").read_bytes())
                 self.assertIn("test \"$(opencode --version)\" = 'opencode v2.2.5'",
                               config["runcmd"][0][-1])
                 self.assertIn("guest-user-dirs.py prepare-opencode 1000",
@@ -1430,7 +1457,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 for script in (launcher, runner, auth_launcher):
                     self.assertEqual(real_run(["/bin/sh", "-n"], input=script.encode(),
                                               check=False).returncode, 0)
-                self.assertEqual(config["packages"], ["tmux", "nodejs", "npm"])
+                self.assertEqual(config["packages"], ["nodejs", "npm"])
                 self.assertIn("@opencode/cli@2.2.5", config["runcmd"][0][-1])
                 port = 22345
                 directory_fd = parent_state._open_directory_chain(create=False, home_override=self.home)

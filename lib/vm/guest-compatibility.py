@@ -67,14 +67,10 @@ def expected_inventory(workspace_path: str = SYSTEM_WORKSPACE) -> dict[str, dict
         "/etc/ssh/sshd_config.d/99-little-mester-parent.conf":
             b"HostKeyAlgorithms ssh-ed25519\n",
     }
-    cli_config = json.dumps({
-        "plugins": ["/etc/opencode/plugins/little-mester-exit-confirm"],
-        "keybinds": {"app.exit": "none", "prompt.clear": "none"},
-    }, separators=(",", ":"))
     payloads["/etc/profile.d/little-mester-opencode.sh"] = (
         "export OPENCODE_CONFIG=/etc/opencode/opencode.json\n"
-        f"export OPENCODE_CLI_CONFIG_CONTENT='{cli_config}'\n"
-        "export OPENCODE_DISABLE_PROJECT_CONFIG=1\n").encode()
+        + contract.PROFILE_CLI_CONFIG_SCRIPT
+        + "export OPENCODE_DISABLE_PROJECT_CONFIG=1\n").encode()
     modes = {path: int(mode, 8) for path, (_data, mode) in assets.items()}
     modes.update({path: 0o644 for path in plugin_assets})
     modes["/etc/opencode/opencode.json"] = 0o644

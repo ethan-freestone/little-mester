@@ -75,6 +75,7 @@ FILES = {
     "lib/vm/executable-policy.py":
         ("/usr/lib/little-mester-vm/executable-policy.py", 0o644),
     "lib/vm/parent-session-contract.py": ("/usr/lib/little-mester-vm/parent-session-contract.py", 0o644),
+    "lib/vm/opencode-cli-config.py": ("/usr/lib/little-mester-vm/opencode-cli-config.py", 0o644),
     "lib/vm/parent-guest-probes.py":
         ("/usr/lib/little-mester-vm/parent-guest-probes.py", 0o644),
     "lib/vm/guest-compatibility.py": ("/usr/lib/little-mester-vm/guest-compatibility.py", 0o644),
@@ -149,6 +150,7 @@ UPDATE_ADDITIONALS = frozenset({
     "lib/vm/guest-bootstrap.py",
     "lib/vm/host-metrics-contract.py",
     "lib/vm/parent-guest-probes.py",
+    "lib/vm/opencode-cli-config.py",
     "agent/opencode/plugins/host-metrics-tui/package.json",
     "agent/opencode/plugins/host-metrics-tui/tui.tsx",
     "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js",
@@ -181,6 +183,7 @@ PERMANENT_INTERLOCK_RELATIVES = frozenset({
     "lib/vm/parent-metrics-collect.py",
     "lib/vm/parent-qemu.py",
     "lib/vm/parent-session-contract.py",
+    "lib/vm/opencode-cli-config.py",
     "lib/vm/parent-guest-probes.py",
     "lib/vm/guest-compatibility.py",
     "lib/vm/guest-bootstrap.py",

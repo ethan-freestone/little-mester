@@ -74,6 +74,8 @@ jobs:
         env:
           LM_DEFER_PRIVILEGED_SCANNER_INSTALL: '1'
         run: scripts/validate python-tests
+      - name: Run pinned OpenCode real-PTY terminal regressions
+        run: python3 scripts/verify-exit-confirm.py
       - name: Bootstrap exact disposable profile runtime for privileged scanner tests
         run: python3 tests/ci-kvm-system-unit.py --bootstrap-profile-control
       - name: Run privileged scanner tests against the public bootstrap runtime
@@ -158,9 +160,9 @@ jobs:
       - name: Provision transient cloud-init guest and prove SSH readiness
         timeout-minutes: 18
         run: bash tests/ci-kvm-stage.sh --stage boot --run-dir "$LM_CI_STATE_DIR"
-      - name: Verify protected OpenCode config, TUI, and tmux
+      - name: Verify protected OpenCode config, TUI, and native service
         timeout-minutes: 5
-        run: bash tests/ci-kvm-stage.sh --stage config-tmux --run-dir "$LM_CI_STATE_DIR"
+        run: bash tests/ci-kvm-stage.sh --stage config-service --run-dir "$LM_CI_STATE_DIR"
       - name: Verify restricted reboot and persistence
         timeout-minutes: 5
         run: bash tests/ci-kvm-stage.sh --stage restricted-reboot-persistence --run-dir "$LM_CI_STATE_DIR"
