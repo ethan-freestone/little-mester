@@ -36,14 +36,21 @@ CLI_CONFIG_SPEC.loader.exec_module(CLI_CONFIG_HELPER)
 class ProjectConfigIsolationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.binary = shutil.which("opencode")
+        requested_binary = os.environ.get("LM_OPENCODE_TEST_BINARY")
+        cls.binary = requested_binary or shutil.which("opencode")
         if cls.binary is None:
-            raise unittest.SkipTest("pinned OpenCode v2.2.5 is unavailable")
+            raise unittest.SkipTest("pinned OpenCode test binary is unavailable")
+        cls.expected_version = os.environ.get(
+            "LM_OPENCODE_TEST_EXPECTED_VERSION", "2.2.5")
         version = subprocess.run([cls.binary, "--version"], check=False,
                                  capture_output=True, text=True, timeout=5,
                                  env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
-        if version.returncode != 0 or version.stdout.strip() != "opencode v2.2.5":
-            raise unittest.SkipTest("tests require exactly OpenCode v2.2.5")
+        expected_output = f"opencode v{cls.expected_version}"
+        if version.returncode != 0 or version.stdout.strip() != expected_output:
+            message = f"tests require exactly {expected_output}; observed an unexpected binary"
+            if requested_binary:
+                raise AssertionError(message)
+            raise unittest.SkipTest(message)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="opencode-project-config-")

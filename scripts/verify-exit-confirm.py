@@ -202,17 +202,19 @@ def run_case(label: str, scenario, *, native_cli_config: dict | None = None) -> 
 
 def main() -> int:
     global OPENCODE_BINARY
-    OPENCODE_BINARY = shutil.which("opencode")
+    OPENCODE_BINARY = os.environ.get("LM_OPENCODE_TEST_BINARY") or shutil.which("opencode")
+    expected_version = os.environ.get("LM_OPENCODE_TEST_EXPECTED_VERSION", "2.2.5")
+    expected_output = f"opencode v{expected_version}"
     if OPENCODE_BINARY is None:
-        sys.exit("opencode v2.2.5 is required on PATH")
+        sys.exit(f"OpenCode {expected_output} is required on PATH")
     try:
         version = subprocess.run([OPENCODE_BINARY, "--version"], check=False,
                                  capture_output=True, text=True, timeout=5,
                                  env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
     except (OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"could not verify pinned OpenCode version: {error}")
-    if version.returncode != 0 or version.stdout.strip() != "opencode v2.2.5":
-        sys.exit("OpenCode v2.2.5 is required; refusing to test an unpinned binary")
+    if version.returncode != 0 or version.stdout.strip() != expected_output:
+        sys.exit(f"OpenCode {expected_output} is required; refusing to test an unexpected binary")
 
     failures = []
 
