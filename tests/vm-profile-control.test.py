@@ -361,8 +361,11 @@ class SystemAcceptanceControlManifestTests(unittest.TestCase):
             raise AssertionError(f"unexpected historical Git command: {argv}")
 
         with tempfile.TemporaryDirectory(prefix="historical-profile-bootstrap-") as temporary:
+            expected_helper_read = mock.Mock(return_value=subprocess.CompletedProcess(
+                [], 0, helper_bytes, b""))
             with (mock.patch.dict(os.environ, {"RUNNER_TEMP": temporary}),
                   mock.patch.object(CI_PROFILE, "run", side_effect=historical_git),
+                  mock.patch.object(CI_PROFILE.subprocess, "run", expected_helper_read),
                   mock.patch.object(CI_PROFILE, "run_public_cli_approved",
                                     side_effect=public_bootstrap) as public_cli,
                   mock.patch.object(CI_PROFILE.SINGLETON_CI, "protected_file_bytes",
@@ -377,6 +380,7 @@ class SystemAcceptanceControlManifestTests(unittest.TestCase):
                 CI_PROFILE.qualify_public_historical_control_installation()
             public_cli.assert_called_once()
             self.assertEqual(public_cli.call_args.kwargs["timeout"], 1800)
+            expected_helper_read.assert_called_once()
             self.assertFalse(list(pathlib.Path(temporary).iterdir()))
 
     def test_hosted_transition_bootstraps_historical_generation_before_current_update(self):
