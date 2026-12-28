@@ -392,11 +392,74 @@ jobs:
       - name: Exercise real libguestfs statvfs Python contract
         if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          LM_TEST_REAL_LIBGUESTFS: '1'
         run: |
-          /usr/bin/python3 tests/vm-managed-components.test.py \
-            ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract
+          set -Eeuo pipefail
+          umask 077
+          diagnostic_log="$(mktemp "$RUNNER_TEMP/libguestfs-contract.XXXXXX")"
+          trap 'rm -f -- "$diagnostic_log"' EXIT
+          printf 'guestfs ordinary identity: '
+          id
+          /usr/bin/supermin --version
+          /usr/bin/qemu-system-x86_64 --version | head -n 1
+          shopt -s nullglob
+          kernels=(/boot/vmlinuz-*)
+          if ((${#kernels[@]} == 0)); then
+            printf 'guestfs_kernel=not-found-under-/boot\n'
+          fi
+          for kernel in "${kernels[@]}"; do
+            metadata="$(stat -c '%a %U:%G %n' -- "$kernel")"
+            modules="/lib/modules/${kernel##*/vmlinuz-}"
+            if [[ -r "$kernel" ]]; then ordinary_access=readable; else ordinary_access=denied; fi
+            if sudo -n test -r "$kernel"; then root_access=readable; else root_access=denied; fi
+            printf 'guestfs_kernel ordinary=%s root=%s metadata=%s\n' \
+              "$ordinary_access" "$root_access" "$metadata"
+            if [[ -d "$modules" && -r "$modules" && -x "$modules" ]]; then
+              ordinary_modules=readable
+            else
+              ordinary_modules=unavailable
+            fi
+            if sudo -n test -d "$modules" -a -r "$modules" -a -x "$modules"; then
+              root_modules=readable
+            else
+              root_modules=unavailable
+            fi
+            printf 'guestfs_modules ordinary=%s root=%s path=%s\n' \
+              "$ordinary_modules" "$root_modules" "$modules"
+          done
+
+          # First capture the original ordinary-user behavior with bounded
+          # libguestfs/supermin diagnostics. Its result is diagnostic only.
+          set +e
+          env LM_TEST_REAL_LIBGUESTFS=1 LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 \
+            /usr/bin/timeout --signal=TERM --kill-after=15s 4m \
+            /usr/bin/python3 tests/vm-managed-components.test.py \
+              ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract \
+              2>&1 | tail -c 20000 >"$diagnostic_log"
+          ordinary_status=${PIPESTATUS[0]}
+          set -e
+          printf 'guestfs ordinary-user contract exit_status=%s\n' "$ordinary_status"
+          if (( ordinary_status != 0 )); then
+            tail -c 20000 -- "$diagnostic_log"
+          fi
+
+          # Production launches the offline updater from the fixed privileged
+          # helper. Repeat with that execution identity; do not chmod /boot or
+          # otherwise change host kernel permissions.
+          : >"$diagnostic_log"
+          set +e
+          sudo -n env LM_TEST_REAL_LIBGUESTFS=1 LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 \
+            /usr/bin/timeout --signal=TERM --kill-after=15s 6m \
+            /usr/bin/python3 tests/vm-managed-components.test.py \
+              ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract \
+              2>&1 | tail -c 20000 >"$diagnostic_log"
+          privileged_status=${PIPESTATUS[0]}
+          set -e
+          if (( privileged_status != 0 )); then
+            printf 'guestfs production-like contract exit_status=%s\n' "$privileged_status" >&2
+            tail -c 20000 -- "$diagnostic_log" >&2
+            exit "$privileged_status"
+          fi
+          tail -n 8 -- "$diagnostic_log"
       - name: Report ordinary runner user-namespace policy without changing it
         run: |
           knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
