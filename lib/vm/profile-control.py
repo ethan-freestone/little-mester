@@ -9807,14 +9807,18 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                             raise Refused("managed-component transition is not recognized")
                     _verify_profile_guest_out_of_scope_assets(handle, new_contract)
                     if component_target is not None:
+                        target_contract = target_component
+                        verified_files = component_files
+                        if target_contract is None or verified_files is None:
+                            raise Refused("verified managed-component artifacts are unavailable")
                         _sync_profile_guest_launchers(
                             handle, old_assets, new_assets, apply=False)
                         if before_mutation is not None:
                             before_mutation(package["version"], disk_info)
                         _guestfs_clear_component_temporaries(handle)
-                        _guestfs_component_space_preflight(handle, component_files)
+                        _guestfs_component_space_preflight(handle, verified_files)
                         _materialize_opencode_component(
-                            handle, target_component, component_files,
+                            handle, target_contract, verified_files,
                             source_component_version or package["version"])
                     elif before_mutation is not None:
                         before_mutation(package["version"], disk_info)
@@ -9912,18 +9916,21 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int, *,
 
             def establish_gate(source_component_version: str, disk_info) -> None:
                 nonlocal pending_record
+                target_contract = target_component
+                if target_contract is None:
+                    raise Refused("managed-component target contract is unavailable")
                 if pending_record is not None:
                     if ((pending_record["disk_device"], pending_record["disk_inode"])
                             != (disk_info.st_dev, disk_info.st_ino)):
                         raise Refused("pending update disk identity changed")
                     if (pending_record["target_contract_sha256"]
                             != hashlib.sha256(json.dumps(
-                                target_component, sort_keys=True,
+                                target_contract, sort_keys=True,
                                 separators=(",", ":")).encode("utf-8")).hexdigest()):
                         raise Refused("pending update target contract changed")
                     return
                 contract_digest = hashlib.sha256(json.dumps(
-                    target_component, sort_keys=True, separators=(",", ":")
+                    target_contract, sort_keys=True, separators=(",", ":")
                 ).encode("utf-8")).hexdigest()
                 pending_record = {
                     "schema_version": 1,
@@ -9936,10 +9943,10 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int, *,
                     "target_runtime_sha": runtime_sha,
                     "target_manifest_sha256": new_manifest,
                     "source_component_version": source_component_version,
-                    "target_component_version": target_component["version"],
+                    "target_component_version": target_contract["version"],
                     "target_contract_sha256": contract_digest,
                     "artifact_integrities": [row["integrity"]
-                                              for row in target_component["artifacts"]],
+                                              for row in target_contract["artifacts"]],
                 }
                 _write_profile_update_pending(instance, pending_record)
 
