@@ -205,6 +205,21 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
                     "gid": 0,
                 })
 
+    def test_logo_plugin_assets_are_candidate_derived_in_both_workspaces(self):
+        source_root = ROOT / "agent/opencode/plugins/little-mester-logo"
+        for workspace in ("/workspace", "/home/mester/workspace"):
+            expected = compatibility.expected_inventory(workspace)
+            for name in ("package.json", "tui.tsx"):
+                path = f"/etc/opencode/plugins/little-mester-logo/{name}"
+                with self.subTest(workspace=workspace, path=path):
+                    self.assertEqual(expected[path], {
+                        "kind": "file",
+                        "sha256": hashlib.sha256((source_root / name).read_bytes()).hexdigest(),
+                        "mode": 0o644,
+                        "uid": 0,
+                        "gid": 0,
+                    })
+
     def test_each_metrics_plugin_digest_mismatch_has_its_derived_label(self):
         expected, document = _candidate_response()
 

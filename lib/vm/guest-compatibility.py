@@ -57,6 +57,7 @@ def expected_inventory(workspace_path: str = SYSTEM_WORKSPACE) -> dict[str, dict
     contract = _contract_module()
     assets = contract.assets_for_workspace(workspace_path)
     plugin_assets = dict(contract.PROTECTED_PLUGIN_ASSETS)
+    plugin_assets.update(contract.LOGO_PLUGIN_ASSETS)
     if workspace_path == SYSTEM_WORKSPACE:
         plugin_assets.update(contract.METRICS_PLUGIN_ASSETS)
     protected_config = json.dumps(

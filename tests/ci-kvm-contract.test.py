@@ -104,6 +104,8 @@ class HostedKvmCommandTests(unittest.TestCase):
                          [environment["LM_CI_PUBLIC_KEY"]])
         self.assertIn("runcmd", user_data)
         written_paths = {entry.get("path") for entry in user_data["write_files"]}
+        self.assertIn("/etc/opencode/plugins/little-mester-logo/package.json", written_paths)
+        self.assertIn("/etc/opencode/plugins/little-mester-logo/tui.tsx", written_paths)
         self.assertNotIn("/usr/local/libexec/lm-ci-kvm-egress-probe", written_paths)
         self.assertNotIn("/etc/sudoers.d/lm-ci-kvm-egress-probe", written_paths)
         install_script = user_data["runcmd"][0][2]

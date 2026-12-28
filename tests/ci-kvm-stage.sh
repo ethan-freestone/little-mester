@@ -688,6 +688,10 @@ for path, content in contract.PROTECTED_PLUGIN_ASSETS.items():
     files.append({"path": path,
                   "owner": "root:root", "permissions": "0644", "encoding": "b64",
                   "content": base64.b64encode(content).decode("ascii")})
+for path, content in contract.LOGO_PLUGIN_ASSETS.items():
+    files.append({"path": path,
+                  "owner": "root:root", "permissions": "0644", "encoding": "b64",
+                  "content": base64.b64encode(content).decode("ascii")})
 install_command = r'''set -Eeuo pipefail
 storage_report() {
   phase=$1
