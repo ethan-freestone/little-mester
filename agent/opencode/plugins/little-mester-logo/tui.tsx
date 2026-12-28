@@ -123,7 +123,11 @@ function Home(props: { context: Plugin.Context }) {
     let timer = setTimeout(look, 0)
     onCleanup(() => clearTimeout(timer))
   })
-  createEffect(() => { if (frame()) showStock(!fits()) })
+  createEffect(() => {
+    if (!frame()) return
+    if (fits()) showStock(false)
+    else showStock(true)
+  })
   onCleanup(() => showStock(true))
   return <box ref={(node: Renderable) => (here = node)} width="100%" alignItems="center" flexShrink={0}>
     <Show when={settled() && fits()}>
