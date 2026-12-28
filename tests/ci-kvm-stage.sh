@@ -1068,7 +1068,7 @@ test "$(stat -c %a /home/mester/.local/share/opencode/opencode.db)" = 600
 test "$(stat -c %a /home/mester/.local/share/opencode/auth.json)" = 600'
 capture_tui_probe reattach 4 "$tmp" "$tmp_root" ssh_tty_guest "$repo_root/tests/ci-tui-diagnostic.py" fail
 ssh_guest '/usr/local/bin/opencode service status | grep -Eq "http://127[.]0[.]0[.]1:[0-9]+"'
-printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode @SUPPORTED_OPENCODE_VERSION@, protected config, native managed service and persistent workspace fixture\\n'
+printf 'KVM_M2_INTEGRATION_PASS: real KVM guest, SSH, pinned OpenCode runtime, protected config, native managed service and persistent workspace fixture\\n'
 python3 -I "$state_helper" set "${state_args[@]}" \
   --field persistence_content_sha256 --value "$persistence_content_sha256" \
   --field persistence_mount_sha256 --value "$persist_mount_sha256" \

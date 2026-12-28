@@ -79,6 +79,7 @@ class HostedKvmCommandTests(unittest.TestCase):
 
     def test_generated_nocloud_seed_separates_cloud_and_network_config(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        self.assertNotIn("pinned OpenCode @SUPPORTED_OPENCODE_VERSION@", stage)
         generator_start = 'python3 - <<\'PY\' >"$tmp/user-data"\n'
         generator_end = '\nPY\ncat >"$tmp/meta-data"'
         generator = stage.split(generator_start, 1)[1].split(generator_end, 1)[0]
