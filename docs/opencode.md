@@ -260,11 +260,11 @@ remain unverified until that check is returned.
 
 ### J.13 OpenCode version policy and 2.6.7 candidate
 
-OpenCode `2.6.7` is the proposed next stable candidate, not yet a promoted
+OpenCode `2.6.7` is the reviewed upgrade candidate, not yet a promoted
 production runtime. Managed-service persistence, full metrics/auth qualification,
-hosted KVM and physical-owner acceptance remain separate gates. The exact
-version and npm artifact integrity policy is centralized in
-`lib/vm/opencode-version.py`; no floating `latest` install is permitted.
+hosted KVM and physical-owner acceptance remain separate gates. The exact version
+and npm artifact integrity policy is centralized in `lib/vm/opencode-version.py`;
+no floating `latest` install is permitted.
 
 Fresh guest provisioning verifies the npm wrapper and both Linux x64 package
 artifact SRI values before installing 2.6.7. Compatibility/readiness probes and
@@ -272,13 +272,18 @@ owner acceptance require the exact output `opencode v2.6.7`. The complete
 runtime TUI plugin contract (exit confirmation, footer logo, and host metrics
 where available) must be exercised against that binary before promotion.
 
-The current offline profile update only synchronizes protected launcher assets;
-it does not install a new OpenCode npm package. It refuses to commit a runtime
-pin when the guest package version does not match the target. Existing 2.2.5
-persistent profiles therefore remain unsupported for this promotion until a
-reviewed package migration/rollback design preserves disk identity, credentials,
-database/history, settings, plugins and workspace. Do not treat launcher update,
-pin change, or disk recreation as that migration.
+The offline profile update now has a fixed, bounded OpenCode package adapter for
+an existing 2.2.5 profile. It verifies the target runtime contract and upstream
+artifact identities, materializes only enumerated Linux x64 package files
+without running npm lifecycle scripts, durably gates profile startup before
+guest mutation, and publishes the runtime pin only after package and launcher
+verification. An interrupted transaction is recovered by retrying the same
+target; source and target runtimes remain protected while the gate is pending.
+This preserves the existing disk and user state in synthetic coverage, but is
+not yet real-guest or physical-owner acceptance. Data compatibility is
+forward-only after first launch, so recovery is not a binary rollback after the
+upgraded CLI has been used. Do not recreate or delete a persistent disk as an
+upgrade workaround.
 
 The candidate upgrade investigation found no documented native setting for
 changing the TUI dialogue background. OpenCode themes configure semantic colors,

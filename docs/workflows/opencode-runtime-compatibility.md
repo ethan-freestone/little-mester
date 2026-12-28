@@ -37,15 +37,17 @@
    service/session state in its protected guest user store. Auth, database/history,
    workspace, and persistent disk behavior must be verified on the same disk.
   - **Updates:** no unattended rolling update. Fresh provisioning installs the
-  candidate pin. The existing stopped-profile updater refreshes only bounded
-  managed launch assets; it does not update the installed npm package. It now
-  refuses to commit a runtime pin when the guest package metadata does not
-  already match the target version. Therefore existing 2.2.5 disks do not yet
-  have a supported 2.6.7 migration path. Do not run profile update as an OpenCode
-  upgrade and do not recreate/delete a persistent disk as a workaround. A
-  separate reviewed package migration with backup, rollback and persistence
-  qualification remains required before this candidate can be called a
-  complete existing-profile upgrade.
+  candidate pin. A fixed, bounded offline adapter now upgrades the managed
+  OpenCode package on an existing 2.2.5 disk. It verifies pinned upstream
+  artifacts, materializes only enumerated package files without executing npm
+  lifecycle code, durably blocks startup before guest mutation, and publishes
+  the runtime pin only after package and launcher verification. If interrupted,
+  retry the same target; pending source and target runtimes are protected from
+  pruning. The local synthetic transition and failure tests are not real-guest
+  upgrade evidence. The candidate is not promoted until hosted KVM and owner
+  acceptance pass. Data compatibility is forward-only after first launch, so
+  there is no binary rollback after the upgraded CLI has been used; do not
+  recreate or delete a persistent disk as a workaround.
 
 ## Forward compatibility roadmap (not implemented by Phase 1 M2)
 
