@@ -10,8 +10,8 @@
 
 ### Current status
 - Done: logo plugin rewritten to the v2 plugin contract; config wiring moved to v2 mechanisms (J.2).
-- Not confirmed: whether the logo actually renders on the home screen (see J.4).
-- Rule: record test results in J.4. Do not add assumptions to this section.
+- Owner reports that Claude qualified the replacement/fallback plugin behavior against OpenCode 2.6.7. This is owner-provided qualification, not an independent physical-terminal acceptance result.
+- The stock-logo replacement is intentionally version-sensitive and depends on the 2.6.7 home-screen render tree; `home.footer` remains the supported fallback (see J.4).
 
 ### J.1 We run OpenCode v2. Do not use v1 docs or examples.
 
@@ -70,12 +70,13 @@ agent/opencode/plugins/little-mester-logo/
 - `render` must return JSX, not a component reference.
 - `setup` returns the unregister function from `context.ui.slot(...)`.
 
-### J.4 Unverified. Test, then record the result here.
+### J.4 Logo behavior and qualification boundary
 
-1. **Home-logo slot.** The documented v2 slots are `app`, `home.footer`, `home.footer.status`, `prompt.footer`, `prompt.footer.status`, `prompt.footer.file`, `session.composer.top`, `sidebar.content`, `sidebar.footer`. There is no documented logo slot. The plugin currently uses `prepend: "home.footer"`, which shows our logo but does **not** replace the built-in one. To test replacing it, try `replace: "home.logo"` (guessed name). If it fails, check `packages/plugin/src/tui/` in https://github.com/anomalyco/opencode for the real slot list, or ask upstream for one.
-2. **`context.theme.text.subdued`.** Used for the lower logo lines. Not in the docs. Falls back to the default color if undefined. **Verified:** the resolved theme (`@opencode/theme` 2.1.2) exposes `text.base`, `text.muted` and `text.faint` — there is no `text.subdued`. The metrics plugin uses `text.muted` (with a literal fallback).
-3. **JSX pragma.** `tui.tsx` has no `@jsxImportSource` pragma because the v2 docs' JSX examples do not use one. If JSX fails to resolve, restore `/** @jsxImportSource @opentui/solid */`.
-4. **Directory-path plugin form** (`/etc/opencode/plugins/<name>` in `plugins`) with a `.tsx` entry. The docs show directory paths and `./tui` exports, but not `.tsx` entries specifically.
+This is a temporary compatibility workaround, not an upstream logo API. The managed plugin registers through the documented `home.footer` slot, then on the pinned and qualified OpenCode 2.6.7 layout makes a bounded best-effort search for the stock home-screen block logo and portals the Little Mester mark into that renderable. It relies on renderable ancestry/children and a block-glyph heuristic. If the expected layout cannot be identified, it uses the supported footer slot; `place: "footer"` skips replacement deliberately. If discovery or custom rendering fails, the stock interface is left visible and plugin errors are contained so OpenCode startup, session navigation, input, resizing and other plugins remain usable. This workaround must be reviewed on every OpenCode upgrade. Prefer an official upstream logo slot as soon as one exists, and remove this portal/layout workaround as a required part of that upgrade before accepting the new runtime.
+
+The mark is eligible at widths of at least 72 columns and heights of at least 24 rows (including 80×24); smaller terminals keep the stock logo when located, and unsafe/failed rendering leaves stock UI untouched. It restores stock children on cleanup. Neutral tones derive from the active light/dark theme and window lights remain orange (`#fab283`, configurable with `lights`); “Made in Sheffield” is retained. Owner reports Claude qualification for theme switching, 80×24, smaller-terminal fallback, resize, session navigation/home return and explicit footer placement on 2.6.7. Source/contract regressions do not replace a real TUI check. After hosted CI, owner visual acceptance should cover light and dark themes, 80×24, a smaller terminal, resize both ways, navigating away and home again, normal input/session use, default footer fallback and explicit `place: "footer"`; confirm stock UI remains intact if replacement is unavailable. Record that evidence separately from hosted CI.
+
+`context.theme` uses documented theme tokens; the plugin does not patch or fork the OpenCode binary. The owner-provided adaptive SVG is to be stored unchanged at `agent/branding/little-mester.svg` and used as the sole reusable README brand source.
 
 ### J.5 Verifying and debugging
 

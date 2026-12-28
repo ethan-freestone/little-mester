@@ -246,6 +246,51 @@ class SystemdPolicyTests(unittest.TestCase):
                     system_installer.ensure_dir(path, group=group, mode=expected_mode)
                 chmod.assert_not_called()
 
+    def test_logo_directory_crosses_fresh_and_code_update_install_boundaries(self):
+        logo_dir = "/usr/lib/little-mester-vm/little-mester-logo"
+        logo_files = (
+            "agent/opencode/plugins/little-mester-logo/package.json",
+            "agent/opencode/plugins/little-mester-logo/tui.tsx",
+        )
+        with tempfile.TemporaryDirectory(prefix="lm-system-logo-dir-") as temporary:
+            installed = pathlib.Path(temporary) / "usr/lib/little-mester-vm/little-mester-logo"
+            policy = ((str(installed), "root", 0o755),)
+            with mock.patch.object(system_installer, "SYSTEM_DIRECTORY_POLICY", policy):
+                # Production preflight accepts an absent fixed directory; fresh
+                # install then creates it before install_file consumes FILES.
+                system_installer._validate_system_install_directories()
+
+                def create_directory(path, *, group, mode):
+                    self.assertEqual(group, "root")
+                    path.mkdir(parents=True, exist_ok=True)
+                    path.chmod(mode)
+
+                with mock.patch.object(system_installer, "ensure_dir",
+                                       side_effect=create_directory):
+                    system_installer._ensure_system_install_directories()
+                self.assertTrue(installed.is_dir())
+                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+            unsafe = pathlib.Path(temporary) / "unsafe-logo"
+            unsafe.mkdir(mode=0o775)
+            unsafe.chmod(0o775)
+            with (mock.patch.object(system_installer, "SYSTEM_DIRECTORY_POLICY",
+                                    ((str(unsafe), "root", 0o755),)),
+                  self.assertRaisesRegex(RuntimeError,
+                                         "fixed system VM directory is unsafe")):
+                system_installer._validate_system_install_directories()
+
+        with (mock.patch.object(system_installer, "source_payload", return_value=b"asset"),
+              mock.patch.object(system_installer.pwd, "getpwnam",
+                                return_value=SimpleNamespace(pw_gid=4242))):
+            targets, candidate, managed = system_installer._update_maps(
+                ROOT, "owner", control_gid=4343)
+        self.assertEqual(managed[logo_dir], (pathlib.Path(logo_dir), 0o755, 0, 0))
+        for relative in logo_files:
+            target, mode = system_installer.FILES[relative]
+            self.assertEqual(targets[target], pathlib.Path(target))
+            self.assertEqual(candidate[target], (b"asset", mode, 0, 0))
+
     def test_system_update_accepts_only_the_exact_old_or_new_state_directory(self):
         for mode in (0o750, 0o751):
             with self.subTest(mode=mode):
@@ -1344,7 +1389,8 @@ class SystemdPolicyTests(unittest.TestCase):
             '"/usr/bin/systemctl", "daemon-reload"',
             "services remain stopped",
             "UPDATE_ADDITIONALS",
-            "ensure_dir(pathlib.Path(\"/etc/systemd/system/little-mester-vm-workspace.service.d\")",
+            '"/etc/systemd/system/little-mester-vm-workspace.service.d", "root", 0o755',
+            "_ensure_system_install_directories()",
             "txn.publish_snapshot(snapshot_path, target_map, candidate_sha=root.name",
             "txn.restore_snapshot(snapshot_path, target_map, candidate",
             "--rollback-code-only",
@@ -4103,7 +4149,19 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             metrics_plugin_dir = installed / "host-metrics-tui"
             metrics_plugin_dir.mkdir()
             logo_plugin_dir = installed / "little-mester-logo"
-            logo_plugin_dir.mkdir()
+            logo_policy = ((str(logo_plugin_dir), "root", 0o755),)
+            with mock.patch.object(system_installer, "SYSTEM_DIRECTORY_POLICY", logo_policy):
+                system_installer._validate_system_install_directories()
+
+                def create_directory(path, *, group, mode):
+                    self.assertEqual(group, "root")
+                    path.mkdir(parents=True, exist_ok=True)
+                    path.chmod(mode)
+
+                with mock.patch.object(system_installer, "ensure_dir",
+                                       side_effect=create_directory):
+                    system_installer._ensure_system_install_directories()
+            self.assertTrue(logo_plugin_dir.is_dir())
             shutil.copyfile(ROOT / "lib/vm/guest-user-dirs.py", installed / "guest-user-dirs.py")
             shutil.copyfile(ROOT / "lib/vm/guest-bootstrap.py", installed / "guest-bootstrap.py")
             shutil.copyfile(ROOT / "lib/vm/cloud-init-status.py",
@@ -4129,6 +4187,12 @@ class ProfileGuestExecCliTests(unittest.TestCase):
             source_logo_plugin = ROOT / "agent/opencode/plugins/little-mester-logo"
             shutil.copyfile(source_logo_plugin / "package.json", logo_plugin_dir / "package.json")
             shutil.copyfile(source_logo_plugin / "tui.tsx", logo_plugin_dir / "tui.tsx")
+            for relative in (
+                    "agent/opencode/plugins/little-mester-logo/package.json",
+                    "agent/opencode/plugins/little-mester-logo/tui.tsx"):
+                destination, mode = system_installer.FILES[relative]
+                self.assertEqual(pathlib.Path(destination).parent.name, logo_plugin_dir.name)
+                self.assertEqual(mode, 0o644)
             (plugin_dir / "package.json").chmod(0o644)
             (plugin_dir / "tui.tsx").chmod(0o644)
             for asset in metrics_plugin_dir.iterdir():

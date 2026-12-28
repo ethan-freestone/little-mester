@@ -5113,7 +5113,7 @@ def _service_qemu(name: str) -> None:
     try:
         code_lock_fd = _take_code_lock()
         _core, mapping, instance = _load_profile(name, verify_runtime=False)
-        if _profile_update_is_pending(instance):
+        if _profile_update_is_pending_for_vm_service(instance):
             raise Refused("profile QEMU startup is blocked by a pending managed-component update")
         sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         manifest = _runtime_manifest(mapping["runtime"]["sha"])
@@ -9238,6 +9238,41 @@ def _profile_update_is_pending(instance) -> bool:
             or not 1 <= info.st_size <= 16 * 1024):
         raise Refused("profile managed-component startup gate is unsafe")
     return True
+
+
+def _profile_update_is_pending_for_vm_service(instance) -> bool:
+    """Inspect the root-owned gate through the owner of its private state dir.
+
+    The named VM unit uses ExecStart=! so this helper runs as root, while the
+    unit's CapabilityBoundingSet intentionally omits CAP_DAC_OVERRIDE. Its
+    managed-update gate lives under the VM account's 0700 state directory, so
+    root EUID alone cannot traverse that directory. The unit retains
+    CAP_SETUID; briefly use the trusted VM service UID for this metadata-only
+    lstat, then restore root before any further service work. The caller holds
+    the shared profile code lock, so an update cannot alter the gate during the
+    check. Gate owner/mode checks remain unchanged and the gate content is
+    never opened here.
+    """
+    original_uid = os.geteuid()
+    service_uid = getattr(instance, "vm_uid", None)
+    if original_uid != 0:
+        raise Refused("profile managed-component startup gate check requires root")
+    if type(service_uid) is not int or service_uid <= 0:
+        raise Refused("profile managed-component startup gate service identity is invalid")
+    changed_uid = False
+    try:
+        os.seteuid(service_uid)
+        changed_uid = True
+        return _profile_update_is_pending(instance)
+    except OSError as error:
+        raise Refused("profile managed-component startup gate is unavailable") from error
+    finally:
+        if changed_uid:
+            try:
+                os.seteuid(original_uid)
+            except OSError as error:
+                raise Refused(
+                    "profile managed-component startup gate identity could not be restored") from error
 
 
 def _read_profile_update_pending(instance) -> dict | None:

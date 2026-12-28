@@ -2417,8 +2417,12 @@ class ProfileCatalogRequestTests(unittest.TestCase):
         unit = CONTROL._expected_unit_text(instance, role="vm").decode("ascii")
         self.assertIn("User=1000\n", unit)
         self.assertIn("User=1000\nUMask=0077\n", unit)
+        self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", unit)
         self.assertIn("ExecStart=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service qemu dev\n",
                       unit)
+        service_gate = CONTROL._service_qemu.__code__
+        self.assertIn("_profile_update_is_pending_for_vm_service",
+                      service_gate.co_names)
         self.assertIn("ExecStartPost=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service guest-ready dev $MAINPID\n",
                       unit)
         self.assertIn("ExecStop=!/usr/bin/python3 -I /usr/libexec/little-mester-vm/profile-control service qmp-stop dev $MAINPID\n",
@@ -4827,6 +4831,8 @@ server.close()
               mock.patch.object(CONTROL, "_verify_unit_bytes"),
               mock.patch.object(CONTROL, "_expected_workspace_dropin", return_value=b"dropin"),
               mock.patch.object(CONTROL, "_verify_workspace_dropin"),
+              mock.patch.object(CONTROL, "_profile_update_is_pending_for_vm_service",
+                                return_value=False),
               mock.patch.object(CONTROL, "_ensure_runtime_dirs"),
               mock.patch.object(CONTROL, "_profile_runtime_artifacts",
                                 return_value=runtime_artifacts) as add_runtime_ids,
@@ -7218,6 +7224,108 @@ class ProfileRuntimeUpdateTests(unittest.TestCase):
                 row["owner"], row["permissions"])
             for row in rendered["write_files"]
         }
+
+    def test_profile_service_checks_root_gate_as_vm_owner_and_restores_root(self):
+        instance = SimpleNamespace(vm_state="/service-private/vm", vm_uid=2042,
+                                   vm_gid=2042, name="dev")
+        effective_uid = [0]
+        uid_calls = []
+        gate_info = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0,
+            st_nlink=1, st_size=128)
+
+        def set_euid(uid):
+            uid_calls.append(uid)
+            effective_uid[0] = uid
+
+        def lstat_gate(path):
+            if pathlib.Path(path) != CONTROL._profile_update_pending_path(instance):
+                raise AssertionError("service probe inspected an unexpected path")
+            if effective_uid[0] != instance.vm_uid:
+                raise PermissionError(CONTROL.errno.EACCES, "0700 directory denies traversal")
+            return gate_info
+
+        with (mock.patch.object(CONTROL.os, "geteuid", side_effect=lambda: effective_uid[0]),
+              mock.patch.object(CONTROL.os, "seteuid", side_effect=set_euid),
+              mock.patch.object(CONTROL.os, "lstat", side_effect=lstat_gate)):
+            self.assertTrue(CONTROL._profile_update_is_pending_for_vm_service(instance))
+        self.assertEqual(uid_calls, [instance.vm_uid, 0])
+        self.assertEqual(effective_uid[0], 0)
+        self.assertEqual((gate_info.st_uid, gate_info.st_gid, stat.S_IMODE(gate_info.st_mode)),
+                         (0, 0, 0o600))
+
+        effective_uid[0] = 0
+        uid_calls.clear()
+
+        def missing_gate(path):
+            if pathlib.Path(path) != CONTROL._profile_update_pending_path(instance):
+                raise AssertionError("service probe inspected an unexpected path")
+            if effective_uid[0] != instance.vm_uid:
+                raise PermissionError(CONTROL.errno.EACCES, "0700 directory denies traversal")
+            raise FileNotFoundError(CONTROL.errno.ENOENT, "no pending gate")
+
+        with (mock.patch.object(CONTROL.os, "geteuid", side_effect=lambda: effective_uid[0]),
+              mock.patch.object(CONTROL.os, "seteuid", side_effect=set_euid),
+              mock.patch.object(CONTROL.os, "lstat", side_effect=missing_gate)):
+            self.assertFalse(CONTROL._profile_update_is_pending_for_vm_service(instance))
+        self.assertEqual(uid_calls, [instance.vm_uid, 0])
+        self.assertEqual(effective_uid[0], 0)
+
+    def test_profile_service_gate_permission_failure_restores_root_and_fails_closed(self):
+        instance = SimpleNamespace(vm_state="/service-private/vm", vm_uid=2042,
+                                   vm_gid=2042, name="dev")
+        effective_uid = [0]
+        uid_calls = []
+
+        def set_euid(uid):
+            uid_calls.append(uid)
+            effective_uid[0] = uid
+
+        def denied_lstat(_path):
+            if effective_uid[0] != instance.vm_uid:
+                raise AssertionError("gate was checked under the wrong EUID")
+            raise PermissionError(CONTROL.errno.EACCES, "fixture gate inspection denied")
+
+        with (mock.patch.object(CONTROL.os, "geteuid", side_effect=lambda: effective_uid[0]),
+              mock.patch.object(CONTROL.os, "seteuid", side_effect=set_euid),
+              mock.patch.object(CONTROL.os, "lstat", side_effect=denied_lstat),
+              self.assertRaisesRegex(CONTROL.Refused, "startup gate is unavailable")):
+            CONTROL._profile_update_is_pending_for_vm_service(instance)
+        self.assertEqual(uid_calls, [instance.vm_uid, 0])
+        self.assertEqual(effective_uid[0], 0)
+
+    def test_managed_update_gate_permission_errors_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="profile-update-gate-permissions-") as temporary:
+            state = pathlib.Path(temporary) / "vm"
+            state.mkdir(mode=0o700)
+            state.chmod(0o700)
+            instance = SimpleNamespace(vm_state=str(state), vm_uid=os.getuid(),
+                                       vm_gid=os.getgid(), name="dev")
+            with (mock.patch.object(CONTROL.os, "open",
+                                    side_effect=PermissionError(CONTROL.errno.EACCES,
+                                                                "fixture gate create denied")),
+                  self.assertRaisesRegex(CONTROL.Refused,
+                                         "startup gate could not be established")):
+                CONTROL._write_profile_update_pending(instance, {})
+            self.assertFalse((state / "managed-component-update.json").exists())
+            self.assertFalse((state / "managed-component-update.json.pending").exists())
+
+            with (mock.patch.object(CONTROL.os, "lstat",
+                                    side_effect=PermissionError(CONTROL.errno.EACCES,
+                                                                "fixture gate inspect denied")),
+                  self.assertRaisesRegex(CONTROL.Refused,
+                                         "startup gate is unavailable")):
+                CONTROL._profile_update_is_pending(instance)
+
+            expected = {"schema_version": 1, "transaction_id": "a" * 32}
+            with (mock.patch.object(CONTROL, "_read_profile_update_pending",
+                                    return_value=expected),
+                  mock.patch.object(CONTROL.os, "open",
+                                    side_effect=PermissionError(CONTROL.errno.EACCES,
+                                                                "fixture gate clear denied")),
+                  self.assertRaisesRegex(CONTROL.Refused,
+                                         "gate could not be durably cleared")):
+                CONTROL._clear_profile_update_pending(instance, expected)
 
     def test_managed_tmux_runtime_to_candidate_contracts_use_scoped_update(self):
         candidate_sha = subprocess.check_output(

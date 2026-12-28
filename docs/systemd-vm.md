@@ -243,6 +243,12 @@ rollback after the upgraded OpenCode CLI has first run because its data format
 may have advanced. Repeating `update --sha` with the same target resumes the
 transaction without rewriting unrelated profile state.
 
+The QEMU unit keeps the gate at root:root `0600` inside the VM account's private
+`0700` state directory. Its `ExecStart=!` helper retains the unit's restricted
+capability set, so it temporarily switches to the trusted VM service UID only
+for the gate's metadata-only `lstat`, then restores root. It does not open the
+gate contents or broaden directory/file permissions.
+
 The runtime pin is committed only after all managed-asset synchronization and
 post-write verification succeeds. The disk, workspace assignment, user settings,
 authentication, sessions and other

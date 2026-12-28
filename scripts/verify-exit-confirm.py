@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Readiness-driven PTY verification for the Little Mester exit-confirm plugin.
+"""Readiness-driven PTY verification for Little Mester's managed TUI plugins.
 
 This launches a private OpenCode v2.6.7 TUI and the plugin from this checkout.
 Each confirmation path gets a fresh process so a failed transition cannot
@@ -40,6 +40,7 @@ CONFIG_SPEC.loader.exec_module(CONFIG_HELPER)
 
 DIALOG_TEXT = "Close Little Mester?"
 PROMPT_TEXT = "ask anything"
+LOGO_TEXT = "Made in Sheffield"
 MAX_BUFFER_CHARS = 256 * 1024
 
 
@@ -147,6 +148,10 @@ class Driver:
             timeout=30,
             expected="OpenCode prompt before production plugin readiness probe",
         )
+        # This is a real rendered footer/portal marker from the managed logo
+        # plugin, not a source-only assertion. It proves the artwork survives
+        # loading alongside the exit-confirm plugin in the pinned TUI.
+        self.wait_for_text(LOGO_TEXT, timeout=10)
         self.mouse_tracking_enabled = mouse_tracking_enabled(self.buffer)
         # This is not a test-only signal: it proves the checkout plugin's
         # production command registration is active and the dialog is usable.
