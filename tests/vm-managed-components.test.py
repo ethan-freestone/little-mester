@@ -200,10 +200,72 @@ class FakeGuestFS:
         os.link(self._path(source), self._path(destination))
 
     def statvfs(self, _path: str):
-        return {"f_bavail": 500_000, "f_frsize": 4096}
+        # Match libguestfs guestfs_statvfs field names, not host os.statvfs.
+        return {"bavail": 500_000, "frsize": 4096}
 
 
 class ManagedComponentContractTests(unittest.TestCase):
+    def test_guestfs_space_preflight_uses_upstream_keys_and_keeps_reserve(self):
+        members = {"linux-x64:opencode": {"length": 32 * 1024 * 1024}}
+        handle = type("Handle", (), {
+            "statvfs": lambda self, _path: {"bavail": 41_000, "frsize": 4096},
+        })()
+        CONTROL._guestfs_component_space_preflight(handle, members)
+
+        # 32 MiB payload + 128 MiB recovery reserve is still mandatory.
+        too_small = type("Handle", (), {
+            "statvfs": lambda self, _path: {"bavail": 40_959, "frsize": 4096},
+        })()
+        with self.assertRaisesRegex(CONTROL.Refused, "fixed recovery reserve"):
+            CONTROL._guestfs_component_space_preflight(too_small, members)
+
+    def test_guestfs_space_preflight_rejects_missing_or_invalid_upstream_fields(self):
+        members = {"linux-x64:opencode": {"length": 1024}}
+        invalid = (
+            {"f_bavail": 500_000, "f_frsize": 4096},
+            {"bavail": -1, "frsize": 4096},
+            {"bavail": 500_000, "frsize": 0},
+            {"bavail": True, "frsize": 4096},
+        )
+        for values in invalid:
+            handle = type("Handle", (), {
+                "statvfs": lambda self, _path, result=values: result,
+            })()
+            with self.subTest(values=values), self.assertRaisesRegex(
+                    CONTROL.Refused, "capacity metadata is invalid"):
+                CONTROL._guestfs_component_space_preflight(handle, members)
+
+    @unittest.skipUnless(os.environ.get("LM_TEST_REAL_LIBGUESTFS") == "1",
+                         "set LM_TEST_REAL_LIBGUESTFS=1 for appliance-backed API contract")
+    def test_real_libguestfs_statvfs_python_contract(self):
+        try:
+            import guestfs
+        except ImportError as error:
+            self.skipTest(f"Python libguestfs bindings unavailable: {error}")
+
+        with tempfile.TemporaryDirectory(prefix="guestfs-statvfs-contract-") as temporary:
+            image = pathlib.Path(temporary) / "contract.img"
+            handle = guestfs.GuestFS(python_return_dict=True, environment=False)
+            try:
+                handle.disk_create(str(image), "raw", 256 * 1024 * 1024)
+                handle.add_drive_opts(str(image), format="raw", readonly=0)
+                handle.launch()
+                device = handle.list_devices()[0]
+                handle.part_disk(device, "mbr")
+                partition = handle.list_partitions()[0]
+                handle.mkfs("ext4", partition)
+                handle.mount(partition, "/")
+                values = handle.statvfs("/")
+                self.assertIs(type(values), dict)
+                self.assertIs(type(values.get("bavail")), int)
+                self.assertIs(type(values.get("frsize")), int)
+                self.assertNotIn("f_bavail", values)
+                self.assertNotIn("f_frsize", values)
+                self.assertGreaterEqual(values["bavail"], 0)
+                self.assertGreater(values["frsize"], 0)
+            finally:
+                handle.close()
+
     def test_pending_gate_is_atomically_published_and_failed_write_leaves_no_gate(self):
         with tempfile.TemporaryDirectory(prefix="managed-component-gate-") as temporary:
             root = pathlib.Path(temporary)

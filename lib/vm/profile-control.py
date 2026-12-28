@@ -9644,14 +9644,17 @@ def _guestfs_component_space_preflight(handle, members: dict) -> None:
         values = handle.statvfs("/")
     except Exception as error:
         raise Refused("guest free space could not be verified before managed update") from error
+    # libguestfs' guestfs_statvfs fields are named `bavail` and `frsize`.
+    # Do not use the host os.statvfs `f_` names here: Python's
+    # python_return_dict=True binding preserves the guestfs struct names.
     if (type(values) is not dict
             or any(type(values.get(key)) is not int
-                   for key in ("f_bavail", "f_frsize"))
-            or values["f_bavail"] < 0 or values["f_frsize"] <= 0):
+                   for key in ("bavail", "frsize"))
+            or values["bavail"] < 0 or values["frsize"] <= 0):
         raise Refused("guest filesystem capacity metadata is invalid")
     largest = max(row["length"] for key, row in members.items() if key.endswith(":opencode"))
     required = largest + 128 * 1024 * 1024
-    available = values["f_bavail"] * values["f_frsize"]
+    available = values["bavail"] * values["frsize"]
     if available < required:
         raise Refused("guest lacks the fixed recovery reserve for the OpenCode package update")
 
