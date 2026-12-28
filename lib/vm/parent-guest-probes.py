@@ -73,6 +73,7 @@ def inspect_guest() -> dict[str, object]:
         "/usr/local/bin/opencode",
         "/usr/local/libexec/lm-opencode-auth", "/usr/local/libexec/lm-guest-user-dirs.py",
         "/usr/local/libexec/opencode-version.py",
+        "/usr/local/libexec/lm-opencode-cli-config.py",
         "/etc/opencode/opencode.json", "/usr/local/lib/node_modules/@opencode/cli/package.json",
         "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe",
         "/usr/local/lib/node_modules/@opencode/cli-linux-x64/package.json",
@@ -477,7 +478,7 @@ def tui_state() -> dict[str, object]:
     status_output = service.stdout.decode("utf-8", "replace").strip() \
         if service.returncode == 0 else ""
     endpoint_match = re.fullmatch(
-        r"OpenCode service running at http://127\.0\.0\.1:([1-9][0-9]{0,4})",
+        r"(?:OpenCode service running at )?http://127\.0\.0\.1:([1-9][0-9]{0,4})",
         status_output)
     loopback = (endpoint_match is not None
                 and 1 <= int(endpoint_match.group(1)) <= 65535)
@@ -692,7 +693,8 @@ def protection_check(*, workspace: pathlib.Path = WORKSPACE) -> dict[str, object
             pass
     expected_cli = {"plugins": ["/etc/opencode/plugins/little-mester-exit-confirm",
                                  "/etc/opencode/plugins/little-mester-logo"],
-                    "keybinds": {"app.exit": "none", "prompt.clear": "none"}}
+                    "keybinds": {"app.exit": "none", "prompt.clear": "none",
+                                 "terminal.suspend": "none"}}
     share_help = subprocess.run(
         ["/usr/local/bin/opencode", "share", "--help", "--standalone"], cwd=workspace,
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

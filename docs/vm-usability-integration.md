@@ -37,23 +37,22 @@ workspace, validated fail-closed, and changed atomically.
 
 An explicit `update --sha <SHA>` is implemented separately from profile install
 and control-artifact update. It accepts only a stopped profile and a candidate
-runtime whose manifest declares the fixed helper/runtime API contract; it
-syncs the bounded contract-derived managed guest launcher/config assets through
-the stopped profile's offline libguestfs path, then atomically changes only the
-runtime SHA and manifest digest in protected profile metadata. Disk, workspace,
+runtime whose manifest declares the fixed helper/runtime API contract. It syncs
+the bounded, contract-derived managed guest launcher/config assets and, when
+needed, installs the pinned OpenCode package through an offline libguestfs
+transaction. The package adapter materializes only its enumerated package-file
+set; it does not execute npm lifecycle scripts. Before any guest mutation, the
+profile is durably gated against startup. The runtime SHA and manifest digest
+are published only after package and launcher verification. Disk, workspace,
 user configuration, authentication, sessions and other profile state are
 retained. Complete normalized source and target managed-asset contracts are
-compared: any out-of-scope change, addition, or removal is refused before guest
-mutation. The same-pin repair also verifies actual out-of-scope guest assets
-against the target contract. The explicit five-file write scope is unchanged.
-Unsafe or unknown writable-asset contents, and API-incompatible candidates,
-refuse without changing the mapping. Repeating `update --sha` for the current
-pin repairs an interrupted or partial writable-scope migration without
-rewriting the mapping. `install` on a profile already pinned to another SHA refuses rather
-references fail closed for operations that execute runtime code. Fixed-helper
-safety operations (`status`, `down`, `reset`, `remove`, and profile display) may
-still operate from valid protected profile metadata when the pinned runtime is
-damaged or missing.
+compared, and out-of-scope guest assets are verified; unsafe or unknown writable
+contents and API-incompatible candidates are refused. Retry an interrupted
+transaction with the same target SHA. `install` on a profile already pinned to
+another SHA refuses rather than replacing it. Fixed-helper safety operations
+(`status`, `down`, `reset`, `remove`, and profile display) may still operate
+from valid protected profile metadata when the pinned runtime is damaged or
+missing.
 
 The fixed host control plane is one small, root-owned helper at
 `/usr/libexec/little-mester-vm/profile-control`, with an explicit protocol

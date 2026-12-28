@@ -39,6 +39,7 @@ class ParentGuestProbeTests(unittest.TestCase):
             PROBES.inspect_guest()
         required = {
             "/usr/local/libexec/opencode-version.py",
+            "/usr/local/libexec/lm-opencode-cli-config.py",
             "/etc/opencode/plugins/little-mester-logo/package.json",
             "/etc/opencode/plugins/little-mester-logo/tui.tsx",
             "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe",
@@ -156,6 +157,14 @@ class ParentGuestProbeTests(unittest.TestCase):
                 self.assertEqual(state["status"], "UNAVAILABLE")
                 self.assertIs(state["service_loopback"], False)
 
+    def test_tui_state_accepts_bare_loopback_url_from_service_status(self):
+        response = subprocess.CompletedProcess([], 0, b"http://127.0.0.1:49374\n", b"")
+        with (mock.patch.object(PROBES, "OPENCODE_DB", pathlib.Path("/missing/db")),
+              mock.patch.object(PROBES.subprocess, "run", return_value=response)):
+            state = PROBES.tui_state()
+        self.assertEqual(state["status"], "OK")
+        self.assertIs(state["service_loopback"], True)
+
     def test_protection_prepare_creates_only_fixed_owned_negative_control(self):
         with tempfile.TemporaryDirectory(prefix="parent-protection-prepare-") as temporary:
             workspace = pathlib.Path(temporary) / "workspace"
@@ -236,7 +245,8 @@ class ParentGuestProbeTests(unittest.TestCase):
                 "OPENCODE_CLI_CONFIG_CONTENT=" + json.dumps({
                     "plugins": ["/etc/opencode/plugins/little-mester-exit-confirm",
                                 "/etc/opencode/plugins/little-mester-logo"],
-                    "keybinds": {"app.exit": "none", "prompt.clear": "none"},
+                    "keybinds": {"app.exit": "none", "prompt.clear": "none",
+                                 "terminal.suspend": "none"},
                 }, separators=(",", ":")) + "\0"
                 "OPENCODE_DISABLE_AUTOUPDATE=1\0OPENCODE_DISABLE_SHARE=1\0"
                 "DO_NOT_TRACK=1\0OPENCODE_DISABLE_TELEMETRY=1\0"
