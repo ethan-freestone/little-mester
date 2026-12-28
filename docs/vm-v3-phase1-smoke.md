@@ -516,7 +516,7 @@ PY
 
 #### Run the browser-based smoke
 
-No credential file, API key or API credits are used. Choose the owner-approved OpenAI model ID. The protected launcher runs pinned OpenCode v2.2.5 noninteractive `opencode auth login openai --method chatgpt-browser`; it is not a guest TUI `/connect` flow. The owner completes sign-in in the host browser opened through the desktop portal. The OAuth URL is never written to command arguments, environment, logs, reports or persistent files. If the portal is unavailable or declines, a controlling TTY is required for the live-terminal manual fallback; do not copy the URL into notes, commands, screenshots or evidence. Cancellation, callback/forward rejection, timeout or unverifiable cleanup fails the smoke.
+No credential file, API key or API credits are used. Choose the owner-approved OpenAI model ID. The protected launcher runs pinned OpenCode v2.6.7 noninteractive `opencode auth login openai --method chatgpt-browser`; it is not a guest TUI `/connect` flow. The bridge's legacy OAuth protocol fixtures were qualified against v2.2.5, so they are fixture provenance rather than standalone evidence of v2.6.7 compatibility; the current disposable-QEMU harness observes and exercises the pinned 2.6.7 flow. The owner completes sign-in in the host browser opened through the desktop portal. The OAuth URL is never written to command arguments, environment, logs, reports or persistent files. If the portal is unavailable or declines, a controlling TTY is required for the live-terminal manual fallback; do not copy the URL into notes, commands, screenshots or evidence. Cancellation, callback/forward rejection, timeout or unverifiable cleanup fails the smoke.
 
 ```bash
 PRIVATE_DIR="$(readlink -f -- "/run/user/$(id -u)")"
