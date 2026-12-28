@@ -430,8 +430,8 @@ jobs:
           # First capture the original ordinary-user behavior with bounded
           # libguestfs/supermin diagnostics. Its result is diagnostic only.
           set +e
-          env LM_TEST_REAL_LIBGUESTFS=1 LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 \
-            /usr/bin/timeout --signal=TERM --kill-after=15s 4m \
+          env LM_TEST_REAL_LIBGUESTFS=1 LM_GUESTFS_DIAGNOSTICS=1 \
+            /usr/bin/timeout --signal=TERM --kill-after=15s 2m \
             /usr/bin/python3 tests/vm-managed-components.test.py \
               ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract \
               2>&1 | tail -c 20000 >"$diagnostic_log"
@@ -447,7 +447,7 @@ jobs:
           # otherwise change host kernel permissions.
           : >"$diagnostic_log"
           set +e
-          sudo -n env LM_TEST_REAL_LIBGUESTFS=1 LIBGUESTFS_DEBUG=1 LIBGUESTFS_TRACE=1 \
+          sudo -n env LM_TEST_REAL_LIBGUESTFS=1 LM_GUESTFS_DIAGNOSTICS=1 \
             /usr/bin/timeout --signal=TERM --kill-after=15s 6m \
             /usr/bin/python3 tests/vm-managed-components.test.py \
               ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract \

@@ -251,6 +251,9 @@ class ManagedComponentContractTests(unittest.TestCase):
             image = pathlib.Path(temporary) / "contract.img"
             handle = guestfs.GuestFS(python_return_dict=True, environment=False)
             try:
+                if os.environ.get("LM_GUESTFS_DIAGNOSTICS") == "1":
+                    handle.set_verbose(1)
+                    handle.set_trace(1)
                 # Match the production offline updater: direct QEMU backend,
                 # no guest networking, and only this disposable image attached.
                 handle.set_backend("direct")
