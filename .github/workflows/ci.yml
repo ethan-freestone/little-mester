@@ -383,6 +383,20 @@ jobs:
         id: host_dependencies
         timeout-minutes: 10
         run: bash tests/ci-kvm-host-dependencies.sh install
+      - name: Install Python libguestfs and disposable appliance tooling
+        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          sudo apt-get install -y --no-install-recommends --no-upgrade --no-remove \
+            python3-guestfs libguestfs-tools
+      - name: Exercise real libguestfs statvfs Python contract
+        if: ${{ !cancelled() && steps.host_dependencies.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LM_TEST_REAL_LIBGUESTFS: '1'
+        run: |
+          /usr/bin/python3 tests/vm-managed-components.test.py \
+            ManagedComponentContractTests.test_real_libguestfs_statvfs_python_contract
       - name: Report ordinary runner user-namespace policy without changing it
         run: |
           knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns

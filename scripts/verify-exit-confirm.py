@@ -167,6 +167,14 @@ class Driver:
             expected="prompt restored after production readiness-probe cancellation",
         )
 
+    def wait_for_prompt_ready(self, *, expected: str) -> None:
+        """Wait for a freshly rendered empty prompt, not elapsed wall time."""
+        self.wait_until(
+            lambda: PROMPT_TEXT in self.buffer.lower(),
+            timeout=10,
+            expected=expected,
+        )
+
     def send(self, text: str) -> None:
         self.child.send(text)
 
@@ -267,8 +275,10 @@ def main() -> int:
         )
         driver.buffer = ""
         driver.ctrl("c")
-        time.sleep(0.2)
         driver.ctrl("u")
+        driver.wait_for_prompt_ready(
+            expected="empty prompt rendered after Ctrl+Z dialog cancellation and Ctrl+U",
+        )
         driver.send("resumed-prompt-probe")
         driver.wait_for_text("resumed-prompt-probe")
         if not driver.alive():
@@ -304,6 +314,9 @@ def main() -> int:
                 driver.ctrl("c")
             else:
                 driver.send(key)
+            driver.wait_for_prompt_ready(
+                expected=f"empty prompt rendered after dialog cancellation with {key}",
+            )
             driver.send("cancel-probe")
             driver.wait_for_text("cancel-probe")
             if not driver.alive():

@@ -241,6 +241,10 @@ class ManagedComponentContractTests(unittest.TestCase):
         try:
             import guestfs
         except ImportError as error:
+            if os.environ.get("LM_TEST_REAL_LIBGUESTFS") == "1":
+                raise RuntimeError(
+                    "LM_TEST_REAL_LIBGUESTFS=1 requires the system Python guestfs binding"
+                ) from error
             self.skipTest(f"Python libguestfs bindings unavailable: {error}")
 
         with tempfile.TemporaryDirectory(prefix="guestfs-statvfs-contract-") as temporary:
