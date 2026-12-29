@@ -174,6 +174,22 @@ workstreams:
   Little Mester runtime updates may no longer need offline disk editing. This is
   a consolidation/Phase 1.5B opportunity only, not a guest-provisioning redesign
   or part of the current launcher-compatibility correction.
+  Future storage-maintenance work should include guest capacity monitoring and
+  warnings, per-profile storage reporting, safe explicit cleanup of disposable
+  assets, capacity preflight for installs and runtime updates, supported
+  persistent guest-disk expansion, and a clear boundary between disposable
+  caches and persistent user state. Owner-reported incident (2026-12-27): the
+  obsolete `merge-smoke-20261101-1950` recursive test profile was removed with
+  the supported `lab-vm recursion-clean` command; reported guest root usage fell
+  from 99.5% to 65%, with about 6.5 GiB free. This is a recorded owner
+  observation, not independently measured acceptance. These roadmap items are
+  deferred and are not implementation scope for the current upgrade PR or the
+  legacy development guest. Phase 1.5B should also qualify properly supported
+  recursive VM development and testing: isolated nested profiles; explicit
+  resource and nesting-depth limits; safe lifecycle management; disposable
+  workspace snapshots; storage accounting and cleanup; and independent
+  security-boundary qualification. This is deferred roadmap scope only; the
+  current upgrade PR does not implement recursion or alter legacy guest behavior.
 - **1.5C — Local-first project management.** Develop the existing ticket engine
   into a lightweight, visually polished project-management application for
   human developers and AI agents. It should work independently of VM

@@ -31,6 +31,10 @@ from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+VERSION_SPEC = importlib.util.spec_from_file_location(
+    "parent_supervisor_opencode_version", ROOT / "lib/vm/opencode-version.py")
+opencode_version = importlib.util.module_from_spec(VERSION_SPEC)
+VERSION_SPEC.loader.exec_module(opencode_version)
 PROTECTED_FIXTURE_ROOT = pathlib.Path(
     os.environ.get("LM_PROTECTED_FIXTURE_ROOT", "/usr/local"))
 SPEC = importlib.util.spec_from_file_location("parent_state", ROOT / "lib/vm/parent-state.py")
@@ -166,6 +170,10 @@ class SupervisorHandoffTests(unittest.TestCase):
         self.assertNotIn("/usr/local/bin/opencode --version",
                          parent_state._SESSION_CONTRACT.readiness_checks(include_opencode=False))
         helper = (ROOT / "lib/vm/opencode-readiness.sh").read_text()
+        helper = (helper.replace("@EXPECTED_OPENCODE_EXECUTABLE_OUTPUT@",
+                                 opencode_version.EXPECTED_EXECUTABLE_OUTPUT)
+                        .replace("@SUPPORTED_OPENCODE_VERSION@",
+                                 opencode_version.SUPPORTED_VERSION))
         self.assertEqual(subprocess.run(["/bin/sh", "-n"], input=helper.encode(),
                                         check=False).returncode, 0)
         with tempfile.TemporaryDirectory() as directory:
@@ -175,7 +183,9 @@ class SupervisorHandoffTests(unittest.TestCase):
             package = root / "node_modules/@opencode/cli"
             binary = package / "bin/opencode.exe"
             binary.parent.mkdir(parents=True)
-            (package / "package.json").write_text('{"name":"@opencode/cli","version":"2.2.5"}')
+            (package / "package.json").write_text(
+                json.dumps({"name": "@opencode/cli",
+                            "version": opencode_version.SUPPORTED_VERSION}))
             fake_opencode = root / "bin/opencode"
             fake_opencode.parent.mkdir()
             fake_opencode.symlink_to(binary)
@@ -201,7 +211,8 @@ class SupervisorHandoffTests(unittest.TestCase):
                                       check=False)
 
             env_fallback = invoke(
-                "#!/bin/sh\nif [ \"${MODE:-}\" = ambient-fail ]; then echo private-output >&2; exit 9; fi\nprintf '%s\\n' 'opencode v2.2.5'\n",
+                "#!/bin/sh\nif [ \"${MODE:-}\" = ambient-fail ]; then echo private-output >&2; exit 9; fi\nprintf '%s\\n' '"
+                + opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'\n",
                 {"MODE": "ambient-fail"})
             self.assertEqual(env_fallback.returncode, 0, env_fallback.stderr)
             self.assertIn("ambient_class=process-exit protected_version=pass", env_fallback.stdout)
@@ -211,7 +222,8 @@ class SupervisorHandoffTests(unittest.TestCase):
             self.assertEqual(wrong_version.returncode, 44)
             self.assertIn("check=opencode-version", wrong_version.stdout)
             self.assertIn("ambient_class=version-mismatch", wrong_version.stdout)
-            self.assertIn("package_version=2.2.5", wrong_version.stdout)
+            self.assertIn("package_version=" + opencode_version.SUPPORTED_VERSION,
+                          wrong_version.stdout)
             self.assertNotIn("v9.9.9", wrong_version.stdout)
 
             missing_interpreter = invoke("#!/missing/opencode-interpreter\n")
@@ -235,7 +247,9 @@ class SupervisorHandoffTests(unittest.TestCase):
             self.assertEqual(timed_out.returncode, 44)
             self.assertIn("ambient_class=timeout", timed_out.stdout)
 
-            correct_version = invoke("#!/bin/sh\nprintf '%s\\n' 'opencode v2.2.5'\n")
+            correct_version = invoke(
+                "#!/bin/sh\nprintf '%s\\n' '" +
+                opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'\n")
             self.assertEqual(correct_version.returncode, 0, correct_version.stderr)
 
     def cleanup_gated_child(self, role, transition=None):
@@ -1450,7 +1464,8 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                 self.assertIn("lm-opencode-cli-config.py", profile)
                 cli_helper = protected["/usr/local/libexec/lm-opencode-cli-config.py"]["content"]
                 self.assertEqual(cli_helper.encode(), (ROOT / "lib/vm/opencode-cli-config.py").read_bytes())
-                self.assertIn("test \"$(opencode --version)\" = 'opencode v2.2.5'",
+                self.assertIn("test \"$(opencode --version)\" = '" +
+                              opencode_version.EXPECTED_EXECUTABLE_OUTPUT + "'",
                               config["runcmd"][0][-1])
                 self.assertIn("guest-user-dirs.py prepare-opencode 1000",
                               config["runcmd"][0][-1])
@@ -1458,7 +1473,7 @@ raise SystemExit(module._run_interactive_ssh(json.loads(sys.argv[2])))
                     self.assertEqual(real_run(["/bin/sh", "-n"], input=script.encode(),
                                               check=False).returncode, 0)
                 self.assertEqual(config["packages"], ["nodejs", "npm"])
-                self.assertIn("@opencode/cli@2.2.5", config["runcmd"][0][-1])
+                self.assertIn(opencode_version.PACKAGE_SPEC, config["runcmd"][0][-1])
                 port = 22345
                 directory_fd = parent_state._open_directory_chain(create=False, home_override=self.home)
                 try:

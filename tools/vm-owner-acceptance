@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import errno
 import hashlib
 import importlib.util
@@ -32,6 +33,9 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -42,6 +46,12 @@ if _STAGE_REPORTING_SPEC is None or _STAGE_REPORTING_SPEC.loader is None:
     raise RuntimeError("shared stage-reporting sanitizer is unavailable")
 STAGE_REPORTING = importlib.util.module_from_spec(_STAGE_REPORTING_SPEC)
 _STAGE_REPORTING_SPEC.loader.exec_module(STAGE_REPORTING)
+_OPENCODE_VERSION_SPEC = importlib.util.spec_from_file_location(
+    "owner_acceptance_opencode_version", ROOT / "lib/vm/opencode-version.py")
+if _OPENCODE_VERSION_SPEC is None or _OPENCODE_VERSION_SPEC.loader is None:
+    raise RuntimeError("supported OpenCode version policy is unavailable")
+OPENCODE_VERSION_POLICY = importlib.util.module_from_spec(_OPENCODE_VERSION_SPEC)
+_OPENCODE_VERSION_SPEC.loader.exec_module(OPENCODE_VERSION_POLICY)
 FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 PYTHON = "/usr/bin/python3"
 GIT = "/usr/bin/git"
@@ -735,6 +745,151 @@ def profile_verification_target(name: str) -> dict:
     return target
 
 
+def _managed_component_contract(runtime_root: pathlib.Path, sha: str) -> dict:
+    """Read only a literal contract from the already verified target runtime."""
+    if not SHA_RE.fullmatch(sha):
+        raise GateError("BLOCKED", "managed-component runtime SHA is invalid")
+    path = runtime_root / "lib/vm/opencode-version.py"
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o644 or info.st_nlink != 1
+                or info.st_size > 128 * 1024):
+            raise GateError("BLOCKED", "target managed-component contract metadata is unsafe")
+        payload = path.read_bytes()
+        if len(payload) != info.st_size:
+            raise GateError("BLOCKED", "target managed-component contract changed while read")
+        tree = ast.parse(payload.decode("utf-8", errors="strict"), filename=str(path))
+    except (OSError, UnicodeError, SyntaxError) as error:
+        raise GateError("BLOCKED", "target managed-component contract is unavailable") from error
+    values = [statement.value for statement in tree.body
+              if isinstance(statement, ast.Assign)
+              and any(isinstance(target, ast.Name)
+                      and target.id == "MANAGED_COMPONENT_CONTRACT"
+                      for target in statement.targets)]
+    if len(values) != 1:
+        raise GateError("BLOCKED", "target managed-component contract is not unique")
+    try:
+        contract = ast.literal_eval(values[0])
+    except (ValueError, TypeError, SyntaxError) as error:
+        raise GateError("BLOCKED", "target managed-component contract is not declarative") from error
+    if (type(contract) is not dict or contract.get("schema_version") != 1
+            or not isinstance(contract.get("components"), list)
+            or len(contract["components"]) != 1):
+        raise GateError("BLOCKED", "target managed-component contract has an unsupported shape")
+    component = contract["components"][0]
+    artifacts = component.get("artifacts") if type(component) is dict else None
+    if not isinstance(artifacts, list) or not 1 <= len(artifacts) <= 8:
+        raise GateError("BLOCKED", "target managed-component artifact inventory is invalid")
+    for artifact in artifacts:
+        if type(artifact) is not dict:
+            raise GateError("BLOCKED", "target managed-component artifact row is invalid")
+        url = artifact.get("url")
+        parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        integrity = artifact.get("integrity")
+        length = artifact.get("length")
+        if (parsed is None or parsed.scheme != "https"
+                or parsed.hostname != "registry.npmjs.org"
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port not in (None, 443) or parsed.query or parsed.fragment
+                or not isinstance(integrity, str)
+                or re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", integrity) is None
+                or type(length) is not int or not 1 <= length <= 192 * 1024 * 1024
+                or not isinstance(artifact.get("members"), list)):
+            raise GateError("BLOCKED", "target managed-component artifact contract is invalid")
+    return contract
+
+
+def download_managed_component_artifacts(
+        runtime_root: pathlib.Path, sha: str) -> tuple[list[pathlib.Path], pathlib.Path]:
+    """Fetch digest-pinned artifacts into a caller-private, bounded staging area."""
+    contract = _managed_component_contract(runtime_root, sha)
+    artifacts = contract["components"][0]["artifacts"]
+    total = sum(row["length"] for row in artifacts)
+    if total > 512 * 1024 * 1024:
+        raise GateError("BLOCKED", "managed-component artifact total exceeds its fixed bound")
+    directory = pathlib.Path(tempfile.mkdtemp(prefix="managed-update-", dir=runtime_dir()))
+    os.chmod(directory, 0o700)
+    paths: list[pathlib.Path] = []
+    try:
+        for index, artifact in enumerate(artifacts):
+            path = directory / f"artifact-{index:02d}.tgz"
+            request = urllib.request.Request(
+                artifact["url"], headers={"User-Agent": "little-mester-vm-profile-update/1"})
+            digest = hashlib.sha512()
+            received = 0
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    final = urllib.parse.urlsplit(response.geturl())
+                    if (response.status != 200 or final.scheme != "https"
+                            or final.hostname != "registry.npmjs.org"):
+                        raise GateError("BLOCKED", "managed-component artifact redirect was refused")
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                    paths.append(path)
+                    with os.fdopen(fd, "wb", buffering=0) as output:
+                        while True:
+                            block = response.read(1024 * 1024)
+                            if not block:
+                                break
+                            received += len(block)
+                            if received > artifact["length"]:
+                                raise GateError(
+                                    "BLOCKED", "managed-component artifact exceeds its declared length")
+                            digest.update(block)
+                            output.write(block)
+                        output.flush()
+                        os.fsync(output.fileno())
+            except (OSError, urllib.error.URLError, TimeoutError) as error:
+                raise GateError("BLOCKED", "verified managed-component artifact download failed") from error
+            expected = artifact["integrity"].removeprefix("sha512-")
+            if (received != artifact["length"]
+                    or base64.b64encode(digest.digest()).decode("ascii") != expected):
+                raise GateError("BLOCKED", "managed-component artifact length or digest mismatch")
+        return paths, directory
+    except BaseException:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+
+
+def send_profile_update_stream(payload: bytes, artifacts: list[pathlib.Path],
+                               env: dict[str, str]) -> int:
+    """Send the bounded request then artifact bytes without buffering them in RAM."""
+    process = subprocess.Popen(
+        [SUDO, "-n", str(PROFILE_CONTROL_ENTRY)], stdin=subprocess.PIPE,
+        env=env, close_fds=True)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(payload)
+        for path in artifacts:
+            info = os.lstat(path)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                raise GateError("BLOCKED", "private managed-component artifact changed before transfer")
+            with open(path, "rb", buffering=0) as source:
+                while block := source.read(1024 * 1024):
+                    process.stdin.write(block)
+        process.stdin.close()
+        return process.wait()
+    except BaseException:
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+        raise
+
+
+def cleanup_managed_component_artifacts(paths: list[pathlib.Path],
+                                         directory: pathlib.Path) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+    directory.rmdir()
+
+
 def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None = None,
                   sha: str | None = None, prefix: pathlib.Path | None = None,
                   sha_explicit: bool = False,
@@ -793,9 +948,13 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
         # Do not let checkout-side inventory verification authorize reuse.
         # The fixed helper validates the exact proof/archive for both fresh and
         # existing immutable runtime paths; this also covers a same-SHA update.
-        install_candidate(repository, sha)
+        target_runtime = install_candidate(repository, sha)
+        component_artifacts, component_artifact_dir = download_managed_component_artifacts(
+            target_runtime, sha)
         request = {"schema_version": 1, "operation": operation,
-                   "name": name, "runtime_sha": sha}
+                   "name": name, "runtime_sha": sha,
+                   "artifact_sizes": [path.stat().st_size
+                                      for path in component_artifacts]}
     elif operation == "exec":
         if (workspace_dir is not None or unsafe_recurse or reassign
                 or not isinstance(guest_command, list)
@@ -915,6 +1074,14 @@ def owner_profile(operation: str, name: str, *, repository: pathlib.Path | None 
             return 128 + cancellation["signum"]
         assert result is not None
         return result
+    if operation == "update":
+        try:
+            result_code = send_profile_update_stream(payload, component_artifacts, env)
+        finally:
+            cleanup_managed_component_artifacts(component_artifacts, component_artifact_dir)
+        if result_code:
+            raise GateError("BLOCKED", "signed named-profile update request was refused")
+        return result_code
     result = subprocess.run([SUDO, "-n", str(PROFILE_CONTROL_ENTRY)],
                             input=payload, env=env, check=False)
     if result.returncode:
@@ -1496,19 +1663,20 @@ def inspect_live_parent(root: pathlib.Path) -> dict:
     # metadata without executing guest code during this read-only inspection.
     opencode_link = observed.get("/usr/local/bin/opencode", {})
     package = observed.get("/usr/local/lib/node_modules/@opencode/cli/package.json", {})
-    executable = observed.get("/usr/local/lib/node_modules/@opencode/cli/bin/opencode", {})
+    executable = observed.get("/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe", {})
     link_ok = (
         opencode_link.get("type") == "symlink"
-        and opencode_link.get("target") == "../lib/node_modules/@opencode/cli/bin/opencode"
+        and opencode_link.get("target") == "../lib/node_modules/@opencode/cli/bin/opencode.exe"
         and opencode_link.get("uid") == 0 and opencode_link.get("gid") == 0
         and package.get("type") == "file" and package.get("uid") == 0 and package.get("gid") == 0
-        and package.get("mode") == "0644" and package.get("version") == "2.2.5"
+        and package.get("mode") == "0644"
+        and package.get("version") == OPENCODE_VERSION_POLICY.SUPPORTED_VERSION
         and executable.get("type") == "file" and executable.get("uid") == 0
         and executable.get("gid") == 0 and executable.get("mode") == "0755"
     )
     checks["/usr/local/bin/opencode+package"] = "PASS" if link_ok else "MISMATCH"
     compatible = compatible and link_ok
-    version_ok = package.get("version") == "2.2.5"
+    version_ok = package.get("version") == OPENCODE_VERSION_POLICY.SUPPORTED_VERSION
     checks["opencode_package_version"] = "PASS" if version_ok else "MISMATCH"
     compatible = compatible and version_ok
     after = read_status()
@@ -3144,7 +3312,7 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
         "project_config_ignored", "protected_update_disabled", "runtime_config_update_disabled",
         "protected_share_disabled", "runtime_config_sharing_disabled", "update_share_positive_control_accepted",
         "hostile_fixture_is_expected_negative_control",
-        "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
+        "share_command_absent_from_pinned_runtime", "runtime_opencode_version_supported",
         "hostile_plugin_not_executed", "managed_service_process_unique",
         "runtime_project_config_disabled", "runtime_config_path_protected",
         "runtime_plugin_config_protected", "runtime_autoupdate_disabled",
@@ -3236,7 +3404,7 @@ def run_parent_acceptance(root: pathlib.Path, model: str, data: dict,
         "project_config_ignored", "protected_update_disabled", "runtime_config_update_disabled",
         "protected_share_disabled", "runtime_config_sharing_disabled", "update_share_positive_control_accepted",
         "hostile_fixture_cleaned_after_probe",
-        "share_command_absent_from_pinned_runtime", "runtime_is_pinned_v225",
+        "share_command_absent_from_pinned_runtime", "runtime_opencode_version_supported",
         "hostile_plugin_not_executed", "managed_service_process_unique",
         "runtime_project_config_disabled", "runtime_config_path_protected",
         "runtime_plugin_config_protected", "runtime_autoupdate_disabled",

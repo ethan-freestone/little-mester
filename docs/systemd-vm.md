@@ -220,22 +220,34 @@ or an independently launched process with the dedicated VM UID.
 The fixed API caller derives normalized asset inventories from each verified
 runtime's complete guest contract. It refuses any changed, added, or removed
 managed asset outside the bounded writable scope before opening the guest disk.
-It then updates only the profile shell
-configuration, OpenCode launcher, runner, auth launcher, and CLI-config helper.
-It checks file type, root ownership, mode, links, size, and exact source/target
-digests before atomically replacing and verifying every target asset. Exact
+It updates the contract-derived launcher/configuration/helper assets and, for
+the managed OpenCode transition, materializes the pinned package's enumerated
+files using the offline package adapter. Both paths verify file type, root
+ownership, mode, links, size and exact content before publishing the target
+runtime pin. The package adapter does not run npm lifecycle scripts. Exact
 approved historical launcher bytes are migration inputs only, never accepted by
-startup compatibility. The target CLI-config helper may be installed when it
-is absent in the historical contract and guest; an unexpected existing file,
-link, directory, or contents are refused.
+startup compatibility. A CLI-config helper may be installed when absent in the
+historical contract and guest; an unexpected existing file, link, directory or
+contents are refused.
 
-This also repairs a profile whose runtime mapping already names the target
-runtime but whose disk contains a partially migrated mix of approved historical
-and target bytes. For both changed-pin updates and same-pin recovery, every
-out-of-scope managed guest asset must already match the target contract's exact
-content and metadata; the updater does not repair those files. Repeating
-`update --sha` with the profile's current SHA performs writable-scope repair
-without rewriting the runtime mapping.
+The transaction durably blocks profile startup before guest mutation. An
+interrupted package update is recoverable only by retrying the same target;
+the startup gate and pending transaction preserve both source and target
+references while recovery is pending. This also repairs a profile whose runtime
+mapping already names the target but whose disk contains a partial managed
+asset update. For changed-pin updates and same-pin recovery, out-of-scope managed
+guest assets must already match the target contract's exact content and
+metadata; the updater does not repair those files. Recovery can roll back
+staged launcher assets before package publication, but it is not a binary
+rollback after the upgraded OpenCode CLI has first run because its data format
+may have advanced. Repeating `update --sha` with the same target resumes the
+transaction without rewriting unrelated profile state.
+
+The QEMU unit keeps the gate at root:root `0600` inside the VM account's private
+`0700` state directory. Its `ExecStart=!` helper retains the unit's restricted
+capability set, so it temporarily switches to the trusted VM service UID only
+for the gate's metadata-only `lstat`, then restores root. It does not open the
+gate contents or broaden directory/file permissions.
 
 The runtime pin is committed only after all managed-asset synchronization and
 post-write verification succeeds. The disk, workspace assignment, user settings,

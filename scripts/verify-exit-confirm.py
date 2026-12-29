@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Readiness-driven PTY verification for the Little Mester exit-confirm plugin.
+"""Readiness-driven PTY verification for Little Mester's managed TUI plugins.
 
-This launches a private OpenCode v2.2.5 TUI and the plugin from this checkout.
+This launches a private OpenCode v2.6.7 TUI and the plugin from this checkout.
 Each confirmation path gets a fresh process so a failed transition cannot
 contaminate later assertions. Before any scenario, the verifier proves the
 plugin is ready through its production Ctrl+C-open / Esc-cancel behavior.
@@ -19,6 +19,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import termios
 import tempfile
 import time
 
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover - environment guard
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent)
 PLUGIN = str(ROOT / "agent/opencode/plugins/little-mester-exit-confirm")
+LOGO_PLUGIN = str(ROOT / "agent/opencode/plugins/little-mester-logo")
 CONFIG_HELPER_PATH = ROOT / "lib/vm/opencode-cli-config.py"
 CONFIG_SPEC = importlib.util.spec_from_file_location("opencode_cli_config", CONFIG_HELPER_PATH)
 if CONFIG_SPEC is None or CONFIG_SPEC.loader is None:
@@ -38,6 +40,7 @@ CONFIG_SPEC.loader.exec_module(CONFIG_HELPER)
 
 DIALOG_TEXT = "Close Little Mester?"
 PROMPT_TEXT = "ask anything"
+LOGO_TEXT = "Made in Sheffield"
 MAX_BUFFER_CHARS = 256 * 1024
 
 
@@ -64,7 +67,7 @@ class Driver:
             user_config=pathlib.Path(native_path))
         # Test the plugin in this checkout, not a possibly absent or stale
         # system installation at /etc/opencode/plugins.
-        cli_config["plugins"] = [PLUGIN]
+        cli_config["plugins"] = [PLUGIN, LOGO_PLUGIN]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         env.update({
             "HOME": home,
@@ -81,6 +84,16 @@ class Driver:
         self.log = open(self.log_path, "w", encoding="utf-8")  # noqa: SIM115
         self.buffer = ""
         self.mouse_tracking_enabled = False
+
+        def disable_job_control_suspend() -> None:
+            # Keep Ctrl+Z in the application input stream. A PTY without a
+            # supervising shell has nowhere to `fg` a SIGTSTP-stopped job; the
+            # default VSUSP behavior otherwise leaves the test process stopped
+            # and tests kernel job control instead of OpenCode/plugin recovery.
+            attributes = termios.tcgetattr(0)
+            attributes[6][termios.VSUSP] = b"\x00"
+            termios.tcsetattr(0, termios.TCSANOW, attributes)
+
         self.child = pexpect.spawn(
             OPENCODE_BINARY,
             ["--standalone", workspace],
@@ -88,6 +101,7 @@ class Driver:
             env=env,
             encoding="utf-8",
             codec_errors="replace",
+            preexec_fn=disable_job_control_suspend,
             dimensions=(40, 120),
             timeout=20,
         )
@@ -134,6 +148,10 @@ class Driver:
             timeout=30,
             expected="OpenCode prompt before production plugin readiness probe",
         )
+        # This is a real rendered footer/portal marker from the managed logo
+        # plugin, not a source-only assertion. It proves the artwork survives
+        # loading alongside the exit-confirm plugin in the pinned TUI.
+        self.wait_for_text(LOGO_TEXT, timeout=10)
         self.mouse_tracking_enabled = mouse_tracking_enabled(self.buffer)
         # This is not a test-only signal: it proves the checkout plugin's
         # production command registration is active and the dialog is usable.
@@ -147,6 +165,14 @@ class Driver:
             lambda: PROMPT_TEXT in self.buffer.lower(),
             timeout=10,
             expected="prompt restored after production readiness-probe cancellation",
+        )
+
+    def wait_for_prompt_ready(self, *, expected: str) -> None:
+        """Wait for a freshly rendered empty prompt, not elapsed wall time."""
+        self.wait_until(
+            lambda: PROMPT_TEXT in self.buffer.lower(),
+            timeout=10,
+            expected=expected,
         )
 
     def send(self, text: str) -> None:
@@ -202,17 +228,19 @@ def run_case(label: str, scenario, *, native_cli_config: dict | None = None) -> 
 
 def main() -> int:
     global OPENCODE_BINARY
-    OPENCODE_BINARY = shutil.which("opencode")
+    OPENCODE_BINARY = os.environ.get("LM_OPENCODE_TEST_BINARY") or shutil.which("opencode")
+    expected_version = os.environ.get("LM_OPENCODE_TEST_EXPECTED_VERSION", "2.6.7")
+    expected_output = f"opencode v{expected_version}"
     if OPENCODE_BINARY is None:
-        sys.exit("opencode v2.2.5 is required on PATH")
+        sys.exit(f"OpenCode {expected_output} is required on PATH")
     try:
         version = subprocess.run([OPENCODE_BINARY, "--version"], check=False,
                                  capture_output=True, text=True, timeout=5,
                                  env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
     except (OSError, subprocess.TimeoutExpired) as error:
         sys.exit(f"could not verify pinned OpenCode version: {error}")
-    if version.returncode != 0 or version.stdout.strip() != "opencode v2.2.5":
-        sys.exit("OpenCode v2.2.5 is required; refusing to test an unpinned binary")
+    if version.returncode != 0 or version.stdout.strip() != expected_output:
+        sys.exit(f"OpenCode {expected_output} is required; refusing to test an unexpected binary")
 
     failures = []
 
@@ -236,9 +264,9 @@ def main() -> int:
             raise VerificationFailure(driver.diagnostic("Ctrl+Shift+C/V do not open exit dialog"))
         driver.buffer = ""
         driver.ctrl("z")
-        # Do not use echoed text as proof of life: a suspended TUI can restore
-        # terminal echo while leaving the PTY process alive. The production
-        # exit-confirm plugin must still receive Ctrl+C and render its dialog.
+        # VSUSP is disabled only for this isolated PTY so Ctrl+Z is delivered
+        # as an application key instead of stopping a process with no shell
+        # available to foreground it. Do not use echoed text as proof of life.
         driver.ctrl("c")
         driver.wait_until(
             lambda: DIALOG_TEXT in driver.buffer,
@@ -246,19 +274,17 @@ def main() -> int:
             expected="exit-confirm dialog remains interactive after Ctrl+Z",
         )
         driver.buffer = ""
-        driver.send("\x1b")
-        time.sleep(0.2)
-        driver.ctrl("u")
-        time.sleep(0.2)
-        driver.buffer = ""
         driver.ctrl("c")
-        driver.wait_until(
-            lambda: DIALOG_TEXT in driver.buffer,
-            timeout=5,
-            expected="exit-confirm plugin remains responsive after Ctrl+Z dialog cancellation",
+        driver.ctrl("u")
+        driver.wait_for_prompt_ready(
+            expected="empty prompt rendered after Ctrl+Z dialog cancellation and Ctrl+U",
         )
+        driver.send("resumed-prompt-probe")
+        driver.wait_for_text("resumed-prompt-probe")
+        if not driver.alive():
+            raise VerificationFailure(driver.diagnostic(
+                "TUI remains responsive after Ctrl+Z dialog cancellation"))
         driver.buffer = ""
-        driver.send("\x1b")
 
     failures.append(not run_case("default mouse tracking, resize, input, Ctrl+D, Ctrl+Z and CSI-u", basics))
 
@@ -288,6 +314,9 @@ def main() -> int:
                 driver.ctrl("c")
             else:
                 driver.send(key)
+            driver.wait_for_prompt_ready(
+                expected=f"empty prompt rendered after dialog cancellation with {key}",
+            )
             driver.send("cancel-probe")
             driver.wait_for_text("cancel-probe")
             if not driver.alive():

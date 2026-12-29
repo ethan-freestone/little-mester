@@ -26,6 +26,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+VERSION_SPEC = importlib.util.spec_from_file_location(
+    "ci_system_unit_opencode_version", ROOT / "lib/vm/opencode-version.py")
+opencode_version = importlib.util.module_from_spec(VERSION_SPEC)
+VERSION_SPEC.loader.exec_module(opencode_version)
 SCRIPT = ROOT / "tests/ci-kvm-system-unit.py"
 SPEC = importlib.util.spec_from_file_location("ci_kvm_system_unit", SCRIPT)
 unit = importlib.util.module_from_spec(SPEC)
@@ -1852,10 +1856,11 @@ class HostedSystemUnitTests(unittest.TestCase):
         self.assertIn("event=FAIL name=%s", install)
         self.assertIn('apt-get update ||', install)
         self.assertNotIn('apt-get update -qq', install)
-        self.assertIn('npm install --global @opencode/cli@2.2.5', install)
+        self.assertIn('npm install --global @OPENCODE_PACKAGE_SPEC@', install)
         self.assertIn('guest_stage apt-update apt-get update || exit $?', install)
         self.assertIn('guest_stage apt-install apt-get install -y --no-install-recommends', install)
-        self.assertIn('guest_stage opencode-install npm install --global @opencode/cli@2.2.5', install)
+        self.assertIn('guest_stage opencode-install npm install --global @OPENCODE_PACKAGE_SPEC@',
+                      install)
         self.assertIn('guest_stage workspace-user-dirs install -d -o mester -g mester -m 0700 /home/mester/workspace || exit $?', install)
         self.assertIn('guest_stage opencode-user-dirs /usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 || exit $?', install)
         self.assertIn("printf 'KVM_GUEST_PROVISION_FAIL stage=%s exit=%s\\n' \"$stage\" \"$rc\"", install)

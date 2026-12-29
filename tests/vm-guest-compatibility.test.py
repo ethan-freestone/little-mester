@@ -181,7 +181,8 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
              + compatibility._contract_module().PROFILE_CLI_CONFIG_SCRIPT
              + "export OPENCODE_DISABLE_PROJECT_CONFIG=1\n").encode()).hexdigest())
         self.assertIn("/usr/local/lib/node_modules/@opencode/cli/package.json", serialized)
-        self.assertEqual(expected[compatibility.OPENCODE_PACKAGE_JSON]["version"], "2.2.5")
+        self.assertEqual(expected[compatibility.OPENCODE_PACKAGE_JSON]["version"],
+                         compatibility.OPENCODE_VERSION)
         self.assertNotIn("/home/mester/.local/state/opencode/preferences.json", serialized)
         self.assertNotIn("/home/mester/.local/share/opencode/auth.json", serialized)
         self.assertNotIn("/home/mester/.local/share/opencode/opencode.db", serialized)
@@ -203,6 +204,21 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
                     "uid": 0,
                     "gid": 0,
                 })
+
+    def test_logo_plugin_assets_are_candidate_derived_in_both_workspaces(self):
+        source_root = ROOT / "agent/opencode/plugins/little-mester-logo"
+        for workspace in ("/workspace", "/home/mester/workspace"):
+            expected = compatibility.expected_inventory(workspace)
+            for name in ("package.json", "tui.tsx"):
+                path = f"/etc/opencode/plugins/little-mester-logo/{name}"
+                with self.subTest(workspace=workspace, path=path):
+                    self.assertEqual(expected[path], {
+                        "kind": "file",
+                        "sha256": hashlib.sha256((source_root / name).read_bytes()).hexdigest(),
+                        "mode": 0o644,
+                        "uid": 0,
+                        "gid": 0,
+                    })
 
     def test_each_metrics_plugin_digest_mismatch_has_its_derived_label(self):
         expected, document = _candidate_response()
@@ -289,7 +305,7 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
                     for metadata in ("mode", "uid", "gid"):
                         self.assertIsInstance(item.get(metadata), int)
                 elif item["kind"] == "version-json":
-                    self.assertEqual(item.get("version"), "2.2.5")
+                    self.assertEqual(item.get("version"), compatibility.OPENCODE_VERSION)
                     for metadata in ("mode", "uid", "gid"):
                         self.assertIsInstance(item.get(metadata), int)
 
@@ -342,7 +358,7 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
 
         package_label = _asset_label(expected, compatibility.OPENCODE_PACKAGE_JSON)
         self.assertIn(
-            f"{package_label} expected{{present=yes,regular=yes,version=2.2.5,mode=0644,uid=0,gid=0}}",
+            f"{package_label} expected{{present=yes,regular=yes,version={compatibility.OPENCODE_VERSION},mode=0644,uid=0,gid=0}}",
             line,
         )
         self.assertIn(
@@ -362,7 +378,8 @@ class GuestCompatibilityInventoryTests(unittest.TestCase):
         expected, base = _candidate_response()
         package_path = compatibility.OPENCODE_PACKAGE_JSON
         package_label = _asset_label(expected, package_path)
-        expected_package = "present=yes,regular=yes,version=2.2.5,mode=0644,uid=0,gid=0"
+        expected_package = (f"present=yes,regular=yes,version={compatibility.OPENCODE_VERSION},"
+                            "mode=0644,uid=0,gid=0")
         cases = (
             ({"kind": "missing"}, "MISMATCH", (f"{package_label}:mismatch",),
              "present=no,regular=no,version=unknown,mode=unknown,uid=unknown,gid=unknown,category=missing"),

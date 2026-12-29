@@ -6,6 +6,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -34,6 +35,17 @@ CLOUD_INIT_STATUS_HELPER = "/usr/local/libexec/mester-vm-cloud-init-status.py"
 HOST_METRICS_CONTRACT_HELPER = "/usr/local/libexec/mester-vm-host-metrics-contract.py"
 OPENCODE_PACKAGE_JSON = pathlib.Path(
     "/usr/local/lib/node_modules/@opencode/cli/package.json")
+
+
+def _opencode_version_policy():
+    """Load host-side version policy only while rendering provisioning data."""
+    path = pathlib.Path(__file__).with_name("opencode-version.py")
+    spec = importlib.util.spec_from_file_location("guest_bootstrap_opencode_version", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("supported OpenCode version policy is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class NpmBootstrapError(RuntimeError):
@@ -571,12 +583,23 @@ runuser -u mester -- env HOME=/home/mester python3 -I @HELPER@ verify-write
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus systemctl --user daemon-reload
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus dockerd-rootless-setuptool.sh install
 runuser -u mester -- env HOME=/home/mester XDG_RUNTIME_DIR=/run/user/@UID@ DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus systemctl --user enable --now docker
-npm install --global @opencode/cli@2.2.5
+verify_opencode_artifact() {
+  local package_spec=$1 expected_sri=$2 actual_sri
+  actual_sri="$(npm view "$package_spec" dist.integrity 2>/dev/null)" \
+    || { echo 'OpenCode artifact metadata could not be verified' >&2; exit 1; }
+  [[ "$actual_sri" == "$expected_sri" ]] \
+    || { echo 'OpenCode artifact integrity does not match the reviewed release' >&2; exit 1; }
+}
+verify_opencode_artifact '@OPENCODE_PACKAGE_SPEC@' '@OPENCODE_PACKAGE_SRI@'
+verify_opencode_artifact '@OPENCODE_LINUX_X64_SPEC@' '@OPENCODE_LINUX_X64_SRI@'
+verify_opencode_artifact '@OPENCODE_LINUX_X64_BASELINE_SPEC@' '@OPENCODE_LINUX_X64_BASELINE_SRI@'
+npm install --global @OPENCODE_PACKAGE_SPEC@
 # npm package metadata is data; normalize only a verified root-owned regular file.
 python3 -I @NPM_BOOTSTRAP@ normalize-opencode-package-json
 command -v opencode
 chown root:root /usr/local/bin/opencode
 chmod 0755 /usr/local/bin/opencode
+test "$(/usr/local/bin/opencode --version)" = '@OPENCODE_EXPECTED_OUTPUT@'
 touch /var/lib/mester-v3-provisioned
 '''
 
@@ -620,9 +643,22 @@ def provision_script(uid: int, workspace: str, helper: str) -> str:
         setup = "install -d -o mester -g mester -m 0750 /home/mester/workspace"
     else:
         raise ValueError("guest workspace kind is unsupported")
+    version_policy = _opencode_version_policy()
     return (_PROVISION.replace("@WORKSPACE@", setup)
             .replace("@UID@", str(uid)).replace("@HELPER@", helper)
-            .replace("@NPM_BOOTSTRAP@", NPM_GUEST_HELPER))
+            .replace("@NPM_BOOTSTRAP@", NPM_GUEST_HELPER)
+            .replace("@OPENCODE_PACKAGE_SPEC@", version_policy.PACKAGE_SPEC)
+            .replace("@OPENCODE_PACKAGE_SRI@", version_policy.PACKAGE_TARBALL_SRI)
+            .replace("@OPENCODE_LINUX_X64_SPEC@",
+                     f"@opencode/cli-linux-x64@{version_policy.SUPPORTED_VERSION}")
+            .replace("@OPENCODE_LINUX_X64_SRI@",
+                     version_policy.LINUX_X64_TARBALL_SRI)
+            .replace("@OPENCODE_LINUX_X64_BASELINE_SPEC@",
+                     f"@opencode/cli-linux-x64-baseline@{version_policy.SUPPORTED_VERSION}")
+            .replace("@OPENCODE_LINUX_X64_BASELINE_SRI@",
+                     version_policy.LINUX_X64_BASELINE_TARBALL_SRI)
+            .replace("@OPENCODE_EXPECTED_OUTPUT@",
+                     version_policy.EXPECTED_EXECUTABLE_OUTPUT))
 
 
 def bootstrap_payload() -> str:
@@ -702,6 +738,7 @@ def build_foundation(*, name: str, uid: int, ssh_key: str, workspace: str, helpe
 def build_legacy_parent_base(*, name: str, uid: int, ssh_key: str) -> dict:
     """Preserve the established parent base while sharing cloud-init assembly."""
     _safe(name, uid, ssh_key, "disk", "/usr/local/libexec/lm-guest-user-dirs.py")
+    version_policy = _opencode_version_policy()
     return {
         "hostname": name, "ssh_pwauth": False, "disable_root": True,
         "ssh_deletekeys": False,
@@ -713,8 +750,14 @@ def build_legacy_parent_base(*, name: str, uid: int, ssh_key: str) -> dict:
         "packages": ["nodejs", "npm"],
         "runcmd": [["bash", "-lc", "install -d -o mester -g mester -m 0750 /home/mester/workspace && "
                     "/usr/bin/python3 -I /usr/local/libexec/lm-guest-user-dirs.py prepare-opencode 1000 && "
-                    "npm install --global @opencode/cli@2.2.5 && "
-                    "test \"$(opencode --version)\" = 'opencode v2.2.5' && "
+                    f"test \"$(npm view {version_policy.PACKAGE_SPEC} dist.integrity)\" = "
+                    f"'{version_policy.PACKAGE_TARBALL_SRI}' && "
+                    f"test \"$(npm view @opencode/cli-linux-x64@{version_policy.SUPPORTED_VERSION} dist.integrity)\" = "
+                    f"'{version_policy.LINUX_X64_TARBALL_SRI}' && "
+                    f"test \"$(npm view @opencode/cli-linux-x64-baseline@{version_policy.SUPPORTED_VERSION} dist.integrity)\" = "
+                    f"'{version_policy.LINUX_X64_BASELINE_TARBALL_SRI}' && "
+                    f"npm install --global {version_policy.PACKAGE_SPEC} && "
+                    f"test \"$(opencode --version)\" = '{version_policy.EXPECTED_EXECUTABLE_OUTPUT}' && "
                     "chown root:root /usr/local/bin/opencode && chmod 0755 /usr/local/bin/opencode && "
                     "systemctl restart ssh"]],
     }

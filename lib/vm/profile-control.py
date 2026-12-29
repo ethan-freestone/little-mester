@@ -15,6 +15,7 @@ import ctypes
 import dataclasses
 import errno
 import fcntl
+import gzip
 import grp
 import hashlib
 import importlib.abc
@@ -38,6 +39,7 @@ import subprocess
 import sys
 import syslog
 import tarfile
+import tempfile
 import time
 import uuid
 from typing import Any, NamedTuple, TypedDict
@@ -148,6 +150,8 @@ PROFILE_RUNTIME_FILES = {
     "lab-vm": 0o755,
     "agent/opencode/plugins/little-mester-exit-confirm/package.json": 0o644,
     "agent/opencode/plugins/little-mester-exit-confirm/tui.tsx": 0o644,
+    "agent/opencode/plugins/little-mester-logo/package.json": 0o644,
+    "agent/opencode/plugins/little-mester-logo/tui.tsx": 0o644,
     "agent/opencode/plugins/host-metrics-tui/package.json": 0o644,
     "agent/opencode/plugins/host-metrics-tui/tui.tsx": 0o644,
     "agent/opencode/plugins/host-metrics-tui/metrics-endpoint.js": 0o644,
@@ -157,6 +161,7 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/guest-user-dirs.py": 0o644,
     "lib/vm/guest-compatibility.py": 0o644,
     "lib/vm/parent-session-contract.py": 0o644,
+    "lib/vm/opencode-version.py": 0o644,
     "lib/vm/opencode-cli-config.py": 0o644,
     "lib/vm/parent-guest-probes.py": 0o644,
     "lib/vm/executable-policy.py": 0o644,
@@ -239,14 +244,20 @@ PROFILE_UPDATABLE_GUEST_ASSETS = {
     "/usr/local/bin/lm-opencode": 0o755,
     "/usr/local/libexec/lm-opencode": 0o755,
     "/usr/local/libexec/lm-opencode-auth": 0o755,
+    "/usr/local/libexec/opencode-version.py": 0o644,
     "/usr/local/libexec/lm-opencode-cli-config.py": 0o644,
     "/usr/local/libexec/lm-guest-user-dirs.py": 0o644,
     "/usr/local/libexec/lm-parent-guest-probes.py": 0o644,
+    "/etc/opencode/plugins/little-mester-logo/package.json": 0o644,
+    "/etc/opencode/plugins/little-mester-logo/tui.tsx": 0o644,
 }
 PROFILE_OPTIONAL_OLD_GUEST_ASSETS = frozenset({
     "/usr/local/libexec/lm-opencode-cli-config.py",
+    "/usr/local/libexec/opencode-version.py",
     "/usr/local/libexec/lm-guest-user-dirs.py",
     "/usr/local/libexec/lm-parent-guest-probes.py",
+    "/etc/opencode/plugins/little-mester-logo/package.json",
+    "/etc/opencode/plugins/little-mester-logo/tui.tsx",
 })
 # The native-settings runtime was published after profiles had already been
 # updated from the older runtime without refreshing these guest files. These
@@ -1116,6 +1127,12 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
         if selected_inventory is None:
             raise Refused("pinned profile runtime file inventory is incomplete or has extras")
         expected_paths = sorted(selected_inventory)
+        selected_directories = {
+            str(parent)
+            for relative in selected_inventory
+            for parent in pathlib.PurePosixPath(relative).parents
+            if str(parent) != "."
+        }
         file_rows: dict[str, dict] = {}
         normalized_rows = []
         for row in manifest["files"]:
@@ -1160,7 +1177,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                     raise Refused("pinned profile runtime changed during inventory") from error
                 if stat.S_ISDIR(info.st_mode):
                     failures = []
-                    if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                    if relative not in selected_directories:
                         failures.append("not-in-inventory")
                     if info.st_uid != 0:
                         failures.append("uid")
@@ -1173,7 +1190,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                         if len(diagnostic_path) > 512:
                             diagnostic_path = ascii(relative[:128])[:-1] + "...' (truncated)"
                         expected_directory = "type=directory uid=0 gid=0 mode=0755"
-                        if relative not in PROFILE_RUNTIME_DIRECTORIES:
+                        if relative not in selected_directories:
                             expected_directory = (
                                 "absent (not in fixed directory inventory); " + expected_directory)
                         raise Refused(
@@ -1224,7 +1241,7 @@ def _runtime_manifest(runtime_sha: str, *, root: pathlib.Path | None = None,
                 actual_files.add(relative)
 
         walk(root_fd, "")
-        if (actual_directories != set(PROFILE_RUNTIME_DIRECTORIES)
+        if (actual_directories != selected_directories
                 or actual_files != set(expected_paths) | {"manifest.json"}):
             raise Refused("pinned profile runtime tree differs from its immutable manifest")
         root_current = os.stat(root, follow_symlinks=False)
@@ -1239,7 +1256,13 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
     """Return exact current and explicitly supported historical runtime inventories."""
     current = dict(PROFILE_RUNTIME_FILES)
     paths = set(current)
+    new_opencode_assets = {
+        "lib/vm/opencode-version.py",
+        "agent/opencode/plugins/little-mester-logo/package.json",
+        "agent/opencode/plugins/little-mester-logo/tui.tsx",
+    }
     historical_sets = (
+        paths - new_opencode_assets,
         paths - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"},
         paths - {"lib/vm/vm-code-lock.py"},
         paths - {"lib/vm/tui-acceptance.py"},
@@ -1260,13 +1283,27 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
         if path != "lib/vm/opencode-cli-config.py"
     }
     inventories["legacy-native-settings"] = legacy_cli_config
+    inventories["legacy-native-settings-pre-opencode-promotion"] = {
+        path: mode for path, mode in legacy_cli_config.items()
+        if path not in new_opencode_assets
+    }
     inventories["legacy-native-settings-preferences"] = {
         **legacy_cli_config, **LEGACY_PROFILE_RUNTIME_FILES,
+    }
+    inventories["legacy-native-settings-preferences-pre-opencode-promotion"] = {
+        path: mode
+        for path, mode in inventories["legacy-native-settings-preferences"].items()
+        if path not in new_opencode_assets
     }
     for index, selected in enumerate(historical_sets):
         inventories[f"legacy-preferences-{index}"] = {
             **{path: current[path] for path in selected},
             **LEGACY_PROFILE_RUNTIME_FILES,
+        }
+        inventories[f"legacy-preferences-pre-opencode-promotion-{index}"] = {
+            path: mode
+            for path, mode in inventories[f"legacy-preferences-{index}"].items()
+            if path not in new_opencode_assets
         }
     return inventories
 
@@ -2138,6 +2175,19 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
         catalog_fd = _take_existing_profile_catalog_lock()
         try:
             mappings = _profile_catalog_mappings()
+            core = _core()
+            pending_targets: dict[str, list[str]] = {}
+            for profile_name, profile_mapping in mappings.items():
+                if "state" not in profile_mapping:
+                    continue
+                profile_instance = core.instance_from_mapping(
+                    profile_mapping, require_ready=False)
+                pending = _read_profile_update_pending(profile_instance)
+                if pending is None:
+                    continue
+                if pending["target_runtime_sha"] != profile_mapping["runtime"]["sha"]:
+                    pending_targets.setdefault(pending["target_runtime_sha"], []).append(
+                        profile_name)
         finally:
             if catalog_fd is not None:
                 os.close(catalog_fd)
@@ -2154,6 +2204,8 @@ def _runtime_inventory(*, include_identity: bool = False) -> dict:
     references: dict[str, list[str]] = {}
     for name, mapping in mappings.items():
         references.setdefault(mapping["runtime"]["sha"], []).append(name)
+    for sha, names in locals().get("pending_targets", {}).items():
+        references.setdefault(sha, []).extend(names)
     rows: list[dict[str, Any]] = []
     try:
         names = sorted(os.listdir(root_fd))
@@ -2390,8 +2442,19 @@ def _runtime_prune_snapshot(references: dict[str, list[str]], *,
 
 def _runtime_references(mappings: dict[str, dict]) -> dict[str, list[str]]:
     references: dict[str, list[str]] = {}
+    core = _core()
     for name, mapping in mappings.items():
         references.setdefault(mapping["runtime"]["sha"], []).append(name)
+        if not hasattr(core, "instance_from_mapping") or "state" not in mapping:
+            continue
+        instance = core.instance_from_mapping(mapping, require_ready=False)
+        pending = _read_profile_update_pending(instance)
+        if pending is None:
+            continue
+        references.setdefault(pending["source_runtime_sha"], []).append(
+            f"{name}:pending-source")
+        references.setdefault(pending["target_runtime_sha"], []).append(
+            f"{name}:pending-target")
     return references
 
 
@@ -5050,6 +5113,8 @@ def _service_qemu(name: str) -> None:
     try:
         code_lock_fd = _take_code_lock()
         _core, mapping, instance = _load_profile(name, verify_runtime=False)
+        if _profile_update_is_pending_for_vm_service(instance):
+            raise Refused("profile QEMU startup is blocked by a pending managed-component update")
         sha_lock_fd = _take_sha_lock(mapping["runtime"]["sha"], exclusive=False, create=True)
         manifest = _runtime_manifest(mapping["runtime"]["sha"])
         if manifest != mapping["runtime"]["manifest_sha256"]:
@@ -6882,6 +6947,9 @@ def _singleton_start_guard() -> None:
 
 
 def _admit_profile_start(core, requested_mapping: dict, requested_instance) -> None:
+    if _profile_update_is_pending(requested_instance):
+        raise Refused("profile start is blocked by a pending managed-component update; "
+                      "retry the same `lab vm update --sha` before starting")
     blockers = _singleton_start_blockers()
     if blockers:
         raise Refused("named profile start blocked by fixed singleton: " + "; ".join(blockers))
@@ -8146,6 +8214,7 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                                maintenance_lock_fd: int | None = None,
                                runtime_archive: bytes | None = None,
                                runtime_git_proof: bytes | None = None,
+                               managed_artifacts: list[pathlib.Path] | None = None,
                                guest_command: list[str] | None = None,
                               command_timeout_seconds: int = 300) -> int:
     _require_owner(caller_uid)
@@ -8164,7 +8233,8 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
     if operation == "update":
         if name is None or runtime_sha is None:
             raise Refused("profile runtime update requires a profile name and target SHA")
-        _update_profile_runtime(name, runtime_sha, caller_uid)
+        _update_profile_runtime(name, runtime_sha, caller_uid,
+                                managed_artifacts=managed_artifacts or [])
         return 0
     if operation == "profiles-list":
         core = _core()
@@ -8525,7 +8595,9 @@ def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
                                    manifest_sha256: str
                                    ) -> dict[str, tuple[bytes, str, str]]:
     """Read every normalized managed guest asset from a verified runtime contract."""
-    instance = dataclasses.replace(profile_instance, runtime_sha=runtime_sha)
+    instance = (profile_instance
+                if getattr(profile_instance, "runtime_sha", runtime_sha) == runtime_sha
+                else dataclasses.replace(profile_instance, runtime_sha=runtime_sha))
     path, source = _runtime_module_source(
         instance, "lib/vm/parent-session-contract.py", manifest_sha256)
     module_name = f"profile_control_guest_launchers_{runtime_sha}"
@@ -8584,6 +8656,303 @@ def _runtime_guest_launcher_assets(profile_instance, runtime_sha: str,
             raise Refused("pinned guest session contract has an unsupported managed asset size")
         result[asset_path] = (payload, owner, mode)
     return result
+
+
+def _managed_component_contract_from_version_asset(asset: tuple[bytes, str] | None) -> dict:
+    if asset is None:
+        raise Refused("verified target runtime omits its managed-component contract")
+    try:
+        tree = ast.parse(asset[0].decode("utf-8", errors="strict"))
+        values = [statement.value for statement in tree.body
+                  if isinstance(statement, ast.Assign)
+                  and any(isinstance(target, ast.Name)
+                          and target.id == "MANAGED_COMPONENT_CONTRACT"
+                          for target in statement.targets)]
+        if len(values) != 1:
+            raise ValueError("contract assignment is not unique")
+        contract = ast.literal_eval(values[0])
+    except (UnicodeError, SyntaxError, ValueError, TypeError) as error:
+        raise Refused("target managed-component contract is not literal verified data") from error
+    if (type(contract) is not dict or set(contract) != {"schema_version", "components"}
+            or contract.get("schema_version") != 1
+            or not isinstance(contract.get("components"), list)
+            or len(contract["components"]) != 1):
+        raise Refused("target managed-component contract has an unsupported schema")
+    component = contract["components"][0]
+    required = {"component_id", "adapter", "version", "package_name", "layout",
+                "platform", "expected_version_output", "accepted_source_versions",
+                "data_compatibility", "artifacts"}
+    if (type(component) is not dict or set(component) != required
+            or component.get("component_id") != "opencode"
+            or component.get("adapter") != "opencode-npm-linux-x64-v1"
+            or component.get("layout") != "npm-global-opencode-cli-v1"
+            or component.get("platform") != "linux-x64-glibc"
+            or component.get("package_name") != "@opencode/cli"
+            or not isinstance(component.get("version"), str)
+            or re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                            component["version"]) is None
+            or component.get("expected_version_output") != f"opencode v{component['version']}"
+            or not isinstance(component.get("accepted_source_versions"), list)
+            or not component["accepted_source_versions"]
+            or any(not isinstance(version, str)
+                   or re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                                   version) is None
+                   for version in component["accepted_source_versions"])
+            or len(set(component["accepted_source_versions"]))
+            != len(component["accepted_source_versions"])
+            or component["version"] not in component["accepted_source_versions"]):
+        raise Refused("target managed-component contract is outside the fixed OpenCode adapter")
+    compatibility = component["data_compatibility"]
+    if (type(compatibility) is not dict
+            or set(compatibility) != {"id", "no_binary_rollback_after_first_launch"}
+            or not isinstance(compatibility.get("id"), str)
+            or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", compatibility["id"]) is None
+            or compatibility.get("no_binary_rollback_after_first_launch") is not True):
+        raise Refused("target managed-component data-compatibility declaration is invalid")
+    artifacts = component["artifacts"]
+    if (not isinstance(artifacts, list)
+            or [row.get("role") for row in artifacts if type(row) is dict]
+            != ["cli-package", "linux-x64-package", "linux-x64-baseline-package"]):
+        raise Refused("target managed-component artifact roles are unsupported")
+    for artifact in artifacts:
+        if (type(artifact) is not dict
+                or set(artifact) != {"role", "name", "version", "url", "integrity",
+                                    "length", "members"}
+                or artifact.get("version") != component["version"]
+                or not isinstance(artifact.get("name"), str)
+                or not isinstance(artifact.get("url"), str)
+                or not artifact["url"].startswith("https://registry.npmjs.org/")
+                or not isinstance(artifact.get("integrity"), str)
+                or re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==",
+                                artifact["integrity"]) is None
+                or type(artifact.get("length")) is not int
+                or not 1 <= artifact["length"] <= 192 * 1024 * 1024
+                or not isinstance(artifact.get("members"), list)
+                or not 1 <= len(artifact["members"]) <= 4):
+            raise Refused("target managed-component artifact declaration is invalid")
+        for member in artifact["members"]:
+            if (type(member) is not dict or set(member) != {"path", "length", "mode"}
+                    or member.get("path") not in (
+                        "package/package.json", "package/postinstall.mjs",
+                        "package/bin/opencode.exe", "package/bin/opencode")
+                    or type(member.get("length")) is not int
+                    or not 1 <= member["length"] <= 512 * 1024 * 1024
+                    or member.get("mode") not in (0o644, 0o755)):
+                raise Refused("target managed-component member declaration is invalid")
+    return component
+
+
+def _managed_component_transition(source_package: dict, target: dict) -> dict:
+    if (type(source_package) is not dict
+            or source_package.get("name") != target["package_name"]
+            or source_package.get("version") not in target["accepted_source_versions"]):
+        raise Refused("installed OpenCode package is not a recognized source contract")
+    return {
+        "component_id": target["component_id"],
+        "source_version": source_package["version"],
+        "target_version": target["version"],
+        "adapter": target["adapter"],
+        "data_compatibility": target["data_compatibility"]["id"],
+        "artifacts": target["artifacts"],
+    }
+
+
+def _stream_sha512(path: pathlib.Path, *, expected_size: int,
+                   expected_uid: int = 0, expected_gid: int = 0) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused("managed-component artifact is unavailable") from error
+    digest = hashlib.sha512()
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
+                or info.st_gid != expected_gid
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != expected_size):
+            raise Refused("managed-component artifact has unsafe metadata or length")
+        while block := os.read(fd, 1024 * 1024):
+            digest.update(block)
+    finally:
+        os.close(fd)
+    return "sha512-" + base64.b64encode(digest.digest()).decode("ascii")
+
+
+def _preflight_tar_headers(path: pathlib.Path, artifact: dict) -> None:
+    """Reject extension/special headers and bound all gzip expansion up front."""
+    expected = artifact["members"]
+    expanded_limit = (sum(row["length"] for row in expected)
+                      + (len(expected) + 12) * 1024)
+    expanded = 0
+
+    def read_exact(stream, size: int) -> bytes:
+        nonlocal expanded
+        chunks = bytearray()
+        while len(chunks) < size:
+            block = stream.read(min(64 * 1024, size - len(chunks)))
+            if not block:
+                raise Refused("managed-component gzip tar stream is truncated")
+            expanded += len(block)
+            if expanded > expanded_limit:
+                raise Refused("managed-component gzip expansion exceeds its fixed bound")
+            chunks.extend(block)
+        return bytes(chunks)
+
+    try:
+        with open(path, "rb", buffering=0) as compressed:
+            with gzip.GzipFile(fileobj=compressed, mode="rb") as stream:
+                for index, declaration in enumerate(expected):
+                    header = read_exact(stream, 512)
+                    if header == bytes(512):
+                        raise Refused("managed-component archive ended before its declared members")
+                    typeflag = header[156:157]
+                    if typeflag not in (b"\0", b"0"):
+                        raise Refused("managed-component archive extension or special header is forbidden")
+                    try:
+                        name = header[:100].split(b"\0", 1)[0].decode("ascii", errors="strict")
+                        prefix = header[345:500].split(b"\0", 1)[0].decode("ascii", errors="strict")
+                        mode_text = header[100:108].strip(b" \0") or b"0"
+                        size_text = header[124:136].strip(b" \0") or b"0"
+                        mode = int(mode_text, 8)
+                        size = int(size_text, 8)
+                    except (UnicodeError, ValueError) as error:
+                        raise Refused("managed-component tar header is malformed") from error
+                    if prefix:
+                        name = prefix + "/" + name
+                    if (name != declaration["path"] or mode & 0o777 != declaration["mode"]
+                            or size != declaration["length"]):
+                        raise Refused("managed-component tar header differs from its declaration")
+                    to_skip = ((size + 511) // 512) * 512
+                    while to_skip:
+                        block = read_exact(stream, min(to_skip, 1024 * 1024))
+                        to_skip -= len(block)
+                first_end = read_exact(stream, 512)
+                second_end = read_exact(stream, 512)
+                if first_end != bytes(512) or second_end != bytes(512):
+                    raise Refused("managed-component tar end marker is malformed")
+                # Standard tar writers pad to a 10 KiB boundary. Permit only a
+                # bounded all-zero tail; no hidden headers/data may follow.
+                tail = 0
+                while block := stream.read(1024):
+                    tail += len(block)
+                    expanded += len(block)
+                    if tail > 10 * 1024 or expanded > expanded_limit:
+                        raise Refused("managed-component tar has excessive trailing expansion")
+                    if any(block):
+                        raise Refused("managed-component tar contains trailing nonzero data")
+    except (OSError, EOFError, gzip.BadGzipFile) as error:
+        raise Refused("managed-component artifact is not a bounded valid gzip tar stream") from error
+
+
+def _inspect_managed_component_artifacts(
+        paths: list[pathlib.Path], component: dict,
+        temporary_directory: pathlib.Path, *, expected_uid: int = 0) -> dict:
+    if len(paths) != len(component["artifacts"]):
+        raise Refused("managed-component artifact count differs from the target contract")
+    if sum(row["length"] for row in component["artifacts"]) > 512 * 1024 * 1024:
+        raise Refused("managed-component artifact total exceeds its fixed bound")
+    try:
+        free = os.statvfs(temporary_directory)
+    except OSError as error:
+        raise Refused("managed-component extraction space is unavailable") from error
+    expanded = sum(member["length"] for artifact in component["artifacts"]
+                   for member in artifact["members"])
+    if free.f_bavail * free.f_frsize < min(expanded, 768 * 1024 * 1024):
+        raise Refused("host lacks bounded temporary space for verified component materialization")
+    observed: dict[str, dict] = {}
+    for path, artifact in zip(paths, component["artifacts"], strict=True):
+        if (_stream_sha512(path, expected_size=artifact["length"],
+                           expected_uid=expected_uid, expected_gid=os.getgid()
+                           if expected_uid == os.getuid() else 0)
+                != artifact["integrity"]):
+            raise Refused("managed-component artifact digest differs from the target contract")
+        _preflight_tar_headers(path, artifact)
+        expected = artifact["members"]
+        member_count = 0
+        expanded_bytes = 0
+        package_data = None
+        try:
+            archive = tarfile.open(path, mode="r|gz")
+            try:
+                for member in archive:
+                    if member_count >= len(expected):
+                        raise Refused("managed-component archive exceeds its declared member count")
+                    declaration = expected[member_count]
+                    member_count += 1
+                    if (not member.isfile() or member.issym() or member.islnk()
+                            or member.isdev() or member.name.startswith("/")
+                            or ".." in pathlib.PurePosixPath(member.name).parts
+                            or "\\" in member.name
+                            or member.name != declaration["path"]
+                            or type(member.size) is not int or member.size != declaration["length"]
+                            or (member.mode & 0o777) != declaration["mode"]):
+                        raise Refused("managed-component archive member inventory differs")
+                    expanded_bytes += member.size
+                    if expanded_bytes > sum(row["length"] for row in expected):
+                        raise Refused("managed-component archive expansion exceeds its declaration")
+                    if member.name == "package/package.json":
+                        output_name = "package.json"
+                    elif member.name == "package/postinstall.mjs":
+                        output_name = "postinstall.mjs"
+                    elif member.name == "package/bin/opencode":
+                        output_name = "opencode"
+                    elif member.name == "package/bin/opencode.exe":
+                        output_name = "opencode.exe"
+                    else:
+                        raise Refused("managed-component archive contains an unrecognized member")
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise Refused("managed-component archive member is unreadable")
+                    output = temporary_directory / f"{artifact['role']}-{output_name}"
+                    fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                    digest = hashlib.sha256()
+                    copied = 0
+                    package_bytes = bytearray() if output_name == "package.json" else None
+                    try:
+                        with os.fdopen(fd, "wb", buffering=0) as destination:
+                            while block := source.read(1024 * 1024):
+                                copied += len(block)
+                                if copied > declaration["length"]:
+                                    raise Refused("managed-component member expanded beyond its bound")
+                                digest.update(block)
+                                if package_bytes is not None:
+                                    package_bytes.extend(block)
+                                    if len(package_bytes) > 64 * 1024:
+                                        raise Refused("managed-component package metadata exceeds its bound")
+                                destination.write(block)
+                            if copied != declaration["length"]:
+                                raise Refused("managed-component archive member is truncated")
+                            os.fsync(destination.fileno())
+                    finally:
+                        source.close()
+                    if package_bytes is not None:
+                        try:
+                            package_data = json.loads(package_bytes)
+                        except (UnicodeError, json.JSONDecodeError) as error:
+                            raise Refused("managed-component package metadata is malformed") from error
+                        if (type(package_data) is not dict
+                                or package_data.get("name") != artifact["name"]
+                                or package_data.get("version") != component["version"]):
+                            raise Refused("managed-component archive package identity differs")
+                    if output_name == "opencode":
+                        with open(output, "rb") as binary:
+                            header = binary.read(20)
+                        if (len(header) != 20 or header[:4] != b"\x7fELF"
+                                or int.from_bytes(header[18:20], "little") != 62):
+                            raise Refused("target OpenCode binary is not a Linux x86-64 ELF")
+                    observed[artifact["role"] + ":" + output_name] = {
+                        "path": output, "length": member.size,
+                        "mode": member.mode & 0o777, "sha256": digest.hexdigest(),
+                        "package": package_data,
+                    }
+            finally:
+                archive.close()
+        except (OSError, EOFError, tarfile.TarError) as error:
+            raise Refused("managed-component artifact is not a bounded gzip tar stream") from error
+        if member_count != len(expected) or package_data is None:
+            raise Refused("managed-component archive member inventory is incomplete")
+    return observed
 
 
 def _runtime_guest_launcher_payloads(
@@ -8666,7 +9035,7 @@ def _guestfs_read_regular_file(handle, path: str, info: dict[str, int], *,
 def _guestfs_file_exists(handle, path: str) -> bool:
     try:
         if handle.is_symlink(path):
-            raise Refused("managed guest update staging path is a symlink")
+            raise Refused(f"managed guest update staging path is a symlink: {path}")
         return bool(handle.exists(path))
     except Refused:
         raise
@@ -8675,7 +9044,8 @@ def _guestfs_file_exists(handle, path: str) -> bool:
 
 
 def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str]],
-                                  new_assets: dict[str, tuple[bytes, str]]) -> None:
+                                  new_assets: dict[str, tuple[bytes, str]], *,
+                                  apply: bool = True) -> None:
     """Replace only contract-derived guest assets using direct libguestfs APIs."""
     new_paths = set(new_assets)
     old_paths = set(old_assets)
@@ -8690,7 +9060,12 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
         while str(parent) not in (".", "/"):
             directories.add(str(parent))
             parent = parent.parent
+    missing_directories: list[str] = []
     for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
+        if directory == "/etc/opencode/plugins/little-mester-logo" \
+                and not _guestfs_file_exists(handle, directory):
+            missing_directories.append(directory)
+            continue
         info = _guestfs_stat(handle, directory)
         if (not stat.S_ISDIR(info["st_mode"]) or (info["st_uid"], info["st_gid"]) != (0, 0)
                 or info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
@@ -8721,7 +9096,7 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
         current_digest: str | None = (
             hashlib.sha256(content).hexdigest() if content is not None else None)
         new_digest = hashlib.sha256(new[0]).hexdigest()
-        accepted = {new_digest, *PROFILE_LEGACY_GUEST_ASSET_SHA256[path]}
+        accepted = {new_digest, *PROFILE_LEGACY_GUEST_ASSET_SHA256.get(path, ())}
         if old is not None:
             accepted.add(hashlib.sha256(old[0]).hexdigest())
         if current_digest is not None and current_digest not in accepted:
@@ -8741,6 +9116,20 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
         observed[path] = (asset_info, current_digest, new[0], new_digest, temporary)
 
     # Complete all target and temporary-file preflight before changing anything.
+    if not apply:
+        return
+    for directory in missing_directories:
+        try:
+            handle.mkdir(directory)
+            handle.chown(0, 0, directory)
+            handle.chmod(0o755, directory)
+        except Exception as error:
+            raise Refused("managed guest plugin directory could not be created safely") from error
+        info = _guestfs_stat(handle, directory)
+        if (not stat.S_ISDIR(info["st_mode"])
+                or (info["st_uid"], info["st_gid"]) != (0, 0)
+                or stat.S_IMODE(info["st_mode"]) != 0o755):
+            raise Refused("created managed guest plugin directory has unsafe metadata")
     for temporary in stale_temporaries:
         try:
             handle.rm(temporary)
@@ -8808,7 +9197,8 @@ def _guestfs_mount_managed_launcher_files(handle) -> None:
         raise Refused("profile guest root mountpoint could not be verified")
     needed = {
         "/", "/etc", "/etc/profile.d", "/usr", "/usr/local",
-        "/usr/local/bin", "/usr/local/libexec",
+        "/usr/local/bin", "/usr/local/libexec", "/etc/opencode",
+        "/etc/opencode/plugins", "/etc/opencode/plugins/little-mester-logo",
     }
     selected = []
     for mountpoint, device in mountpoints.items():
@@ -8828,13 +9218,494 @@ def _guestfs_mount_managed_launcher_files(handle) -> None:
             raise Refused("managed asset filesystem could not be mounted safely") from error
 
 
+def _profile_update_pending_path(instance) -> pathlib.Path:
+    return pathlib.Path(instance.vm_state) / "managed-component-update.json"
+
+
+def _profile_update_is_pending(instance) -> bool:
+    if not hasattr(instance, "vm_state"):
+        return False
+    path = _profile_update_pending_path(instance)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise Refused("profile managed-component startup gate is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 1 <= info.st_size <= 16 * 1024):
+        raise Refused("profile managed-component startup gate is unsafe")
+    return True
+
+
+def _profile_update_is_pending_for_vm_service(instance) -> bool:
+    """Inspect the root-owned gate through the owner of its private state dir.
+
+    The named VM unit uses ExecStart=! so this helper runs as root, while the
+    unit's CapabilityBoundingSet intentionally omits CAP_DAC_OVERRIDE. Its
+    managed-update gate lives under the VM account's 0700 state directory, so
+    root EUID alone cannot traverse that directory. The unit retains
+    CAP_SETUID; briefly use the trusted VM service UID for this metadata-only
+    lstat, then restore root before any further service work. The caller holds
+    the shared profile code lock, so an update cannot alter the gate during the
+    check. Gate owner/mode checks remain unchanged and the gate content is
+    never opened here.
+    """
+    original_uid = os.geteuid()
+    service_uid = getattr(instance, "vm_uid", None)
+    if original_uid != 0:
+        raise Refused("profile managed-component startup gate check requires root")
+    if type(service_uid) is not int or service_uid <= 0:
+        raise Refused("profile managed-component startup gate service identity is invalid")
+    changed_uid = False
+    try:
+        os.seteuid(service_uid)
+        changed_uid = True
+        return _profile_update_is_pending(instance)
+    except OSError as error:
+        raise Refused("profile managed-component startup gate is unavailable") from error
+    finally:
+        if changed_uid:
+            try:
+                os.seteuid(original_uid)
+            except OSError as error:
+                raise Refused(
+                    "profile managed-component startup gate identity could not be restored") from error
+
+
+def _read_profile_update_pending(instance) -> dict | None:
+    path = _profile_update_pending_path(instance)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Refused("profile managed-component recovery record is unavailable") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink not in (1, 2)
+                or not 1 <= info.st_size <= 16 * 1024):
+            raise Refused("profile managed-component recovery record is unsafe")
+        payload = bytearray()
+        while block := os.read(fd, min(4096, 16 * 1024 + 1 - len(payload))):
+            payload.extend(block)
+            if len(payload) > 16 * 1024:
+                raise Refused("profile managed-component recovery record exceeds its bound")
+        if len(payload) != info.st_size:
+            raise Refused("profile managed-component recovery record changed while read")
+    finally:
+        os.close(fd)
+    if info.st_nlink == 2:
+        temporary = path.with_name(path.name + ".pending")
+        try:
+            sibling = os.lstat(temporary)
+        except OSError as error:
+            raise Refused("profile managed-component recovery link is inconsistent") from error
+        if ((sibling.st_dev, sibling.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(sibling.st_mode) or sibling.st_uid != 0
+                or sibling.st_gid != 0 or stat.S_IMODE(sibling.st_mode) != 0o600
+                or sibling.st_nlink != 2):
+            raise Refused("profile managed-component recovery link is unsafe")
+        try:
+            os.unlink(temporary)
+            _fsync_directory(path.parent)
+        except OSError as error:
+            raise Refused("profile managed-component recovery link could not be finalized") from error
+    try:
+        record = json.loads(payload)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise Refused("profile managed-component recovery record is malformed") from error
+    fields = {"schema_version", "transaction_id", "profile", "disk_device", "disk_inode",
+              "source_runtime_sha", "source_manifest_sha256", "target_runtime_sha",
+              "target_manifest_sha256", "source_component_version", "target_component_version",
+              "target_contract_sha256", "artifact_integrities"}
+    if (type(record) is not dict or set(record) != fields
+            or record.get("schema_version") != 1
+            or not isinstance(record.get("transaction_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", record["transaction_id"]) is None
+            or record.get("profile") != instance.name
+            or type(record.get("disk_device")) is not int or record["disk_device"] <= 0
+            or type(record.get("disk_inode")) is not int or record["disk_inode"] <= 0
+            or any(not isinstance(record.get(field), str)
+                   or re.fullmatch(r"[0-9a-f]{40}", record[field]) is None
+                   for field in ("source_runtime_sha", "target_runtime_sha"))
+            or any(not isinstance(record.get(field), str)
+                   or re.fullmatch(r"[0-9a-f]{64}", record[field]) is None
+                   for field in ("source_manifest_sha256", "target_manifest_sha256",
+                                 "target_contract_sha256"))
+            or any(not isinstance(record.get(field), str)
+                   or re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+                                   record[field]) is None
+                   for field in ("source_component_version", "target_component_version"))
+            or not isinstance(record.get("artifact_integrities"), list)
+            or not 1 <= len(record["artifact_integrities"]) <= 8
+            or any(not isinstance(value, str)
+                   or re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", value) is None
+                   for value in record["artifact_integrities"])):
+        raise Refused("profile managed-component recovery record has an invalid schema")
+    return record
+
+
+def _write_profile_update_pending(instance, record: dict) -> None:
+    path = _profile_update_pending_path(instance)
+    _safe_root_dir(instance.vm_state, uid=instance.vm_uid, gid=instance.vm_gid, mode=0o700)
+    temporary = path.with_name(path.name + ".pending")
+    if os.path.lexists(temporary):
+        info = os.lstat(temporary)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size > 16 * 1024):
+            raise Refused("managed-component temporary recovery record has unsafe metadata")
+        os.unlink(temporary)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise Refused("profile managed-component startup gate could not be established") from error
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short pending-update write")
+            view = view[written:]
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+        # The final pathname appears only after the complete record is durable.
+        # link() gives O_EXCL-like publication without overwriting another gate.
+        try:
+            os.link(temporary, path, follow_symlinks=False)
+        except FileExistsError:
+            existing = _read_profile_update_pending(instance)
+            if existing != record:
+                raise Refused("a different managed-component update is already pending")
+        os.unlink(temporary)
+        _fsync_directory(path.parent)
+    except OSError as error:
+        try:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+        except OSError:
+            pass
+        raise Refused("profile managed-component startup gate could not be made durable") from error
+    except Refused:
+        try:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def _clear_profile_update_pending(instance, expected: dict) -> None:
+    path = _profile_update_pending_path(instance)
+    current = _read_profile_update_pending(instance)
+    if current != expected:
+        raise Refused("profile managed-component recovery record changed before finalization")
+    try:
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            before = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+                    or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1):
+                raise Refused("profile managed-component gate changed before removal")
+            os.unlink(path.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    except Refused:
+        raise
+    except OSError as error:
+        raise Refused("profile managed-component gate could not be durably cleared") from error
+
+
+def _guestfs_component_package(handle, path: str, expected_name: str,
+                               allowed_versions: set[str]) -> dict:
+    info = _guestfs_stat(handle, path)
+    payload = _guestfs_read_regular_file(
+        handle, path, info, expected_mode=0o644, max_bytes=64 * 1024)
+    try:
+        value = json.loads(payload)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise Refused("managed OpenCode package metadata is malformed") from error
+    if (type(value) is not dict or value.get("name") != expected_name
+            or value.get("version") not in allowed_versions):
+        raise Refused("managed OpenCode package identity is not a recognized transition source")
+    return value
+
+
+def _guestfs_component_directories(handle) -> None:
+    required = (
+        "/usr",
+        "/usr/local",
+        "/usr/local/lib",
+        "/usr/local/lib/node_modules",
+        "/usr/local/lib/node_modules/@opencode",
+        "/usr/local/lib/node_modules/@opencode/cli",
+        "/usr/local/lib/node_modules/@opencode/cli/bin",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64/bin",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64-baseline",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64-baseline/bin",
+        "/usr/local/bin",
+    )
+    for path in required:
+        if not _guestfs_file_exists(handle, path):
+            try:
+                handle.mkdir(path)
+                handle.chown(0, 0, path)
+                handle.chmod(0o755, path)
+            except Exception as error:
+                raise Refused("managed OpenCode package directory could not be created") from error
+        info = _guestfs_stat(handle, path)
+        if (not stat.S_ISDIR(info["st_mode"]) or (info["st_uid"], info["st_gid"]) != (0, 0)
+                or info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise Refused(f"managed OpenCode package directory has unsafe metadata: {path}")
+    aliases = ["/usr/local/bin/opencode"]
+    try:
+        has_opencode2 = bool(handle.exists("/usr/local/bin/opencode2"))
+    except Exception as error:
+        raise Refused("managed OpenCode secondary command alias could not be inspected") from error
+    if has_opencode2:
+        aliases.append("/usr/local/bin/opencode2")
+    for alias in aliases:
+        if not handle.is_symlink(alias):
+            raise Refused("managed OpenCode command alias is missing or not a symlink")
+        try:
+            target = handle.readlink(alias)
+        except Exception as error:
+            raise Refused("managed OpenCode command alias cannot be verified") from error
+        if target != "../lib/node_modules/@opencode/cli/bin/opencode.exe":
+            raise Refused("managed OpenCode command alias has an unsupported target")
+
+
+def _guestfs_replace_small_component_file(handle, path: str, payload: bytes,
+                                          expected_mode: int) -> None:
+    temporary = path + ".lm-managed-update"
+    if _guestfs_file_exists(handle, temporary):
+        info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or stat.S_IMODE(info["st_mode"]) not in (0o600, expected_mode)
+                or info["st_size"] > 64 * 1024):
+            raise Refused("managed OpenCode recovery temporary has unsafe metadata")
+        handle.rm(temporary)
+    try:
+        handle.write(temporary, payload)
+        info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_size"] != len(payload)):
+            raise Refused("staged OpenCode package metadata is unsafe")
+        handle.chown(0, 0, temporary)
+        handle.chmod(expected_mode, temporary)
+        actual = _guestfs_read_regular_file(
+            handle, temporary, _guestfs_stat(handle, temporary),
+            expected_mode=expected_mode, max_bytes=64 * 1024)
+        if actual != payload:
+            raise Refused("staged OpenCode package metadata failed exact verification")
+        handle.rename(temporary, path)
+    except Refused:
+        raise
+    except Exception as error:
+        raise Refused("managed OpenCode package metadata replacement failed") from error
+
+
+def _guestfs_replace_component_binary(handle, source: pathlib.Path, path: str,
+                                      expected_size: int, expected_sha256: str) -> None:
+    temporary = path + ".lm-managed-update"
+    if _guestfs_file_exists(handle, temporary):
+        info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_nlink"] not in (1, 2)
+                or stat.S_IMODE(info["st_mode"]) not in (0o600, 0o755)):
+            raise Refused("managed OpenCode binary recovery temporary has unsafe metadata")
+        handle.rm(temporary)
+    try:
+        handle.upload(str(source), temporary)
+        info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_size"] != expected_size):
+            raise Refused("staged OpenCode binary has unsafe metadata")
+        handle.chown(0, 0, temporary)
+        handle.chmod(0o755, temporary)
+        if handle.checksum("sha256", temporary) != expected_sha256:
+            raise Refused("staged OpenCode binary failed exact digest verification")
+        if _guestfs_file_exists(handle, path):
+            old_info = _guestfs_stat(handle, path)
+            if (not stat.S_ISREG(old_info["st_mode"]) or old_info["st_uid"] != 0
+                    or old_info["st_gid"] != 0 or old_info["st_nlink"] not in (1, 2, 3)
+                    or stat.S_IMODE(old_info["st_mode"]) != 0o755
+                    or old_info["st_size"] > 512 * 1024 * 1024):
+                raise Refused("installed OpenCode binary has unsafe metadata")
+        handle.rename(temporary, path)
+    except Refused:
+        raise
+    except Exception as error:
+        raise Refused("managed OpenCode binary replacement failed") from error
+
+
+def _materialize_opencode_component(handle, target: dict, members: dict,
+                                    source_version: str) -> None:
+    package_root = "/usr/local/lib/node_modules/@opencode"
+    cli_root = package_root + "/cli"
+    regular_root = package_root + "/cli-linux-x64"
+    baseline_root = package_root + "/cli-linux-x64-baseline"
+    _guestfs_component_directories(handle)
+    _guestfs_component_package(
+        handle, cli_root + "/package.json", "@opencode/cli",
+        {source_version, target["version"]})
+    # Existing optional package directories may be absent on older npm builds.
+    for root, package_name in ((regular_root, "@opencode/cli-linux-x64"),
+                               (baseline_root, "@opencode/cli-linux-x64-baseline")):
+        metadata = root + "/package.json"
+        if _guestfs_file_exists(handle, metadata):
+            _guestfs_component_package(
+                handle, metadata, package_name, {source_version, target["version"]})
+
+    package_json = members["cli-package:package.json"]["path"].read_bytes()
+    postinstall = members["cli-package:postinstall.mjs"]["path"].read_bytes()
+    regular_json = members["linux-x64-package:package.json"]["path"].read_bytes()
+    baseline_json = members["linux-x64-baseline-package:package.json"]["path"].read_bytes()
+    _guestfs_replace_small_component_file(handle, cli_root + "/package.json",
+                                          package_json, 0o644)
+    _guestfs_replace_small_component_file(handle, cli_root + "/postinstall.mjs",
+                                          postinstall, 0o644)
+    _guestfs_replace_small_component_file(handle, regular_root + "/package.json",
+                                          regular_json, 0o644)
+    _guestfs_replace_small_component_file(handle, baseline_root + "/package.json",
+                                          baseline_json, 0o644)
+    regular = members["linux-x64-package:opencode"]
+    baseline = members["linux-x64-baseline-package:opencode"]
+    _guestfs_replace_component_binary(
+        handle, regular["path"], regular_root + "/bin/opencode",
+        regular["length"], regular["sha256"])
+    _guestfs_replace_component_binary(
+        handle, baseline["path"], baseline_root + "/bin/opencode",
+        baseline["length"], baseline["sha256"])
+
+    executable = cli_root + "/bin/opencode.exe"
+    temporary = executable + ".lm-managed-update"
+    if _guestfs_file_exists(handle, temporary):
+        info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_nlink"] not in (1, 2)
+                or stat.S_IMODE(info["st_mode"]) not in (0o600, 0o755)):
+            raise Refused("managed OpenCode command recovery temporary is unsafe")
+        handle.rm(temporary)
+    if _guestfs_file_exists(handle, executable):
+        info = _guestfs_stat(handle, executable)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_nlink"] not in (1, 2, 3)
+                or stat.S_IMODE(info["st_mode"]) != 0o755
+                or info["st_size"] > 512 * 1024 * 1024):
+            raise Refused("installed OpenCode command binary has unsafe metadata")
+        handle.rm(executable)
+    try:
+        handle.ln(baseline_root + "/bin/opencode", temporary)
+        handle.rename(temporary, executable)
+    except Exception as error:
+        raise Refused("OpenCode executable hardlink could not be installed safely") from error
+
+    for path, expected_name in (
+            (cli_root + "/package.json", "@opencode/cli"),
+            (regular_root + "/package.json", "@opencode/cli-linux-x64"),
+            (baseline_root + "/package.json", "@opencode/cli-linux-x64-baseline")):
+        _guestfs_component_package(handle, path, expected_name, {target["version"]})
+    for path, expected, expected_size in (
+            (regular_root + "/bin/opencode", regular["sha256"], regular["length"]),
+            (baseline_root + "/bin/opencode", baseline["sha256"], baseline["length"]),
+            (executable, baseline["sha256"], baseline["length"])):
+        info = _guestfs_stat(handle, path)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or stat.S_IMODE(info["st_mode"]) != 0o755
+                or info["st_size"] != expected_size
+                or handle.checksum("sha256", path) != expected):
+            raise Refused("target OpenCode package binary failed complete verification")
+    regular_info = _guestfs_stat(handle, regular_root + "/bin/opencode")
+    baseline_info = _guestfs_stat(handle, baseline_root + "/bin/opencode")
+    executable_info = _guestfs_stat(handle, executable)
+    if ((baseline_info["st_dev"], baseline_info["st_ino"])
+            != (executable_info["st_dev"], executable_info["st_ino"])
+            or baseline_info["st_nlink"] != 2 or executable_info["st_nlink"] != 2
+            or regular_info["st_nlink"] != 1):
+        raise Refused("OpenCode package hardlink layout differs from the verified install layout")
+
+
+def _guestfs_component_space_preflight(handle, members: dict) -> None:
+    try:
+        values = handle.statvfs("/")
+    except Exception as error:
+        raise Refused("guest free space could not be verified before managed update") from error
+    # libguestfs' guestfs_statvfs fields are named `bavail` and `frsize`.
+    # Do not use the host os.statvfs `f_` names here: Python's
+    # python_return_dict=True binding preserves the guestfs struct names.
+    if (type(values) is not dict
+            or any(type(values.get(key)) is not int
+                   for key in ("bavail", "frsize"))
+            or values["bavail"] < 0 or values["frsize"] <= 0):
+        raise Refused("guest filesystem capacity metadata is invalid")
+    largest = max(row["length"] for key, row in members.items() if key.endswith(":opencode"))
+    required = largest + 128 * 1024 * 1024
+    available = values["bavail"] * values["frsize"]
+    if available < required:
+        raise Refused("guest lacks the fixed recovery reserve for the OpenCode package update")
+
+
+def _guestfs_clear_component_temporaries(handle) -> None:
+    paths = (
+        "/usr/local/lib/node_modules/@opencode/cli/package.json.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli/postinstall.mjs.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64/package.json.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64/bin/opencode.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64-baseline/package.json.lm-managed-update",
+        "/usr/local/lib/node_modules/@opencode/cli-linux-x64-baseline/bin/opencode.lm-managed-update",
+    )
+    for path in paths:
+        if not _guestfs_file_exists(handle, path):
+            continue
+        parent = pathlib.PurePosixPath(path).parent
+        while str(parent) not in (".", "/"):
+            parent_info = _guestfs_stat(handle, str(parent))
+            if (not stat.S_ISDIR(parent_info["st_mode"])
+                    or (parent_info["st_uid"], parent_info["st_gid"]) != (0, 0)
+                    or parent_info["st_mode"] & (stat.S_IWGRP | stat.S_IWOTH)):
+                raise Refused("managed OpenCode temporary ancestor has unsafe metadata")
+            parent = parent.parent
+        info = _guestfs_stat(handle, path)
+        if (not stat.S_ISREG(info["st_mode"]) or info["st_uid"] != 0
+                or info["st_gid"] != 0 or info["st_nlink"] not in (1, 2)
+                or stat.S_IMODE(info["st_mode"]) not in (0o600, 0o644, 0o755)
+                or not 0 <= info["st_size"] <= 512 * 1024 * 1024):
+            raise Refused("managed OpenCode interrupted temporary has unsafe metadata")
+        try:
+            handle.rm(path)
+        except Exception as error:
+            raise Refused("managed OpenCode interrupted temporary could not be reclaimed") from error
+
+
 def _profile_guest_launcher_update(instance, mapping: dict,
                                    old_manifest_sha256: str,
                                    runtime_sha: str,
-                                   new_manifest_sha256: str) -> None:
+                                   new_manifest_sha256: str, *,
+                                   source_runtime_sha: str | None = None,
+                                   component_target: dict | None = None,
+                                   component_files: dict | None = None,
+                                   source_component_version: str | None = None,
+                                   before_mutation=None) -> None:
     """Replace only bounded managed guest assets inside the stopped disk."""
+    if source_runtime_sha is None:
+        source_runtime_sha = instance.runtime_sha
     old_contract = _runtime_guest_launcher_assets(
-        instance, instance.runtime_sha, old_manifest_sha256)
+        instance, source_runtime_sha, old_manifest_sha256)
     new_contract = _runtime_guest_launcher_assets(
         instance, runtime_sha, new_manifest_sha256)
     writable_paths = set(PROFILE_UPDATABLE_GUEST_ASSETS)
@@ -8848,11 +9719,18 @@ def _profile_guest_launcher_update(instance, mapping: dict,
     old_assets = _runtime_guest_launcher_payloads(
         old_contract, allow_missing_paths=PROFILE_OPTIONAL_OLD_GUEST_ASSETS)
     new_assets = _runtime_guest_launcher_payloads(new_contract)
-    with _provision(instance, expected_manifest_sha256=old_manifest_sha256,
+    version_asset = new_assets.get("/usr/local/libexec/opencode-version.py")
+    if version_asset is None:
+        raise Refused("target runtime omits its protected OpenCode version policy")
+    target_component = _managed_component_contract_from_version_asset(version_asset)
+    source_instance = (instance if getattr(instance, "runtime_sha", source_runtime_sha)
+                       == source_runtime_sha
+                       else dataclasses.replace(instance, runtime_sha=source_runtime_sha))
+    with _provision(source_instance, expected_manifest_sha256=old_manifest_sha256,
                     base_sha256=mapping["base"]["source_sha256"]) as provision:
         policy = _load_module(
-            f"profile_control_executable_policy_{instance.runtime_sha}",
-            _lib_path("executable-policy.py", instance))
+            f"profile_control_executable_policy_{source_runtime_sha}",
+            _lib_path("executable-policy.py", source_instance))
         try:
             qemu_img = str(policy.validate_executable("/usr/bin/qemu-img"))
         except (OSError, ValueError) as error:
@@ -8937,7 +9815,51 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                     handle.launch()
                     handle.umask(0o077)
                     _guestfs_mount_managed_launcher_files(handle)
+                    package_path = "/usr/local/lib/node_modules/@opencode/cli/package.json"
+                    package_info = _guestfs_stat(handle, package_path)
+                    package_bytes = _guestfs_read_regular_file(
+                        handle, package_path, package_info,
+                        expected_mode=0o644, max_bytes=64 * 1024)
+                    try:
+                        package = json.loads(package_bytes)
+                    except (UnicodeError, json.JSONDecodeError) as error:
+                        raise Refused(
+                            "profile OpenCode package metadata is invalid; runtime pin was not changed"
+                        ) from error
+                    if component_target is None:
+                        if (type(package) is not dict
+                                or package.get("name") != target_component["package_name"]
+                                or package.get("version") != target_component["version"]):
+                            raise Refused(
+                                "profile runtime update refuses an OpenCode package migration; "
+                                "installed package does not match the target runtime version; "
+                                "verified package artifacts are required")
+                    else:
+                        plan = _managed_component_transition(package, target_component)
+                        if component_target != target_component:
+                            raise Refused("managed-component target changed after artifact verification")
+                        if component_files is None:
+                            raise Refused("verified managed-component artifacts are unavailable")
+                        if (plan["source_version"] not in target_component["accepted_source_versions"]
+                                or plan["target_version"] != target_component["version"]):
+                            raise Refused("managed-component transition is not recognized")
                     _verify_profile_guest_out_of_scope_assets(handle, new_contract)
+                    if component_target is not None:
+                        target_contract = target_component
+                        verified_files = component_files
+                        if target_contract is None or verified_files is None:
+                            raise Refused("verified managed-component artifacts are unavailable")
+                        _sync_profile_guest_launchers(
+                            handle, old_assets, new_assets, apply=False)
+                        if before_mutation is not None:
+                            before_mutation(package["version"], disk_info)
+                        _guestfs_clear_component_temporaries(handle)
+                        _guestfs_component_space_preflight(handle, verified_files)
+                        _materialize_opencode_component(
+                            handle, target_contract, verified_files,
+                            source_component_version or package["version"])
+                    elif before_mutation is not None:
+                        before_mutation(package["version"], disk_info)
                     _sync_profile_guest_launchers(handle, old_assets, new_assets)
                     handle.sync()
                     handle.umount_all()
@@ -8957,8 +9879,9 @@ def _profile_guest_launcher_update(instance, mapping: dict,
             os.close(disk_fd)
 
 
-def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> None:
-    """Retarget a stopped compatible profile after syncing its managed launchers."""
+def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int, *,
+                            managed_artifacts: list[pathlib.Path] | None = None) -> None:
+    """Apply verified managed components and publish the target pin last."""
     if re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None:
         raise Refused("profile runtime update requires a complete lowercase commit SHA")
     core = _core()
@@ -8969,33 +9892,49 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
         raise Refused("profile metadata is unavailable or invalid before runtime update") from error
     if mapping["state"] not in ("ready", "unprovisioned"):
         raise Refused("profile runtime update refuses an incomplete lifecycle transaction")
-    if mapping["runtime"]["sha"] == runtime_sha:
-        current_manifest = _runtime_manifest(runtime_sha)
-        if current_manifest != mapping["runtime"]["manifest_sha256"]:
-            raise Refused("profile's currently pinned runtime manifest changed; refusing repair")
-        if mapping["state"] == "ready":
-            _require_profile_units_stopped(instance)
-            _profile_guest_launcher_update(
-                instance, mapping, current_manifest, runtime_sha, current_manifest)
-            print(f"Profile {name} already uses runtime {runtime_sha}; "
-                  "managed guest assets were synchronized and verified.")
-        else:
-            print(f"Profile {name} already uses runtime {runtime_sha}; no profile state changed.")
-        return
-
-    # The signed helper accepts only runtime API 2 and profile mapping schema 2.
-    # A candidate outside this exact compatibility contract is rejected by the
-    # runtime manifest verifier before the mapping is touched. The only guest
-    # mutation in this compatibility update is the exact contract-derived set
-    # of root-managed OpenCode guest assets; user configuration, workspace,
-    # auth, sessions and all other guest files remain outside the allowlist.
-    old_manifest = _runtime_manifest(mapping["runtime"]["sha"])
-    if old_manifest != mapping["runtime"]["manifest_sha256"]:
-        raise Refused("profile's currently pinned runtime manifest changed; refusing update")
-    new_manifest = _runtime_manifest(runtime_sha)
+    new_manifest = None
     if (mapping["runtime"]["runtime_api"] != PROFILE_RUNTIME_API
             or mapping["runtime"]["helper_api"] != PROFILE_CONTROL_API):
         raise Refused("profile metadata does not match the fixed runtime compatibility contract")
+
+    pending = (_read_profile_update_pending(instance)
+               if hasattr(instance, "vm_state") else None)
+    if pending is not None and managed_artifacts is None:
+        raise Refused("pending managed-component update requires its verified artifact stream")
+    current_sha = mapping["runtime"]["sha"]
+    if pending is not None:
+        new_manifest = _runtime_manifest(runtime_sha)
+        if (pending["target_runtime_sha"] != runtime_sha
+                or pending["target_manifest_sha256"] != new_manifest
+                or current_sha not in (pending["source_runtime_sha"], runtime_sha)):
+            raise Refused("a different or inconsistent managed-component update is pending")
+        source_sha = pending["source_runtime_sha"]
+        old_manifest = pending["source_manifest_sha256"]
+        if _runtime_manifest(source_sha) != old_manifest:
+            raise Refused("pending update source runtime manifest changed")
+    else:
+        source_sha = current_sha
+        old_manifest = _runtime_manifest(source_sha)
+        if old_manifest != mapping["runtime"]["manifest_sha256"]:
+            raise Refused("profile's currently pinned runtime manifest changed; refusing update")
+        new_manifest = _runtime_manifest(runtime_sha)
+    assert new_manifest is not None
+
+    # The signed helper accepts only runtime API 2 and profile mapping schema 2.
+    # The target runtime's literal managed-component contract is the authority
+    # for package identity, supported transition and upstream artifact digest.
+    target_component = None
+    component_files = None
+    extraction_context = None
+    if mapping["state"] == "ready" and managed_artifacts is not None:
+        target_assets_contract = _runtime_guest_launcher_assets(
+            instance, runtime_sha, new_manifest)
+        version_asset = _runtime_guest_launcher_payloads(target_assets_contract).get(
+            "/usr/local/libexec/opencode-version.py")
+        target_component = _managed_component_contract_from_version_asset(version_asset)
+        extraction_context = tempfile.TemporaryDirectory(prefix="lm-opencode-component-")
+        component_files = _inspect_managed_component_artifacts(
+            managed_artifacts, target_component, pathlib.Path(extraction_context.name))
 
     _require_profile_units_stopped(instance)
     mapping_path = MAPPING_ROOT / name / "profile.json"
@@ -9008,24 +9947,85 @@ def _update_profile_runtime(name: str, runtime_sha: str, caller_uid: int) -> Non
             or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise Refused("profile mapping has unsafe identity before runtime update")
 
-    if mapping["state"] == "ready":
-        _profile_guest_launcher_update(
-            instance, mapping, old_manifest, runtime_sha, new_manifest)
-
-    updated = json.loads(json.dumps(mapping))
-    updated["runtime"]["sha"] = runtime_sha
-    updated["runtime"]["manifest_sha256"] = new_manifest
     try:
-        core.atomic_write_mapping(
-            mapping_path, updated, expected_existing=(info.st_dev, info.st_ino))
-    except (core.Refused, OSError) as error:
         if mapping["state"] == "ready":
-            raise Refused(
-                "managed guest assets were synchronized but the runtime pin could not be committed; "
-                "keep the profile stopped and retry the same update") from error
-        raise Refused("profile runtime update could not be atomically committed") from error
-    print(f"Updated profile {name} runtime {mapping['runtime']['sha']} -> {runtime_sha}; "
-          "persistent user state was retained and managed guest assets were verified.")
+            pending_record: dict | None = pending
+            transactional = managed_artifacts is not None
+
+            def establish_gate(source_component_version: str, disk_info) -> None:
+                nonlocal pending_record
+                target_contract = target_component
+                if target_contract is None:
+                    raise Refused("managed-component target contract is unavailable")
+                if pending_record is not None:
+                    if ((pending_record["disk_device"], pending_record["disk_inode"])
+                            != (disk_info.st_dev, disk_info.st_ino)):
+                        raise Refused("pending update disk identity changed")
+                    if (pending_record["target_contract_sha256"]
+                            != hashlib.sha256(json.dumps(
+                                target_contract, sort_keys=True,
+                                separators=(",", ":")).encode("utf-8")).hexdigest()):
+                        raise Refused("pending update target contract changed")
+                    return
+                contract_digest = hashlib.sha256(json.dumps(
+                    target_contract, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")).hexdigest()
+                pending_record = {
+                    "schema_version": 1,
+                    "transaction_id": uuid.uuid4().hex,
+                    "profile": name,
+                    "disk_device": disk_info.st_dev,
+                    "disk_inode": disk_info.st_ino,
+                    "source_runtime_sha": source_sha,
+                    "source_manifest_sha256": old_manifest,
+                    "target_runtime_sha": runtime_sha,
+                    "target_manifest_sha256": new_manifest,
+                    "source_component_version": source_component_version,
+                    "target_component_version": target_contract["version"],
+                    "target_contract_sha256": contract_digest,
+                    "artifact_integrities": [row["integrity"]
+                                              for row in target_contract["artifacts"]],
+                }
+                _write_profile_update_pending(instance, pending_record)
+
+            try:
+                _profile_guest_launcher_update(
+                    instance, mapping, old_manifest, runtime_sha, new_manifest,
+                    source_runtime_sha=source_sha,
+                    component_target=(target_component if component_files is not None else None),
+                    component_files=component_files,
+                    source_component_version=(
+                        pending["source_component_version"] if pending is not None else None),
+                    before_mutation=(establish_gate if transactional else None))
+            except BaseException:
+                # The gate is deliberately retained once durable: same-target
+                # retry is the only operation allowed to finish or repair it.
+                raise
+            if transactional and pending_record is None:
+                raise Refused("managed-component update did not establish its startup gate")
+
+        if current_sha != runtime_sha:
+            updated = json.loads(json.dumps(mapping))
+            updated["runtime"]["sha"] = runtime_sha
+            updated["runtime"]["manifest_sha256"] = new_manifest
+            try:
+                core.atomic_write_mapping(
+                    mapping_path, updated,
+                    expected_existing=(info.st_dev, info.st_ino))
+            except (core.Refused, OSError) as error:
+                if mapping["state"] == "ready":
+                    raise Refused(
+                        "managed components were verified but runtime pin publication failed; "
+                        "startup remains blocked; retry the same update") from error
+                raise Refused("profile runtime update could not be atomically committed") from error
+        if mapping["state"] == "ready" and managed_artifacts is not None:
+            assert pending_record is not None
+            _clear_profile_update_pending(instance, pending_record)
+        print(f"Updated profile {name} runtime {current_sha} -> {runtime_sha}; "
+              "all managed components were verified before pin publication and user state was retained.")
+    finally:
+        if extraction_context is not None:
+            extraction_context.cleanup()
 
 
 def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
@@ -9035,6 +10035,7 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                      maintenance_lock_fd: int | None = None,
                      runtime_archive: bytes | None = None,
                      runtime_git_proof: bytes | None = None,
+                     managed_artifacts: list[pathlib.Path] | None = None,
                      guest_command: list[str] | None = None,
                      command_timeout_seconds: int = 300) -> int:
     if operation in ("profiles-list", "profiles-show") or name is None:
@@ -9075,7 +10076,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                 operation, name, runtime_sha, caller_uid,
                 maintenance_lock_fd=maintenance_lock_fd,
                 catalog_lock_fd=catalog_fd,
-                runtime_archive=runtime_archive)
+                runtime_archive=runtime_archive,
+                managed_artifacts=managed_artifacts)
         finally:
             if profile_fd is not None:
                 os.close(profile_fd)
@@ -9169,7 +10171,7 @@ def _read_request(input_fd: int = 0) -> dict:
         raise Refused("profile control request is malformed JSON") from error
     fields = {"schema_version", "operation", "name", "runtime_sha", "proof_bytes", "payload_bytes",
               "workspace_path", "repository", "unsafe_recurse", "reassign",
-              "guest_command", "command_timeout_seconds"}
+              "guest_command", "command_timeout_seconds", "artifact_sizes"}
     if not isinstance(request, dict) or set(request) - fields:
         raise Refused("profile control request has unknown fields")
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
@@ -9222,6 +10224,63 @@ def _read_request(input_fd: int = 0) -> dict:
                 "runtime_git_proof": proof,
                 "workspace_path": None, "repository": None,
                 "unsafe_recurse": False, "reassign": False}
+    if request["operation"] == "update":
+        if set(request) != {"schema_version", "operation", "name", "runtime_sha",
+                            "artifact_sizes"}:
+            raise Refused("profile runtime update request has an incomplete artifact schema")
+        name = request["name"]
+        policy = _core()._instance_policy()
+        if (not isinstance(name, str) or not policy.PROFILE_NAME.fullmatch(name)
+                or name in policy.RESERVED_NAMES):
+            raise Refused("profile selector is outside its fixed grammar")
+        runtime_sha = request["runtime_sha"]
+        sizes = request["artifact_sizes"]
+        if (not isinstance(runtime_sha, str)
+                or re.fullmatch(r"[0-9a-f]{40}", runtime_sha) is None
+                or not isinstance(sizes, list) or not 1 <= len(sizes) <= 8
+                or any(type(size) is not int or not 1 <= size <= 192 * 1024 * 1024
+                       for size in sizes)
+                or sum(sizes) > 512 * 1024 * 1024):
+            raise Refused("profile runtime artifact stream has invalid bounds")
+        staging_dir = pathlib.Path(tempfile.mkdtemp(
+            prefix="lm-profile-component-", dir="/run"))
+        paths: list[pathlib.Path] = []
+        try:
+            for index, size in enumerate(sizes):
+                path = staging_dir / f"artifact-{index:02d}.tgz"
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                remaining = size
+                try:
+                    while remaining:
+                        try:
+                            block = os.read(input_fd, min(1024 * 1024, remaining))
+                        except InterruptedError:
+                            continue
+                        if not block:
+                            raise Refused("profile managed-component stream is truncated")
+                        view = memoryview(block)
+                        while view:
+                            written = os.write(fd, view)
+                            if written <= 0:
+                                raise Refused("profile managed-component staging write failed")
+                            view = view[written:]
+                        remaining -= len(block)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                paths.append(path)
+            trailing = os.read(input_fd, 1)
+            if trailing:
+                raise Refused("profile managed-component stream has trailing bytes")
+            return {"operation": "update", "name": name,
+                    "runtime_sha": runtime_sha, "managed_artifacts": paths,
+                    "managed_artifact_dir": staging_dir,
+                    "workspace_path": None, "repository": None,
+                    "unsafe_recurse": False, "reassign": False}
+        except BaseException:
+            shutil.rmtree(staging_dir)
+            raise
     if request["operation"] == "exec":
         if set(request) != {"schema_version", "operation", "name",
                             "guest_command", "command_timeout_seconds"}:
@@ -9297,7 +10356,7 @@ def _read_request(input_fd: int = 0) -> dict:
                 "unsafe_recurse": False, "reassign": False}
     workspace_path = repository = None
     unsafe_recurse = reassign = False
-    if request["operation"] in ("install", "update"):
+    if request["operation"] == "install":
         if set(request) != {"schema_version", "operation", "name", "runtime_sha"}:
             raise Refused("profile runtime selection request has an incomplete schema")
         runtime_sha = request["runtime_sha"]
@@ -9480,6 +10539,8 @@ def main(argv: list[str] | None = None) -> int:
             if request.get("runtime_archive") is not None:
                 runtime_options["runtime_archive"] = request["runtime_archive"]
                 runtime_options["runtime_git_proof"] = request["runtime_git_proof"]
+            if request.get("managed_artifacts") is not None:
+                runtime_options["managed_artifacts"] = request["managed_artifacts"]
             return _owner_operation(
                 request["operation"], request["name"], request["runtime_sha"], caller_uid,
                 request["workspace_path"], request["repository"],
@@ -9490,7 +10551,29 @@ def main(argv: list[str] | None = None) -> int:
                 **runtime_options)
         finally:
             os.close(maintenance_fd)
+            artifact_dir = request.get("managed_artifact_dir")
+            if artifact_dir is not None:
+                info = os.lstat(artifact_dir)
+                if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700
+                        or pathlib.Path(artifact_dir).parent != pathlib.Path("/run")
+                        or not pathlib.Path(artifact_dir).name.startswith(
+                            "lm-profile-component-")):
+                    raise Refused("managed-component temporary directory identity is unsafe")
+                shutil.rmtree(artifact_dir)
     except (OSError, KeyError, Refused, ValueError, subprocess.SubprocessError) as error:
+        artifact_dir = request.get("managed_artifact_dir") if isinstance(request, dict) else None
+        if artifact_dir is not None and pathlib.Path(artifact_dir).parent == pathlib.Path("/run"):
+            try:
+                info = os.lstat(artifact_dir)
+                if (stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                        and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700
+                        and pathlib.Path(artifact_dir).name.startswith("lm-profile-component-")):
+                    shutil.rmtree(artifact_dir)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
         if route_operation in PROFILE_ROUTE_TRACE_OPERATIONS:
             _profile_route_event(route_operation, "helper_refused")
         print(f"REFUSED: {error}", file=sys.stderr)

@@ -1,15 +1,17 @@
 # OpenCode runtime compatibility and promotion contract
 
-## Approved Phase 1 baseline
+## Candidate promotion under review
 
-- **Version:** `@opencode/cli@2.2.5`; acceptance requires exact output
-  `opencode v2.2.5` from the protected guest runtime.
-- **Binary identity:** install the pinned npm package during provisioning;
-  `/usr/local/bin/opencode` is root-owned and mode `0755`. The guest launch
-  contract checks the exact version and uses that protected executable. The
-  current contract does not persist a separate binary digest; a future version
-  promotion must record and verify the package/artifact digest as part of its
-  reviewed evidence rather than treating a version string as byte identity.
+- **Candidate:** `@opencode/cli@2.6.7`; acceptance requires exact output
+  `opencode v2.6.7` from the protected guest runtime. This is a proposed
+  promotion, not hosted or owner acceptance.
+- **Artifact identity:** `lib/vm/opencode-version.py` is the single exact
+  version and integrity policy. It pins registry SHA-512 SRI for the npm
+  wrapper and both supported Linux x64 package variants; provisioning checks
+  registry metadata against those values before installation. CI, compatibility
+  probes, readiness and owner acceptance consume the same exact version.
+  `/usr/local/bin/opencode` remains root-owned and mode `0755`. The guest launch
+  contract checks the exact version and uses that protected executable.
 - **Package manager and development tools:** install Ubuntu's unversioned
   `nodejs`, `libnode-dev`, and `build-essential` packages without recommendations;
   leave the existing rootless-Docker prerequisite recommendations unchanged.
@@ -34,23 +36,18 @@
    project/workspace under `/home/mester/workspace`; OpenCode owns backend
    service/session state in its protected guest user store. Auth, database/history,
    workspace, and persistent disk behavior must be verified on the same disk.
-- **Updates:** no unattended rolling update. The owner controls the installed
-  version; promotion requires a reviewed source change, exact artifact/package
-  identity, protected-config/plugin and terminal tests, migration and
-  persistence checks, credential-free hosted KVM regression, and explicit
-  owner acceptance on an approved disk. Existing-disk upgrades require a
-  separately approved, non-destructive migration/rollback procedure and must
-  preserve disk identity and data. The native-service candidate uses the
-  existing stopped-profile runtime update path: it refreshes only the exact
-  contract-derived protected guest assets in the update allowlist, then changes
-  the runtime pin after verification. It does not recreate the guest disk,
-  rewrite auth/database/native settings/workspace state, or remove an existing
-  `tmux` package; it fails closed on unknown or modified managed-asset bytes.
-  The profile-control tests compare the complete rendered guest contract from
-  the current PR #34 runtime and an older supported runtime, and exercise the
-  updater against disposable guest-filesystem fixtures. This is local
-  compatibility evidence, not permission to update an owner profile or proof
-  of physical-disk acceptance.
+  - **Updates:** no unattended rolling update. Fresh provisioning installs the
+  candidate pin. A fixed, bounded offline adapter now upgrades the managed
+  OpenCode package on an existing 2.2.5 disk. It verifies pinned upstream
+  artifacts, materializes only enumerated package files without executing npm
+  lifecycle code, durably blocks startup before guest mutation, and publishes
+  the runtime pin only after package and launcher verification. If interrupted,
+  retry the same target; pending source and target runtimes are protected from
+  pruning. The local synthetic transition and failure tests are not real-guest
+  upgrade evidence. The candidate is not promoted until hosted KVM and owner
+  acceptance pass. Data compatibility is forward-only after first launch, so
+  there is no binary rollback after the upgraded CLI has been used; do not
+  recreate or delete a persistent disk as a workaround.
 
 ## Forward compatibility roadmap (not implemented by Phase 1 M2)
 

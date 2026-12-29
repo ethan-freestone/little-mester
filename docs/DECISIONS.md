@@ -637,9 +637,8 @@ Per-ticket decisions go in each ticket file itself. When a decision spans multip
 ## J. OpenCode customisation (v2)
 
 ### Current status
-- Done: logo plugin rewritten to the v2 plugin contract; config wiring moved to v2 mechanisms (J.2).
-- Not confirmed: whether the logo actually renders on the home screen (see J.4).
-- Rule: record test results in J.4. Do not add assumptions to this section.
+- Done: managed logo plugin uses the v2 contract and protected config wiring (J.2).
+- Owner reports Claude-qualified 2.6.7 replacement, fallback, theme and resize behavior; physical visual acceptance remains pending (J.4).
 
 ### J.1 We run OpenCode v2. Do not use v1 docs or examples.
 
@@ -693,17 +692,16 @@ agent/opencode/plugins/little-mester-logo/
   tui.tsx         Plugin.define({ id: "little-mester.logo", setup(context) { return context.ui.slot({...}) } })
 ```
 
-- `agent/opencode/tui.json` and the loose `.txt` copies under `plugins/` are obsolete and should be deleted.
+- `agent/opencode/tui.json` and loose legacy logo `.txt`/`.tsx` copies have been removed; the managed directory is canonical.
 - Colors come from `context.theme` tokens (the docs use `context.theme.text.base`), not string names like `"primary"`.
 - `render` must return JSX, not a component reference.
 - `setup` returns the unregister function from `context.ui.slot(...)`.
 
-### J.4 Unverified. Test, then record the result here.
+### J.4 Logo behavior and qualification boundary
 
-1. **Home-logo slot.** The documented v2 slots are `app`, `home.footer`, `home.footer.status`, `prompt.footer`, `prompt.footer.status`, `prompt.footer.file`, `session.composer.top`, `sidebar.content`, `sidebar.footer`. There is no documented logo slot. The plugin currently uses `prepend: "home.footer"`, which shows our logo but does **not** replace the built-in one. To test replacing it, try `replace: "home.logo"` (guessed name). If it fails, check `packages/plugin/src/tui/` in https://github.com/anomalyco/opencode for the real slot list, or ask upstream for one.
-2. **`context.theme.text.subdued`.** Used for the lower logo lines. Not in the docs. Falls back to the default color if undefined. **Verified:** the resolved theme (`@opencode/theme` 2.1.2) exposes `text.base`, `text.muted` and `text.faint` — there is no `text.subdued`. The metrics plugin uses `text.muted` (with a literal fallback).
-3. **JSX pragma.** `tui.tsx` has no `@jsxImportSource` pragma because the v2 docs' JSX examples do not use one. If JSX fails to resolve, restore `/** @jsxImportSource @opentui/solid */`.
-4. **Directory-path plugin form** (`/etc/opencode/plugins/<name>` in `plugins`) with a `.tsx` entry. The docs show directory paths and `./tui` exports, but not `.tsx` entries specifically.
+This is a temporary compatibility workaround. The plugin registers in documented `home.footer`; on the pinned and qualified OpenCode 2.6.7 layout it makes a best-effort search for the stock block logo and portals the Little Mester mark into that renderable. This is not an upstream logo API: it relies on private renderable ancestry/children and a block-glyph heuristic. If the expected layout cannot be identified, it uses the supported footer slot; `place: "footer"` skips the search. If branding cannot render safely, leave stock UI visible. The error boundary and cleanup must not interfere with TUI startup, session navigation, input, resizing or other plugins. Theme-derived neutral colors, orange `#fab283` lights (overridable with `lights`) and “Made in Sheffield” remain part of the mark.
+
+The mark is eligible at widths of at least 72 columns and heights of at least 24 rows, including 80×24; smaller terminals retain the stock logo when found. Cleanup restores stock children. Owner reports Claude qualification for theme changes, smaller-terminal fallback, resizing, session navigation/home return and explicit footer placement. Static tests do not establish actual visual rendering. After hosted CI, owner visual acceptance must cover light/dark themes, 80×24, smaller size, both resize directions, navigation away/back, ordinary input/session/plugin use, footer fallback and safe stock-UI behavior when replacement is unavailable. This workaround must be reconsidered for every OpenCode upgrade: **as soon as upstream provides an official logo slot, adopting that slot and removing the private render-tree/Portal replacement is a required part of the upgrade before accepting the new OpenCode version.** The owner-provided adaptive SVG belongs unchanged at `agent/branding/little-mester.svg`; do not regenerate its lettering or strip its metadata.
 
 ### J.5 Verifying and debugging
 

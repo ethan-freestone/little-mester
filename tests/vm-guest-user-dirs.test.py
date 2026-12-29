@@ -21,6 +21,10 @@ HELPER_PATH = ROOT / "lib/vm/guest-user-dirs.py"
 SPEC = importlib.util.spec_from_file_location("guest_user_dirs", HELPER_PATH)
 guest_dirs = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guest_dirs)
+VERSION_SPEC = importlib.util.spec_from_file_location(
+    "guest_user_dirs_opencode_version", ROOT / "lib/vm/opencode-version.py")
+opencode_version = importlib.util.module_from_spec(VERSION_SPEC)
+VERSION_SPEC.loader.exec_module(opencode_version)
 
 
 class GuestUserDirectoryTests(unittest.TestCase):
@@ -151,8 +155,9 @@ class GuestUserDirectoryTests(unittest.TestCase):
             [str(executable), "--version"], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, check=False, timeout=8,
         )
-        if version.returncode != 0 or version.stdout.strip() != "opencode v2.2.5":
-            self.skipTest("installed OpenCode is not the pinned 2.2.5 runtime")
+        if (version.returncode != 0
+                or version.stdout.strip() != opencode_version.EXPECTED_EXECUTABLE_OUTPUT):
+            self.skipTest("installed OpenCode is not the supported candidate runtime")
 
         (self.home / ".local/share/opencode").mkdir(parents=True, mode=0o700)
         (self.home / ".local").chmod(0o700)
@@ -219,7 +224,7 @@ class GuestUserDirectoryTests(unittest.TestCase):
         self.assertTrue((self.home / ".local/state/opencode").is_dir())
         corrected = run_version()
         self.assertEqual(corrected.returncode, 0, corrected.stderr[:300])
-        self.assertEqual(corrected.stdout.strip(), "opencode v2.2.5")
+        self.assertEqual(corrected.stdout.strip(), opencode_version.EXPECTED_EXECUTABLE_OUTPUT)
 
     def test_proxy_configs_are_created_privately_without_following_existing_symlink(self):
         guest_dirs.prepare_rootless_config(self.home_fd, self.account.pw_uid, self.account.pw_gid)

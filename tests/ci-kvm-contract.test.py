@@ -79,6 +79,7 @@ class HostedKvmCommandTests(unittest.TestCase):
 
     def test_generated_nocloud_seed_separates_cloud_and_network_config(self):
         stage = (ROOT / "tests/ci-kvm-stage.sh").read_text()
+        self.assertNotIn("pinned OpenCode @SUPPORTED_OPENCODE_VERSION@", stage)
         generator_start = 'python3 - <<\'PY\' >"$tmp/user-data"\n'
         generator_end = '\nPY\ncat >"$tmp/meta-data"'
         generator = stage.split(generator_start, 1)[1].split(generator_end, 1)[0]
@@ -104,6 +105,8 @@ class HostedKvmCommandTests(unittest.TestCase):
                          [environment["LM_CI_PUBLIC_KEY"]])
         self.assertIn("runcmd", user_data)
         written_paths = {entry.get("path") for entry in user_data["write_files"]}
+        self.assertIn("/etc/opencode/plugins/little-mester-logo/package.json", written_paths)
+        self.assertIn("/etc/opencode/plugins/little-mester-logo/tui.tsx", written_paths)
         self.assertNotIn("/usr/local/libexec/lm-ci-kvm-egress-probe", written_paths)
         self.assertNotIn("/etc/sudoers.d/lm-ci-kvm-egress-probe", written_paths)
         install_script = user_data["runcmd"][0][2]
