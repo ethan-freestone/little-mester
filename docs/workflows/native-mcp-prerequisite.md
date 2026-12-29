@@ -31,6 +31,11 @@ cross-profile shared-store support.
   retain project-config isolation. The profile's MCP-enabled setting and
   ticket-store binding are profile data, not runtime package data; compatible
   runtime upgrades must preserve them.
+- Serialize a disabled local server with OpenCode v2's `disabled: true` field,
+  not the unsupported `enabled: false` field. Absence of profile settings and
+  an explicit disabled setting both suppress the connection attempt; neither
+  launches the protected MCP command. Enabled configuration must not weaken the
+  launcher's independent assignment validation.
 - Disabled is the default for a profile with no MCP settings. Enabling MCP is
   an owner action through the profile-control boundary. It records a
   canonical guest-visible ticket-store directory independently from the
@@ -96,7 +101,8 @@ runtime paths, and the MCP child environment is allowlisted.
    source and lockfile-resolved production dependencies. The built runtime
    bundle is checked against its committed runtime asset; package tests invoke
    it from an unrelated temporary working directory with a clean environment.
-2. Protected-config tests assert the v2 MCP schema, absolute runtime command,
+2. Protected-config tests assert the v2 MCP schema, including no-launch
+   behavior for absent and explicitly disabled settings, the absolute runtime command,
    trusted working directory, minimal child environment, project-config
    isolation, and absence of `mcpServers` in generated OpenCode config.
 3. MCP settings tests cover disabled/no-store, enabled/valid-store,
@@ -140,10 +146,12 @@ disposable ticket data:
 ## Ordered owner acceptance procedure
 
 Run this procedure only on a supported owner host with KVM and the native
-profile-control enrollment available. It deliberately uses a fresh named
-profile, a new private host workspace, and a ticket store on that profile's
-disposable guest disk. Do not select the existing development profile, mount
-the repository as its workspace, or point MCP at any repository ticket store.
+profile-control enrollment available. It uses a fresh named profile, a private
+host workspace, and a ticket store on that profile's disposable guest disk,
+except for the explicitly documented continuation of the already-created
+`native-mcp-accept` blocker profile. Do not select the existing development
+profile, mount the repository as its workspace, or point MCP at any repository
+ticket store.
 The host commands below invoke the supported CLI; commands explicitly labelled
 **guest action** execute inside the disposable guest.
 Run the shell blocks in one interactive Bash session so the pinned variables
@@ -165,6 +173,7 @@ CANDIDATE_SHA='<exact 40-character SHA from the review handoff>'
 IMPLEMENTATION_SHA=5759548b45c01c93d54cddebed079e77416c3294
 BASELINE_SHA=904895b0653021d3dff747416dd1b25a193e60b9
 PROFILE=native-mcp-accept
+MCP_ACCEPTANCE_SHA="$IMPLEMENTATION_SHA"
 CANDIDATE_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" || {
   echo "Cannot resolve the checkout HEAD; stopping before host changes." >&2
   exit 1
@@ -208,10 +217,13 @@ the helper with `./lab vm control update` from this same clean, exact-SHA
 checkout. These are distinct owner-approved host-control operations; do not
 migrate or replace existing trust as part of this acceptance.
 
-Only after enrollment or the helper update, list profiles and confirm that
-`PROFILE` is absent. If it exists, stop and choose another unused name rather
-than reusing or removing it. Then create a private, new workspace outside the
-repository:
+Only after enrollment or the helper update, list profiles. For a fresh run,
+confirm that `PROFILE` is absent; if it exists, stop rather than reusing or
+removing it. The one exception is the already-created `native-mcp-accept`
+profile in the historical-SHA blocker state documented in “Resume after the
+implementation-SHA disabled-server failure” below. Preserve that profile and
+its workspace; do not reinstall or remove it. For a fresh run, create a
+private, new workspace outside the repository:
 
 ```sh
 ./lab vm profiles list
@@ -222,6 +234,11 @@ WORKSPACE_MARKER_STATE=absent
 ```
 
 ### 2. Install an isolated profile and check the disabled default
+
+This section is for a fresh acceptance run only. If resuming the already
+created `native-mcp-accept` profile after the known implementation-SHA failure,
+skip this baseline install and use the resume procedure in Step 3. Do not
+reinstall or replace that profile.
 
 Install the known pre-MCP baseline into the new profile, assign only the new
 workspace, and start it:
@@ -243,8 +260,9 @@ it predates the supported MCP profile-control operation.
 
 ### 3. Upgrade to the MCP-capable runtime and assign a disposable store
 
-First move the stopped profile to the MCP-capable implementation commit. Check
-the no-settings default before writing an explicit disabled setting:
+For a fresh profile, move the stopped profile to the MCP-capable implementation
+commit only to reproduce and identify the historical failure. This SHA is not
+a valid disabled-startup acceptance target:
 
 ```sh
 ./lab vm --profile "$PROFILE" --sha "$IMPLEMENTATION_SHA" update
@@ -253,24 +271,91 @@ the no-settings default before writing an explicit disabled setting:
 ./lab vm --profile "$PROFILE" tui
 ```
 
-Confirm the shown immutable runtime SHA is `IMPLEMENTATION_SHA`. In the TUI,
-confirm OpenCode is usable and the first-party MCP server does not start
-without any MCP settings file. Exit the TUI and stop the profile. Then
-exercise the explicit disabled/no-store setting through the supported owner
-boundary:
+Confirm the shown immutable runtime SHA is `IMPLEMENTATION_SHA`. This exact
+historical SHA has a known OpenCode v2 configuration defect: its helper emits
+the unsupported `enabled: false` field when settings are absent or disabled.
+OpenCode 2.6.7 ignores that field and attempts to launch the server; the
+protected launcher correctly refuses with exit 78 because MCP is disabled.
+Record the observed no-settings startup failure as a historical **FAIL**, not
+as a pass. Do not edit protected configuration or weaken the launcher's
+refusal. Do not spend time repeating the equivalent explicit-disabled failure.
+The corrected candidate must pass both no-settings and explicit-disabled
+checks.
+
+```sh
+./lab vm --profile "$PROFILE" down
+```
+
+#### Continue on the corrected candidate after the implementation-SHA failure
+
+Both paths continue here after recording the historical no-settings failure.
+For the existing `native-mcp-accept` blocker profile, do not rerun baseline
+installation, recreate the workspace, update the signed helper, or
+remove/reinstall the profile. Set `WORKSPACE` to the exact existing private
+host workspace assigned to that profile; get the path from the saved owner
+shell or profile details, and do not substitute a new path. On a fresh path,
+the existing `WORKSPACE` variable from Steps 1–2 is retained. Use the same
+clean checkout pinned to the exact reviewed `CANDIDATE_SHA` from Step 1:
+
+```sh
+PROFILE=native-mcp-accept
+IMPLEMENTATION_SHA=5759548b45c01c93d54cddebed079e77416c3294
+MCP_ACCEPTANCE_SHA="$CANDIDATE_SHA"
+if test -z "${WORKSPACE-}"; then
+  WORKSPACE='/absolute/path/to/the-existing-private-workspace'
+fi
+test -d "$WORKSPACE" && test ! -L "$WORKSPACE" || {
+  echo "The existing private workspace is unavailable or unsafe; stopping." >&2
+  exit 1
+}
+./lab vm profiles show "$PROFILE"
+```
+
+For the blocker profile, confirm the output names exactly `native-mcp-accept`,
+shows `IMPLEMENTATION_SHA`, and references the existing private workspace
+before proceeding. Do not continue if profile identity, runtime, or workspace
+differs. Then update that stopped profile directly to the exact reviewed
+candidate and test absent and explicitly disabled settings on the candidate:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
+./lab vm profiles show "$PROFILE"
+./lab vm --profile "$PROFILE" up --dir "$WORKSPACE"
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib; assert not pathlib.Path("/etc/opencode/little-mester-mcp.json").exists()'
+./lab vm --profile "$PROFILE" tui
+```
+
+Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, OpenCode
+is usable, and the first-party MCP server does not start with settings absent.
+Exit the TUI and stop the profile. Then test explicit disabled/no-store through
+the supported owner boundary:
 
 ```sh
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp disable "$PROFILE"
-./lab vm --profile "$PROFILE" up
+./lab vm profiles show "$PROFILE"
+./lab vm --profile "$PROFILE" up --dir "$WORKSPACE"
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/cat /etc/opencode/little-mester-mcp.json)" = '{"enabled":false,"schema_version":1}' || {
+  echo "The corrected candidate did not write the exact disabled/no-store setting." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
-Again confirm OpenCode is usable and no first-party MCP server starts. Exit
-the TUI and stop the profile.
+Confirm OpenCode remains usable and the first-party MCP server does not start.
+Exit the TUI, stop the profile, and continue below at “Choose a unique store
+path.” The existing profile and workspace are preserved; all subsequent
+acceptance runs on `CANDIDATE_SHA`. Since the known-bad implementation SHA
+cannot provide valid disabled-startup or fixed-runtime migration evidence,
+record `implementation_sha_no_settings=FAIL`; record the un-repeated
+explicit-disabled and unrun enabled/ticket checks as `BLOCKED`. Do not claim
+candidate evidence for implementation-SHA behavior.
 
-Choose a unique store path inside this new profile's guest home. It is not a
-host path and must not resolve through a symlink:
+Choose a unique store path inside this disposable profile's guest home. It is
+not a host path and must not resolve through a symlink:
 
 ```sh
 TICKET_STORE="/home/mester/lm-native-mcp-acceptance-${PROFILE}"
@@ -284,15 +369,15 @@ the disposable profile is running:
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/mkdir -m 0700 "$TICKET_STORE"
 ```
 
-Stop the profile and enable MCP through the stopped-profile owner boundary.
-Keep the profile on `IMPLEMENTATION_SHA` for the initial enabled-server and
-ticket-data checks; the final reviewed-SHA update happens after disposable
-ticket data exists.
+On either path, continue the acceptance only on `CANDIDATE_SHA`. The stopped
+profile has no ticket-store assignment (the explicit disabled setting has no
+store); create the disposable store and enable MCP through the supported owner
+boundary:
 
 ```sh
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
-  echo "Cannot enable the assigned implementation-SHA ticket store." >&2
+  echo "Cannot enable the assigned ticket store on the active acceptance SHA." >&2
   exit 1
 }
 ./lab vm profiles show "$PROFILE"
@@ -327,8 +412,7 @@ JSON
 test ! -e "$WORKSPACE/.native-mcp-project-config-ran"
 ```
 
-Start the runtime pinned to `IMPLEMENTATION_SHA` and open a real OpenCode
-session:
+Start the profile on `CANDIDATE_SHA` and open a real OpenCode session:
 
 ```sh
 ./lab vm --profile "$PROFILE" up
@@ -354,7 +438,7 @@ handshake, receive an MCP error for the override call, find zero matching
 tickets afterward, and leave the before/after assigned-store snapshots equal:
 
 ```sh
-PROBE_SHA="$IMPLEMENTATION_SHA"
+PROBE_SHA="$CANDIDATE_SHA"
 ```
 
 ```sh
@@ -810,7 +894,7 @@ assert_workspace_has_only_known_sentinels || exit 1
 
 Reopen the TUI, confirm the `little-mester` MCP server connects, then create
 one uniquely named disposable ticket with title
-`$IMPLEMENTATION_TUI_TITLE` and at least one acceptance criterion, read it
+`$ACTIVE_TUI_TITLE` and at least one acceptance criterion, read it
 back, and update its status to `active` through that OpenCode session. Inspect
 the MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
 override. If a model-backed tool invocation requires provider authentication,
@@ -818,7 +902,7 @@ authenticate only inside this disposable profile through the supported owner
 flow; never copy credentials from another profile.
 
 ```sh
-IMPLEMENTATION_TUI_TITLE="native-mcp-ticket-${PROFILE}-implementation-${IMPLEMENTATION_SHA}"
+ACTIVE_TUI_TITLE="native-mcp-ticket-${PROFILE}-acceptance-${CANDIDATE_SHA}"
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -827,10 +911,10 @@ independent assigned-store check reads ticket JSON but prints no ticket
 contents. The workspace check allows only the deliberate sentinel files:
 
 ```sh
-assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_ticket_state_in_assigned_store "$ACTIVE_TUI_TITLE" active || exit 1
 assert_node_options_marker_absent || exit 1
 assert_workspace_has_only_known_sentinels || exit 1
-echo "PASS: implementation-SHA ticket is updated in the assigned store; workspace is unchanged."
+echo "PASS: candidate-SHA ticket is updated in the assigned store; workspace is unchanged."
 ```
 
 Next stop the profile and assign a distinct, nonexistent guest path. Start
@@ -842,18 +926,18 @@ read.
 
 ```sh
 ./lab vm --profile "$PROFILE" down
-INVALID_STORE="${TICKET_STORE}-missing"
+INVALID_STORE="${TICKET_STORE}-${CANDIDATE_SHA}-missing"
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE" || {
-  echo "Cannot assign the distinct invalid implementation-SHA store." >&2
+  echo "Cannot assign the distinct invalid store on the active acceptance SHA." >&2
   exit 1
 }
 ./lab vm --profile "$PROFILE" up || {
-  echo "Cannot start the implementation-SHA invalid-store profile." >&2
+  echo "Cannot start the active-SHA invalid-store profile." >&2
   exit 1
 }
 assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
 assert_guest_path_absent "$INVALID_STORE" || exit 1
-confirm_invalid_store_tui "implementation-SHA" || exit 1
+confirm_invalid_store_tui "candidate-SHA" || exit 1
 # The helper requires a usable TUI and explicit fail-closed confirmation.
 # Then confirm the invalid assignment stayed absent.
 assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
@@ -862,7 +946,7 @@ assert_node_options_marker_absent || exit 1
 assert_workspace_has_only_known_sentinels || exit 1
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
-  echo "Cannot restore the implementation-SHA assigned ticket store." >&2
+  echo "Cannot restore the active-SHA assigned ticket store." >&2
   exit 1
 }
 ./lab vm --profile "$PROFILE" up
@@ -870,21 +954,21 @@ assert_protected_ticket_store_is "$TICKET_STORE" || exit 1
 ./lab vm --profile "$PROFILE" tui
 ```
 
-### 5. Update to the reviewed SHA and retain evidence
+### 5. Verify the candidate SHA and retain evidence
 
-With the valid assignment restored and the disposable ticket created, stop the
-profile and update it from `IMPLEMENTATION_SHA` to the exact reviewed
-`CANDIDATE_SHA`. This distinct-SHA update checks that the MCP assignment and
-ticket data survive the profile update. Start the profile and verify the
-runtime pin, MCP connection, workspace assignment, and disposable ticket remain
-intact. Confirm only the assigned guest store changed and the private workspace
-contains no unapproved outputs.
+The corrected candidate was installed before MCP settings were enabled so its
+disabled startup behavior could be validated first. This step verifies the
+candidate pin, protected assignment, workspace identity, and ticket data; do
+not issue a same-SHA or reverse update. The known-bad implementation SHA cannot
+provide valid disabled-startup evidence, so migration of enabled settings and
+ticket data across a distinct runtime update remains `BLOCKED` for this
+acceptance. Do not claim that persistence check passed.
 
 ```sh
 # Exit the valid-store TUI first.
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
-  echo "The implementation-SHA protected guest MCP setting is incorrect." >&2
+  echo "The active-SHA protected guest MCP setting is incorrect." >&2
   exit 1
 }
 WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
@@ -899,13 +983,14 @@ test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
   exit 1
 }
 WORKSPACE_MARKER_STATE=present
+test "$MCP_ACCEPTANCE_SHA" = "$CANDIDATE_SHA" || {
+  echo "The acceptance profile is not pinned to CANDIDATE_SHA; stopping." >&2
+  exit 1
+}
+./lab vm profiles show "$PROFILE"
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
   "$WORKSPACE_MARKER_VALUE"
-./lab vm --profile "$PROFILE" down
-./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
-./lab vm profiles show "$PROFILE"
-./lab vm --profile "$PROFILE" up
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
   echo "The candidate-SHA protected guest MCP setting differs from TICKET_STORE." >&2
@@ -920,19 +1005,20 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, confirm the
 protected guest settings helper returned exactly `TICKET_STORE`, and confirm
 the guest-visible workspace marker still has the exact host-created value.
-Then read the implementation-SHA disposable ticket again through the connected
-MCP server. Exit the TUI and independently verify its updated state in the
+Then read the candidate-SHA disposable ticket again through the connected MCP
+server. Exit the TUI and independently verify its updated state in the
 assigned store and that the workspace contains only the deliberate marker:
 
 ```sh
-assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_ticket_state_in_assigned_store "$ACTIVE_TUI_TITLE" active || exit 1
 assert_node_options_marker_absent || exit 1
 assert_workspace_has_only_known_sentinels || exit 1
-echo "PASS: implementation-SHA ticket survived candidate update in the assigned store."
+echo "PASS: candidate-SHA ticket remains in the assigned store; workspace marker is intact."
 ```
 
-Record profile update, settings, workspace marker, and ticket persistence as
-candidate-SHA evidence, separately from implementation-SHA checks.
+Record the candidate pin, settings, marker, and ticket checks as candidate
+evidence, and mark the distinct-SHA update-persistence check `BLOCKED` in the
+private notes.
 
 Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
 re-create the same project-config sentinel, restart the TUI, and confirm its
@@ -987,7 +1073,7 @@ assigned guest store and confirm that neither TUI operation wrote into the
 private workspace. The check reports only pass/fail:
 
 ```sh
-assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_ticket_state_in_assigned_store "$ACTIVE_TUI_TITLE" active || exit 1
 assert_ticket_state_in_assigned_store "$CANDIDATE_TUI_TITLE" active || exit 1
 assert_node_options_marker_absent || exit 1
 assert_workspace_has_only_known_sentinels || exit 1
@@ -1146,6 +1232,7 @@ implementation_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
 implementation_sha_protected_settings_enabled_assignment=<PASS|FAIL|BLOCKED>
 implementation_sha_store_path_override_rejected_no_write=<PASS|FAIL|BLOCKED>
 candidate_sha_profile_update_settings_workspace_ticket_persistence=<PASS|FAIL|BLOCKED>
+candidate_sha_no_settings_startup=<PASS|FAIL|BLOCKED>
 candidate_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
 candidate_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
 candidate_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>

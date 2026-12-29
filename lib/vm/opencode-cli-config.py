@@ -80,15 +80,18 @@ def build_server_config(*, mcp_settings_path: pathlib.Path = MCP_SETTINGS_PATH,
     trusted = (mcp_settings_path == MCP_SETTINGS_PATH
                if trusted_mcp_settings is None else trusted_mcp_settings)
     mcp_settings = _read_mcp_settings(mcp_settings_path, trusted=trusted)
+    server = {
+        "type": "local",
+        "command": [MCP_LAUNCHER],
+        "cwd": MCP_WORKING_DIRECTORY,
+        # OpenCode v2 uses `disabled` to suppress connection attempts. An
+        # `enabled` field is not part of its server config and is ignored.
+        "disabled": not mcp_settings["enabled"],
+    }
     config: dict = {}
     config["mcp"] = {
         "servers": {
-            "little-mester": {
-                "type": "local",
-                "command": [MCP_LAUNCHER],
-                "cwd": MCP_WORKING_DIRECTORY,
-                "enabled": mcp_settings["enabled"],
-            },
+            "little-mester": server,
         },
     }
     return config

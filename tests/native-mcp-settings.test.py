@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -116,9 +117,13 @@ class NativeMcpSettingsTests(unittest.TestCase):
             base = CLI_CONFIG.build_cli_config(user_config=user_config)
             self.assertNotIn("mcp", base)
 
+            absent = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
             settings.write_bytes(SETTINGS.encode_settings(enabled=False))
             disabled = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
-            self.assertFalse(disabled["mcp"]["servers"]["little-mester"]["enabled"])
+            self.assertEqual(absent, disabled)
+            server = disabled["mcp"]["servers"]["little-mester"]
+            self.assertTrue(server["disabled"])
+            self.assertNotIn("enabled", server)
 
     def test_server_config_uses_only_trusted_v2_server_and_assigned_store(self):
         with tempfile.TemporaryDirectory(prefix="native-mcp-config-") as temporary:
@@ -133,7 +138,8 @@ class NativeMcpSettingsTests(unittest.TestCase):
             self.assertEqual(server["type"], "local")
             self.assertEqual(server["command"], ["/usr/local/libexec/lm-mcp-server"])
             self.assertEqual(server["cwd"], "/usr/local/libexec")
-            self.assertTrue(server["enabled"])
+            self.assertFalse(server["disabled"])
+            self.assertNotIn("enabled", server)
             self.assertNotIn("environment", server)
             self.assertNotIn(str(store), json.dumps(config))
             self.assertNotIn("mcpServers", config)
@@ -211,18 +217,15 @@ class NativeMcpSettingsTests(unittest.TestCase):
                 json.dumps({"schemaVersion": 1, "next_number": 1, "entries": [],
                             "updated_at": "2026-12-29T00:00:00.000Z"}),
                 encoding="utf-8")
-            config = {
-                "mcp": {
-                    "servers": {
-                        "little-mester": {
-                            "type": "local",
-                            "command": [shutil.which("node"), str(bundle)],
-                            "cwd": str(ROOT),
-                            "environment": {"TICKET_DIR": str(store)},
-                        },
-                    },
-                },
-            }
+            settings = root / "mcp-settings.json"
+            settings.write_bytes(SETTINGS.encode_settings(
+                enabled=True, ticket_store=str(store)))
+            config = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+            server = config["mcp"]["servers"]["little-mester"]
+            self.assertFalse(server["disabled"])
+            server["command"] = [shutil.which("node"), str(bundle)]
+            server["cwd"] = str(ROOT)
+            server["environment"] = {"TICKET_DIR": str(store)}
             environment = {
                 "HOME": str(root),
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -245,6 +248,116 @@ class NativeMcpSettingsTests(unittest.TestCase):
             self.assertEqual(
                 [path.name for path in store.glob("ticket-*.json")], [])
 
+    @unittest.skipUnless(shutil.which("opencode"), "native OpenCode is unavailable")
+    def test_opencode_does_not_launch_absent_or_explicitly_disabled_mcp(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-opencode-disabled-") as temporary:
+            root = pathlib.Path(temporary)
+            marker = root / "launcher-was-started"
+            launcher = root / "marker-launcher"
+            launcher.write_text(
+                f"#!/bin/sh\n/usr/bin/touch -- '{marker}'\nexit 78\n",
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+
+            def run(config, directory):
+                environment = {
+                    "HOME": str(directory),
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "XDG_CONFIG_HOME": str(directory / "config"),
+                    "XDG_DATA_HOME": str(directory / "data"),
+                    "XDG_STATE_HOME": str(directory / "state"),
+                    "OPENCODE_CONFIG_CONTENT": json.dumps(config, separators=(",", ":")),
+                    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                    "OPENCODE_DISABLE_TELEMETRY": "1",
+                    "OPENCODE_DISABLE_SHARE": "1",
+                }
+                return subprocess.run(
+                    [shutil.which("opencode"), "--standalone", "--print-logs", "run",
+                     "--model", "unknown/native-mcp-disabled-provider", "probe"],
+                    cwd=directory,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            with (mock.patch.object(CLI_CONFIG, "MCP_LAUNCHER", str(launcher)),
+                  mock.patch.object(CLI_CONFIG, "MCP_WORKING_DIRECTORY", str(root))):
+                absent_dir = root / "absent"
+                absent_dir.mkdir()
+                absent_settings = absent_dir / "missing-settings.json"
+                absent_config = CLI_CONFIG.build_server_config(
+                    mcp_settings_path=absent_settings)
+                self.assertTrue(
+                    absent_config["mcp"]["servers"]["little-mester"]["disabled"])
+                absent_result = run(absent_config, absent_dir)
+                absent_logs = absent_result.stdout + absent_result.stderr
+                self.assertFalse(marker.exists(), absent_logs)
+                self.assertNotIn("server=little-mester", absent_logs)
+                self.assertIn("Model unavailable", absent_logs)
+
+                disabled_dir = root / "disabled"
+                disabled_dir.mkdir()
+                disabled_settings = disabled_dir / "mcp-settings.json"
+                disabled_settings.write_bytes(SETTINGS.encode_settings(enabled=False))
+                disabled_config = CLI_CONFIG.build_server_config(
+                    mcp_settings_path=disabled_settings)
+                self.assertEqual(absent_config, disabled_config)
+                disabled_result = run(disabled_config, disabled_dir)
+                disabled_logs = disabled_result.stdout + disabled_result.stderr
+                self.assertFalse(marker.exists(), disabled_logs)
+                self.assertNotIn("server=little-mester", disabled_logs)
+                self.assertIn("Model unavailable", disabled_logs)
+
+    @unittest.skipUnless(shutil.which("opencode") and shutil.which("node"),
+                         "native OpenCode and Node.js are unavailable")
+    def test_opencode_enabled_invalid_store_fails_without_fallback(self):
+        bundle = ROOT / "lib/vm/little-mester-mcp.cjs"
+        if not bundle.is_file():
+            self.skipTest("compiled native MCP bundle is unavailable")
+        with tempfile.TemporaryDirectory(prefix="native-mcp-opencode-invalid-") as temporary:
+            root = pathlib.Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            missing_store = root / "assigned-store-missing"
+            settings = root / "mcp-settings.json"
+            settings.write_bytes(SETTINGS.encode_settings(
+                enabled=True, ticket_store=str(missing_store)))
+            config = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+            server = config["mcp"]["servers"]["little-mester"]
+            self.assertFalse(server["disabled"])
+            server["command"] = [shutil.which("node"), str(bundle)]
+            server["cwd"] = str(workspace)
+            server["environment"] = {"TICKET_DIR": str(missing_store)}
+            environment = {
+                "HOME": str(root),
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "OPENCODE_CONFIG_CONTENT": json.dumps(config, separators=(",", ":")),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_DISABLE_TELEMETRY": "1",
+                "OPENCODE_DISABLE_SHARE": "1",
+            }
+            result = subprocess.run(
+                [shutil.which("opencode"), "--standalone", "--print-logs", "run",
+                 "--model", "unknown/native-mcp-invalid-provider", "probe"],
+                cwd=workspace,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            combined = result.stdout + result.stderr
+            self.assertIn('message="mcp connect failed" server=little-mester', combined)
+            self.assertIn("assigned ticket store is unavailable", combined)
+            self.assertFalse(missing_store.exists())
+            self.assertFalse((workspace / "docs" / "tickets").exists())
+
     def test_development_dependencies_are_distinct_and_exposed(self):
         self.assertIn("development", HOST_DEPS.REQUIREMENTS)
         development = {item.name for item in HOST_DEPS.REQUIREMENTS["development"]}
@@ -256,7 +369,7 @@ class NativeMcpSettingsTests(unittest.TestCase):
         lab = (ROOT / "lab").read_text(encoding="utf-8")
         self.assertIn("prepare-dependencies [production|development|", lab)
 
-    def test_owner_runbook_updates_before_mcp_settings_and_after_ticket_data(self):
+    def test_owner_runbook_records_historical_failure_and_candidate_resume(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")
         _, setup = runbook.split("### 1. Pin the source and prepare the host", 1)
@@ -294,17 +407,34 @@ class NativeMcpSettingsTests(unittest.TestCase):
         transition, exercise = transition.split(
             "### 4. Exercise native MCP", 1)
         exercise, persistence = exercise.split(
-            "### 5. Update to the reviewed SHA", 1)
+            "### 5. Verify the candidate SHA", 1)
 
         self.assertNotIn("profile mcp", baseline)
         implementation_update = transition.index(
             '--sha "$IMPLEMENTATION_SHA" update')
-        no_settings_check = transition.index("without any MCP settings file")
-        disabled_setting = transition.index("profile mcp disable")
-        self.assertLess(implementation_update, no_settings_check)
-        self.assertLess(no_settings_check, disabled_setting)
-        self.assertLess(implementation_update, transition.index("profile mcp enable"))
-        self.assertNotIn('--sha "$CANDIDATE_SHA" update', transition)
+        historical_failure = transition.index("historical **FAIL**")
+        resume = transition.split(
+            "#### Continue on the corrected candidate after the implementation-SHA failure",
+            1)[1]
+        candidate_update = resume.index('--sha "$CANDIDATE_SHA" update')
+        absent_candidate = resume.index(
+            'pathlib.Path("/etc/opencode/little-mester-mcp.json").exists()',
+            candidate_update,
+        )
+        disabled_setting = resume.index("profile mcp disable")
+        self.assertLess(implementation_update, historical_failure)
+        self.assertLess(historical_failure, candidate_update)
+        self.assertLess(candidate_update, absent_candidate)
+        self.assertLess(absent_candidate, disabled_setting)
+        self.assertIn("PROFILE=native-mcp-accept", resume)
+        self.assertIn("MCP_ACCEPTANCE_SHA=\"$CANDIDATE_SHA\"", resume)
+        self.assertIn("WORKSPACE='/absolute/path/to/the-existing-private-workspace'", resume)
+        self.assertIn("do not rerun baseline", resume)
+        self.assertIn("do not", resume)
+        self.assertNotIn('--sha "$BASELINE_SHA" install', resume)
+        self.assertIn("OpenCode\nis usable", resume)
+        self.assertIn("/etc/opencode/little-mester-mcp.json", resume)
+        self.assertIn('profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"', transition)
         self.assertIn("uniquely named disposable", exercise)
         self.assertIn('"method":"tools/list"', exercise)
         self.assertIn('python3 - "$MCP_PROBE_OUTPUT" <<\'PY\' || exit 1', exercise)
@@ -338,7 +468,8 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("os.O_EXCL", exercise)
         self.assertIn("/usr/local/libexec/mcp-profile-settings.py --ticket-store", exercise)
         self.assertIn("active", exercise)
-        self.assertIn("IMPLEMENTATION_TUI_TITLE", exercise)
+        self.assertIn("ACTIVE_TUI_TITLE", exercise)
+        self.assertIn('PROBE_SHA="$CANDIDATE_SHA"', exercise)
         self.assertIn('snapshot_assigned_ticket_store "$1" "$2" >/dev/null', exercise)
         self.assertIn(
             'exec -- /usr/bin/python3 - "$TICKET_STORE" "$@" <<\'PY\'', exercise)
@@ -358,8 +489,8 @@ class NativeMcpSettingsTests(unittest.TestCase):
                 setup_block.index(call_text),
                 helper_name,
             )
-        invalid_store = exercise.split('INVALID_STORE="${TICKET_STORE}-missing"', 1)[1]
-        invalid_store = invalid_store.split("### 5. Update to the reviewed SHA", 1)[0]
+        invalid_store = exercise.split(
+            'INVALID_STORE="${TICKET_STORE}-${CANDIDATE_SHA}-missing"', 1)[1]
         self.assertIn(
             'profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE" || {',
             invalid_store,
@@ -370,7 +501,7 @@ class NativeMcpSettingsTests(unittest.TestCase):
             invalid_store.count('assert_protected_ticket_store_is "$INVALID_STORE" || exit 1'),
             2,
         )
-        invalid_tui = invalid_store.index('confirm_invalid_store_tui "implementation-SHA" || exit 1')
+        invalid_tui = invalid_store.index('confirm_invalid_store_tui "candidate-SHA" || exit 1')
         self.assertLess(
             invalid_store.index('assert_protected_ticket_store_is "$INVALID_STORE" || exit 1'),
             invalid_tui,
@@ -387,10 +518,9 @@ class NativeMcpSettingsTests(unittest.TestCase):
                 'profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"'),
         )
         self.assertIn("protected guest MCP setting", transition)
-        self.assertLess(
-            persistence.index("disposable ticket created"),
-            persistence.index('--sha "$CANDIDATE_SHA" update'),
-        )
+        self.assertNotIn('--sha "$CANDIDATE_SHA" update', persistence)
+        self.assertIn("Do not claim that persistence check passed.", persistence)
+        self.assertIn("distinct-SHA update-persistence check `BLOCKED`", persistence)
         self.assertIn("repeat both launcher-isolation checks from Step 4", persistence)
         self.assertIn("create_node_options_sentinel", persistence)
         self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", persistence)
@@ -443,7 +573,8 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", invalid_candidate)
         self.assertIn("test explicit disabled/no-store behavior", persistence)
         self.assertIn(
-            "candidate_sha_profile_update_settings_workspace_ticket_persistence", persistence)
+            "candidate_sha_profile_update_settings_workspace_ticket_persistence", runbook)
+        self.assertIn("candidate_sha_no_settings_startup", runbook)
         self.assertIn("candidate_sha_ticket_create_read_update", persistence)
         self.assertIn("candidate_sha_invalid_store_fail_closed", persistence)
         self.assertIn("candidate_sha_disabled_no_store", persistence)
