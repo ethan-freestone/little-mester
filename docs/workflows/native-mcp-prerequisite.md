@@ -162,7 +162,7 @@ check is a stop condition; preserve the profile and evidence for review.
 
 From a clean checkout of this prerequisite, set `CANDIDATE_SHA` to the exact
 full SHA in the review handoff. Keep the original pre-prerequisite baseline
-available locally for the migration check:
+available locally for the fresh-profile baseline check:
 
 ```sh
 cd /path/to/little-mester || {
@@ -174,6 +174,8 @@ IMPLEMENTATION_SHA=5759548b45c01c93d54cddebed079e77416c3294
 BASELINE_SHA=904895b0653021d3dff747416dd1b25a193e60b9
 PROFILE=native-mcp-accept
 MCP_ACCEPTANCE_SHA="$IMPLEMENTATION_SHA"
+NODE_OPTIONS_SENTINEL_STATE=absent
+WORKSPACE_MARKER_STATE=absent
 CANDIDATE_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" || {
   echo "Cannot resolve the checkout HEAD; stopping before host changes." >&2
   exit 1
@@ -198,6 +200,11 @@ git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {
   echo "The MCP implementation commit is unavailable; stopping." >&2
   exit 1
 }
+```
+
+For a fresh run, prepare host dependencies:
+
+```sh
 ./lab vm prepare-dependencies acceptance || {
   echo "Acceptance dependency preparation failed; stopping." >&2
   exit 1
@@ -211,26 +218,33 @@ git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {
 Dependency preparation previews missing packages and asks before installing
 them; decline if the host transaction differs from the preview. Non-package
 requirements such as KVM are reported as blockers, not silently worked around.
-If native profile control is not enrolled, the owner must use the documented
-first-use `./lab vm bootstrap` route. If it is already enrolled, update only
-the helper with `./lab vm control update` from this same clean, exact-SHA
-checkout. These are distinct owner-approved host-control operations; do not
-migrate or replace existing trust as part of this acceptance.
+The resumed `native-mcp-accept` path already completed this preparation, so
+skip it rather than repeating host package operations.
 
-Only after enrollment or the helper update, list profiles. For a fresh run,
-confirm that `PROFILE` is absent; if it exists, stop rather than reusing or
-removing it. The one exception is the already-created `native-mcp-accept`
-profile in the historical-SHA blocker state documented in “Resume after the
-implementation-SHA disabled-server failure” below. Preserve that profile and
-its workspace; do not reinstall or remove it. For a fresh run, create a
-private, new workspace outside the repository:
+For a fresh run only, if native profile control is not enrolled, use the
+documented first-use `./lab vm bootstrap` route. If enrolled, update only the
+helper with `./lab vm control update` from this same clean, exact-SHA checkout.
+Do not migrate or replace existing trust. The resumed blocker profile is
+already enrolled and its helper was already updated; skip both host-control
+operations and do not re-enroll or update the signed helper.
+
+After the applicable fresh-run host setup (or immediately for the resume path),
+list profiles. For a fresh run, confirm that `PROFILE` is absent; if it exists,
+stop rather than reusing or removing it. For the documented resume, preserve
+the existing `native-mcp-accept` blocker profile and its workspace; do not
+reinstall or remove it.
 
 ```sh
 ./lab vm profiles list
+```
+
+For a fresh run only, create a private, new workspace outside the repository.
+On the resume path, keep `WORKSPACE` unset until Step 3, where its exact
+existing path must be supplied:
+
+```sh
 WORKSPACE="$(mktemp -d "$HOME/lm-native-mcp-acceptance.XXXXXXXX")"
 test -d "$WORKSPACE" && test ! -L "$WORKSPACE"
-NODE_OPTIONS_SENTINEL_STATE=absent
-WORKSPACE_MARKER_STATE=absent
 ```
 
 ### 2. Install an isolated profile and check the disabled default
@@ -292,9 +306,10 @@ Both paths continue here after recording the historical no-settings failure.
 For the existing `native-mcp-accept` blocker profile, do not rerun baseline
 installation, recreate the workspace, update the signed helper, or
 remove/reinstall the profile. Set `WORKSPACE` to the exact existing private
-host workspace assigned to that profile; get the path from the saved owner
-shell or profile details, and do not substitute a new path. On a fresh path,
-the existing `WORKSPACE` variable from Steps 1–2 is retained. Use the same
+host workspace path retained from the owner shell. `profiles show` reports only
+whether a workspace is assigned; it does not reveal the host path. If the exact
+path was not retained, stop rather than guessing or assigning a replacement.
+On a fresh path, retain the `WORKSPACE` variable from Steps 1–2. Use the same
 clean checkout pinned to the exact reviewed `CANDIDATE_SHA` from Step 1:
 
 ```sh
@@ -308,22 +323,49 @@ test -d "$WORKSPACE" && test ! -L "$WORKSPACE" || {
   echo "The existing private workspace is unavailable or unsafe; stopping." >&2
   exit 1
 }
+REPOSITORY_REAL="$(realpath -e -- "$(git rev-parse --show-toplevel)")" || exit 1
+WORKSPACE_REAL="$(realpath -e -- "$WORKSPACE")" || exit 1
+case "$WORKSPACE_REAL" in
+  "$REPOSITORY_REAL"|"$REPOSITORY_REAL"/*)
+    echo "The private workspace resolves inside the repository; stopping." >&2
+    exit 1
+    ;;
+esac
+WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
+WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
+test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
+  echo "The workspace identity marker already exists; stopping." >&2
+  exit 1
+}
+(umask 077; set -o noclobber; printf '%s\n' "$WORKSPACE_MARKER_VALUE" > "$WORKSPACE_MARKER") || {
+  echo "Cannot create the exact workspace identity marker." >&2
+  exit 1
+}
+WORKSPACE_MARKER_STATE=present
 ./lab vm profiles show "$PROFILE"
 ```
 
 For the blocker profile, confirm the output names exactly `native-mcp-accept`,
-shows `IMPLEMENTATION_SHA`, and references the existing private workspace
-before proceeding. Do not continue if profile identity, runtime, or workspace
-differs. Then update that stopped profile directly to the exact reviewed
-candidate and test absent and explicitly disabled settings on the candidate:
+shows `IMPLEMENTATION_SHA`, and reports the workspace as assigned. The marker
+below—not `profiles show`—proves which host path is attached. Do not continue
+if the profile identity, runtime, or assignment differs. Start without `--dir`
+so the existing workspace binding is not changed, then verify its exact marker
+from the guest:
 
 ```sh
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" down
 ./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
 ./lab vm profiles show "$PROFILE"
-./lab vm --profile "$PROFILE" up --dir "$WORKSPACE"
+./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib; assert not pathlib.Path("/etc/opencode/little-mester-mcp.json").exists()'
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -336,12 +378,15 @@ the supported owner boundary:
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp disable "$PROFILE"
 ./lab vm profiles show "$PROFILE"
-./lab vm --profile "$PROFILE" up --dir "$WORKSPACE"
+./lab vm --profile "$PROFILE" up
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/cat /etc/opencode/little-mester-mcp.json)" = '{"enabled":false,"schema_version":1}' || {
   echo "The corrected candidate did not write the exact disabled/no-store setting." >&2
   exit 1
 }
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -352,7 +397,9 @@ acceptance runs on `CANDIDATE_SHA`. Since the known-bad implementation SHA
 cannot provide valid disabled-startup or fixed-runtime migration evidence,
 record `implementation_sha_no_settings=FAIL`; record the un-repeated
 explicit-disabled and unrun enabled/ticket checks as `BLOCKED`. Do not claim
-candidate evidence for implementation-SHA behavior.
+candidate evidence for implementation-SHA behavior. Keep
+`WORKSPACE_MARKER_STATE=present`; Step 4's workspace-sentinel assertions rely
+on this marker in the existing workspace.
 
 Choose a unique store path inside this disposable profile's guest home. It is
 not a host path and must not resolve through a symlink:
@@ -973,16 +1020,12 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 }
 WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
 WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
-WORKSPACE_MARKER_STATE=absent
-test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
-  echo "The workspace identity marker already exists; stopping." >&2
+test "$WORKSPACE_MARKER_STATE" = present && test ! -L "$WORKSPACE_MARKER" \
+  && test -f "$WORKSPACE_MARKER" \
+  && test "$(cat -- "$WORKSPACE_MARKER")" = "$WORKSPACE_MARKER_VALUE" || {
+  echo "The exact workspace identity marker is missing or changed; stopping." >&2
   exit 1
 }
-(umask 077; set -o noclobber; printf '%s\n' "$WORKSPACE_MARKER_VALUE" > "$WORKSPACE_MARKER") || {
-  echo "Cannot create the exact workspace identity marker." >&2
-  exit 1
-}
-WORKSPACE_MARKER_STATE=present
 test "$MCP_ACCEPTANCE_SHA" = "$CANDIDATE_SHA" || {
   echo "The acceptance profile is not pinned to CANDIDATE_SHA; stopping." >&2
   exit 1

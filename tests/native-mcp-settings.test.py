@@ -384,6 +384,9 @@ class NativeMcpSettingsTests(unittest.TestCase):
             'git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {',
             './lab vm prepare-dependencies acceptance || {',
             './lab vm prepare-dependencies profile-update || {',
+            "NODE_OPTIONS_SENTINEL_STATE=absent",
+            "WORKSPACE_MARKER_STATE=absent",
+            "already enrolled and its helper was already updated",
         ):
             self.assertIn(check, setup)
         first_host_change = setup.index("./lab vm prepare-dependencies acceptance")
@@ -395,11 +398,11 @@ class NativeMcpSettingsTests(unittest.TestCase):
         ):
             self.assertLess(setup.index(marker), first_host_change)
         self.assertLess(
-            setup.index("use the documented\nfirst-use `./lab vm bootstrap` route"),
+            setup.index("documented first-use `./lab vm bootstrap` route"),
             setup.index("./lab vm profiles list"),
         )
         self.assertLess(
-            setup.index("update only\nthe helper with `./lab vm control update`"),
+            setup.index("update only the\nhelper with `./lab vm control update`"),
             setup.index("./lab vm profiles list"),
         )
         baseline, transition = baseline.split(
@@ -431,6 +434,11 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("WORKSPACE='/absolute/path/to/the-existing-private-workspace'", resume)
         self.assertIn("do not rerun baseline", resume)
         self.assertIn("do not", resume)
+        self.assertIn("does not reveal the host path", resume)
+        self.assertIn("below—not `profiles show`—proves which host path is attached", resume)
+        self.assertIn("WORKSPACE_MARKER_STATE=present", resume)
+        self.assertIn("host workspace path retained from the owner shell", resume)
+        self.assertNotIn('--dir "$WORKSPACE"', resume)
         self.assertNotIn('--sha "$BASELINE_SHA" install', resume)
         self.assertIn("OpenCode\nis usable", resume)
         self.assertIn("/etc/opencode/little-mester-mcp.json", resume)
