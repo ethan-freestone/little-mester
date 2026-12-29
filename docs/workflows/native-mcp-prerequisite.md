@@ -332,7 +332,15 @@ case "$WORKSPACE_REAL" in
     ;;
 esac
 WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
-WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
+WORKSPACE_MARKER_NONCE="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')" || {
+  echo "Cannot create a unique workspace identity nonce; stopping." >&2
+  exit 1
+}
+[[ "$WORKSPACE_MARKER_NONCE" =~ ^[0-9a-f]{32}$ ]] || {
+  echo "The workspace identity nonce is malformed; stopping." >&2
+  exit 1
+}
+WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}-${WORKSPACE_MARKER_NONCE}"
 test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
   echo "The workspace identity marker already exists; stopping." >&2
   exit 1
@@ -1061,7 +1069,11 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
   exit 1
 }
 WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
-WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
+test "$WORKSPACE_MARKER_VALUE" = \
+  "native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}-${WORKSPACE_MARKER_NONCE}" || {
+  echo "The workspace identity nonce changed during acceptance; stopping." >&2
+  exit 1
+}
 test "$WORKSPACE_MARKER_STATE" = present && test ! -L "$WORKSPACE_MARKER" \
   && test -f "$WORKSPACE_MARKER" \
   && test "$(cat -- "$WORKSPACE_MARKER")" = "$WORKSPACE_MARKER_VALUE" || {
@@ -1072,10 +1084,16 @@ test "$MCP_ACCEPTANCE_SHA" = "$CANDIDATE_SHA" || {
   echo "The acceptance profile is not pinned to CANDIDATE_SHA; stopping." >&2
   exit 1
 }
-./lab vm profiles show "$PROFILE"
+./lab vm profiles show "$PROFILE" || {
+  echo "Cannot inspect the candidate profile; stopping." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "Candidate guest workspace identity is incorrect; stopping before TUI." >&2
+  exit 1
+}
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
   echo "The candidate-SHA protected guest MCP setting differs from TICKET_STORE." >&2
@@ -1083,7 +1101,10 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 }
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "Candidate guest workspace identity changed; stopping before TUI." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -1223,7 +1244,10 @@ test "$DISABLED_SETTINGS" = '{"enabled":false,"schema_version":1}' || {
 }
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "The disabled candidate workspace identity check failed; stopping before TUI." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -1235,12 +1259,18 @@ not start. Exit the TUI and stop the profile. Re-enable the valid
 tickets are still readable:
 
 ```sh
-./lab vm --profile "$PROFILE" down
+./lab vm --profile "$PROFILE" down || {
+  echo "Cannot stop the disabled candidate profile before restoring MCP." >&2
+  exit 1
+}
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
   echo "Cannot restore the candidate-SHA assigned ticket store." >&2
   exit 1
 }
-./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the candidate profile after restoring MCP." >&2
+  exit 1
+}
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
   echo "The candidate-SHA protected guest MCP setting was not restored." >&2
@@ -1248,7 +1278,10 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 }
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "The restored candidate workspace identity check failed; stopping before TUI." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 

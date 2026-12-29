@@ -437,6 +437,7 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("does not reveal the host path", resume)
         self.assertIn("below—not `profiles show`—proves which host path is attached", resume)
         self.assertIn("WORKSPACE_MARKER_STATE=present", resume)
+        self.assertIn("WORKSPACE_MARKER_NONCE", resume)
         self.assertIn("host workspace path retained from the owner shell", resume)
         self.assertNotIn('--dir "$WORKSPACE"', resume)
         self.assertNotIn('--sha "$BASELINE_SHA" install', resume)
@@ -604,7 +605,6 @@ class NativeMcpSettingsTests(unittest.TestCase):
         marker_guard_anchor = '  "$WORKSPACE_MARKER_VALUE" || {'
         self.assertEqual(resume.count(marker_guard_anchor), 3)
         marker_guard_positions = []
-        first_guard = None
         offset = 0
         while True:
             match_position = resume.find(marker_guard_anchor, offset)
@@ -615,8 +615,6 @@ class NativeMcpSettingsTests(unittest.TestCase):
             guard = resume[guard_start:guard_end + 2]
             self.assertIn("exit 1", guard)
             marker_guard_positions.append(guard_start)
-            if first_guard is None:
-                first_guard = guard
             offset = guard_end + 2
 
         candidate_update = resume.index('--sha "$CANDIDATE_SHA" update')
@@ -629,21 +627,63 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertGreater(settings_guard_start, candidate_update)
         self.assertLess(settings_guard_start, marker_guard_positions[1])
 
-        failure_harness = (
-            "workspace_check() { return 1; }\n"
-            "update_profile() { printf 'UPDATE_RAN\\n'; }\n"
-            "workspace_check " + first_guard + "\n"
-            "update_profile\n"
-        )
-        result = subprocess.run(
-            ["bash", "-c", failure_harness],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("UPDATE_RAN", result.stdout + result.stderr)
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        guarded_marker = '  "$WORKSPACE_MARKER_VALUE" || {'
+        self.assertEqual(runbook.count(guarded_marker), 7)
+        marker_offsets = []
+        offset = 0
+        while True:
+            match_position = runbook.find(guarded_marker, offset)
+            if match_position < 0:
+                break
+            guard_start = match_position + len('  "$WORKSPACE_MARKER_VALUE" ')
+            guard_end = runbook.index("\n}", guard_start)
+            self.assertIn("exit 1", runbook[guard_start:guard_end])
+            marker_offsets.append(match_position)
+            offset = guard_end + 2
+        self.assertEqual(len(marker_offsets), 7)
+
+        marker_block = resume.split("Start without `--dir`", 1)[1]
+        marker_block = marker_block.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        with tempfile.TemporaryDirectory(prefix="native-mcp-runbook-guard-") as temporary:
+            root = pathlib.Path(temporary)
+            call_log = root / "lab-calls"
+            lab = root / "lab"
+            lab.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$*\" >> \"$LAB_CALL_LOG\"\n"
+                "case \"$*\" in\n"
+                "  *'exec --'*) exit 1 ;;\n"
+                "  *update*) printf '%s\\n' UPDATE_RAN >> \"$LAB_CALL_LOG\" ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            lab.chmod(0o700)
+            environment = os.environ.copy()
+            environment.update({
+                "LAB_CALL_LOG": str(call_log),
+                "PROFILE": "native-mcp-accept",
+                "CANDIDATE_SHA": "c" * 40,
+                "WORKSPACE_MARKER_VALUE": "workspace-marker-test-nonce",
+            })
+            result = subprocess.run(
+                ["bash", "-c", marker_block],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "The guest workspace does not match the saved host path; stopping before update.",
+                result.stderr,
+            )
+            calls = call_log.read_text(encoding="utf-8")
+            self.assertIn("exec --", calls)
+            self.assertNotIn("UPDATE_RAN", calls)
 
     def test_owner_runbook_mcp_probe_accepts_sdk_response_field_order(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
