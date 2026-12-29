@@ -329,3 +329,25 @@ existing tickets: plans may span multiple tickets, and tickets may belong to
 multiple plans. This hierarchy is the default planning strategy, not the only
 strategy the future architecture must support. Markdown remains suitable for
 documentation today. **This is future intent, not an implemented feature.**
+
+## Phase 1 consolidation delivery sequence
+
+Consolidation is delivered through sequential child PRs
+against refactor/vm-consolidation, based on feat/vm-approach-3.
+
+1. Development workflow, performance and baseline
+2. Legacy implementation removal
+3. Shared architecture and code consolidation
+4. Lifecycle UX and upgrade orchestration
+5. Testing, CI and automated acceptance
+6. Ticket store and project planning reconciliation
+7. Documentation and developer experience
+8. Final Phase 1 qualification
+
+Each child follows Sol -> Luna -> Sol planning, implementation
+and independent review, with applicable local validation,
+hosted CI and owner acceptance.
+
+Preserve existing security boundaries and qualified functionality.
+Prefer supported upstream mechanisms, reduced complexity and
+measurable improvements over additional custom infrastructure.
