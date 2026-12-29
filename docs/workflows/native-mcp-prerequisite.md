@@ -156,11 +156,13 @@ available locally for the migration check:
 ```sh
 cd /path/to/little-mester
 CANDIDATE_SHA='<exact 40-character SHA from the review handoff>'
+IMPLEMENTATION_SHA=5759548b45c01c93d54cddebed079e77416c3294
 BASELINE_SHA=904895b0653021d3dff747416dd1b25a193e60b9
 PROFILE=native-mcp-accept
 test "$(git rev-parse --verify 'HEAD^{commit}')" = "$CANDIDATE_SHA"
 test -z "$(git status --porcelain)"
 git cat-file -e "${BASELINE_SHA}^{commit}"
+git cat-file -e "${IMPLEMENTATION_SHA}^{commit}"
 ./lab vm profiles list
 ```
 
@@ -198,19 +200,30 @@ workspace, and start it:
 **Guest action through the host CLI:** open `./lab vm --profile "$PROFILE" tui`.
 Confirm OpenCode is usable and the first-party MCP server is absent; no
 settings file means disabled and has no store assignment. Exit the TUI and
-stop the profile. Then exercise the explicit disabled/no-store setting too:
+stop the profile. Do not issue an MCP settings command against this baseline:
+it predates the supported MCP profile-control operation.
 
 ```sh
 ./lab vm --profile "$PROFILE" down
+```
+
+### 3. Upgrade to the MCP-capable runtime and assign a disposable store
+
+First move the stopped profile to the MCP-capable implementation commit. Then
+exercise the explicit disabled/no-store setting through the supported owner
+boundary:
+
+```sh
+./lab vm --profile "$PROFILE" --sha "$IMPLEMENTATION_SHA" update
+./lab vm profiles show "$PROFILE"
 ./lab vm profile mcp disable "$PROFILE"
 ./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" tui
 ```
 
-Again confirm OpenCode is usable and no first-party MCP server starts. Exit
-the TUI and leave the profile running for the next guest action.
-
-### 3. Assign a disposable store and update to the reviewed SHA
+Confirm the shown immutable runtime SHA is `IMPLEMENTATION_SHA`. In the TUI,
+confirm OpenCode is usable and the first-party MCP server does not start. Exit
+the TUI and stop the profile.
 
 Choose a unique store path inside this new profile's guest home. It is not a
 host path and must not resolve through a symlink:
@@ -223,27 +236,24 @@ TICKET_STORE="/home/mester/lm-native-mcp-acceptance-${PROFILE}"
 the disposable profile is running:
 
 ```sh
+./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/mkdir -m 0700 "$TICKET_STORE"
 ```
 
-Stop the profile, enable MCP through the stopped-profile owner boundary, then
-install/update the profile runtime to the exact reviewed candidate SHA:
+Stop the profile and enable MCP through the stopped-profile owner boundary.
+Keep the profile on `IMPLEMENTATION_SHA` for the initial enabled-server and
+ticket-data checks; the final reviewed-SHA update happens after disposable
+ticket data exists.
 
 ```sh
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
-./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
 ./lab vm profiles show "$PROFILE"
 ```
 
-Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`. This
-baseline-to-candidate update is the settings-preservation check: the MCP
-assignment was recorded before the update. The runtime update is supported
-only while the profile is stopped.
-
 ### 4. Exercise native MCP, store isolation, and fail-closed behavior
 
-Before starting the candidate runtime, place this harmless project config in
+Before starting the MCP-capable runtime, place this harmless project config in
 the private workspace:
 
 ```sh
@@ -263,7 +273,8 @@ JSON
 test ! -e "$WORKSPACE/.native-mcp-project-config-ran"
 ```
 
-Start the candidate runtime and open a real OpenCode session:
+Start the runtime pinned to `IMPLEMENTATION_SHA` and open a real OpenCode
+session:
 
 ```sh
 ./lab vm --profile "$PROFILE" up
@@ -329,23 +340,27 @@ test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
 ./lab vm --profile "$PROFILE" tui
 ```
 
-### 5. Verify persistence and retain evidence
+### 5. Update to the reviewed SHA and retain evidence
 
-With the valid assignment restored, stop the profile and run the supported
-runtime update once more to the exact same candidate SHA. This exercises the
-stopped-profile update transaction after ticket data exists; it is a same-SHA
-reapply, not evidence of an update to a different runtime revision. Start the
-profile and verify the runtime pin, MCP settings, workspace assignment, and
-disposable ticket remain intact. Confirm only the assigned guest store changed
-and the private workspace contains no unapproved outputs.
+With the valid assignment restored and the disposable ticket created, stop the
+profile and update it from `IMPLEMENTATION_SHA` to the exact reviewed
+`CANDIDATE_SHA`. This distinct-SHA update checks that the MCP assignment and
+ticket data survive the profile update. Start the profile and verify the
+runtime pin, MCP connection, workspace assignment, and disposable ticket remain
+intact. Confirm only the assigned guest store changed and the private workspace
+contains no unapproved outputs.
 
 ```sh
 # Exit the valid-store TUI first.
 ./lab vm --profile "$PROFILE" down
 ./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
+./lab vm profiles show "$PROFILE"
 ./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" tui
 ```
+
+Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, then read
+the disposable ticket again through the connected MCP server.
 
 Run the native profile lifecycle acceptance command from an interactive host
 terminal:
