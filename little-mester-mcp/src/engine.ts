@@ -206,11 +206,11 @@ function releaseLock(ticketDir: string): void {
 }
 
 /** Run `fn` inside the write lock, always releasing it afterwards. */
-function withLock<T>(ticketDir: string, fn: () => T): T {
+function withLock<T>(ticketDir: string, indexPath: string, fn: () => T): T {
     acquireLock(ticketDir);
     try {
-        const pending = decodeTransaction(ticketDir);
-        if (pending) applyTransaction(ticketDir, pending);
+        const pending = decodeTransaction(ticketDir, indexPath);
+        if (pending) applyTransaction(ticketDir, indexPath, pending);
         return fn();
     } finally {
         releaseLock(ticketDir);
@@ -290,7 +290,19 @@ interface TransactionWrite {
 
 interface EngineTransaction {
     schema_version: 1;
+    index_target?: string;
     writes: TransactionWrite[];
+}
+
+function transactionIndexTarget(ticketDir: string, indexPath: string): string {
+    const absoluteTicketDir = path.resolve(ticketDir);
+    const absoluteIndexPath = path.resolve(indexPath);
+    const relative = path.relative(absoluteTicketDir, absoluteIndexPath);
+    if (relative !== '' && relative !== '..'
+            && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        return `store:${relative}`;
+    }
+    return `external:${absoluteIndexPath}`;
 }
 
 function syncDirectory(ticketDir: string): void {
@@ -302,7 +314,7 @@ function transactionFilePath(ticketDir: string): string {
     return path.join(ticketDir, TRANSACTION_FILENAME);
 }
 
-function decodeTransaction(ticketDir: string): EngineTransaction | undefined {
+function decodeTransaction(ticketDir: string, indexPath: string): EngineTransaction | undefined {
     const raw = readRegularFileIfExists(transactionFilePath(ticketDir), MAX_TRANSACTION_BYTES);
     if (raw === undefined) return undefined;
     let value: unknown;
@@ -315,8 +327,14 @@ function decodeTransaction(ticketDir: string): EngineTransaction | undefined {
         throw new Error('Ticket directory has a malformed pending write transaction; preserve it for recovery');
     }
     const transaction = value as Partial<EngineTransaction>;
+    const expectedIndexTarget = transactionIndexTarget(ticketDir, indexPath);
     if (transaction.schema_version !== 1 || !Array.isArray(transaction.writes)
-            || (transaction.writes.length !== 2 && transaction.writes.length !== 3)) {
+            || (transaction.writes.length !== 2 && transaction.writes.length !== 3)
+            || (transaction.index_target !== undefined
+                && (typeof transaction.index_target !== 'string'
+                    || transaction.index_target !== expectedIndexTarget))
+            || (transaction.index_target === undefined
+                && expectedIndexTarget !== 'store:_index.json')) {
         throw new Error('Ticket directory has an unsupported pending write transaction; preserve it for recovery');
     }
     const names = new Set<string>();
@@ -353,24 +371,31 @@ function decodeTransaction(ticketDir: string): EngineTransaction | undefined {
     return transaction as EngineTransaction;
 }
 
-function applyTransaction(ticketDir: string, transaction: EngineTransaction): void {
+function applyTransaction(
+    ticketDir: string,
+    indexPath: string,
+    transaction: EngineTransaction,
+): void {
     for (const write of transaction.writes) {
         const bytes = Buffer.from(write.content, 'base64');
         if (crypto.createHash('sha256').update(bytes).digest('hex') !== write.sha256) {
             throw new Error('Pending ticket-store transaction failed its content digest');
         }
-        atomicWriteFile(path.join(ticketDir, write.name), bytes.toString('utf-8'), 0o666);
+        const destination = write.name === '_index.json'
+            ? indexPath
+            : path.join(ticketDir, write.name);
+        atomicWriteFile(destination, bytes.toString('utf-8'), 0o666);
     }
     syncDirectory(ticketDir);
     fs.unlinkSync(transactionFilePath(ticketDir));
     syncDirectory(ticketDir);
 }
 
-function recoverPendingTransaction(ticketDir: string): void {
-    if (!decodeTransaction(ticketDir)) return;
-    withLock(ticketDir, () => {
-        const pending = decodeTransaction(ticketDir);
-        if (pending) applyTransaction(ticketDir, pending);
+function recoverPendingTransaction(ticketDir: string, indexPath: string): void {
+    if (!decodeTransaction(ticketDir, indexPath)) return;
+    withLock(ticketDir, indexPath, () => {
+        const pending = decodeTransaction(ticketDir, indexPath);
+        if (pending) applyTransaction(ticketDir, indexPath, pending);
     });
 }
 
@@ -381,7 +406,7 @@ function commitTicketMutation(
     operation: Exclude<AuditOperation, 'baseline'>,
     options: { appendAudit?: boolean } = {},
 ): void {
-    if (decodeTransaction(ticketDir)) {
+    if (decodeTransaction(ticketDir, indexPath)) {
         throw new Error('Ticket directory has an unresolved write transaction; retry recovery before writing');
     }
     const currentAudit = readAuditLog(ticketDir);
@@ -412,7 +437,7 @@ function commitTicketMutation(
             content: JSON.stringify({ ...ticket }, null, 2),
         },
         {
-            name: path.basename(indexPath),
+            name: '_index.json',
             content: JSON.stringify(index, null, 2),
         },
     ];
@@ -422,11 +447,9 @@ function commitTicketMutation(
             content: JSON.stringify(nextAudit, null, 2),
         });
     }
-    if (values[1].name !== '_index.json') {
-        throw new Error('Ticket index must use the protected _index.json name');
-    }
     const transaction: EngineTransaction = {
         schema_version: 1,
+        index_target: transactionIndexTarget(ticketDir, indexPath),
         writes: values.map(value => {
             const bytes = Buffer.from(value.content, 'utf-8');
             return {
@@ -447,7 +470,7 @@ function commitTicketMutation(
         serializedTransaction,
         0o600,
     );
-    applyTransaction(ticketDir, transaction);
+    applyTransaction(ticketDir, indexPath, transaction);
 }
 
 function readOpenedRegularFile(fd: number, label: string): string {
@@ -1159,7 +1182,7 @@ export function createTicketEngine({
 }): TicketEngine {
     fs.mkdirSync(ticketDir, { recursive: true });
     fs.mkdirSync(path.dirname(indexPath), { recursive: true });
-    recoverPendingTransaction(ticketDir);
+    recoverPendingTransaction(ticketDir, indexPath);
 
     // Guard against missing/corrupt index → auto-reconstruct from disk.
     // Corruption includes JSON parse failures from an unresolved merge.
@@ -1177,7 +1200,7 @@ export function createTicketEngine({
     }
 
     function writeFromScratch(): void {
-        withLock(ticketDir, () => {
+        withLock(ticketDir, indexPath, () => {
             if (isRegularFile(indexPath) && indexIsUsable()) return;
             const rebuilt = reconstructIndex(ticketDir);
             writeIndex(indexPath, { ...rebuilt });
@@ -1209,7 +1232,7 @@ export function createTicketEngine({
             const acceptanceCriteria = normalizeAcceptanceCriteria(params.acceptance_criteria);
             const tests = normalizeTests(params.tests);
 
-            return withLock(ticketDir, () => {
+            return withLock(ticketDir, indexPath, () => {
                 const now  = new Date().toISOString();
                 const num  = nextNumber();
                 const file = path.join(ticketDir, ticketFileName(num));
@@ -1281,7 +1304,7 @@ export function createTicketEngine({
             const file = path.join(ticketDir, ticketFileName(number));
             if (!isRegularFile(file)) return undefined;
 
-            return withLock(ticketDir, () => {
+            return withLock(ticketDir, indexPath, () => {
                 const raw      = readRegularFile(file);
                 const data:    Ticket              = JSON.parse(raw);
                 validateData(data);
@@ -1373,7 +1396,7 @@ export function createTicketEngine({
 
             const file = path.join(ticketDir, ticketFileName(number));
             try {
-                return withLock(ticketDir, () => {
+                return withLock(ticketDir, indexPath, () => {
                 const raw = readRegularFile(file);
                 const data: Ticket = JSON.parse(raw);
                 validateData(data);
@@ -1524,7 +1547,7 @@ export function createTicketEngine({
             const file = path.join(ticketDir, ticketFileName(number));
             if (!isRegularFile(file)) return undefined;
 
-            return withLock(ticketDir, () => {
+            return withLock(ticketDir, indexPath, () => {
                 const raw     = readRegularFile(file);
                 const data: Ticket = JSON.parse(raw);
                 validateData(data);
@@ -1613,7 +1636,7 @@ export function createTicketEngine({
                 throw new Error('incoming audit log must be a JSON array');
             }
 
-            return withLock(this.ticketDir, () => {
+            return withLock(this.ticketDir, indexPath, () => {
                 const current = readAuditLog(this.ticketDir);
                 const currentStatus = verifyAuditEntries(current);
                 if (!currentStatus.valid) {
@@ -1655,7 +1678,7 @@ export function createTicketEngine({
         },
 
         baseline(): AuditEntry[] {
-            return withLock(this.ticketDir, () => {
+            return withLock(this.ticketDir, indexPath, () => {
                 // Never append to a log we cannot trust.
                 const audit = verifyAuditLog(this.ticketDir);
                 if (!audit.valid) {

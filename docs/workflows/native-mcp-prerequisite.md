@@ -100,8 +100,8 @@ runtime paths, and the MCP child environment is allowlisted.
    trusted working directory, minimal child environment, project-config
    isolation, and absence of `mcpServers` in generated OpenCode config.
 3. MCP settings tests cover disabled/no-store, enabled/valid-store,
-   enabled/missing-store, malformed settings, inaccessible or unsafe store,
-   and refusal of arbitrary per-tool path overrides.
+   enabled/missing-store, malformed settings, read/write/search access and other
+   unsafe-store cases, and refusal of arbitrary per-tool path overrides.
 4. Profile-control tests prove settings are changed only through the owner
    boundary while stopped and survive runtime updates unchanged.
 5. Concurrent mutation tests use disposable stores and overlapping operations.
@@ -163,19 +163,8 @@ test "$(git rev-parse --verify 'HEAD^{commit}')" = "$CANDIDATE_SHA"
 test -z "$(git status --porcelain)"
 git cat-file -e "${BASELINE_SHA}^{commit}"
 git cat-file -e "${IMPLEMENTATION_SHA}^{commit}"
-./lab vm profiles list
-```
-
-Confirm `PROFILE` is absent from the profile list; if it exists, stop and
-choose another unused name rather than reusing or removing it. Then prepare
-the declared host requirements and a private, new workspace outside the
-repository:
-
-```sh
 ./lab vm prepare-dependencies acceptance
 ./lab vm prepare-dependencies profile-update
-WORKSPACE="$(mktemp -d "$HOME/lm-native-mcp-acceptance.XXXXXXXX")"
-test -d "$WORKSPACE" && test ! -L "$WORKSPACE"
 ```
 
 Dependency preparation previews missing packages and asks before installing
@@ -186,6 +175,17 @@ first-use `./lab vm bootstrap` route. If it is already enrolled, update only
 the helper with `./lab vm control update` from this same clean, exact-SHA
 checkout. These are distinct owner-approved host-control operations; do not
 migrate or replace existing trust as part of this acceptance.
+
+Only after enrollment or the helper update, list profiles and confirm that
+`PROFILE` is absent. If it exists, stop and choose another unused name rather
+than reusing or removing it. Then create a private, new workspace outside the
+repository:
+
+```sh
+./lab vm profiles list
+WORKSPACE="$(mktemp -d "$HOME/lm-native-mcp-acceptance.XXXXXXXX")"
+test -d "$WORKSPACE" && test ! -L "$WORKSPACE"
+```
 
 ### 2. Install an isolated profile and check the disabled default
 
@@ -209,20 +209,30 @@ it predates the supported MCP profile-control operation.
 
 ### 3. Upgrade to the MCP-capable runtime and assign a disposable store
 
-First move the stopped profile to the MCP-capable implementation commit. Then
-exercise the explicit disabled/no-store setting through the supported owner
-boundary:
+First move the stopped profile to the MCP-capable implementation commit. Check
+the no-settings default before writing an explicit disabled setting:
 
 ```sh
 ./lab vm --profile "$PROFILE" --sha "$IMPLEMENTATION_SHA" update
 ./lab vm profiles show "$PROFILE"
-./lab vm profile mcp disable "$PROFILE"
 ./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" tui
 ```
 
 Confirm the shown immutable runtime SHA is `IMPLEMENTATION_SHA`. In the TUI,
-confirm OpenCode is usable and the first-party MCP server does not start. Exit
+confirm OpenCode is usable and the first-party MCP server does not start
+without any MCP settings file. Exit the TUI and stop the profile. Then
+exercise the explicit disabled/no-store setting through the supported owner
+boundary:
+
+```sh
+./lab vm --profile "$PROFILE" down
+./lab vm profile mcp disable "$PROFILE"
+./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" tui
+```
+
+Again confirm OpenCode is usable and no first-party MCP server starts. Exit
 the TUI and stop the profile.
 
 Choose a unique store path inside this new profile's guest home. It is not a
@@ -295,23 +305,41 @@ JS
 test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 ```
 
-Exit the TUI, then invoke the trusted launcher once with `NODE_OPTIONS` set on
-the guest command environment:
+Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
+guest command environment. Feed it a bounded initialize/initialized/tools-list
+exchange so the probe must complete a real MCP handshake:
 
 ```sh
-./lab vm --profile "$PROFILE" exec --timeout 10 -- /usr/bin/env \
-  NODE_OPTIONS=--require=/workspace/.native-mcp-node-options-sentinel.cjs \
-  /usr/local/libexec/lm-mcp-server
+set -o pipefail
+MCP_PROBE_OUTPUT="$(
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"native-mcp-sentinel","version":"1.0.0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    | ./lab vm --profile "$PROFILE" exec --timeout 10 -- /usr/bin/env \
+      NODE_OPTIONS=--require=/workspace/.native-mcp-node-options-sentinel.cjs \
+      /usr/local/libexec/lm-mcp-server
+)" || {
+  echo "The trusted MCP launcher did not complete its bounded protocol probe." >&2
+  exit 1
+}
+case "$MCP_PROBE_OUTPUT" in
+  *'"id":2'*'"tools":'*) ;;
+  *)
+    echo "The trusted MCP launcher did not answer tools/list." >&2
+    exit 1
+    ;;
+esac
+test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 ```
 
-Confirm the environment marker does not appear, the bounded command has ended,
-and the launcher remains under its trusted installed path. The one-shot may
-end at its timeout because it is not receiving an MCP protocol client; record
-that separately from the marker and path assertions. Remove only the preload
-module after recording the result. Reopen the TUI, confirm the `little-mester`
-MCP server connects, then create one uniquely named disposable ticket, read it
-back, and update it through that OpenCode session. Inspect the MCP tool schemas
-and confirm no tool accepts a store path or `ticket_dir` override. If a
+Confirm the successful `tools/list` response proves the launcher reached the
+MCP server while the environment marker remained absent. The launcher path
+must remain the trusted installed path. Remove only the preload module after
+recording the result. Reopen the TUI, confirm the `little-mester` MCP server
+connects, then create one uniquely named disposable ticket, read it back, and
+update it through that OpenCode session. Inspect the MCP tool schemas and
+confirm no tool accepts a store path or `ticket_dir` override. If a
 model-backed tool invocation requires provider authentication, authenticate
 only inside this disposable profile through the supported owner flow; never
 copy credentials from another profile.
@@ -370,14 +398,68 @@ terminal:
 ```
 
 Type only the exact profile/SHA phrase printed by the tool. Preserve the
-resulting private report under
-`/run/user/<owner-uid>/little-mester-vm-acceptance/` and record the exact
-candidate SHA, report path, test outcome, and any blocker. Do not put ticket
-contents, credentials, or raw authentication material in shared logs or review
-notes.
-If the report must outlive the host's volatile `/run/user` state, retain an
-owner-approved sanitized copy in the private evidence location; do not weaken
-the evidence tool's path or permission checks.
+resulting private lifecycle report under
+`/run/user/<owner-uid>/little-mester-vm-acceptance/`.
+
+Run the supported local development validation and read-only hosted evidence
+workflow from the same exact-SHA checkout. Use an existing owner-controlled
+secrets file; do not create or copy credentials for this procedure:
+
+```sh
+./lab vm prepare-dependencies development
+./scripts/validate node
+GH_SECRETS_FILE=/absolute/path/to/owner-controlled/secrets.env
+test -f "$GH_SECRETS_FILE"
+./scripts/gh-actions-evidence.py --secrets-file "$GH_SECRETS_FILE" \
+  runs --pr 40 --sha "$CANDIDATE_SHA"
+```
+
+If the exact-SHA run is still active, wait only on that run, then save its
+bounded metadata snapshot in the default owner-private XDG evidence directory:
+
+```sh
+RUN_ID='<run ID returned for the exact candidate SHA>'
+./scripts/gh-actions-evidence.py --secrets-file "$GH_SECRETS_FILE" \
+  wait --run-id "$RUN_ID" --interval 30 --timeout 5400
+./scripts/gh-actions-evidence.py --secrets-file "$GH_SECRETS_FILE" \
+  inspect --run-id "$RUN_ID" --save
+```
+
+Record the exact candidate SHA, lifecycle report path, development-validation
+result, hosted run ID/status, saved evidence path, and every manual MCP outcome
+in a separate owner-private `native-mcp-checks.txt` beside the lifecycle
+report. Do not edit `report.json`. Record only pass/fail/blocked outcomes and
+paths—not ticket contents, credentials, or raw authentication material. If the
+report must outlive the host's volatile `/run/user` state, retain owner-approved
+sanitized copies of both reports in the private evidence location; do not
+weaken the evidence tool's path or permission checks.
+
+After copying the exact `report.json` path printed by `accept`, create the
+manual-results companion file with a restrictive umask and no-overwrite mode.
+Replace each placeholder with the observed outcome; do not pre-mark checks as
+passing:
+
+```sh
+REPORT_PATH='/run/user/<owner-uid>/little-mester-vm-acceptance/<fresh-id>/report.json'
+REPORT_DIR="$(dirname "$REPORT_PATH")"
+MANUAL_REPORT="$REPORT_DIR/native-mcp-checks.txt"
+(umask 077; set -o noclobber; cat > "$MANUAL_REPORT" <<EOF
+candidate_sha=$CANDIDATE_SHA
+baseline_no_settings=<PASS|FAIL|BLOCKED>
+mcp_runtime_no_settings=<PASS|FAIL|BLOCKED>
+explicit_disabled=<PASS|FAIL|BLOCKED>
+project_config_isolation=<PASS|FAIL|BLOCKED>
+node_options_probe_handshake_and_sentinel=<PASS|FAIL|BLOCKED>
+valid_store_ticket_create_read_update=<PASS|FAIL|BLOCKED>
+invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
+distinct_sha_settings_and_ticket_persistence=<PASS|FAIL|BLOCKED>
+development_validation=<PASS|FAIL|BLOCKED>
+hosted_run_id_and_status=<exact run ID and observed status>
+saved_hosted_evidence_path=<owner-private saved evidence path>
+EOF
+)
+test "$(stat -c '%a' "$MANUAL_REPORT")" = 600
+```
 
 ### 6. Clean up only the disposable profile
 

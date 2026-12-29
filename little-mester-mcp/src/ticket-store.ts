@@ -22,7 +22,7 @@ export function resolveAssignedTicketDir(raw: string | undefined): string {
     let resolved: string;
     try {
         resolved = fs.realpathSync(raw);
-        fs.accessSync(raw, fs.constants.R_OK | fs.constants.W_OK);
+        fs.accessSync(raw, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
     } catch {
         throw new Error('assigned ticket store is inaccessible');
     }

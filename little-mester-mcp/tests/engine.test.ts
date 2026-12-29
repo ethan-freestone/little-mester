@@ -627,6 +627,54 @@ describe('TicketEngine', () => {
             expect(ticket.number).toBe(1);
             expect(fresh.validate().synced).toBe(true);
         });
+
+        it('keeps an externally configured _index.json in sync across creates', () => {
+            const externalDir = fs.mkdtempSync('/tmp/ticket-engine-external-index-');
+            privateTmpDir = externalDir;
+            fs.unlinkSync(indexPath);
+            const externalIndexPath = path.join(externalDir, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+
+            expect(externalEngine.create({
+                acceptance_criteria: ['First external-index create succeeds.'],
+                title: 'External index one',
+            }).number).toBe(1);
+            expect(externalEngine.create({
+                acceptance_criteria: ['Second external-index create gets a new number.'],
+                title: 'External index two',
+            }).number).toBe(2);
+
+            const index = JSON.parse(fs.readFileSync(externalIndexPath, 'utf-8'));
+            expect(index.tickets.map((entry: { number: number }) => entry.number)).toEqual([1, 2]);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+            const reopened = createTicketEngine({ ticketDir: tmpDir, indexPath: externalIndexPath });
+            expect(reopened.create({
+                acceptance_criteria: ['A reopened engine keeps the configured index.'],
+                title: 'External index three',
+            }).number).toBe(3);
+        });
+
+        it('keeps a caller-configured custom index basename in sync across creates', () => {
+            fs.unlinkSync(indexPath);
+            const customIndexPath = path.join(tmpDir, 'tickets-index.json');
+            const customEngine = createTicketEngine({ ticketDir: tmpDir, indexPath: customIndexPath });
+
+            expect(customEngine.create({
+                acceptance_criteria: ['First custom-index create succeeds.'],
+                title: 'Custom index one',
+            }).number).toBe(1);
+            expect(customEngine.create({
+                acceptance_criteria: ['Second custom-index create gets a new number.'],
+                title: 'Custom index two',
+            }).number).toBe(2);
+
+            const index = JSON.parse(fs.readFileSync(customIndexPath, 'utf-8'));
+            expect(index.tickets.map((entry: { number: number }) => entry.number)).toEqual([1, 2]);
+            expect(fs.existsSync(path.join(tmpDir, '_index.json'))).toBe(false);
+        });
     });
 
     describe('archived files from validate', () => {

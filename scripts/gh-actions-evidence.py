@@ -349,10 +349,12 @@ def output_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Pat
     path = value.expanduser()
     if not path.is_absolute():
         path = evidence_root / path
-    resolved = path.resolve(strict=False)
-    if not within(resolved, evidence_root):
+    absolute = pathlib.Path(os.path.abspath(path))
+    if not within_lexical(absolute, evidence_root):
         raise EvidenceError("output path is outside the private evidence root")
-    return resolved
+    if ACTIVE_EVIDENCE_ROOT_FD is not None:
+        _evidence_relative_path(absolute)
+    return absolute
 
 
 def resolve_secret_file(explicit: pathlib.Path | None) -> pathlib.Path:

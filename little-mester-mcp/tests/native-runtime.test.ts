@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createTicketEngine } from '../src/engine';
@@ -36,6 +36,40 @@ describe('explicit ticket-store assignment', () => {
         } finally {
             fs.rmSync(path.dirname(store), { recursive: true, force: true });
             fs.rmSync(alias, { force: true });
+        }
+    });
+
+    it('rejects an assigned directory without search permission', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-native-mcp-search-'));
+        const store = path.join(root, 'tickets');
+        fs.mkdirSync(store, { mode: 0o700 });
+        try {
+            const currentUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+            if (currentUid === 0) {
+                const unprivilegedUid = 65534;
+                fs.chmodSync(root, 0o755);
+                fs.chownSync(store, unprivilegedUid, unprivilegedUid);
+                fs.chmodSync(store, 0o666);
+                const helper = path.resolve(__dirname, '../dist/ticket-store.js');
+                const source = `const { resolveAssignedTicketDir } = require(${JSON.stringify(helper)});`
+                    + ` try { resolveAssignedTicketDir(process.argv[1]); process.exitCode = 2; }`
+                    + ` catch (error) { process.exitCode = error.message ===`
+                    + ` 'assigned ticket store is inaccessible' ? 0 : 1; }`;
+                const child = spawnSync(process.execPath, ['-e', source, store], {
+                    uid: unprivilegedUid,
+                    gid: unprivilegedUid,
+                    encoding: 'utf8',
+                    env: { PATH: '/usr/bin:/bin' },
+                });
+                expect(child.status).toBe(0);
+                expect(child.stderr).toBe('');
+            } else {
+                fs.chmodSync(store, 0o600);
+                expect(() => resolveAssignedTicketDir(store))
+                    .toThrow('assigned ticket store is inaccessible');
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
         }
     });
 

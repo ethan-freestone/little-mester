@@ -259,7 +259,16 @@ class NativeMcpSettingsTests(unittest.TestCase):
     def test_owner_runbook_updates_before_mcp_settings_and_after_ticket_data(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")
-        _, baseline = runbook.split("### 2. Install an isolated profile", 1)
+        _, setup = runbook.split("### 1. Pin the source and prepare the host", 1)
+        setup, baseline = setup.split("### 2. Install an isolated profile", 1)
+        self.assertLess(
+            setup.index("use the documented\nfirst-use `./lab vm bootstrap` route"),
+            setup.index("./lab vm profiles list"),
+        )
+        self.assertLess(
+            setup.index("update only\nthe helper with `./lab vm control update`"),
+            setup.index("./lab vm profiles list"),
+        )
         baseline, transition = baseline.split(
             "### 3. Upgrade to the MCP-capable runtime", 1)
         transition, exercise = transition.split(
@@ -270,14 +279,21 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertNotIn("profile mcp", baseline)
         implementation_update = transition.index(
             '--sha "$IMPLEMENTATION_SHA" update')
-        self.assertLess(implementation_update, transition.index("profile mcp disable"))
+        no_settings_check = transition.index("without any MCP settings file")
+        disabled_setting = transition.index("profile mcp disable")
+        self.assertLess(implementation_update, no_settings_check)
+        self.assertLess(no_settings_check, disabled_setting)
         self.assertLess(implementation_update, transition.index("profile mcp enable"))
         self.assertNotIn('--sha "$CANDIDATE_SHA" update', transition)
         self.assertIn("create one uniquely named disposable ticket", exercise)
+        self.assertIn('"method":"tools/list"', exercise)
         self.assertLess(
             persistence.index("disposable ticket created"),
             persistence.index('--sha "$CANDIDATE_SHA" update'),
         )
+        self.assertIn("./lab vm prepare-dependencies development", persistence)
+        self.assertIn("gh-actions-evidence.py", persistence)
+        self.assertIn("native-mcp-checks.txt", persistence)
 
 
 if __name__ == "__main__":
