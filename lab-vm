@@ -1,0 +1,224 @@
+#!/usr/bin/bash -p
+# Enter one clean, privileged-mode Bash before processing arguments or loading
+# repository code. -p ignores BASH_ENV and imported functions in the first shell.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+terminal_env=()
+desktop_forward=()
+for desktop_name in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY XAUTHORITY WAYLAND_DISPLAY; do
+  if [[ -v "$desktop_name" ]]; then
+    desktop_forward+=("$desktop_name=${!desktop_name}")
+  fi
+done
+desktop_uid="$(/usr/bin/id -u)"
+desktop_runtime="/run/user/$desktop_uid"
+
+if [[ ( ( "${1-}" == parent && ( "${2-}" == ssh || "${2-}" == auth || "${2-}" == tui || "${2-}" == accept ) ) \
+       || ( "${1-}" == system && ( "${2-}" == ssh || "${2-}" == auth || "${2-}" == tui ) ) ) \
+   && "${TERM-}" =~ ^[A-Za-z0-9_.+-]{1,64}$ ]] \
+   && /usr/bin/infocmp -1 "$TERM" 2>/dev/null \
+     | /usr/bin/grep -Eq '^[[:space:]]*clear='; then
+  terminal_env+=("TERM=$TERM" "LM_VM_TERM_VALIDATED=1")
+fi
+
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C LC_ALL=C \
+  "${terminal_env[@]}" "${desktop_forward[@]}" \
+  /usr/bin/bash -p /dev/fd/3 "${BASH_SOURCE[0]}" "$@" 3<<'WORKER'
+exec 3<&-
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+# The outer entrypoint forwards only these named variables through env -i.
+# Rebuild the allowlist after this worker verifies the protected install root.
+desktop_env=()
+script_path=$1
+shift
+
+# This command is documented for owner use from a protected root-owned install;
+# never invoke lab-vm through sudo or execute its helper from a mutable checkout.
+script_dir=${script_path%/*}
+if [[ "$script_dir" == "$script_path" ]]; then
+  script_dir=.
+fi
+
+# Establish the policy module's trust path in the privileged-mode shell before
+# asking Python to load it. The module performs the complete installation and
+# executable checks; this small fixed gate only protects that first execution.
+trusted_policy_file() {
+  local path=$1 rest component current=/ owner mode
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  [[ "$path" != *$'\n'* && "/$path/" != *"/../"* ]] || return 1
+  rest=${path#/}
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      component=${rest%%/*}
+      rest=${rest#*/}
+    else
+      component=$rest
+      rest=
+    fi
+    [[ -n "$component" && "$component" != . ]] || continue
+    [[ "$component" != .. ]] || return 1
+    current="${current%/}/$component"
+    [[ ! -L "$current" ]] || return 1
+    if [[ -n "$rest" ]]; then
+      [[ -d "$current" ]] || return 1
+    else
+      [[ -f "$current" ]] || return 1
+    fi
+    read -r owner mode < <(/usr/bin/stat -c '%u %a' -- "$current") || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 0022) == 0 )) || return 1
+  done
+}
+
+policy_path="$script_dir/lib/vm/executable-policy.py"
+if ! trusted_policy_file "$policy_path"; then
+  printf 'REFUSED: host installation policy path is not trusted before execution\n' >&2
+  exit 1
+fi
+root="$(/usr/bin/python3 -I "$policy_path" \
+  validate-host-installation "$script_path")"
+
+export VM_HOST_SCRIPT_ROOT="$root"
+source "$root/lib/vm/desktop-session-env.sh"
+vm_collect_desktop_env "$UID" "/run/user/$UID"
+command="${1:-}"
+[[ -n "$command" ]] || {
+  printf 'Usage: lab-vm preflight [--workspace-services-only] [--workspace PATH] | smoke --workspace PATH --model openai/<model-id> | system up|down|status|ssh|auth|tui | parent up [--capacity-gib N] [--expected-disk-device N --expected-disk-inode N] | parent status [--json] | parent inspect | parent retire | parent factory-reset | parent canary-create|canary-check|canary-remove|network-check|tui-state|history-probe|protection-prepare|protection-check|protection-cleanup|auth-check | parent ssh | parent auth | parent tui [--continue] | parent stop | parent accept --milestone M2 --repo PATH --model openai/<model-id> | parent recover [--dry-run|--execute] [--json] | parent reconcile [--dry-run|--execute] [--json]\n' >&2
+  exit 2
+}
+shift
+case "$command" in
+  preflight)
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C LC_ALL=C \
+      VM_HOST_SCRIPT_ROOT="$root" \
+      /usr/bin/bash -p -c '
+        set -euo pipefail
+        VM_HOST_SCRIPT_ROOT=$1
+        export VM_HOST_SCRIPT_ROOT
+        shift
+        source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+        source "$VM_HOST_SCRIPT_ROOT/lib/vm/cloud-init.sh"
+        vm_host_preflight "$@"
+      ' _ "$root" "$@"
+    ;;
+  smoke)
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C LC_ALL=C "${desktop_env[@]}" \
+      /usr/bin/timeout --signal=TERM --kill-after=15 8400 \
+      /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C LC_ALL=C "${desktop_env[@]}" \
+      VM_HOST_SCRIPT_ROOT="$root" \
+      /usr/bin/bash -p -c '
+        set -euo pipefail
+        VM_HOST_SCRIPT_ROOT=$1
+        export VM_HOST_SCRIPT_ROOT
+        shift
+        source "$VM_HOST_SCRIPT_ROOT/lib/vm/host-launcher.sh"
+        source "$VM_HOST_SCRIPT_ROOT/lib/vm/cloud-init.sh"
+        vm_host_smoke "$@"
+      ' _ "$root" "$@"
+    ;;
+  system)
+    operation="${1:-}"
+    [[ "$operation" =~ ^(up|down|status|ssh|auth|tui)$ && $# -eq 1 ]] || {
+      printf 'REFUSED: system accepts exactly one fixed operation: up, down, status, ssh, auth, tui\n' >&2
+      exit 2
+    }
+    if [[ "$operation" =~ ^(ssh|auth|tui)$ ]]; then
+      [[ "${LM_VM_TERM_VALIDATED-}" == 1 ]] || {
+        printf 'REFUSED: system interactive operation requires a validated terminal\n' >&2
+        exit 2
+      }
+    fi
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/nonexistent LANG=C LC_ALL=C \
+      "TERM=${TERM-}" "LM_VM_TERM_VALIDATED=${LM_VM_TERM_VALIDATED-}" "${desktop_env[@]}" \
+      /usr/bin/python3 -I "$root/lib/vm/system-vm.py" owner "$operation"
+    ;;
+  parent)
+    subcommand="${1:-}"
+    [[ -n "$subcommand" ]] || { printf 'REFUSED: parent requires a subcommand\n' >&2; exit 2; }
+    shift
+    case "$subcommand" in
+      up)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-launcher.py" "$@"
+        ;;
+      status)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" status "$@"
+        ;;
+      inspect)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" inspect "$@"
+        ;;
+      retire)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" retire "$@"
+        ;;
+      factory-reset)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" factory-reset "$@"
+        ;;
+      canary-create|canary-check|canary-remove|network-check|tui-state|history-probe|models-check|term-check|telemetry-check|protection-prepare|protection-check|protection-cleanup|auth-check)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" "$subcommand" "$@"
+        ;;
+      recover)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" recover "$@"
+        ;;
+      reconcile)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" reconcile "$@"
+        ;;
+      stop)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" stop "$@"
+        ;;
+      accept)
+        milestone="${1:-}"
+        [[ "$milestone" == --milestone ]] || { printf 'REFUSED: parent accept requires --milestone M2\n' >&2; exit 2; }
+        shift
+        [[ "${1:-}" == M2 ]] || { printf 'REFUSED: only M2 owner acceptance is supported\n' >&2; exit 2; }
+        shift
+        [[ "${1:-}" == --repo ]] || { printf 'REFUSED: parent accept requires --repo PATH\n' >&2; exit 2; }
+        shift
+        repo_path="${1:-}"
+        [[ -n "$repo_path" ]] || { printf 'REFUSED: parent accept requires a source repository path\n' >&2; exit 2; }
+        shift
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          "TERM=${TERM-}" "LM_VM_TERM_VALIDATED=${LM_VM_TERM_VALIDATED-}" "${desktop_env[@]}" \
+          /usr/bin/python3 -I "$root/tools/vm-owner-acceptance" --parent-accept \
+          --milestone M2 --sha "${root##*/}" --repo "$repo_path" "$@"
+        ;;
+      ssh)
+        [[ "${LM_VM_TERM_VALIDATED-}" == 1
+           && "${TERM-}" =~ ^[A-Za-z0-9_.+-]{1,64}$ ]] || {
+          printf 'REFUSED: interactive parent SSH requires a host-supported TERM with clear capability\n' >&2
+          exit 2
+        }
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C "TERM=$TERM" \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" ssh "$@"
+        ;;
+      auth)
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C \
+          "TERM=${TERM:-xterm-256color}" "${desktop_env[@]}" \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" auth "$@"
+        ;;
+      tui)
+        [[ "${LM_VM_TERM_VALIDATED-}" == 1
+           && "${TERM-}" =~ ^[A-Za-z0-9_.+-]{1,64}$ ]] || {
+          printf 'REFUSED: interactive parent TUI requires a host-supported TERM with clear capability\n' >&2
+          exit 2
+        }
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C "TERM=$TERM" \
+          /usr/bin/python3 -I "$root/lib/vm/parent-state.py" tui "$@"
+        ;;
+      *) printf 'REFUSED: unsupported parent command: %s\n' "$subcommand" >&2; exit 2 ;;
+    esac
+    ;;
+  *) printf 'REFUSED: unsupported command: %s\n' "$command" >&2; exit 2 ;;
+esac
+WORKER

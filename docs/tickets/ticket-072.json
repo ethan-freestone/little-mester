@@ -1,0 +1,112 @@
+{
+  "id": 72,
+  "file_path": "/home/mester/.local/share/opencode/worktree/9cac63/vm-profiles-clean-base/docs/tickets/ticket-072.json",
+  "number": 72,
+  "area": "infra",
+  "type": "spike",
+  "status": "active",
+  "title": "Define lifecycle policy for host and runtime dependencies",
+  "objective": "Define a cross-cutting compatibility and lifecycle strategy so ordinary supported host upgrades do not routinely break Little Mester, using justified ranges and capability/behavior checks where sound and verified private runtimes only where precise control is necessary.",
+  "created_at": "2026-12-19T22:47:23.589Z",
+  "updated_at": "2026-12-22T03:04:45.947Z",
+  "acceptance_criteria": [
+    {
+      "id": "A1",
+      "text": "Inventory declared host prerequisites and embedded/runtime dependencies, their consumers, current version or capability assumptions, package sources, and failure behavior.",
+      "status": "pending"
+    },
+    {
+      "id": "A2",
+      "text": "Define evidence-based criteria for choosing a supported version range, a capability/behavior contract, or a deliberately precise version requirement; include security review and compatibility qualification expectations.",
+      "status": "pending"
+    },
+    {
+      "id": "A3",
+      "text": "Evaluate whether existing shared isolated-runtime construction, signing, verification, update, and recovery can support dependencies needing precise control without a parallel installer or custom distribution; record a decision and deferred implementation scope.",
+      "status": "pending"
+    },
+    {
+      "id": "A4",
+      "text": "Do not require users to downgrade or freeze host packages; document supported upgrade behavior, clear refusal diagnostics, and owner/host qualification boundaries.",
+      "status": "pending"
+    }
+  ],
+  "tests": {
+    "needed": [
+      "Inventory-review check that every declared host prerequisite has a documented consumer and a justified capability, behavior, or version contract.",
+      "For each approved dependency contract, add focused tests for supported behavior and fail-closed handling of unsupported capabilities/versions; keep physical-host acceptance separate.",
+      "If private runtime delivery is selected, test provenance, isolated execution, transactional publication/update/recovery, and preservation of host packages and dependent persistent state.",
+      "Complete inventory of all declared host and embedded/runtime dependencies and their compatibility assumptions; current work covers only the immediate virtiofsd pair.",
+      "Qualify supported daemon behavior and confinement on actual 1.13.2/1.15.0 hosts; local execution remains unavailable.",
+      "Document a tested decision on broader private-runtime lifecycle support after the dependency inventory; do not create a parallel installer.",
+      "Qualify named-profile native workspace identity across persistent-host reboot/remount and on actual Btrfs; do not equate a disposable guest reboot with host reboot/remount qualification."
+    ],
+    "created": [
+      "docs/DECISIONS.md C.9 and docs/vm-usability-integration.md — immediate virtiofs compatibility decision, host-package preservation policy, shared signed isolated-root reuse and qualification boundaries.",
+      "tests/vm-runtime-root.test.py::RuntimeRootTests and tests/vm-system-workspace.test.py — immediate two-version contract and isolated-probe behavior.",
+      "tools/vm-system-install and lib/vm/profile-control.py — schema-2 protected-asset identities and committed control-journal receipt verification, with coherent schema-1 migration checks.",
+      "tests/vm-profile-control.test.py::SignedBundleTests.test_production_update_authenticates_legacy_receipt_repairs_root_and_preserves_profile — production signed-update flow from a simulated 3582061 installation, including root repair, profile-state preservation, post-update verification, and drift refusal.",
+      "docs/vm-profile-schema-v2.md — records the native workspace identity contract, legacy revalidation, adjacent persisted-identity scope, and hosted-vs-host reboot/remount qualification limit.",
+      "docs/vm-profile-ariadne-runbook.md — preserves owner-reported physical evidence and records the exact public revalidation/resume sequence; no host action or physical acceptance claimed.",
+      "docs/vm-profile-schema-v2.md — documents native workspace identity, owner-only legacy baseline establishment, catalog-wide start gate while legacy peer records remain, adjacent identity scope, and unavailable host/Btrfs qualification.",
+      "tests/profile-control-core.test.py::ProfileMappingTests.test_native_workspace_schema_and_parser_reject_same_malformed_vectors — actual Draft 2020-12 validator plus production-parser parity for zero UUID and newline vectors.",
+      "tests/vm-profile-control.test.py and tests/ci-kvm-system-unit.py — signed shared-control payload inventory includes browser-auth bridge, callback-listener dependency and stage reporter without profile repinning.",
+      "tests/ci-kvm-host-dependencies.test.py::HostAptSetupTests.test_unsafe_opt_identity_and_failed_or_unverified_repair_fail_before_apt — unsafe /opt permission repair refuses on self-hosted runners before chmod or package setup; repair remains limited to the GitHub-hosted disposable KVM runner."
+    ],
+    "cases": [
+      "2026-12-19 decision C.9 accepts only virtiofsd 1.13.2 and 1.15.0 for this correction, explicitly preserves host packages, prefers justified ranges/capability checks elsewhere, and reuses the existing signed shared-root construction/probe/publication/recovery path. This is a bounded immediate decision, not completion of the cross-cutting inventory or runtime lifecycle policy.",
+      "Actual host daemon execution/confinement and physical-host acceptance are still unqualified; retain the deferred scope and do not promote broad policy criteria from source review alone.",
+      "Owner-reported Ariadne virtiofsd 1.15.0/missing-loader symptom motivates the immediate reviewed compatibility pair, but host/package/root state was not independently verified and no physical acceptance is claimed.",
+      "2026-12-20 prior local validation: ./scripts/validate --serial PASS on an earlier uncommitted worktree based on source HEAD 3582061d95434849395acdff9fc1a7b2af05937f (workers=1, 227.629s); this is historical evidence and does not validate the current architecture changes.",
+      "2026-12-20 bounded architecture correction: named profiles now use a dedicated signed shared workspace adapter, and the shared runtime-root API owns daemon-version verification. Schema-2 manifests record protected-asset identities and a committed journal receipt; legacy schema-1 installs must match exactly one coherent committed receipt, stale journal generations are skipped, and journal prior snapshots are not used as provenance. Existing signed update, journal, and root-repair paths are reused; host packages and profile pins/state are not changed. Earlier local `./scripts/validate --serial` passed on the working tree based on source HEAD `67c517cfd5d35b59d559354feb662053e5b8003a` (workers=1, 222.733s).",
+      "2026-12-20 unbootstrap follow-up: Sol Medium review of 973ae066873e16c092886ea5e06b20fcb0e45c9c identified receipt-ID and historical adapter-inventory mismatches. Planning now reuses the installed schema-2 receipt and requires a matching committed journal; where the historical bootstrap inventory predates the adapter, unbootstrap restores only the prior state recoverable from one unambiguous committed update history. The follow-up regressions cover ambiguity and both absent and pre-existing prior files. Final local `./scripts/validate --serial` passed on the worktree based on source HEAD 973ae066873e16c092886ea5e06b20fcb0e45c9c (workers=1, 221.231s). The initial run exposed a stale installed-payload fixture, corrected to model the shared adapter and bytecode boundary before the passing run. This remains local evidence; the full dependency inventory, actual daemon confinement, physical-host acceptance, and final independent review remain pending. No acceptance criteria were promoted.",
+      "2026-12-20 Sol Medium review of follow-up commit df8cdcd4c29a05a8ef183c1a5ec1420888188825 found that historical-bootstrap unbootstrap did not verify current adapter bytes/mode and that state inference did not require connected signed receipt history. The subsequent working-tree fix checks the current adapter against the authenticated signed target, validates every candidate/prior snapshot, and requires receipt-state continuity to the installed manifest receipt. Regression coverage includes adapter drift, malformed/disconnected history, and the absent/pre-existing cases. `./scripts/validate --serial` passed all groups on the worktree based on source HEAD df8cdcd4c29a05a8ef183c1a5ec1420888188825 (workers=1, 222.066s); focused profile-control passed 262 (6 skipped) and installed-payload smoke passed 8. Final independent review remains pending. This is local evidence only; the deferred dependency inventory, real daemon confinement and physical-host acceptance remain unqualified. No criteria were promoted or hosted/host action authorized.",
+      "2026-12-20 Sol Medium review of commit 97158fb631f0061f283fd187ef07cef40124dbcc found repeated-identical-update and forked-history gaps. Follow-up now requires the full set of committed adapter transitions to form a receipt-level trail ending at the current manifest receipt; identical self-transitions remain valid, while incompatible forks, missing links, malformed priors, and adapter drift are refused. Regressions cover the reported identical A→A and absent→A/A→B/A→C histories. `./scripts/validate --serial` passed on the working tree based on source HEAD 97158fb631f0061f283fd187ef07cef40124dbcc (workers=1, 224.072s), with profile-control 262 passed/6 skipped and installed-payload smoke 8 passed. Final independent review remains pending. Local evidence only: broader dependency lifecycle criteria remain deferred, actual daemon confinement and physical-host/Ariadne acceptance are unqualified, and no hosted or host action was taken.",
+      "2026-12-20 Sol Medium exact-commit review of 27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957 found no blocking issues. Review confirms receipt-trail connectivity and terminal receipt binding, while noting untested balanced-cycle, non-final-current-receipt and mode-only-drift fixtures; retained state cannot prove deleted identical-state receipt history or independent chronology. These are evidence limits, not physical qualification. Broader dependency lifecycle criteria remain deferred; daemon confinement and physical-host/Ariadne acceptance remain unqualified.",
+      "Bounded dependency/lifecycle review: workspace device/inode/mount ID was the concrete cross-remount assumption corrected for named profiles. Protected artifact and transaction device/inode identities remain substitution/recovery guards and are not changed without separate schema/journal review.",
+      "GitHub-hosted KVM jobs use ephemeral runners and only reboot their disposable guest; host-reboot/remount recovery requires a persistent external orchestrator. No hosted dispatch or physical/Btrfs qualification was performed.",
+      "Sol Medium approved exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1. This is source review, not host qualification.",
+      "./scripts/validate --serial PASS on exact code commit f2fd388d11a31619df5a3ca7a0d613d15560f9c1 (workers=1, 247.988s). Local/offline results only; no hosted or physical job was dispatched.",
+      "Lifecycle boundary: native named-profile workspace mappings do not persist live device/inode/mount IDs. Legacy peer records are unresolved and globally block named-profile export/start until individually owner-revalidated; fixed-singleton and protected artifact/journal identity formats remain out of scope.",
+      "Qualification remains pending for actual Btrfs and persistent-host reboot/remount. Disposable guest reboot and mocked Btrfs ioctl tests do not satisfy those criteria; no acceptance status was promoted.",
+      "2026-12-21 post-acceptance upgrade intent: after named-profile acceptance under #67, evaluate a newer OpenCode release promptly; do not upgrade or repin during current acceptance. Keep current explicit runtime pins unchanged. Any later upgrade requires upstream release/auth review, refreshed artifact digest, bridge/fixture alignment where protocol changes, credential-free KVM and local-OpenSSH regressions, and owner-approved qualification. This is deferred intent only; no version change or acceptance promotion.",
+      "2026-12-21 runner-prerequisite review finding: /opt group/world-write repair is now gated on GitHub-hosted runner provenance; self-hosted/local runners fail closed without mutation. Existing /opt ancestry policy in production is unchanged. Targeted tests pass; final serial validation remains pending.",
+      "2026-12-21 final candidate validation: ./scripts/validate --serial PASS, workers=1, elapsed=225.211s, source HEAD d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba; runner setup tests and ticket-store checks pass. /opt mutation remains gated to GitHub-hosted disposable runners; no hosted dispatch, self-host mutation, or acceptance promotion.",
+      "2026-12-21 final source re-review found no blocker in the shared stop-route change. Serial validation after recording this review is pending; the /opt repair guard remains limited to disposable GitHub-hosted runners. No owner-run hosted dispatch or self-hosted mutation occurred.",
+      "Supersedes the pending-validation note above: after Sol's final source review, ./scripts/validate --serial passed on 2026-12-21 (workers=1, elapsed=223.361s, source HEAD d4e41a1bc458dbe5b51a2da02de16bc09a0b6bba). Ticket status and acceptance statuses remain unchanged.",
+      "Supersedes the 2026-12-21 adjacent-scope note that named-profile provisioning artifacts and transaction journals still depend on persisted device/inode identities: new profile records use disk geometry and applicable content digests; old shapes remain readable without migration, and live descriptor/path identity checks remain transient. Fixed-singleton and unrelated workspace identity formats are unchanged. Physical host reboot/remount and Btrfs qualification remain pending; no hosted dispatch or acceptance promotion.",
+      "2026-12-21 final candidate validation: ./scripts/validate --serial PASS, workers=1, elapsed=231.754s, source HEAD 95198598af3e854ad8fd62224115f13c53b4522a. This validates the local uncommitted candidate only; no hosted dispatch or physical reboot acceptance is claimed.",
+      "2026-12-21 final candidate validation: ./scripts/validate --serial PASS, workers=1, elapsed=228.301s, source HEAD 95198598af3e854ad8fd62224115f13c53b4522a. This validates the local candidate before this validation note was appended; no hosted dispatch or physical reboot acceptance is claimed.",
+      "2026-12-21 exact-Sol-finding corrective candidate validation: ./scripts/validate --serial PASS, workers=1, elapsed=242.984s, source HEAD 2a1214bf40c30aa1581d8b974115375bb4011dbb plus the uncommitted Sol-review corrections. In-tree ticket-store validation passed with 981 audit entries. No hosted dispatch or physical reboot acceptance is claimed.",
+      "2026-12-21 final post-review correction candidate: ./scripts/validate --serial PASS, workers=1, elapsed=249.669s, source HEAD b3aaa26c0e01021639c39303b28ea781ef8c399d plus uncommitted service-identity and progress-callback fixes. In-run ticket CLI validation passed with 984 audit entries. No hosted dispatch or physical reboot acceptance is claimed.",
+      "OWNER-REPORTED physical host reboot evidence on candidate 0fa3dc4597f12b01cf6dbf5ea10ed43438031b25: a second host reboot at 00:06:28 on 2026-12-22 (timezone unspecified) passed without control update/manual intervention; assigned profiles started, three profiles verified, pins/assignments were preserved, and two workspace hashes matched pre-reboot. Owner-reported only. Host filesystem was not identified; actual-Btrfs qualification remains pending and no criterion is promoted.",
+      "Owner-reported 2026-12-22 on candidate 4886c1a32650f3fe90b50577418e925f5c35ff15: three profiles ran concurrently; two workspace hashes remained unchanged; Profile 2 public accept passed its listed checks. These reports do not establish host reboot/remount or actual-Btrfs behavior. Physical reboot qualification on this exact candidate remains pending; the earlier owner-reported reboot on 0fa3dc4597f12b01cf6dbf5ea10ed43438031b25 remains a separate historical result.",
+      "Reported hosted Run #433 / Actions 50948570432 had three CI failures addressed locally as recorded on #67. It was not a persistent-host reboot/remount run and does not qualify the dependency lifecycle or actual-Btrfs criteria. No hosted rerun or physical host action was performed here.",
+      "2026-12-22 final local validation: ./scripts/validate --serial PASS on the uncommitted worktree based on source HEAD 4886c1a32650f3fe90b50577418e925f5c35ff15 (workers=1, 230.837s); all local groups passed. This is not physical reboot, Btrfs, daemon-confinement or hosted qualification.",
+      "Superseding the earlier local-validation timing note: ./scripts/validate --serial passed after the final correction on 2026-12-22 (workers=1, 226.507s), on the uncommitted worktree based on source HEAD 4886c1a32650f3fe90b50577418e925f5c35ff15. Sol Medium review found no source blockers. This does not qualify persistent-host reboot/remount, actual Btrfs, or hosted behavior; reboot qualification on 4886c1a remains pending."
+    ]
+  },
+  "models_used": [],
+  "comments": [
+    {
+      "timestamp": "2026-12-20T11:39:18.515Z",
+      "author": "cli",
+      "body": "2026-12-20 owner-reported Ariadne follow-up: ordinary shared control update from 27f5a7e32f5e1a6d04e8ceff6e2f5a7edd69d957 repaired the shared virtiofs root and preserved the existing runtime pin 3582061d95434849395acdff9fc1a7b2af05937f and dependent profile state. A subsequent profile start refused because the volatile SHA lock for that pinned runtime was absent; /run reportedly retained other coordination locks and only the update-candidate SHA lock. No host commands were run here and owner-reported physical evidence was not independently verified. Production fix f4d81ab522e314e3c750b5e8557afff92c80d692 lets runtime consumers recreate a missing volatile SHA lock while read-only verification/inventory/prune revalidation do not create one. Test-only commit 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5 received Sol Medium no-blocker review; profile-control suite passed 264 with 6 skips as UID 1000. Actual reboot and daemon confinement remain unqualified, and this bounded fix does not complete the broader dependency inventory/lifecycle-policy criteria. Candidate publication and physical-host resume are still pending; no criteria promoted."
+    },
+    {
+      "timestamp": "2026-12-20T11:44:16.631Z",
+      "author": "cli",
+      "body": "Final local validation (2026-12-20): ./scripts/validate --serial PASS on exact source HEAD 0bc7f09d177cdbb9967cd1a95e845d1c5b2fc3c5 (workers=1, 225.640s); all groups passed, including ticket-store validation. This validates the local lock-lifecycle regression follow-up only, not actual daemon execution/confinement, reboot behavior on Ariadne, or the deferred full dependency inventory and lifecycle-policy criteria. Candidate publication and physical qualification remain pending; no acceptance criteria promoted."
+    },
+    {
+      "timestamp": "2026-12-22T02:56:54.232Z",
+      "author": "cli",
+      "body": "Kept physical host reboot/remount qualification pending for candidate 4886c1a. The owner reports profile acceptance/concurrency results, but those are distinct from host reboot and actual-Btrfs evidence; no acceptance criteria were promoted."
+    },
+    {
+      "timestamp": "2026-12-22T03:04:45.947Z",
+      "author": "cli",
+      "body": "The final local serial suite and Sol source review passed without promoting host lifecycle criteria. Candidate 4886c1a still needs owner physical reboot qualification; no host operation or hosted rerun occurred here."
+    }
+  ]
+}
