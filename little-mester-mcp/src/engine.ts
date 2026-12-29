@@ -311,13 +311,12 @@ function assertPathHasNoParentTraversal(value: string, label: string): void {
     }
 }
 
-function resolvePathWithMissingSuffix(targetPath: string, symlinkDepth = 0): string {
-    if (symlinkDepth > 40) throw new Error('Ticket path contains too many symbolic links');
+function resolvePathWithMissingSuffix(targetPath: string): string {
     let current = path.resolve(targetPath);
     const missing: string[] = [];
     while (true) {
         try {
-            const realCurrent = fs.realpathSync(current);
+            const realCurrent = fs.realpathSync.native(current);
             if (!fs.statSync(realCurrent).isDirectory()) {
                 throw new Error('Ticket path parent is not a directory');
             }
@@ -326,19 +325,16 @@ function resolvePathWithMissingSuffix(targetPath: string, symlinkDepth = 0): str
             const code = (error as NodeJS.ErrnoException).code;
             if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
             try {
-                if (fs.lstatSync(current).isSymbolicLink()) {
-                    const target = fs.readlinkSync(current);
-                    const resolvedTarget = path.isAbsolute(target)
-                        ? target
-                        : path.resolve(path.dirname(current), target);
-                    return resolvePathWithMissingSuffix(
-                        path.resolve(resolvedTarget, ...missing),
-                        symlinkDepth + 1,
-                    );
+                const info = fs.lstatSync(current);
+                if (info.isSymbolicLink()) {
+                    throw new Error('Ticket path contains a dangling symbolic-link component');
                 }
-            } catch (linkError) {
-                const linkCode = (linkError as NodeJS.ErrnoException).code;
-                if (linkCode !== 'ENOENT' && linkCode !== 'ENOTDIR') throw linkError;
+                if (!info.isDirectory()) {
+                    throw new Error('Ticket path parent is not a directory');
+                }
+            } catch (statError) {
+                const statCode = (statError as NodeJS.ErrnoException).code;
+                if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') throw statError;
             }
             const parent = path.dirname(current);
             if (parent === current) throw error;
@@ -359,6 +355,14 @@ function assertIndexPathDoesNotCollide(ticketDir: string, indexPath: string): vo
     const realIndexPath = path.resolve(realIndexParent, path.basename(indexPath));
     if (realIndexPath === realStorePath) {
         throw new Error('Ticket index path must be a file, not the ticket-store directory');
+    }
+    const storeRelativeToIndex = path.relative(realIndexPath, realStorePath);
+    const indexIsStoreAncestor = storeRelativeToIndex === ''
+        || (storeRelativeToIndex !== '..'
+            && !storeRelativeToIndex.startsWith(`..${path.sep}`)
+            && !path.isAbsolute(storeRelativeToIndex));
+    if (indexIsStoreAncestor) {
+        throw new Error('Ticket index path cannot be an ancestor of the ticket store');
     }
     const parentRelativeToStore = path.relative(realStorePath, realIndexParent);
     const parentIsInsideStore = parentRelativeToStore === ''
@@ -1250,8 +1254,13 @@ export function createTicketEngine({
 }): TicketEngine {
     assertPathHasNoParentTraversal(requestedTicketDir, 'Ticket directory path');
     assertPathHasNoParentTraversal(requestedIndexPath, 'Ticket index path');
-    const ticketDir = path.resolve(requestedTicketDir);
-    const indexPath = path.resolve(requestedIndexPath);
+    const requestedTicketPath = path.resolve(requestedTicketDir);
+    const requestedIndexPathAbsolute = path.resolve(requestedIndexPath);
+    const ticketDir = resolvePathWithMissingSuffix(requestedTicketPath);
+    const indexPath = path.resolve(
+        resolvePathWithMissingSuffix(path.dirname(requestedIndexPathAbsolute)),
+        path.basename(requestedIndexPathAbsolute),
+    );
     assertIndexPathDoesNotCollide(ticketDir, indexPath);
     isRegularFile(indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });

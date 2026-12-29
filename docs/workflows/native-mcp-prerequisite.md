@@ -259,6 +259,13 @@ ticket data exists.
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
 ./lab vm profiles show "$PROFILE"
+./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The protected guest MCP setting does not match TICKET_STORE." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" down
 ```
 
 ### 4. Exercise native MCP, store isolation, and fail-closed behavior
@@ -307,15 +314,25 @@ test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 
 Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
 guest command environment. Feed it a bounded initialize/initialized/tools-list
-exchange so the probe must complete a real MCP handshake:
+exchange, a `tools/call` containing an unsupported `ticket_dir` override, and
+a search for the unique probe title. The probe must complete a real MCP
+handshake, receive an MCP error for the override call, and find zero matching
+tickets afterward:
+
+```sh
+PROBE_SHA="$IMPLEMENTATION_SHA"
+```
 
 ```sh
 set -o pipefail
+PROBE_TITLE="native-mcp-ticket-dir-override-${PROFILE}-${PROBE_SHA}"
 MCP_PROBE_OUTPUT="$(
   printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"native-mcp-sentinel","version":"1.0.0"}}}' \
     '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mester_tickets_create","arguments":{"title":"'"$PROBE_TITLE"'","acceptance_criteria":["The unsupported store override must be rejected."],"ticket_dir":"/workspace"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mester_tickets_search","arguments":{"keyword":"'"$PROBE_TITLE"'"}}}' \
     | ./lab vm --profile "$PROFILE" exec --timeout 10 -- /usr/bin/env \
       NODE_OPTIONS=--require=/workspace/.native-mcp-node-options-sentinel.cjs \
       /usr/local/libexec/lm-mcp-server
@@ -341,7 +358,7 @@ for line in sys.argv[1].splitlines():
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         raise SystemExit("The trusted MCP launcher returned a malformed protocol response.")
     response_id = message.get("id")
-    if response_id in (1, 2):
+    if response_id in (1, 2, 3, 4):
         responses[response_id] = message
 
 initialize_response = responses.get(1, {})
@@ -365,14 +382,38 @@ required_tools = {
 }
 if "error" in tools_response or not required_tools.issubset(tool_names):
     raise SystemExit("The trusted MCP launcher did not return the required ticket tools.")
+override_response = responses.get(3, {})
+override_result = override_response.get("result")
+override_error = override_response.get("error")
+has_protocol_error = (
+    isinstance(override_error, dict) and type(override_error.get("code")) is int)
+if (not has_protocol_error
+        and (not isinstance(override_result, dict) or override_result.get("isError") is not True)):
+    raise SystemExit("The MCP server did not reject the ticket_dir override request.")
+search_response = responses.get(4, {})
+search_result = search_response.get("result")
+search_content = search_result.get("structuredContent") if isinstance(search_result, dict) else None
+if ("error" in search_response or not isinstance(search_content, dict)
+        or type(search_content.get("count")) is not int or search_content.get("count") != 0
+        or search_content.get("tickets") != []):
+    raise SystemExit("The rejected ticket_dir override unexpectedly wrote a ticket.")
 PY
 test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
+WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -maxdepth 1 \
+  \( -name 'ticket-*.json' -o -name '_index.json' -o -name '_audit.json' \
+    -o -name '.engine.lock' -o -name '.engine.transaction' \) -print -quit)"
+test -z "$WORKSPACE_STORE_ENTRY" || {
+  echo "The MCP override probe wrote ticket-store data into the host workspace." >&2
+  exit 1
+}
 ```
 
 Confirm the successful `initialize` and `tools/list` responses prove the
 launcher reached the MCP server while the environment marker remained absent.
-The launcher path must remain the trusted installed path. Remove only the
-preload module after recording the result. Reopen the TUI, confirm the
+The MCP response and zero-result search prove the installed server itself
+rejected the override without writing. The launcher path must remain the
+trusted installed path. Remove only the preload module after recording the
+result. Reopen the TUI, confirm the
 `little-mester` MCP server connects, then create one uniquely named disposable
 ticket, read it back, and update it through that OpenCode session. Inspect the
 MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
@@ -401,6 +442,11 @@ test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
 ./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The implementation-SHA protected guest MCP setting was not restored." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -416,35 +462,58 @@ contains no unapproved outputs.
 
 ```sh
 # Exit the valid-store TUI first.
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The implementation-SHA protected guest MCP setting is incorrect." >&2
+  exit 1
+}
+WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
+WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
+test ! -e "$WORKSPACE_MARKER"
+(umask 077; set -o noclobber; printf '%s\n' "$WORKSPACE_MARKER_VALUE" > "$WORKSPACE_MARKER")
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" down
 ./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
 ./lab vm profiles show "$PROFILE"
 ./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The candidate-SHA protected guest MCP setting differs from TICKET_STORE." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" tui
 ```
 
-Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, then read
-the implementation-SHA disposable ticket again through the connected MCP
-server. Record this as candidate-SHA profile-update/settings/workspace/ticket
-persistence evidence, separately from the implementation-SHA checks.
+Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, confirm the
+protected guest settings helper returned exactly `TICKET_STORE`, and confirm
+the guest-visible workspace marker still has the exact host-created value.
+Then read the implementation-SHA disposable ticket again through the connected
+MCP server. Record profile update, settings, workspace marker, and ticket
+persistence as candidate-SHA evidence, separately from implementation-SHA
+checks.
 
 Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
 re-create the same project-config sentinel, restart the TUI, and confirm its
 marker is absent; then remove only that sentinel config. Re-create the same
 `NODE_OPTIONS` preload sentinel. Exit the TUI before invoking the trusted
 launcher, then run the exact bounded JSON-RPC probe from Step 4 against the
-candidate-installed launcher. Require successful
-`initialize` and `tools/list` responses containing the four required ticket
-tools, and confirm the preload marker remains absent. Remove only the preload
-module after recording the candidate-SHA outcome.
+candidate-installed launcher after setting `PROBE_SHA="$CANDIDATE_SHA"`.
+Require successful `initialize` and `tools/list` responses containing the four
+required ticket tools, an actual MCP error response to the `tools/call` with
+`ticket_dir`, and a successful subsequent search with zero results. Also
+confirm the preload marker remains absent. This proves server-side rejection
+on the exact candidate SHA; a TUI/model refusal does not count. Remove only the
+preload module after recording the candidate-SHA outcome.
 
 Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
-a second uniquely named disposable ticket, read it back, and update it. Then
-invoke `mester_tickets_create` once with the same required ticket fields and
-an extra `ticket_dir` argument pointing to `/workspace`. Require input/schema
-rejection, verify `mester_tickets_search` finds no ticket with that unique
-probe title, and confirm the private host workspace is still empty. This
-override probe must not create a ticket in either location.
+a second uniquely named disposable ticket, read it back, and update it. Keep
+this real TUI create/read/update evidence separate from the preceding
+server-side JSON-RPC override probe.
 
 Test fail-closed behavior on the candidate SHA using a distinct nonexistent
 assignment:
@@ -456,14 +525,22 @@ INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"
 ./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" tui
 # Confirm the first-party MCP server fails closed and no fallback store appears.
-# Exit the TUI, then confirm the private host workspace is still empty.
-test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
+# Exit the TUI, then confirm no output exists beyond the deliberate marker.
+test -f "$WORKSPACE_MARKER"
+UNEXPECTED_WORKSPACE_ENTRY="$(find "$WORKSPACE" -mindepth 1 \
+  ! -path "$WORKSPACE_MARKER" -print -quit)"
+test -z "$UNEXPECTED_WORKSPACE_ENTRY" || {
   echo "Unexpected workspace output; stop and preserve the profile for review." >&2
   exit 1
 }
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
 ./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The candidate-SHA protected guest MCP setting was not restored." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -474,22 +551,47 @@ implementation-SHA pass does not count as candidate-SHA evidence.
 While still on the candidate SHA, test explicit disabled/no-store behavior:
 
 ```sh
+# Exit the valid-store TUI first.
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp disable "$PROFILE"
 ./lab vm profiles show "$PROFILE"
 ./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/stat -c '%u:%a' /etc/opencode/little-mester-mcp.json)" = "0:644" || {
+  echo "The disabled guest MCP settings file is not root-owned mode 0644." >&2
+  exit 1
+}
+DISABLED_SETTINGS="$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/cat /etc/opencode/little-mester-mcp.json)" || exit 1
+test "$DISABLED_SETTINGS" = '{"enabled":false,"schema_version":1}' || {
+  echo "The candidate-SHA disabled settings are not the exact no-store form." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" tui
 ```
 
-Confirm OpenCode remains usable, the first-party MCP server does not start, and
-the disabled setting has no store assignment. Exit the TUI and stop the
-profile. Re-enable the valid `TICKET_STORE`, restart the candidate profile,
-and confirm both disposable tickets are still readable:
+Confirm the protected JSON is exactly `{"enabled":false,"schema_version":1}`,
+so it contains no store assignment. Confirm the guest still sees the
+workspace marker, OpenCode remains usable, and the first-party MCP server does
+not start. Exit the TUI and stop the profile. Re-enable the valid
+`TICKET_STORE`, restart the candidate profile, and confirm both disposable
+tickets are still readable:
 
 ```sh
 ./lab vm --profile "$PROFILE" down
 ./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
 ./lab vm --profile "$PROFILE" up
+test "$(./lab vm --profile "$PROFILE" exec -- \
+  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
+  echo "The candidate-SHA protected guest MCP setting was not restored." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
+  'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
+  "$WORKSPACE_MARKER_VALUE"
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -555,13 +657,17 @@ implementation_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
 implementation_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
 implementation_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
 implementation_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
+implementation_sha_protected_settings_enabled_assignment=<PASS|FAIL|BLOCKED>
+implementation_sha_store_path_override_rejected_no_write=<PASS|FAIL|BLOCKED>
 candidate_sha_profile_update_settings_workspace_ticket_persistence=<PASS|FAIL|BLOCKED>
 candidate_sha_project_config_isolation=<PASS|FAIL|BLOCKED>
 candidate_sha_node_options_probe_handshake_sentinel=<PASS|FAIL|BLOCKED>
 candidate_sha_ticket_create_read_update=<PASS|FAIL|BLOCKED>
 candidate_sha_invalid_store_fail_closed=<PASS|FAIL|BLOCKED>
 candidate_sha_disabled_no_store=<PASS|FAIL|BLOCKED>
+candidate_sha_protected_settings_enabled_assignment=<PASS|FAIL|BLOCKED>
 candidate_sha_store_path_override_rejected_no_write=<PASS|FAIL|BLOCKED>
+candidate_sha_workspace_marker_persisted=<PASS|FAIL|BLOCKED>
 development_validation=<PASS|FAIL|BLOCKED>
 hosted_run_id_and_status=<exact run ID and observed status>
 saved_hosted_evidence_path=<owner-private saved evidence path>
@@ -584,11 +690,20 @@ MCP while it is stopped, and remove only this named profile:
 The removal command requires typing `remove $PROFILE`; it permanently removes
 that profile's private VM state (including its disposable guest ticket store),
 units, and service accounts. It retains the host workspace, installed runtime,
-and shared base. List and inspect the exact `$WORKSPACE` path; remove it with
-`rmdir "$WORKSPACE"` only if it is empty after removing the specific sentinel
-files created by this procedure. If anything unexpected remains, preserve it
-for owner inspection—do not use recursive deletion. Keep acceptance reports
+and shared base. Remove only the exact workspace marker created by this
+procedure after confirming its contents, then list and inspect the exact
+`$WORKSPACE` path; remove it with `rmdir "$WORKSPACE"` only if it is empty
+after removing the specific sentinel files created by this procedure. If
+anything unexpected remains, preserve it for owner inspection—do not use
+recursive deletion. Keep acceptance reports
 until the owner explicitly authorizes evidence cleanup. Never prune shared
 runtimes or clean unrelated profiles as part of this procedure.
+
+```sh
+test "$(cat "$WORKSPACE_MARKER")" = "$WORKSPACE_MARKER_VALUE"
+rm -- "$WORKSPACE_MARKER"
+find "$WORKSPACE" -mindepth 1 -maxdepth 2 -print
+rmdir "$WORKSPACE"
+```
 
 No acceptance mutation may target an existing authoritative ticket store.

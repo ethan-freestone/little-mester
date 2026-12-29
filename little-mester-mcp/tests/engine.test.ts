@@ -746,9 +746,58 @@ describe('TicketEngine', () => {
             expect(() => createTicketEngine({
                 ticketDir: store,
                 indexPath: path.join(alias, 'ticket-003.json'),
-            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            })).toThrow('Ticket path contains a dangling symbolic-link component');
             expect(fs.existsSync(store)).toBe(false);
             expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+        });
+
+        it('rejects a dangling symlink whose target contains parent traversal', () => {
+            const parent = path.join(tmpDir, 'index-collision-symlink-target-parent');
+            const nested = path.join(parent, 'nested');
+            const target = path.join(nested, 'target');
+            const store = path.join(nested, 'index-collision-symlink-target-store');
+            const linkComponent = path.join(parent, 'jump');
+            const indexAlias = path.join(parent, 'index-collision-symlink-target-alias');
+            fs.mkdirSync(target, { recursive: true });
+            fs.symlinkSync(target, linkComponent, 'dir');
+            fs.symlinkSync(
+                `jump/../${path.basename(store)}`,
+                indexAlias,
+                'dir',
+            );
+            fs.mkdirSync(store);
+            expect(fs.realpathSync.native(indexAlias)).toBe(store);
+            fs.rmdirSync(store);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(indexAlias, 'ticket-004.json'),
+            })).toThrow('Ticket path contains a dangling symbolic-link component');
+            expect(fs.existsSync(store)).toBe(false);
+            expect(fs.lstatSync(indexAlias).isSymbolicLink()).toBe(true);
+        });
+
+        it('uses the OS-resolved path for an existing symlink target with parent traversal', () => {
+            const parent = path.join(tmpDir, 'index-collision-existing-symlink-parent');
+            const nested = path.join(parent, 'nested');
+            const target = path.join(nested, 'target');
+            const store = path.join(nested, 'index-collision-existing-symlink-store');
+            const linkComponent = path.join(parent, 'jump');
+            const indexAlias = path.join(parent, 'index-collision-existing-symlink-alias');
+            fs.mkdirSync(store, { recursive: true });
+            fs.mkdirSync(target);
+            fs.symlinkSync(target, linkComponent, 'dir');
+            fs.symlinkSync(`jump/../${path.basename(store)}`, indexAlias, 'dir');
+            expect(fs.realpathSync.native(indexAlias)).toBe(store);
+            const ticketPath = path.join(store, 'ticket-001.json');
+            const before = Buffer.from('preserve ticket bytes');
+            fs.writeFileSync(ticketPath, before);
+
+            expect(() => createTicketEngine({
+                ticketDir: store,
+                indexPath: path.join(indexAlias, 'ticket-001.json'),
+            })).toThrow('Ticket index path collides with a reserved ticket-store entry');
+            expect(fs.readFileSync(ticketPath)).toEqual(before);
         });
 
         it('rejects a non-directory index parent before creating the store', () => {
@@ -762,6 +811,17 @@ describe('TicketEngine', () => {
             })).toThrow('Ticket path parent is not a directory');
             expect(fs.existsSync(store)).toBe(false);
             expect(fs.readFileSync(fileParent, 'utf8')).toBe('not a directory');
+        });
+
+        it('rejects an index path that would become an ancestor of the store', () => {
+            const indexPath = path.join(tmpDir, 'index-collision-store-ancestor');
+            const store = path.join(indexPath, 'ticket-store');
+
+            expect(() => createTicketEngine({ ticketDir: store, indexPath })).toThrow(
+                'Ticket index path cannot be an ancestor of the ticket store',
+            );
+            expect(fs.existsSync(indexPath)).toBe(false);
+            expect(fs.existsSync(store)).toBe(false);
         });
 
         it('rejects parent traversal before a symlink can redirect the index path', () => {

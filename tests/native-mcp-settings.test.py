@@ -291,13 +291,22 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn('message.get("id")', exercise)
         self.assertIn('"mester_tickets_create"', exercise)
         self.assertIn('"mester_tickets_update"', exercise)
+        self.assertIn('"id":3,"method":"tools/call"', exercise)
+        self.assertIn('"ticket_dir":"/workspace"', exercise)
+        self.assertIn('"id":4,"method":"tools/call"', exercise)
+        self.assertIn('search_content.get("count") != 0', exercise)
+        self.assertIn("protected guest MCP setting", transition)
         self.assertLess(
             persistence.index("disposable ticket created"),
             persistence.index('--sha "$CANDIDATE_SHA" update'),
         )
         self.assertIn("repeat both launcher-isolation checks from Step 4", persistence)
         self.assertIn("second uniquely named disposable ticket", persistence)
-        self.assertIn("an extra `ticket_dir` argument", persistence)
+        self.assertIn("actual MCP error response", persistence)
+        self.assertIn('PROBE_SHA="$CANDIDATE_SHA"', persistence)
+        self.assertIn("workspace marker still has the exact host-created value", persistence)
+        self.assertIn("protected JSON is exactly", persistence)
+        self.assertIn("/usr/bin/stat -c '%u:%a'", persistence)
         self.assertIn("Test fail-closed behavior on the candidate SHA", persistence)
         self.assertIn("test explicit disabled/no-store behavior", persistence)
         self.assertIn(
@@ -305,7 +314,11 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("candidate_sha_ticket_create_read_update", persistence)
         self.assertIn("candidate_sha_invalid_store_fail_closed", persistence)
         self.assertIn("candidate_sha_disabled_no_store", persistence)
+        self.assertIn("candidate_sha_protected_settings_enabled_assignment", persistence)
         self.assertIn("candidate_sha_store_path_override_rejected_no_write", persistence)
+        self.assertIn("candidate_sha_workspace_marker_persisted", persistence)
+        self.assertIn("implementation_sha_protected_settings_enabled_assignment", persistence)
+        self.assertIn("implementation_sha_store_path_override_rejected_no_write", persistence)
         self.assertIn("./lab vm prepare-dependencies development", persistence)
         self.assertIn("gh-actions-evidence.py", persistence)
         self.assertIn("native-mcp-checks.txt", persistence)
@@ -333,6 +346,18 @@ class NativeMcpSettingsTests(unittest.TestCase):
                 },
                 "jsonrpc": "2.0",
                 "id": 2,
+            },
+            {
+                "error": {"code": -32602, "message": "Invalid tool arguments"},
+                "jsonrpc": "2.0",
+                "id": 3,
+            },
+            {
+                "result": {
+                    "structuredContent": {"tickets": [], "count": 0},
+                },
+                "jsonrpc": "2.0",
+                "id": 4,
             },
         ]
         output = "\n".join(json.dumps(message) for message in messages)
