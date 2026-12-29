@@ -320,15 +320,34 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("initialize the assigned index", exercise)
         self.assertIn("snapshot_assigned_ticket_store", exercise)
         self.assertIn('MCP_STORE_BEFORE" = "$MCP_STORE_AFTER"', exercise)
-        self.assertIn("Cannot inspect every entry in the private workspace", exercise)
-        self.assertIn('find "$WORKSPACE" -mindepth 1', exercise)
-        self.assertIn('! -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs"', exercise)
-        self.assertIn('! -path "$WORKSPACE/.native-mcp-workspace-identity"', exercise)
+        self.assertIn("observed_names != expected_names", exercise)
+        self.assertIn('getattr(os, "O_NOFOLLOW", 0)', exercise)
+        self.assertIn("preload_state", exercise)
+        self.assertIn("identity_state", exercise)
+        self.assertIn("bytes(data) != contents", exercise)
+        self.assertIn("an absent workspace sentinel unexpectedly exists", exercise)
+        self.assertIn("an expected workspace sentinel changed", exercise)
         self.assertIn("assert_node_options_marker_absent || exit 1", exercise)
         self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", exercise)
         self.assertIn("assert_ticket_state_in_assigned_store", exercise)
+        self.assertIn("assert_protected_ticket_store_is", exercise)
+        self.assertIn("assert_guest_path_absent", exercise)
+        self.assertIn("/usr/local/libexec/mcp-profile-settings.py --ticket-store", exercise)
         self.assertIn("active", exercise)
         self.assertIn("IMPLEMENTATION_TUI_TITLE", exercise)
+        self.assertIn('snapshot_assigned_ticket_store "$1" "$2" >/dev/null', exercise)
+        invalid_store = exercise.split('INVALID_STORE="${TICKET_STORE}-missing"', 1)[1]
+        invalid_store = invalid_store.split("### 5. Update to the reviewed SHA", 1)[0]
+        self.assertIn(
+            'profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE" || {',
+            invalid_store,
+        )
+        self.assertGreaterEqual(
+            invalid_store.count('assert_guest_path_absent "$INVALID_STORE" || exit 1'), 2)
+        self.assertGreaterEqual(
+            invalid_store.count('assert_protected_ticket_store_is "$INVALID_STORE" || exit 1'),
+            2,
+        )
         self.assertIn("protected guest MCP setting", transition)
         self.assertLess(
             persistence.index("disposable ticket created"),
@@ -345,6 +364,21 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("protected JSON is exactly", persistence)
         self.assertIn("/usr/bin/stat -c '%u:%a'", persistence)
         self.assertIn("Test fail-closed behavior on the candidate SHA", persistence)
+        invalid_candidate = persistence.split(
+            'INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"', 1)[1]
+        self.assertIn(
+            'profile mcp enable "$PROFILE" --ticket-store "$INVALID_CANDIDATE_STORE" || {',
+            invalid_candidate,
+        )
+        self.assertGreaterEqual(
+            invalid_candidate.count(
+                'assert_guest_path_absent "$INVALID_CANDIDATE_STORE" || exit 1'), 2)
+        self.assertGreaterEqual(
+            invalid_candidate.count(
+                'assert_protected_ticket_store_is "$INVALID_CANDIDATE_STORE" || exit 1'),
+            2,
+        )
+        self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", invalid_candidate)
         self.assertIn("test explicit disabled/no-store behavior", persistence)
         self.assertIn(
             "candidate_sha_profile_update_settings_workspace_ticket_persistence", persistence)
@@ -354,7 +388,6 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("candidate_sha_protected_settings_enabled_assignment", persistence)
         self.assertIn("candidate_sha_store_path_override_rejected_no_write", persistence)
         self.assertIn("candidate_sha_workspace_marker_persisted", persistence)
-        self.assertIn("Cannot inspect the private workspace after the candidate fail-closed check", persistence)
         self.assertIn("implementation_sha_protected_settings_enabled_assignment", persistence)
         self.assertIn("implementation_sha_store_path_override_rejected_no_write", persistence)
         self.assertIn("./lab vm prepare-dependencies development", persistence)
@@ -428,7 +461,7 @@ class NativeMcpSettingsTests(unittest.TestCase):
         marker = '  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \'\n'
         self.assertIn(marker, snapshot_function)
         snapshot = snapshot_function.split(marker, 1)[1].split(
-            '\n\' "$TICKET_STORE"', 1)[0]
+            '\n\' "$TICKET_STORE" "$@"', 1)[0]
         with tempfile.TemporaryDirectory(prefix="native-mcp-store-snapshot-") as temporary:
             store = pathlib.Path(temporary) / "tickets"
             store.mkdir(mode=0o700)
@@ -514,14 +547,18 @@ root = pathlib.Path(sys.argv[1])""",
         workspace_helper = runbook[helper_start:helper_end]
         marker_function = runbook[marker_start:marker_end]
 
-        def run_helpers(workspace):
+        def run_helpers(workspace, preload_state="present", identity_state="present",
+                        identity_value="native-mcp-workspace-fixture"):
             script = (
                 f"{marker_function}\n{workspace_helper}\n"
-                'WORKSPACE="$1"; assert_node_options_marker_absent && '
+                'WORKSPACE="$1"; NODE_OPTIONS_SENTINEL_STATE="$2"; '
+                'WORKSPACE_MARKER_STATE="$3"; WORKSPACE_MARKER_VALUE="$4"; '
+                'assert_node_options_marker_absent && '
                 "assert_workspace_has_only_known_sentinels"
             )
             return subprocess.run(
-                ["bash", "-c", script, "bash", str(workspace)],
+                ["bash", "-c", script, "bash", str(workspace), preload_state,
+                 identity_state, identity_value],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -529,14 +566,58 @@ root = pathlib.Path(sys.argv[1])""",
 
         with tempfile.TemporaryDirectory(prefix="native-mcp-workspace-scan-") as temporary:
             workspace = pathlib.Path(temporary)
-            (workspace / ".native-mcp-node-options-sentinel.cjs").write_text(
-                "known probe module\n", encoding="utf-8")
-            (workspace / ".native-mcp-workspace-identity").write_text(
-                "known candidate marker\n", encoding="utf-8")
+            preload = workspace / ".native-mcp-node-options-sentinel.cjs"
+            identity = workspace / ".native-mcp-workspace-identity"
+            preload_contents = (
+                'require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");\n'
+            )
+            identity_value = "native-mcp-workspace-fixture"
+            preload.write_text(preload_contents, encoding="utf-8")
+            identity.write_text(identity_value + "\n", encoding="utf-8")
 
             clean = run_helpers(workspace)
             self.assertEqual(clean.returncode, 0, clean.stderr)
             self.assertEqual(clean.stdout, "")
+
+            identity.write_text("changed identity\n", encoding="utf-8")
+            changed_identity = run_helpers(workspace)
+            self.assertNotEqual(changed_identity.returncode, 0)
+            identity.write_text(identity_value + "\n", encoding="utf-8")
+
+            identity.unlink()
+            missing_identity = run_helpers(workspace)
+            self.assertNotEqual(missing_identity.returncode, 0)
+            identity.write_text(identity_value + "\n", encoding="utf-8")
+            unexpected_identity = run_helpers(workspace, identity_state="absent")
+            self.assertNotEqual(unexpected_identity.returncode, 0)
+            missing_preload = run_helpers(workspace, preload_state="absent")
+            self.assertNotEqual(missing_preload.returncode, 0)
+
+            outside = pathlib.Path(temporary) / "outside-sentinel"
+            outside.write_text(preload_contents, encoding="utf-8")
+            preload.unlink()
+            preload.symlink_to(outside)
+            unsafe_preload = run_helpers(workspace)
+            self.assertNotEqual(unsafe_preload.returncode, 0)
+            preload.unlink()
+            preload.mkdir()
+            unsafe_preload_directory = run_helpers(workspace)
+            self.assertNotEqual(unsafe_preload_directory.returncode, 0)
+            preload.rmdir()
+            preload.write_text(preload_contents, encoding="utf-8")
+
+            outside_identity = pathlib.Path(temporary) / "outside-identity"
+            outside_identity.write_text(identity_value + "\n", encoding="utf-8")
+            identity.unlink()
+            identity.symlink_to(outside_identity)
+            unsafe_identity = run_helpers(workspace)
+            self.assertNotEqual(unsafe_identity.returncode, 0)
+            identity.unlink()
+            identity.mkdir()
+            unsafe_identity_directory = run_helpers(workspace)
+            self.assertNotEqual(unsafe_identity_directory.returncode, 0)
+            identity.rmdir()
+            identity.write_text(identity_value + "\n", encoding="utf-8")
 
             nested_store = workspace / "docs" / "tickets"
             nested_store.mkdir(parents=True)
@@ -553,16 +634,18 @@ root = pathlib.Path(sys.argv[1])""",
             temporary_write.write_text("partial write\n", encoding="utf-8")
             detected_temporary = run_helpers(workspace)
             self.assertNotEqual(detected_temporary.returncode, 0)
+            shutil.rmtree(workspace / "docs")
 
+            # The marker alone must fail, without any other unexpected entry.
             marker = workspace / ".native-mcp-node-options-ran"
             marker.write_text("ran\n", encoding="utf-8")
             detected_marker = run_helpers(workspace)
             self.assertNotEqual(detected_marker.returncode, 0)
 
-    def test_owner_runbook_tui_state_probe_verifies_assigned_store_without_printing(self):
+    def test_owner_runbook_invalid_guest_path_check_rejects_existing_paths(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")
-        helper_marker = "assert_ticket_state_in_assigned_store() {"
+        helper_marker = "assert_guest_path_absent() {"
         self.assertIn(helper_marker, runbook)
         start = runbook.index(helper_marker)
         end = runbook.index("\n}\n", start) + 2
@@ -570,19 +653,81 @@ root = pathlib.Path(sys.argv[1])""",
         code_marker = "./lab vm --profile \"$PROFILE\" exec -- /usr/bin/python3 -c '\n"
         self.assertIn(code_marker, function)
         source = function.split(code_marker, 1)[1].split(
-            "\n' \"$TICKET_STORE\" \"$1\" \"$2\" || {", 1)[0]
+            "\n' \"$1\" || {", 1)[0]
+
+        with tempfile.TemporaryDirectory(prefix="native-mcp-invalid-path-check-") as temporary:
+            root = pathlib.Path(temporary)
+            absent = root / "missing-store"
+            existing = root / "created-store"
+
+            def check(path):
+                return subprocess.run(
+                    [sys.executable, "-c", source, str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            self.assertEqual(check(absent).returncode, 0)
+            existing.mkdir()
+            self.assertNotEqual(check(existing).returncode, 0)
+            existing.rmdir()
+            existing.symlink_to(absent)
+            self.assertNotEqual(check(existing).returncode, 0)
+
+    def test_owner_runbook_protected_store_check_requires_an_exact_setting(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        helper_marker = "assert_protected_ticket_store_is() {"
+        self.assertIn(helper_marker, runbook)
+        start = runbook.index(helper_marker)
+        end = runbook.index("\n}\n", start) + 2
+        function = runbook[start:end]
+        with tempfile.TemporaryDirectory(prefix="native-mcp-protected-setting-") as temporary:
+            root = pathlib.Path(temporary)
+            fake_lab = root / "lab"
+            fake_lab.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "${FAKE_TICKET_STORE-}"\n',
+                encoding="utf-8",
+            )
+            fake_lab.chmod(0o700)
+            script = function + '\nPROFILE=fixture; assert_protected_ticket_store_is "$1"'
+
+            def check(expected, actual):
+                env = dict(os.environ, FAKE_TICKET_STORE=actual)
+                return subprocess.run(
+                    ["bash", "-c", script, "bash", expected],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            self.assertEqual(check("/guest/assigned", "/guest/assigned").returncode, 0)
+            self.assertNotEqual(check("/guest/assigned", "/guest/other").returncode, 0)
+
+    def test_owner_runbook_tui_state_probe_verifies_assigned_store_without_printing(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        snapshot_function = runbook.split("snapshot_assigned_ticket_store() {", 1)[1]
+        code_marker = "./lab vm --profile \"$PROFILE\" exec -- /usr/bin/python3 -c '\n"
+        self.assertIn(code_marker, snapshot_function)
+        source = snapshot_function.split(code_marker, 1)[1].split(
+            '\n\' "$TICKET_STORE" "$@"', 1)[0]
 
         with tempfile.TemporaryDirectory(prefix="native-mcp-tui-store-check-") as temporary:
             store = pathlib.Path(temporary)
             ticket_path = store / "ticket-001.json"
             title = "native-mcp-tui-state-fixture"
 
-            def check():
+            def check(timeout=5):
                 return subprocess.run(
                     [sys.executable, "-c", source, str(store), title, "active"],
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=timeout,
                 )
 
             ticket_path.write_text(
@@ -592,12 +737,40 @@ root = pathlib.Path(sys.argv[1])""",
             )
             passed = check()
             self.assertEqual(passed.returncode, 0, passed.stderr)
-            self.assertEqual(passed.stdout, "")
+            self.assertNotIn("private_note", passed.stdout + passed.stderr)
             ticket_path.write_text(json.dumps({"title": title, "status": "draft"}),
                                    encoding="utf-8")
             rejected = check()
             self.assertNotEqual(rejected.returncode, 0)
             self.assertNotIn("private_note", rejected.stdout + rejected.stderr)
+            ticket_path.write_text(json.dumps({"title": title, "status": "active"}),
+                                   encoding="utf-8")
+
+            duplicate = store / "ticket-002.json"
+            duplicate.write_text(json.dumps({"title": title, "status": "active"}),
+                                 encoding="utf-8")
+            duplicate_rejected = check()
+            self.assertNotEqual(duplicate_rejected.returncode, 0)
+            duplicate.unlink()
+
+            outside = pathlib.Path(temporary) / "outside-ticket.json"
+            outside.write_text(
+                json.dumps({"title": title, "status": "active",
+                            "private_note": "must never be followed"}),
+                encoding="utf-8",
+            )
+            symlink = store / "ticket-002.json"
+            symlink.symlink_to(outside)
+            symlink_rejected = check()
+            self.assertNotEqual(symlink_rejected.returncode, 0)
+            self.assertNotIn("must never be followed",
+                             symlink_rejected.stdout + symlink_rejected.stderr)
+            symlink.unlink()
+
+            os.mkfifo(store / "ticket-002.json")
+            fifo_rejected = check(timeout=5)
+            self.assertNotEqual(fifo_rejected.returncode, 0)
+            self.assertNotIn("private_note", fifo_rejected.stdout + fifo_rejected.stderr)
 
     def test_owner_runbook_store_preflight_requires_a_zero_result_search(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(

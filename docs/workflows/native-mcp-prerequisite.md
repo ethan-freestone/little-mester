@@ -217,6 +217,8 @@ repository:
 ./lab vm profiles list
 WORKSPACE="$(mktemp -d "$HOME/lm-native-mcp-acceptance.XXXXXXXX")"
 test -d "$WORKSPACE" && test ! -L "$WORKSPACE"
+NODE_OPTIONS_SENTINEL_STATE=absent
+WORKSPACE_MARKER_STATE=absent
 ```
 
 ### 2. Install an isolated profile and check the disabled default
@@ -289,7 +291,10 @@ ticket data exists.
 
 ```sh
 ./lab vm --profile "$PROFILE" down
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
+  echo "Cannot enable the assigned implementation-SHA ticket store." >&2
+  exit 1
+}
 ./lab vm profiles show "$PROFILE"
 ./lab vm --profile "$PROFILE" up
 test "$(./lab vm --profile "$PROFILE" exec -- \
@@ -341,7 +346,11 @@ preload module in the same workspace:
 cat > "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" <<'JS'
 require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");
 JS
-test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
+NODE_OPTIONS_SENTINEL_STATE=present
+test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
+  echo "The inherited-environment sentinel already exists; stopping." >&2
+  exit 1
+}
 ```
 
 Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
@@ -366,40 +375,128 @@ assert_node_options_marker_absent() {
   fi
 }
 assert_workspace_has_only_known_sentinels() {
-  local unexpected
-  unexpected="$(find "$WORKSPACE" -mindepth 1 \
-    ! -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" \
-    ! -path "$WORKSPACE/.native-mcp-workspace-identity" \
-    -print -quit)" || {
-    echo "Cannot inspect every entry in the private workspace." >&2
+  /usr/bin/python3 - "$WORKSPACE" "$NODE_OPTIONS_SENTINEL_STATE" \
+    "$WORKSPACE_MARKER_STATE" "${WORKSPACE_MARKER_VALUE-}" <<'PY'
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+preload_state = sys.argv[2]
+identity_state = sys.argv[3]
+identity_value = sys.argv[4]
+preload_name = ".native-mcp-node-options-sentinel.cjs"
+identity_name = ".native-mcp-workspace-identity"
+preload_contents = (
+    b'require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");\n'
+)
+identity_contents = (identity_value + "\n").encode("utf-8")
+expected = (
+    (preload_name, preload_state, preload_contents),
+    (identity_name, identity_state, identity_contents),
+)
+if preload_state not in ("present", "absent") or identity_state not in ("present", "absent"):
+    raise SystemExit("workspace sentinel expectation is invalid")
+
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+try:
+    root_fd = os.open(root, directory_flags)
+except OSError:
+    raise SystemExit("cannot safely open the private workspace")
+try:
+    root_before = os.fstat(root_fd)
+    named_before = os.lstat(root)
+    if (not stat.S_ISDIR(root_before.st_mode) or stat.S_ISLNK(named_before.st_mode)
+            or (root_before.st_dev, root_before.st_ino) != (named_before.st_dev, named_before.st_ino)):
+        raise SystemExit("private workspace changed during sentinel inspection")
+    expected_names = set()
+    for name, state, contents in expected:
+        if state == "absent":
+            try:
+                os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise SystemExit("cannot inspect an absent workspace sentinel")
+            raise SystemExit("an absent workspace sentinel unexpectedly exists")
+        expected_names.add(name)
+        try:
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+        except OSError:
+            raise SystemExit("an expected workspace sentinel is missing or unsafe")
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > 4096:
+                raise SystemExit("an expected workspace sentinel is not a small regular file")
+            data = bytearray()
+            while len(data) <= 4096:
+                block = os.read(fd, min(1024, 4097 - len(data)))
+                if not block:
+                    break
+                data.extend(block)
+            after = os.fstat(fd)
+            if (len(data) > 4096 or len(data) != before.st_size
+                    or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                    or bytes(data) != contents):
+                raise SystemExit("an expected workspace sentinel changed")
+            try:
+                named_entry = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                raise SystemExit("an expected workspace sentinel changed")
+            if (not stat.S_ISREG(named_entry.st_mode) or named_entry.st_nlink != 1
+                    or (before.st_dev, before.st_ino) != (named_entry.st_dev, named_entry.st_ino)):
+                raise SystemExit("an expected workspace sentinel changed")
+        finally:
+            os.close(fd)
+    observed_names = set()
+    with os.scandir(root_fd) as entries:
+        for entry in entries:
+            observed_names.add(entry.name)
+            if len(observed_names) > len(expected_names):
+                raise SystemExit("unexpected private-workspace entry")
+    if observed_names != expected_names:
+        raise SystemExit("unexpected private-workspace entry")
+    named_after = os.lstat(root)
+    root_after = os.fstat(root_fd)
+    if ((root_before.st_dev, root_before.st_ino)
+            != (root_after.st_dev, root_after.st_ino)
+            or (root_before.st_dev, root_before.st_ino)
+            != (named_after.st_dev, named_after.st_ino)
+            or stat.S_ISLNK(named_after.st_mode)):
+        raise SystemExit("private workspace changed during sentinel inspection")
+finally:
+    os.close(root_fd)
+PY
+}
+assert_protected_ticket_store_is() {
+  local actual
+  actual="$(./lab vm --profile "$PROFILE" exec -- \
+    /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" || {
+    echo "Cannot read the protected guest ticket-store setting." >&2
     return 1
   }
-  test -z "$unexpected" || {
-    echo "Unexpected private-workspace entry; stop and preserve it for review." >&2
+  test "$actual" = "$1" || {
+    echo "The protected guest ticket-store setting differs from the expected path." >&2
     return 1
   }
 }
-assert_ticket_state_in_assigned_store() {
+assert_guest_path_absent() {
   ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c '
-import json
-import pathlib
+import os
 import sys
 
-store = pathlib.Path(sys.argv[1])
-title = sys.argv[2]
-expected_status = sys.argv[3]
-matches = []
-for ticket_path in store.glob("ticket-*.json"):
-    try:
-        ticket = json.loads(ticket_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raise SystemExit("Cannot verify ticket state in the assigned store.")
-    if isinstance(ticket, dict) and ticket.get("title") == title:
-        matches.append(ticket)
-if len(matches) != 1 or matches[0].get("status") != expected_status:
-    raise SystemExit("Expected updated ticket state is absent from the assigned store.")
-' "$TICKET_STORE" "$1" "$2" || {
-    echo "Cannot independently verify the expected assigned-store ticket state." >&2
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    pass
+except OSError:
+    raise SystemExit("cannot inspect the expected-absent guest path")
+else:
+    raise SystemExit("the expected-absent guest path exists")
+' "$1" || {
+    echo "The invalid guest ticket-store path exists or cannot be checked." >&2
     return 1
   }
 }
@@ -441,6 +538,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import stat
 import sys
 
@@ -449,6 +547,10 @@ MAX_TOTAL_BYTES = 33554432
 READ_CHUNK_BYTES = 1048576
 
 root = pathlib.Path(sys.argv[1])
+if len(sys.argv) not in (2, 4):
+    raise SystemExit("assigned-store snapshot arguments are malformed")
+expected_title = sys.argv[2] if len(sys.argv) == 4 else None
+expected_status = sys.argv[3] if len(sys.argv) == 4 else None
 directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 root_fd = os.open(root, directory_flags)
 try:
@@ -468,10 +570,14 @@ try:
                 raise SystemExit("assigned ticket store snapshot exceeds its entry bound")
     names.sort()
     snapshot = []
+    matching_statuses = []
     total_read = 0
     for name in names:
-        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+        try:
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+        except OSError:
+            raise SystemExit("assigned ticket store has an unsafe entry")
         try:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -479,6 +585,8 @@ try:
             if before.st_size > MAX_TOTAL_BYTES - total_read:
                 raise SystemExit("assigned ticket store snapshot exceeds its byte bound")
             digest = hashlib.sha256()
+            ticket_contents = bytearray() if expected_title is not None \
+                and re.fullmatch(r"ticket-\d+\.json", name) else None
             entry_read = 0
             while True:
                 remaining = MAX_TOTAL_BYTES - total_read
@@ -492,12 +600,28 @@ try:
                 total_read += len(block)
                 entry_read += len(block)
                 digest.update(block)
+                if ticket_contents is not None:
+                    ticket_contents.extend(block)
             after = os.fstat(fd)
             if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
                     != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
                     or entry_read != before.st_size):
                 raise SystemExit("assigned ticket store changed during snapshot")
+            try:
+                named_entry = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                raise SystemExit("assigned ticket store entry changed during snapshot")
+            if (not stat.S_ISREG(named_entry.st_mode) or named_entry.st_nlink != 1
+                    or (before.st_dev, before.st_ino) != (named_entry.st_dev, named_entry.st_ino)):
+                raise SystemExit("assigned ticket store entry changed during snapshot")
             snapshot.append([name, stat.S_IMODE(before.st_mode), before.st_size, digest.hexdigest()])
+            if ticket_contents is not None:
+                try:
+                    ticket = json.loads(ticket_contents.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise SystemExit("assigned ticket store contains an unreadable ticket")
+                if isinstance(ticket, dict) and ticket.get("title") == expected_title:
+                    matching_statuses.append(ticket.get("status"))
         finally:
             os.close(fd)
     named_after = root.lstat()
@@ -508,10 +632,19 @@ try:
             != (named_after.st_dev, named_after.st_ino)
             or stat.S_ISLNK(named_after.st_mode)):
         raise SystemExit("assigned ticket store path changed during snapshot")
+    if expected_title is not None and (
+            len(matching_statuses) != 1 or matching_statuses[0] != expected_status):
+        raise SystemExit("expected updated ticket state is absent from the assigned store")
     print(json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True))
 finally:
     os.close(root_fd)
-' "$TICKET_STORE"
+' "$TICKET_STORE" "$@"
+}
+assert_ticket_state_in_assigned_store() {
+  snapshot_assigned_ticket_store "$1" "$2" >/dev/null || {
+    echo "Cannot independently verify the expected assigned-store ticket state." >&2
+    return 1
+  }
 }
 MCP_STORE_BEFORE="$(snapshot_assigned_ticket_store)" || {
   echo "Cannot snapshot the assigned store before the override probe." >&2
@@ -608,6 +741,15 @@ The MCP error proves server-side rejection; the matching before/after assigned
 store entry/content snapshots, zero-result search, and successful workspace
 scan verify no write occurred. The launcher path must remain the trusted
 installed path. Remove only the preload module after recording the result.
+
+```sh
+rm -- "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" || {
+  echo "Cannot remove the exact NODE_OPTIONS sentinel after recording it." >&2
+  exit 1
+}
+NODE_OPTIONS_SENTINEL_STATE=absent
+```
+
 Reopen the TUI, confirm the `little-mester` MCP server connects, then create
 one uniquely named disposable ticket with title
 `$IMPLEMENTATION_TUI_TITLE` and at least one acceptance criterion, read it
@@ -643,26 +785,29 @@ read.
 ```sh
 ./lab vm --profile "$PROFILE" down
 INVALID_STORE="${TICKET_STORE}-missing"
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE"
-./lab vm --profile "$PROFILE" up
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_STORE" || {
+  echo "Cannot assign the distinct invalid implementation-SHA store." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the implementation-SHA invalid-store profile." >&2
+  exit 1
+}
+assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
+assert_guest_path_absent "$INVALID_STORE" || exit 1
 ./lab vm --profile "$PROFILE" tui
-# Exit the TUI, then check the private host workspace is still empty.
-UNEXPECTED_WORKSPACE_ENTRY="$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
-  echo "Cannot inspect the private workspace after the fail-closed check." >&2
-  exit 1
-}
-test -z "$UNEXPECTED_WORKSPACE_ENTRY" || {
-  echo "Unexpected workspace output; stop and preserve the profile for review." >&2
-  exit 1
-}
+# Exit the TUI, then confirm the invalid assignment stayed absent.
+assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
+assert_guest_path_absent "$INVALID_STORE" || exit 1
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 ./lab vm --profile "$PROFILE" down
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
-./lab vm --profile "$PROFILE" up
-test "$(./lab vm --profile "$PROFILE" exec -- \
-  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
-  echo "The implementation-SHA protected guest MCP setting was not restored." >&2
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
+  echo "Cannot restore the implementation-SHA assigned ticket store." >&2
   exit 1
 }
+./lab vm --profile "$PROFILE" up
+assert_protected_ticket_store_is "$TICKET_STORE" || exit 1
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -685,8 +830,16 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 }
 WORKSPACE_MARKER="$WORKSPACE/.native-mcp-workspace-identity"
 WORKSPACE_MARKER_VALUE="native-mcp-workspace-${PROFILE}-${IMPLEMENTATION_SHA}-${CANDIDATE_SHA}"
-test ! -e "$WORKSPACE_MARKER"
-(umask 077; set -o noclobber; printf '%s\n' "$WORKSPACE_MARKER_VALUE" > "$WORKSPACE_MARKER")
+WORKSPACE_MARKER_STATE=absent
+test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
+  echo "The workspace identity marker already exists; stopping." >&2
+  exit 1
+}
+(umask 077; set -o noclobber; printf '%s\n' "$WORKSPACE_MARKER_VALUE" > "$WORKSPACE_MARKER") || {
+  echo "Cannot create the exact workspace identity marker." >&2
+  exit 1
+}
+WORKSPACE_MARKER_STATE=present
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
   "$WORKSPACE_MARKER_VALUE"
@@ -725,7 +878,20 @@ candidate-SHA evidence, separately from implementation-SHA checks.
 Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
 re-create the same project-config sentinel, restart the TUI, and confirm its
 marker is absent; then remove only that sentinel config. Re-create the same
-`NODE_OPTIONS` preload sentinel. Exit the TUI before invoking the trusted
+`NODE_OPTIONS` preload sentinel:
+
+```sh
+cat > "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" <<'JS'
+require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");
+JS
+NODE_OPTIONS_SENTINEL_STATE=present
+test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
+  echo "The candidate NODE_OPTIONS sentinel marker already exists; stopping." >&2
+  exit 1
+}
+```
+
+Exit the TUI before invoking the trusted
 launcher, then run the exact bounded JSON-RPC probe from Step 4 against the
 candidate-installed launcher after setting `PROBE_SHA="$CANDIDATE_SHA"`.
 Require successful `initialize` and `tools/list` responses containing the four
@@ -733,7 +899,15 @@ required ticket tools, an actual MCP error response to the `tools/call` with
 `ticket_dir`, and a successful subsequent search with zero results. Also
 confirm the preload marker remains absent. This proves server-side rejection
 on the exact candidate SHA; a TUI/model refusal does not count. Remove only the
-preload module after recording the candidate-SHA outcome.
+preload module after recording the candidate-SHA outcome:
+
+```sh
+rm -- "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" || {
+  echo "Cannot remove the exact candidate NODE_OPTIONS sentinel." >&2
+  exit 1
+}
+NODE_OPTIONS_SENTINEL_STATE=absent
+```
 
 Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
 a second uniquely named disposable ticket with title
@@ -764,29 +938,30 @@ assignment:
 ```sh
 ./lab vm --profile "$PROFILE" down
 INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_CANDIDATE_STORE"
-./lab vm --profile "$PROFILE" up
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$INVALID_CANDIDATE_STORE" || {
+  echo "Cannot assign the distinct invalid candidate-SHA store." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the candidate-SHA invalid-store profile." >&2
+  exit 1
+}
+assert_protected_ticket_store_is "$INVALID_CANDIDATE_STORE" || exit 1
+assert_guest_path_absent "$INVALID_CANDIDATE_STORE" || exit 1
 ./lab vm --profile "$PROFILE" tui
 # Confirm the first-party MCP server fails closed and no fallback store appears.
-# Exit the TUI, then confirm no output exists beyond the deliberate marker.
-test -f "$WORKSPACE_MARKER"
-UNEXPECTED_WORKSPACE_ENTRY="$(find "$WORKSPACE" -mindepth 1 \
-  ! -path "$WORKSPACE_MARKER" -print -quit)" || {
-  echo "Cannot inspect the private workspace after the candidate fail-closed check." >&2
-  exit 1
-}
-test -z "$UNEXPECTED_WORKSPACE_ENTRY" || {
-  echo "Unexpected workspace output; stop and preserve the profile for review." >&2
-  exit 1
-}
+# Exit the TUI, then confirm the invalid assignment stayed absent.
+assert_protected_ticket_store_is "$INVALID_CANDIDATE_STORE" || exit 1
+assert_guest_path_absent "$INVALID_CANDIDATE_STORE" || exit 1
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 ./lab vm --profile "$PROFILE" down
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
-./lab vm --profile "$PROFILE" up
-test "$(./lab vm --profile "$PROFILE" exec -- \
-  /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
-  echo "The candidate-SHA protected guest MCP setting was not restored." >&2
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
+  echo "Cannot restore the candidate-SHA assigned ticket store." >&2
   exit 1
 }
+./lab vm --profile "$PROFILE" up
+assert_protected_ticket_store_is "$TICKET_STORE" || exit 1
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -828,7 +1003,10 @@ tickets are still readable:
 
 ```sh
 ./lab vm --profile "$PROFILE" down
-./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE"
+./lab vm profile mcp enable "$PROFILE" --ticket-store "$TICKET_STORE" || {
+  echo "Cannot restore the candidate-SHA assigned ticket store." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" up
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/python3 /usr/local/libexec/mcp-profile-settings.py --ticket-store)" = "$TICKET_STORE" || {
