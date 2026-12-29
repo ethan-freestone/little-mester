@@ -87,6 +87,7 @@ def _control_asset_inventory() -> dict[pathlib.Path, int]:
     return {
         FIXED_LIB / "browser-auth-session.py": 0o644,
         FIXED_LIB / "callback-listener.py": 0o644,
+        FIXED_LIB / "mcp-profile-settings.py": 0o644,
         FIXED_LIB / "runtime-root.py": 0o644,
         FIXED_LIB / "vm-stage-reporting.py": 0o644,
         FIXED_LIB / "vm-code-lock.py": 0o644,
@@ -163,6 +164,8 @@ PROFILE_RUNTIME_FILES = {
     "lib/vm/parent-session-contract.py": 0o644,
     "lib/vm/opencode-version.py": 0o644,
     "lib/vm/opencode-cli-config.py": 0o644,
+    "lib/vm/mcp-profile-settings.py": 0o644,
+    "lib/vm/little-mester-mcp.cjs": 0o644,
     "lib/vm/parent-guest-probes.py": 0o644,
     "lib/vm/executable-policy.py": 0o644,
     "lib/vm/vm-stage-reporting.py": 0o644,
@@ -248,6 +251,9 @@ PROFILE_UPDATABLE_GUEST_ASSETS = {
     "/usr/local/libexec/lm-opencode-cli-config.py": 0o644,
     "/usr/local/libexec/lm-guest-user-dirs.py": 0o644,
     "/usr/local/libexec/lm-parent-guest-probes.py": 0o644,
+    "/usr/local/libexec/mcp-profile-settings.py": 0o644,
+    "/usr/local/libexec/little-mester-mcp.cjs": 0o644,
+    "/usr/local/libexec/lm-mcp-server": 0o755,
     "/etc/opencode/plugins/little-mester-logo/package.json": 0o644,
     "/etc/opencode/plugins/little-mester-logo/tui.tsx": 0o644,
 }
@@ -256,6 +262,9 @@ PROFILE_OPTIONAL_OLD_GUEST_ASSETS = frozenset({
     "/usr/local/libexec/opencode-version.py",
     "/usr/local/libexec/lm-guest-user-dirs.py",
     "/usr/local/libexec/lm-parent-guest-probes.py",
+    "/usr/local/libexec/mcp-profile-settings.py",
+    "/usr/local/libexec/little-mester-mcp.cjs",
+    "/usr/local/libexec/lm-mcp-server",
     "/etc/opencode/plugins/little-mester-logo/package.json",
     "/etc/opencode/plugins/little-mester-logo/tui.tsx",
 })
@@ -285,6 +294,26 @@ PROFILE_LEGACY_GUEST_ASSET_SHA256 = {
     "/usr/local/libexec/lm-guest-user-dirs.py": frozenset(),
     "/usr/local/libexec/lm-parent-guest-probes.py": frozenset(),
 }
+PROFILE_GUEST_ASSET_MAX_BYTES = {
+    "/usr/local/libexec/little-mester-mcp.cjs": 1024 * 1024,
+}
+
+
+def _profile_guest_asset_max_bytes(path: str) -> int:
+    return PROFILE_GUEST_ASSET_MAX_BYTES.get(path, 64 * 1024)
+
+
+def _mcp_settings_policy():
+    path = FIXED_LIB / "mcp-profile-settings.py"
+    spec = importlib.util.spec_from_file_location("profile_control_mcp_settings", path)
+    if spec is None or spec.loader is None:
+        raise Refused("native MCP settings policy is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as error:
+        raise Refused("native MCP settings policy could not be loaded") from error
+    return module
 
 class Refused(RuntimeError):
     """A host/profile identity or lifecycle check failed closed."""
@@ -1261,6 +1290,10 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
         "agent/opencode/plugins/little-mester-logo/package.json",
         "agent/opencode/plugins/little-mester-logo/tui.tsx",
     }
+    new_native_mcp_assets = {
+        "lib/vm/mcp-profile-settings.py",
+        "lib/vm/little-mester-mcp.cjs",
+    }
     historical_sets = (
         paths - new_opencode_assets,
         paths - {"lib/vm/runtime-root.py", "lib/vm/vm-code-lock.py"},
@@ -1273,13 +1306,19 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
     inventories = {"current": current}
     for index, selected in enumerate(historical_sets):
         inventories[f"legacy-{index}"] = {path: current[path] for path in selected}
-    prior = {**current, **LEGACY_PROFILE_RUNTIME_FILES}
+        inventories[f"legacy-pre-native-mcp-{index}"] = {
+            path: current[path] for path in selected - new_native_mcp_assets
+        }
+    legacy_current = {path: mode for path, mode in current.items()
+                      if path not in new_native_mcp_assets}
+    inventories["legacy-pre-native-mcp"] = legacy_current
+    prior = {**legacy_current, **LEGACY_PROFILE_RUNTIME_FILES}
     inventories["legacy-preferences"] = prior
     # Older native-settings runtimes have the protected launcher but do not
     # ship the CLI-config composer introduced for the user-overridable suspend
     # default. Keep those exact archives eligible for normal runtime migration.
     legacy_cli_config = {
-        path: mode for path, mode in current.items()
+        path: mode for path, mode in legacy_current.items()
         if path != "lib/vm/opencode-cli-config.py"
     }
     inventories["legacy-native-settings"] = legacy_cli_config
@@ -1304,6 +1343,20 @@ def _runtime_install_inventory() -> dict[str, dict[str, int]]:
             path: mode
             for path, mode in inventories[f"legacy-preferences-{index}"].items()
             if path not in new_opencode_assets
+        }
+        inventories[f"legacy-preferences-pre-native-mcp-{index}"] = {
+            path: mode
+            for path, mode in inventories[f"legacy-preferences-{index}"].items()
+            if path not in new_native_mcp_assets
+        }
+        inventories[
+            f"legacy-preferences-pre-opencode-promotion-pre-native-mcp-{index}"
+        ] = {
+            path: mode
+            for path, mode in inventories[
+                f"legacy-preferences-pre-opencode-promotion-{index}"
+            ].items()
+            if path not in new_native_mcp_assets
         }
     return inventories
 
@@ -8211,12 +8264,14 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
                               repository: str | None = None, unsafe_recurse: bool = False,
                               reassign: bool = False,
                               catalog_lock_fd: int | None = None,
-                               maintenance_lock_fd: int | None = None,
-                               runtime_archive: bytes | None = None,
-                               runtime_git_proof: bytes | None = None,
-                               managed_artifacts: list[pathlib.Path] | None = None,
-                               guest_command: list[str] | None = None,
-                              command_timeout_seconds: int = 300) -> int:
+                              maintenance_lock_fd: int | None = None,
+                              runtime_archive: bytes | None = None,
+                              runtime_git_proof: bytes | None = None,
+                              managed_artifacts: list[pathlib.Path] | None = None,
+                              guest_command: list[str] | None = None,
+                              command_timeout_seconds: int = 300,
+                              mcp_enabled: bool | None = None,
+                              ticket_store: str | None = None) -> int:
     _require_owner(caller_uid)
     if operation == "runtime-install":
         if runtime_sha is None or runtime_archive is None or runtime_git_proof is None:
@@ -8303,6 +8358,26 @@ def _owner_operation_unlocked(operation: str, name: str | None, runtime_sha: str
             instance.vm_unit, instance.proxy_unit,
             instance.workspace_unit, instance.metrics_unit)})
     vm_state = unit_states.get(instance.vm_unit)
+    if operation == "mcp":
+        if mapping["state"] != "ready":
+            raise Refused("native MCP settings require a provisioned ready profile")
+        if type(mcp_enabled) is not bool:
+            raise Refused("native MCP settings request is missing its enabled state")
+        try:
+            settings_payload = _mcp_settings_policy().encode_settings(
+                enabled=mcp_enabled, ticket_store=ticket_store)
+        except ValueError as error:
+            raise Refused(f"native MCP settings request is invalid: {error}") from error
+        _require_profile_units_stopped(instance)
+        current_sha = mapping["runtime"]["sha"]
+        manifest_sha = mapping["runtime"]["manifest_sha256"]
+        _profile_guest_launcher_update(
+            instance, mapping, manifest_sha, current_sha, manifest_sha,
+            source_runtime_sha=current_sha,
+            mcp_settings_payload=settings_payload)
+        print(f"Native MCP settings for profile {name} are now "
+              f"{'enabled' if mcp_enabled else 'disabled'}; ticket data was not changed.")
+        return 0
     if operation == "up":
         startup_started = time.monotonic()
         reporting, timer = _optional_stage_reporting()
@@ -8966,7 +9041,7 @@ def _runtime_guest_launcher_payloads(
             continue
         if (asset is None or asset[1] != "root:root"
                 or asset[2] != f"{expected_mode:04o}"
-                or not 1 <= len(asset[0]) <= 64 * 1024):
+                or not 1 <= len(asset[0]) <= _profile_guest_asset_max_bytes(path)):
             raise Refused("verified runtime omits or changes a supported writable guest asset")
         result[path] = (asset[0], asset[2])
     return result
@@ -9078,20 +9153,21 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
         new = new_assets.get(path)
         if new is None or not isinstance(new[0], bytes) \
                 or new[1] != f"{expected_mode:04o}" \
-                or not 1 <= len(new[0]) <= 64 * 1024:
+                or not 1 <= len(new[0]) <= _profile_guest_asset_max_bytes(path):
             raise Refused("compatible runtime does not declare the exact managed asset set")
         if old is None:
             if path not in PROFILE_OPTIONAL_OLD_GUEST_ASSETS:
                 raise Refused("compatible runtime omits a required historical managed asset")
         elif (not isinstance(old[0], bytes) or old[1] != f"{expected_mode:04o}"
-              or not 1 <= len(old[0]) <= 64 * 1024):
+              or not 1 <= len(old[0]) <= _profile_guest_asset_max_bytes(path)):
             raise Refused("compatible runtime has malformed historical managed asset data")
         exists = _guestfs_file_exists(handle, path)
         asset_info: dict[str, int] | None = _guestfs_stat(handle, path) if exists else None
         if not exists and (old is not None or path not in PROFILE_OPTIONAL_OLD_GUEST_ASSETS):
             raise Refused("managed guest asset is missing from its supported source state")
         content = (_guestfs_read_regular_file(
-            handle, path, asset_info, expected_mode=expected_mode, max_bytes=64 * 1024)
+            handle, path, asset_info, expected_mode=expected_mode,
+            max_bytes=_profile_guest_asset_max_bytes(path))
             if asset_info is not None else None)
         current_digest: str | None = (
             hashlib.sha256(content).hexdigest() if content is not None else None)
@@ -9109,7 +9185,8 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
                 raise Refused("existing temporary launcher has an unsafe mode")
             temporary_content = _guestfs_read_regular_file(
                 handle, temporary, temporary_info,
-                expected_mode=temporary_mode, max_bytes=64 * 1024)
+                expected_mode=temporary_mode,
+                max_bytes=_profile_guest_asset_max_bytes(path))
             if not new[0].startswith(temporary_content):
                 raise Refused("existing temporary asset is not an interrupted exact-target write")
             stale_temporaries.append(temporary)
@@ -9146,13 +9223,14 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
             temporary_info = _guestfs_stat(handle, temporary)
             _guestfs_read_regular_file(
                 handle, temporary, temporary_info, expected_mode=0o600,
-                max_bytes=64 * 1024)
+                max_bytes=_profile_guest_asset_max_bytes(path))
             handle.chown(0, 0, temporary)
             handle.chmod(PROFILE_UPDATABLE_GUEST_ASSETS[path], temporary)
             temporary_info = _guestfs_stat(handle, temporary)
             staged = _guestfs_read_regular_file(
                 handle, temporary, temporary_info,
-                expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path], max_bytes=64 * 1024)
+                expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path],
+                max_bytes=_profile_guest_asset_max_bytes(path))
             if staged != new_content:
                 raise Refused("temporary asset content failed exact verification")
 
@@ -9164,7 +9242,8 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
                 current_info = _guestfs_stat(handle, path)
                 current = _guestfs_read_regular_file(
                     handle, path, current_info,
-                    expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path], max_bytes=64 * 1024)
+                    expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path],
+                    max_bytes=_profile_guest_asset_max_bytes(path))
                 if ((current_info["st_dev"], current_info["st_ino"])
                         != (original_info.get("st_dev"), original_info["st_ino"])
                         or hashlib.sha256(current).hexdigest() != current_digest):
@@ -9179,9 +9258,83 @@ def _sync_profile_guest_launchers(handle, old_assets: dict[str, tuple[bytes, str
         info = _guestfs_stat(handle, path)
         content = _guestfs_read_regular_file(
             handle, path, info, expected_mode=PROFILE_UPDATABLE_GUEST_ASSETS[path],
-            max_bytes=64 * 1024)
+            max_bytes=_profile_guest_asset_max_bytes(path))
         if hashlib.sha256(content).hexdigest() != new_digest:
             raise Refused("target managed asset bytes failed post-update verification")
+
+
+def _guestfs_replace_profile_mcp_settings(handle, payload: bytes) -> None:
+    """Atomically replace the one root-owned, owner-controlled profile setting."""
+    policy = _mcp_settings_policy()
+    decoded = policy.decode_settings(payload)
+    if policy.encode_settings(
+            enabled=decoded["enabled"],
+            ticket_store=decoded.get("ticket_store")) != payload:
+        raise Refused("native MCP settings payload is not canonical")
+
+    path = policy.GUEST_SETTINGS_PATH
+    directory = str(pathlib.PurePosixPath(path).parent)
+    temporary = path + ".lm-profile-mcp-update"
+    directory_info = _guestfs_stat(handle, directory)
+    if (not stat.S_ISDIR(directory_info["st_mode"])
+            or (directory_info["st_uid"], directory_info["st_gid"]) != (0, 0)
+            or stat.S_IMODE(directory_info["st_mode"]) != 0o755):
+        raise Refused("native MCP settings directory has unsafe metadata")
+
+    original_info = None
+    if _guestfs_file_exists(handle, path):
+        original_info = _guestfs_stat(handle, path)
+        _guestfs_read_regular_file(
+            handle, path, original_info, expected_mode=0o644,
+            max_bytes=policy.MAX_SETTINGS_BYTES)
+
+    if _guestfs_file_exists(handle, temporary):
+        temporary_info = _guestfs_stat(handle, temporary)
+        if (not stat.S_ISREG(temporary_info["st_mode"])
+                or temporary_info["st_nlink"] != 1
+                or (temporary_info["st_uid"], temporary_info["st_gid"]) != (0, 0)
+                or stat.S_IMODE(temporary_info["st_mode"]) not in (0o600, 0o644)
+                or temporary_info["st_size"] > policy.MAX_SETTINGS_BYTES):
+            raise Refused("native MCP settings recovery temporary has unsafe metadata")
+        try:
+            handle.rm(temporary)
+        except Exception as error:
+            raise Refused("native MCP settings recovery temporary could not be removed") from error
+
+    try:
+        handle.write(temporary, payload)
+        staged_info = _guestfs_stat(handle, temporary)
+        _guestfs_read_regular_file(
+            handle, temporary, staged_info, expected_mode=0o600,
+            max_bytes=policy.MAX_SETTINGS_BYTES)
+        handle.chown(0, 0, temporary)
+        handle.chmod(0o644, temporary)
+        staged = _guestfs_read_regular_file(
+            handle, temporary, _guestfs_stat(handle, temporary),
+            expected_mode=0o644, max_bytes=policy.MAX_SETTINGS_BYTES)
+        if staged != payload:
+            raise Refused("staged native MCP settings failed exact verification")
+
+        if original_info is None:
+            if _guestfs_file_exists(handle, path):
+                raise Refused("native MCP settings appeared after configuration preflight")
+        else:
+            current_info = _guestfs_stat(handle, path)
+            if ((current_info["st_dev"], current_info["st_ino"])
+                    != (original_info["st_dev"], original_info["st_ino"])):
+                raise Refused("native MCP settings changed before atomic replacement")
+        handle.rename(temporary, path)
+    except Refused:
+        raise
+    except Exception as error:
+        raise Refused("native MCP settings replacement failed safely") from error
+
+    final_info = _guestfs_stat(handle, path)
+    final_payload = _guestfs_read_regular_file(
+        handle, path, final_info, expected_mode=0o644,
+        max_bytes=policy.MAX_SETTINGS_BYTES)
+    if final_payload != payload:
+        raise Refused("native MCP settings failed exact post-write verification")
 
 
 def _guestfs_mount_managed_launcher_files(handle) -> None:
@@ -9700,6 +9853,7 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                                    component_target: dict | None = None,
                                    component_files: dict | None = None,
                                    source_component_version: str | None = None,
+                                   mcp_settings_payload: bytes | None = None,
                                    before_mutation=None) -> None:
     """Replace only bounded managed guest assets inside the stopped disk."""
     if source_runtime_sha is None:
@@ -9861,6 +10015,9 @@ def _profile_guest_launcher_update(instance, mapping: dict,
                     elif before_mutation is not None:
                         before_mutation(package["version"], disk_info)
                     _sync_profile_guest_launchers(handle, old_assets, new_assets)
+                    if mcp_settings_payload is not None:
+                        _guestfs_replace_profile_mcp_settings(
+                            handle, mcp_settings_payload)
                     handle.sync()
                     handle.umount_all()
                     handle.shutdown()
@@ -10035,9 +10192,11 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
                      maintenance_lock_fd: int | None = None,
                      runtime_archive: bytes | None = None,
                      runtime_git_proof: bytes | None = None,
-                     managed_artifacts: list[pathlib.Path] | None = None,
-                     guest_command: list[str] | None = None,
-                     command_timeout_seconds: int = 300) -> int:
+                      managed_artifacts: list[pathlib.Path] | None = None,
+                      guest_command: list[str] | None = None,
+                      command_timeout_seconds: int = 300,
+                      mcp_enabled: bool | None = None,
+                      ticket_store: str | None = None) -> int:
     if operation in ("profiles-list", "profiles-show") or name is None:
         return _owner_operation_unlocked(
             operation, name, runtime_sha, caller_uid, workspace_path, repository,
@@ -10046,7 +10205,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             runtime_archive=runtime_archive,
             runtime_git_proof=runtime_git_proof,
             guest_command=guest_command,
-            command_timeout_seconds=command_timeout_seconds)
+            command_timeout_seconds=command_timeout_seconds,
+            mcp_enabled=mcp_enabled, ticket_store=ticket_store)
     _require_owner(caller_uid)
     if operation in ("ssh", "tui"):
         _profile_route_event(operation, "owner_authorized")
@@ -10091,7 +10251,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             maintenance_lock_fd=maintenance_lock_fd,
             runtime_archive=runtime_archive,
             guest_command=guest_command,
-            command_timeout_seconds=command_timeout_seconds)
+            command_timeout_seconds=command_timeout_seconds,
+            mcp_enabled=mcp_enabled, ticket_store=ticket_store)
     if operation == "up":
         catalog_fd = _take_profile_catalog_lock(
             exclusive=workspace_path is not None, operation="profile start snapshot")
@@ -10141,7 +10302,8 @@ def _owner_operation(operation: str, name: str | None, runtime_sha: str | None,
             maintenance_lock_fd=maintenance_lock_fd,
             runtime_archive=runtime_archive,
             guest_command=guest_command,
-            command_timeout_seconds=command_timeout_seconds)
+            command_timeout_seconds=command_timeout_seconds,
+            mcp_enabled=mcp_enabled, ticket_store=ticket_store)
     finally:
         os.close(lock_fd)
 
@@ -10171,14 +10333,15 @@ def _read_request(input_fd: int = 0) -> dict:
         raise Refused("profile control request is malformed JSON") from error
     fields = {"schema_version", "operation", "name", "runtime_sha", "proof_bytes", "payload_bytes",
               "workspace_path", "repository", "unsafe_recurse", "reassign",
-              "guest_command", "command_timeout_seconds", "artifact_sizes"}
+              "guest_command", "command_timeout_seconds", "artifact_sizes",
+              "mcp_enabled", "ticket_store"}
     if not isinstance(request, dict) or set(request) - fields:
         raise Refused("profile control request has unknown fields")
     if type(request.get("schema_version")) is not int or request["schema_version"] != 1:
         raise Refused("profile control request protocol version is unsupported")
     if request.get("operation") not in (
             "install", "update", "up", "down", "status", "verify", "ssh", "tui", "exec", "reset",
-            "profiles-list", "profiles-show", "remove", "runtime-inventory",
+            "profiles-list", "profiles-show", "remove", "mcp", "runtime-inventory",
             "runtime-prune-dry-run", "runtime-prune", "runtime-install"):
         raise Refused("profile control operation is not allowlisted")
     if request["operation"] == "runtime-install":
@@ -10354,6 +10517,25 @@ def _read_request(input_fd: int = 0) -> dict:
         return {"operation": request["operation"], "name": name, "runtime_sha": None,
                 "workspace_path": None, "repository": None,
                 "unsafe_recurse": False, "reassign": False}
+    if request["operation"] == "mcp":
+        enabled = request.get("mcp_enabled")
+        expected = {"schema_version", "operation", "name", "mcp_enabled"}
+        if type(enabled) is not bool:
+            raise Refused("native MCP enabled setting must be a boolean")
+        if enabled:
+            expected.add("ticket_store")
+        if set(request) != expected:
+            raise Refused("native MCP settings request has an incomplete schema")
+        ticket_store = request.get("ticket_store")
+        try:
+            _mcp_settings_policy().encode_settings(
+                enabled=enabled, ticket_store=ticket_store)
+        except ValueError as error:
+            raise Refused(f"native MCP settings request is invalid: {error}") from error
+        return {"operation": "mcp", "name": name, "runtime_sha": None,
+                "workspace_path": None, "repository": None,
+                "unsafe_recurse": False, "reassign": False,
+                "mcp_enabled": enabled, "ticket_store": ticket_store}
     workspace_path = repository = None
     unsafe_recurse = reassign = False
     if request["operation"] == "install":
@@ -10536,11 +10718,17 @@ def main(argv: list[str] | None = None) -> int:
             _profile_route_event(request["operation"], "maintenance_lock_acquired")
         try:
             runtime_options = {}
+            mcp_options = {}
             if request.get("runtime_archive") is not None:
                 runtime_options["runtime_archive"] = request["runtime_archive"]
                 runtime_options["runtime_git_proof"] = request["runtime_git_proof"]
             if request.get("managed_artifacts") is not None:
                 runtime_options["managed_artifacts"] = request["managed_artifacts"]
+            if request["operation"] == "mcp":
+                mcp_options = {
+                    "mcp_enabled": request["mcp_enabled"],
+                    "ticket_store": request.get("ticket_store"),
+                }
             return _owner_operation(
                 request["operation"], request["name"], request["runtime_sha"], caller_uid,
                 request["workspace_path"], request["repository"],
@@ -10548,6 +10736,7 @@ def main(argv: list[str] | None = None) -> int:
                 maintenance_lock_fd=maintenance_fd,
                 guest_command=request.get("guest_command"),
                 command_timeout_seconds=request.get("command_timeout_seconds", 300),
+                **mcp_options,
                 **runtime_options)
         finally:
             os.close(maintenance_fd)

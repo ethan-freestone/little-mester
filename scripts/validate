@@ -98,7 +98,7 @@ run_node() {
   (
     cd "$ROOT/little-mester-mcp"
     npm ci
-    npm run build
+    npm run build:types
     npm run check:package
     npm test
   )

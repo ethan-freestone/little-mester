@@ -72,6 +72,10 @@ PINNED_INSTALL_ASSETS = {
     "/usr/lib/little-mester-vm/system-vm-workspace.py":
         ("lib/vm/system-vm-workspace.py", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
+    "/usr/lib/little-mester-vm/mcp-profile-settings.py":
+        ("lib/vm/mcp-profile-settings.py", 0o644),
+    "/usr/lib/little-mester-vm/little-mester-mcp.cjs":
+        ("lib/vm/little-mester-mcp.cjs", 0o644),
     "/usr/lib/little-mester-vm/profile-control-core.py":
         ("lib/vm/profile-control-core.py", 0o644),
     "/usr/lib/little-mester-vm/parent-qemu.py": ("lib/vm/parent-qemu.py", 0o644),
@@ -114,6 +118,8 @@ PROFILE_CONTROL_INSTALL_ASSETS = {
         ("lib/vm/profile-virtiofs-root.json", 0o644),
     "/usr/lib/little-mester-vm/runtime-root.py": ("lib/vm/runtime-root.py", 0o644),
     "/usr/lib/little-mester-vm/vm-code-lock.py": ("lib/vm/vm-code-lock.py", 0o644),
+    "/usr/lib/little-mester-vm/mcp-profile-settings.py":
+        ("lib/vm/mcp-profile-settings.py", 0o644),
     "/usr/lib/little-mester-vm/browser-auth-session.py":
         ("lib/vm/browser-auth-session.py", 0o644),
     "/usr/lib/little-mester-vm/callback-listener.py":

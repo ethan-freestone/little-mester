@@ -66,6 +66,40 @@ class HostDependencyTests(unittest.TestCase):
             ["--prepare-dependencies", "profile-update"])
         self.assertEqual(args.prepare_dependencies, "profile-update")
 
+    def test_development_scope_is_separate_from_runtime_ci_and_acceptance(self):
+        development = dependencies.REQUIREMENTS["development"]
+        names = {item.name for item in development}
+        self.assertTrue({"Bats", "ShellCheck", "Node.js 20 or newer", "npm"} <= names)
+        for scope in ("production", "profile-update", "acceptance", "system-install",
+                      "ci", "ci-tools"):
+            with self.subTest(scope=scope):
+                self.assertTrue(names.isdisjoint(
+                    item.name for item in dependencies.REQUIREMENTS[scope]))
+        args = owner_cli.parser().parse_args(
+            ["--prepare-dependencies", "development"])
+        self.assertEqual(args.prepare_dependencies, "development")
+        lab = (ROOT / "lab").read_text(encoding="utf-8")
+        self.assertIn("prepare-dependencies [production|development|", lab)
+
+    def test_development_node_requirement_enforces_the_package_minimum(self):
+        requirement = next(
+            item for item in dependencies.REQUIREMENTS["development"]
+            if item.capability == "node-20")
+        with (mock.patch.object(dependencies, "_executable", return_value=True),
+              mock.patch.object(dependencies.subprocess, "run",
+                                return_value=subprocess.CompletedProcess(
+                                    args=[], returncode=0, stdout="v20.12.0\n"))):
+            okay, detail = dependencies._capability(requirement)
+        self.assertTrue(okay)
+        self.assertIn("v20.12.0", detail)
+        with (mock.patch.object(dependencies, "_executable", return_value=True),
+              mock.patch.object(dependencies.subprocess, "run",
+                                return_value=subprocess.CompletedProcess(
+                                    args=[], returncode=0, stdout="v18.19.0\n"))):
+            okay, detail = dependencies._capability(requirement)
+        self.assertFalse(okay)
+        self.assertIn("20 or newer", detail)
+
     def test_production_workspace_path_has_no_host_mapping_helper_dependency(self):
         for profile, requirements in dependencies.REQUIREMENTS.items():
             with self.subTest(profile=profile):

@@ -94,6 +94,13 @@ for (const forbidden of ['src/engine.ts', 'tests/engine.test.ts', 'package-lock.
     if (files.has(forbidden)) fail(`published tarball unexpectedly contains '${forbidden}'`);
 }
 
+const runtimeCheck = spawnSync(process.execPath, [
+    path.join(root, 'scripts', 'build-runtime.js'), '--check',
+], { encoding: 'utf-8' });
+if (runtimeCheck.status !== 0) {
+    fail(`committed native runtime bundle is stale or invalid\n${runtimeCheck.stderr}`);
+}
+
 console.log(`✅ package entry points exist (${pkg.main}, ${pkg.types}, ${pkg.bin['ticket-engine']})`);
 console.log('✅ main entry exports createTicketEngine');
 console.log('✅ built CLI runs --help');

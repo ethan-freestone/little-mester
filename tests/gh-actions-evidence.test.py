@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,97 @@ class EvidenceCliTests(unittest.TestCase):
         self.evidence_root.mkdir(mode=0o700)
 
     def tearDown(self):
+        active_fd = EVIDENCE.ACTIVE_EVIDENCE_ROOT_FD
+        EVIDENCE.ACTIVE_EVIDENCE_ROOT = None
+        EVIDENCE.ACTIVE_EVIDENCE_ROOT_FD = None
+        if active_fd is not None:
+            os.close(active_fd)
         self.temporary.cleanup()
+
+    def test_default_evidence_root_uses_xdg_state_with_home_fallback(self):
+        xdg_state = self.root / "xdg-state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_state)}, clear=True):
+            self.assertEqual(
+                EVIDENCE.default_evidence_root(),
+                xdg_state / "little-mester" / "gh-actions-evidence",
+            )
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative/state"}, clear=True):
+            self.assertEqual(
+                EVIDENCE.default_evidence_root(),
+                pathlib.Path.home() / ".local" / "state"
+                / "little-mester" / "gh-actions-evidence",
+            )
+
+    def test_evidence_root_requires_private_owned_directory_and_approved_containment(self):
+        approved = self.root / "approved"
+        with mock.patch.object(EVIDENCE, "APPROVED_EVIDENCE_ROOT", approved):
+            outside = self.root / "outside"
+            with self.assertRaises(EVIDENCE.EvidenceError):
+                EVIDENCE.prepare_evidence_root(outside, allow_outside=False)
+
+            root = EVIDENCE.prepare_evidence_root(
+                approved / "candidate", allow_outside=False)
+            self.assertEqual(root.stat().st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+
+            root.chmod(0o750)
+            with self.assertRaises(EVIDENCE.EvidenceError):
+                EVIDENCE.prepare_evidence_root(root, allow_outside=False)
+            root.chmod(0o700)
+            with mock.patch.object(EVIDENCE.os, "getuid", return_value=os.getuid() + 1):
+                with self.assertRaises(EVIDENCE.EvidenceError):
+                    EVIDENCE.prepare_evidence_root(root, allow_outside=False)
+
+    def test_evidence_root_rejects_symlinks_even_with_explicit_outside_approval(self):
+        target = self.root / "target"
+        target.mkdir(mode=0o700)
+        link = self.root / "linked-evidence"
+        link.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "symlink"):
+            EVIDENCE.prepare_evidence_root(link, allow_outside=True)
+
+    def test_evidence_writes_refuse_root_replacement_after_validation(self):
+        root = self.root / "pinned-evidence"
+        root.mkdir(mode=0o700)
+        EVIDENCE.prepare_evidence_root(root, allow_outside=True)
+        moved = self.root / "pinned-evidence-original"
+        root.rename(moved)
+        root.mkdir(mode=0o700)
+
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "changed after it was validated"):
+            EVIDENCE.private_write(root / "should-not-appear.txt", b"private evidence\n")
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "changed after it was validated"):
+            EVIDENCE.read_evidence_file(root / "existing.txt")
+
+        self.assertFalse((root / "should-not-appear.txt").exists())
+        self.assertFalse((moved / "should-not-appear.txt").exists())
+
+    def test_evidence_input_is_opened_beneath_the_pinned_root_without_following_replacements(self):
+        root = self.root / "pinned-input"
+        root.mkdir(mode=0o700)
+        EVIDENCE.prepare_evidence_root(root, allow_outside=True)
+        input_path = root / "run-1" / "logs" / "job.log"
+        EVIDENCE.ensure_private_dir(input_path.parent)
+        input_path.write_text("approved evidence\n", encoding="utf-8")
+        outside = self.root / "outside-secret.txt"
+        outside.write_text("must not be read\n", encoding="utf-8")
+
+        validated = EVIDENCE.resolve_input_path(input_path, root)
+        self.assertEqual(EVIDENCE.read_evidence_file(validated), b"approved evidence\n")
+        input_path.unlink()
+        input_path.symlink_to(outside)
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "cannot open evidence input safely"):
+            EVIDENCE.read_evidence_file(validated)
+        self.assertNotIn("must not be read", str(validated))
+
+    def test_evidence_input_rejects_special_files_without_blocking(self):
+        root = self.root / "special-input"
+        root.mkdir(mode=0o700)
+        EVIDENCE.prepare_evidence_root(root, allow_outside=True)
+        fifo = root / "blocked.log"
+        os.mkfifo(fifo, 0o600)
+        with self.assertRaisesRegex(EVIDENCE.EvidenceError, "not a private regular file"):
+            EVIDENCE.read_evidence_file(fifo)
 
     def test_offline_archive_commands_work_without_credentials_or_environment_fallback(self):
         archive = self.evidence_root / "selected.zip"
@@ -69,6 +160,24 @@ class EvidenceCliTests(unittest.TestCase):
             cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(environment["GH_TOKEN"], result.stdout + result.stderr)
+        self.assertEqual(archive.read_bytes()[:4], b"PK\x03\x04")
+        self.assertEqual(text_file.read_text(encoding="utf-8"), "candidate evidence\n")
+
+    def test_evidence_outputs_are_retained_across_separate_invocations(self):
+        historical = self.evidence_root / "run-previous" / "logs" / "snapshot.log"
+        historical.parent.mkdir(parents=True, mode=0o700)
+        original = "retained evidence from a prior run\n"
+        historical.write_text(original, encoding="utf-8")
+        environment = os.environ.copy()
+
+        for _ in range(2):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--evidence-root", str(self.evidence_root),
+                 "--allow-outside", "search", "--path", str(historical), "--term", "retained"],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(historical.is_file())
+            self.assertEqual(historical.read_text(encoding="utf-8"), original)
 
     def test_online_commands_require_explicit_absolute_secrets_file(self):
         with mock.patch.object(EVIDENCE, "GitHubAPI") as api:

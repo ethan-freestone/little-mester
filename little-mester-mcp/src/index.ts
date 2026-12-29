@@ -25,9 +25,57 @@ const DEFAULT_INDEX: TicketIndex = {
     updated_at: new Date().toISOString(),
 };
 
+export function readRegularFile(filePath: string, maxBytes?: number): string {
+    const flags = fs.constants.O_RDONLY
+        | fs.constants.O_NOFOLLOW
+        | fs.constants.O_NONBLOCK;
+    const fd = fs.openSync(filePath, flags);
+    try {
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.nlink !== 1) {
+            throw new Error(`Refusing unsafe store entry: ${path.basename(filePath)}`);
+        }
+        if (maxBytes !== undefined && opened.size > maxBytes) {
+            throw new Error(`Store entry exceeds the supported size: ${path.basename(filePath)}`);
+        }
+        const content = fs.readFileSync(fd, 'utf-8');
+        const after = fs.fstatSync(fd);
+        if ((after.dev !== opened.dev) || (after.ino !== opened.ino)
+                || after.size !== opened.size || after.nlink !== 1) {
+            throw new Error(`Store entry changed while being read: ${path.basename(filePath)}`);
+        }
+        return content;
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+export function readRegularFileIfExists(filePath: string, maxBytes?: number): string | undefined {
+    try {
+        return readRegularFile(filePath, maxBytes);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+    }
+}
+
+export function isRegularFile(filePath: string): boolean {
+    let info: fs.Stats;
+    try {
+        info = fs.lstatSync(filePath);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+    }
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) {
+        throw new Error(`Refusing unsafe store entry: ${path.basename(filePath)}`);
+    }
+    return true;
+}
+
 export function readIndex(indexPath: string): TicketIndex {
-    if (!fs.existsSync(indexPath)) return DEFAULT_INDEX;
-    const content = fs.readFileSync(indexPath, 'utf-8');
+    const content = readRegularFileIfExists(indexPath);
+    if (content === undefined) return DEFAULT_INDEX;
     const parsed = JSON.parse(content) as Partial<TicketIndex>;
     return {
         schemaVersion: parsed.schemaVersion || SCHEMA_VERSION,
@@ -100,8 +148,8 @@ export function reconstructIndex(ticketDir: string): TicketIndex {
         const filePath = path.join(ticketDir, e.file_path);
         let status = 'draft';
         let area = '';
-        if (fs.existsSync(filePath)) {
-            const raw = fs.readFileSync(filePath, 'utf-8');
+        const raw = readRegularFileIfExists(filePath);
+        if (raw !== undefined) {
             const ticket = JSON.parse(raw);
             status = ticket.status || 'draft';
             area = ticket.area || '';

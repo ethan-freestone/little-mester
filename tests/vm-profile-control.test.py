@@ -988,7 +988,8 @@ class RequestTests(unittest.TestCase):
         finally:
             os.close(write_fd)
         try:
-            return CONTROL._read_request(read_fd)
+            with mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"):
+                return CONTROL._read_request(read_fd)
         finally:
             os.close(read_fd)
 
@@ -1056,6 +1057,216 @@ class RequestTests(unittest.TestCase):
         trailing_guest_stdin = (json.dumps(base, sort_keys=True, separators=(",", ":"))
                                 + "\nnot-guest-stdin").encode("ascii")
         self.assertEqual(self.read_request(trailing_guest_stdin)["operation"], "exec")
+
+    def test_mcp_protocol_requires_explicit_typed_enablement_and_store(self):
+        enabled = self.read_request(
+            b'{"schema_version":1,"operation":"mcp","name":"dev",'
+            b'"mcp_enabled":true,"ticket_store":"/workspace/acceptance-tickets"}\n')
+        self.assertEqual(enabled, {
+            "operation": "mcp", "name": "dev", "runtime_sha": None,
+            "workspace_path": None, "repository": None,
+            "unsafe_recurse": False, "reassign": False,
+            "mcp_enabled": True, "ticket_store": "/workspace/acceptance-tickets",
+        })
+        disabled = self.read_request(
+            b'{"schema_version":1,"operation":"mcp","name":"dev",'
+            b'"mcp_enabled":false}\n')
+        self.assertFalse(disabled["mcp_enabled"])
+        self.assertIsNone(disabled["ticket_store"])
+
+        invalid = (
+            {"schema_version": 1, "operation": "mcp", "name": "dev",
+             "mcp_enabled": True},
+            {"schema_version": 1, "operation": "mcp", "name": "dev",
+             "mcp_enabled": True, "ticket_store": "relative/tickets"},
+            {"schema_version": 1, "operation": "mcp", "name": "dev",
+             "mcp_enabled": True, "ticket_store": "/tmp/../tickets"},
+            {"schema_version": 1, "operation": "mcp", "name": "dev",
+             "mcp_enabled": False, "ticket_store": "/workspace/docs/tickets"},
+            {"schema_version": 1, "operation": "mcp", "name": "dev",
+             "mcp_enabled": 1, "ticket_store": "/workspace/docs/tickets"},
+        )
+        for request in invalid:
+            with self.subTest(request=request), self.assertRaises(CONTROL.Refused):
+                self.read_request(
+                    (json.dumps(request, sort_keys=True, separators=(",", ":"))
+                     + "\n").encode("utf-8"))
+
+    def test_mcp_policy_loads_from_the_installed_fixed_library(self):
+        with tempfile.TemporaryDirectory(prefix="profile-mcp-fixed-lib-") as temporary:
+            fixed_lib = pathlib.Path(temporary) / "usr/lib/little-mester-vm"
+            fixed_lib.mkdir(parents=True)
+            source = ROOT / "lib/vm/mcp-profile-settings.py"
+            destination = fixed_lib / "mcp-profile-settings.py"
+            shutil.copyfile(source, destination)
+            with mock.patch.object(CONTROL, "FIXED_LIB", fixed_lib):
+                policy = CONTROL._mcp_settings_policy()
+            self.assertEqual(pathlib.Path(policy.__file__), destination)
+
+
+class NativeMcpProfileSettingsTests(unittest.TestCase):
+    @staticmethod
+    def settings_policy():
+        with mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"):
+            return CONTROL._mcp_settings_policy()
+
+    def make_guest_handle(self, guest_root: pathlib.Path):
+        class FakeGuestFS:
+            def _path(self, guest_path):
+                return guest_root / guest_path.lstrip("/")
+
+            def lstatns(self, guest_path):
+                info = os.lstat(self._path(guest_path))
+                return {
+                    "st_dev": info.st_dev, "st_ino": info.st_ino,
+                    "st_mode": info.st_mode, "st_nlink": info.st_nlink,
+                    "st_uid": 0, "st_gid": 0, "st_size": info.st_size,
+                }
+
+            def read_file(self, guest_path):
+                return self._path(guest_path).read_bytes()
+
+            def is_symlink(self, guest_path):
+                return self._path(guest_path).is_symlink()
+
+            def exists(self, guest_path):
+                return os.path.lexists(self._path(guest_path))
+
+            def write(self, guest_path, payload):
+                self._path(guest_path).write_bytes(payload)
+                self._path(guest_path).chmod(0o600)
+
+            def chown(self, _uid, _gid, _guest_path):
+                return None
+
+            def chmod(self, mode, guest_path):
+                self._path(guest_path).chmod(mode)
+
+            def rename(self, source, destination):
+                os.replace(self._path(source), self._path(destination))
+
+            def rm(self, guest_path):
+                self._path(guest_path).unlink()
+
+        return FakeGuestFS()
+
+    def test_owner_settings_replace_is_atomic_and_disable_needs_no_store(self):
+        with tempfile.TemporaryDirectory(prefix="profile-mcp-settings-") as temporary:
+            guest_root = pathlib.Path(temporary) / "guest"
+            (guest_root / "etc" / "opencode").mkdir(parents=True, mode=0o755)
+            (guest_root / "etc" / "opencode").chmod(0o755)
+            handle = self.make_guest_handle(guest_root)
+            policy = self.settings_policy()
+            path = guest_root / policy.GUEST_SETTINGS_PATH.lstrip("/")
+            enabled = policy.encode_settings(
+                enabled=True, ticket_store="/workspace/acceptance-tickets")
+            disabled = policy.encode_settings(enabled=False)
+
+            with mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"):
+                CONTROL._guestfs_replace_profile_mcp_settings(handle, enabled)
+            self.assertEqual(path.read_bytes(), enabled)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertEqual(policy.decode_settings(path.read_bytes())["ticket_store"],
+                             "/workspace/acceptance-tickets")
+
+            with mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"):
+                CONTROL._guestfs_replace_profile_mcp_settings(handle, disabled)
+            self.assertEqual(policy.decode_settings(path.read_bytes()), {
+                "schema_version": 1, "enabled": False,
+            })
+
+    def test_profile_control_only_changes_mcp_while_stopped(self):
+        mapping = {
+            "state": "ready",
+            "runtime": {"sha": "a" * 40, "manifest_sha256": "b" * 64},
+        }
+        instance = SimpleNamespace(
+            vm_unit="vm.service", proxy_unit="proxy.service",
+            workspace_unit="workspace.service", metrics_unit="metrics.service")
+        events = []
+        policy = self.settings_policy()
+        with (mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"),
+              mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(object(), mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              mock.patch.object(CONTROL, "_require_profile_units_stopped",
+                                side_effect=lambda _instance: events.append("stopped-check")),
+              mock.patch.object(CONTROL, "_profile_guest_launcher_update",
+                                side_effect=lambda *args, **kwargs:
+                                events.append(kwargs["mcp_settings_payload"]))):
+            result = CONTROL._owner_operation_unlocked(
+                "mcp", "dev", None, 1000, mcp_enabled=True,
+                ticket_store="/workspace/acceptance-tickets")
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events[0], "stopped-check")
+        self.assertEqual(
+            policy.decode_settings(events[1]),
+            {"schema_version": 1, "enabled": True,
+             "ticket_store": "/workspace/acceptance-tickets"},
+        )
+
+        with (mock.patch.object(CONTROL, "FIXED_LIB", ROOT / "lib/vm"),
+              mock.patch.object(CONTROL, "_require_owner"),
+              mock.patch.object(CONTROL, "_load_profile",
+                                return_value=(object(), mapping, instance)),
+              mock.patch.object(CONTROL, "_systemd_state", return_value="inactive"),
+              mock.patch.object(CONTROL, "_require_profile_units_stopped",
+                                side_effect=CONTROL.Refused("profile is running")),
+              mock.patch.object(CONTROL, "_profile_guest_launcher_update") as update):
+            with self.assertRaisesRegex(CONTROL.Refused, "profile is running"):
+                CONTROL._owner_operation_unlocked(
+                    "mcp", "dev", None, 1000, mcp_enabled=False)
+            update.assert_not_called()
+
+    def test_profile_runtime_asset_sync_preserves_settings_and_ticket_store_data(self):
+        with tempfile.TemporaryDirectory(prefix="profile-mcp-runtime-") as temporary:
+            policy = self.settings_policy()
+            guest_root = pathlib.Path(temporary) / "guest"
+            guest_root.mkdir(mode=0o755)
+            (guest_root / "etc" / "opencode").mkdir(parents=True, mode=0o755)
+            (guest_root / "etc" / "opencode").chmod(0o755)
+            rendered = SESSION_CONTRACT.add_protected_session(
+                {"write_files": []},
+                host_private="migration-placeholder-private",
+                host_public="ssh-ed25519 AAAA migration-placeholder",
+                control_public="ssh-ed25519 AAAA migration-placeholder",
+                workspace_path="/workspace")
+            runtime_assets = {}
+            for row in rendered["write_files"]:
+                payload = (base64.b64decode(row["content"], validate=True)
+                           if row.get("encoding") == "b64"
+                           else row["content"].encode("utf-8"))
+                runtime_assets[row["path"]] = (
+                    payload, row["permissions"])
+            update_assets = {}
+            for path, (payload, mode) in runtime_assets.items():
+                target = guest_root / path.lstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                target.write_bytes(payload)
+                target.chmod(int(mode, 8))
+                if path in CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS:
+                    update_assets[path] = (payload, mode)
+            settings_payload = policy.encode_settings(
+                enabled=True, ticket_store="/workspace/disposable")
+            settings_path = guest_root / policy.GUEST_SETTINGS_PATH.lstrip("/")
+            settings_path.write_bytes(settings_payload)
+            settings_path.chmod(0o644)
+            store_root = guest_root / "workspace" / "disposable"
+            store_root.mkdir(parents=True, mode=0o700)
+            ticket_before = store_root / "ticket-001.json"
+            ticket_before.write_text('{"number":1}\n', encoding="ascii")
+            handle = self.make_guest_handle(guest_root)
+
+            CONTROL._sync_profile_guest_launchers(handle, update_assets, update_assets)
+
+            self.assertEqual(settings_path.read_bytes(), settings_payload)
+            self.assertEqual(ticket_before.read_text(encoding="ascii"), '{"number":1}\n')
+            self.assertNotIn(
+                policy.GUEST_SETTINGS_PATH,
+                CONTROL.PROFILE_UPDATABLE_GUEST_ASSETS,
+            )
 
 
 class RuntimeInventoryTests(unittest.TestCase):
@@ -1127,6 +1338,23 @@ class RuntimeInventoryTests(unittest.TestCase):
                 unexpected.write_text("unexpected\n", encoding="ascii")
                 with self.assertRaisesRegex(CONTROL.Refused, "unexpected or unsafe file"):
                     CONTROL._runtime_manifest(sha)
+
+    def test_exact_pre_native_mcp_runtime_inventory_is_accepted(self):
+        sha = "d" * 40
+        inventory = CONTROL._runtime_install_inventory()["legacy-pre-native-mcp"]
+        expected = dict(CONTROL.PROFILE_RUNTIME_FILES)
+        expected.pop("lib/vm/mcp-profile-settings.py")
+        expected.pop("lib/vm/little-mester-mcp.cjs")
+        self.assertEqual(inventory, expected)
+        with tempfile.TemporaryDirectory(prefix="lm-pre-native-mcp-runtime-") as temporary:
+            runtime_root = pathlib.Path(temporary)
+            _tree, expected_digest = self.make_runtime(
+                runtime_root, sha, inventory=inventory)
+            with (mock.patch.object(CONTROL, "_runtime_root", return_value=runtime_root),
+                  mock.patch.object(CONTROL, "_check_protected_ancestry"),
+                  self.root_owned_stats(runtime_root)[0],
+                  self.root_owned_stats(runtime_root)[1]):
+                self.assertEqual(CONTROL._runtime_manifest(sha), expected_digest)
 
     def root_owned_stats(self, root: pathlib.Path):
         real_stat, real_fstat = os.stat, os.fstat
@@ -1246,6 +1474,8 @@ class RuntimeInventoryTests(unittest.TestCase):
                     CONTROL, "_verify_control_manifest", return_value={}))
                 stack.enter_context(mock.patch.object(
                     CONTROL, "__file__", str(control_entrypoint)))
+                stack.enter_context(mock.patch.object(
+                    CONTROL.sys, "dont_write_bytecode", True))
                 for patcher in self.root_owned_stats(runtime_parent):
                     stack.enter_context(patcher)
                 try:
@@ -12329,7 +12559,7 @@ class SignedBundleTests(unittest.TestCase):
 
         source_assets = {
             relative: historical_sources[relative][0]
-            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_AFTER_LEGACY_RECEIPTS
+            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_ADDITIONS_WITH_HISTORICAL_SOURCE
         }
         browser_relative = "lib/vm/browser-auth-session.py"
         callback_relative = "lib/vm/callback-listener.py"
@@ -12690,6 +12920,7 @@ class SignedBundleTests(unittest.TestCase):
             "lib/vm/profile-control-core.py": execdir / "profile-control-core.py",
             "lib/vm/vm-instance.py": execdir / "vm-instance.py",
             "lib/vm/vm-code-lock.py": lib / "vm-code-lock.py",
+            "lib/vm/mcp-profile-settings.py": lib / "mcp-profile-settings.py",
             "lib/vm/profile-control.py": execdir / "profile-control",
             "lib/vm/profile-virtiofs-root.json": lib / "profile-virtiofs-root.json",
             "sudoers/little-mester-vm-profile-control":
@@ -13063,10 +13294,15 @@ class SignedBundleTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             check=True)
         candidate_sha = result.stdout.decode("ascii").strip()
-        committed_payloads = {
-            relative: CI_PROFILE.SINGLETON_CI.git_object_bytes(candidate_sha, relative)
-            for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
-        }
+        try:
+            committed_payloads = {
+                relative: CI_PROFILE.SINGLETON_CI.git_object_bytes(candidate_sha, relative)
+                for relative in INSTALLER.PROFILE_CONTROL_BUNDLE_FILES
+            }
+        except RuntimeError:
+            # Local review can add files that are not in HEAD yet. Hosted CI
+            # still requires the complete committed candidate inventory.
+            committed_payloads = {}
         if committed_payloads == self.payloads:
             # The temporary signer is confined to this local unit-test fixture;
             # the hosted qualification program has no key-generation path.

@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Native MCP settings, trusted runtime, and prerequisite contracts."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def load(name: str, relative: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+SETTINGS = load("native_mcp_profile_settings", "lib/vm/mcp-profile-settings.py")
+CLI_CONFIG = load("native_mcp_cli_config", "lib/vm/opencode-cli-config.py")
+SESSION = load("native_mcp_session_contract", "lib/vm/parent-session-contract.py")
+HOST_DEPS = load("native_mcp_host_dependencies", "lib/vm/host-dependencies.py")
+
+
+class NativeMcpSettingsTests(unittest.TestCase):
+    def test_disabled_settings_need_no_store(self):
+        encoded = SETTINGS.encode_settings(enabled=False)
+        self.assertEqual(
+            json.loads(encoded),
+            {"schema_version": 1, "enabled": False},
+        )
+        self.assertEqual(SETTINGS.decode_settings(encoded)["enabled"], False)
+
+    def test_enabled_settings_require_an_absolute_normalized_store(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-store-") as temporary:
+            store = pathlib.Path(temporary) / "tickets"
+            document = SETTINGS.validate_settings({
+                "schema_version": 1,
+                "enabled": True,
+                "ticket_store": str(store),
+            })
+            self.assertEqual(document["ticket_store"], str(store))
+            self.assertEqual(
+                SETTINGS.decode_settings(SETTINGS.encode_settings(
+                    enabled=True, ticket_store=str(store))),
+                document,
+            )
+
+        for path in ("docs/tickets", "/tmp/../tickets", "/tmp/tickets\n", ""):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                SETTINGS.validate_settings({
+                    "schema_version": 1,
+                    "enabled": True,
+                    "ticket_store": path,
+                })
+
+    def test_protected_launcher_settings_reader_checks_identity_and_enablement(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-settings-reader-") as temporary:
+            path = pathlib.Path(temporary) / "little-mester-mcp.json"
+            store = pathlib.Path(temporary) / "tickets"
+            path.write_bytes(SETTINGS.encode_settings(enabled=True, ticket_store=str(store)))
+            path.chmod(0o600)
+            self.assertEqual(
+                SETTINGS.assigned_ticket_store(
+                    path, expected_uid=os.getuid(), expected_mode=0o600),
+                str(store),
+            )
+            with self.assertRaisesRegex(ValueError, "unsafe metadata"):
+                SETTINGS.assigned_ticket_store(
+                    path, expected_uid=os.getuid(), expected_mode=0o644)
+
+            path.write_bytes(SETTINGS.encode_settings(enabled=False))
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                SETTINGS.assigned_ticket_store(
+                    path, expected_uid=os.getuid(), expected_mode=0o600)
+
+            target = pathlib.Path(temporary) / "target.json"
+            target.write_bytes(SETTINGS.encode_settings(
+                enabled=True, ticket_store=str(store)))
+            path.unlink()
+            path.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "unsafe metadata"):
+                SETTINGS.assigned_ticket_store(
+                    path, expected_uid=os.getuid(), expected_mode=0o600)
+
+    def test_settings_schema_rejects_ambiguous_or_extra_fields(self):
+        cases = (
+            {"schema_version": 2, "enabled": False},
+            {"schema_version": 1, "enabled": 1},
+            {"schema_version": 1, "enabled": False, "ticket_store": "/tmp/tickets"},
+            {"schema_version": 1, "enabled": True},
+            {"schema_version": 1, "enabled": True, "ticket_store": "/tmp/tickets",
+             "workspace": "/workspace"},
+        )
+        for document in cases:
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                SETTINGS.validate_settings(document)
+
+    def test_cli_overlay_never_contains_server_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-config-") as temporary:
+            root = pathlib.Path(temporary)
+            user_config = root / "cli.json"
+            settings = root / "mcp.json"
+            user_config.write_text("{}", encoding="utf-8")
+
+            base = CLI_CONFIG.build_cli_config(user_config=user_config)
+            self.assertNotIn("mcp", base)
+
+            settings.write_bytes(SETTINGS.encode_settings(enabled=False))
+            disabled = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+            self.assertFalse(disabled["mcp"]["servers"]["little-mester"]["enabled"])
+
+    def test_server_config_uses_only_trusted_v2_server_and_assigned_store(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-config-") as temporary:
+            root = pathlib.Path(temporary)
+            settings = root / "mcp.json"
+            store = root / "assigned-tickets"
+            settings.write_bytes(SETTINGS.encode_settings(
+                enabled=True, ticket_store=str(store)))
+
+            config = CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+            server = config["mcp"]["servers"]["little-mester"]
+            self.assertEqual(server["type"], "local")
+            self.assertEqual(server["command"], ["/usr/local/libexec/lm-mcp-server"])
+            self.assertEqual(server["cwd"], "/usr/local/libexec")
+            self.assertTrue(server["enabled"])
+            self.assertNotIn("environment", server)
+            self.assertNotIn(str(store), json.dumps(config))
+            self.assertNotIn("mcpServers", config)
+
+    def test_enabled_invalid_settings_fail_without_a_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-config-") as temporary:
+            root = pathlib.Path(temporary)
+            settings = root / "mcp.json"
+            settings.write_text(
+                json.dumps({"schema_version": 1, "enabled": True}),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ValueError):
+                CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+
+    def test_settings_file_symlink_and_unsafe_metadata_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="native-mcp-config-") as temporary:
+            root = pathlib.Path(temporary)
+            settings = root / "mcp.json"
+            target = root / "target.json"
+            target.write_bytes(SETTINGS.encode_settings(enabled=False))
+            settings.symlink_to(target)
+            with self.assertRaises(ValueError):
+                CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+
+            settings.unlink()
+            settings.write_bytes(SETTINGS.encode_settings(enabled=False))
+            settings.chmod(0o600)
+            with self.assertRaises(ValueError):
+                CLI_CONFIG.build_server_config(
+                    mcp_settings_path=settings,
+                    trusted_mcp_settings=True)
+
+            settings.unlink()
+            os.mkfifo(settings, 0o600)
+            with self.assertRaisesRegex(ValueError, "unsafe metadata"):
+                CLI_CONFIG.build_server_config(mcp_settings_path=settings)
+
+    def test_trusted_runtime_assets_are_in_the_immutable_guest_contract(self):
+        assets = SESSION.assets_for_workspace("/workspace")
+        bundle = "/usr/local/libexec/little-mester-mcp.cjs"
+        launcher = "/usr/local/libexec/lm-mcp-server"
+        settings_helper = "/usr/local/libexec/mcp-profile-settings.py"
+        self.assertIn(bundle, assets)
+        self.assertIn(launcher, assets)
+        self.assertIn(settings_helper, assets)
+        self.assertEqual(assets[bundle][1], "0644")
+        self.assertEqual(assets[launcher][1], "0755")
+        self.assertIn(b"/usr/bin/env -i", assets[launcher][0])
+        self.assertIn(b"/usr/bin/node", assets[launcher][0])
+        self.assertIn(b"mcp-profile-settings.py --ticket-store", assets[launcher][0])
+        self.assertIn(b"TICKET_DIR=", assets[launcher][0])
+        self.assertNotIn(b"ticket_dir=${TICKET_DIR-}", assets[launcher][0])
+        self.assertNotIn(b"NODE_PATH", assets[launcher][0])
+        self.assertNotIn(b"NODE_OPTIONS", assets[launcher][0])
+        self.assertNotIn(b"/workspace", assets[launcher][0])
+        self.assertIn("|| exit 78", SESSION.PROFILE_CLI_CONFIG_SCRIPT)
+        self.assertIn("OPENCODE_CONFIG_CONTENT", SESSION.PROFILE_CLI_CONFIG_SCRIPT)
+        self.assertIn("OPENCODE_CONFIG_CONTENT", SESSION.OPENCODE_RUNNER.decode("utf-8"))
+        self.assertNotIn("/etc/opencode/little-mester-mcp.json",
+                         SESSION.ASSETS)
+
+    @unittest.skipUnless(shutil.which("opencode") and shutil.which("node"),
+                         "native OpenCode and Node.js are unavailable")
+    def test_installed_opencode_server_config_consumes_native_mcp_registration(self):
+        bundle = ROOT / "lib/vm/little-mester-mcp.cjs"
+        if not bundle.is_file():
+            self.skipTest("compiled native MCP bundle is unavailable")
+        with tempfile.TemporaryDirectory(prefix="native-mcp-opencode-smoke-") as temporary:
+            root = pathlib.Path(temporary)
+            store = root / "tickets"
+            store.mkdir(mode=0o700)
+            (store / "_index.json").write_text(
+                json.dumps({"schemaVersion": 1, "next_number": 1, "entries": [],
+                            "updated_at": "2026-12-29T00:00:00.000Z"}),
+                encoding="utf-8")
+            config = {
+                "mcp": {
+                    "servers": {
+                        "little-mester": {
+                            "type": "local",
+                            "command": [shutil.which("node"), str(bundle)],
+                            "cwd": str(ROOT),
+                            "environment": {"TICKET_DIR": str(store)},
+                        },
+                    },
+                },
+            }
+            environment = {
+                "HOME": str(root),
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "OPENCODE_CONFIG_CONTENT": json.dumps(config, separators=(",", ":")),
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                "OPENCODE_DISABLE_TELEMETRY": "1",
+                "OPENCODE_DISABLE_SHARE": "1",
+            }
+            result = subprocess.run(
+                [shutil.which("opencode"), "--standalone", "--print-logs", "run",
+                 "--model", "unknown/native-mcp-smoke-provider", "probe"],
+                cwd=root, env=environment, capture_output=True, text=True, timeout=30)
+            combined = result.stdout + result.stderr
+            self.assertIn('message="mcp connected" server=little-mester', combined)
+            self.assertIn("Model unavailable", combined)
+            self.assertEqual(
+                [path.name for path in store.glob("ticket-*.json")], [])
+
+    def test_development_dependencies_are_distinct_and_exposed(self):
+        self.assertIn("development", HOST_DEPS.REQUIREMENTS)
+        development = {item.name for item in HOST_DEPS.REQUIREMENTS["development"]}
+        self.assertTrue({"Bats", "ShellCheck", "Node.js 20 or newer", "npm"} <= development)
+        for scope in ("production", "profile-update", "acceptance", "system-install",
+                      "ci", "ci-tools"):
+            scope_names = {item.name for item in HOST_DEPS.REQUIREMENTS[scope]}
+            self.assertTrue(development.isdisjoint(scope_names), scope)
+        lab = (ROOT / "lab").read_text(encoding="utf-8")
+        self.assertIn("prepare-dependencies [production|development|", lab)
+
+
+if __name__ == "__main__":
+    unittest.main()

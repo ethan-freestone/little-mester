@@ -36,8 +36,22 @@ from collections.abc import Iterable
 from typing import Any
 
 DEFAULT_REPO = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_EVIDENCE_ROOT = pathlib.Path("/tmp/opencode/vm-profiles-ci-48586802287")
+
+
+def default_evidence_root() -> pathlib.Path:
+    """Choose the app-private evidence directory under the user's XDG state home."""
+    raw_state_home = os.environ.get("XDG_STATE_HOME", "")
+    state_home = pathlib.Path(raw_state_home) if raw_state_home else pathlib.Path.home() / ".local" / "state"
+    if not state_home.is_absolute():
+        state_home = pathlib.Path.home() / ".local" / "state"
+    return pathlib.Path(os.path.abspath(
+        state_home / "little-mester" / "gh-actions-evidence"))
+
+
+DEFAULT_EVIDENCE_ROOT = default_evidence_root()
 APPROVED_EVIDENCE_ROOT = DEFAULT_EVIDENCE_ROOT
+ACTIVE_EVIDENCE_ROOT: pathlib.Path | None = None
+ACTIVE_EVIDENCE_ROOT_FD: int | None = None
 API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
 MAX_API_BYTES = 20 * 1024 * 1024
@@ -90,37 +104,248 @@ def within(path: pathlib.Path, root: pathlib.Path) -> bool:
         return False
 
 
-def ensure_private_dir(path: pathlib.Path) -> pathlib.Path:
+def within_lexical(path: pathlib.Path, root: pathlib.Path) -> bool:
     try:
+        pathlib.Path(os.path.abspath(path)).relative_to(pathlib.Path(os.path.abspath(root)))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def reject_symlink_components(path: pathlib.Path) -> None:
+    absolute = pathlib.Path(os.path.abspath(path))
+    current = pathlib.Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise EvidenceError("cannot inspect evidence directory path safely") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise EvidenceError("evidence directory path contains a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise EvidenceError("evidence directory path contains a non-directory component")
+
+
+def _ensure_private_dir_by_path(path: pathlib.Path) -> pathlib.Path:
+    try:
+        path = pathlib.Path(os.path.abspath(path))
+        reject_symlink_components(path)
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        resolved = path.resolve()
-        mode = stat.S_IMODE(resolved.stat().st_mode)
-        if mode & 0o077:
+        reject_symlink_components(path)
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
             raise EvidenceError("evidence directory permissions are not private")
-        return resolved
+        return path
     except EvidenceError:
         raise
     except OSError:
         raise EvidenceError("cannot prepare private evidence directory") from None
 
 
+def _evidence_relative_path(path: pathlib.Path) -> pathlib.PurePath:
+    if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
+        raise EvidenceError("private evidence root is not pinned")
+    absolute = pathlib.Path(os.path.abspath(path))
+    try:
+        relative = absolute.relative_to(ACTIVE_EVIDENCE_ROOT)
+    except ValueError:
+        raise EvidenceError("evidence path is outside the pinned private root") from None
+    if any(part in ("", ".", "..") for part in relative.parts):
+        raise EvidenceError("evidence path has an unsafe component")
+    return relative
+
+
+def _assert_active_evidence_root() -> None:
+    if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
+        return
+    try:
+        reject_symlink_components(ACTIVE_EVIDENCE_ROOT)
+        named = ACTIVE_EVIDENCE_ROOT.lstat()
+        opened = os.fstat(ACTIVE_EVIDENCE_ROOT_FD)
+    except (EvidenceError, OSError):
+        raise EvidenceError("pinned evidence root is no longer available") from None
+    if (not stat.S_ISDIR(named.st_mode) or named.st_uid != os.getuid()
+            or stat.S_IMODE(named.st_mode) != 0o700
+            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)):
+        raise EvidenceError("evidence root changed after it was validated")
+
+
+def _open_directory_path_without_symlinks(path: pathlib.Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    current_fd: int | None = None
+    try:
+        current_fd = os.open(path.anchor, flags)
+        for component in path.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+        if current_fd is None:
+            raise OSError("evidence root has no directory descriptor")
+        result = current_fd
+        current_fd = None
+        return result
+    except OSError:
+        raise EvidenceError("cannot pin evidence directory without following symlinks") from None
+    finally:
+        if current_fd is not None:
+            os.close(current_fd)
+
+
+def _open_evidence_directory(path: pathlib.Path, *, create: bool) -> int:
+    if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
+        absolute = pathlib.Path(os.path.abspath(path))
+        return _open_directory_path_without_symlinks(absolute)
+
+    _assert_active_evidence_root()
+    relative = _evidence_relative_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    current_fd = os.dup(ACTIVE_EVIDENCE_ROOT_FD)
+    try:
+        root_info = os.fstat(current_fd)
+        if (not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid()
+                or stat.S_IMODE(root_info.st_mode) != 0o700):
+            raise EvidenceError("evidence root permissions are not private")
+        for component in relative.parts:
+            try:
+                next_fd = os.open(component, flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise EvidenceError("private evidence directory is unavailable") from None
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(component, flags, dir_fd=current_fd)
+            info = os.fstat(next_fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                os.close(next_fd)
+                raise EvidenceError("evidence directory permissions are not private")
+            os.close(current_fd)
+            current_fd = next_fd
+        _assert_active_evidence_root()
+        result = current_fd
+        current_fd = -1
+        return result
+    except EvidenceError:
+        raise
+    except OSError:
+        raise EvidenceError("cannot open private evidence directory safely") from None
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
+def ensure_private_dir(path: pathlib.Path) -> pathlib.Path:
+    if ACTIVE_EVIDENCE_ROOT is None or ACTIVE_EVIDENCE_ROOT_FD is None:
+        return _ensure_private_dir_by_path(path)
+    absolute = pathlib.Path(os.path.abspath(path))
+    try:
+        absolute.relative_to(ACTIVE_EVIDENCE_ROOT)
+    except ValueError:
+        raise EvidenceError("evidence directory is outside the pinned private root") from None
+    fd = _open_evidence_directory(absolute, create=True)
+    os.close(fd)
+    return absolute
+
+
 def prepare_evidence_root(path: pathlib.Path, allow_outside: bool) -> pathlib.Path:
-    resolved = path.expanduser().resolve(strict=False)
-    if not allow_outside and not within(resolved, APPROVED_EVIDENCE_ROOT):
-        raise EvidenceError("evidence root must remain under the approved /tmp/opencode directory")
-    return ensure_private_dir(resolved)
+    global ACTIVE_EVIDENCE_ROOT, ACTIVE_EVIDENCE_ROOT_FD
+    candidate = path.expanduser()
+    if not candidate.is_absolute():
+        candidate = pathlib.Path.cwd() / candidate
+    resolved = pathlib.Path(os.path.abspath(candidate))
+    if not allow_outside and not within_lexical(resolved, APPROVED_EVIDENCE_ROOT):
+        raise EvidenceError("evidence root must remain under the approved XDG state directory")
+    private = _ensure_private_dir_by_path(resolved)
+    root_fd = _open_directory_path_without_symlinks(private)
+    info = os.fstat(root_fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        os.close(root_fd)
+        raise EvidenceError("evidence directory permissions are not private")
+    old_fd = ACTIVE_EVIDENCE_ROOT_FD
+    ACTIVE_EVIDENCE_ROOT = private
+    ACTIVE_EVIDENCE_ROOT_FD = root_fd
+    if old_fd is not None:
+        os.close(old_fd)
+    return private
 
 
 def resolve_input_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Path:
-    path = value.expanduser().resolve(strict=True)
-    if not within(path, evidence_root):
+    _assert_active_evidence_root()
+    path = pathlib.Path(os.path.abspath(value.expanduser()))
+    if not within_lexical(path, evidence_root):
         raise EvidenceError("input path is outside the private evidence root")
-    if not path.is_file() and not path.is_dir():
+    reject_symlink_components(path.parent)
+    try:
+        info = path.lstat()
+    except OSError:
+        raise EvidenceError("input path is unavailable inside the private evidence root") from None
+    if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
         raise EvidenceError("input path is not a regular file or directory")
+    if ACTIVE_EVIDENCE_ROOT_FD is not None:
+        _evidence_relative_path(path)
     return path
 
 
+def read_evidence_file(path: pathlib.Path, *,
+                       max_bytes: int = MAX_TOTAL_MEMBER_BYTES) -> bytes:
+    """Read an evidence file through a descriptor rooted beneath pinned XDG state."""
+    absolute = pathlib.Path(os.path.abspath(path))
+    parent_fd: int | None = None
+    file_fd: int | None = None
+    try:
+        if ACTIVE_EVIDENCE_ROOT_FD is not None:
+            _assert_active_evidence_root()
+            _evidence_relative_path(absolute)
+            parent_fd = _open_evidence_directory(absolute.parent, create=False)
+            file_fd = os.open(
+                absolute.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=parent_fd,
+            )
+        else:
+            reject_symlink_components(absolute.parent)
+            file_fd = os.open(
+                absolute,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise EvidenceError("evidence input is not a private regular file")
+        if before.st_size > max_bytes:
+            raise EvidenceError("evidence input exceeds the supported size limit")
+        chunks = bytearray()
+        while len(chunks) <= max_bytes:
+            block = os.read(file_fd, min(1024 * 1024, max_bytes + 1 - len(chunks)))
+            if not block:
+                break
+            chunks.extend(block)
+        after = os.fstat(file_fd)
+        if (len(chunks) != before.st_size or after.st_size != before.st_size
+                or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+                or after.st_nlink != 1):
+            raise EvidenceError("evidence input changed while being read")
+        _assert_active_evidence_root()
+        return bytes(chunks)
+    except EvidenceError:
+        raise
+    except OSError:
+        raise EvidenceError("cannot open evidence input safely beneath the private root") from None
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def output_path(value: pathlib.Path, evidence_root: pathlib.Path) -> pathlib.Path:
+    _assert_active_evidence_root()
     path = value.expanduser()
     if not path.is_absolute():
         path = evidence_root / path
@@ -307,22 +532,34 @@ class GitHubAPI:
         request = urllib.request.Request(start_url, headers=self.api_headers, method="GET")
         current_url: str | None = None
         response: Any | None = None
+        temp_dir_fd: int | None = None
         try:
+            if ACTIVE_EVIDENCE_ROOT_FD is not None:
+                temp_dir_fd = _open_evidence_directory(temp_dir, create=False)
+                private_temp_dir = pathlib.Path(f"/proc/self/fd/{temp_dir_fd}")
+            else:
+                private_temp_dir = ensure_private_dir(temp_dir)
             response = self.opener.open(request, timeout=45)
         except urllib.error.HTTPError as error:
             if error.code not in (301, 302, 303, 307, 308):
+                if temp_dir_fd is not None:
+                    os.close(temp_dir_fd)
                 raise EvidenceError(f"archive API returned HTTP {error.code}") from None
             location = error.headers.get("Location")
             if not location:
+                if temp_dir_fd is not None:
+                    os.close(temp_dir_fd)
                 raise EvidenceError("archive API redirect had no Location header") from None
             current_url = urllib.parse.urljoin(start_url, location)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            if temp_dir_fd is not None:
+                os.close(temp_dir_fd)
             raise EvidenceError("archive API request failed (details suppressed)") from None
 
         temp_path: pathlib.Path | None = None
         content_type = "unknown"
         try:
-            fd, name = tempfile.mkstemp(prefix=".actions-download-", dir=temp_dir)
+            fd, name = tempfile.mkstemp(prefix=".actions-download-", dir=private_temp_dir)
             temp_path = pathlib.Path(name)
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as sink:
@@ -367,6 +604,7 @@ class GitHubAPI:
                 data = source.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise EvidenceError("download exceeded the configured size limit")
+            _assert_active_evidence_root()
             final_host = urllib.parse.urlsplit(current_url).hostname if current_url else "api.github.com"
             return data, final_host or "api.github.com", content_type
         except EvidenceError:
@@ -384,6 +622,8 @@ class GitHubAPI:
                     temp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if temp_dir_fd is not None:
+                os.close(temp_dir_fd)
 
     @staticmethod
     def _copy_limited(response: Any, sink: Any, max_bytes: int) -> None:
@@ -399,6 +639,40 @@ class GitHubAPI:
 
 
 def private_write(path: pathlib.Path, data: bytes) -> None:
+    if ACTIVE_EVIDENCE_ROOT_FD is not None:
+        absolute = pathlib.Path(os.path.abspath(path))
+        parent_fd = _open_evidence_directory(absolute.parent, create=True)
+        fd: int | None = None
+        created = False
+        complete = False
+        try:
+            if not absolute.name or absolute.name in (".", ".."):
+                raise EvidenceError("evidence output path has an unsafe filename")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(absolute.name, flags, 0o600, dir_fd=parent_fd)
+            created = True
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                fd = None
+                output.write(data)
+            complete = True
+            _assert_active_evidence_root()
+            return
+        except FileExistsError:
+            raise EvidenceError("refusing to overwrite an existing evidence file") from None
+        except EvidenceError:
+            raise
+        except OSError:
+            raise EvidenceError("cannot write private evidence file") from None
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if created and not complete:
+                try:
+                    os.unlink(absolute.name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            os.close(parent_fd)
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -760,9 +1034,9 @@ def command_artifact_download(api: GitHubAPI, root: pathlib.Path,
     return 0
 
 
-def archive_members(path: pathlib.Path) -> list[zipfile.ZipInfo]:
+def archive_members(payload: bytes) -> list[zipfile.ZipInfo]:
     try:
-        with zipfile.ZipFile(path, "r") as archive:
+        with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
             return archive.infolist()
     except (OSError, zipfile.BadZipFile):
         raise EvidenceError("input is not a valid ZIP archive") from None
@@ -773,10 +1047,11 @@ def command_archive_list(root: pathlib.Path, args: argparse.Namespace,
     results = []
     for raw_path in args.archive:
         path = resolve_input_path(raw_path, root)
-        if not path.is_file() or path.suffix.lower() != ".zip":
+        if not stat.S_ISREG(path.lstat().st_mode) or path.suffix.lower() != ".zip":
             raise EvidenceError("archive input must be a ZIP file under the evidence root")
+        payload = read_evidence_file(path, max_bytes=MAX_ARCHIVE_BYTES)
         members = []
-        all_infos = [info for info in archive_members(path) if not info.is_dir()]
+        all_infos = [info for info in archive_members(payload) if not info.is_dir()]
         for info in all_infos[:500]:
             mode = (info.external_attr >> 16) & 0xFFFF
             name = clean_member_name(info.filename, secrets)
@@ -802,10 +1077,11 @@ def command_archive_extract(root: pathlib.Path, args: argparse.Namespace,
     ensure_private_dir(output_dir)
     for raw_path in args.archive:
         path = resolve_input_path(raw_path, root)
-        if not path.is_file() or path.suffix.lower() != ".zip":
+        if not stat.S_ISREG(path.lstat().st_mode) or path.suffix.lower() != ".zip":
             raise EvidenceError("archive input must be a ZIP file under the evidence root")
         try:
-            with zipfile.ZipFile(path, "r") as archive:
+            payload = read_evidence_file(path, max_bytes=MAX_ARCHIVE_BYTES)
+            with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
                 infos = [info for info in archive.infolist() if not info.is_dir()]
                 safe_names = {clean_member_name(info.filename, secrets): info for info in infos}
                 selected: set[str] = set(args.member)
@@ -835,7 +1111,7 @@ def command_archive_extract(root: pathlib.Path, args: argparse.Namespace,
                     cleaned = sanitize_text(text, secrets)
                     relative = pathlib.PurePosixPath(name)
                     destination = output_path(output_dir.joinpath(*relative.parts), root)
-                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    ensure_private_dir(destination.parent)
                     private_write(destination, cleaned.encode("utf-8"))
                     extracted.append({"archive": str(path), "member": name, "file": str(destination), "bytes": len(cleaned.encode("utf-8"))})
         except EvidenceError:
@@ -850,15 +1126,19 @@ def iter_search_files(paths: list[pathlib.Path], root: pathlib.Path) -> list[pat
     files: list[pathlib.Path] = []
     for raw in paths:
         path = resolve_input_path(raw, root)
-        if path.is_file():
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
             if path.suffix.lower() != ".zip":
                 files.append(path)
-        else:
+        elif stat.S_ISDIR(info.st_mode):
             for child in path.rglob("*"):
-                if child.is_file() and child.suffix.lower() != ".zip" and within(child, root):
-                    files.append(child.resolve())
+                child_path = resolve_input_path(child, root)
+                if stat.S_ISREG(child_path.lstat().st_mode) and child_path.suffix.lower() != ".zip":
+                    files.append(child_path)
                     if len(files) > 2000:
                         raise EvidenceError("search input expanded beyond the file limit")
+        else:
+            raise EvidenceError("search input contains an unsupported filesystem entry")
     return sorted(set(files))
 
 
@@ -877,9 +1157,12 @@ def command_search(root: pathlib.Path, args: argparse.Namespace,
     hits = []
     for path in files:
         try:
-            if path.stat().st_size > MAX_TOTAL_MEMBER_BYTES:
+            raw = read_evidence_file(path, max_bytes=MAX_TOTAL_MEMBER_BYTES)
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+        except EvidenceError as error:
+            if str(error) == "evidence input exceeds the supported size limit":
                 continue
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raise
         except OSError:
             continue
         matched_indexes = [index for index, line in enumerate(lines) if pattern.search(line)]
@@ -914,10 +1197,15 @@ def provenance_log_values(paths: list[pathlib.Path], root: pathlib.Path,
     found: dict[str, list[str]] = {key: [] for key in keys}
     for raw in paths:
         path = resolve_input_path(raw, root)
-        if not path.is_file() or path.suffix.lower() == ".zip" or path.stat().st_size > MAX_MEMBER_BYTES:
+        if not stat.S_ISREG(path.lstat().st_mode) or path.suffix.lower() == ".zip":
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = read_evidence_file(path, max_bytes=MAX_MEMBER_BYTES).decode(
+                "utf-8", errors="replace")
+        except EvidenceError as error:
+            if str(error) == "evidence input exceeds the supported size limit":
+                continue
+            raise
         except OSError:
             continue
         text = sanitize_text(text, secrets)
@@ -1072,7 +1360,7 @@ def add_common_options(parser: argparse.ArgumentParser, *, child: bool = False) 
     parser.add_argument("--secrets-file", type=pathlib.Path, default=default,
                         help="explicit absolute secrets.env path (required for online commands)")
     parser.add_argument("--evidence-root", type=pathlib.Path, default=default,
-                        help="private output root (default: approved /tmp/opencode directory)")
+                        help="private output root (default: approved owner-private XDG state directory)")
     parser.add_argument("--allow-outside", action="store_true", default=default,
                         help="allow an explicitly selected evidence root outside the approved /tmp tree")
 

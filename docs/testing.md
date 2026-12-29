@@ -33,8 +33,10 @@ stale lock, or an orphan file.
    decision.
 3. To adopt a pre-existing batch once, run `./little-mester-mcp/scripts/ticket-engine audit --baseline`.
    This records them as `baseline` entries; it does not change the ticket files.
-4. A stale lock is safe to clear only after checking the PID is gone. The engine clears
-   dead-PID locks itself on the next write.
+4. For a stale or incomplete lock, stop every writer, confirm the recorded PID is not
+   live, and only then remove `.engine.lock` manually. The engine never clears a lock
+   automatically. Preserve any `.engine.transaction`; after clearing the stale lock, the
+   next engine open rolls the pending transaction forward before accepting another write.
 
 Engineering details and invariants: [docs/tickets/architecture/DECISIONS.md](tickets/architecture/DECISIONS.md) §I.
 

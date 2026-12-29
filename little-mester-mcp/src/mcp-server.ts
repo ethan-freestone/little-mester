@@ -9,9 +9,7 @@
  * Future modules (file search, notes, etc.) will live alongside in the same server process.
  *
  * Configuration:
- *   - Env:          TICKET_DIR=/path/to/tickets
- *   - CLI arg:      --ticket-dir=/path/to/tickets
- *   - Per-tool:     optional ticket_dir parameter on every tool
+ *   - Env:          TICKET_DIR=/absolute/path/to/assigned/tickets
  *
  * All tool responses include:
  *   - content:        Human-readable markdown summary
@@ -25,10 +23,21 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { z } from 'zod';
+import { openAssignedTicketDir } from './ticket-store.js';
 
 // ── Configuration ──────────────────────────────────────────────────
 
-const TICKET_DIR = process.env.TICKET_DIR || './docs/tickets';
+const ASSIGNED_TICKET_DIRECTORY = openAssignedTicketDir(process.env.TICKET_DIR);
+const BASE_TICKET_DIR = ASSIGNED_TICKET_DIRECTORY.ioPath;
+
+function createAssignedTicketEngine() {
+    ASSIGNED_TICKET_DIRECTORY.assertPathStable();
+    return createTicketEngine({
+        ticketDir: BASE_TICKET_DIR,
+        indexPath: path.join(BASE_TICKET_DIR, '_index.json'),
+        displayTicketDir: ASSIGNED_TICKET_DIRECTORY.path,
+    });
+}
 
 function privateTicketEvidencePath(): string {
     const home = os.homedir();
@@ -55,21 +64,6 @@ function privateTicketEvidencePath(): string {
     }
     return path.join(current, 'ticket-054-host-key-observation.json');
 }
-
-function resolveDir(raw: string): string {
-    return path.resolve(raw);
-}
-
-function parseCliArg(name: string): string | undefined {
-    const flag = `--${name}=`;
-    for (const arg of process.argv) {
-        if (arg.startsWith(flag)) return arg.slice(flag.length);
-    }
-    return undefined;
-}
-
-const CLI_TICKET_DIR = parseCliArg('ticket-dir');
-const BASE_TICKET_DIR = resolveDir(CLI_TICKET_DIR || TICKET_DIR);
 
 // Single server instance — the ticket engine is the first module
 // Future modules will register their tools on this same server
@@ -155,14 +149,10 @@ server.registerTool(
                 .min(1)
                 .describe('Required: at least one acceptance criterion. Strings get auto ids and pending status.'),
             tests: testsSchema.optional().describe('Test ledger: needed/created/cases. Arrays may be empty.'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files (absolute or relative path)'),
-        }),
+        }).strict(),
     },
-    async ({ area, type, title, objective, acceptance_criteria, tests, ticket_dir }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ area, type, title, objective, acceptance_criteria, tests }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const ticket = engine.create({ area, type, title, objective, acceptance_criteria, tests });
@@ -193,14 +183,10 @@ server.registerTool(
         inputSchema: z.object({
             area: z.string().optional().describe('Filter by area (e.g. "auth")'),
             status: z.enum(['draft', 'active', 'resolved', 'archived']).optional().describe('Filter by status'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        }).strict(),
     },
-    async ({ area, status, ticket_dir }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ area, status }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const tickets = engine.list(area, status);
@@ -232,14 +218,10 @@ server.registerTool(
         description: 'Get a single ticket by its number. Returns full ticket details.',
         inputSchema: z.object({
             number: z.number().int().positive().describe('Ticket number to retrieve'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        }).strict(),
     },
-    async ({ number, ticket_dir }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ number }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const tickets = engine.list(undefined, undefined);
@@ -275,15 +257,11 @@ server.registerTool(
         inputSchema: z.object({
             authorized_case_sha256: z.string().regex(/^[a-f0-9]{64}$/)
                 .describe('Private SHA-256 authorization of the exact previously identified case; never persisted.'),
-        }),
+        }).strict(),
     },
     async ({ authorized_case_sha256 }) => {
         try {
-            const ticketDir = resolveDir(BASE_TICKET_DIR);
-            const engine = createTicketEngine({
-                ticketDir,
-                indexPath: path.join(ticketDir, '_index.json'),
-            });
+            const engine = createAssignedTicketEngine();
             const archive = privateTicketEvidencePath();
             const ticket = engine.reconcileTicket054FingerprintCase(archive, authorized_case_sha256);
             return {
@@ -328,14 +306,10 @@ server.registerTool(
                 .optional()
                 .describe('Replace the full acceptance-criteria array. Include existing criteria to keep them.'),
             tests: testsSchema.optional().describe('Test ledger entries to add; arrays are merged, not replaced.'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        }).strict(),
     },
-    async ({ number, ticket_dir, ...patch }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ number, ...patch }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const ticket = engine.update(number, patch);
@@ -371,14 +345,10 @@ server.registerTool(
         description: 'Archive a ticket by setting its status to ARCHIVED. Per DECISIONS.md D.3, archiving is allowed from ANY status.',
         inputSchema: z.object({
             number: z.number().int().positive().describe('Ticket number to archive'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        }).strict(),
     },
-    async ({ number, ticket_dir }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ number }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const ticket = engine.archive(number);
@@ -418,14 +388,10 @@ server.registerTool(
             status: z.enum(['draft', 'active', 'resolved', 'archived']).optional().describe('Filter by status'),
             keyword: z.string().optional().describe('Free-text keyword to search in title, objective, and area (case-insensitive)'),
             limit: z.number().int().min(1).max(100).optional().describe('Maximum results to return'),
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        }).strict(),
     },
-    async ({ area, type, status, keyword, limit, ticket_dir }) => {
-        const engine = createTicketEngine({
-            ticketDir: resolveDir(ticket_dir || BASE_TICKET_DIR),
-            indexPath: path.join(resolveDir(ticket_dir || BASE_TICKET_DIR), '_index.json'),
-        });
+    async ({ area, type, status, keyword, limit }) => {
+        const engine = createAssignedTicketEngine();
 
         try {
             let tickets = engine.list(area, status);
@@ -478,13 +444,10 @@ server.registerTool(
     {
         title: 'Kanban Board',
         description: 'Display a Kanban-style board view of all tickets grouped by status (DRAFT, ACTIVE, RESOLVED, ARCHIVED). Useful for getting a quick overview of the current state. Sorted by priority (critical→major→minor→trivial) then updated_at descending per DECISIONS.md D.4/H.',
-        inputSchema: z.object({
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        inputSchema: z.object({}).strict(),
     },
-    async ({ ticket_dir }) => {
-        const dir = resolveDir(ticket_dir || BASE_TICKET_DIR);
-        const engine = createTicketEngine({ ticketDir: dir, indexPath: path.join(dir, '_index.json') });
+    async () => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const allTickets = engine.list();
@@ -549,13 +512,10 @@ server.registerTool(
     {
         title: 'Validate',
         description: 'Validate the ticket store: index-file sync, audit/lock/orphan enforcement, and the acceptance-criteria/test-ledger policy. Returns isError when any check fails.',
-        inputSchema: z.object({
-            ticket_dir: z.string().optional().describe('Optional override: directory containing ticket JSON files'),
-        }),
+        inputSchema: z.object({}).strict(),
     },
-    async ({ ticket_dir }) => {
-        const dir = resolveDir(ticket_dir || BASE_TICKET_DIR);
-        const engine = createTicketEngine({ ticketDir: dir, indexPath: path.join(dir, '_index.json') });
+    async () => {
+        const engine = createAssignedTicketEngine();
 
         try {
             const result = engine.validate();
