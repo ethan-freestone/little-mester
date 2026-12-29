@@ -78,6 +78,13 @@ describe('explicit ticket-store assignment', () => {
         const assigned = openAssignedTicketDir(store);
         const moved = `${store}-original`;
         try {
+            const engine = createTicketEngine({
+                ticketDir: assigned.ioPath,
+                indexPath: path.join(assigned.ioPath, '_index.json'),
+                displayTicketDir: assigned.path,
+            });
+            expect(engine.ticketDir).toBe(assigned.ioPath);
+            expect(engine.indexPath).toBe(path.join(assigned.ioPath, '_index.json'));
             fs.renameSync(store, moved);
             fs.mkdirSync(store, { mode: 0o700 });
             fs.writeFileSync(path.join(store, '_index.json'), JSON.stringify({
@@ -87,11 +94,6 @@ describe('explicit ticket-store assignment', () => {
             }));
 
             expect(() => assigned.assertPathStable()).toThrow(/path is no longer stable/);
-            const engine = createTicketEngine({
-                ticketDir: assigned.ioPath,
-                indexPath: path.join(assigned.ioPath, '_index.json'),
-                displayTicketDir: assigned.path,
-            });
             const ticket = engine.create({
                 title: 'Pinned directory fixture',
                 acceptance_criteria: ['A replacement directory cannot receive this ticket.'],

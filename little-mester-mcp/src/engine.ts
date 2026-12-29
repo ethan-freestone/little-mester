@@ -1254,13 +1254,10 @@ export function createTicketEngine({
 }): TicketEngine {
     assertPathHasNoParentTraversal(requestedTicketDir, 'Ticket directory path');
     assertPathHasNoParentTraversal(requestedIndexPath, 'Ticket index path');
-    const requestedTicketPath = path.resolve(requestedTicketDir);
-    const requestedIndexPathAbsolute = path.resolve(requestedIndexPath);
-    const ticketDir = resolvePathWithMissingSuffix(requestedTicketPath);
-    const indexPath = path.resolve(
-        resolvePathWithMissingSuffix(path.dirname(requestedIndexPathAbsolute)),
-        path.basename(requestedIndexPathAbsolute),
-    );
+    // Keep descriptor-anchored paths intact for I/O; collision checks resolve
+    // only comparison paths and never substitute those paths into the engine.
+    const ticketDir = path.resolve(requestedTicketDir);
+    const indexPath = path.resolve(requestedIndexPath);
     assertIndexPathDoesNotCollide(ticketDir, indexPath);
     isRegularFile(indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });

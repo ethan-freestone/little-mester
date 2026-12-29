@@ -315,9 +315,11 @@ test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
 guest command environment. Feed it a bounded initialize/initialized/tools-list
 exchange, a `tools/call` containing an unsupported `ticket_dir` override, and
-a search for the unique probe title. The probe must complete a real MCP
-handshake, receive an MCP error for the override call, and find zero matching
-tickets afterward:
+a search for the unique probe title. First run the unique zero-result search to
+initialize the assigned index; the full assigned-store entry/content snapshot
+is captured only after that preflight. The probe must complete a real MCP
+handshake, receive an MCP error for the override call, find zero matching
+tickets afterward, and leave the before/after assigned-store snapshots equal:
 
 ```sh
 PROBE_SHA="$IMPLEMENTATION_SHA"
@@ -326,6 +328,102 @@ PROBE_SHA="$IMPLEMENTATION_SHA"
 ```sh
 set -o pipefail
 PROBE_TITLE="native-mcp-ticket-dir-override-${PROFILE}-${PROBE_SHA}"
+MCP_INDEX_INIT_OUTPUT="$(
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"native-mcp-store-preflight","version":"1.0.0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mester_tickets_search","arguments":{"keyword":"'"$PROBE_TITLE"'"}}}' \
+    | ./lab vm --profile "$PROFILE" exec --timeout 10 -- /usr/bin/env \
+      NODE_OPTIONS=--require=/workspace/.native-mcp-node-options-sentinel.cjs \
+      /usr/local/libexec/lm-mcp-server
+)" || {
+  echo "The MCP store preflight did not complete." >&2
+  exit 1
+}
+python3 - "$MCP_INDEX_INIT_OUTPUT" <<'PY' || exit 1
+import json
+import sys
+
+response = None
+for line in sys.argv[1].splitlines():
+    message = json.loads(line)
+    if isinstance(message, dict) and message.get("id") == 5:
+        response = message
+result = response.get("result") if isinstance(response, dict) else None
+content = result.get("structuredContent") if isinstance(result, dict) else None
+if not isinstance(response, dict) or "error" in response:
+    raise SystemExit("The MCP store preflight returned a protocol error.")
+if (not isinstance(result, dict) or result.get("isError") is True
+        or not isinstance(content, dict) or type(content.get("count")) is not int
+        or content.get("count") != 0 or content.get("tickets") != []):
+    raise SystemExit("The MCP store preflight did not initialize an empty unique search.")
+PY
+test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
+  echo "The preflight launcher executed the inherited environment sentinel." >&2
+  exit 1
+}
+snapshot_assigned_ticket_store() {
+  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c '
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+
+root = pathlib.Path(sys.argv[1])
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+root_fd = os.open(root, directory_flags)
+try:
+    root_before = os.fstat(root_fd)
+    named_before = root.lstat()
+    if (not stat.S_ISDIR(root_before.st_mode) or stat.S_ISLNK(named_before.st_mode)
+            or (root_before.st_dev, root_before.st_ino) != (named_before.st_dev, named_before.st_ino)):
+        raise SystemExit("assigned ticket store changed during snapshot")
+    total = 0
+    snapshot = []
+    for name in sorted(os.listdir(root_fd)):
+        if name in ("", ".", "..") or "/" in name:
+            raise SystemExit("assigned ticket store has an unsafe entry name")
+        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise SystemExit("assigned ticket store has a non-regular entry")
+            total += before.st_size
+            if total > 33554432:
+                raise SystemExit("assigned ticket store snapshot exceeds its bound")
+            digest = hashlib.sha256()
+            while True:
+                block = os.read(fd, 1048576)
+                if not block:
+                    break
+                digest.update(block)
+            after = os.fstat(fd)
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+                raise SystemExit("assigned ticket store changed during snapshot")
+            snapshot.append([name, stat.S_IMODE(before.st_mode), before.st_size, digest.hexdigest()])
+        finally:
+            os.close(fd)
+    named_after = root.lstat()
+    root_after = os.fstat(root_fd)
+    if ((root_before.st_dev, root_before.st_ino)
+            != (root_after.st_dev, root_after.st_ino)
+            or (root_before.st_dev, root_before.st_ino)
+            != (named_after.st_dev, named_after.st_ino)
+            or stat.S_ISLNK(named_after.st_mode)):
+        raise SystemExit("assigned ticket store path changed during snapshot")
+    print(json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True))
+finally:
+    os.close(root_fd)
+' "$TICKET_STORE"
+}
+MCP_STORE_BEFORE="$(snapshot_assigned_ticket_store)" || {
+  echo "Cannot snapshot the assigned store before the override probe." >&2
+  exit 1
+}
 MCP_PROBE_OUTPUT="$(
   printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"native-mcp-sentinel","version":"1.0.0"}}}' \
@@ -398,10 +496,21 @@ if ("error" in search_response or not isinstance(search_content, dict)
         or search_content.get("tickets") != []):
     raise SystemExit("The rejected ticket_dir override unexpectedly wrote a ticket.")
 PY
+MCP_STORE_AFTER="$(snapshot_assigned_ticket_store)" || {
+  echo "Cannot snapshot the assigned store after the override probe." >&2
+  exit 1
+}
+test "$MCP_STORE_BEFORE" = "$MCP_STORE_AFTER" || {
+  echo "The MCP override probe changed assigned-store entries or contents." >&2
+  exit 1
+}
 test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
 WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -maxdepth 1 \
   \( -name 'ticket-*.json' -o -name '_index.json' -o -name '_audit.json' \
-    -o -name '.engine.lock' -o -name '.engine.transaction' \) -print -quit)"
+    -o -name '.engine.lock' -o -name '.engine.transaction' \) -print -quit)" || {
+  echo "Cannot inspect the host workspace after the override probe." >&2
+  exit 1
+}
 test -z "$WORKSPACE_STORE_ENTRY" || {
   echo "The MCP override probe wrote ticket-store data into the host workspace." >&2
   exit 1
@@ -410,11 +519,12 @@ test -z "$WORKSPACE_STORE_ENTRY" || {
 
 Confirm the successful `initialize` and `tools/list` responses prove the
 launcher reached the MCP server while the environment marker remained absent.
-The MCP response and zero-result search prove the installed server itself
-rejected the override without writing. The launcher path must remain the
-trusted installed path. Remove only the preload module after recording the
-result. Reopen the TUI, confirm the
-`little-mester` MCP server connects, then create one uniquely named disposable
+The MCP error proves server-side rejection; the matching before/after assigned
+store entry/content snapshots, zero-result search, and successful workspace
+scan verify no write occurred. The launcher path must remain the trusted
+installed path. Remove only the preload module after recording the result.
+Reopen the TUI, confirm the `little-mester` MCP server connects, then create
+one uniquely named disposable
 ticket, read it back, and update it through that OpenCode session. Inspect the
 MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
 override. If a model-backed tool invocation requires provider authentication,
@@ -435,7 +545,11 @@ INVALID_STORE="${TICKET_STORE}-missing"
 ./lab vm --profile "$PROFILE" up
 ./lab vm --profile "$PROFILE" tui
 # Exit the TUI, then check the private host workspace is still empty.
-test -z "$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
+UNEXPECTED_WORKSPACE_ENTRY="$(find "$WORKSPACE" -mindepth 1 -print -quit)" || {
+  echo "Cannot inspect the private workspace after the fail-closed check." >&2
+  exit 1
+}
+test -z "$UNEXPECTED_WORKSPACE_ENTRY" || {
   echo "Unexpected workspace output; stop and preserve the profile for review." >&2
   exit 1
 }
@@ -528,7 +642,10 @@ INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"
 # Exit the TUI, then confirm no output exists beyond the deliberate marker.
 test -f "$WORKSPACE_MARKER"
 UNEXPECTED_WORKSPACE_ENTRY="$(find "$WORKSPACE" -mindepth 1 \
-  ! -path "$WORKSPACE_MARKER" -print -quit)"
+  ! -path "$WORKSPACE_MARKER" -print -quit)" || {
+  echo "Cannot inspect the private workspace after the candidate fail-closed check." >&2
+  exit 1
+}
 test -z "$UNEXPECTED_WORKSPACE_ENTRY" || {
   echo "Unexpected workspace output; stop and preserve the profile for review." >&2
   exit 1
@@ -702,7 +819,7 @@ runtimes or clean unrelated profiles as part of this procedure.
 ```sh
 test "$(cat "$WORKSPACE_MARKER")" = "$WORKSPACE_MARKER_VALUE"
 rm -- "$WORKSPACE_MARKER"
-find "$WORKSPACE" -mindepth 1 -maxdepth 2 -print
+find "$WORKSPACE" -mindepth 1 -maxdepth 2 -print || exit 1
 rmdir "$WORKSPACE"
 ```
 

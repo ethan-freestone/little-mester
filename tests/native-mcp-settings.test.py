@@ -295,6 +295,11 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn('"ticket_dir":"/workspace"', exercise)
         self.assertIn('"id":4,"method":"tools/call"', exercise)
         self.assertIn('search_content.get("count") != 0', exercise)
+        self.assertIn('"name":"mester_tickets_search"', exercise)
+        self.assertIn("initialize the assigned index", exercise)
+        self.assertIn("snapshot_assigned_ticket_store", exercise)
+        self.assertIn('MCP_STORE_BEFORE" = "$MCP_STORE_AFTER"', exercise)
+        self.assertIn("Cannot inspect the host workspace", exercise)
         self.assertIn("protected guest MCP setting", transition)
         self.assertLess(
             persistence.index("disposable ticket created"),
@@ -317,6 +322,7 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("candidate_sha_protected_settings_enabled_assignment", persistence)
         self.assertIn("candidate_sha_store_path_override_rejected_no_write", persistence)
         self.assertIn("candidate_sha_workspace_marker_persisted", persistence)
+        self.assertIn("Cannot inspect the private workspace after the candidate fail-closed check", persistence)
         self.assertIn("implementation_sha_protected_settings_enabled_assignment", persistence)
         self.assertIn("implementation_sha_store_path_override_rejected_no_write", persistence)
         self.assertIn("./lab vm prepare-dependencies development", persistence)
@@ -368,6 +374,66 @@ class NativeMcpSettingsTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_owner_runbook_store_snapshot_detects_entry_and_content_changes(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        marker = '  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \'\n'
+        self.assertIn(marker, runbook)
+        snapshot = runbook.split(marker, 1)[1].split('\n\' "$TICKET_STORE"', 1)[0]
+        with tempfile.TemporaryDirectory(prefix="native-mcp-store-snapshot-") as temporary:
+            store = pathlib.Path(temporary) / "tickets"
+            store.mkdir(mode=0o700)
+            ticket = store / "ticket-001.json"
+            ticket.write_text('{"title":"private ticket contents"}\n', encoding="utf-8")
+
+            def capture():
+                return subprocess.run(
+                    [sys.executable, "-c", snapshot, str(store)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            before = capture()
+            self.assertEqual(before.returncode, 0, before.stderr)
+            self.assertNotIn("private ticket contents", before.stdout)
+            ticket.write_text('{"title":"changed ticket contents"}\n', encoding="utf-8")
+            changed_contents = capture()
+            self.assertEqual(changed_contents.returncode, 0, changed_contents.stderr)
+            self.assertNotEqual(before.stdout, changed_contents.stdout)
+
+            (store / "_index.json").write_text("{}\n", encoding="utf-8")
+            changed_entries = capture()
+            self.assertEqual(changed_entries.returncode, 0, changed_entries.stderr)
+            self.assertNotEqual(changed_contents.stdout, changed_entries.stdout)
+
+            (store / "unsafe-link").symlink_to(ticket)
+            unsafe = capture()
+            self.assertNotEqual(unsafe.returncode, 0)
+
+    def test_owner_runbook_store_preflight_requires_a_zero_result_search(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        marker = 'python3 - "$MCP_INDEX_INIT_OUTPUT" <<\'PY\' || exit 1\n'
+        self.assertIn(marker, runbook)
+        parser = runbook.split(marker, 1)[1].split("\nPY", 1)[0]
+
+        def check(count: int):
+            output = json.dumps({
+                "result": {"structuredContent": {"tickets": [], "count": count}},
+                "jsonrpc": "2.0",
+                "id": 5,
+            })
+            return subprocess.run(
+                [sys.executable, "-c", parser, output],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(check(0).returncode, 0)
+        self.assertNotEqual(check(1).returncode, 0)
 
 
 if __name__ == "__main__":
