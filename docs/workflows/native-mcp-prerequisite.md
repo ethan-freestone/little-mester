@@ -343,14 +343,15 @@ For the inherited-environment check, create a harmless guest-visible Node
 preload module in the same workspace:
 
 ```sh
-cat > "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" <<'JS'
-require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");
-JS
-NODE_OPTIONS_SENTINEL_STATE=present
-test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
-  echo "The inherited-environment sentinel already exists; stopping." >&2
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+create_node_options_sentinel || {
+  echo "Cannot create the NODE_OPTIONS sentinel without replacing an entry." >&2
   exit 1
 }
+NODE_OPTIONS_SENTINEL_STATE=present
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 ```
 
 Exit the TUI, then invoke the trusted launcher with `NODE_OPTIONS` set on the
@@ -470,6 +471,46 @@ finally:
     os.close(root_fd)
 PY
 }
+create_node_options_sentinel() {
+  /usr/bin/python3 - "$WORKSPACE" <<'PY'
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+name = ".native-mcp-node-options-sentinel.cjs"
+contents = b'require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");\n'
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+try:
+    root_fd = os.open(root, directory_flags)
+except OSError:
+    raise SystemExit("cannot safely open the private workspace for sentinel creation")
+try:
+    before = os.fstat(root_fd)
+    named_before = os.lstat(root)
+    if (not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(named_before.st_mode)
+            or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)):
+        raise SystemExit("private workspace changed before sentinel creation")
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=root_fd)
+    except OSError:
+        raise SystemExit("cannot create the NODE_OPTIONS sentinel without replacing an entry")
+    try:
+        view = memoryview(contents)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise SystemExit("cannot complete the NODE_OPTIONS sentinel")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(root_fd)
+finally:
+    os.close(root_fd)
+PY
+}
 assert_protected_ticket_store_is() {
   local actual
   actual="$(./lab vm --profile "$PROFILE" exec -- \
@@ -499,6 +540,21 @@ else:
     echo "The invalid guest ticket-store path exists or cannot be checked." >&2
     return 1
   }
+}
+confirm_invalid_store_tui() {
+  local phase="$1" confirmation
+  if ! ./lab vm --profile "$PROFILE" tui; then
+    echo "The $phase invalid-store TUI session failed; leave the invalid assignment in place." >&2
+    return 1
+  fi
+  if ! read -r -p "Confirm the usable TUI showed little-mester disconnected for the missing store and record the evidence; type FAIL_CLOSED_CONFIRMED: " confirmation; then
+    echo "Cannot confirm the $phase invalid-store TUI evidence." >&2
+    return 1
+  fi
+  if test "$confirmation" != "FAIL_CLOSED_CONFIRMED"; then
+    echo "The $phase invalid-store TUI failure was not confirmed; leave the invalid assignment in place." >&2
+    return 1
+  fi
 }
 PROBE_TITLE="native-mcp-ticket-dir-override-${PROFILE}-${PROBE_SHA}"
 MCP_INDEX_INIT_OUTPUT="$(
@@ -533,7 +589,7 @@ if (not isinstance(result, dict) or result.get("isError") is True
 PY
 assert_node_options_marker_absent || exit 1
 snapshot_assigned_ticket_store() {
-  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c '
+  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 - "$TICKET_STORE" "$@" <<'PY'
 import hashlib
 import json
 import os
@@ -638,7 +694,7 @@ try:
     print(json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True))
 finally:
     os.close(root_fd)
-' "$TICKET_STORE" "$@"
+PY
 }
 assert_ticket_state_in_assigned_store() {
   snapshot_assigned_ticket_store "$1" "$2" >/dev/null || {
@@ -740,14 +796,17 @@ launcher reached the MCP server while the environment marker remained absent.
 The MCP error proves server-side rejection; the matching before/after assigned
 store entry/content snapshots, zero-result search, and successful workspace
 scan verify no write occurred. The launcher path must remain the trusted
-installed path. Remove only the preload module after recording the result.
+installed path. The exact present sentinel has been verified; remove only the
+preload module after recording the result.
 
 ```sh
+assert_workspace_has_only_known_sentinels || exit 1
 rm -- "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" || {
   echo "Cannot remove the exact NODE_OPTIONS sentinel after recording it." >&2
   exit 1
 }
 NODE_OPTIONS_SENTINEL_STATE=absent
+assert_workspace_has_only_known_sentinels || exit 1
 ```
 
 Reopen the TUI, confirm the `little-mester` MCP server connects, then create
@@ -795,8 +854,9 @@ INVALID_STORE="${TICKET_STORE}-missing"
 }
 assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
 assert_guest_path_absent "$INVALID_STORE" || exit 1
-./lab vm --profile "$PROFILE" tui
-# Exit the TUI, then confirm the invalid assignment stayed absent.
+confirm_invalid_store_tui "implementation-SHA" || exit 1
+# The helper requires a usable TUI and explicit fail-closed confirmation.
+# Then confirm the invalid assignment stayed absent.
 assert_protected_ticket_store_is "$INVALID_STORE" || exit 1
 assert_guest_path_absent "$INVALID_STORE" || exit 1
 assert_node_options_marker_absent || exit 1
@@ -881,14 +941,15 @@ marker is absent; then remove only that sentinel config. Re-create the same
 `NODE_OPTIONS` preload sentinel:
 
 ```sh
-cat > "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" <<'JS'
-require("node:fs").writeFileSync("/workspace/.native-mcp-node-options-ran", "ran");
-JS
-NODE_OPTIONS_SENTINEL_STATE=present
-test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
-  echo "The candidate NODE_OPTIONS sentinel marker already exists; stopping." >&2
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+create_node_options_sentinel || {
+  echo "Cannot create the candidate NODE_OPTIONS sentinel without replacing an entry." >&2
   exit 1
 }
+NODE_OPTIONS_SENTINEL_STATE=present
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 ```
 
 Exit the TUI before invoking the trusted
@@ -902,11 +963,13 @@ on the exact candidate SHA; a TUI/model refusal does not count. Remove only the
 preload module after recording the candidate-SHA outcome:
 
 ```sh
+assert_workspace_has_only_known_sentinels || exit 1
 rm -- "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" || {
   echo "Cannot remove the exact candidate NODE_OPTIONS sentinel." >&2
   exit 1
 }
 NODE_OPTIONS_SENTINEL_STATE=absent
+assert_workspace_has_only_known_sentinels || exit 1
 ```
 
 Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
@@ -948,9 +1011,9 @@ INVALID_CANDIDATE_STORE="${TICKET_STORE}-candidate-missing"
 }
 assert_protected_ticket_store_is "$INVALID_CANDIDATE_STORE" || exit 1
 assert_guest_path_absent "$INVALID_CANDIDATE_STORE" || exit 1
-./lab vm --profile "$PROFILE" tui
+confirm_invalid_store_tui "candidate-SHA" || exit 1
 # Confirm the first-party MCP server fails closed and no fallback store appears.
-# Exit the TUI, then confirm the invalid assignment stayed absent.
+# Then confirm the invalid assignment stayed absent.
 assert_protected_ticket_store_is "$INVALID_CANDIDATE_STORE" || exit 1
 assert_guest_path_absent "$INVALID_CANDIDATE_STORE" || exit 1
 assert_node_options_marker_absent || exit 1
