@@ -261,6 +261,26 @@ class NativeMcpSettingsTests(unittest.TestCase):
             encoding="utf-8")
         _, setup = runbook.split("### 1. Pin the source and prepare the host", 1)
         setup, baseline = setup.split("### 2. Install an isolated profile", 1)
+        for check in (
+            'cd /path/to/little-mester || {',
+            'CANDIDATE_HEAD="$(git rev-parse --verify',
+            'test "$CANDIDATE_HEAD" = "$CANDIDATE_SHA" || {',
+            'WORKTREE_STATUS="$(git status --porcelain)" || {',
+            'test -z "$WORKTREE_STATUS" || {',
+            'git cat-file -e "${BASELINE_SHA}^{commit}" || {',
+            'git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {',
+            './lab vm prepare-dependencies acceptance || {',
+            './lab vm prepare-dependencies profile-update || {',
+        ):
+            self.assertIn(check, setup)
+        first_host_change = setup.index("./lab vm prepare-dependencies acceptance")
+        for marker in (
+            'test "$CANDIDATE_HEAD" = "$CANDIDATE_SHA" || {',
+            'test -z "$WORKTREE_STATUS" || {',
+            'git cat-file -e "${BASELINE_SHA}^{commit}" || {',
+            'git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {',
+        ):
+            self.assertLess(setup.index(marker), first_host_change)
         self.assertLess(
             setup.index("use the documented\nfirst-use `./lab vm bootstrap` route"),
             setup.index("./lab vm profiles list"),
@@ -300,9 +320,15 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("initialize the assigned index", exercise)
         self.assertIn("snapshot_assigned_ticket_store", exercise)
         self.assertIn('MCP_STORE_BEFORE" = "$MCP_STORE_AFTER"', exercise)
-        self.assertIn("Cannot inspect the host workspace", exercise)
+        self.assertIn("Cannot inspect every entry in the private workspace", exercise)
         self.assertIn('find "$WORKSPACE" -mindepth 1', exercise)
-        self.assertNotIn('find "$WORKSPACE" -maxdepth 1', exercise)
+        self.assertIn('! -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs"', exercise)
+        self.assertIn('! -path "$WORKSPACE/.native-mcp-workspace-identity"', exercise)
+        self.assertIn("assert_node_options_marker_absent || exit 1", exercise)
+        self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", exercise)
+        self.assertIn("assert_ticket_state_in_assigned_store", exercise)
+        self.assertIn("active", exercise)
+        self.assertIn("IMPLEMENTATION_TUI_TITLE", exercise)
         self.assertIn("protected guest MCP setting", transition)
         self.assertLess(
             persistence.index("disposable ticket created"),
@@ -310,6 +336,9 @@ class NativeMcpSettingsTests(unittest.TestCase):
         )
         self.assertIn("repeat both launcher-isolation checks from Step 4", persistence)
         self.assertIn("second uniquely named disposable ticket", persistence)
+        self.assertIn("CANDIDATE_TUI_TITLE", persistence)
+        self.assertIn("assert_ticket_state_in_assigned_store \"$CANDIDATE_TUI_TITLE\" active", persistence)
+        self.assertIn("assert_workspace_has_only_known_sentinels || exit 1", persistence)
         self.assertIn("actual MCP error response", persistence)
         self.assertIn('PROBE_SHA="$CANDIDATE_SHA"', persistence)
         self.assertIn("workspace marker still has the exact host-created value", persistence)
@@ -395,9 +424,11 @@ class NativeMcpSettingsTests(unittest.TestCase):
     def test_owner_runbook_store_snapshot_detects_entry_and_content_changes(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")
+        snapshot_function = runbook.split("snapshot_assigned_ticket_store() {", 1)[1]
         marker = '  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \'\n'
-        self.assertIn(marker, runbook)
-        snapshot = runbook.split(marker, 1)[1].split('\n\' "$TICKET_STORE"', 1)[0]
+        self.assertIn(marker, snapshot_function)
+        snapshot = snapshot_function.split(marker, 1)[1].split(
+            '\n\' "$TICKET_STORE"', 1)[0]
         with tempfile.TemporaryDirectory(prefix="native-mcp-store-snapshot-") as temporary:
             store = pathlib.Path(temporary) / "tickets"
             store.mkdir(mode=0o700)
@@ -472,11 +503,30 @@ root = pathlib.Path(sys.argv[1])""",
     def test_owner_runbook_workspace_probe_finds_nested_store_data(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")
-        start_marker = 'WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -mindepth 1'
-        self.assertIn(start_marker, runbook)
-        start = runbook.index(start_marker) + len('WORKSPACE_STORE_ENTRY="$(')
-        end = runbook.index(')" || {', start)
-        find_command = runbook[start:end]
+        helper_marker = "assert_workspace_has_only_known_sentinels() {"
+        marker_helper = "assert_node_options_marker_absent() {"
+        self.assertIn(helper_marker, runbook)
+        self.assertIn(marker_helper, runbook)
+        helper_start = runbook.index(helper_marker)
+        helper_end = runbook.index("\n}\n", helper_start) + 2
+        marker_start = runbook.index(marker_helper)
+        marker_end = runbook.index("\n}\n", marker_start) + 2
+        workspace_helper = runbook[helper_start:helper_end]
+        marker_function = runbook[marker_start:marker_end]
+
+        def run_helpers(workspace):
+            script = (
+                f"{marker_function}\n{workspace_helper}\n"
+                'WORKSPACE="$1"; assert_node_options_marker_absent && '
+                "assert_workspace_has_only_known_sentinels"
+            )
+            return subprocess.run(
+                ["bash", "-c", script, "bash", str(workspace)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
         with tempfile.TemporaryDirectory(prefix="native-mcp-workspace-scan-") as temporary:
             workspace = pathlib.Path(temporary)
             (workspace / ".native-mcp-node-options-sentinel.cjs").write_text(
@@ -484,29 +534,70 @@ root = pathlib.Path(sys.argv[1])""",
             (workspace / ".native-mcp-workspace-identity").write_text(
                 "known candidate marker\n", encoding="utf-8")
 
-            def scan():
-                script = (
-                    'WORKSPACE="$1"; '
-                    f'WORKSPACE_STORE_ENTRY="$({find_command})"; '
-                    'printf "%s" "$WORKSPACE_STORE_ENTRY"'
-                )
+            clean = run_helpers(workspace)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertEqual(clean.stdout, "")
+
+            nested_store = workspace / "docs" / "tickets"
+            nested_store.mkdir(parents=True)
+            index = nested_store / "_index.json"
+            index.write_text("{}\n", encoding="utf-8")
+            detected_index = run_helpers(workspace)
+            self.assertNotEqual(detected_index.returncode, 0)
+            index.unlink()
+            index.mkdir()
+            detected_directory = run_helpers(workspace)
+            self.assertNotEqual(detected_directory.returncode, 0)
+            index.rmdir()
+            temporary_write = nested_store / "._index.json.123.tmp"
+            temporary_write.write_text("partial write\n", encoding="utf-8")
+            detected_temporary = run_helpers(workspace)
+            self.assertNotEqual(detected_temporary.returncode, 0)
+
+            marker = workspace / ".native-mcp-node-options-ran"
+            marker.write_text("ran\n", encoding="utf-8")
+            detected_marker = run_helpers(workspace)
+            self.assertNotEqual(detected_marker.returncode, 0)
+
+    def test_owner_runbook_tui_state_probe_verifies_assigned_store_without_printing(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        helper_marker = "assert_ticket_state_in_assigned_store() {"
+        self.assertIn(helper_marker, runbook)
+        start = runbook.index(helper_marker)
+        end = runbook.index("\n}\n", start) + 2
+        function = runbook[start:end]
+        code_marker = "./lab vm --profile \"$PROFILE\" exec -- /usr/bin/python3 -c '\n"
+        self.assertIn(code_marker, function)
+        source = function.split(code_marker, 1)[1].split(
+            "\n' \"$TICKET_STORE\" \"$1\" \"$2\" || {", 1)[0]
+
+        with tempfile.TemporaryDirectory(prefix="native-mcp-tui-store-check-") as temporary:
+            store = pathlib.Path(temporary)
+            ticket_path = store / "ticket-001.json"
+            title = "native-mcp-tui-state-fixture"
+
+            def check():
                 return subprocess.run(
-                    ["bash", "-c", script, "bash", str(workspace)],
+                    [sys.executable, "-c", source, str(store), title, "active"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
 
-            clean = scan()
-            self.assertEqual(clean.returncode, 0, clean.stderr)
-            self.assertEqual(clean.stdout, "")
-            nested_store = workspace / "docs" / "tickets"
-            nested_store.mkdir(parents=True)
-            index = nested_store / "_index.json"
-            index.write_text("{}\n", encoding="utf-8")
-            detected = scan()
-            self.assertEqual(detected.returncode, 0, detected.stderr)
-            self.assertEqual(detected.stdout, str(index))
+            ticket_path.write_text(
+                json.dumps({"title": title, "status": "active",
+                            "private_note": "must never be printed"}),
+                encoding="utf-8",
+            )
+            passed = check()
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stdout, "")
+            ticket_path.write_text(json.dumps({"title": title, "status": "draft"}),
+                                   encoding="utf-8")
+            rejected = check()
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertNotIn("private_note", rejected.stdout + rejected.stderr)
 
     def test_owner_runbook_store_preflight_requires_a_zero_result_search(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(

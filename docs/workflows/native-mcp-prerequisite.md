@@ -146,6 +146,9 @@ disposable guest disk. Do not select the existing development profile, mount
 the repository as its workspace, or point MCP at any repository ticket store.
 The host commands below invoke the supported CLI; commands explicitly labelled
 **guest action** execute inside the disposable guest.
+Run the shell blocks in one interactive Bash session so the pinned variables
+and Step 4 assertion helpers remain available after each TUI exits. A failed
+check is a stop condition; preserve the profile and evidence for review.
 
 ### 1. Pin the source and prepare the host
 
@@ -154,17 +157,46 @@ full SHA in the review handoff. Keep the original pre-prerequisite baseline
 available locally for the migration check:
 
 ```sh
-cd /path/to/little-mester
+cd /path/to/little-mester || {
+  echo "Cannot enter the prerequisite checkout; stopping before host changes." >&2
+  exit 1
+}
 CANDIDATE_SHA='<exact 40-character SHA from the review handoff>'
 IMPLEMENTATION_SHA=5759548b45c01c93d54cddebed079e77416c3294
 BASELINE_SHA=904895b0653021d3dff747416dd1b25a193e60b9
 PROFILE=native-mcp-accept
-test "$(git rev-parse --verify 'HEAD^{commit}')" = "$CANDIDATE_SHA"
-test -z "$(git status --porcelain)"
-git cat-file -e "${BASELINE_SHA}^{commit}"
-git cat-file -e "${IMPLEMENTATION_SHA}^{commit}"
-./lab vm prepare-dependencies acceptance
-./lab vm prepare-dependencies profile-update
+CANDIDATE_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" || {
+  echo "Cannot resolve the checkout HEAD; stopping before host changes." >&2
+  exit 1
+}
+test "$CANDIDATE_HEAD" = "$CANDIDATE_SHA" || {
+  echo "This checkout is not the exact reviewed candidate SHA; stopping." >&2
+  exit 1
+}
+WORKTREE_STATUS="$(git status --porcelain)" || {
+  echo "Cannot verify checkout cleanliness; stopping before host changes." >&2
+  exit 1
+}
+test -z "$WORKTREE_STATUS" || {
+  echo "The candidate checkout is not clean; stopping before host changes." >&2
+  exit 1
+}
+git cat-file -e "${BASELINE_SHA}^{commit}" || {
+  echo "The prerequisite baseline commit is unavailable; stopping." >&2
+  exit 1
+}
+git cat-file -e "${IMPLEMENTATION_SHA}^{commit}" || {
+  echo "The MCP implementation commit is unavailable; stopping." >&2
+  exit 1
+}
+./lab vm prepare-dependencies acceptance || {
+  echo "Acceptance dependency preparation failed; stopping." >&2
+  exit 1
+}
+./lab vm prepare-dependencies profile-update || {
+  echo "Profile-update dependency preparation failed; stopping." >&2
+  exit 1
+}
 ```
 
 Dependency preparation previews missing packages and asks before installing
@@ -327,6 +359,50 @@ PROBE_SHA="$IMPLEMENTATION_SHA"
 
 ```sh
 set -o pipefail
+assert_node_options_marker_absent() {
+  if test -e "$WORKSPACE/.native-mcp-node-options-ran"; then
+    echo "The inherited NODE_OPTIONS sentinel ran; stop and preserve evidence." >&2
+    return 1
+  fi
+}
+assert_workspace_has_only_known_sentinels() {
+  local unexpected
+  unexpected="$(find "$WORKSPACE" -mindepth 1 \
+    ! -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" \
+    ! -path "$WORKSPACE/.native-mcp-workspace-identity" \
+    -print -quit)" || {
+    echo "Cannot inspect every entry in the private workspace." >&2
+    return 1
+  }
+  test -z "$unexpected" || {
+    echo "Unexpected private-workspace entry; stop and preserve it for review." >&2
+    return 1
+  }
+}
+assert_ticket_state_in_assigned_store() {
+  ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c '
+import json
+import pathlib
+import sys
+
+store = pathlib.Path(sys.argv[1])
+title = sys.argv[2]
+expected_status = sys.argv[3]
+matches = []
+for ticket_path in store.glob("ticket-*.json"):
+    try:
+        ticket = json.loads(ticket_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raise SystemExit("Cannot verify ticket state in the assigned store.")
+    if isinstance(ticket, dict) and ticket.get("title") == title:
+        matches.append(ticket)
+if len(matches) != 1 or matches[0].get("status") != expected_status:
+    raise SystemExit("Expected updated ticket state is absent from the assigned store.")
+' "$TICKET_STORE" "$1" "$2" || {
+    echo "Cannot independently verify the expected assigned-store ticket state." >&2
+    return 1
+  }
+}
 PROBE_TITLE="native-mcp-ticket-dir-override-${PROFILE}-${PROBE_SHA}"
 MCP_INDEX_INIT_OUTPUT="$(
   printf '%s\n' \
@@ -358,10 +434,7 @@ if (not isinstance(result, dict) or result.get("isError") is True
         or content.get("count") != 0 or content.get("tickets") != []):
     raise SystemExit("The MCP store preflight did not initialize an empty unique search.")
 PY
-test ! -e "$WORKSPACE/.native-mcp-node-options-ran" || {
-  echo "The preflight launcher executed the inherited environment sentinel." >&2
-  exit 1
-}
+assert_node_options_marker_absent || exit 1
 snapshot_assigned_ticket_store() {
   ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c '
 import hashlib
@@ -525,21 +598,8 @@ test "$MCP_STORE_BEFORE" = "$MCP_STORE_AFTER" || {
   echo "The MCP override probe changed assigned-store entries or contents." >&2
   exit 1
 }
-test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
-WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -mindepth 1 \
-  \( -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" \
-     -o -path "$WORKSPACE/.native-mcp-workspace-identity" \) -prune -o \
-  \( \( -type f -o -type l \) \
-     \( -name 'ticket-*.json' -o -name '_index.json' -o -name '_audit.json' \
-       -o -name '.engine.lock' -o -name '.engine.transaction' \) \
-     -print -quit \))" || {
-  echo "Cannot inspect the host workspace after the override probe." >&2
-  exit 1
-}
-test -z "$WORKSPACE_STORE_ENTRY" || {
-  echo "The MCP override probe wrote ticket-store data into the host workspace." >&2
-  exit 1
-}
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
 ```
 
 Confirm the successful `initialize` and `tools/list` responses prove the
@@ -549,12 +609,29 @@ store entry/content snapshots, zero-result search, and successful workspace
 scan verify no write occurred. The launcher path must remain the trusted
 installed path. Remove only the preload module after recording the result.
 Reopen the TUI, confirm the `little-mester` MCP server connects, then create
-one uniquely named disposable
-ticket, read it back, and update it through that OpenCode session. Inspect the
-MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
+one uniquely named disposable ticket with title
+`$IMPLEMENTATION_TUI_TITLE` and at least one acceptance criterion, read it
+back, and update its status to `active` through that OpenCode session. Inspect
+the MCP tool schemas and confirm no tool accepts a store path or `ticket_dir`
 override. If a model-backed tool invocation requires provider authentication,
 authenticate only inside this disposable profile through the supported owner
 flow; never copy credentials from another profile.
+
+```sh
+IMPLEMENTATION_TUI_TITLE="native-mcp-ticket-${PROFILE}-implementation-${IMPLEMENTATION_SHA}"
+./lab vm --profile "$PROFILE" tui
+```
+
+Exit the TUI after the create/read/update. Verify only pass/fail outcomes; the
+independent assigned-store check reads ticket JSON but prints no ticket
+contents. The workspace check allows only the deliberate sentinel files:
+
+```sh
+assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+echo "PASS: implementation-SHA ticket is updated in the assigned store; workspace is unchanged."
+```
 
 Next stop the profile and assign a distinct, nonexistent guest path. Start
 OpenCode and confirm the MCP server fails closed and no fallback store is
@@ -632,9 +709,18 @@ Confirm the shown immutable runtime SHA is exactly `CANDIDATE_SHA`, confirm the
 protected guest settings helper returned exactly `TICKET_STORE`, and confirm
 the guest-visible workspace marker still has the exact host-created value.
 Then read the implementation-SHA disposable ticket again through the connected
-MCP server. Record profile update, settings, workspace marker, and ticket
-persistence as candidate-SHA evidence, separately from implementation-SHA
-checks.
+MCP server. Exit the TUI and independently verify its updated state in the
+assigned store and that the workspace contains only the deliberate marker:
+
+```sh
+assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+echo "PASS: implementation-SHA ticket survived candidate update in the assigned store."
+```
+
+Record profile update, settings, workspace marker, and ticket persistence as
+candidate-SHA evidence, separately from implementation-SHA checks.
 
 Still on `CANDIDATE_SHA`, repeat both launcher-isolation checks from Step 4:
 re-create the same project-config sentinel, restart the TUI, and confirm its
@@ -650,9 +736,27 @@ on the exact candidate SHA; a TUI/model refusal does not count. Remove only the
 preload module after recording the candidate-SHA outcome.
 
 Reopen the candidate-SHA TUI and, through that actual OpenCode session, create
-a second uniquely named disposable ticket, read it back, and update it. Keep
-this real TUI create/read/update evidence separate from the preceding
-server-side JSON-RPC override probe.
+a second uniquely named disposable ticket with title
+`$CANDIDATE_TUI_TITLE` and at least one acceptance criterion, read it back, and
+update its status to `active`. Keep this real TUI create/read/update evidence
+separate from the preceding server-side JSON-RPC override probe:
+
+```sh
+CANDIDATE_TUI_TITLE="native-mcp-ticket-${PROFILE}-candidate-${CANDIDATE_SHA}"
+./lab vm --profile "$PROFILE" tui
+```
+
+Exit the TUI, then verify both updated ticket records independently in the
+assigned guest store and confirm that neither TUI operation wrote into the
+private workspace. The check reports only pass/fail:
+
+```sh
+assert_ticket_state_in_assigned_store "$IMPLEMENTATION_TUI_TITLE" active || exit 1
+assert_ticket_state_in_assigned_store "$CANDIDATE_TUI_TITLE" active || exit 1
+assert_node_options_marker_absent || exit 1
+assert_workspace_has_only_known_sentinels || exit 1
+echo "PASS: both SHA-specific tickets are updated in the assigned store; workspace is unchanged."
+```
 
 Test fail-closed behavior on the candidate SHA using a distinct nonexistent
 assignment:
