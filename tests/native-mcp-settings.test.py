@@ -595,6 +595,56 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn("gh-actions-evidence.py", persistence)
         self.assertIn("native-mcp-checks.txt", persistence)
 
+    def test_owner_runbook_workspace_identity_failure_blocks_candidate_update(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        resume = runbook.split(
+            "#### Continue on the corrected candidate after the implementation-SHA failure",
+            1)[1].split("### 4. Exercise native MCP", 1)[0]
+        marker_guard_anchor = '  "$WORKSPACE_MARKER_VALUE" || {'
+        self.assertEqual(resume.count(marker_guard_anchor), 3)
+        marker_guard_positions = []
+        first_guard = None
+        offset = 0
+        while True:
+            match_position = resume.find(marker_guard_anchor, offset)
+            if match_position < 0:
+                break
+            guard_start = match_position + len('  "$WORKSPACE_MARKER_VALUE" ')
+            guard_end = resume.index("\n}", guard_start)
+            guard = resume[guard_start:guard_end + 2]
+            self.assertIn("exit 1", guard)
+            marker_guard_positions.append(guard_start)
+            if first_guard is None:
+                first_guard = guard
+            offset = guard_end + 2
+
+        candidate_update = resume.index('--sha "$CANDIDATE_SHA" update')
+        self.assertLess(marker_guard_positions[0], candidate_update)
+        self.assertLess(candidate_update, marker_guard_positions[1])
+        self.assertLess(marker_guard_positions[1], marker_guard_positions[2])
+        settings_guard_start = resume.index("exists()' || {")
+        settings_guard_end = resume.index("\n}", settings_guard_start)
+        self.assertIn("exit 1", resume[settings_guard_start:settings_guard_end])
+        self.assertGreater(settings_guard_start, candidate_update)
+        self.assertLess(settings_guard_start, marker_guard_positions[1])
+
+        failure_harness = (
+            "workspace_check() { return 1; }\n"
+            "update_profile() { printf 'UPDATE_RAN\\n'; }\n"
+            "workspace_check " + first_guard + "\n"
+            "update_profile\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", failure_harness],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("UPDATE_RAN", result.stdout + result.stderr)
+
     def test_owner_runbook_mcp_probe_accepts_sdk_response_field_order(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
             encoding="utf-8")

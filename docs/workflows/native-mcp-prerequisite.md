@@ -342,7 +342,10 @@ test ! -e "$WORKSPACE_MARKER" && test ! -L "$WORKSPACE_MARKER" || {
   exit 1
 }
 WORKSPACE_MARKER_STATE=present
-./lab vm profiles show "$PROFILE"
+./lab vm profiles show "$PROFILE" || {
+  echo "Cannot inspect the existing native-mcp-accept profile; stopping." >&2
+  exit 1
+}
 ```
 
 For the blocker profile, confirm the output names exactly `native-mcp-accept`,
@@ -353,19 +356,43 @@ so the existing workspace binding is not changed, then verify its exact marker
 from the guest:
 
 ```sh
-./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the existing profile to verify its workspace binding." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
-./lab vm --profile "$PROFILE" down
-./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update
-./lab vm profiles show "$PROFILE"
-./lab vm --profile "$PROFILE" up
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "The guest workspace does not match the saved host path; stopping before update." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" down || {
+  echo "Cannot stop the profile after workspace identity verification." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" --sha "$CANDIDATE_SHA" update || {
+  echo "Candidate runtime update failed; stopping." >&2
+  exit 1
+}
+./lab vm profiles show "$PROFILE" || {
+  echo "Cannot verify the candidate profile after update." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the candidate profile." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
-  'import pathlib; assert not pathlib.Path("/etc/opencode/little-mester-mcp.json").exists()'
+  'import pathlib; assert not pathlib.Path("/etc/opencode/little-mester-mcp.json").exists()' || {
+  echo "MCP settings are not absent on the candidate; stopping." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "The workspace identity did not survive candidate update; stopping." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
@@ -375,10 +402,22 @@ Exit the TUI and stop the profile. Then test explicit disabled/no-store through
 the supported owner boundary:
 
 ```sh
-./lab vm --profile "$PROFILE" down
-./lab vm profile mcp disable "$PROFILE"
-./lab vm profiles show "$PROFILE"
-./lab vm --profile "$PROFILE" up
+./lab vm --profile "$PROFILE" down || {
+  echo "Cannot stop the candidate profile before disabling MCP." >&2
+  exit 1
+}
+./lab vm profile mcp disable "$PROFILE" || {
+  echo "Cannot write the candidate disabled/no-store setting." >&2
+  exit 1
+}
+./lab vm profiles show "$PROFILE" || {
+  echo "Cannot verify the disabled candidate profile." >&2
+  exit 1
+}
+./lab vm --profile "$PROFILE" up || {
+  echo "Cannot start the disabled candidate profile." >&2
+  exit 1
+}
 test "$(./lab vm --profile "$PROFILE" exec -- \
   /usr/bin/cat /etc/opencode/little-mester-mcp.json)" = '{"enabled":false,"schema_version":1}' || {
   echo "The corrected candidate did not write the exact disabled/no-store setting." >&2
@@ -386,7 +425,10 @@ test "$(./lab vm --profile "$PROFILE" exec -- \
 }
 ./lab vm --profile "$PROFILE" exec -- /usr/bin/python3 -c \
   'import pathlib,sys; assert pathlib.Path("/workspace/.native-mcp-workspace-identity").read_text(encoding="utf-8") == sys.argv[1] + "\n"' \
-  "$WORKSPACE_MARKER_VALUE"
+  "$WORKSPACE_MARKER_VALUE" || {
+  echo "The workspace identity did not survive explicit disable; stopping." >&2
+  exit 1
+}
 ./lab vm --profile "$PROFILE" tui
 ```
 
