@@ -1023,9 +1023,19 @@ describe('TicketEngine', () => {
             });
             fs.writeFileSync(ticketPath, JSON.stringify(updated, null, 2));
             fs.writeFileSync(path.join(tmpDir, '.engine.transaction'),
-                JSON.stringify({ schema_version: 1, writes: contents }), { mode: 0o600 });
+                JSON.stringify({
+                    schema_version: 1,
+                    index_target: 'store:_index.json',
+                    writes: contents,
+                }), { mode: 0o600 });
 
-            const reopened = createTicketEngine({ ticketDir: tmpDir, indexPath });
+            const storeAlias = path.join(tmpDir, 'store-alias');
+            fs.symlinkSync(tmpDir, storeAlias, 'dir');
+            const reopened = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: path.join(storeAlias, '_index.json'),
+            });
+            expect(reopened.indexPath).toBe(indexPath);
             expect(reopened.list()[0].title).toBe('After recovery');
             expect(JSON.parse(fs.readFileSync(path.join(tmpDir, '_audit.json'), 'utf-8')))
                 .toHaveLength(2);
@@ -1092,6 +1102,57 @@ describe('TicketEngine', () => {
                 acceptance_criteria: ['Recovery keeps numbering monotonic.'],
                 title: 'After external recovery',
             }).number).toBe(2);
+        });
+
+        it('does not replay an external transaction through a retargeted index alias', () => {
+            const externalRoot = fs.mkdtempSync('/tmp/ticket-engine-retargeted-index-');
+            privateTmpDir = externalRoot;
+            const firstParent = path.join(externalRoot, 'first');
+            const secondParent = path.join(externalRoot, 'second');
+            const indexAlias = path.join(externalRoot, 'index-parent');
+            fs.mkdirSync(firstParent);
+            fs.mkdirSync(secondParent);
+            fs.symlinkSync(firstParent, indexAlias, 'dir');
+
+            const externalIndexPath = path.join(indexAlias, '_index.json');
+            const externalEngine = createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            });
+            const original = externalEngine.create({
+                acceptance_criteria: ['Recovery must not follow a retargeted alias.'],
+                title: 'Before alias retarget',
+            });
+            const updated = { ...original, title: 'After alias retarget' };
+            const index = JSON.parse(fs.readFileSync(externalEngine.indexPath, 'utf-8'));
+            index.updated_at = new Date().toISOString();
+            const writes = [
+                ['ticket-001.json', JSON.stringify(updated, null, 2)],
+                ['_index.json', JSON.stringify(index, null, 2)],
+            ].map(([name, content]) => {
+                const bytes = Buffer.from(content);
+                return {
+                    name,
+                    content: bytes.toString('base64'),
+                    sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+                };
+            });
+            fs.writeFileSync(path.join(tmpDir, '.engine.transaction'), JSON.stringify({
+                schema_version: 1,
+                index_target: `external:${path.join(firstParent, '_index.json')}`,
+                writes,
+            }), { mode: 0o600 });
+
+            fs.unlinkSync(indexAlias);
+            fs.symlinkSync(secondParent, indexAlias, 'dir');
+            expect(() => createTicketEngine({
+                ticketDir: tmpDir,
+                indexPath: externalIndexPath,
+            })).toThrow(/unsupported pending write transaction/);
+            expect(fs.existsSync(path.join(secondParent, '_index.json'))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, '.engine.transaction'))).toBe(true);
+            expect(JSON.parse(fs.readFileSync(path.join(tmpDir, 'ticket-001.json'), 'utf-8')).title)
+                .toBe(original.title);
         });
 
         it('preserves a malformed recovery journal and store state without replaying it', () => {

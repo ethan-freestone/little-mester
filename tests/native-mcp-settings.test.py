@@ -295,11 +295,14 @@ class NativeMcpSettingsTests(unittest.TestCase):
         self.assertIn('"ticket_dir":"/workspace"', exercise)
         self.assertIn('"id":4,"method":"tools/call"', exercise)
         self.assertIn('search_content.get("count") != 0', exercise)
+        self.assertIn('search_result.get("isError") is True', exercise)
         self.assertIn('"name":"mester_tickets_search"', exercise)
         self.assertIn("initialize the assigned index", exercise)
         self.assertIn("snapshot_assigned_ticket_store", exercise)
         self.assertIn('MCP_STORE_BEFORE" = "$MCP_STORE_AFTER"', exercise)
         self.assertIn("Cannot inspect the host workspace", exercise)
+        self.assertIn('find "$WORKSPACE" -mindepth 1', exercise)
+        self.assertNotIn('find "$WORKSPACE" -maxdepth 1', exercise)
         self.assertIn("protected guest MCP setting", transition)
         self.assertLess(
             persistence.index("disposable ticket created"),
@@ -367,13 +370,27 @@ class NativeMcpSettingsTests(unittest.TestCase):
             },
         ]
         output = "\n".join(json.dumps(message) for message in messages)
-        result = subprocess.run(
-            [sys.executable, "-c", probe, output],
+        result = subprocess.run([sys.executable, "-c", probe, output],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        errored_search = list(messages)
+        errored_search[-1] = {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+                "isError": True,
+                "structuredContent": {"tickets": [], "count": 0},
+            },
+        }
+        rejected = subprocess.run(
+            [sys.executable, "-c", probe,
+             "\n".join(json.dumps(message) for message in errored_search)],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(rejected.returncode, 0)
 
     def test_owner_runbook_store_snapshot_detects_entry_and_content_changes(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
@@ -387,9 +404,9 @@ class NativeMcpSettingsTests(unittest.TestCase):
             ticket = store / "ticket-001.json"
             ticket.write_text('{"title":"private ticket contents"}\n', encoding="utf-8")
 
-            def capture():
+            def capture(source=snapshot):
                 return subprocess.run(
-                    [sys.executable, "-c", snapshot, str(store)],
+                    [sys.executable, "-c", source, str(store)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -408,9 +425,88 @@ class NativeMcpSettingsTests(unittest.TestCase):
             self.assertEqual(changed_entries.returncode, 0, changed_entries.stderr)
             self.assertNotEqual(changed_contents.stdout, changed_entries.stdout)
 
+            entry_limited_source = snapshot.replace("MAX_ENTRIES = 4096", "MAX_ENTRIES = 1")
+            self.assertNotEqual(entry_limited_source, snapshot)
+            entry_limited = capture(entry_limited_source)
+            self.assertNotEqual(entry_limited.returncode, 0)
+            self.assertIn("entry bound", entry_limited.stderr)
+
+            byte_limited_source = snapshot.replace(
+                "MAX_TOTAL_BYTES = 33554432", "MAX_TOTAL_BYTES = 5")
+            self.assertNotEqual(byte_limited_source, snapshot)
+            byte_limited = capture(byte_limited_source)
+            self.assertNotEqual(byte_limited.returncode, 0)
+            self.assertIn("byte bound", byte_limited.stderr)
+
+            bounded_store = pathlib.Path(temporary) / "bounded-store"
+            bounded_store.mkdir(mode=0o700)
+            (bounded_store / "bounded.bin").write_bytes(b"12345")
+            tracked_source = snapshot.replace(
+                "MAX_TOTAL_BYTES = 33554432", "MAX_TOTAL_BYTES = 5")
+            tracked_source = tracked_source.replace(
+                "root = pathlib.Path(sys.argv[1])",
+                """_read_requested = 0
+_original_os_read = os.read
+def _bounded_os_read(fd, size):
+    global _read_requested
+    _read_requested += size
+    if _read_requested > 5:
+        raise SystemExit("snapshot requested too many bytes")
+    return _original_os_read(fd, size)
+os.read = _bounded_os_read
+
+root = pathlib.Path(sys.argv[1])""",
+            )
+            tracked = subprocess.run(
+                [sys.executable, "-c", tracked_source, str(bounded_store)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(tracked.returncode, 0, tracked.stderr)
+
             (store / "unsafe-link").symlink_to(ticket)
             unsafe = capture()
             self.assertNotEqual(unsafe.returncode, 0)
+
+    def test_owner_runbook_workspace_probe_finds_nested_store_data(self):
+        runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(
+            encoding="utf-8")
+        start_marker = 'WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -mindepth 1'
+        self.assertIn(start_marker, runbook)
+        start = runbook.index(start_marker) + len('WORKSPACE_STORE_ENTRY="$(')
+        end = runbook.index(')" || {', start)
+        find_command = runbook[start:end]
+        with tempfile.TemporaryDirectory(prefix="native-mcp-workspace-scan-") as temporary:
+            workspace = pathlib.Path(temporary)
+            (workspace / ".native-mcp-node-options-sentinel.cjs").write_text(
+                "known probe module\n", encoding="utf-8")
+            (workspace / ".native-mcp-workspace-identity").write_text(
+                "known candidate marker\n", encoding="utf-8")
+
+            def scan():
+                script = (
+                    'WORKSPACE="$1"; '
+                    f'WORKSPACE_STORE_ENTRY="$({find_command})"; '
+                    'printf "%s" "$WORKSPACE_STORE_ENTRY"'
+                )
+                return subprocess.run(
+                    ["bash", "-c", script, "bash", str(workspace)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            clean = scan()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertEqual(clean.stdout, "")
+            nested_store = workspace / "docs" / "tickets"
+            nested_store.mkdir(parents=True)
+            index = nested_store / "_index.json"
+            index.write_text("{}\n", encoding="utf-8")
+            detected = scan()
+            self.assertEqual(detected.returncode, 0, detected.stderr)
+            self.assertEqual(detected.stdout, str(index))
 
     def test_owner_runbook_store_preflight_requires_a_zero_result_search(self):
         runbook = (ROOT / "docs/workflows/native-mcp-prerequisite.md").read_text(

@@ -344,6 +344,12 @@ function resolvePathWithMissingSuffix(targetPath: string): string {
     }
 }
 
+function isDescriptorAnchoredPath(targetPath: string): boolean {
+    const prefix = '/proc/self/fd/';
+    return targetPath.startsWith(prefix)
+        && /^\d+(?:\/|$)/.test(targetPath.slice(prefix.length));
+}
+
 function assertIndexPathDoesNotCollide(ticketDir: string, indexPath: string): void {
     const reservedStoreEntry = (name: string): boolean =>
         name === LOCK_FILENAME
@@ -1254,10 +1260,19 @@ export function createTicketEngine({
 }): TicketEngine {
     assertPathHasNoParentTraversal(requestedTicketDir, 'Ticket directory path');
     assertPathHasNoParentTraversal(requestedIndexPath, 'Ticket index path');
-    // Keep descriptor-anchored paths intact for I/O; collision checks resolve
-    // only comparison paths and never substitute those paths into the engine.
-    const ticketDir = path.resolve(requestedTicketDir);
-    const indexPath = path.resolve(requestedIndexPath);
+    const requestedTicketPath = path.resolve(requestedTicketDir);
+    const requestedIndexPathAbsolute = path.resolve(requestedIndexPath);
+    // Ordinary paths retain canonical I/O and recovery identity. The native
+    // caller's procfs paths must stay descriptor-anchored across renames.
+    const ticketDir = isDescriptorAnchoredPath(requestedTicketPath)
+        ? requestedTicketPath
+        : resolvePathWithMissingSuffix(requestedTicketPath);
+    const indexPath = isDescriptorAnchoredPath(requestedIndexPathAbsolute)
+        ? requestedIndexPathAbsolute
+        : path.resolve(
+            resolvePathWithMissingSuffix(path.dirname(requestedIndexPathAbsolute)),
+            path.basename(requestedIndexPathAbsolute),
+        );
     assertIndexPathDoesNotCollide(ticketDir, indexPath);
     isRegularFile(indexPath);
     fs.mkdirSync(ticketDir, { recursive: true });

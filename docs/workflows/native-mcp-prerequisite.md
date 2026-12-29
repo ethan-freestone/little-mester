@@ -371,6 +371,10 @@ import pathlib
 import stat
 import sys
 
+MAX_ENTRIES = 4096
+MAX_TOTAL_BYTES = 33554432
+READ_CHUNK_BYTES = 1048576
+
 root = pathlib.Path(sys.argv[1])
 directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 root_fd = os.open(root, directory_flags)
@@ -380,29 +384,45 @@ try:
     if (not stat.S_ISDIR(root_before.st_mode) or stat.S_ISLNK(named_before.st_mode)
             or (root_before.st_dev, root_before.st_ino) != (named_before.st_dev, named_before.st_ino)):
         raise SystemExit("assigned ticket store changed during snapshot")
-    total = 0
+    names = []
+    with os.scandir(root_fd) as entries:
+        for entry in entries:
+            name = entry.name
+            if name in ("", ".", "..") or "/" in name:
+                raise SystemExit("assigned ticket store has an unsafe entry name")
+            names.append(name)
+            if len(names) > MAX_ENTRIES:
+                raise SystemExit("assigned ticket store snapshot exceeds its entry bound")
+    names.sort()
     snapshot = []
-    for name in sorted(os.listdir(root_fd)):
-        if name in ("", ".", "..") or "/" in name:
-            raise SystemExit("assigned ticket store has an unsafe entry name")
+    total_read = 0
+    for name in names:
         fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0), dir_fd=root_fd)
         try:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise SystemExit("assigned ticket store has a non-regular entry")
-            total += before.st_size
-            if total > 33554432:
-                raise SystemExit("assigned ticket store snapshot exceeds its bound")
+            if before.st_size > MAX_TOTAL_BYTES - total_read:
+                raise SystemExit("assigned ticket store snapshot exceeds its byte bound")
             digest = hashlib.sha256()
+            entry_read = 0
             while True:
-                block = os.read(fd, 1048576)
+                remaining = MAX_TOTAL_BYTES - total_read
+                if remaining == 0:
+                    if entry_read != before.st_size:
+                        raise SystemExit("assigned ticket store changed during snapshot")
+                    break
+                block = os.read(fd, min(READ_CHUNK_BYTES, remaining))
                 if not block:
                     break
+                total_read += len(block)
+                entry_read += len(block)
                 digest.update(block)
             after = os.fstat(fd)
             if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                    or entry_read != before.st_size):
                 raise SystemExit("assigned ticket store changed during snapshot")
             snapshot.append([name, stat.S_IMODE(before.st_mode), before.st_size, digest.hexdigest()])
         finally:
@@ -491,7 +511,8 @@ if (not has_protocol_error
 search_response = responses.get(4, {})
 search_result = search_response.get("result")
 search_content = search_result.get("structuredContent") if isinstance(search_result, dict) else None
-if ("error" in search_response or not isinstance(search_content, dict)
+if ("error" in search_response or not isinstance(search_result, dict)
+        or search_result.get("isError") is True or not isinstance(search_content, dict)
         or type(search_content.get("count")) is not int or search_content.get("count") != 0
         or search_content.get("tickets") != []):
     raise SystemExit("The rejected ticket_dir override unexpectedly wrote a ticket.")
@@ -505,9 +526,13 @@ test "$MCP_STORE_BEFORE" = "$MCP_STORE_AFTER" || {
   exit 1
 }
 test ! -e "$WORKSPACE/.native-mcp-node-options-ran"
-WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -maxdepth 1 \
-  \( -name 'ticket-*.json' -o -name '_index.json' -o -name '_audit.json' \
-    -o -name '.engine.lock' -o -name '.engine.transaction' \) -print -quit)" || {
+WORKSPACE_STORE_ENTRY="$(find "$WORKSPACE" -mindepth 1 \
+  \( -path "$WORKSPACE/.native-mcp-node-options-sentinel.cjs" \
+     -o -path "$WORKSPACE/.native-mcp-workspace-identity" \) -prune -o \
+  \( \( -type f -o -type l \) \
+     \( -name 'ticket-*.json' -o -name '_index.json' -o -name '_audit.json' \
+       -o -name '.engine.lock' -o -name '.engine.transaction' \) \
+     -print -quit \))" || {
   echo "Cannot inspect the host workspace after the override probe." >&2
   exit 1
 }
